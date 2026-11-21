@@ -2661,6 +2661,9 @@ pub struct GrpcRuntimeState {
     /// How long the database part of an unauthenticated enrolment call may take in all
     /// (`ENROLMENT_DB_CALL_TIMEOUT`, VEZHA-251).
     db_call_limit: StdDuration,
+    /// The nonces of the hellos whose identity proof verified (VEZHA-159): per process, like the
+    /// hub; one hello is admitted once per window.
+    hello_replay: Arc<crate::nonce_cache::ReplayGuard>,
 }
 
 /// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
@@ -2698,6 +2701,7 @@ impl GrpcRuntimeState {
         redis_conn: Option<redis::aio::ConnectionManager>,
         nats_client: Option<async_nats::Client>,
     ) -> Self {
+        let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(redis_conn.clone()));
         Self {
             business_db,
             bootstrap_tokens: Arc::new(RwLock::new(HashMap::new())),
@@ -2709,6 +2713,7 @@ impl GrpcRuntimeState {
             enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
             ingress_guard: Arc::new(IngressGuard::new(IngressLimits::default(), 0)),
             db_call_limit: ENROLMENT_DB_CALL_TIMEOUT,
+            hello_replay,
         }
     }
 
@@ -2759,6 +2764,12 @@ impl GrpcRuntimeState {
     pub(crate) fn with_ingress_guard(mut self, guard: Arc<IngressGuard>) -> Self {
         self.ingress_guard = guard;
         self
+    }
+
+    /// The memory of the hello nonces (VEZHA-159).
+    #[cfg(test)]
+    pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {
+        &self.hello_replay
     }
 
     /// This runtime with the given enrolment lock-out protection (`MODE=enrollment` builds it
@@ -3325,6 +3336,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 peer_ip,
                 forwarded_ip,
                 self.state.geoip_reader.as_deref(),
+                &self.state.hello_replay,
             )
             .await
         };
@@ -3511,6 +3523,7 @@ async fn resolve_admission(
     peer_ip: Option<IpAddr>,
     forwarded_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    replay: &crate::nonce_cache::ReplayGuard,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
         return Ok((None, rejected_welcome("Invalid server_id")));
@@ -3526,13 +3539,38 @@ async fn resolve_admission(
     // VEZHA-176: this is ALSO the lookup of the server (one query, whether the id exists or
     // not), and every way of failing it is one answer: the peer is not told whether the id
     // exists or which part of the proof was wrong. The real cause is logged, with the id only.
-    if let HelloIdentity::Refused(cause) = verify_hello_identity(db, server_id, hello).await? {
+    let identity = verify_hello_identity(db, server_id, hello).await?;
+    if let HelloIdentity::Refused(cause) = identity {
         log_identity_refusal(
             &UNKNOWN_SERVER_HELLO_WARN,
             std::time::Instant::now(),
             UNKNOWN_SERVER_HELLO_WARN_WINDOW,
             server_id,
             cause,
+        );
+        return Ok((None, identity_refusal()));
+    }
+    // VEZHA-159: a proof is good ONCE. The nonce of a proof that verified is remembered, and a
+    // second hello with the same (server, nonce) is refused with the answer of a wrong proof
+    // (it must not be told apart). A legacy hello proved nothing and remembers nothing. This
+    // comes BEFORE the owner gate below: a replayed capture must not learn "cluster disabled"
+    // (that answer is only for a hello whose proof is still fresh).
+    if matches!(identity, HelloIdentity::Proven)
+        && replay
+            .admit(
+                server_id,
+                &hello.identity_nonce_hex,
+                hello.identity_timestamp,
+            )
+            .await
+            .is_err()
+    {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            IdentityCause::Replayed,
         );
         return Ok((None, identity_refusal()));
     }
@@ -4967,7 +5005,8 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 ///   * Secret stored, no HMAC fields on the Hello → refused.
 ///   * Secret stored, HMAC mismatches → refused.
 ///   * Secret stored, timestamp outside ±120 s of now → refused.
-///   * All present and matching → [`HelloIdentity::Proven`].
+///   * All present and matching → [`HelloIdentity::Proven`] (the one case whose nonce is
+///     remembered by the caller, VEZHA-159: a proof is good once).
 ///
 /// The caller answers every refusal with [`identity_refusal`], whatever the cause: the cause is
 /// for the server log only.
@@ -4999,6 +5038,14 @@ pub(crate) async fn verify_hello_identity(
             }
         },
     };
+    // VEZHA-159 TL: the proof's MAC runs over the session id and the nonce BEFORE anything is
+    // verified, and both are the peer's strings (up to the 4 MiB message limit: ~166 ms of HMAC
+    // in a debug build, per unauthenticated hello). A real agent sends a UUID, 32 hex characters
+    // and 64 hex characters, so a field over the cap is not one: refused like every other
+    // unproven hello, whether or not the id is a server (the cap does not depend on `known`).
+    if identity_fields_too_long(hello) {
+        return Ok(HelloIdentity::Refused(IdentityCause::FieldTooLong));
+    }
     match check_identity_proof(&key, known, server_id, hello, datetime::unix_now()) {
         Ok(()) => Ok(HelloIdentity::Proven),
         Err(cause) => Ok(HelloIdentity::Refused(cause)),
@@ -5054,9 +5101,24 @@ pub(crate) const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-pr
 
 /// The window of the proof's timestamp around the server's clock, in seconds. Agent and backend
 /// should be NTP-synced; 2 minutes is generous for clock skew without giving attackers a useful
-/// window for capture-and-replay (the nonce is not remembered: a hello replayed inside the window
-/// is admitted, pinned by `handshake_identity_matrix`).
+/// window for capture-and-replay: the nonce of a proof that verified is remembered for this window
+/// plus a margin (VEZHA-159, `nonce_cache`), so a hello replayed inside the window is refused with
+/// the answer of a wrong proof (pinned by `handshake_identity_matrix`). The memory is per process
+/// unless Redis is configured.
 const IDENTITY_PROOF_WINDOW_SECS: u64 = 120;
+
+/// The longest session id, nonce or proof (in bytes) a hello may carry for its identity proof to
+/// be looked at at all (VEZHA-159 TL). The agent sends a UUID (36), 32 hex characters (the 16
+/// random bytes of the nonce) and 64 hex characters (the HMAC-SHA256); this is eight times the
+/// longest of them. The reason it exists: the MAC is computed over these strings before the proof
+/// is verified, and they may be megabytes.
+pub(crate) const IDENTITY_FIELD_MAX_BYTES: usize = 256;
+
+fn identity_fields_too_long(hello: &grpc::Hello) -> bool {
+    hello.session_id.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_nonce_hex.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_hmac_hex.len() > IDENTITY_FIELD_MAX_BYTES
+}
 
 /// What the identity check of a hello came to.
 pub(crate) enum HelloIdentity {
@@ -5072,6 +5134,10 @@ pub(crate) enum HelloIdentity {
 /// answer for all of them (VEZHA-176).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdentityCause {
+    /// The proof verified, but its nonce was already used inside the window (VEZHA-159).
+    Replayed,
+    /// The session id, the nonce or the proof is longer than [`IDENTITY_FIELD_MAX_BYTES`].
+    FieldTooLong,
     UnknownServer,
     ProofMissing,
     TimestampOutsideWindow,
@@ -5083,6 +5149,8 @@ impl IdentityCause {
     /// A fixed word for the server log (no value of the peer).
     fn as_log(self) -> &'static str {
         match self {
+            Self::Replayed => "nonce already used (replay)",
+            Self::FieldTooLong => "session id, nonce or proof too long",
             Self::UnknownServer => "unknown server",
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",

@@ -151,12 +151,12 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// snapshot names, or `code reading`. A guard checks that each exists.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
-        "a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_matrix",
+        "a_legacy_server_id_alone_takes_over_the_commands / handshake_matrix",
         "SEVERITY HIGH, but only for a server whose `identity_secret` is NULL: a legacy server, or one whose MintCert never completed (JoinWithOtp creates the server with no secret; MintCert writes it). A fully enrolled server has a 32-byte secret and a bare UUID is rejected (`a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` shows both). For a NULL-secret server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows (VEZHA-158)",
     ),
     (
-        "a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_identity_matrix",
-        "SEVERITY MEDIUM. The identity proof can be replayed: the nonce is never remembered, so a captured Hello is accepted again, and on two live connections at once (both streams are admitted; the hub then keeps only the newer registration), for 120 s either side of its timestamp; the HMAC covers only server id, session id, nonce and timestamp, so the public IP, version and every other field can be changed after signing (the public IP decides the geo check). Proof: test and snapshot rows (VEZHA-159)",
+        "handshake_identity_matrix",
+        "SEVERITY LOW (was MEDIUM; the replay half is fixed by VEZHA-159: a nonce of a verified proof is remembered, a replay is refused, see a_captured_hello_is_refused_after_the_first_connection_ended). What remains: the HMAC covers only server id, session id, nonce and timestamp, so the public IP (which decides the geo check and the recorded last_ip), the version, the hostname and every other field can be changed after signing; with the nonce spent only an on-path attacker who holds the original hello back can use it. Needs an agent and protocol change (a versioned MAC, TESTING.md section Hello replay memory). Proof: snapshot rows (VEZHA-159)",
     ),
     (
         "handshake_matrix / handshake_licence_matrix / handshake_geo_matrix / telemetry_acceptance / handshake_policy_refresh",
@@ -5236,7 +5236,7 @@ async fn handshake_identity_matrix() {
     );
     rows.push(
         row(
-            "the SAME hello again later (a replay: the nonce is never remembered)",
+            "the SAME hello again later (a replay: the nonce was used by the first)",
             s,
             signed_hello(&world, s, SECRET_HEX, NONCE, now),
         )
@@ -5256,7 +5256,7 @@ async fn handshake_identity_matrix() {
         rows.push(row("HMAC that is not hex", s, hello).await);
     }
     {
-        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        let mut hello = signed_hello(&world, s, SECRET_HEX, &nonce_of(10), now);
         hello.identity_hmac_hex = hello.identity_hmac_hex.to_uppercase();
         rows.push(row("HMAC in upper-case hex (decoded the same)", s, hello).await);
     }
@@ -5285,7 +5285,13 @@ async fn handshake_identity_matrix() {
         row(
             "timestamp 115 s in the past",
             s,
-            signed_hello(&world, s, SECRET_HEX, NONCE, datetime::unix_now() - 115),
+            signed_hello(
+                &world,
+                s,
+                SECRET_HEX,
+                &nonce_of(11),
+                datetime::unix_now() - 115,
+            ),
         )
         .await,
     );
@@ -5301,7 +5307,13 @@ async fn handshake_identity_matrix() {
         row(
             "timestamp 115 s in the future",
             s,
-            signed_hello(&world, s, SECRET_HEX, NONCE, datetime::unix_now() + 115),
+            signed_hello(
+                &world,
+                s,
+                SECRET_HEX,
+                &nonce_of(12),
+                datetime::unix_now() + 115,
+            ),
         )
         .await,
     );
@@ -5326,7 +5338,7 @@ async fn handshake_identity_matrix() {
         );
     }
     {
-        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        let mut hello = signed_hello(&world, s, SECRET_HEX, &nonce_of(13), now);
         hello.agent_version = "tampered".to_string();
         hello.hostname = "tampered".to_string();
         hello.agent_public_ip = "198.51.100.77".to_string();
@@ -5374,7 +5386,7 @@ async fn handshake_identity_matrix() {
         "gRPC AgentControl: the identity proof in the Hello (HMAC-SHA256 over\n\
          `identity_v1|server_id|session_id|nonce|timestamp`, key = the secret MintCert issued).\n\
          Mandatory only when the server row has an `identity_secret`; s_secret has one,\n\
-         s_total has none. The window is +-120 s. Every refusal gives the SAME message, and a\n\
+         s_total has none. The window is +-120 s, and a nonce of a verified proof is accepted ONCE per server (VEZHA-159). Every refusal gives the SAME message, and a\n\
          refusal does not tell whether the secret, the nonce or the clock was wrong.\n\n{}",
         rows.join("\n\n")
     );
@@ -5383,34 +5395,16 @@ async fn handshake_identity_matrix() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands()
- {
+async fn a_legacy_server_id_alone_takes_over_the_commands() {
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
     let hub = world.app.state.agent_hub.clone();
-    // (1) replay: the same signed hello, two live connections
-    let now = datetime::unix_now();
-    let captured = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
-    let first = FakeAgent::connect_as(&ingress, captured.clone(), AgentScript::Obliging).await;
-    let second = FakeAgent::connect_as(&ingress, captured, AgentScript::Obliging).await;
-    assert_eq!(
-        first.welcome.admission,
-        grpc::AdmissionStatus::Admitted as i32
-    );
-    assert_eq!(
-        second.welcome.admission,
-        grpc::AdmissionStatus::Admitted as i32
-    );
-    drop(first);
-    drop(second);
-    wait_offline(&hub, world.id("s_secret")).await;
-
-    // (2) a server WITHOUT a secret: the server id alone is the identity. The real
+    // (the replay half of this test, two live connections from one captured hello, is
+    // a_captured_hello_cannot_open_a_second_connection_while_the_first_is_live since VEZHA-159)
+    //
+    // a server WITHOUT a secret: the server id alone is the identity. The real
     // agent is connected; an attacker who knows only the id connects and the hub
     // then sends every command (a terminal's keystrokes included) to the attacker
-    // (another server than step 1, so that the two streams above, which end
-    // asynchronously, cannot touch it; before VEZHA-153 the end of an old stream
-    // also removed a newer registration)
     let server = world.id("s_360");
     let real = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
     wait_online(&hub, server).await;
@@ -5461,6 +5455,559 @@ async fn a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_
     );
     drop(real);
     drop(attacker);
+}
+
+/// A nonce of `n`: 32 hex digits like the agent's.
+fn nonce_of(n: u32) -> String {
+    format!("{n:032x}")
+}
+
+/// What a hello is answered with: the admission, the reason and the text.
+async fn answer_to(ingress: &Ingress, hello: grpc::Hello) -> (i32, i32, String) {
+    let mut stream = ingress
+        .open_stream(Some(hello_message(hello)), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    (
+        welcome.admission,
+        welcome.rejection_reason,
+        welcome.rejection_message,
+    )
+}
+
+/// A hello of `s_secret` whose proof is wrong (a valid signature with its last digit changed):
+/// what a refused identity is answered with, the text every replay must be answered with too.
+fn wrong_proof_of(world: &World, nonce: &str, now: i64) -> grpc::Hello {
+    let mut hello = signed_hello(world, "s_secret", SECRET_HEX, nonce, now);
+    let last = hello.identity_hmac_hex.pop().unwrap();
+    hello
+        .identity_hmac_hex
+        .push(if last == '0' { '1' } else { '0' });
+    hello
+}
+
+const ADMITTED: i32 = grpc::AdmissionStatus::Admitted as i32;
+const REJECTED: i32 = grpc::AdmissionStatus::Rejected as i32;
+
+/// VEZHA-159: a hello is admitted ONCE. The same signed hello played again after the first
+/// connection ended is refused, with the answer of a wrong proof, and registers nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_captured_hello_is_refused_after_the_first_connection_ended() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_secret");
+    let now = datetime::unix_now();
+    let wrong = answer_to(&ingress, wrong_proof_of(&world, &nonce_of(900), now)).await;
+    assert_eq!(wrong.0, REJECTED);
+
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(1), now);
+    let first = FakeAgent::connect_as(&ingress, captured.clone(), AgentScript::Obliging).await;
+    assert_eq!(first.welcome.admission, ADMITTED);
+    wait_online(&hub, server).await;
+    drop(first);
+    wait_offline(&hub, server).await;
+
+    // the capture, played again (inside the window, after the agent is gone)
+    assert_eq!(
+        answer_to(&ingress, captured.clone()).await,
+        wrong,
+        "a replay is answered exactly like a wrong proof"
+    );
+    assert!(
+        !hub.is_online(server).await,
+        "the replay registered nothing"
+    );
+    // the nonce is what is remembered, not the hello: a NEW signature (another session id) over
+    // the same nonce is the same use
+    let mut resigned = captured.clone();
+    resigned.session_id = "another-session".to_string();
+    let resigned = sign_hello(resigned, SECRET_HEX, &nonce_of(1), now);
+    assert_eq!(answer_to(&ingress, resigned).await, wrong);
+    // while a fresh nonce (what a reconnecting agent sends) is admitted, again and again
+    for n in 2..7 {
+        let agent = FakeAgent::connect_as(
+            &ingress,
+            signed_hello(
+                &world,
+                "s_secret",
+                SECRET_HEX,
+                &nonce_of(n),
+                datetime::unix_now(),
+            ),
+            AgentScript::Obliging,
+        )
+        .await;
+        assert_eq!(agent.welcome.admission, ADMITTED);
+        wait_online(&hub, server).await;
+        drop(agent);
+        wait_offline(&hub, server).await;
+    }
+    // and the old capture is still refused after all of them
+    assert_eq!(answer_to(&ingress, captured).await, wrong);
+}
+
+/// VEZHA-159: a captured hello of a LIVE connection cannot be used even once: the second
+/// connection is refused and the first one keeps its registration and its commands.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_captured_hello_cannot_open_a_second_connection_while_the_first_is_live() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_secret");
+    let now = datetime::unix_now();
+    let wrong = answer_to(&ingress, wrong_proof_of(&world, &nonce_of(900), now)).await;
+
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(1), now);
+    let first = FakeAgent::connect_as(&ingress, captured.clone(), AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    assert_eq!(answer_to(&ingress, captured).await, wrong);
+    // the first connection is still the registered one and still gets the commands
+    assert!(hub.is_online(server).await);
+    hub.send_terminal_data(server, "session-1", b"ls\r".to_vec(), 1)
+        .await
+        .expect("send to the registered stream");
+    let seen = first
+        .wait_for(
+            "the keystrokes at the first connection",
+            0,
+            STEP,
+            |r| match r {
+                Received::TerminalData { data, .. } => Some(data.clone()),
+                _ => None,
+            },
+        )
+        .await;
+    assert_eq!(seen, b"ls\r");
+    drop(first);
+}
+
+/// VEZHA-159: of two identical hellos that arrive at the same moment exactly one is admitted
+/// (the check and the remembering are one step). Rounds, each with its own nonce.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn of_two_identical_hellos_at_the_same_moment_exactly_one_is_admitted() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let wrong = answer_to(
+        &ingress,
+        wrong_proof_of(&world, &nonce_of(900), datetime::unix_now()),
+    )
+    .await;
+    for round in 0..20u32 {
+        let hello = signed_hello(
+            &world,
+            "s_secret",
+            SECRET_HEX,
+            &nonce_of(round + 1),
+            datetime::unix_now(),
+        );
+        let (a, b) = tokio::join!(
+            answer_to(&ingress, hello.clone()),
+            answer_to(&ingress, hello)
+        );
+        let admitted = [&a, &b].iter().filter(|r| r.0 == ADMITTED).count();
+        assert_eq!(admitted, 1, "round {round}: {a:?} / {b:?}");
+        let refused = [&a, &b].into_iter().find(|r| r.0 == REJECTED).unwrap();
+        assert_eq!(refused, &wrong, "the loser is answered like a wrong proof");
+    }
+    assert_eq!(
+        ingress.hello_replay().local().counters().replays_refused,
+        20
+    );
+}
+
+/// VEZHA-159: only a VERIFIED proof is remembered. A flood of hellos whose proof is invalid in
+/// every way leaves the memory empty (it cannot be filled, and it cannot be used to burn a nonce
+/// before its owner uses it), and a server with no secret remembers nothing either.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_flood_of_hellos_with_an_invalid_proof_leaves_the_nonce_memory_empty() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let mut refused = 0;
+    for n in 0..60u32 {
+        let nonce = nonce_of(n);
+        let mut hellos = vec![
+            // a signature with its last digit changed
+            wrong_proof_of(&world, &nonce, now),
+            // signed with another secret
+            signed_hello(&world, "s_secret", &"ab".repeat(32), &nonce, now),
+            // a valid signature of a timestamp outside the window
+            signed_hello(&world, "s_secret", SECRET_HEX, &nonce, now - 300),
+            // no signature at all
+            hello_for(&world, "s_secret"),
+        ];
+        // a server that does not exist
+        let mut unknown = signed_hello(&world, "s_secret", SECRET_HEX, &nonce, now);
+        unknown.server_id = Uuid::new_v4().to_string();
+        hellos.push(unknown);
+        for hello in hellos {
+            assert_eq!(answer_to(&ingress, hello).await.0, REJECTED);
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 300);
+    assert_eq!(
+        ingress.hello_replay().local().len(),
+        0,
+        "nothing was remembered"
+    );
+    // a server with no secret is admitted on its id alone: whatever nonce it sends is ignored
+    for _ in 0..2 {
+        let mut legacy = hello_for(&world, "s_total");
+        legacy.identity_nonce_hex = nonce_of(5);
+        legacy.identity_hmac_hex = "garbage".to_string();
+        legacy.identity_timestamp = now;
+        assert_eq!(answer_to(&ingress, legacy).await.0, ADMITTED);
+    }
+    assert_eq!(
+        ingress.hello_replay().local().len(),
+        0,
+        "a legacy hello is not remembered"
+    );
+    // the nonces the flood used were not burnt: their owner's real hello is admitted once
+    let real = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(3), now);
+    assert_eq!(answer_to(&ingress, real.clone()).await.0, ADMITTED);
+    assert_eq!(ingress.hello_replay().local().len(), 1);
+    assert_eq!(answer_to(&ingress, real).await.0, REJECTED);
+}
+
+/// An ingress on `world` with a Redis connection to `stub`: one replica of the ingress.
+async fn replica_on(world: &World, stub: &crate::redis_stub::RedisStub) -> Ingress {
+    let redis = super::connect_redis_at(stub.url())
+        .await
+        .expect("a Redis connection to the stub");
+    Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: None,
+            redis: Some(redis),
+        },
+    )
+    .await
+}
+
+/// VEZHA-159: a capture replayed to ANOTHER replica of the ingress (its own local cache has never
+/// seen the nonce) is refused through the shared Redis layer, with the answer of a wrong proof.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_replay_made_on_another_replica_is_refused_through_redis() {
+    let world = World::create().await;
+    let stub = crate::redis_stub::RedisStub::start().await;
+    let replica_a = replica_on(&world, &stub).await;
+    let replica_b = replica_on(&world, &stub).await;
+    let now = datetime::unix_now();
+    let wrong = answer_to(&replica_a, wrong_proof_of(&world, &nonce_of(900), now)).await;
+    assert_eq!(wrong.0, REJECTED);
+    assert!(
+        stub.nx_keys().is_empty(),
+        "a wrong proof writes nothing to Redis"
+    );
+
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(1), now);
+    assert_eq!(answer_to(&replica_a, captured.clone()).await.0, ADMITTED);
+    // written once, for the seconds the nonce is remembered (timestamp now: 120 + 30)
+    let keys = stub.nx_keys();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let prefix = format!("vezha:hello-nonce:{}:", world.id("s_secret"));
+    assert!(keys[0].0.starts_with(&prefix), "{keys:?}");
+    assert!(
+        matches!(keys[0].1, Some(ttl) if (148..=150).contains(&ttl)),
+        "{keys:?}"
+    );
+    // the same replica refuses the replay on its own memory: Redis is not asked again
+    assert_eq!(answer_to(&replica_a, captured.clone()).await, wrong);
+    assert_eq!(replica_a.hello_replay().redis_counters(), (0, 0));
+    // the other replica has never seen it, and Redis has
+    assert_eq!(answer_to(&replica_b, captured).await, wrong);
+    assert_eq!(replica_b.hello_replay().redis_counters(), (1, 0));
+    // a fresh nonce is admitted on either replica
+    for (replica, n) in [(&replica_a, 2), (&replica_b, 3)] {
+        let hello = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(n), now);
+        assert_eq!(answer_to(replica, hello).await.0, ADMITTED);
+    }
+    assert_eq!(stub.nx_keys().len(), 3);
+}
+
+/// VEZHA-159: the shared layer fails OPEN. A Redis that answers with an error or never answers
+/// does not stop a hello (the local cache still holds for the replica), is counted, and is
+/// skipped for a pause so that it costs one bound, not one per hello.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_redis_that_fails_or_hangs_does_not_stop_a_hello() {
+    let world = World::create().await;
+    let now = datetime::unix_now();
+    let hello = |n| signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(n), now);
+
+    // an error
+    let stub = crate::redis_stub::RedisStub::start().await;
+    let replica = replica_on(&world, &stub).await;
+    stub.error_sets();
+    let wrong = answer_to(&replica, wrong_proof_of(&world, &nonce_of(900), now)).await;
+    assert_eq!(answer_to(&replica, hello(1)).await.0, ADMITTED);
+    assert_eq!(replica.hello_replay().redis_counters(), (0, 1));
+    // the pause: the next hello does not touch Redis at all, and is admitted
+    assert_eq!(answer_to(&replica, hello(2)).await.0, ADMITTED);
+    assert_eq!(replica.hello_replay().redis_counters(), (0, 2));
+    assert!(
+        stub.nx_keys().is_empty(),
+        "Redis is not asked while the layer is paused"
+    );
+    // and the local cache still refuses a replay while Redis is down
+    assert_eq!(answer_to(&replica, hello(1)).await, wrong);
+
+    // a Redis that accepts the command and never answers: one bound, then the pause
+    let stalled = crate::redis_stub::RedisStub::start().await;
+    let replica = replica_on(&world, &stalled).await;
+    stalled.stall_sets();
+    replica
+        .hello_replay()
+        .set_redis_bound(Duration::from_millis(600));
+    let started = std::time::Instant::now();
+    assert_eq!(answer_to(&replica, hello(3)).await.0, ADMITTED);
+    let first = started.elapsed();
+    assert!(first >= Duration::from_millis(550), "{first:?}");
+    assert!(first < Duration::from_secs(5), "{first:?}");
+    assert_eq!(replica.hello_replay().redis_counters(), (0, 1));
+    let started = std::time::Instant::now();
+    assert_eq!(answer_to(&replica, hello(4)).await.0, ADMITTED);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "paused: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(replica.hello_replay().redis_counters(), (0, 2));
+}
+
+/// VEZHA-159 QA: the memory is keyed on the NONCE of the parsed server, not on any spelling of
+/// the hello. Every spelling an attacker can change without the secret (the case of the HMAC hex,
+/// the server id as upper-case, simple, braced or URN text) still verifies, so each must be
+/// refused as the replay it is; and the proof cannot be given to another nonce.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_replay_in_another_spelling_of_the_same_hello_is_still_refused() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let wrong = answer_to(&ingress, wrong_proof_of(&world, &nonce_of(900), now)).await;
+    let server = world.id("s_secret");
+
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(1), now);
+    // each spelling alone is ADMITTED by an ingress that has not seen the nonce: take the
+    // variants against a second world-state first (a nonce of their own), proving they verify
+    let mut spellings: Vec<(&str, grpc::Hello)> = Vec::new();
+    let mut upper_hmac = captured.clone();
+    upper_hmac.identity_hmac_hex = upper_hmac.identity_hmac_hex.to_uppercase();
+    spellings.push(("upper-case HMAC", upper_hmac));
+    let mut upper_id = captured.clone();
+    upper_id.server_id = server.to_string().to_uppercase();
+    spellings.push(("upper-case server id", upper_id));
+    let mut simple_id = captured.clone();
+    simple_id.server_id = server.simple().to_string();
+    spellings.push(("simple server id", simple_id));
+    let mut braced_id = captured.clone();
+    braced_id.server_id = server.braced().to_string();
+    spellings.push(("braced server id", braced_id));
+    let mut urn_id = captured.clone();
+    urn_id.server_id = server.urn().to_string();
+    spellings.push(("URN server id", urn_id));
+
+    // control: the same edits on a hello with a nonce nobody used are admitted (so they verify:
+    // the refusals below are the memory's doing, not a broken proof)
+    for (n, (label, variant)) in spellings.iter().enumerate() {
+        let mut fresh = variant.clone();
+        let proof = signed_hello(
+            &world,
+            "s_secret",
+            SECRET_HEX,
+            &nonce_of(100 + n as u32),
+            now,
+        );
+        fresh.identity_nonce_hex = proof.identity_nonce_hex.clone();
+        fresh.identity_hmac_hex = if *label == "upper-case HMAC" {
+            proof.identity_hmac_hex.to_uppercase()
+        } else {
+            proof.identity_hmac_hex.clone()
+        };
+        assert_eq!(
+            answer_to(&ingress, fresh).await.0,
+            ADMITTED,
+            "control: {label} verifies"
+        );
+    }
+
+    assert_eq!(answer_to(&ingress, captured).await.0, ADMITTED);
+    for (label, variant) in spellings {
+        assert_eq!(
+            answer_to(&ingress, variant).await,
+            wrong,
+            "{label} is a replay of the captured hello"
+        );
+    }
+    // nothing but the spent nonces is remembered: 1 captured + 5 controls
+    assert_eq!(ingress.hello_replay().local().len(), 6);
+}
+
+/// VEZHA-159 QA: four copies of one hello in flight at the same moment, a hundred rounds, each
+/// round with its own nonce: exactly one is admitted every time (the dev's test is 2 x 20).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn of_four_identical_hellos_in_flight_exactly_one_is_admitted_in_a_hundred_rounds() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let wrong = answer_to(
+        &ingress,
+        wrong_proof_of(&world, &nonce_of(900), datetime::unix_now()),
+    )
+    .await;
+    for round in 0..100u32 {
+        let hello = signed_hello(
+            &world,
+            "s_secret",
+            SECRET_HEX,
+            &nonce_of(1_000 + round),
+            datetime::unix_now(),
+        );
+        let (a, b, c, d) = tokio::join!(
+            answer_to(&ingress, hello.clone()),
+            answer_to(&ingress, hello.clone()),
+            answer_to(&ingress, hello.clone()),
+            answer_to(&ingress, hello)
+        );
+        let answers = [a, b, c, d];
+        let admitted = answers.iter().filter(|r| r.0 == ADMITTED).count();
+        assert_eq!(admitted, 1, "round {round}: {answers:?}");
+        for refused in answers.iter().filter(|r| r.0 != ADMITTED) {
+            assert_eq!(refused, &wrong, "round {round}");
+        }
+    }
+    assert_eq!(
+        ingress.hello_replay().local().counters().replays_refused,
+        300
+    );
+}
+
+/// VEZHA-159 QA: restart semantics. The memory of the local cache is per process: after a restart
+/// it is empty and a capture inside the window is admitted once more (the documented limit, pinned
+/// here so that a change is noticed). With the Redis layer the pair survives the restart.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn after_a_restart_only_the_redis_layer_still_refuses_the_capture() {
+    let world = World::create().await;
+    let now = datetime::unix_now();
+    let wrong_hello = wrong_proof_of(&world, &nonce_of(900), now);
+
+    // without Redis: the second process has an empty memory
+    let before_restart = Ingress::start(&world.app.state).await;
+    let wrong = answer_to(&before_restart, wrong_hello.clone()).await;
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(1), now);
+    assert_eq!(
+        answer_to(&before_restart, captured.clone()).await.0,
+        ADMITTED
+    );
+    assert_eq!(answer_to(&before_restart, captured.clone()).await, wrong);
+    drop(before_restart);
+    let after_restart = Ingress::start(&world.app.state).await;
+    assert_eq!(
+        answer_to(&after_restart, captured.clone()).await.0,
+        ADMITTED,
+        "KNOWN LIMIT: a restart forgets the nonces; the capture is admitted once more"
+    );
+    assert_eq!(answer_to(&after_restart, captured).await, wrong);
+
+    // with Redis: the pair is in Redis, the restarted process refuses it
+    let stub = crate::redis_stub::RedisStub::start().await;
+    let before_restart = replica_on(&world, &stub).await;
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(2), now);
+    assert_eq!(
+        answer_to(&before_restart, captured.clone()).await.0,
+        ADMITTED
+    );
+    drop(before_restart);
+    let after_restart = replica_on(&world, &stub).await;
+    assert_eq!(after_restart.hello_replay().local().len(), 0);
+    assert_eq!(answer_to(&after_restart, captured).await, wrong);
+    let fresh = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(3), now);
+    assert_eq!(answer_to(&after_restart, fresh).await.0, ADMITTED);
+}
+
+/// VEZHA-159 QA + TL: the MAC runs over the session id and the nonce before anything is verified,
+/// and both are the peer's strings (the gRPC limit is 4 MiB), so a field over
+/// `IDENTITY_FIELD_MAX_BYTES` (256; a real agent sends 36, 32 and 64) is refused WITHOUT the MAC,
+/// even when the proof over it is a good one, with the answer of a wrong proof, for a server that
+/// exists and for an id that is not one, and leaves no trace in the nonce memory. A nonce of
+/// exactly the cap is still accepted (once).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_trace() {
+    use crate::grpc_modes::IDENTITY_FIELD_MAX_BYTES;
+    assert_eq!(
+        IDENTITY_FIELD_MAX_BYTES, 256,
+        "a real agent sends 36 + 32 + 64: keep a wide margin"
+    );
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let wrong = answer_to(&ingress, wrong_proof_of(&world, &nonce_of(900), now)).await;
+    assert_eq!(wrong.0, REJECTED);
+
+    // exactly the cap: signed, admitted once, remembered once
+    let at_cap = "ab".repeat(IDENTITY_FIELD_MAX_BYTES / 2);
+    assert_eq!(at_cap.len(), IDENTITY_FIELD_MAX_BYTES);
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &at_cap, now);
+    assert_eq!(answer_to(&ingress, captured.clone()).await.0, ADMITTED);
+    assert_eq!(answer_to(&ingress, captured).await, wrong);
+    assert_eq!(ingress.hello_replay().local().len(), 1);
+
+    // one byte over, a megabyte, and the 3 MiB the gRPC limit allows: all SIGNED, all refused
+    let over = format!("{at_cap}a");
+    let megabyte = "ab".repeat(512 * 1024);
+    let huge = "cd".repeat(3 * 512 * 1024);
+    for (label, nonce) in [("cap + 1", &over), ("1 MiB", &megabyte), ("3 MiB", &huge)] {
+        let hello = signed_hello(&world, "s_secret", SECRET_HEX, nonce, now);
+        assert_eq!(
+            answer_to(&ingress, hello).await,
+            wrong,
+            "a signed nonce of {label}"
+        );
+    }
+    // the session id is signed too, and so is capped
+    let mut long_session = hello_for(&world, "s_secret");
+    long_session.session_id = "s".repeat(IDENTITY_FIELD_MAX_BYTES + 1);
+    let long_session = sign_hello(long_session, SECRET_HEX, &nonce_of(901), now);
+    assert_eq!(answer_to(&ingress, long_session).await, wrong);
+    // so is the proof
+    let mut long_proof = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(902), now);
+    long_proof.identity_hmac_hex = "ab".repeat(IDENTITY_FIELD_MAX_BYTES);
+    assert_eq!(answer_to(&ingress, long_proof).await, wrong);
+    // an unsigned one, and the same for an id that is not a server (the cap does not depend on it)
+    let mut unsigned = hello_for(&world, "s_secret");
+    unsigned.identity_nonce_hex = huge.clone();
+    unsigned.identity_hmac_hex = "00".repeat(32);
+    unsigned.identity_timestamp = now;
+    let started = std::time::Instant::now();
+    assert_eq!(answer_to(&ingress, unsigned).await, wrong);
+    eprintln!(
+        "MEASURED: a refused hello with a 3 MiB nonce took {:?}",
+        started.elapsed()
+    );
+    let mut unknown = default_hello(Uuid::new_v4());
+    unknown.identity_nonce_hex = huge;
+    unknown.identity_hmac_hex = "00".repeat(32);
+    unknown.identity_timestamp = now;
+    assert_eq!(answer_to(&ingress, unknown).await, wrong);
+
+    // nothing of that reached the memory: only the one hello at the cap is in it
+    assert_eq!(ingress.hello_replay().local().len(), 1);
+    // and a legitimate hello (the agent's shapes) is still admitted
+    let legit = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(903), now);
+    assert_eq!(answer_to(&ingress, legit).await.0, ADMITTED);
 }
 
 #[tokio::test]
@@ -11351,7 +11898,7 @@ async fn a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_a
         sign_hello(
             default_hello(server),
             &reminted.identity_secret_hex,
-            NONCE,
+            &nonce_of(21),
             now(),
         ),
         AgentScript::Obliging,

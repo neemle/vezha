@@ -1790,6 +1790,149 @@ a piece of the string (`invalid connection string segment: <segment>`); it is de
 can fail only on a string that was never accepted (start-up), never on a reconnect (follow-up item:
 name the position of the segment, not its text).
 
+### Hello replay memory (VEZHA-159)
+
+The agent's hello proves its identity with `HMAC(secret, identity_v1|server|session|nonce|timestamp)`
+and the server accepts the timestamp within +-120 s of its clock. Before VEZHA-159 the nonce was
+never remembered: a captured hello was a valid credential for the whole window, after the agent's
+connection ended and on a second connection while the first was live. Now `resolve_admission`
+calls `ReplayGuard::admit(server, nonce, timestamp)` right after the proof VERIFIED
+(`HelloIdentity::Proven`; a server with no secret has no proof and remembers nothing), and a
+second hello with the same `(server id, nonce)` is refused with the answer of a wrong proof (the
+refusal of `resolve_admission`, whatever text it has at the time: a replay must not be
+distinguishable from a wrong proof).
+
+* The local cache (`src/nonce_cache.rs`, `NonceCache`): one `Mutex`, check and insert in one step, so
+  of two identical hellos at the same moment exactly one is admitted. An entry lives until
+  `timestamp + 120 s + 30 s` (not `arrival + 150 s`: a proof dated 100 s ahead is accepted for 220 s).
+  Bounds: 200 000 entries in all (MEASURED with a counting allocator, VEZHA-159 QA: 136 bytes an
+  entry over 1 000 servers, about 27 MB; 326 bytes an entry in the worst shape, one nonce for each of
+  200 000 servers, about 65 MB), 512 per server (an agent that reconnects every 5 s
+  holds about 30); the nonce is stored as a 16 byte digest whatever its length; entries are ordered
+  by expiry too, so a purge costs what it removes and an eviction O(log n) (only a server at its own
+  cap scans its own 512); expired entries are purged at every insert, a full cache drops the entry that
+  expires first and counts it (`evicted_live`, one log line per doubling): that nonce can be
+  replayed once more inside its own window, nothing else is weakened. Only VERIFIED proofs are
+  remembered: a flood of invalid hellos cannot fill it or burn a nonce before its owner uses it.
+  The clock is injected (`NonceCache::with_clock`), the window edges are unit tests with no sleeping.
+  The clock is the wall clock of the proof's window (`datetime::unix_now`): an entry is kept until an
+  ABSOLUTE second, so a clock stepped back neither frees an entry early nor makes it immortal; a clock
+  stepped forward and back again (a glitch of more than 150 s) forgets entries that a replay could
+  then use inside the window (not defended: it needs a wall-clock glitch and a held capture).
+  RESTART: the local memory is per process and empty after a restart, so a capture inside the window
+  is admitted once more by a restarted ingress unless Redis holds it (pinned by
+  `after_a_restart_only_the_redis_layer_still_refuses_the_capture`). The production stack gives
+  `MODE=ingress` a Redis (`REDIS_CONNECTION`), so there the shared layer is the one that covers
+  replicas and restarts, as long as Redis keeps its keys (a Redis that is flushed or restarted
+  without its data loses them: the same window).
+* The shared layer (same file, `ReplayGuard`): when the ingress has a Redis connection the pair is
+  also written with `SET vezha:hello-nonce:<server>:<digest> 1 NX EX <seconds left>`, bounded to
+  500 ms; a `nil` answer is a replay MADE ON ANOTHER REPLICA and is refused. It FAILS OPEN: an
+  error or a timeout admits the hello (the local cache still holds for this replica), counts
+  `redis_fail_open`, logs (one line per doubling) and pauses the Redis layer for 5 s, so a dead
+  Redis costs one bound, not one per hello. Without Redis (`redis_conn` is `None`) the protection
+  is per process: a capture replayed to a different replica of the ingress inside the window is
+  admitted once there.
+* What a legitimate agent does: `run_stream` (agent `grpc/stream.rs`) builds a new session id and
+  calls `sign_hello_identity`, which draws 16 random bytes, for EVERY attempt, and sends the hello
+  once per stream; the retry loop `run_agent_loop` calls `run_stream` again, so a reconnect after a
+  transport failure is a new hello with a new nonce, never the same one. A hello that was remembered
+  and then lost (the answer never arrived) is not retried as it was.
+* A captured hello of a LIVE connection cannot be used even once: the second connection is refused
+  and the first keeps its registration and its commands (`a_captured_hello_cannot_open_a_second_connection_while_the_first_is_live`).
+
+Tests: `nonce_cache_tests` (pure cache, every `cargo test`: replay at once and at the window edges,
+different nonce, same nonce on another server, the nonce compared as sent, the memory measured from
+the hello's timestamp, 100 000 distinct verified nonces held at the per-server cap, 300 000 over
+600 servers held at the global cap, 32 threads on one pair: one wins), and in the database tier
+`a_captured_hello_is_refused_after_the_first_connection_ended`,
+`a_captured_hello_cannot_open_a_second_connection_while_the_first_is_live`,
+`of_two_identical_hellos_at_the_same_moment_exactly_one_is_admitted`,
+`a_flood_of_hellos_with_an_invalid_proof_leaves_the_nonce_memory_empty`, the Redis layer
+(`a_replay_made_on_another_replica_is_refused_through_redis`,
+`a_redis_that_fails_or_hangs_does_not_stop_a_hello`), and the `handshake_identity_matrix` /
+`handshake_matrix` rows. QA (VEZHA-159) added: the cost of an insert at a full cache against a small
+one, the measured memory (counting allocator), a megabyte nonce kept as a digest (the cache itself; the ingress now caps the field, see the TL note below), clock steps, nonce
+texts that differ in case, whitespace or Unicode form, 100 rounds of 16 threads on one pair, the Redis
+key, the TTL (the seconds left, never 0), local-new/Redis-seen and local-seen/Redis-untouched, a Redis
+error and the pause (`nonce_cache_tests`); and in the database tier `a_replay_in_another_spelling_of_the_same_hello_is_still_refused`
+(upper-case HMAC, upper-case/simple/braced/URN server id),
+`of_four_identical_hellos_in_flight_exactly_one_is_admitted_in_a_hundred_rounds`,
+`after_a_restart_only_the_redis_layer_still_refuses_the_capture`,
+`a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_trace` (TL: replaced the QA test of a remembered megabyte nonce); in the agent
+`two_signings_of_the_same_inputs_have_different_nonces_and_proofs` (two real signings differ).
+
+#### Owner / protocol decision, NOT implemented here: the MAC does not cover the other fields
+
+The proof covers server id, session id, nonce and timestamp. `agent_public_ip` (which decides the
+geo check and the recorded `last_ip`), `agent_version`, `hostname`, `os`, `os_version`, `arch`,
+`proxy_*`, `local_ips` and `has_gui` are asserted by the client and not signed: whoever can alter a
+hello on its way can change them and the proof still verifies. With the replay memory a CAPTURED hello
+can no longer be used to carry other values (its nonce is spent), so what is left is an on-path
+attacker who holds the original back and sends an altered copy first. Closing it needs the agent and
+the proto, so it is an owner decision. Proposal (versioned MAC, v1 stays until the fleet moved):
+
+1. Proto: one new field in `Hello`, `uint32 identity_mac_version` (absent / 0 = v1, today's format).
+2. v2 input: `HMAC-SHA256(k2, "identity_v2" || lp(server_id) || lp(session_id) || lp(nonce_hex) ||
+   be64(timestamp) || lp(agent_version) || lp(hostname) || lp(os) || lp(os_version) || lp(arch) ||
+   u8(proxy_in_use) || lp(proxy_type) || lp(agent_public_ip) || u32(len(local_ips)) || lp(each ip) ||
+   u8(has_gui))`, `lp(x) = be32(len(x)) || x` (length-prefixed, so no two different field lists make
+   the same bytes), `k2 = HMAC-SHA256(identity_secret, "vezha-hello-mac-v2")` (a key of its own: the
+   v1 and v2 formats never share a key).
+3. Order: (a) the server learns v2 and accepts both, counting every v1 acceptance per server (log
+   and counter), (b) the agent release that sends v2, (c) when the counter shows no v1 from agents
+   that are still in use, the owner sets a minimum (`VEZHA_HELLO_MAC_MIN_VERSION=2`) and v1 is
+   refused. Downgrade protection meanwhile: once a server has been seen sending v2 (a column
+   `servers.identity_mac_version_seen`, written by a migration, never by hand) a v1 hello for it is
+   refused, so an attacker cannot strip the new field.
+4. The nonce memory stays and is the same for both versions (the key is the nonce).
+
+QA review of the proposal (VEZHA-159): the construction is sound (a key of its own, a tag, length
+prefixes, a count before the repeated field). What it still needs before it is built:
+
+* The order of step 3 is right and the ticket text ("agent update first") is wrong: an agent that
+  sends v2 to a server that does not know it is refused, so the server goes first. During the
+  server rollout a replica that is still old refuses a v2 hello: the agent must learn that the server
+  understands v2 (a `supported_mac_versions` in `Welcome`, kept per endpoint) and send v1 until it
+  has seen it, or fall back to v1 once after an identity refusal; the proposal has neither.
+* The sticky `identity_mac_version_seen` has no way back: an agent rolled back to an old binary, or
+  reinstalled from an old installer, is refused for ever. Say who resets it and how (an audited owner
+  action; no direct database edit is allowed). Write it once per server (compare before writing), not
+  per hello.
+* `VEZHA_HELLO_MAC_MIN_VERSION` is a per-process environment value: two replicas with different values
+  disagree; read it from one place and fail closed when it is unparsable.
+* Signing the public IP protects it in transit only. A compromised agent holds the secret and can
+  still sign any address, so the geo decision should rest on the peer address the ingress observed,
+  not on the field.
+* A field added to `Hello` later is unsigned again unless something fails: build the MAC input by
+  destructuring `grpc::Hello` without `..` (a new field does not compile until it is covered), and keep
+  one golden vector file that the agent (prost 0.14) and the backend (prost 0.13) both check, because
+  the two implement the format separately.
+* The v1 payload joins its fields with `|` and does not escape them (a session id containing `|`
+  could be re-split into another nonce with the same proof). The agent's session id is a UUID, so it
+  cannot be used against a real agent, and v2's length prefixes remove it; until then do not accept a
+  `|` in `session_id` or the nonce (a one line check, after VEZHA-176 has landed). TL decision:
+  recorded only, not added here (it changes which hellos a holder of the secret may send, and v2
+  removes it for good).
+
+TL review (VEZHA-159): the order of the checks of a hello on the merged tree is the identity proof
+(`verify_hello_identity`, one query, the same work for an unknown id) -> the replay memory
+(`ReplayGuard::admit`, only for `HelloIdentity::Proven`, refused with `identity_refusal()` and the log
+cause `Replayed`) -> the owner gate (VEZHA-163) -> the writes. The replay check is BEFORE the owner
+gate, so a replayed capture is told what a wrong proof is told and never learns "cluster disabled";
+an unproven hello never touches the memory. The 500 ms Redis step runs inside the hello deadline
+(VEZHA-170) and uses only the Redis connection (not the Postgres pool of VEZHA-251; the pooled
+connection the admission already holds is kept for at most that bound). One addition to QA's leftovers:
+the MAC runs over the session id and the nonce BEFORE the proof is verified, both strings of the peer
+(up to the 4 MiB message limit, 166 ms of HMAC in a debug build for each unauthenticated hello).
+`IDENTITY_FIELD_MAX_BYTES` (256 bytes; a real agent sends a 36 byte UUID, 32 hex characters of nonce
+and 64 of HMAC, so the margin is 4x to 8x) caps the session id, the nonce and the proof: a hello over
+it is refused without the MAC, with the uniform identity refusal (cause `FieldTooLong` in the log),
+for a known and for an unknown id alike, and never reaches the memory. A holder of the secret that
+sent a longer nonce (no agent does) is refused. Tests:
+`a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_trace` (database tier) and
+`the_cap_on_the_identity_fields_leaves_every_real_agent_far_below_it` (every `cargo test`).
+
 ### Agent text is stored bounded and clean (VEZHA-169)
 
 The text an agent sends about itself is client-supplied. What is stored: the join request's

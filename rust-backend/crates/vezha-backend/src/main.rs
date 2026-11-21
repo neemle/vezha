@@ -102,6 +102,9 @@ mod mail_stub;
 mod metrics;
 #[cfg(test)]
 mod nats_stub;
+mod nonce_cache;
+#[cfg(test)]
+mod nonce_cache_tests;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;

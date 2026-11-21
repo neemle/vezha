@@ -267,6 +267,52 @@ fn signed(server: Uuid, key: &[u8], ts: i64) -> grpc::Hello {
 
 const NOW: i64 = 1_800_000_000;
 
+/// VEZHA-159 TL: the cap on the fields the proof's MAC runs over. What a real agent sends (a UUID
+/// session id, 32 hex characters of nonce, 64 of HMAC) is far below it; a field over it makes the
+/// hello unprovable (refused with the one uniform answer) before any MAC is computed, for a known
+/// and for an unknown id alike (the check sits before `check_identity_proof` and does not look at
+/// `known`).
+#[test]
+fn the_cap_on_the_identity_fields_leaves_every_real_agent_far_below_it() {
+    let agent = signed(Uuid::new_v4(), KEY, NOW);
+    assert_eq!(agent.identity_nonce_hex.len(), 32);
+    assert_eq!(agent.identity_hmac_hex.len(), 64);
+    assert!(agent.session_id.len() <= 36, "{}", agent.session_id);
+    assert!(!identity_fields_too_long(&agent));
+    assert!(IDENTITY_FIELD_MAX_BYTES >= 4 * 64, "a wide margin");
+
+    type Field = fn(&mut grpc::Hello) -> &mut String;
+    let fields: [(&str, Field); 3] = [
+        ("session_id", |h| &mut h.session_id),
+        ("identity_nonce_hex", |h| &mut h.identity_nonce_hex),
+        ("identity_hmac_hex", |h| &mut h.identity_hmac_hex),
+    ];
+    for (name, field) in fields {
+        let mut hello = agent.clone();
+        *field(&mut hello) = "x".repeat(IDENTITY_FIELD_MAX_BYTES);
+        assert!(!identity_fields_too_long(&hello), "{name} at the cap");
+        *field(&mut hello) = "x".repeat(IDENTITY_FIELD_MAX_BYTES + 1);
+        assert!(identity_fields_too_long(&hello), "{name} over the cap");
+    }
+
+    // the order in the source: after the lookup of the key, before the MAC, not under `known`
+    let body = GRPC_MODES_SOURCE
+        .split("async fn verify_hello_identity(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("verify_hello_identity");
+    let cap = body
+        .find("identity_fields_too_long(hello)")
+        .expect("the cap");
+    let check = body.find("check_identity_proof(").expect("the check");
+    assert!(cap < check, "the cap comes before the MAC: {body}");
+    assert!(
+        body.contains("\n    if identity_fields_too_long(hello) {"),
+        "the cap is at the top level of the function, not inside a branch on whether the server \
+         exists"
+    );
+}
+
 /// Each way of not proving an identity has its own cause (for the log), in the order of the
 /// checks; a good proof passes. Nothing here is on the wire.
 #[test]
