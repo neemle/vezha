@@ -894,3 +894,501 @@ async fn a_stored_rule_with_a_legacy_value_is_not_blocked_by_an_update_that_leav
         "legacy comparator sent again",
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// QA of VEZHA-107: the order of the checks, partial writes, odd JSON, rows stored before the fix
+// ---------------------------------------------------------------------------------------------
+
+/// A request of `who` (`None`: no token at all) on one of the alert-rule routes.
+async fn send_as(
+    w: &World,
+    who: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> HttpResponse {
+    let mut request = TestRequest::new(method, path)
+        .client_ip(&next_client_ip())
+        .json_body(&body.to_string());
+    if let Some(token) = who {
+        request = request.bearer(token);
+    }
+    w.app.fetch(request).await
+}
+
+/// The body that is invalid in two ways at once (the comparator is the marker, the cooldown is
+/// 0): whoever sees the 400 must see only the first problem and no echo of the marker.
+fn invalid_body() -> Value {
+    body(|b| {
+        b.insert("comparator".into(), json!(MARKER));
+        b.insert("cooldownSeconds".into(), json!(0));
+    })
+}
+
+fn code_text(response: &HttpResponse) -> Option<String> {
+    response.json()["code"]
+        .as_str()
+        .map(str::to_ascii_uppercase)
+}
+
+fn is_validation_refusal(response: &HttpResponse) -> bool {
+    response.status == StatusCode::BAD_REQUEST
+        && code_text(response) == Some(format!("0X{BAD_COMPARATOR:08X}"))
+}
+
+/// POST: the caller is authenticated first, then the body is validated, then the cluster is
+/// looked up. A caller with no access to the cluster, and a cluster that does not exist, are
+/// told about the body, never about the cluster (so the 400 leaks nothing), and no rule is
+/// stored whatever the order.
+async fn create_checks_run_after_authentication_and_before_every_lookup(w: &World) {
+    let outsider = w
+        .app
+        .stub
+        .mint(&TokenSpec::user("outsider@validation.test"));
+    let base = format!("/api/clusters/{}/alert-rules", w.cluster);
+    let unknown_cluster = "/api/clusters/aaaaaaaa-1111-4000-8000-0000000000ff/alert-rules";
+    let before = w.rules().await.len();
+
+    let anonymous = send_as(w, None, "POST", &base, &invalid_body()).await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.text()
+    );
+    assert!(
+        !anonymous.text().contains("comparator must"),
+        "{}",
+        anonymous.text()
+    );
+
+    let stranger = send_as(w, Some(&outsider), "POST", &base, &invalid_body()).await;
+    assert!(
+        is_validation_refusal(&stranger),
+        "outsider, invalid: {}",
+        stranger.text()
+    );
+    assert!(
+        !stranger.text().contains("marker-7f3a"),
+        "{}",
+        stranger.text()
+    );
+    let stranger_valid = send_as(w, Some(&outsider), "POST", &base, &body(|_| {})).await;
+    assert_eq!(
+        stranger_valid.status,
+        StatusCode::FORBIDDEN,
+        "the same caller with a valid body: {}",
+        stranger_valid.text()
+    );
+
+    let nowhere = send_as(w, Some(&w.token), "POST", unknown_cluster, &invalid_body()).await;
+    assert!(
+        is_validation_refusal(&nowhere),
+        "unknown cluster, invalid: {}",
+        nowhere.text()
+    );
+    let nowhere_valid = send_as(w, Some(&w.token), "POST", unknown_cluster, &body(|_| {})).await;
+    assert_eq!(
+        nowhere_valid.status,
+        StatusCode::NOT_FOUND,
+        "unknown cluster, valid body: {}",
+        nowhere_valid.text()
+    );
+
+    // a cluster id that is no uuid is refused before the body is looked at
+    let garbled = send_as(
+        w,
+        Some(&w.token),
+        "POST",
+        "/api/clusters/not-a-uuid/alert-rules",
+        &invalid_body(),
+    )
+    .await;
+    assert_eq!(garbled.status, StatusCode::BAD_REQUEST);
+    assert_eq!(code_text(&garbled).as_deref(), Some("0X00FF0006"));
+    assert_eq!(w.rules().await.len(), before, "nothing was stored");
+}
+
+/// PUT: authenticated, then the rule must exist (404), then the caller must own it or be a
+/// platform admin (403), and only then is the body validated (400). So a caller who may not
+/// touch a rule is never told what is wrong with the body, and the 400 of a refused update leaves
+/// the stored rule as it was.
+async fn update_checks_run_after_authentication_existence_and_ownership(w: &World) {
+    let outsider = w
+        .app
+        .stub
+        .mint(&TokenSpec::user("outsider@validation.test"));
+    let padmin = w
+        .app
+        .stub
+        .mint(&TokenSpec::user("padmin@validation.test").admin());
+    let id = w.create_ok(&body(|_| {})).await;
+    let path = format!("/api/clusters/{}/alert-rules/{id}", w.cluster);
+    let before = w.rule(&id).await;
+
+    let anonymous = send_as(w, None, "PUT", &path, &invalid_body()).await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.text()
+    );
+
+    let missing = send_as(
+        w,
+        Some(&w.token),
+        "PUT",
+        &format!(
+            "/api/clusters/{}/alert-rules/aaaaaaaa-1111-4000-8000-0000000000ff",
+            w.cluster
+        ),
+        &invalid_body(),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
+
+    let garbled = send_as(
+        w,
+        Some(&w.token),
+        "PUT",
+        &format!("/api/clusters/{}/alert-rules/not-a-uuid", w.cluster),
+        &invalid_body(),
+    )
+    .await;
+    assert_eq!(garbled.status, StatusCode::BAD_REQUEST);
+    assert_eq!(code_text(&garbled).as_deref(), Some("0X00FF0006"));
+
+    let stranger = send_as(w, Some(&outsider), "PUT", &path, &invalid_body()).await;
+    assert_eq!(
+        stranger.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        stranger.text()
+    );
+    assert!(
+        !stranger.text().contains("comparator"),
+        "{}",
+        stranger.text()
+    );
+    assert!(
+        !stranger.text().contains("marker-7f3a"),
+        "{}",
+        stranger.text()
+    );
+
+    let admin = send_as(w, Some(&padmin), "PUT", &path, &invalid_body()).await;
+    assert!(
+        is_validation_refusal(&admin),
+        "platform admin, invalid: {}",
+        admin.text()
+    );
+    let owner = send_as(w, Some(&w.token), "PUT", &path, &invalid_body()).await;
+    assert!(
+        is_validation_refusal(&owner),
+        "owner, invalid: {}",
+        owner.text()
+    );
+    assert!(!owner.text().contains("marker-7f3a"), "{}", owner.text());
+
+    assert_eq!(
+        w.rule(&id).await,
+        before,
+        "no refused request changed the rule"
+    );
+}
+
+/// A refused update applies none of the fields that were valid next to the bad one.
+async fn a_refused_update_applies_none_of_its_other_fields(w: &World) {
+    let id = w
+        .create_ok(&body(|b| {
+            b.insert("critEnabled".into(), json!(false));
+            b.remove("critThreshold");
+        }))
+        .await;
+    let before = w.rule(&id).await;
+    let side_effects = |extra: Value| {
+        let mut request = json!({
+            "metricKey": "mem.used",
+            "dimensionFilterJson": "{}",
+            "warnThreshold": 55,
+            "channelsJson": "[]",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        request
+    };
+    let refused = [
+        (
+            "bad comparator",
+            side_effects(json!({"comparator": ">="})),
+            BAD_COMPARATOR,
+        ),
+        (
+            "bad cooldown",
+            side_effects(json!({"cooldownSeconds": 0})),
+            BAD_COOLDOWN,
+        ),
+        (
+            "crit switched on without a threshold",
+            side_effects(json!({"critEnabled": true})),
+            MISSING_THRESHOLD,
+        ),
+    ];
+    for (label, request, code) in refused {
+        let response = w.update(&id, &request).await;
+        refusal(&response, code, "", label);
+        assert_eq!(w.rule(&id).await, before, "{label}: the rule is as it was");
+    }
+    // the same fields without the bad one are applicable (so the check above is not vacuous)
+    let accepted = w
+        .update(&id, &side_effects(json!({"comparator": "Below"})))
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
+    let after = w.rule(&id).await;
+    assert_eq!(after["metricKey"], "mem.used");
+    assert_eq!(after["warnThreshold"], 55);
+    assert_eq!(after["comparator"], "Below");
+}
+
+/// Values of the wrong JSON type never reach the validator and never store anything; `null` on
+/// an update means "not sent".
+async fn odd_json_is_refused_without_a_write_and_null_means_not_sent(w: &World) {
+    let before = w.rules().await.len();
+    let odd: Vec<(&str, Value)> = vec![
+        (
+            "comparator is a number",
+            body(|b| {
+                b.insert("comparator".into(), json!(5));
+            }),
+        ),
+        (
+            "comparator is null",
+            body(|b| {
+                b.insert("comparator".into(), Value::Null);
+            }),
+        ),
+        (
+            "comparator is an array",
+            body(|b| {
+                b.insert("comparator".into(), json!(["Above"]));
+            }),
+        ),
+        (
+            "cooldown is a string",
+            body(|b| {
+                b.insert("cooldownSeconds".into(), json!("60"));
+            }),
+        ),
+        (
+            "cooldown is a float",
+            body(|b| {
+                b.insert("cooldownSeconds".into(), json!(60.5));
+            }),
+        ),
+        (
+            "cooldown is past i32",
+            body(|b| {
+                b.insert("cooldownSeconds".into(), json!(2_147_483_648_i64));
+            }),
+        ),
+        (
+            "threshold is a string",
+            body(|b| {
+                b.insert("warnThreshold".into(), json!("70"));
+            }),
+        ),
+        (
+            "threshold is a float",
+            body(|b| {
+                b.insert("warnThreshold".into(), json!(70.5));
+            }),
+        ),
+        (
+            "threshold is past i32",
+            body(|b| {
+                b.insert("critThreshold".into(), json!(2_147_483_648_i64));
+            }),
+        ),
+        (
+            "enabled flag is a string",
+            body(|b| {
+                b.insert("warnEnabled".into(), json!("true"));
+            }),
+        ),
+        (
+            "enabled flag is missing",
+            body(|b| {
+                b.remove("warnEnabled");
+            }),
+        ),
+    ];
+    for (label, request) in &odd {
+        let response = w.create(request).await;
+        assert!(
+            response.status.is_client_error() && response.status != StatusCode::UNAUTHORIZED,
+            "{label}: {} {}",
+            response.status,
+            response.text()
+        );
+    }
+    assert_eq!(w.rules().await.len(), before, "none of them stored a rule");
+
+    let id = w.create_ok(&body(|_| {})).await;
+    let stored = w.rule(&id).await;
+    for request in [
+        json!({"comparator": null, "cooldownSeconds": null}),
+        json!({"warnThreshold": null, "critThreshold": null, "warnEnabled": true}),
+    ] {
+        let response = w.update(&id, &request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{request}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(w.rule(&id).await, stored, "null is not a value");
+    for request in [
+        json!({"comparator": 5}),
+        json!({"cooldownSeconds": "60"}),
+        json!({"warnThreshold": 70.5}),
+        json!({"critEnabled": "true"}),
+    ] {
+        let response = w.update(&id, &request).await;
+        assert!(
+            response.status.is_client_error(),
+            "{request}: {}",
+            response.status
+        );
+    }
+    assert_eq!(
+        w.rule(&id).await,
+        stored,
+        "a refused update changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn in_memory_create_checks_run_after_authentication_and_before_every_lookup() {
+    create_checks_run_after_authentication_and_before_every_lookup(
+        &World::new(TestApp::in_memory().await).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn in_memory_update_checks_run_after_authentication_existence_and_ownership() {
+    update_checks_run_after_authentication_existence_and_ownership(
+        &World::new(TestApp::in_memory().await).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn in_memory_a_refused_update_applies_none_of_its_other_fields() {
+    a_refused_update_applies_none_of_its_other_fields(
+        &World::new(TestApp::in_memory().await).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn in_memory_odd_json_is_refused_without_a_write_and_null_means_not_sent() {
+    odd_json_is_refused_without_a_write_and_null_means_not_sent(
+        &World::new(TestApp::in_memory().await).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_create_checks_run_after_authentication_and_before_every_lookup() {
+    create_checks_run_after_authentication_and_before_every_lookup(&database_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_update_checks_run_after_authentication_existence_and_ownership() {
+    update_checks_run_after_authentication_existence_and_ownership(&database_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_a_refused_update_applies_none_of_its_other_fields() {
+    a_refused_update_applies_none_of_its_other_fields(&database_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_odd_json_is_refused_without_a_write_and_null_means_not_sent() {
+    odd_json_is_refused_without_a_write_and_null_means_not_sent(&database_world().await).await;
+}
+
+/// The database path of "rows stored before the fix keep working": the row is changed with SQL
+/// (as it was before the fix, or by hand) to a comparator the evaluator ignores, a cooldown of 0
+/// and a critical level that is off. An update that leaves those fields alone is not blocked by
+/// them; naming a bad field again, or switching an OFF level on without a threshold, is refused
+/// and writes nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_a_stored_legacy_rule_is_not_blocked_by_an_update_that_leaves_it_alone() {
+    let w = database_world().await;
+    let id = w.create_ok(&body(|_| {})).await;
+    let client = super::connect_postgres(w.app.db.as_ref().unwrap().url(), "validation-qa-probe")
+        .await
+        .expect("connect the probe");
+    client
+        .batch_execute(&format!(
+            "UPDATE alert_rules SET comparator = 'ABOVE', cooldown_seconds = 0, \
+             warn_threshold = 0, crit_enabled = FALSE WHERE id = '{id}'"
+        ))
+        .await
+        .expect("write the legacy row");
+    let legacy = w.rule(&id).await;
+    assert_eq!(legacy["comparator"], "ABOVE");
+    assert_eq!(legacy["cooldownSeconds"], 0);
+
+    let renamed = w
+        .update(&id, &json!({"metricKey": "mem.used", "warnEnabled": true}))
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    let after = w.rule(&id).await;
+    assert_eq!(after["metricKey"], "mem.used");
+    assert_eq!(
+        after["comparator"], "ABOVE",
+        "the stored comparator is left alone"
+    );
+    assert_eq!(
+        after["cooldownSeconds"], 0,
+        "the stored cooldown is left alone"
+    );
+
+    let again = w.update(&id, &json!({"comparator": "ABOVE"})).await;
+    refusal(
+        &again,
+        BAD_COMPARATOR,
+        "comparator",
+        "legacy comparator sent again",
+    );
+    let zero = w.update(&id, &json!({"cooldownSeconds": 0})).await;
+    refusal(
+        &zero,
+        BAD_COOLDOWN,
+        "cooldownSeconds",
+        "legacy cooldown sent again",
+    );
+    let enabling = w.update(&id, &json!({"critEnabled": true})).await;
+    refusal(
+        &enabling,
+        MISSING_THRESHOLD,
+        "critThreshold",
+        "a level switched on",
+    );
+    assert_eq!(w.rule(&id).await, after, "the refusals wrote nothing");
+
+    let fixed = w
+        .update(&id, &json!({"comparator": "Above", "cooldownSeconds": 300}))
+        .await;
+    assert_eq!(fixed.status, StatusCode::OK, "{}", fixed.text());
+}
