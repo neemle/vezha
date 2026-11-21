@@ -91,7 +91,10 @@ impl IngressNode {
 
     pub(crate) async fn connect_agent(&self, id: Uuid) -> Agent {
         let (tx, commands) = mpsc::channel(64);
-        let registration = self.hub.register(id, tx).await;
+        let registration = self
+            .hub
+            .register_relaying(id, tx, &Some(self.nats.clone()))
+            .await;
         tokio::spawn(run_nats_command_listener(
             Some(self.nats.clone()),
             self.hub.clone(),
@@ -100,6 +103,28 @@ impl IngressNode {
         ));
         Agent {
             id,
+            generation: registration.generation,
+            commands,
+        }
+    }
+
+    /// The stream of `agent` ends (VEZHA-240): the cleanup the stream task runs after its read loop.
+    pub(crate) async fn end_agent(&self, agent: &Agent) {
+        self.hub
+            .deregister_relaying(agent.id, agent.generation, &Some(self.nats.clone()))
+            .await;
+    }
+
+    /// The agent of `old` opens a NEWER stream (the same server id; the relay subscriptions of the
+    /// first stream keep serving the server, as production's `ensure_nats_relay` does).
+    pub(crate) async fn replace_agent(&self, old: &Agent) -> Agent {
+        let (tx, commands) = mpsc::channel(64);
+        let registration = self
+            .hub
+            .register_relaying(old.id, tx, &Some(self.nats.clone()))
+            .await;
+        Agent {
+            id: old.id,
             generation: registration.generation,
             commands,
         }

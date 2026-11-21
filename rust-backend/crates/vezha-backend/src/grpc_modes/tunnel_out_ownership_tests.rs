@@ -490,9 +490,12 @@ fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
         "the two NATS relay loops (terminal, other tunnels) are the only senders of a NATS payload to a socket"
     );
     for at in sites {
-        let before = &main[at.saturating_sub(700)..at];
+        // (VEZHA-240: the gate is `classify_tunnel_out`, which runs `admit_tunnel_out` and also
+        // recognises the `closed` message, so the payload is only sent on a `Payload` verdict)
+        let before = &main[at.saturating_sub(1200)..at];
         assert!(
-            before.contains("hub.admit_tunnel_out("),
+            before.contains("hub.classify_tunnel_out(")
+                && before.contains("TunnelOutVerdict::Payload => {}"),
             "a relay loop sends a NATS payload to the browser without asking the gate: {before}"
         );
     }
