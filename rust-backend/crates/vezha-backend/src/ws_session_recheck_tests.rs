@@ -983,7 +983,7 @@ async fn sessions_that_wait_on_the_same_stalled_connection_log_one_warning() {
 /// first tick could never do.
 #[tokio::test]
 async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_next() {
-    for kind in [Kind::Tunnel, Kind::Stream] {
+    for kind in [Kind::Tunnel, Kind::Stream, Kind::StreamWithCommandLines] {
         let fake = FaultyPostgres::never_answering_a_query().await;
         let (state, user, server) = state_on(&fake).await;
         let state = Arc::new(state);
@@ -1001,14 +1001,10 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
                 },
                 std::future::pending::<()>(),
             )),
-            Kind::Stream => tokio::spawn(session_watchdog(
+            Kind::Stream | Kind::StreamWithCommandLines => tokio::spawn(session_watchdog(
                 state.clone(),
                 user,
-                SessionRecheck::ServerAccess {
-                    server_id: server,
-                    auth,
-                    full_command_lines: None,
-                },
+                stream_recheck(kind, server, auth),
             )),
         };
         // let the watchdog create its interval before the clock moves
