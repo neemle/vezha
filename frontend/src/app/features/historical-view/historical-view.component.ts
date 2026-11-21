@@ -91,6 +91,12 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   readonly errorMessage = signal('');
   readonly fetching = signal(false);
   readonly noData = signal(false);
+  /**
+   * The stream ended without its `done` event after some data had been drawn (VEZHA-220: the
+   * server ends the stream, with no `done`, when this user's access to the server is withdrawn
+   * mid-history). The partial chart stays; this says it is not the whole history.
+   */
+  readonly incomplete = signal(false);
   readonly chartsReady = signal(false);
   readonly activeGroups = signal<ChartGroupDef[]>([]);
   readonly loadProgress = signal(0);
@@ -145,6 +151,7 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     this.closeEventSource();
     this.fetching.set(true);
     this.noData.set(false);
+    this.incomplete.set(false);
     this.chartsReady.set(false);
     this.loadProgress.set(0);
     this.destroyCharts();
@@ -214,6 +221,10 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
       this.fetching.set(false);
       if (this.accumulatedMetrics.length === 0) {
         this.errorMessage.set('Failed to load historical metrics.');
+      } else {
+        // The stream closed with no `done` after data had arrived: the chart is partial. The
+        // EventSource is closed above, so the browser does not reconnect and restart it.
+        this.incomplete.set(true);
       }
     };
   }

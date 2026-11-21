@@ -12841,7 +12841,29 @@ async fn stream_historical_metrics(
         },
     );
 
-    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
+    // VEZHA-220: the stream is authorised once, above, and used to run to the end of the history
+    // for a member removed (or blocked, deleted, demoted) meanwhile. The same watchdog as the
+    // live stream asks again every `WS_REAUTH_INTERVAL`. The watchdog is a future of the response
+    // body, polled beside the stream by `take_until` (not spawned: it goes with the body when the
+    // client leaves) and never per chunk, so a healthy long history is no slower. It uses the
+    // gate this route used at its start: the Admin gate `require_server_cluster_admin_db`, whose decision
+    // `SessionRecheck::RemoteControl` (`verify_server_admin_access_with`) repeats for every kind
+    // of caller (pinned by `db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree`).
+    // When a tick decides the access is gone the stream simply ENDS, as the live stream does: the
+    // chunk query in flight is dropped with it and no `done` event is sent, so a client can tell
+    // a cut history from a finished one. A tick that cannot get an answer keeps the stream. The
+    // ticks read the business pool; the chunks are read on the metrics pool, so a long history
+    // never holds the connection a tick needs (and a stalled tick condemns nothing it holds).
+    let user_id = auth.user_id;
+    let watchdog = session_watchdog(
+        state.clone(),
+        user_id,
+        SessionRecheck::RemoteControl {
+            server_id: server_uuid,
+            auth,
+        },
+    );
+    Ok(Sse::new(s.take_until(watchdog)).keep_alive(KeepAlive::default()))
 }
 
 // ─────────────────────────────────────────────────────────────────

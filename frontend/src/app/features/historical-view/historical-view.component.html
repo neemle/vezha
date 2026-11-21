@@ -43,6 +43,12 @@
         [message]="'historical.noDataHint' | translate" />
     }
 
+    @if (incomplete()) {
+      <div class="error-message incomplete-message" role="alert">
+        {{ 'historical.incomplete' | translate }}
+      </div>
+    }
+
     @if (chartsReady()) {
       <div class="charts-grid">
         @for (group of activeGroups(); track group.id) {
