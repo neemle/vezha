@@ -467,6 +467,118 @@ async fn one_peer_that_never_answers_stalls_every_later_notification() {
     assert_eq!(bot.calls_of("sendMessage").len(), 1);
 }
 
+/// VEZHA-239: what the worker logs when an alert mail cannot be delivered names the recipient's
+/// DOMAIN, the user and the error, and never the address (before: `to = %email`, the channel
+/// owner's verified mailbox). The failing path is the production `send_email` against the SMTP
+/// stub refusing the recipient; the line is read from the process-wide capture (VEZHA-165 tests)
+/// by a user id and a domain no other test uses. Needs no database.
+#[tokio::test]
+async fn a_failed_alert_mail_is_logged_by_domain_not_by_address() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let mail = SmtpStub::start().await;
+    mail.set_mode(MailMode::RefuseRecipient);
+    let domain = format!("alertlog-{}.example", Uuid::new_v4().simple());
+    let user = Uuid::new_v4();
+    dispatch_email(
+        &smtp_config(&mail),
+        &format!("SecretOwner.Name@{domain}"),
+        user,
+        "Alert: cpu.total Critical threshold",
+        "Server web-01: cpu.total avg=97.25, threshold=95",
+    )
+    .await;
+    assert!(mail.messages().is_empty(), "premise: the mail was refused");
+    let text = logs.text();
+    let ours: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(&user.to_string()))
+        .collect();
+    assert_eq!(ours.len(), 1, "one failure, one line: {ours:?}");
+    let line = ours[0];
+    assert!(line.contains("ERROR"), "{line}");
+    assert!(
+        line.contains("0x00060002"),
+        "the error code is kept: {line}"
+    );
+    assert!(
+        line.contains(&format!("recipient_domain={domain}")),
+        "the domain is kept: {line}"
+    );
+    assert!(line.contains("550"), "the error class is kept: {line}");
+    assert!(
+        text.lines()
+            .all(|l| !l.to_lowercase().contains("secretowner")),
+        "the address reached the log: {text}"
+    );
+}
+
+/// VEZHA-239 (QA): a relay that really QUOTES the recipient (three lines: the address as sent, in
+/// capitals, and without its `+tag` under another domain, the last with an escape sequence, a bell
+/// and a bidirectional override) is not echoed: neither the client message of `send_email` nor the
+/// worker's log line carries the local part, the text stays useful (status, the relay's reason)
+/// and no log-unsafe character survives. The dev's end-to-end test uses the stub's plain `550`,
+/// which quotes nothing; the scrub itself was only proven by a unit test.
+#[tokio::test]
+async fn a_refusal_that_quotes_the_address_is_scrubbed_in_the_log_and_the_client_message() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let mail = SmtpStub::start().await;
+    mail.set_mode(MailMode::RefuseRecipientQuoting);
+    let local = format!("quoter{}", Uuid::new_v4().simple());
+    let address = format!("{local}+Tag@Quoting.Example");
+    let config = smtp_config(&mail);
+
+    let refused = crate::send_email(&config, &address, "Alert", "body")
+        .await
+        .expect_err("the relay refuses the recipient");
+    assert_eq!(refused.code, 0x00FF000C);
+    let shown = refused.message.to_lowercase();
+    assert!(
+        shown.contains("550") && shown.contains("recipient address rejected"),
+        "the client still sees what happened: {shown}"
+    );
+    assert!(
+        shown.contains("<address redacted>") && shown.contains("user unknown"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains(&local),
+        "the client message names the address: {shown}"
+    );
+    assert!(!shown.contains("alias.example"), "{shown}");
+    assert!(
+        !refused.message.chars().any(|c| c.is_control()),
+        "no control character reaches the client: {:?}",
+        refused.message
+    );
+
+    let user = Uuid::new_v4();
+    dispatch_email(&config, &address, user, "Alert", "body").await;
+    let text = logs.text();
+    let ours: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(&user.to_string()))
+        .collect();
+    assert_eq!(ours.len(), 1, "one failure, one line: {ours:?}");
+    let line = ours[0];
+    assert!(line.contains("recipient_domain=quoting.example"), "{line}");
+    assert!(
+        line.contains("550") && line.contains("Recipient address rejected"),
+        "the relay's reason is kept: {line}"
+    );
+    assert!(
+        !line.to_lowercase().contains(&local),
+        "the address reached the log: {line}"
+    );
+    assert!(
+        text.lines().all(|l| !l.to_lowercase().contains(&local)),
+        "the address reached the log: {text}"
+    );
+    assert!(
+        !text.contains(['\u{1b}', '\u{7}', '\u{202e}']),
+        "a log-unsafe character reached the log: {text:?}"
+    );
+}
+
 // ---- the link flow --------------------------------------------------------
 
 async fn link_world() -> (TestDb, tokio_postgres::Client, Uuid) {

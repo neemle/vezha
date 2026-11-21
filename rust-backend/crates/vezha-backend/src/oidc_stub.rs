@@ -261,7 +261,7 @@ pub(crate) enum AdminMode {
     /// The admin token endpoint answers this status (a Keycloak that refuses
     /// the admin credentials, or fails).
     TokenStatus(u16),
-    /// The token endpoint works; PUT / DELETE on a user answer this status.
+    /// The token endpoint works; PUT / DELETE / GET on a user answer this status.
     UsersStatus(u16),
     /// The identity provider becomes unreachable right after it has served the
     /// request's authentication (userinfo and the first JWKS fetch): every
@@ -401,7 +401,7 @@ async fn serve_admin_token(
     }
 }
 
-/// (VEZHA-46) `PUT|DELETE /admin/realms/{realm}/users/{id}`.
+/// (VEZHA-46) `PUT|DELETE|GET /admin/realms/{realm}/users/{id}`.
 async fn serve_admin_user(
     State(state): State<Arc<StubState>>,
     method: axum::http::Method,
@@ -597,7 +597,10 @@ impl OidcStub {
             )
             .route(
                 "/admin/realms/{realm}/users/{id}",
-                axum::routing::put(serve_admin_user).delete(serve_admin_user),
+                // GET: the Keycloak reconciliation (`keycloak_user_exists`, VEZHA-239 QA)
+                axum::routing::put(serve_admin_user)
+                    .delete(serve_admin_user)
+                    .get(serve_admin_user),
             )
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

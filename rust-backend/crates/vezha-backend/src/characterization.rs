@@ -1317,6 +1317,9 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
             match mode {
                 MailMode::Accept => "accepts the message",
                 MailMode::RefuseRecipient => "refuses the recipient (550)",
+                MailMode::RefuseRecipientQuoting => {
+                    "refuses the recipient (550, three lines that quote the address)"
+                }
                 MailMode::RefuseMessage => "refuses the message after DATA (554)",
                 MailMode::RefuseLogin => "refuses the login (535)",
                 MailMode::Drop => "closes the connection without a greeting",
