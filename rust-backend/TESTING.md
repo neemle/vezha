@@ -669,6 +669,35 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   creates a rule through the API, plays telemetry into the real `alert_eval::run`
   (NATS and Redis stubs, metrics stand-in), reads the incident through the API,
   acknowledges it, and lets the evaluator resolve it.
+- **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
+  to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
+  evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
+  empty or whitespace-only value, a control character, more than 16 keys, a key over 128
+  bytes, a value over 1024 bytes or text over 4096 bytes (the check runs after the token and
+  before any lookup, so a caller without access to the cluster gets the same 400). The
+  evaluator selects NOTHING with a stored filter that does not parse (it used to select
+  everything) and logs `alert rule has a malformed dimension filter` once per rule id and
+  process, with the `rule_id` and never the filter or a label value; a rule fixed and then
+  broken again under the same id is not logged a second time until the process restarts. Rules
+  stored before the fix go quiet; the owner finds them with this read-only query (PostgreSQL
+  16 or later; it lists a rule whose filter is not a JSON object of strings, and also one
+  that holds a `\u0000` escape, which PostgreSQL cannot store as `jsonb` but the evaluator
+  reads):
+  ```sql
+  SELECT id, cluster_id, user_id, metric_key, dimension_filter_json
+  FROM alert_rules
+  WHERE dimension_filter_json IS NOT NULL
+    AND CASE
+          WHEN NOT pg_input_is_valid(dimension_filter_json, 'jsonb') THEN true
+          WHEN jsonb_typeof(dimension_filter_json::jsonb) <> 'object' THEN true
+          ELSE EXISTS (SELECT 1 FROM jsonb_each(dimension_filter_json::jsonb) AS e
+                       WHERE jsonb_typeof(e.value) <> 'string')
+        END;
+  ```
+  The tests that read the log use the process-wide capture of `enrolment_otp_tests`
+  (`capture_warnings`) and look only at the lines that name their own rule id: a capture
+  scoped to the thread (`set_default`) loses events when another test reaches the same
+  `warn!` at the same time and failed 5 runs in 12 (VEZHA-165).
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
