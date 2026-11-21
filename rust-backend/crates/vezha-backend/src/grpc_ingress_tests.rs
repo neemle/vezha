@@ -10425,7 +10425,7 @@ fn policy_line(world: &World, policy: &grpc::PolicyUpdate) -> String {
             ingest_mode: policy.ingest_mode,
             ignore_reasons: policy.ignore_reasons.clone(),
             effective_license: policy.effective_license,
-            license_expires_at: policy.license_expires_at.clone(),
+            license_expires_at: policy.license_expires_at,
             ..Default::default()
         },
     )
