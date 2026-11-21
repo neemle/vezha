@@ -4914,6 +4914,255 @@ fn the_mail_log_names_the_recipients_domain_only() {
     assert_eq!(log(&format!("a@{}", "d".repeat(400))).len(), 255);
 }
 
+/// VEZHA-239: the edges of the mail-log helper: a missing or empty domain is the stable `-` (never
+/// an empty field), an internationalised domain is kept as written (lower case), control characters
+/// cannot forge a second log line, and a very long local part never reaches the output.
+#[test]
+fn the_mail_log_recipient_helper_handles_malformed_and_unusual_addresses() {
+    let log = super::mail_log_recipient;
+    // nothing after the last `@`, or only blanks, is "no domain", like no `@` at all
+    assert_eq!(log("person@"), "-");
+    assert_eq!(log("person@  "), "-");
+    assert_eq!(log("<person@>"), "-");
+    assert_eq!(log("@"), "-");
+    assert_eq!(log("   "), "-");
+    // an IDN is not converted, only lower-cased
+    assert_eq!(log("person@Bücher.Example"), "bücher.example");
+    assert_eq!(log("person@例え.テスト"), "例え.テスト");
+    // several `@`: the last one splits, so nothing before it can leak
+    assert_eq!(log("a@b@c@vezha.test"), "vezha.test");
+    assert_eq!(log("\"a@b\"@vezha.test"), "vezha.test");
+    // control characters inside the domain are dropped: no line break, no escape sequence
+    assert_eq!(
+        log("person@vezha.test\nERROR forged"),
+        "vezha.testerror forged"
+    );
+    assert!(
+        !log("person@a\r\nb\u{1b}[31mc")
+            .chars()
+            .any(char::is_control)
+    );
+    // a very long local part is never part of the output
+    let long_local = "L".repeat(5000);
+    let out = log(&format!("{long_local}@vezha.test"));
+    assert_eq!(out, "vezha.test");
+    // a very long input without a domain is a plain `-`
+    assert_eq!(log(&long_local), "-");
+}
+
+/// VEZHA-239: an SMTP refusal that quotes the recipient ("550 <person@x> unknown") is scrubbed of
+/// the address before the platform logs it or returns it. Only the bare address is searched for
+/// (ASCII case ignored); a recipient with no address in it leaves the text alone.
+#[test]
+fn a_mail_error_text_is_scrubbed_of_the_recipient_address() {
+    let scrub = super::redact_mail_address;
+    assert_eq!(
+        scrub(
+            "permanent error (550): <Person@Vezha.Test> no such user",
+            "person@vezha.test"
+        ),
+        "permanent error (550): <<address redacted>> no such user"
+    );
+    // a `Name <address>` recipient is searched by its bare address, every occurrence
+    assert_eq!(
+        scrub(
+            "a person@vezha.test b person@vezha.test",
+            "Doe, Jane <person@vezha.test>"
+        ),
+        "a <address redacted> b <address redacted>"
+    );
+    // surrounding blanks of the stored address do not hide it
+    assert_eq!(
+        scrub("x person@vezha.test", " person@vezha.test\n"),
+        "x <address redacted>"
+    );
+    // non-ASCII text around and inside the address is kept whole (no split character)
+    assert_eq!(
+        scrub("ошибка: jörg@vezha.test — отказ", "jörg@vezha.test"),
+        "ошибка: <address redacted> — отказ"
+    );
+    // no address to look for: unchanged, never a panic
+    assert_eq!(
+        scrub("550 no such mailbox", "no address at all"),
+        "550 no such mailbox"
+    );
+    assert_eq!(scrub("550 no such mailbox", ""), "550 no such mailbox");
+    assert_eq!(scrub("", "person@vezha.test"), "");
+    // a text shorter than the address
+    assert_eq!(scrub("p@v", "person@vezha.test"), "p@v");
+}
+
+/// VEZHA-239 (QA): the shapes a relay quotes an address in. A relay's refusal is the words of a
+/// REMOTE mail server (it may quote the address in capitals, without the `+tag`, under another
+/// domain, twice, between quotes, with a full stop after it, on any line of a multi-line answer).
+/// A local part quoted ALONE (no `@` after it) is deliberately NOT searched for.
+#[test]
+fn the_scrub_covers_the_shapes_a_relay_quotes_an_address_in() {
+    let scrub = super::redact_mail_address;
+    let red = "<address redacted>";
+    let to = "Jane.Doe+news@Vezha.Test";
+    // angle brackets, bare, capitals, quoted, a full stop or a comma after it
+    assert_eq!(
+        scrub("550 <Jane.Doe+news@Vezha.Test> unknown", to),
+        format!("550 <{red}> unknown")
+    );
+    assert_eq!(
+        scrub("550 JANE.DOE+NEWS@VEZHA.TEST unknown", to),
+        format!("550 {red} unknown")
+    );
+    assert_eq!(
+        scrub("user \"jane.doe+news@vezha.test\" unknown", to),
+        format!("user \"{red}\" unknown")
+    );
+    assert_eq!(
+        scrub("unknown: jane.doe+news@vezha.test.", to),
+        format!("unknown: {red}.")
+    );
+    assert_eq!(
+        scrub("bad jane.doe+news@vezha.test, worse", to),
+        format!("bad {red}, worse")
+    );
+    // twice in one line, and on every line of a multi-line answer as lettre joins them
+    assert_eq!(
+        scrub(
+            "a jane.doe+news@vezha.test b <JANE.DOE+NEWS@VEZHA.TEST>",
+            to
+        ),
+        format!("a {red} b <{red}>")
+    );
+    assert_eq!(
+        scrub(
+            "5.1.1 <jane.doe+news@vezha.test>: rejected 5.1.1 retry jane.doe+news@vezha.test later",
+            to
+        ),
+        format!("5.1.1 <{red}>: rejected 5.1.1 retry {red} later")
+    );
+    // the relay dropped the +tag, or rewrote the domain, or both
+    assert_eq!(
+        scrub("550 jane.doe@vezha.test unknown", to),
+        format!("550 {red} unknown")
+    );
+    assert_eq!(
+        scrub("forwarded to Jane.Doe+news@mx.other.example, refused", to),
+        format!("forwarded to {red}, refused")
+    );
+    assert_eq!(
+        scrub("forwarded to jane.doe@mx.other.example.", to),
+        format!("forwarded to {red}.")
+    );
+    // an internationalised address in other capitals than it was stored in (Unicode case folding)
+    assert_eq!(
+        scrub("550 <JÖRG@BÜCHER.EXAMPLE>", "Jörg@Bücher.Example"),
+        format!("550 <{red}>")
+    );
+    // another person's address that merely ends in the local part is not ours
+    assert_eq!(
+        scrub("550 xjane.doe@other.example unknown", to),
+        "550 xjane.doe@other.example unknown"
+    );
+    // a short or numeric local part never mangles the text that makes the error useful
+    assert_eq!(
+        scrub(
+            "550 5.1.1 data@other.example rejected, a mailbox",
+            "a@vezha.test"
+        ),
+        "550 5.1.1 data@other.example rejected, a mailbox"
+    );
+    assert_eq!(
+        scrub("550 5.1.1 550@vezha.test unknown", "550@vezha.test"),
+        format!("550 5.1.1 {red} unknown")
+    );
+    // DOCUMENTED GAP (decision): the local part quoted alone, with no `@` after it, stays
+    assert_eq!(
+        scrub("550 no mailbox jane.doe here", to),
+        "550 no mailbox jane.doe here"
+    );
+    // an empty local part still scrubs the domain part it was stored with
+    assert_eq!(
+        scrub("x @vezha.test y", "@vezha.test"),
+        format!("x {red} y")
+    );
+}
+
+/// VEZHA-239 (QA): a text from a remote server may carry what forges or hides a log line: breaks,
+/// escape sequences, a bell, a Unicode line separator, a right-to-left override. They become blanks
+/// (the text is returned to the client and logged as one line), also when the recipient has no
+/// address to look for. The recipient's domain is cleaned the same way.
+#[test]
+fn log_unsafe_characters_are_dropped_from_the_mail_error_text_and_the_domain() {
+    let scrub = super::redact_mail_address;
+    assert_eq!(
+        scrub(
+            "a\r\nb\u{1b}[31mc\u{7}d\u{2028}e\u{202e}f\u{0}g\u{85}h",
+            "x@y.z"
+        ),
+        "a  b [31mc d e f g h"
+    );
+    assert_eq!(
+        scrub("a\nERROR forged line", "no address"),
+        "a ERROR forged line"
+    );
+    // the address is found first, so a control character cannot be used to split it from a match
+    assert_eq!(
+        scrub("550 jane@vezha.test\nERROR forged", "jane@vezha.test"),
+        "550 <address redacted> ERROR forged"
+    );
+    let log = super::mail_log_recipient;
+    assert_eq!(log("p@vezha.test\u{2028}ERROR"), "vezha.testerror");
+    assert_eq!(log("p@vezha\u{202e}.test\u{feff}\u{200b}"), "vezha.test");
+    assert_eq!(log("p@\u{1b}[2J\u{7}"), "[2j");
+    assert_eq!(log("p@\n"), "-");
+}
+
+/// VEZHA-239 (QA): neither helper panics, hangs or blows up on hostile sizes and shapes: a recipient
+/// of a million characters, a 100 000-byte relay answer (lettre's ceiling) against a near-matching
+/// address (the worst case of a plain search), lone surrogates' neighbours, an address of only
+/// `@`s, multi-byte characters at every boundary.
+#[test]
+fn the_mail_log_helpers_survive_hostile_sizes_and_shapes() {
+    let start = std::time::Instant::now();
+    let big = "ab".repeat(500_000);
+    assert_eq!(super::mail_log_recipient(&big), "-");
+    assert_eq!(
+        super::mail_log_recipient(&format!("{big}@{big}"))
+            .chars()
+            .count(),
+        255
+    );
+    assert_eq!(super::redact_mail_address("550 no", &big), "550 no");
+    // worst case of a naive search: every position matches a long prefix of the needle
+    let local = "a".repeat(60);
+    let address = format!("{local}b@{}.example", "a".repeat(200));
+    let text = "a".repeat(100_000);
+    let out = super::redact_mail_address(&text, &address);
+    assert_eq!(out, text);
+    let text = format!("{} {address} {}", "a".repeat(50_000), "a".repeat(50_000));
+    let out = super::redact_mail_address(&text, &address);
+    assert!(
+        out.contains("<address redacted>") && !out.contains('b'),
+        "{}",
+        out.len()
+    );
+    // only `@`s: the address is `@` itself, every `@` of the text goes
+    assert_eq!(super::redact_mail_address("a@@b@", "@@@"), "a@@b@");
+    assert_eq!(
+        super::redact_mail_address("a@b@c", "@"),
+        "a<address redacted>b<address redacted>c"
+    );
+    // multi-byte characters everywhere, including a `<`/`>` pair around nothing and a lone `<`
+    for to in ["<>", "<", ">", "<@>", "é@é", "<é@é>", "日本@日本>", "💥@💥"] {
+        for text in ["", "é", "日本@日本", "💥@💥💥", "<é@é>"] {
+            let _ = super::redact_mail_address(text, to);
+        }
+        let _ = super::mail_log_recipient(to);
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "the helpers took {:?}",
+        start.elapsed()
+    );
+}
+
 /// TL review: what the platform logs when a verification mail cannot be delivered names the
 /// recipient's domain, not the address (before: `error!(%to, ...)` wrote the third party's address
 /// into the log of every refused or failed mail; the success line shares the helper). Read from the

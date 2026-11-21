@@ -60,11 +60,7 @@ pub async fn run(
                         None
                     });
                     if let Some(email) = email {
-                        if let Err(e) =
-                            crate::send_email(config, &email, &req.subject, &req.body).await
-                        {
-                            error!(?e, to = %email, "[0x00060002] failed to send notification email");
-                        }
+                        dispatch_email(config, &email, req.user_id, &req.subject, &req.body).await;
                     } else {
                         warn!(user_id = %req.user_id, "no email address for notification");
                     }
@@ -94,6 +90,26 @@ pub async fn run(
     }
 
     info!("Notification dispatcher NATS subscription ended");
+}
+
+/// Sends one alert mail. A failure is logged (never retried) with the recipient's DOMAIN, the user
+/// and the error, never the address: it is the channel owner's verified mailbox, and the error text
+/// that `send_email` returns has already been scrubbed of it (VEZHA-201 / VEZHA-239).
+async fn dispatch_email(
+    config: &SmtpConfig,
+    email: &str,
+    user_id: Uuid,
+    subject: &str,
+    body: &str,
+) {
+    if let Err(e) = crate::send_email(config, email, subject, body).await {
+        error!(
+            ?e,
+            recipient_domain = %crate::mail_log_recipient(email),
+            %user_id,
+            "[0x00060002] failed to send notification email"
+        );
+    }
 }
 
 /// The Telegram Bot API origin. The host is fixed in production; a test build
