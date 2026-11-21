@@ -1359,3 +1359,4 @@ async fn when_the_peers_cannot_be_told_apart_the_peer_limit_is_skipped_and_the_c
 
 // Independent QA of the ticket: edge values, eviction, rolling update, oracles, floods.
 mod qa;
+mod qa_live;

@@ -371,6 +371,14 @@ pub(crate) struct EnrollmentClient {
 }
 
 impl EnrollmentClient {
+    /// A client of an Enrollment service that is already running at `addr` (the real binary of a
+    /// live run, VEZHA-230 QA).
+    pub(crate) async fn connect_to(addr: SocketAddr) -> EnrollmentClient {
+        EnrollmentClient {
+            channel: connect_channel(addr).await,
+        }
+    }
+
     async fn unary<Req, Resp>(
         &self,
         path: &'static str,
