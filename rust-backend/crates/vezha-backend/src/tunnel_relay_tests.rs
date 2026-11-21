@@ -59,7 +59,7 @@ struct Rig {
 /// The route: the terminal relay of `main.rs`, as `ws_terminal` runs it after its checks.
 async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| async move {
-        let audit = crate::TerminalAuditCtx {
+        let mut audit = crate::TerminalAuditCtx {
             pool: None,
             cluster_id: Uuid::nil(),
             user_id: Uuid::nil(),
@@ -68,8 +68,10 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             user_email: String::new(),
             cmd_buf: String::new(),
             in_escape: false,
+            writer: None,
         };
-        crate::run_terminal_session_with_audit(state.hub, None, state.server, socket, audit).await;
+        crate::run_terminal_session_with_audit(state.hub, None, state.server, socket, &mut audit)
+            .await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }

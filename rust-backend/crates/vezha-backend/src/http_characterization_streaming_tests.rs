@@ -147,7 +147,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_only_an_admin_can_read_it",
-        "SEVERITY HIGH (reduced by VEZHA-138 part A, the recording itself is OPEN). The terminal audit buffers every typed line and stores it as a `TerminalCommand` row (not in the `TerminalClose` row: that one holds only the user's email), including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line, is its own bug VEZHA-156, pinned by `tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`). Since VEZHA-138 part A the cluster audit log is read by Owner and Admin only (suite 2, `matrix_get_audit`, 403 0x00070005 for Manager and Viewer), so a Viewer or Manager can no longer read an Admin's typed passwords, but any Admin, the Owner and a platform admin still can, and the rows hold the secrets at rest. Not fixed: the backend cannot tell an unechoed line from a command, and every option (record no input, redact by comparing with the echoed output, agent-side ECHO flag) is an audit-policy decision for the owner. Proof: test (VEZHA-138)",
+        "SEVERITY HIGH (reduced by VEZHA-138 part A, the recording itself is OPEN). The terminal audit buffers every typed line and stores it as a `TerminalCommand` row (not in the `TerminalClose` row: that one holds only the user's email), including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line so that a command could hide behind a benign first line, was its own bug and is FIXED by VEZHA-156: one row per line, in order; proof `tunnel_terminal_audit_stores_one_row_per_line_of_a_pasted_block`). Since VEZHA-138 part A the cluster audit log is read by Owner and Admin only (suite 2, `matrix_get_audit`, 403 0x00070005 for Manager and Viewer), so a Viewer or Manager can no longer read an Admin's typed passwords, but any Admin, the Owner and a platform admin still can, and the rows hold the secrets at rest. Not fixed: the backend cannot tell an unechoed line from a command, and every option (record no input, redact by comparing with the echoed output, agent-side ECHO flag) is an audit-policy decision for the owner. Proof: test (VEZHA-138)",
     ),
     (
         "tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watchdog_tick / tunnel_watchdog_ends_all_three_tunnels_* / tunnel_watchdog_never_closes_a_session_that_is_still_authorised / sse_live_telemetry_ends_at_the_next_tick_* / sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_is_blocked / sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted",
@@ -1158,6 +1158,7 @@ use super::http_harness::next_client_ip;
 use super::socket_harness::{
     STEP, SseStream, WsClient, WsEvent, WsOutcome, http_request, sse_open, within, ws_connect,
 };
+use super::{TERMINAL_AUDIT_CUT_MARKER, TERMINAL_AUDIT_LINE_CAP};
 
 /// A database app with the fake agent of web-01 connected (see `Env::Agent`).
 async fn agent_app(script: AgentScript) -> (Built, TestDirs) {
@@ -3719,9 +3720,12 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
         &all_bytes(),
     );
     assert_eq!(expect_binary(&mut ws, "NATS output").await, all_bytes());
-    // the NATS path audits the terminal too: the open row, and the typed line
-    ws.send_binary(b"ls -l\r").await;
-    nats_publishes(&built, to_agent("terminal-data"), b"ls -l\r".to_vec()).await;
+    // the NATS path audits the terminal too: the open row, and the typed line. The 256-byte frame
+    // above ends in printable bytes with no terminator after them: that tail is a line still
+    // being typed (VEZHA-156: an unterminated tail stays pending, it is no longer flushed with
+    // the frame), so Ctrl+C drops it before the line this test looks for
+    ws.send_binary(b"\x03ls -l\r").await;
+    nats_publishes(&built, to_agent("terminal-data"), b"\x03ls -l\r".to_vec()).await;
     wait_for_count(
         &built,
         "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
@@ -6556,11 +6560,10 @@ async fn typed_commands(built: &Built) -> String {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste()
- {
+async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
-    let lines: [(&[u8], &str); 9] = [
+    let lines: [(&[u8], &str); 8] = [
         (&b"ab\x7fc\r"[..], "ac"),       // DEL erases the last character
         (&b"ab\x08c\r"[..], "ac"),       // so does BS
         (&b"secret\x03ok\r"[..], "ok"),  // Ctrl+C drops the line typed so far
@@ -6568,7 +6571,6 @@ async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_c
         (&b"\x1b[1;5Cpwd\r"[..], "pwd"), // a CSI sequence with parameters
         (&b"\x1bOPid\r"[..], "id"),      // an SS3 sequence (F1)
         (&b"a\tb\r"[..], "ab"),          // Tab (completion) is ignored
-        (&b"one\rtwo\r"[..], "onetwo"), // a pasted block is ONE line: Enter mid-chunk does not split
         (&b"\x1b[200~echo hi\x1b[201~\r"[..], "echo hi"), // bracketed paste markers are stripped
     ];
     let mut expected = Vec::new();
@@ -6595,6 +6597,441 @@ async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_c
     )
     .await;
     assert_eq!(typed_commands(&built).await, expected.join("|"));
+}
+
+/// VEZHA-156: a block pasted in ONE WebSocket frame is stored as one row per line the shell would
+/// run (CR, LF and CRLF all end a line), in order; the unterminated tail waits for the next frame;
+/// a CRLF cut between two frames is one terminator; empty lines store nothing; the edit rules of
+/// the parser (backspace, Ctrl+C, escape sequences) apply inside every line of the block.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_stores_one_row_per_line_of_a_pasted_block() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    // (frame, the rows the frame adds)
+    let frames: [(&[u8], &[&str]); 11] = [
+        (&b"ls\rrm -rf /tmp/x\r"[..], &["ls", "rm -rf /tmp/x"]), // the ticket's block, CR
+        (&b"a\nb\n"[..], &["a", "b"]),                           // LF
+        (&b"c\r\nd\r\n"[..], &["c", "d"]),                       // CRLF
+        (&b"e\rf\ng\r\nh\r"[..], &["e", "f", "g", "h"]),         // mixed
+        (&b"i\rj"[..], &["i"]),                                  // the tail "j" stays pending
+        (&b"k\r"[..], &["jk"]),                                  // ... and joins the next frame
+        (&b"\r\r\n\n   \rl\r\n\r\n"[..], &["l"]),                // empty lines store nothing
+        (&b"m\r"[..], &["m"]),                                   // a CRLF cut between two frames:
+        (&b"\nn\r"[..], &["n"]),                                 // one terminator, no extra row
+        (&b"ab\x7fc\rx\x03y\r\x1b[Az\r"[..], &["ac", "y", "z"]), // edits apply per line
+        (&b"\x1b[200~p\rq\r\x1b[201~"[..], &["p", "q"]),         // bracketed paste markers
+    ];
+    let mut expected: Vec<&str> = Vec::new();
+    for (frame, rows) in frames {
+        ws.send_binary(frame).await;
+        expected.extend_from_slice(rows);
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+            &expected.len().to_string(),
+        )
+        .await;
+    }
+    assert_eq!(typed_commands(&built).await, expected.join("|"));
+}
+
+/// VEZHA-156 QA: what a reader of the audit log (`GET /api/clusters/{id}/audit`, what the audit
+/// view of the frontend lists) sees of a pasted block: one `TerminalCommand` row per line, each
+/// with the SAME shape as before (`resourceType` Server, metadata `{command, user_email}`, no new
+/// field), newest first like every row, so a prefix search (`^rm`) finds the second line, which
+/// the merged row `lsrm -rf /tmp/x` hid.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_the_audit_api_lists_one_row_per_pasted_line_in_the_known_shape() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    ws.send_binary(b"ls\rrm -rf /tmp/x\r").await;
+    ws.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    let response = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/audit",
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let body = response.json();
+    let items = body["items"].as_array().expect("items");
+    // (the fixture has audit rows of its own: only the terminal ones are looked at)
+    let actions: Vec<&str> = items
+        .iter()
+        .map(|i| i["action"].as_str().unwrap())
+        .filter(|a| a.starts_with("Terminal"))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "TerminalClose",
+            "TerminalCommand",
+            "TerminalCommand",
+            "TerminalOpen"
+        ]
+    );
+    let commands: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|i| i["action"] == "TerminalCommand")
+        .collect();
+    assert_eq!(commands[0]["metadata"]["command"], "rm -rf /tmp/x");
+    assert_eq!(commands[1]["metadata"]["command"], "ls");
+    for row in &commands {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "action",
+                "actorId",
+                "actorType",
+                "createdAt",
+                "id",
+                "ip",
+                "metadata",
+                "resourceId",
+                "resourceType"
+            ]
+        );
+        assert_eq!(row["resourceType"], "Server");
+        let mut meta: Vec<&str> = row["metadata"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        meta.sort_unstable();
+        assert_eq!(meta, ["command", "user_email"]);
+    }
+    // a prefix search, as the audit view's reader would run it, finds the hidden line
+    let by_prefix = commands
+        .iter()
+        .filter(|r| r["metadata"]["command"].as_str().unwrap().starts_with("rm"))
+        .count();
+    assert_eq!(by_prefix, 1);
+}
+
+/// The TerminalCommand rows, oldest first, as a list (the separator is a control byte the
+/// parser can never store).
+async fn typed_rows(built: &Built) -> Vec<String> {
+    let joined = scalar(
+        built,
+        "SELECT COALESCE(string_agg(metadata->>'command', chr(1) ORDER BY created_at), '') FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await;
+    if joined.is_empty() {
+        Vec::new()
+    } else {
+        joined.split('\u{1}').map(str::to_string).collect()
+    }
+}
+
+/// The bound for a test that writes hundreds of rows one insert at a time (the rows of a session
+/// are written in order by one task: that is the price of the order).
+const BULK: Duration = Duration::from_secs(120);
+
+/// [`wait_for_count`] with a longer bound.
+async fn wait_for_count_within(built: &Built, sql: &str, expected: &str, limit: Duration) {
+    within(&format!("`{sql}` to return {expected}"), limit, async {
+        loop {
+            if scalar(built, sql).await == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+}
+
+/// Sends one frame and waits until the rows are `expected` long (a frame that adds no row is
+/// followed by a barrier line, see the callers: the writer is ordered, so a row that is not
+/// there when the barrier is there never comes).
+async fn send_and_wait(ws: &mut WsClient, built: &Built, frame: &[u8], expected: usize) {
+    ws.send_binary(frame).await;
+    wait_for_count(
+        built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        &expected.to_string(),
+    )
+    .await;
+}
+
+/// VEZHA-156 QA: a line over the hard cap (memory safety, 8 KiB) is cut into rows of at most the
+/// cap, each but the last one marked, the pending tail of a frame without a newline never grows
+/// past the cap, and no typed byte is lost.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_cuts_a_line_over_the_cap_and_keeps_every_byte() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let cap = TERMINAL_AUDIT_LINE_CAP;
+    let marker = TERMINAL_AUDIT_CUT_MARKER;
+    // 20000 bytes in ONE frame, then the same line in 3 frames, around two normal lines
+    let long = "x".repeat(20_000);
+    let mut frame = b"before\r".to_vec();
+    frame.extend_from_slice(long.as_bytes());
+    frame.extend_from_slice(b"\rafter\r");
+    send_and_wait(&mut ws, &built, &frame, 5).await;
+    let mut expected: Vec<String> = vec!["before".into()];
+    expected.push(format!("{}{marker}", &long[..cap]));
+    expected.push(format!("{}{marker}", &long[cap..2 * cap]));
+    expected.push(long[2 * cap..].to_string());
+    expected.push("after".into());
+    assert_eq!(typed_rows(&built).await, expected);
+    for chunk in [&long[..7000], &long[7000..14_000], &long[14_000..]] {
+        ws.send_binary(chunk.as_bytes()).await;
+    }
+    ws.send_binary(b"\r").await;
+    expected.push(format!("{}{marker}", &long[..cap]));
+    expected.push(format!("{}{marker}", &long[cap..2 * cap]));
+    expected.push(long[2 * cap..].to_string());
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        &expected.len().to_string(),
+    )
+    .await;
+    assert_eq!(typed_rows(&built).await, expected);
+    // a paste of 1 MB without any newline: 1_000_000 / 8192 = 122 cut rows (the buffer is cut, not
+    // grown), the 576-byte tail is dropped by Ctrl+C
+    let before = expected.len();
+    ws.send_binary(&vec![b'z'; 1_000_000]).await;
+    ws.send_binary(b"\x03done\r").await;
+    let rows = 1_000_000 / cap;
+    wait_for_count_within(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        &(before + rows + 1).to_string(),
+        BULK,
+    )
+    .await;
+    let all = typed_rows(&built).await;
+    assert_eq!(all.len(), before + rows + 1);
+    assert!(
+        all[before..before + rows]
+            .iter()
+            .all(|r| r.len() == cap + marker.len())
+    );
+    assert_eq!(all[before + rows], "done");
+}
+
+/// VEZHA-156 QA: a bare ESC followed by CR or LF (Alt+Enter) ends the escape AND the line; the
+/// frame-level has_enter of the old code flushed the line, the first VEZHA-156 version swallowed
+/// the Enter.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_esc_then_enter_ends_the_line() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let frames: [(&[u8], &[&str]); 6] = [
+        (&b"ls\x1b\r"[..], &["ls"]),                        // Alt+Enter
+        (&b"id\x1b\n"[..], &["id"]),                        // ESC LF
+        (&b"a\x1b[1;\rb\r"[..], &["a", "b"]),               // an unfinished CSI cut by Enter
+        (&b"x\x1b"[..], &[]),                               // ESC at the end of a frame ...
+        (&b"\rpwd\r"[..], &["x", "pwd"]),                   // ... the Enter of the next one
+        (&b"ls\x1b[A\rpwd\x1b[1;5C\r"[..], &["ls", "pwd"]), // finished sequences: as before
+    ];
+    let mut expected: Vec<&str> = Vec::new();
+    for (frame, rows) in frames {
+        expected.extend_from_slice(rows);
+        send_and_wait(&mut ws, &built, frame, expected.len()).await;
+    }
+    assert_eq!(typed_commands(&built).await, expected.join("|"));
+}
+
+/// VEZHA-156 QA: the rows of ONE session keep the typing order across frames (300 rapid frames,
+/// no waiting between them) and across a 1000-line paste, and every row is written before the
+/// TerminalClose row of the session.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_rows_keep_typing_order_across_frames_and_precede_the_close_row() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let started = Instant::now();
+    let mut expected: Vec<String> = Vec::new();
+    for i in 0..300 {
+        ws.send_binary(format!("cmd{i:04}\r").as_bytes()).await;
+        expected.push(format!("cmd{i:04}"));
+    }
+    // a 1000-line paste in one frame, LF this time
+    let mut block = Vec::new();
+    for i in 0..1000 {
+        block.extend_from_slice(format!("paste{i:04}\n").as_bytes());
+        expected.push(format!("paste{i:04}"));
+    }
+    ws.send_binary(&block).await;
+    // and 100 more rapid frames, each carrying two lines
+    for i in 0..100 {
+        ws.send_binary(format!("p{i:03}a\r\np{i:03}b\r").as_bytes())
+            .await;
+        expected.push(format!("p{i:03}a"));
+        expected.push(format!("p{i:03}b"));
+    }
+    ws.send_close(1000, "bye").await;
+    wait_for_count_within(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+        BULK,
+    )
+    .await;
+    eprintln!(
+        "QA VEZHA-156: {} rows written in order, the close row after {:?}",
+        expected.len(),
+        started.elapsed()
+    );
+    wait_for_count_within(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        &expected.len().to_string(),
+        BULK,
+    )
+    .await;
+    // the typing order, across frames
+    assert_eq!(typed_rows(&built).await, expected);
+    // and the close row is the last row of the session: every command row is older than it
+    // (the relay waits for the writer of the session before the close row is written)
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log c WHERE c.action = 'TerminalCommand' AND c.created_at > (SELECT created_at FROM audit_log WHERE action = 'TerminalClose')"
+        )
+        .await,
+        "0",
+        "no command row is newer than the close row"
+    );
+}
+
+/// VEZHA-156 QA: what a disconnect does with the line being typed (it is never flushed: the
+/// shell never ran it, the old code flushed on Enter only), and the rows of a block that is cut
+/// by the disconnect: the complete lines are there, the unterminated tail is not.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_a_disconnect_keeps_the_complete_lines_and_drops_the_tail() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    ws.send_binary(b"ls\rrm -rf /tmp/x\rwhoam").await;
+    ws.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    assert_eq!(typed_rows(&built).await, ["ls", "rm -rf /tmp/x"]);
+}
+
+/// VEZHA-156 QA, black box over the WebSocket: terminators in every spelling, a bracketed paste,
+/// non-ASCII text (a UTF-8 character cut between two frames: the parser keeps printable ASCII
+/// only, as before), every byte value once. A barrier line ends every scenario, so a row that
+/// is not there when the barrier is there never comes.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_black_box_spellings_garbage_and_utf8() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let barrier = "@@";
+    // every byte value once and a CR: Ctrl+C (3) clears, BS (8) erases, LF/CR end empty lines,
+    // ESC (0x1b) takes the Ctrl byte 0x1c as an aborted sequence, 0x20..0x7e is one run (the
+    // leading space is trimmed), DEL (0x7f) erases the `~`, 0x80..0xff are dropped
+    let mut all: Vec<u8> = (0..=255u8).collect();
+    all.push(b'\r');
+    let printable: String = (0x21u8..0x7e).map(|b| b as char).collect();
+    let scenarios: Vec<(Vec<Vec<u8>>, Vec<String>)> = vec![
+        (
+            vec![b"a\rb\nc\r\nd\n\re\r".to_vec()],
+            ["a", "b", "c", "d", "e"].map(String::from).to_vec(),
+        ),
+        (
+            vec![b"\x1b[200~one\ntwo\r\nthree\x1b[201~\r".to_vec()],
+            ["one", "two", "three"].map(String::from).to_vec(),
+        ),
+        (
+            vec!["caf\u{e9}\r".as_bytes().to_vec()],
+            vec!["caf".to_string()],
+        ),
+        (
+            vec![b"x\xd0".to_vec(), b"\xaf\r".to_vec()],
+            vec!["x".to_string()],
+        ),
+        (
+            vec![b"\x00\x01\x02\x04\x05\x06\x07\x0b\x0c\x0e\x0f\r\x10\x11\x1a\x1c\x1d\x1f\x80\xff\r\t \r".to_vec()],
+            Vec::new(),
+        ),
+        (vec![all], vec![printable]),
+    ];
+    let mut expected: Vec<String> = Vec::new();
+    for (frames, rows) in &scenarios {
+        for frame in frames {
+            ws.send_binary(frame).await;
+        }
+        expected.extend(rows.iter().cloned());
+        expected.push(barrier.to_string());
+        send_and_wait(
+            &mut ws,
+            &built,
+            format!("{barrier}\r").as_bytes(),
+            expected.len(),
+        )
+        .await;
+    }
+    assert_eq!(typed_rows(&built).await, expected);
+}
+
+/// VEZHA-156 QA: the NATS-tunnelled terminal path audits a pasted block, an ESC Enter and a cut
+/// line the same way as the local path.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_the_nats_path_splits_a_pasted_block_like_the_local_path() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let (mut ws, _session, _start) =
+        open_nats_tunnel(&built, TERMINAL_PATH, "start-terminal").await;
+    let long = "y".repeat(TERMINAL_AUDIT_LINE_CAP + 5);
+    let mut expected: Vec<String> = vec!["ls".into(), "rm -rf /tmp/x".into()];
+    ws.send_binary(b"ls\rrm -rf /tmp/x\r").await;
+    for (frame, rows) in [
+        (&b"a\nb\r\nc\r"[..], vec!["a", "b", "c"]),
+        (&b"alt\x1b\rnext\r"[..], vec!["alt", "next"]),
+    ] {
+        ws.send_binary(frame).await;
+        expected.extend(rows.into_iter().map(String::from));
+    }
+    ws.send_binary(format!("{long}\r").as_bytes()).await;
+    expected.push(format!(
+        "{}{TERMINAL_AUDIT_CUT_MARKER}",
+        &long[..TERMINAL_AUDIT_LINE_CAP]
+    ));
+    expected.push("y".repeat(5));
+    ws.send_binary(b"tail-typed-without-enter").await;
+    ws.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    assert_eq!(typed_rows(&built).await, expected);
 }
 
 #[tokio::test]
