@@ -138,6 +138,91 @@ describe('AlertRuleListComponent', () => {
     expect(alertRuleServiceSpy['create']).not.toHaveBeenCalled();
   });
 
+  describe('the checks the API makes (VEZHA-107)', () => {
+    const validForm = () => ({
+      clusterId: 'cluster-1',
+      metricKey: 'cpu.total_pct',
+      dimensionFilterJson: '',
+      comparator: 'Above',
+      warnEnabled: true,
+      warnThreshold: 80 as number | null,
+      critEnabled: false,
+      critThreshold: null as number | null,
+      cooldownSeconds: 300 as number | null,
+      groupId: '',
+      targetUserId: '',
+      channelIds: [] as string[],
+    });
+
+    it('does not send a rule whose enabled level has no threshold, and says why', () => {
+      const cases: Array<[string, Partial<ReturnType<typeof validForm>>, string]> = [
+        ['warning', { warnThreshold: null }, 'warning threshold'],
+        ['critical', { critEnabled: true, critThreshold: null }, 'critical threshold'],
+      ];
+      for (const [label, edit, text] of cases) {
+        messageSpy['error'].mockClear();
+        component.formState = { ...validForm(), ...edit };
+        component.onCreate();
+        expect(alertRuleServiceSpy['create'], label).not.toHaveBeenCalled();
+        expect(messageSpy['error'], label).toHaveBeenCalledWith(expect.stringContaining(text));
+        expect(component.submitting(), label).toBe(false);
+      }
+    });
+
+    it('sends a zero threshold: zero is a threshold', () => {
+      alertRuleServiceSpy['create'].mockReturnValue(of(mockRules[0]));
+      component.formState = { ...validForm(), warnThreshold: 0, critEnabled: true, critThreshold: 0 };
+      component.onCreate();
+      expect(alertRuleServiceSpy['create']).toHaveBeenCalledWith(
+        'cluster-1',
+        expect.objectContaining({ warnThreshold: 0, critThreshold: 0 }),
+      );
+    });
+
+    it('does not send a level that is off without a threshold', () => {
+      alertRuleServiceSpy['create'].mockReturnValue(of(mockRules[0]));
+      component.formState = { ...validForm(), warnEnabled: false, warnThreshold: null };
+      component.onCreate();
+      expect(alertRuleServiceSpy['create']).toHaveBeenCalled();
+      expect(messageSpy['error']).not.toHaveBeenCalled();
+    });
+
+    it('does not send a cooldown outside 1 to 86400 seconds or a fractional one', () => {
+      for (const cooldown of [0, -1, 86401, 60.5]) {
+        messageSpy['error'].mockClear();
+        component.formState = { ...validForm(), cooldownSeconds: cooldown };
+        component.onCreate();
+        expect(alertRuleServiceSpy['create'], String(cooldown)).not.toHaveBeenCalled();
+        expect(messageSpy['error'], String(cooldown)).toHaveBeenCalledWith(
+          expect.stringContaining('between 1 and 86400'),
+        );
+      }
+    });
+
+    it('sends the bounds of the cooldown and leaves an empty cooldown to the API', () => {
+      alertRuleServiceSpy['create'].mockReturnValue(of(mockRules[0]));
+      for (const cooldown of [1, 86400, null]) {
+        component.formState = { ...validForm(), cooldownSeconds: cooldown };
+        component.onCreate();
+      }
+      expect(alertRuleServiceSpy['create']).toHaveBeenCalledTimes(3);
+      expect(messageSpy['error']).not.toHaveBeenCalled();
+    });
+
+    it('checks an edit the same way and sends nothing', () => {
+      component.onEdit(mockRules[0]);
+      component.formState = { ...component.formState, critEnabled: true, critThreshold: null };
+      component.onUpdate();
+      expect(alertRuleServiceSpy['update']).not.toHaveBeenCalled();
+      expect(messageSpy['error']).toHaveBeenCalledWith(expect.stringContaining('critical threshold'));
+      messageSpy['error'].mockClear();
+      component.formState = { ...component.formState, critThreshold: 95, cooldownSeconds: 0 };
+      component.onUpdate();
+      expect(alertRuleServiceSpy['update']).not.toHaveBeenCalled();
+      expect(messageSpy['error']).toHaveBeenCalledWith(expect.stringContaining('between 1 and 86400'));
+    });
+  });
+
   it('should create rule and reload on success', () => {
     alertRuleServiceSpy['create'].mockReturnValue(of(mockRules[0]));
     component.formState = {

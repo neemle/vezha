@@ -152,8 +152,9 @@ fn only_four_spellings_of_the_comparator_mean_anything() {
             "{spelling}"
         );
     }
-    // PINNED: the API stores any comparator text; every other spelling (the
-    // fixture's own '>' included) silently never fires.
+    // PINNED: every other spelling (the fixture's own '>' included) silently never
+    // fires. Since VEZHA-107 the API refuses them on create and update, but rows stored
+    // before that (and rows written by hand) can still hold one.
     for spelling in [
         "ABOVE", "BELOW", ">", ">=", "<", "gt", "", " Above", "Above ",
     ] {
@@ -170,6 +171,50 @@ fn only_four_spellings_of_the_comparator_mean_anything() {
             None,
             "{spelling:?}"
         );
+    }
+}
+
+/// VEZHA-107: the API validators and the evaluator read ONE list. Every spelling in it fires in
+/// the direction it names and `Comparator::parse` agrees; nothing outside it does either.
+#[test]
+fn the_comparator_constants_are_what_the_evaluator_fires_on() {
+    for spelling in ABOVE_SPELLINGS {
+        assert_eq!(
+            Comparator::parse(spelling),
+            Some(Comparator::Above),
+            "{spelling}"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 10.0),
+            Some(Severity::Warn),
+            "{spelling}: at the threshold"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 9.0),
+            None,
+            "{spelling}: below the threshold"
+        );
+    }
+    for spelling in BELOW_SPELLINGS {
+        assert_eq!(
+            Comparator::parse(spelling),
+            Some(Comparator::Below),
+            "{spelling}"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 10.0),
+            Some(Severity::Warn),
+            "{spelling}: at the threshold"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 11.0),
+            None,
+            "{spelling}: above the threshold"
+        );
+    }
+    assert_eq!(Comparator::spellings(), "Above, above, Below, below");
+    for other in ["ABOVE", "Below ", ">", "", "gt"] {
+        assert_eq!(Comparator::parse(other), None, "{other:?}");
     }
 }
 

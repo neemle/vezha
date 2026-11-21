@@ -306,17 +306,17 @@
       },
       "CreateAlertRuleRequest": {
         "type": "object",
-        "required": ["clusterId", "metricKey", "comparator", "warnEnabled", "warnThreshold", "critEnabled", "critThreshold"],
+        "required": ["clusterId", "metricKey", "comparator", "warnEnabled", "critEnabled"],
         "properties": {
           "clusterId": {"type": "string", "format": "uuid"},
           "metricKey": {"type": "string"},
           "dimensionFilterJson": {"type": "string", "nullable": true},
-          "comparator": {"type": "string", "enum": ["<", "<=", "=", "!=", ">=", ">"]},
+          "comparator": {"type": "string", "enum": ["Above", "above", "Below", "below"]},
           "warnEnabled": {"type": "boolean"},
-          "warnThreshold": {"type": "integer"},
+          "warnThreshold": {"type": "integer", "description": "Required when warnEnabled is true; 0 is a threshold. A disabled level stores 0"},
           "critEnabled": {"type": "boolean"},
-          "critThreshold": {"type": "integer"},
-          "cooldownSeconds": {"type": "integer", "nullable": true, "default": 300},
+          "critThreshold": {"type": "integer", "description": "Required when critEnabled is true; 0 is a threshold. A disabled level stores 0"},
+          "cooldownSeconds": {"type": "integer", "nullable": true, "default": 300, "minimum": 1, "maximum": 86400},
           "channelsJson": {"type": "string", "nullable": true},
           "targetUserId": {"type": "string", "format": "uuid", "nullable": true},
           "groupId": {"type": "string", "format": "uuid", "nullable": true}
@@ -944,7 +944,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleRequest"}}}},
         "responses": {
           "201": {"description": "Alert rule created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
-          "400": {"description": "Invalid dimensionFilterJson (not a JSON object of string keys to string values, or an empty or repeated key, an empty value, a control character, or over the size limits): code 0x0005001F", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); warnEnabled or critEnabled is true without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -956,7 +956,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleRequest"}}}},
         "responses": {
           "200": {"description": "Updated alert rule", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
-          "400": {"description": "Invalid dimensionFilterJson (not a JSON object of string keys to string values, or an empty or repeated key, an empty value, a control character, or over the size limits): code 0x0005001F", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); a level that is switched on (warnEnabled or critEnabled true while it was off) comes without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold). Nothing of a refused request is applied", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       },
       "delete": {
