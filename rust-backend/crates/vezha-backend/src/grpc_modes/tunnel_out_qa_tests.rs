@@ -191,10 +191,7 @@ impl Rig {
     /// Everything published on `vezha.tunnel-out.*` once the messages before a marker arrived.
     async fn tunnel_out(&self) -> Vec<Published> {
         let marker = format!("vezha.marker.{}", Uuid::new_v4());
-        self.nats
-            .publish(marker.clone(), "m".into())
-            .await
-            .unwrap();
+        self.nats.publish(marker.clone(), "m".into()).await.unwrap();
         self.nats.flush().await.unwrap();
         wait_until("the marker to reach the stub", || {
             self.stub.published().iter().any(|p| p.subject == marker)
@@ -238,7 +235,11 @@ async fn the_session_is_recorded_before_the_agent_can_answer_the_start() {
             let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload else {
                 continue;
             };
-            let session = command.params.get("session_id").cloned().unwrap_or_default();
+            let session = command
+                .params
+                .get("session_id")
+                .cloned()
+                .unwrap_or_default();
             handle_agent_message(
                 &hub,
                 b_id,
@@ -258,7 +259,11 @@ async fn the_session_is_recorded_before_the_agent_can_answer_the_start() {
     assert_eq!(answering.await.unwrap(), SESSIONS);
     let stats = rig.hub.tunnel_relay_stats();
     assert_eq!(
-        (stats.published, stats.refused_unknown, stats.refused_foreign),
+        (
+            stats.published,
+            stats.refused_unknown,
+            stats.refused_foreign
+        ),
         (SESSIONS as u64, 0, 0),
         "a first frame was refused: the agent was told before the session was recorded"
     );
@@ -311,7 +316,10 @@ async fn an_id_reused_after_its_stop_belongs_to_the_next_agent_only() {
     rig.frame(&rig.a, &s, b"a owns it").await;
     let out = rig.tunnel_out().await;
     assert_eq!(out.len(), 1, "{out:?}");
-    assert_eq!(out[0].subject, format!("vezha.tunnel-out.{s}.terminal.{}", rig.a.id));
+    assert_eq!(
+        out[0].subject,
+        format!("vezha.tunnel-out.{s}.terminal.{}", rig.a.id)
+    );
     let stats = rig.hub.tunnel_relay_stats();
     assert_eq!((stats.published, stats.refused_foreign), (1, 1));
 }
@@ -352,12 +360,16 @@ async fn every_start_kind_records_every_stop_kind_forgets_and_nothing_else_recor
 
     // a docker exec start whose container id is missing or invalid starts and records nothing
     for payload in [&b""[..], b"../etc", b"a b", &[0xff, 0xfe], b"web;id"] {
-        rig.ask(&rig.b, &session(), "start-docker-exec", payload).await;
+        rig.ask(&rig.b, &session(), "start-docker-exec", payload)
+            .await;
     }
     assert_eq!(rig.hub.nats_session_count().await, 0);
     assert_eq!(rig.b.commands_received(), Vec::<i32>::new());
     let stats = rig.hub.tunnel_relay_stats();
-    assert_eq!(stats.start_refused, 0, "dropped before the record, not counted as ownership");
+    assert_eq!(
+        stats.start_refused, 0,
+        "dropped before the record, not counted as ownership"
+    );
 }
 
 #[tokio::test]
@@ -366,7 +378,11 @@ async fn a_vnc_frame_of_the_owner_is_published_with_the_vnc_kind_and_a_foreign_o
     let s = session();
     rig.ask(&rig.b, &s, "start-vnc", b"").await;
     for (from, vnc, data) in [(&rig.a, true, &b"forged"[..]), (&rig.b, true, &b"real"[..])] {
-        let message = if vnc { vnc_frame(&s, data) } else { terminal_frame(&s, data) };
+        let message = if vnc {
+            vnc_frame(&s, data)
+        } else {
+            terminal_frame(&s, data)
+        };
         handle_agent_message(
             &rig.hub,
             from.id,
@@ -379,7 +395,10 @@ async fn a_vnc_frame_of_the_owner_is_published_with_the_vnc_kind_and_a_foreign_o
     }
     let out = rig.tunnel_out().await;
     assert_eq!(out.len(), 1, "{out:?}");
-    assert_eq!(out[0].subject, format!("vezha.tunnel-out.{s}.vnc.{}", rig.b.id));
+    assert_eq!(
+        out[0].subject,
+        format!("vezha.tunnel-out.{s}.vnc.{}", rig.b.id)
+    );
 }
 
 #[test]
@@ -387,7 +406,8 @@ fn the_owner_token_is_a_server_id_in_any_spelling_of_one_and_nothing_else() {
     let hub = AgentHub::new();
     let mine = Uuid::new_v4();
     let s = "0b3d6f6e-1f3e-4a51-9a52-0a1d4c6c1c11";
-    let admit = |tail: &str| hub.admit_tunnel_out(&format!("vezha.tunnel-out.{s}.{tail}"), s, mine, 1);
+    let admit =
+        |tail: &str| hub.admit_tunnel_out(&format!("vezha.tunnel-out.{s}.{tail}"), s, mine, 1);
 
     // spellings of the SAME id (a UUID has no dot: the owner token never splits)
     assert!(admit(&format!("terminal.{}", mine.hyphenated())));
@@ -456,7 +476,11 @@ async fn a_flood_of_refused_frames_publishes_nothing_counts_each_and_leaves_the_
     assert_eq!(out[0].payload, b"real");
     let stats = rig.hub.tunnel_relay_stats();
     assert_eq!(
-        (stats.refused_foreign, stats.refused_unknown, stats.published),
+        (
+            stats.refused_foreign,
+            stats.refused_unknown,
+            stats.published
+        ),
         (FLOOD, FLOOD, 1)
     );
 }
@@ -472,6 +496,63 @@ async fn the_sessions_a_node_never_stops_are_held_until_the_stream_ends() {
     }
     rig.ask(&rig.a, &session(), "start-terminal", b"").await;
     assert_eq!(rig.hub.nats_session_count().await, STARTS + 1);
-    assert!(rig.hub.deregister_if_current(rig.b.id, rig.b.generation).await);
-    assert_eq!(rig.hub.nats_session_count().await, 1, "only A's session is left");
+    assert!(
+        rig.hub
+            .deregister_if_current(rig.b.id, rig.b.generation)
+            .await
+    );
+    assert_eq!(
+        rig.hub.nats_session_count().await,
+        1,
+        "only A's session is left"
+    );
+}
+
+#[test]
+fn the_refusal_log_gate_lets_one_line_per_interval_through_and_counts_what_it_held_back() {
+    // synthetic instants: no clock, no sleep
+    let gate = RefusalLogGate::default();
+    let t0 = gate.origin;
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    assert_eq!(gate.permit(at(0)), Some(0), "the first refusal is logged");
+    for ms in [1, 10, 500, 999] {
+        assert_eq!(gate.permit(at(ms)), None, "{ms} ms: inside the interval");
+    }
+    assert_eq!(
+        gate.permit(at(1_000)),
+        Some(4),
+        "the line says it held 4 back"
+    );
+    assert_eq!(gate.permit(at(1_001)), None);
+    assert_eq!(gate.permit(at(2_500)), Some(1));
+    // a long quiet time does not bank lines: one passes, the next is held again
+    assert_eq!(gate.permit(at(3_600_000)), Some(0));
+    assert_eq!(gate.permit(at(3_600_001)), None);
+    // an instant before the origin cannot panic or open the gate twice
+    assert_eq!(gate.permit(t0), None);
+}
+
+#[tokio::test]
+async fn a_flood_of_refusals_writes_a_bounded_number_of_log_lines() {
+    // the gate sits on the hot path: 20 000 foreign frames pass it, almost all are held back
+    // (the counters keep the exact total)
+    let rig = rig().await;
+    let s = session();
+    rig.ask(&rig.b, &s, "start-terminal", b"").await;
+    for _ in 0..20_000 {
+        rig.hub
+            .route_agent_tunnel_frame(&s, rig.a.id, "terminal", 6)
+            .await;
+    }
+    let held_back = rig
+        .hub
+        .tunnel_relay
+        .log_foreign
+        .suppressed
+        .load(Ordering::Relaxed);
+    assert!(
+        held_back >= 20_000 - 20,
+        "a line was written per frame: only {held_back} of 20000 were held back"
+    );
+    assert_eq!(rig.hub.tunnel_relay_stats().refused_foreign, 20_000);
 }

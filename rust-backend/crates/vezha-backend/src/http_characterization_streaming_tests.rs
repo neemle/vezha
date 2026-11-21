@@ -3594,7 +3594,9 @@ async fn a_frame_an_agent_names_for_another_agents_session_never_reaches_that_ag
         let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
         b.wait_command(start_command).await;
         ingress.frame(&a, &session, vnc, b"forged by agent A").await;
-        ingress.frame(&b, &session, vnc, b"genuine from agent B").await;
+        ingress
+            .frame(&b, &session, vnc, b"genuine from agent B")
+            .await;
         assert_eq!(
             expect_binary(&mut ws, "the first frame the browser of B gets").await,
             b"genuine from agent B".to_vec(),

@@ -170,9 +170,57 @@ pub(crate) enum TunnelFrameRoute {
 /// The longest session id a NATS tunnel start is recorded for (a UUID is 36).
 const NATS_SESSION_ID_MAX: usize = 128;
 
+/// The least time between two warn lines of one kind of refusal (VEZHA-174 QA).
+const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
+
+/// Lets one warn line per [`REFUSAL_LOG_INTERVAL_MS`] through for a kind of refusal: a hostile
+/// agent (or NATS publisher) that sends a refused frame per packet would otherwise write a log
+/// line per packet. The counters still count every refusal; the line says how many lines the
+/// gate held back since the previous one.
+struct RefusalLogGate {
+    origin: std::time::Instant,
+    /// Milliseconds since `origin` of the last line let through; `u64::MAX` before the first.
+    last_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl Default for RefusalLogGate {
+    fn default() -> Self {
+        RefusalLogGate {
+            origin: std::time::Instant::now(),
+            last_ms: AtomicU64::new(u64::MAX),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+}
+
+impl RefusalLogGate {
+    /// `Some(lines held back since the last line)` when a line may be written now, else `None`.
+    fn permit(&self, now: std::time::Instant) -> Option<u64> {
+        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        let due = last == u64::MAX || now_ms >= last.saturating_add(REFUSAL_LOG_INTERVAL_MS);
+        if due
+            && self
+                .last_ms
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Some(self.suppressed.swap(0, Ordering::Relaxed));
+        }
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
 /// Counters of the NATS tunnel ownership checks (VEZHA-174). Process-lifetime, per hub.
 #[derive(Default)]
 struct TunnelRelayCounters {
+    /// Gates of the warn lines: frames naming another server's session, refused starts, and the
+    /// consumer's refusals.
+    log_foreign: RefusalLogGate,
+    log_start: RefusalLogGate,
+    log_out: RefusalLogGate,
     published: AtomicU64,
     refused_foreign: AtomicU64,
     refused_unknown: AtomicU64,
@@ -212,7 +260,11 @@ pub(crate) struct TunnelRelayStats {
 /// publishes `vezha.tunnel-out.<session>.<kind>`, keeps working; switch it on when every ingress
 /// node is upgraded.
 fn tunnel_out_requires_owner_from_env() -> bool {
-    tunnel_out_requires_owner_from(std::env::var("VEZHA_TUNNEL_OUT_REQUIRE_OWNER").ok().as_deref())
+    tunnel_out_requires_owner_from(
+        std::env::var("VEZHA_TUNNEL_OUT_REQUIRE_OWNER")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// The value of the switch (see [`tunnel_out_requires_owner_from_env`]): only `1` and `true`
@@ -1563,11 +1615,17 @@ impl AgentHub {
                     .refused_foreign
                     .fetch_add(1, Ordering::Relaxed)
                     + 1;
-                warn!(
-                    %from_server_id, owner = %owner, kind, payload_len, total,
-                    session_id = ?log_session_id(session_id),
-                    "tunnel frame names a session of another server; not published on NATS",
-                );
+                if let Some(suppressed) = self
+                    .tunnel_relay
+                    .log_foreign
+                    .permit(std::time::Instant::now())
+                {
+                    warn!(
+                        %from_server_id, owner = %owner, kind, payload_len, total, suppressed,
+                        session_id = ?log_session_id(session_id),
+                        "tunnel frame names a session of another server; not published on NATS",
+                    );
+                }
                 return TunnelFrameRoute::Refused;
             }
             None => {}
@@ -1621,10 +1679,12 @@ impl AgentHub {
         let malformed = kind.is_empty() || owner.is_some_and(|o| o.is_empty() || o.contains('.'));
         if malformed {
             let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
-            warn!(
-                %expected_server, payload_len, total,
-                "tunnel-out message with a malformed subject; not relayed to the browser",
-            );
+            if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                warn!(
+                    %expected_server, payload_len, total, suppressed,
+                    "tunnel-out message with a malformed subject; not relayed to the browser",
+                );
+            }
             return false;
         }
         let Some(owner) = owner else {
@@ -1633,10 +1693,12 @@ impl AgentHub {
                     .out_unattributed_refused
                     .fetch_add(1, Ordering::Relaxed)
                     + 1;
-                warn!(
-                    %expected_server, payload_len, total,
-                    "tunnel-out message names no owner and owners are required; not relayed to the browser",
-                );
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, payload_len, total, suppressed,
+                        "tunnel-out message names no owner and owners are required; not relayed to the browser",
+                    );
+                }
                 return false;
             }
             counters.out_legacy_accepted.fetch_add(1, Ordering::Relaxed);
@@ -1646,18 +1708,22 @@ impl AgentHub {
             Ok(owner_id) if owner_id == expected_server => true,
             Ok(owner_id) => {
                 let total = counters.out_wrong_owner.fetch_add(1, Ordering::Relaxed) + 1;
-                warn!(
-                    %expected_server, claimed_owner = %owner_id, payload_len, total,
-                    "tunnel-out message names another server than the session's; not relayed to the browser",
-                );
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, claimed_owner = %owner_id, payload_len, total, suppressed,
+                        "tunnel-out message names another server than the session's; not relayed to the browser",
+                    );
+                }
                 false
             }
             Err(_) => {
                 let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
-                warn!(
-                    %expected_server, payload_len, total,
-                    "tunnel-out message names an owner that is not a server id; not relayed to the browser",
-                );
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, payload_len, total, suppressed,
+                        "tunnel-out message names an owner that is not a server id; not relayed to the browser",
+                    );
+                }
                 false
             }
         }
@@ -3179,11 +3245,15 @@ async fn dispatch_tunnel_command(
                     .start_refused
                     .fetch_add(1, Ordering::Relaxed)
                     + 1;
-                warn!(
-                    %server_id, kind, ?record, total,
-                    session_id = ?log_session_id(session_id),
-                    "dropped a tunnel start: its session cannot be recorded for this agent"
-                );
+                if let Some(suppressed) =
+                    hub.tunnel_relay.log_start.permit(std::time::Instant::now())
+                {
+                    warn!(
+                        %server_id, kind, ?record, total, suppressed,
+                        session_id = ?log_session_id(session_id),
+                        "dropped a tunnel start: its session cannot be recorded for this agent"
+                    );
+                }
                 return;
             }
         }
