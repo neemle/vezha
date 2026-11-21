@@ -755,6 +755,19 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   creates a rule through the API, plays telemetry into the real `alert_eval::run`
   (NATS and Redis stubs, metrics stand-in), reads the incident through the API,
   acknowledges it, and lets the evaluator resolve it.
+- **Incident visibility (VEZHA-123).** The incident list and the three by-id reads (the incident,
+  its events, its metric samples) apply ONE predicate (`src/incident_visibility.rs`: a Viewer sees
+  the global incidents, a Manager the global ones and those of the servers they are targeted on,
+  an Admin, the Owner and a platform admin everything). An incident the list hides from a caller
+  answers a by-id read like an unknown id: 404, the route's own code (`0x00040005`, `0x0004000B`,
+  `0x00040012`), the same bytes, after the 401 / 403 of the access checks. The Viewer rows of
+  `matrix_get_incident`, `matrix_get_incident_events` and `matrix_get_incident_metrics` and the
+  case `get_incident_as_viewer_of_a_non_global_incident_is_not_found` pin that (they pinned the
+  bypass before); dedicated database tests in the suite file compare the list with the three
+  reads for every role (`every_incident_the_list_returns_is_readable_by_id_and_every_hidden_one_is_not`)
+  and the hidden answer with the unknown-id answer byte for byte. The Manager's filter joins on
+  the cluster, not on the server (VEZHA-122, not changed here): the by-id reads inherit that
+  behaviour with the list.
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an

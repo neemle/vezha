@@ -234,11 +234,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- roles are applied unevenly -----------------------------------------
     (
         "list_incidents_as_manager_who_targets_a_rule_sees_every_servers_incidents / list_incidents_as_viewer_shows_only_global_ones",
-        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule) (VEZHA-122)",
-    ),
-    (
-        "get_incident_as_viewer_of_a_non_global_incident_is_accepted / matrix_get_incident / matrix_get_incident_events / matrix_get_incident_metrics",
-        "the incident list hides non-global incidents from a Viewer, but GET incident, its events and its metric samples answer a Viewer for any incident of the cluster by id (access is 'is a member'); the role filter is a presentation filter, not an access rule. Proven by the snapshots (VEZHA-123)",
+        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule; the consistency test of VEZHA-123 removes it and only compares the list with the by-id reads). Since VEZHA-123 the three by-id incident reads apply this same predicate (`incident_visibility`), so a fix of the join changes the list and those reads together (VEZHA-122)",
     ),
     (
         "acknowledge_incident_by_a_manager_of_a_non_global_incident / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again / acknowledge_incident_that_has_ended_is_accepted / an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path (dedicated test)",
@@ -1498,7 +1494,7 @@ fn incident_cases() -> Vec<Case> {
             "/api/clusters/{cluster_id}/incidents/{acked_incident_id}")
             .bearer_of(Owner)
             .shared_db(),
-        case("get_incident_as_viewer_of_a_non_global_incident_is_accepted", "GET", INCIDENT)
+        case("get_incident_as_viewer_of_a_non_global_incident_is_not_found", "GET", INCIDENT)
             .bearer_of(Viewer)
             .shared_db(),
         case("get_incident_through_another_clusters_path_is_accepted", "GET",
@@ -6613,4 +6609,287 @@ async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_it
         "both of the creator's verified channels, although the rule asks for Telegram, and none of the target's"
     );
     drop(pipeline);
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-123: the by-id incident reads apply the list's visibility rule.
+//
+// Before: the list showed a Viewer the global incidents only, but GET incident, its events and its
+// metric samples answered a Viewer for any incident of the cluster by id (a member was enough), so
+// the filter was a presentation filter. Now the list and the three reads share one predicate
+// (`incident_visibility`): an incident the list hides from the caller answers as an unknown id
+// (404, the route's own code, the same bytes), after the 401 / 403 of the access checks.
+// ---------------------------------------------------------------------------
+
+/// The three by-id reads of one incident: `(route, path, the code of its unknown-id answer)`.
+fn incident_reads(id: &str) -> [(&'static str, String, &'static str); 3] {
+    let base = format!("/api/clusters/{{cluster_id}}/incidents/{id}");
+    [
+        ("incident", base.clone(), "0x00040005"),
+        ("events", format!("{base}/events"), "0x0004000B"),
+        ("metrics", format!("{base}/metrics"), "0x00040012"),
+    ]
+}
+
+const NO_SUCH_INCIDENT: &str = "00000000-0000-0000-0000-000000000000";
+
+/// The path of the same route for an id no row has.
+fn unknown_incident_path(route: &str) -> String {
+    incident_reads(NO_SUCH_INCIDENT)
+        .into_iter()
+        .find(|(name, _, _)| *name == route)
+        .expect("one of the three routes")
+        .1
+}
+
+/// The ids of the incidents of cluster A (the fixture's `{cluster_id}`).
+async fn cluster_incident_ids(built: &Built) -> Vec<String> {
+    scalar(
+        built,
+        "SELECT string_agg(id::text, ',' ORDER BY id) FROM incidents WHERE cluster_id = '{cluster_id}'",
+    )
+    .await
+    .split(',')
+    .map(str::to_string)
+    .collect()
+}
+
+/// The ids the list returns to `who` (one page of 100 holds every incident of the fixture).
+async fn listed_incident_ids(built: &Built, who: Who) -> Vec<String> {
+    let response = call(
+        built,
+        Some(who),
+        "GET",
+        "/api/clusters/{cluster_id}/incidents?pageSize=100",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::OK,
+        "{who:?}: {}",
+        response.text()
+    );
+    let body = response.json();
+    let ids: Vec<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("an id").to_string())
+        .collect();
+    assert_eq!(body["total"].as_u64(), Some(ids.len() as u64), "{who:?}");
+    ids
+}
+
+/// Status, content type and body: everything a caller can compare (the two answers must not differ
+/// in any of them).
+fn wire_bytes(response: &HttpResponse) -> (StatusCode, Option<String>, Vec<u8>) {
+    (
+        response.status,
+        response
+            .headers
+            .get("content-type")
+            .map(|value| value.to_str().unwrap_or_default().to_string()),
+        response.body.to_vec(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_viewer_gets_the_unknown_id_answer_for_every_hidden_incident_on_all_three_routes() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let listed = listed_incident_ids(&built, Who::Viewer).await;
+    let mut hidden = 0;
+    for id in cluster_incident_ids(&built).await {
+        if listed.contains(&id) {
+            continue;
+        }
+        hidden += 1;
+        for (route, path, code) in incident_reads(&id) {
+            let unknown = call(
+                &built,
+                Some(Who::Viewer),
+                "GET",
+                &unknown_incident_path(route),
+                None,
+            )
+            .await;
+            let refused = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+            assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{route}");
+            assert_eq!(code_of(&unknown).as_deref(), Some(code), "{route}");
+            assert_eq!(
+                refused.status,
+                StatusCode::NOT_FOUND,
+                "{route} of the hidden incident {id}: {}",
+                refused.text()
+            );
+            assert_eq!(
+                wire_bytes(&refused),
+                wire_bytes(&unknown),
+                "{route}: a hidden incident must answer with the very bytes of an unknown id"
+            );
+        }
+    }
+    assert!(
+        hidden >= 4,
+        "the fixture has at least four non-global incidents in the cluster, found {hidden}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_viewer_still_reads_the_global_incident_on_all_three_routes() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let global = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("cluster_incident_id")
+        .to_string();
+    assert_eq!(
+        listed_incident_ids(&built, Who::Viewer).await.as_slice(),
+        std::slice::from_ref(&global),
+        "the list shows the Viewer the one global incident"
+    );
+    for (route, path, _) in incident_reads(&global) {
+        let viewer = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+        let owner = call(&built, Some(Who::Owner), "GET", &path, None).await;
+        assert_eq!(viewer.status, StatusCode::OK, "{route}: {}", viewer.text());
+        assert_eq!(
+            wire_bytes(&viewer),
+            wire_bytes(&owner),
+            "{route}: the Viewer reads the global incident as the owner does"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn manager_admin_owner_and_platform_admin_read_a_hidden_incident_and_outsiders_are_refused_first()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let hidden = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("incident_id")
+        .to_string();
+    assert!(
+        !listed_incident_ids(&built, Who::Viewer)
+            .await
+            .contains(&hidden),
+        "the incident is hidden from the Viewer"
+    );
+    for (route, path, _) in incident_reads(&hidden) {
+        let owner = call(&built, Some(Who::Owner), "GET", &path, None).await;
+        assert_eq!(owner.status, StatusCode::OK, "{route}: {}", owner.text());
+        for who in [Who::Admin, Who::ClusterAdmin, Who::Manager] {
+            let response = call(&built, Some(who), "GET", &path, None).await;
+            assert_eq!(response.status, StatusCode::OK, "{who:?} {route}");
+            assert_eq!(
+                wire_bytes(&response),
+                wire_bytes(&owner),
+                "{who:?} {route}: the same answer as the owner's"
+            );
+        }
+    }
+    // the order of the answers: a caller without access is refused (403) before visibility is
+    // looked at, a missing token before anything
+    for (route, path, _) in incident_reads(&hidden) {
+        let outsider = call(&built, Some(Who::Outsider), "GET", &path, None).await;
+        assert_eq!(outsider.status, StatusCode::FORBIDDEN, "{route}");
+        assert_eq!(
+            outsider.json()["error"],
+            "incident access denied",
+            "{route}: the outsider is told about access, not about the incident"
+        );
+        let anonymous = call(&built, None, "GET", &path, None).await;
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{route}");
+    }
+}
+
+/// Reads every incident of cluster A by id as `who` and compares with what the list shows `who`:
+/// a listed one must be readable on the three routes, a hidden one must answer exactly as an
+/// unknown id. Returns `(listed, hidden)`.
+async fn check_list_against_reads(
+    built: &Built,
+    who: Who,
+    all: &[String],
+    label: &str,
+) -> (usize, usize) {
+    let listed = listed_incident_ids(built, who).await;
+    for id in &listed {
+        assert!(
+            all.contains(id),
+            "{label}: the list returned an incident of another cluster: {id}"
+        );
+    }
+    for id in all {
+        let visible = listed.contains(id);
+        for (route, path, _) in incident_reads(id) {
+            let response = call(built, Some(who), "GET", &path, None).await;
+            if visible {
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{label} {route}: the list shows {id}, so it must be readable: {}",
+                    response.text()
+                );
+            } else {
+                let unknown =
+                    call(built, Some(who), "GET", &unknown_incident_path(route), None).await;
+                assert_eq!(
+                    wire_bytes(&response),
+                    wire_bytes(&unknown),
+                    "{label} {route}: the list hides {id}, so it must answer as an unknown id"
+                );
+            }
+        }
+    }
+    (listed.len(), all.len() - listed.len())
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_incident_the_list_returns_is_readable_by_id_and_every_hidden_one_is_not() {
+    // The consistency test: the list and the three reads must never disagree, for any role, so
+    // that a later change of either one is caught here. The Manager is checked twice: while a
+    // rule targets them (the fixture) and after none does (their list is then the global incident
+    // only); whichever incidents their list shows, the by-id reads follow it.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let all = cluster_incident_ids(&built).await;
+    assert!(all.len() >= 5, "{all:?}");
+
+    for who in [Who::Admin, Who::Owner, Who::ClusterAdmin] {
+        let counts = check_list_against_reads(&built, who, &all, &format!("{who:?}")).await;
+        assert_eq!(counts, (all.len(), 0), "{who:?} sees everything");
+    }
+    let (listed, _) = check_list_against_reads(&built, Who::Manager, &all, "Manager").await;
+    assert!(listed >= 1, "the Manager sees at least the global incident");
+    let counts = check_list_against_reads(&built, Who::Viewer, &all, "Viewer").await;
+    assert_eq!(counts, (1, all.len() - 1), "the Viewer sees the global one");
+
+    // no rule targets the Manager any more
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "incident-visibility-probe",
+    )
+    .await
+    .expect("connect the probe");
+    let untarget = built.fixture.as_ref().unwrap().resolve(
+        "UPDATE alert_rules SET target_user_id = NULL WHERE target_user_id = '{manager_user_id}'",
+    );
+    let changed = client
+        .execute(untarget.as_str(), &[])
+        .await
+        .expect("untarget the Manager");
+    assert!(changed >= 1, "the fixture targets the Manager with a rule");
+    let (listed, hidden) =
+        check_list_against_reads(&built, Who::Manager, &all, "Manager (no rule)").await;
+    assert!(listed >= 1, "the Manager still sees the global incident");
+    assert!(hidden >= 1, "the Manager no longer sees every incident");
 }
