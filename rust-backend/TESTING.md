@@ -2446,6 +2446,34 @@ server with several rules or dimensions can raise more incidents, and so more ma
 Telegram messages, than before; the 8-in-flight bound limits the load on the relays, not the
 number of messages a recipient receives.
 
+### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
+
+A rule over a dimensioned metric (per mount, per interface) is evaluated once per label set. The
+evaluator keeps ONE breach per rule and message (`triggers` is keyed by rule id), so when several
+label sets of one rule breach in the same message the choice between them decides the incident's
+level, its value (`avg_value` in the metadata, the event text and the NATS message) and its
+dimension (`dim_hash`, so also the cooldown key). VEZHA-47 pinned that the LAST breaching label
+set won, which reported a critical value as a warning whenever a warning label set came later;
+reversing the order of the metrics reversed the answer. The rule is now an explicit maximum
+(`is_worse_breach`, applied by `keep_worst_breach`), independent of the iteration order:
+
+1. the higher severity (critical over warning), whatever the distances;
+2. at equal severity, the larger breach distance: how far the average is past the threshold of
+   the level it reached (`|avg - threshold|`, for `Above` and `Below` alike);
+3. at an exact tie, the smaller dimension hash (`compute_dim_hash`, a string comparison), so the
+   same label set is reported in every order.
+
+A breach is replaced only by a strictly worse one. Single-label-set behaviour, the cooldown (per
+rule and dimension, VEZHA-110) and the auto-resolve are unchanged; a group incident takes the
+worst severity of its rules' triggers, so it now sees the worst label set of a rule too.
+
+Tests: `src/alert_eval/tests/worst112.rs` (plain: the fold in every order of up to three label
+sets, severity before distance, `Below`, the exact tie, the single breach, the fold per rule;
+database tier: the same through `evaluate` with the incident row, metadata, event and NATS
+message checked, and a group). The VEZHA-47 pin
+`a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last` was re-recorded
+from Warning at 85 to Critical at 99 (the only value that pinned last-wins).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

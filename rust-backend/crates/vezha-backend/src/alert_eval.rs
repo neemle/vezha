@@ -16,8 +16,10 @@
 //! advisory lock named after the key (`lock_cooldown`), so two replicas that evaluate the same
 //! telemetry open one incident, not two; a lock that cannot be had within five seconds is skipped
 //! (a duplicate is then possible, a missed alert never).
-//! Per message only one dimension of a rule fires (`triggers` is keyed by rule id, the last
-//! breaching label set wins; see the test that pins it).
+//! Per message only one dimension of a rule fires (`triggers` is keyed by rule id). When several
+//! label sets of one rule breach in the same message, the WORST breach decides the incident's
+//! level, value and dimension (VEZHA-112), never the iteration order: see `is_worse_breach`
+//! (highest severity, then the largest breach distance, then the smallest dimension hash).
 
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
@@ -95,9 +97,64 @@ struct RuleTrigger {
     rule: AlertRule,
     severity: Severity,
     avg_value: f64,
-    /// `compute_dim_hash` of the label set that breached (the last breaching one when
-    /// several label sets of the same rule breach in one message).
+    /// `compute_dim_hash` of the label set that breached (the worst breaching one when
+    /// several label sets of the same rule breach in one message, VEZHA-112).
     dim_hash: String,
+}
+
+impl Severity {
+    /// Critical outranks warning.
+    fn rank(self) -> u8 {
+        match self {
+            Severity::Warn => 0,
+            Severity::Crit => 1,
+        }
+    }
+}
+
+impl RuleTrigger {
+    /// How far the average is past the threshold of the level it reached.
+    fn breach_distance(&self) -> f64 {
+        let threshold = match self.severity {
+            Severity::Crit => self.rule.crit_threshold,
+            Severity::Warn => self.rule.warn_threshold,
+        };
+        (self.avg_value - f64::from(threshold)).abs()
+    }
+}
+
+/// Whether `candidate` is a strictly worse breach of its rule than `held` (VEZHA-112). The
+/// order does not depend on which label set was evaluated first:
+///
+/// 1. the higher severity (critical over warning);
+/// 2. the larger breach distance (the average's distance past the threshold of its level);
+/// 3. the smaller dimension hash, so two label sets that tie on both still give one answer.
+fn is_worse_breach(candidate: &RuleTrigger, held: &RuleTrigger) -> bool {
+    candidate
+        .severity
+        .rank()
+        .cmp(&held.severity.rank())
+        .then_with(|| {
+            candidate
+                .breach_distance()
+                .total_cmp(&held.breach_distance())
+        })
+        .then_with(|| held.dim_hash.cmp(&candidate.dim_hash))
+        .is_gt()
+}
+
+/// Record the breach of a rule, keeping the worst one when the rule already has one.
+fn keep_worst_breach(triggers: &mut HashMap<Uuid, RuleTrigger>, candidate: RuleTrigger) {
+    match triggers.entry(candidate.rule.id) {
+        std::collections::hash_map::Entry::Occupied(mut held) => {
+            if is_worse_breach(&candidate, held.get()) {
+                held.insert(candidate);
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(candidate);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -630,8 +687,8 @@ async fn evaluate(
                 continue;
             }
             if let Some(severity) = evaluate_threshold(rule, avg) {
-                triggers.insert(
-                    rule.id,
+                keep_worst_breach(
+                    &mut triggers,
                     RuleTrigger {
                         rule: rule.clone(),
                         severity,
