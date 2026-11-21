@@ -199,7 +199,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events",
-        "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process data unconditionally; the fake agent's sample has none, so the snapshots show the empty keys: the data itself is by code reading); the services and containers sections obey their flags. Proof: snapshots (keys), code reading (data) (VEZHA-152)",
+        "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process entries whatever the flag says, with the command line redacted below Admin since VEZHA-215; the fake agent's sample carries three processes, so the snapshots show the entries); the services and containers sections obey their flags. Proof: snapshots (VEZHA-152, VEZHA-215)",
     ),
     (
         "historical_stream_first_sample_mid_minute_loses_that_minutes_bucket / historical_stream_server_with_one_sample_has_one_empty_chunk",
@@ -526,6 +526,33 @@ fn telemetry_cases() -> Vec<Case> {
             .env(OBLIGING)
             .shared_db()
             .sse(2),
+        // VEZHA-215: the fake agent's sample carries three processes, one with a secret on its
+        // command line; the same first event as each role sees it
+        case("live_telemetry_command_lines_as_viewer", "GET", LIVE)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_command_lines_as_manager", "GET", LIVE)
+            .bearer_of(Who::Manager)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_command_lines_as_cluster_admin", "GET", LIVE)
+            .bearer_of(Who::ClusterAdmin)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_command_lines_as_owner", "GET", LIVE)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_command_lines_as_platform_admin", "GET", LIVE)
+            .bearer_of(Who::Admin)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
         case("live_telemetry_default_flags_omit_services_and_containers", "GET", LIVE)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
@@ -2754,6 +2781,226 @@ async fn a_demotion_undone_by_the_next_request_of_the_admin_before_the_tick_ends
     assert_all_ended(&mut sockets, "the demotion stayed").await;
     let end = dashboard.expect_end("the dashboard to end", STEP).await;
     assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+}
+
+// ---- VEZHA-215: full process command lines are for Admin and above --------------------
+
+/// The process entry with `pid` of a telemetry event.
+fn process_entry(event: &serde_json::Value, pid: u64) -> &serde_json::Value {
+    event["processEntries"]
+        .as_array()
+        .expect("processEntries is an array")
+        .iter()
+        .find(|e| e["pid"] == pid)
+        .unwrap_or_else(|| panic!("no process {pid} in {event}"))
+}
+
+/// What a caller sees in the process entries of one event (`raw`: the lines of the SSE frame):
+/// with `full` the command lines as the agent sent them, without it the executable path (the
+/// name when the agent knew none), the secret nowhere in the frame; the entries themselves, and
+/// every other field of them, are there for everybody (redacted, not dropped).
+fn assert_command_lines(who: &str, raw: &[String], full: bool) {
+    let event = data_json(raw);
+    let frame = raw.join("\n");
+    assert_eq!(
+        event["processEntries"].as_array().map(Vec::len),
+        Some(3),
+        "{who}: the entries are redacted, never dropped"
+    );
+    let (nginx, backup, kthread) = (
+        process_entry(&event, 812),
+        process_entry(&event, 4242),
+        process_entry(&event, 2),
+    );
+    if full {
+        assert_eq!(
+            nginx["cmdline"], "nginx: master process /usr/sbin/nginx -g daemon on;",
+            "{who}"
+        );
+        assert_eq!(backup["cmdline"], fake_agent::SECRET_COMMAND_LINE, "{who}");
+        assert_eq!(kthread["cmdline"], "", "{who}");
+        assert!(frame.contains(fake_agent::COMMAND_LINE_SECRET), "{who}");
+    } else {
+        assert_eq!(nginx["cmdline"], "/usr/sbin/nginx", "{who}");
+        assert_eq!(backup["cmdline"], "/usr/local/bin/backup", "{who}");
+        // no executable known: the process name stands in
+        assert_eq!(kthread["cmdline"], "kthreadd", "{who}");
+        assert!(
+            !frame.contains(fake_agent::COMMAND_LINE_SECRET) && !frame.contains("--password"),
+            "{who}: a secret of a command line reached the caller: {frame}"
+        );
+    }
+    // the rest of the entry is the same for everybody
+    assert_eq!(backup["exe"], "/usr/local/bin/backup", "{who}");
+    assert_eq!(backup["name"], "backup", "{who}");
+    assert_eq!(backup["user"], "svc", "{who}");
+    assert_eq!(backup["ppid"], 812, "{who}");
+    assert_eq!(backup["cpuPct"], 3.5, "{who}");
+    assert_eq!(kthread["exe"], "", "{who}");
+    assert_eq!(event["seq"], 7, "{who}");
+}
+
+/// The roles against the real tables: a Viewer and a Manager get the executable path in place
+/// of the command line, a cluster Admin, the Owner and a platform admin the full line, on the
+/// default stream and on one that asks for the process collector.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    for path in [
+        LIVE,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true",
+    ] {
+        for (who, name, full) in [
+            (Who::Viewer, "Viewer", false),
+            (Who::Manager, "Manager", false),
+            (Who::ClusterAdmin, "Admin", true),
+            (Who::Owner, "Owner", true),
+            (Who::Admin, "platform admin", true),
+        ] {
+            let mut stream = open_sse(&built, who, path).await;
+            let event = stream.expect_event("the first event", STEP).await;
+            assert_command_lines(&format!("{name} on {path}"), &event, full);
+        }
+    }
+}
+
+/// The hub keeps ONE sample per server and every stream redacts for its own caller: a Viewer's
+/// stream next to an Owner's, read in turn for several events, never lends one the other's
+/// lines, whichever was opened first, and the sample in the hub is not changed by either.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let mut viewer = open_sse(&built, Who::Viewer, LIVE).await;
+    let mut owner = open_sse(&built, Who::Owner, LIVE).await;
+    let mut manager = open_sse(&built, Who::Manager, LIVE).await;
+    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE).await;
+    for round in 1..=3 {
+        for (name, stream, full) in [
+            ("Viewer", &mut viewer, false),
+            ("Owner", &mut owner, true),
+            ("Manager", &mut manager, false),
+            ("Admin", &mut admin, true),
+        ] {
+            let event = stream.expect_event("an event", STEP).await;
+            assert_command_lines(&format!("{name}, round {round}"), &event, full);
+        }
+    }
+    let shared = built
+        .app
+        .state
+        .agent_hub
+        .latest_telemetry(server)
+        .await
+        .expect("the hub holds the sample");
+    assert_eq!(
+        shared
+            .process_entries
+            .iter()
+            .find(|p| p.pid == 4242)
+            .map(|p| p.cmdline.as_str()),
+        Some(fake_agent::SECRET_COMMAND_LINE),
+        "a stream redacted the hub's shared sample"
+    );
+    assert_eq!(shared, fake_agent::sample_telemetry(server));
+}
+
+/// A demotion keeps the stream (membership is all it needs) but not the command lines: the tick
+/// asks the role again, the stream of the demoted Admin goes on with redacted lines from its
+/// next event, the Owner's stream is untouched, and a PROMOTED Viewer's stream stays redacted
+/// (a stream never gains the lines it did not start with: a promotion shows at the next stream).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE).await;
+    let mut owner = open_sse(&built, Who::Owner, LIVE).await;
+    let mut viewer = open_sse(&built, Who::Viewer, LIVE).await;
+    assert_command_lines(
+        "Admin before",
+        &admin.expect_event("the first event", STEP).await,
+        true,
+    );
+    owner.expect_event("the first event", STEP).await;
+    viewer.expect_event("the first event", STEP).await;
+    // a tick that finds the Admin still an Admin changes nothing
+    tick_and_settle().await;
+    assert!(sse_is_still_open(&mut admin).await);
+    assert_command_lines(
+        "Admin after a tick that kept the role",
+        &admin.expect_event("an event", STEP).await,
+        true,
+    );
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "demote the admin, promote the viewer",
+        &format!(
+            "{}; UPDATE cluster_members SET role = 'Admin' WHERE user_id = '{}' AND cluster_id = '{}'",
+            Revoke::DemoteToViewer.sql(fixture, "admin_user_id"),
+            fixture.id("user_id"),
+            fixture.id("cluster_id"),
+        ),
+    )
+    .await;
+    tick_and_settle().await;
+    assert!(
+        sse_is_still_open(&mut admin).await,
+        "a demotion must not end the stream"
+    );
+    // events already in flight may still carry the lines: wait for the first redacted one,
+    // after which EVERY event is redacted
+    let mut redacted = None;
+    for _ in 0..6 {
+        let event = admin
+            .expect_event("an event of the demoted Admin", STEP)
+            .await;
+        if !event.join("\n").contains(fake_agent::COMMAND_LINE_SECRET) {
+            redacted = Some(event);
+            break;
+        }
+    }
+    assert_command_lines(
+        "demoted Admin",
+        &redacted.expect("the demoted Admin kept getting command lines after the tick"),
+        false,
+    );
+    for _ in 0..2 {
+        assert_command_lines(
+            "demoted Admin, later",
+            &admin.expect_event("an event", STEP).await,
+            false,
+        );
+    }
+    assert_command_lines(
+        "Owner, untouched",
+        &owner.expect_event("an event", STEP).await,
+        true,
+    );
+    assert_command_lines(
+        "promoted Viewer, same stream",
+        &viewer.expect_event("an event", STEP).await,
+        false,
+    );
+    // a NEW stream of the promoted Viewer and of the demoted Admin follows the roles of now
+    assert_command_lines(
+        "promoted Viewer, new stream",
+        &open_sse(&built, Who::Viewer, LIVE)
+            .await
+            .expect_event("the first event", STEP)
+            .await,
+        true,
+    );
+    assert_command_lines(
+        "demoted Admin, new stream",
+        &open_sse(&built, Who::ClusterAdmin, LIVE)
+            .await
+            .expect_event("the first event", STEP)
+            .await,
+        false,
+    );
 }
 
 #[tokio::test]

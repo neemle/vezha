@@ -1,5 +1,6 @@
 import { Injectable, inject } from '@angular/core';
 import { AuthService } from '../auth/auth.service';
+import { probeServerAccess } from './access-probe';
 
 /**
  * Raw one-shot WebSocket connection — exposed for callers that need
@@ -60,6 +61,25 @@ export interface ReconnectingOptions {
   }) => void;
   /** Called once the user explicitly closes or the component tears down. */
   onClose?: () => void;
+  /**
+   * VEZHA-221: HTTP route (a GET that runs the same server-access gate as
+   * the socket, normally `serverAccessProbeUrl(clusterId, serverId)`) used to
+   * learn WHY a socket ended. The browser hides the status of a failed
+   * upgrade and the backend ends a revoked tunnel without a close frame, so
+   * after a disconnect the service asks this route once (at most once per
+   * disconnect, and at most once per `ACCESS_PROBE_MIN_GAP_MS` while upgrades
+   * keep failing) before it schedules the next reconnect. A 403/404 from the
+   * backend means access was revoked: the service stops for good and calls
+   * `onRevoked`. Network errors, timeouts, 401 and 5xx are no verdict and the
+   * bounded, jittered reconnect ladder goes on. Omit to never probe.
+   */
+  accessProbeUrl?: string;
+  /**
+   * VEZHA-221: called once when the probe found access revoked. The service
+   * has already stopped (no further reconnects, no further probes); the
+   * caller shows the reason. Not called by `close()`.
+   */
+  onRevoked?: () => void;
 }
 
 export interface ReconnectingConnection {
@@ -74,6 +94,18 @@ export interface ReconnectingConnection {
   /** Tear down permanently — no further retries. */
   close(): void;
 }
+
+/** Longest a reconnect waits for the pre-reconnect cookie refresh. */
+export const REFRESH_WAIT_CAP_MS = 5_000;
+
+/**
+ * Least time between two access probes of one connection while its upgrades
+ * keep failing (VEZHA-221). A socket that delivered a frame lifts the limit, so the first
+ * disconnect of a healthy session is always probed at once; during an outage
+ * or an unexplained rejection the probes stay at most 4 a minute, a third of
+ * the failed upgrades the ladder makes.
+ */
+export const ACCESS_PROBE_MIN_GAP_MS = 15_000;
 
 @Injectable({ providedIn: 'root' })
 export class WebSocketService {
@@ -129,9 +161,14 @@ export class WebSocketService {
    *     don't want the render tick.
    *   * `reconnectNow()` tears the current socket and reconnects
    *     immediately (useful after an auth token refresh).
-   *   * `close()` cancels everything permanently. Does NOT fire
-   *     `onClose` — `onClose` is fired only when the service
-   *     itself gives up (never, currently).
+   *   * `close()` cancels everything permanently and fires `onClose`.
+   *     (A revocation stop fires `onRevoked` instead, not `onClose`.)
+   *   * VEZHA-221: with `accessProbeUrl` set, each disconnect is
+   *     followed by one authenticated probe GET before the next
+   *     reconnect (rate-limited, see `ACCESS_PROBE_MIN_GAP_MS`). A
+   *     403/404 from the backend means access to the server was
+   *     revoked: no further reconnects, `onRevoked` fires once.
+   *     Anything else keeps the bounded, jittered ladder going.
    */
   connectReconnecting(
     path: string,
@@ -160,6 +197,15 @@ export class WebSocketService {
     let attempt = 0;
     let disposed = false;
     let hadFirstOpen = false;
+    // VEZHA-221: when the access probe last ran (-Infinity = never / lifted
+    // by a successful open) and whether one is in flight.
+    let lastProbeAt = Number.NEGATIVE_INFINITY;
+    let probing = false;
+    // A probe answered 401 (the idle access cookie had expired): the next
+    // disconnect, which follows the cookie refresh, may probe once more
+    // without waiting out the gap. Armed only by a 401 that was not itself
+    // such a retry, so it cannot chain.
+    let reprobeAfterAuth = false;
     // Empty Uint8Array used as the client keepalive payload. Reused
     // across ticks — no allocation per interval.
     const EMPTY_FRAME = new Uint8Array(0);
@@ -196,15 +242,84 @@ export class WebSocketService {
       if (disposed) return;
       if (reconnectTimer !== null) return;
       attempt += 1;
-      const delayMs = Math.min(
+      // Bounded exponential ladder with "equal jitter" (VEZHA-212 style):
+      // uniformly in [step/2, step], so tabs that lost the same backend
+      // do not retry in lockstep, and never above `maxBackoffMs`.
+      const step = Math.min(
         maxBackoffMs,
         initialBackoffMs * Math.pow(2, attempt - 1),
       );
+      const delayMs = Math.round(step / 2 + Math.random() * (step / 2));
       opts.onReconnecting?.({ reason, idleMs, delayMs, attempt });
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         open();
       }, delayMs);
+    };
+
+    /**
+     * VEZHA-221: a socket ended. Before the next reconnect, learn once
+     * whether access to the server was revoked (the backend sends no close
+     * frame, the browser hides the upgrade status). 403/404 from the
+     * backend: stop for good and tell the caller. Anything else (network
+     * error, timeout, 401, 5xx, 2xx): the ordinary ladder. One probe per
+     * disconnect, never while one is in flight, and at most one per
+     * `ACCESS_PROBE_MIN_GAP_MS` while upgrades keep failing.
+     */
+    const probeThenReconnect = async (
+      reason: 'close' | 'stale' | 'error',
+      idleMs: number,
+    ): Promise<void> => {
+      const url = opts.accessProbeUrl;
+      if (
+        !url ||
+        disposed ||
+        probing ||
+        reconnectTimer !== null ||
+        (!reprobeAfterAuth && Date.now() - lastProbeAt < ACCESS_PROBE_MIN_GAP_MS)
+      ) {
+        scheduleReconnect(reason, idleMs);
+        return;
+      }
+      probing = true;
+      const wasReprobe = reprobeAfterAuth;
+      reprobeAfterAuth = false;
+      lastProbeAt = Date.now();
+      let verdict: Awaited<ReturnType<typeof probeServerAccess>> = 'unknown';
+      try {
+        verdict = await probeServerAccess(url);
+      } finally {
+        probing = false;
+      }
+      if (disposed) return; // closed (component destroyed) while we asked
+      if (verdict === 'unauthenticated' && !wasReprobe) reprobeAfterAuth = true;
+      if (verdict === 'revoked') {
+        giveUpRevoked();
+        return;
+      }
+      scheduleReconnect(reason, idleMs);
+    };
+
+    /** Stop for good: access to the server was revoked. */
+    const giveUpRevoked = () => {
+      disposed = true;
+      cancelStale();
+      cancelFirstByte();
+      cancelKeepalive();
+      cancelReconnect();
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        try {
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close();
+          }
+        } catch { /* ignore */ }
+        ws = null;
+      }
+      opts.onRevoked?.();
     };
 
     const armWatchdog = () => {
@@ -246,13 +361,28 @@ export class WebSocketService {
      * non-fatal — the open() below still runs; if the cookie really
      * is gone the user will land on the login page via the normal
      * 401 path on the next HTTP request.
+     *
+     * VEZHA-212: during a backend outage the refresh retries with its own
+     * bounded backoff and keeps the session (only 401/403 clears it).
+     * The reconnect must not sit behind that whole ladder, so we wait for
+     * the refresh at most `REFRESH_WAIT_CAP_MS` and then open the socket
+     * anyway; the refresh keeps running (shared, bounded) in the
+     * background and the ladder in `scheduleReconnect` drives the next try.
      */
     const refreshCookieIfReconnect = async (): Promise<void> => {
       if (!hadFirstOpen) return;
+      let capTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        await this.auth.silentRefresh();
+        await Promise.race([
+          this.auth.silentRefresh(),
+          new Promise<void>((resolve) => {
+            capTimer = setTimeout(resolve, REFRESH_WAIT_CAP_MS);
+          }),
+        ]);
       } catch {
         /* ignore — open() proceeds; cookie may still be valid */
+      } finally {
+        if (capTimer !== null) clearTimeout(capTimer);
       }
     };
 
@@ -306,6 +436,11 @@ export class WebSocketService {
         if (!gotAnyFrame) {
           gotAnyFrame = true;
           cancelFirstByte();
+          // A socket that delivered data is a healthy session: its next drop
+          // is probed at once. Lifting the gap on a bare open would let a
+          // server that accepts and closes at once cost one probe per cycle.
+          lastProbeAt = Number.NEGATIVE_INFINITY;
+          reprobeAfterAuth = false;
         }
         opts.onMessage?.(ev);
       };
@@ -315,7 +450,11 @@ export class WebSocketService {
         cancelFirstByte();
         cancelKeepalive();
         const idleMs = Date.now() - lastRxAt;
-        scheduleReconnect('close', idleMs);
+        if (opts.accessProbeUrl) {
+          void probeThenReconnect('close', idleMs);
+        } else {
+          scheduleReconnect('close', idleMs);
+        }
       };
 
       sock.onerror = () => {

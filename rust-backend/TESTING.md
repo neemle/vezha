@@ -202,7 +202,7 @@ gate is the platform-admin flag, see the next paragraph but one). A 403 or 404 e
 frame, an SSE body simply ends, no final event); any other answer (a failed lookup, a 500, a 503)
 keeps it and logs a warn, with no bound on how many ticks in a row (the outage grace is VEZHA-214;
 a tick that gets no answer at all is bounded in time, see below). A demotion below Admin
-ends a tunnel and does not end an SSE stream (membership only). `LookupFailure` is how the one
+ends a tunnel and does not end an SSE stream (membership only; it does redact the command lines of an Admin-level stream from the next event, VEZHA-215). `LookupFailure` is how the one
 gate ladder tells the two worlds apart: a request gate folds a failed membership lookup into "no
 access" (`Deny`, as always), the watchdog asks with `Surface` and gets a 500 it can keep. Without
 a business database the same gates read the in-memory store.
@@ -384,6 +384,48 @@ Decisions of the TL review of VEZHA-218 (what the design does NOT do, on purpose
 - Only session ticks condemn a connection. With no open session, an ordinary request behind a dead
   socket still waits for the operating system (as before VEZHA-218; a session tick is the only
   caller that gives up on a statement).
+
+#### What a revoked user sees, and when (VEZHA-221)
+
+- **Latency: up to 60 s, plus the outage grace.** A revocation (removed from the cluster, blocked,
+  deleted, demoted below Admin for a tunnel, server deleted; VEZHA-139, 218, 219, 220) takes effect
+  at the NEXT watchdog tick, so the session lives up to `WS_REAUTH_INTERVAL` (60 s) after the change
+  in the database, and longer while ticks get no answer (VEZHA-214). A new upgrade or request is
+  refused at once; only the session that was already open waits for its tick.
+- **No signal on the wire (known limit).** The backend ends a tunnel by dropping its socket (no close
+  frame, so the browser reports a plain 1006) and ends an SSE body without a final event. A final
+  "access revoked" close frame or event was considered and NOT added: the socket is moved into the
+  session future that the watchdog drops (`run_ws_with_session_watchdog`), so a frame needs the relay
+  of three tunnel kinds restructured to hand the socket back, and the SSE stream ends through
+  `take_until`, which has no place for a last event. That is not tiny, so it stays a documented limit.
+  Swagger does not describe it (it is generally stale).
+- **So the browser asks (frontend, `core/services/access-probe.ts`).** After a socket of the terminal,
+  VNC or docker exec ends, `WebSocketService.connectReconnecting` (option `accessProbeUrl`) sends ONE
+  authenticated `GET /api/clusters/{cluster}/servers/{server}` before the next reconnect, at most once
+  per 15 s while upgrades keep failing and never while one is in flight. That route runs the
+  membership gate of the live-telemetry stream (and `require_user`, which refuses a blocked or
+  deleted account), so a 403 or 404 WITH A JSON BODY (the backend's `ApiError`; an HTML 403/404 of a
+  proxy is no verdict) means access was revoked: the socket stops for good and the page says so
+  (`accessRevoked.*` in the i18n files, `en` and `uk`; other languages fall back to `en`). A network
+  error, a timeout (5 s) or 5xx is no verdict and the bounded, jittered 0.5 s to 5 s reconnect
+  ladder goes on. A 401 (the idle access cookie had expired, the refresh runs only with the next
+  reconnect) is no verdict either, but arms ONE more probe right after that refresh, without waiting
+  out the 15 s; a second 401 does not chain. Only a socket that delivered a frame lifts the 15 s gap
+  (a server that accepts and closes at once must not cost one probe per cycle). After the revoked
+  state there is no reconnect button: the user reloads the page once access is back (the banner
+  says so). The container list, process list, service list, web stats and stream web do the same
+  once per page when their `EventSource` ends CLOSED (shared `ClosedStreamExplainer` in
+  `core/services/closed-stream-explainer.ts`), before choosing between the revoked card and the
+  licence error (a probe that does not say revoked keeps the licence message). Known limit
+  (pre-existing): if the SSE was refused with 401 (an idle tab whose access cookie expired and was not
+  refreshed), the probe answers 401 too, no verdict, and these pages show the licence error; reloading
+  the page fixes it.
+- **Limit of the probe.** The tunnels use the Admin gate and the probe the membership gate, so a user
+  who was only DEMOTED to Manager or Viewer still reads the server: the probe says "accessible", the
+  terminal keeps reconnecting with the ladder (the upgrade is refused 403 each time) and shows the
+  old "[disconnected, reconnecting...]". A probe of the Admin gate itself would need a cheap GET behind
+  `verify_server_admin_access`; the only one today (container logs) round-trips to the agent. The
+  integrity page has a licence error but no `EventSource`, so it has nothing to explain.
 
 ### HTTP characterization suites (VEZHA-44, VEZHA-45, VEZHA-46)
 
@@ -711,6 +753,59 @@ an agent that is really connected to the hub.
   `container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_nothing` (local stream) and
   `container_logs_refuse_a_manager_or_viewer_before_anything_is_published_to_an_agent_on_another_node`
   (NATS relay); the in-memory path is `server_role_gate_tests`.
+- **Process command lines on the live-telemetry stream (VEZHA-215).** A command line routinely
+  carries credentials (`--password=...`), so `GET .../servers/{id}/live-telemetry` sends the full
+  `processEntries[].cmdline` only to an Owner, an Admin, a platform admin and a grant holder (the
+  ladder of the container-logs gate: `caller_sees_full_command_lines` asks `server_role_allows_with`
+  for rank <= 2, `FULL_COMMAND_LINE_MIN_ROLE`). A Manager or Viewer gets the entry with `cmdline` =
+  its executable path (the process name when the agent knew no executable): redacted, not dropped,
+  same DTO, `exe`, `name`, `user` and the numbers unchanged. The flag is a bool down
+  `build_sse_event` -> `build_telemetry_dto` -> `convert_process_entry`; the hub's one shared sample
+  is never touched, so every stream redacts for its own caller. A role change MID-STREAM: the flag is
+  taken at stream start; a stream that started with full lines asks the role again at the existing
+  60 s watchdog tick (`SessionRecheck::ServerAccess { full_command_lines }`, the ladder cost of the
+  Admin gate) and drops to redacted lines from its next event when the caller is no longer an Admin
+  (the stream is NOT closed: membership is all it needs); it never goes the other way (a promotion
+  shows at the next stream), and a tick that cannot answer leaves the flag as it is (a demoted Admin
+  keeps full lines for the length of a database outage plus up to a minute; redacting on a failed
+  lookup was rejected: every blip would take the lines from every Admin until the next stream). The
+  platform-admin half of the caller is the STORED flag the tick already reads with the account status
+  (VEZHA-219, `current_authority`: no extra query, and a token that gave no verdict, `Unknown` or
+  `NoClaim`, never lowered that flag, so it cannot lower this path either). The fake agent's
+  sample now carries three processes (`fake_agent::sample_process_entries`: nginx, a backup job with
+  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so every live-telemetry
+  snapshot shows `processEntries`: `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
+  are the five roles side by side. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
+  builder, the shared sample, every section combination, the DTO keys, the level),
+  `live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only` (real tables),
+  `live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone`,
+  `live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick` (demotion and promotion),
+  and the `full command lines` rows of `server_role_gate_tests` (both storage paths, with and without
+  the grants table). No other route carries process entries: historical / snapshot / services /
+  containers read other fields, NATS carries metrics only (labels hold the executable path of a
+  process group, never its arguments) and Redis holds the raw sample for the other nodes' streams,
+  which redact the same way when they build their event.
+  *Favourites (VEZHA-215).* The Processes page saves a favourite in `process_favorites`, which is
+  shared by the cluster and listed to every member (`GET .../process-favorites`), and used to save the
+  command line (`cmdline || exe || name`): an Admin's favourite carried the arguments, secrets
+  included, to every member. The page now saves `exe || name` (the agent matches a favourite on the
+  executable only; `process-list.component.spec.ts`). Rows saved before that stay in the table:
+  `list_process_favorites` shows a reader below Admin (`FULL_COMMAND_LINE_MIN_ROLE`, the ladder of
+  `get_caller_cluster_role_db`: Owner, Admin, platform admin and grant holder see it as stored) only
+  the first word of a pattern that looks like a command line WITH arguments
+  (`favorite_pattern_carries_arguments`: an absolute path followed by anything, or a later word
+  that is an option, an assignment, an address or a URL); titles such as `nginx: master` are left
+  alone because alert rules are keyed by the pattern. A HEURISTIC with a stated limit: a secret
+  passed as a bare positional argument (`login hunter2`) is not recognised, and a Manager who builds
+  an alert rule on a shortened pattern watches the executable, not the full pattern. The POST
+  duplicate check (409) still answers for an exact stored pattern, so a member can confirm a guess
+  of a whole stored command line one request at a time (and leaves a row on a miss): not changed.
+  The rows themselves are cleaned by a REVIEWED, NOT YET RUN statement (`stack/DEPLOY.md`,
+  "Process favourites saved with a command line"): changing stored data is the owner's decision
+  (no direct database mutation outside migrations).
+  Tests: `a_favourite_pattern_with_arguments_is_shown_below_admin_as_its_executable` (plain table),
+  `a_favourite_stored_with_a_command_line_is_shown_whole_to_admins_and_as_its_executable_to_the_rest`
+  (the route against the real tables, five callers).
 - **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
   (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
   logs route are checked AFTER the role and membership check of each route and before anything goes

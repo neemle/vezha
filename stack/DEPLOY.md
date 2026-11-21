@@ -392,6 +392,39 @@ To update Vezha to a new version:
    one stays locked (its mint does not reset the count): once the update is finished, ask an
    Admin to generate a new code.
 
+   **Process favourites saved with a command line (VEZHA-215).** Before this release the Processes
+   page saved the FULL command line of the process as the pattern of a favourite
+   (`process_favorites.cmdline_pattern`, shared by the cluster and listed to every member), and a
+   command line often carries a credential. The page now saves the executable only, and the list
+   route shows a member below Admin only the first word of a pattern that looks like a command line
+   with arguments. The ROWS saved earlier are not changed by the update. The statement below is
+   REVIEWED AND NOT RUN by anyone: running it is the owner's decision (it changes stored data, so it
+   is no migration of this release). Run step 1 first and read the rows, then step 2 inside a
+   transaction, check the count and COMMIT (or ROLLBACK):
+
+   ```sql
+   -- step 1 (read only): the rows that carry arguments (same test as the list route)
+   SELECT id, cluster_id, user_id, display_name, cmdline_pattern
+     FROM process_favorites
+    WHERE cmdline_pattern ~ '^\s*/\S*\s+\S'
+       OR cmdline_pattern ~ '\s(-|\S*[=@]|\S*://)';
+
+   -- step 2: keep the executable (the first word), drop the arguments
+   BEGIN;
+   UPDATE process_favorites
+      SET cmdline_pattern = substring(btrim(cmdline_pattern) from '^\S+')
+    WHERE cmdline_pattern ~ '^\s*/\S*\s+\S'
+       OR cmdline_pattern ~ '\s(-|\S*[=@]|\S*://)';
+   -- check the reported row count against step 1, then COMMIT; (or ROLLBACK;)
+   ```
+
+   Limits: a secret passed as a bare positional argument (`login hunter2`) matches neither test:
+   read the whole table once (`SELECT cmdline_pattern FROM process_favorites WHERE cmdline_pattern ~ '\s'`)
+   and fix such rows by hand. A pattern that was copied into an alert rule (`alert_rules.metric_key`
+   is `<metric>::<pattern>`) stays in that rule: check `SELECT id, metric_key FROM alert_rules WHERE
+   metric_key LIKE '%::%'` for the same rows. A database backup taken before the update holds the old
+   patterns until it is rotated out.
+
 ---
 
 ## Troubleshooting

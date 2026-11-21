@@ -28,6 +28,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
+import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
 import { ContainerInfo } from '../../core/models/container.model';
 
@@ -72,6 +73,8 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly licenseError = signal(false);
+  /** VEZHA-221: the live stream was refused because access to the server was revoked. */
+  readonly accessRevoked = signal(false);
   readonly connected = signal(false);
   readonly containers = signal<ContainerInfo[]>([]);
   readonly searchTerm = signal('');
@@ -86,6 +89,8 @@ export class ContainerListComponent implements OnInit, OnDestroy {
 
   searchTermValue = '';
   private eventSource: EventSource | null = null;
+  /** VEZHA-221: explains a CLOSED stream with one access probe (shared helper). */
+  private readonly closedStream = new ClosedStreamExplainer();
 
   readonly filteredContainers = computed(() => {
     const term = this.searchTerm().toLowerCase();
@@ -118,6 +123,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.closedStream.destroy();
     this.closeEventSource();
   }
 
@@ -325,10 +331,27 @@ export class ContainerListComponent implements OnInit, OnDestroy {
       this.zone.run(() => {
         this.connected.set(false);
         if (this.eventSource?.readyState === EventSource.CLOSED) {
-          this.licenseError.set(true);
+          void this.explainClosedStream();
         }
       });
     };
+  }
+
+  /**
+   * VEZHA-221: the EventSource ended CLOSED, i.e. the browser got a refusal
+   * (403/404/...) and gave up. The browser hides which, and the backend ends a
+   * revoked stream without a final event, so ask the server's detail route
+   * ONCE: 403/404 means access was revoked (say so); anything else keeps the
+   * licence message this screen always showed for a refused stream. Runs at
+   * most once per component: a CLOSED source never reopens.
+   */
+  private async explainClosedStream(): Promise<void> {
+    const verdict = await this.closedStream.explain(this.clusterId(), this.serverId());
+    if (verdict === null) return;
+    this.zone.run(() => {
+      if (verdict === 'revoked') this.accessRevoked.set(true);
+      else this.licenseError.set(true);
+    });
   }
 
   private closeEventSource(): void {
