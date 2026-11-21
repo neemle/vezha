@@ -2499,10 +2499,21 @@ impl GrpcRuntimeState {
     /// gets a FIXED text: the pool's error is logged here and never put in the status (VEZHA-182;
     /// the `Debug` of the error used to be the answer). Same pattern as `db_status`.
     async fn db(&self) -> Result<crate::PgConn, Status> {
-        self.business_db.get().await.map_err(|err| {
-            error!(?err, "grpc: business database unavailable");
-            Status::internal("[0x000C0001] database unavailable")
-        })
+        self.business_db
+            .get_as(crate::CallerClass::Unauthenticated)
+            .await
+            .map_err(|err| {
+                // One line per hold-off window with the count of those held back (VEZHA-251): a
+                // database that does not answer turns every call away, and each used to log.
+                match self.business_db.admit_unavailable_log() {
+                    Some(0) => error!(?err, "grpc: business database unavailable"),
+                    Some(held_back) => {
+                        error!(?err, held_back, "grpc: business database unavailable");
+                    }
+                    None => {}
+                }
+                Status::internal("[0x000C0001] database unavailable")
+            })
     }
 
     async fn issue_bootstrap_token(&self, server_id: Uuid) -> String {
@@ -4424,7 +4435,8 @@ where
                 what,
                 "database connection was closed, retrying this step once"
             );
-            pool.force_reconnect().await;
+            pool.force_reconnect_as(crate::CallerClass::Unauthenticated)
+                .await;
             step().await
         }
         other => other,
@@ -4572,3 +4584,6 @@ mod tunnel_out_ownership_tests;
 
 #[cfg(test)]
 pub(crate) mod tunnel_out_qa_tests;
+
+#[cfg(test)]
+mod pool_cooldown_tests;
