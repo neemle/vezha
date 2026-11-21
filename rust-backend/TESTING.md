@@ -681,8 +681,21 @@ an agent that is really connected to the hub.
   `integrity_read_routes_refuse_a_viewer_before_anything_is_published_to_an_agent_on_another_node` (NATS);
   the in-memory path and the ladder (a table over Owner, Admin, Manager, Viewer, unknown roles, platform
   admin, grant holder) are in `server_role_gate_tests`, with
-  `the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text`. The UI is not part of this
-  ticket (VEZHA-211 / 217): the frontend has no table of codes (it shows the `message` of an error body).
+  `the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text`. QA added (suite 5, DB):
+  `integrity_read_routes_follow_a_role_change_on_the_next_request` (promote, demote, unknown role, removal:
+  the role is read per request, nothing sent for a refused call),
+  `integrity_read_routes_give_a_role_in_another_cluster_no_weight` (a Manager of cluster-b, the cluster named in
+  the path), `integrity_read_routes_refuse_every_credential_that_is_no_manager_identity` (garbage, expired,
+  static, Basic, no token: 401; a Viewer's `auth_token` cookie: the role refusal) and
+  `integrity_read_routes_give_a_viewer_the_same_answer_whatever_the_ids_and_the_query_say`; and, plain, in
+  `server_role_gate_tests`, `every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first`
+  (a source sweep of main.rs: every handler that sends an agent command is classified by command number and
+  calls its gate, after `require_user`, before the send; a new command number or a second way to put a command
+  on the wire fails it). A query string the extractor cannot parse (`offset=abc`) is a 400 for every caller
+  before any gate runs; it carries no data. The frontend: the integrity page asks for the watch list on open
+  for every member of a Total-licence server, so a Viewer gets this 403 on load; it shows "Manager role
+  required" (`integrity.component.spec.ts`) and reads the error body `{ error, code }` through
+  `getApiErrorMessage`. The rest of the UI gating belongs to VEZHA-211 / 217.
 - **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
   (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
   logs route are checked AFTER the role and membership check of each route and before anything goes
