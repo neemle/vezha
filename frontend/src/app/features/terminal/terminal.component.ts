@@ -13,11 +13,12 @@ import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { HttpErrorResponse } from '@angular/common/http';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
+import { serverAccessProbeUrl } from '../../core/services/access-probe';
 import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
 import { Server } from '../../core/models/server.model';
 
@@ -31,6 +32,7 @@ import { Server } from '../../core/models/server.model';
 export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly wsService = inject(WebSocketService);
+  private readonly translate = inject(TranslateService);
 
   readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
@@ -40,6 +42,8 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly connected = signal(false);
+  /** VEZHA-221: access to this server was revoked; the socket stopped retrying. */
+  readonly revoked = signal(false);
 
   private terminal: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
@@ -151,6 +155,15 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
     this.wsConn = this.wsService.connectReconnecting(
       `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/terminal`,
       {
+        // VEZHA-221: after a disconnect ask the server's detail route why;
+        // a 403/404 means access was revoked and the socket stops retrying.
+        accessProbeUrl: serverAccessProbeUrl(this.clusterId(), this.serverId()),
+        onRevoked: () => {
+          this.connected.set(false);
+          this.revoked.set(true);
+          const note = this.translate.instant('accessRevoked.terminalNote');
+          this.terminal?.write(`\r\n\x1b[31m${note}\x1b[0m\r\n`);
+        },
         onOpen: ({ reconnect }) => {
           this.connected.set(true);
           // Wipe the xterm buffer + scrollback before the new PTY
