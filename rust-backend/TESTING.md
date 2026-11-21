@@ -2168,7 +2168,7 @@ NATS, and its agent kept the shells of the tunnels the hub had closed. Now `Agen
   at the registration, so they read `AgentHub::stream_cleanups` before the newer stream connects.
   The snapshot `grpc/duplicate_connection.snap` is the only one that changed (4 lines replaced by 6).
 
-#### Caller classes of the pool and its cooldown (VEZHA-251)
+### Caller classes of the pool and its cooldown (VEZHA-251)
 
 `PgPool::get` is `get_as(CallerClass::Standard)`; the four unauthenticated gRPC entry points
 (`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the hello admission) and the enrolment retry's
