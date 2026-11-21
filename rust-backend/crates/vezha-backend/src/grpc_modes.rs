@@ -18,6 +18,9 @@ use uuid::Uuid;
 use crate::datetime::{self, Day, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
 use crate::proto::v1 as grpc;
+#[cfg(test)]
+use crate::telemetry_ingest::TelemetryIngestStats;
+use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
 
@@ -645,6 +648,8 @@ pub struct AgentHub {
     nats_sessions: RwLock<HashMap<String, NatsSession>>,
     /// What the NATS tunnel ownership checks did (VEZHA-174), for tests and operators.
     tunnel_relay: TunnelRelayCounters,
+    /// What the ingress validation of agent telemetry dropped (VEZHA-172), process-lifetime.
+    telemetry_ingest: TelemetryIngestCounters,
     /// Whether the consumer of `vezha.tunnel-out.*` refuses messages that name no owner (the
     /// subject of an older ingress node): see [`AgentHub::admit_tunnel_out`].
     tunnel_out_requires_owner: AtomicBool,
@@ -700,6 +705,7 @@ impl AgentHub {
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
             nats_sessions: RwLock::new(HashMap::new()),
             tunnel_relay: TunnelRelayCounters::default(),
+            telemetry_ingest: TelemetryIngestCounters::default(),
             tunnel_out_requires_owner: AtomicBool::new(tunnel_out_requires_owner_from_env()),
             nats_relays: RwLock::new(HashMap::new()),
             license_days: RwLock::new(HashMap::new()),
@@ -2030,6 +2036,12 @@ impl AgentHub {
         }
     }
 
+    /// TEST ONLY: what the telemetry ingress validation dropped so far (VEZHA-172).
+    #[cfg(test)]
+    pub(crate) fn telemetry_ingest_stats(&self) -> TelemetryIngestStats {
+        self.telemetry_ingest.stats()
+    }
+
     async fn send_payload(
         &self,
         server_id: Uuid,
@@ -3141,6 +3153,9 @@ async fn run_agent_loop(
     redis: Option<redis::aio::ConnectionManager>,
     nats: Option<async_nats::Client>,
 ) {
+    // The validation state of THIS stream (VEZHA-172): a reconnect is a new stream and starts
+    // with a full bucket and no sequence expectation.
+    let mut ingest = StreamIngest::new(tokio::time::Instant::now());
     loop {
         let message = tokio::select! {
             biased;
@@ -3151,7 +3166,15 @@ async fn run_agent_loop(
             message = inbound.message() => message,
         };
         match message {
-            Ok(Some(msg)) => {
+            Ok(Some(mut msg)) => {
+                // A telemetry frame that fails the ingress rules is dropped here, counted and
+                // logged; the stream itself is never closed for it.
+                if let Some(grpc::agent_to_server::Payload::Telemetry(sample)) =
+                    msg.payload.as_mut()
+                    && !screen_telemetry(hub, server_id, generation, sample, &mut ingest)
+                {
+                    continue;
+                }
                 tokio::select! {
                     biased;
                     _ = evicted.cancelled() => {
@@ -3170,6 +3193,35 @@ async fn run_agent_loop(
     }
 }
 
+/// Runs the ingress rules of VEZHA-172 ([`crate::telemetry_ingest`]) on one telemetry sample of a
+/// stream: rate, then sequence, then the content (non-finite values and the reserved `license.*`
+/// names are removed from the sample in place). Returns `false` when the whole frame is dropped.
+/// The drop is counted in the hub's counters and written to the log as numbers only (never a
+/// metric name or value: both are agent-controlled), at most one line per window per stream.
+/// Whatever the answer, the stream stays open.
+fn screen_telemetry(
+    hub: &AgentHub,
+    server_id: Uuid,
+    generation: StreamGeneration,
+    sample: &mut grpc::TelemetrySample,
+    ingest: &mut StreamIngest,
+) -> bool {
+    let (admission, log) = ingest.admit(sample, tokio::time::Instant::now(), &hub.telemetry_ingest);
+    if let Some(dropped) = log {
+        warn!(
+            %server_id,
+            generation,
+            rate_limited = dropped.rate_limited,
+            duplicate_seq = dropped.duplicate,
+            replayed_seq = dropped.replayed,
+            non_finite_values = dropped.non_finite,
+            reserved_license_metrics = dropped.reserved,
+            "agent telemetry dropped at ingress since the last line of this stream (counts only)"
+        );
+    }
+    admission == Admission::Accept
+}
+
 async fn handle_agent_message(
     hub: &AgentHub,
     server_id: Uuid,
@@ -3181,6 +3233,9 @@ async fn handle_agent_message(
     let Some(payload) = msg.payload else { return };
     match payload {
         grpc::agent_to_server::Payload::Telemetry(mut sample) => {
+            // The sample was screened by `screen_telemetry` in the read loop: whatever licence
+            // metric the agent reported is already gone (VEZHA-172), so this one, computed by
+            // the backend, is the only `license.*` the sample carries.
             // Inject cached license metric into the telemetry
             if let Some(days) = hub.get_license_days(server_id).await {
                 sample.metrics.push(grpc::MetricPoint {

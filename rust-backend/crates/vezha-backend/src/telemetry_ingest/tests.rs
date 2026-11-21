@@ -1,0 +1,567 @@
+//! Unit tests of the ingress validation of agent telemetry (VEZHA-172): one group per rule, no
+//! database, no socket, no sleeping (the clock is injected). The same rules through the real
+//! gRPC stream, NATS and the metrics database are in `grpc_ingress_tests/telemetry_ingest_tests.rs`.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::*;
+
+fn point(key: &str, value: f64) -> grpc::MetricPoint {
+    grpc::MetricPoint {
+        metric_key: key.to_string(),
+        labels: Default::default(),
+        value,
+    }
+}
+
+fn keys(metrics: &[grpc::MetricPoint]) -> Vec<&str> {
+    metrics.iter().map(|m| m.metric_key.as_str()).collect()
+}
+
+fn sample(seq: u64, metrics: Vec<grpc::MetricPoint>) -> grpc::TelemetrySample {
+    grpc::TelemetrySample {
+        seq,
+        metrics,
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// rule 1: non-finite values
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn nan_and_both_infinities_are_dropped_and_the_rest_is_kept_in_order() {
+    let mut metrics = vec![
+        point("a", 1.0),
+        point("nan", f64::NAN),
+        point("b", 2.0),
+        point("inf", f64::INFINITY),
+        point("ninf", f64::NEG_INFINITY),
+        point("c", -3.5),
+    ];
+    let report = filter_metrics(&mut metrics);
+    assert_eq!(keys(&metrics), ["a", "b", "c"]);
+    assert_eq!(
+        report,
+        FilterReport {
+            non_finite: 3,
+            reserved: 0
+        }
+    );
+}
+
+#[test]
+fn finite_extremes_are_not_non_finite() {
+    let mut metrics = vec![
+        point("max", f64::MAX),
+        point("min", f64::MIN),
+        point("tiny", f64::MIN_POSITIVE),
+        point("subnormal", 5e-324),
+        point("zero", 0.0),
+        point("negzero", -0.0),
+    ];
+    let report = filter_metrics(&mut metrics);
+    assert_eq!(metrics.len(), 6);
+    assert_eq!(report.dropped(), 0);
+}
+
+#[test]
+fn a_sample_of_only_bad_values_becomes_an_empty_metric_list() {
+    let mut metrics = vec![point("x", f64::NAN), point("y", f64::INFINITY)];
+    assert_eq!(filter_metrics(&mut metrics).non_finite, 2);
+    assert!(metrics.is_empty());
+    assert_eq!(
+        filter_metrics(&mut Vec::new()),
+        FilterReport::default(),
+        "an empty list is fine"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// rule 2: the reserved licence namespace
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_licence_namespace_is_reserved_in_both_spellings_any_case_and_with_padding() {
+    for key in [
+        "license.days_until_expiry",
+        "license.anything",
+        "license.",
+        "LICENSE.x",
+        "License.X",
+        "licence.x",
+        "LICENCE.days",
+        "Licence.Days_Until_Expiry",
+        " license.x",
+        "license.x ",
+        "\tlicense.days_until_expiry\n",
+        "license",
+        "LICENCE",
+        " License ",
+    ] {
+        assert!(is_reserved_metric_key(key), "{key:?} must be reserved");
+    }
+}
+
+#[test]
+fn names_outside_the_namespace_are_not_reserved() {
+    for key in [
+        "cpu.total",
+        "licensed.users",
+        "license_total",
+        "licenses.count",
+        "licenceplate.count",
+        "my.license.x",
+        "x.licence.y",
+        "lic.ense.x",
+        "licens.x",
+        "",
+        " ",
+        ".license.x",
+        // a character that only looks like one of the letters
+        "licen\u{0455}e.x",
+        "l\u{0131}cense.x",
+    ] {
+        assert!(!is_reserved_metric_key(key), "{key:?} must NOT be reserved");
+    }
+}
+
+#[test]
+fn a_prefix_test_never_panics_on_multibyte_text() {
+    // `get(..n)` is None inside a character: no panic, not reserved
+    for key in [
+        "\u{1F600}license.x",
+        "licens\u{00E9}.x",
+        "\u{00E9}",
+        "日本語.license",
+    ] {
+        assert!(!is_reserved_metric_key(key), "{key:?}");
+    }
+}
+
+#[test]
+fn reserved_names_are_dropped_whatever_their_value_and_labels() {
+    let mut forged = point("license.days_until_expiry", 9999.0);
+    forged
+        .labels
+        .insert("plan".to_string(), "total".to_string());
+    let mut metrics = vec![
+        point("cpu.total", 12.5),
+        forged,
+        point("LICENSE.x", 1.0),
+        point("licence.y", f64::NAN),
+        point("mem.used_pct", 40.0),
+    ];
+    let report = filter_metrics(&mut metrics);
+    assert_eq!(keys(&metrics), ["cpu.total", "mem.used_pct"]);
+    assert_eq!(
+        report,
+        FilterReport {
+            non_finite: 0,
+            reserved: 3
+        },
+        "a name that is reserved AND non-finite counts once, as reserved"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// rule 3: sequence numbers
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_new_stream_accepts_any_first_number() {
+    for first in [0u64, 1, 7, u64::MAX] {
+        assert_eq!(
+            SequenceGuard::new().observe(first),
+            SequenceVerdict::Accept,
+            "first {first}"
+        );
+    }
+}
+
+#[test]
+fn an_increasing_sequence_and_a_gap_are_accepted() {
+    let mut guard = SequenceGuard::new();
+    for seq in [1u64, 2, 3, 10, 11, 500, u64::MAX] {
+        assert_eq!(guard.observe(seq), SequenceVerdict::Accept, "{seq}");
+    }
+}
+
+#[test]
+fn a_repeat_is_a_duplicate_and_a_decrease_is_a_replay() {
+    let mut guard = SequenceGuard::new();
+    assert_eq!(guard.observe(5), SequenceVerdict::Accept);
+    assert_eq!(guard.observe(5), SequenceVerdict::Duplicate);
+    assert_eq!(guard.observe(4), SequenceVerdict::Replay);
+    assert_eq!(guard.observe(0), SequenceVerdict::Replay);
+    assert_eq!(guard.observe(5), SequenceVerdict::Duplicate);
+}
+
+#[test]
+fn a_dropped_number_does_not_move_the_expectation() {
+    let mut guard = SequenceGuard::new();
+    assert_eq!(guard.observe(10), SequenceVerdict::Accept);
+    assert_eq!(guard.observe(3), SequenceVerdict::Replay);
+    // 3 was refused, the expectation is still 10: 11 is next, 10 is still a repeat
+    assert_eq!(guard.observe(10), SequenceVerdict::Duplicate);
+    assert_eq!(guard.observe(11), SequenceVerdict::Accept);
+}
+
+#[test]
+fn a_new_guard_is_the_reset_of_a_reconnect() {
+    let mut old_stream = SequenceGuard::new();
+    assert_eq!(old_stream.observe(900), SequenceVerdict::Accept);
+    assert_eq!(old_stream.observe(1), SequenceVerdict::Replay);
+    // the agent reconnects and starts again at 1: a new stream owns a new guard
+    let mut new_stream = SequenceGuard::new();
+    assert_eq!(new_stream.observe(1), SequenceVerdict::Accept);
+    assert_eq!(new_stream.observe(2), SequenceVerdict::Accept);
+}
+
+#[test]
+fn a_sequence_of_zero_is_a_number_like_any_other() {
+    let mut guard = SequenceGuard::new();
+    assert_eq!(guard.observe(0), SequenceVerdict::Accept);
+    assert_eq!(
+        guard.observe(0),
+        SequenceVerdict::Duplicate,
+        "an agent that never numbers its samples sends 0 each time: only the first is taken"
+    );
+    assert_eq!(guard.observe(1), SequenceVerdict::Accept);
+}
+
+// ---------------------------------------------------------------------------------------------
+// rule 4: the token bucket (the clock is an argument)
+// ---------------------------------------------------------------------------------------------
+
+fn at(base: Instant, ms: u64) -> Instant {
+    base + Duration::from_millis(ms)
+}
+
+#[test]
+fn the_documented_constants() {
+    assert_eq!(RATE_PER_SECOND, 5, "sustained samples per second");
+    assert_eq!(BURST, 30, "burst");
+    assert!(
+        RATE_PER_SECOND >= 1 && BURST >= RATE_PER_SECOND,
+        "the real agent sends 1 sample a second: it must fit with room"
+    );
+    assert_eq!(LOG_WINDOW, Duration::from_secs(10));
+}
+
+#[test]
+fn a_full_bucket_lets_a_burst_through_and_then_refuses() {
+    let base = Instant::now();
+    let mut bucket = TokenBucket::standard(base);
+    let taken = (0..300).filter(|_| bucket.try_take(base)).count();
+    assert_eq!(
+        taken, BURST as usize,
+        "300 at one instant: the burst, no more"
+    );
+    assert!(!bucket.try_take(base));
+}
+
+#[test]
+fn the_bucket_refills_at_the_sustained_rate() {
+    let base = Instant::now();
+    let mut bucket = TokenBucket::new(5, 30, base);
+    for _ in 0..30 {
+        assert!(bucket.try_take(base));
+    }
+    assert!(!bucket.try_take(base), "empty");
+    // 5 per second: one token per 200 ms
+    assert!(!bucket.try_take(at(base, 199)), "199 ms: not yet");
+    assert!(bucket.try_take(at(base, 200)), "200 ms: one token");
+    assert!(!bucket.try_take(at(base, 200)), "and it is spent");
+    // one second later: five more, not six
+    let later = at(base, 1200);
+    let n = (0..20).filter(|_| bucket.try_take(later)).count();
+    assert_eq!(n, 5, "one second refills the rate, 5 tokens");
+}
+
+#[test]
+fn an_idle_bucket_refills_only_up_to_the_burst() {
+    let base = Instant::now();
+    let mut bucket = TokenBucket::standard(base);
+    for _ in 0..30 {
+        assert!(bucket.try_take(base));
+    }
+    // an hour later the bucket is full, not 18 000 tokens deep
+    let later = base + Duration::from_secs(3600);
+    let n = (0..300).filter(|_| bucket.try_take(later)).count();
+    assert_eq!(n, BURST as usize);
+}
+
+#[test]
+fn the_real_agents_rate_is_never_limited() {
+    // one sample a second for two hours
+    let base = Instant::now();
+    let mut bucket = TokenBucket::standard(base);
+    for second in 0..7200 {
+        assert!(bucket.try_take(at(base, second * 1000)), "second {second}");
+    }
+}
+
+#[test]
+fn a_steady_flood_gets_the_sustained_rate_plus_the_burst_and_no_more() {
+    // 100 samples a second for 10 s: 1000 frames
+    let base = Instant::now();
+    let mut bucket = TokenBucket::standard(base);
+    let taken = (0..1000u64)
+        .filter(|i| bucket.try_take(at(base, i * 10)))
+        .count();
+    // 30 at the start + 5/s over 9.99 s
+    assert!(
+        (30 + 49..=30 + 50).contains(&taken),
+        "burst + 10 s of 5/s, got {taken}"
+    );
+}
+
+#[test]
+fn a_clock_that_goes_backwards_adds_no_tokens() {
+    let base = Instant::now();
+    let mut bucket = TokenBucket::standard(at(base, 10_000));
+    for _ in 0..30 {
+        assert!(bucket.try_take(at(base, 10_000)));
+    }
+    assert!(!bucket.try_take(base), "an earlier instant is no refill");
+    assert!(!bucket.try_take(at(base, 5_000)));
+    assert!(bucket.try_take(at(base, 10_200)));
+}
+
+#[test]
+fn fractions_of_a_token_are_kept_between_calls() {
+    let base = Instant::now();
+    let mut bucket = TokenBucket::new(5, 1, base);
+    assert!(bucket.try_take(base));
+    // 4 calls 50 ms apart add 200 ms of refill together: one token, not zero
+    let results: Vec<bool> = (1..=4).map(|i| bucket.try_take(at(base, i * 50))).collect();
+    assert_eq!(results, [false, false, false, true]);
+}
+
+#[test]
+fn a_bucket_with_no_refill_never_refills() {
+    let base = Instant::now();
+    let mut bucket = TokenBucket::new(0, 2, base);
+    assert!(bucket.try_take(base));
+    assert!(bucket.try_take(base));
+    assert!(!bucket.try_take(base + Duration::from_secs(86_400)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// the per-stream state: order of the rules, counters, log window
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn an_accepted_sample_is_filtered_in_place_and_counted() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut ingest = StreamIngest::new(base);
+    let mut s = sample(
+        1,
+        vec![
+            point("cpu", 1.0),
+            point("nan", f64::NAN),
+            point("license.days_until_expiry", 9999.0),
+            point("mem", 2.0),
+        ],
+    );
+    let (admission, log) = ingest.admit(&mut s, base, &counters);
+    assert_eq!(admission, Admission::Accept);
+    assert_eq!(keys(&s.metrics), ["cpu", "mem"]);
+    assert_eq!(
+        counters.stats(),
+        TelemetryIngestStats {
+            accepted: 1,
+            non_finite: 1,
+            reserved: 1,
+            ..Default::default()
+        }
+    );
+    let log = log.expect("a dropped value is logged at once");
+    assert_eq!((log.non_finite, log.reserved), (1, 1));
+}
+
+#[test]
+fn a_clean_sample_is_not_logged_and_changes_only_the_accepted_count() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut ingest = StreamIngest::new(base);
+    let mut s = sample(1, vec![point("cpu", 1.0)]);
+    let (admission, log) = ingest.admit(&mut s, base, &counters);
+    assert_eq!((admission, log), (Admission::Accept, None));
+    assert_eq!(counters.accepted.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.stats().rate_limited, 0);
+}
+
+#[test]
+fn duplicates_and_replays_are_dropped_whole_and_counted_apart() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut ingest = StreamIngest::new(base);
+    let mut verdicts = Vec::new();
+    for seq in [5u64, 5, 4, 9, 9, 8, 10] {
+        let mut s = sample(seq, vec![point("cpu", 1.0)]);
+        verdicts.push(ingest.admit(&mut s, base, &counters).0);
+    }
+    use Admission::*;
+    assert_eq!(
+        verdicts,
+        [
+            Accept, Duplicate, Replayed, Accept, Duplicate, Replayed, Accept
+        ]
+    );
+    assert_eq!(
+        counters.stats(),
+        TelemetryIngestStats {
+            accepted: 3,
+            duplicate: 2,
+            replayed: 2,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn a_dropped_frame_keeps_its_metrics_untouched_and_counts_none_of_them() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut ingest = StreamIngest::new(base);
+    ingest.admit(&mut sample(5, vec![]), base, &counters);
+    let mut replay = sample(
+        2,
+        vec![
+            point("nan", f64::NAN),
+            point("license.x", 1.0),
+            point("ok", 1.0),
+        ],
+    );
+    assert_eq!(
+        ingest.admit(&mut replay, base, &counters).0,
+        Admission::Replayed
+    );
+    assert_eq!(replay.metrics.len(), 3, "the frame is dropped, not edited");
+    let stats = counters.stats();
+    assert_eq!((stats.non_finite, stats.reserved), (0, 0));
+}
+
+#[test]
+fn the_rate_is_checked_first_and_a_limited_frame_does_not_move_the_sequence() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut ingest = StreamIngest::new(base);
+    for seq in 1..=30u64 {
+        assert_eq!(
+            ingest.admit(&mut sample(seq, vec![]), base, &counters).0,
+            Admission::Accept
+        );
+    }
+    // the bucket is empty: even a perfectly good next frame is refused, and a replay is
+    // reported as the rate (the rate is the first rule)
+    assert_eq!(
+        ingest.admit(&mut sample(31, vec![]), base, &counters).0,
+        Admission::RateLimited
+    );
+    assert_eq!(
+        ingest.admit(&mut sample(1, vec![]), base, &counters).0,
+        Admission::RateLimited
+    );
+    // 200 ms later one token: 31 is still the next number (the refused 31 did not move it) and
+    // is accepted
+    assert_eq!(
+        ingest
+            .admit(&mut sample(31, vec![]), at(base, 200), &counters)
+            .0,
+        Admission::Accept
+    );
+    let stats = counters.stats();
+    assert_eq!((stats.accepted, stats.rate_limited), (31, 2));
+    assert_eq!((stats.duplicate, stats.replayed), (0, 0));
+}
+
+#[test]
+fn a_flood_is_counted_and_the_log_line_comes_once_per_window_with_the_counts() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut ingest = StreamIngest::new(base);
+    let mut lines: Vec<(u64, DropSummary)> = Vec::new();
+    // 300 frames at one instant, then 300 more 1 s apart in the same 10 s window... then one
+    // after the window
+    let mut seq = 0u64;
+    let mut send = |ingest: &mut StreamIngest, ms: u64| {
+        seq += 1;
+        let (_, log) = ingest.admit(&mut sample(seq, vec![]), at(base, ms), &counters);
+        if let Some(log) = log {
+            lines.push((ms, log));
+        }
+    };
+    for _ in 0..300 {
+        send(&mut ingest, 0);
+    }
+    for i in 1..9 {
+        for _ in 0..20 {
+            send(&mut ingest, i * 1000);
+        }
+    }
+    send(&mut ingest, 10_000);
+    for _ in 0..50 {
+        send(&mut ingest, 10_001);
+    }
+    // the first drop writes a line at once (frame 31, at 0 ms); then nothing until the window
+    // has passed (10 s): the line at 10 000 ms carries everything dropped in between
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0].0, 0);
+    assert_eq!(lines[0].1.rate_limited, 1, "the first drop only");
+    assert_eq!(lines[1].0, 10_000);
+    assert!(
+        lines[1].1.rate_limited > 200,
+        "the counts of the whole window are in the second line: {:?}",
+        lines[1].1
+    );
+    // every drop is in the counters whether or not it was logged
+    let stats = counters.stats();
+    assert_eq!(stats.accepted + stats.rate_limited, 300 + 8 * 20 + 1 + 50);
+    assert_eq!(stats.duplicate + stats.replayed + stats.non_finite, 0);
+}
+
+#[test]
+fn a_stream_that_drops_nothing_never_logs() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut ingest = StreamIngest::new(base);
+    for seq in 1..=100u64 {
+        let (admission, log) = ingest.admit(
+            &mut sample(seq, vec![point("a", 1.0)]),
+            at(base, seq * 1000),
+            &counters,
+        );
+        assert_eq!((admission, log), (Admission::Accept, None));
+    }
+}
+
+#[test]
+fn two_streams_do_not_share_a_bucket_or_a_sequence() {
+    let base = Instant::now();
+    let counters = TelemetryIngestCounters::default();
+    let mut one = StreamIngest::new(base);
+    let mut two = StreamIngest::new(base);
+    for seq in 1..=30u64 {
+        assert_eq!(
+            one.admit(&mut sample(seq, vec![]), base, &counters).0,
+            Admission::Accept
+        );
+    }
+    assert_eq!(
+        one.admit(&mut sample(31, vec![]), base, &counters).0,
+        Admission::RateLimited
+    );
+    // the other stream is untouched, and may use the same numbers
+    assert_eq!(
+        two.admit(&mut sample(1, vec![]), base, &counters).0,
+        Admission::Accept
+    );
+}
