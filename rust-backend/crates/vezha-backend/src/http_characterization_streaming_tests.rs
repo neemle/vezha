@@ -8372,6 +8372,292 @@ async fn a_failing_audit_write_does_not_fail_an_integrity_write() {
     }
 }
 
+/// Calls a write route as the Owner and lets the backend's own 30 s command timeout pass. The
+/// clock is moved by hand: once `command_is_out` says the command has left, the handler only waits
+/// on that timer, so 29 s must not end it and 31 s must. It is resumed before the request is
+/// awaited, because what follows (the audit row) is real database I/O that a paused clock would
+/// hurry along with its auto-advance.
+async fn call_through_the_command_timeout(
+    built: &Built,
+    route: &IntegrityWrite,
+    command_is_out: impl std::future::Future<Output = ()>,
+) -> super::http_harness::HttpResponse {
+    let request = call(
+        built,
+        Some(Who::Owner),
+        route.method,
+        route.path,
+        route.body,
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        response = &mut request => panic!(
+            "{}: the route answered before the command was sent: {}",
+            route.path,
+            response.status
+        ),
+        _ = command_is_out => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(
+        futures_util::poll!(&mut request).is_pending(),
+        "{}: the command timed out after 29 s",
+        route.path
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    request.await
+}
+
+/// The row of an integrity / forensic write whose outcome is unknown (VEZHA-211): the audit
+/// action of the route, the caller, the cluster and the server of the path and the client IP like
+/// every row of the nine routes, and as metadata the SAME ids as a successful row plus
+/// `"outcome": "unknown"` and a fixed `"reason"`; never what the agent said.
+async fn assert_unknown_outcome_row(
+    built: &Built,
+    route: &IntegrityWrite,
+    reason: &str,
+    agent_text: &str,
+) {
+    let (rows, metadata) = integrity_audit(built, route.action, "owner_user_id").await;
+    assert_eq!(rows, "1", "{}: audit rows {}", route.path, route.action);
+    let mut expected = json_of(route.audit);
+    expected["outcome"] = serde_json::json!("unknown");
+    expected["reason"] = serde_json::json!(reason);
+    assert_eq!(metadata, expected, "{}", route.path);
+    assert!(
+        !metadata.to_string().contains(agent_text),
+        "{}: the row carries what the agent said: {metadata}",
+        route.path
+    );
+}
+
+/// A call that ended in the 30 s timeout on the local stream did send its command: the agent may
+/// have run it. It answers the 504 it always did, and leaves one row marked `unknown`.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row() {
+    let (built, _dirs) = agent_app(AgentScript::Silent).await;
+    let agent = built.agent.as_ref().unwrap();
+    let all_rows = "SELECT count(*)::text FROM audit_log";
+    let seeded = scalar(&built, all_rows).await.parse::<usize>().unwrap();
+    for route in &INTEGRITY_WRITES {
+        let mark = agent.mark();
+        let response = call_through_the_command_timeout(
+            &built,
+            route,
+            agent.wait_for("the command at the silent agent", mark, STEP, |r| {
+                matches!(r, Received::Command { command_type, .. } if *command_type == route.command_type)
+                    .then_some(())
+            }),
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0013")),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+        assert!(
+            response.text().contains("Command timed out"),
+            "{}",
+            response.text()
+        );
+        assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
+    }
+    assert_eq!(
+        scalar(&built, all_rows).await,
+        (seeded + INTEGRITY_WRITES.len()).to_string()
+    );
+}
+
+/// The same over the NATS relay (the agent is on another node): the relay times out at 30 s after
+/// the publish (504 `0x000D0015`).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_that_time_out_on_the_nats_relay_leave_an_outcome_unknown_row() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Silent),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    for route in &INTEGRITY_WRITES {
+        let before = nats.published_on("vezha.cmd.").len();
+        let response = call_through_the_command_timeout(
+            &built,
+            route,
+            eventually("the command on the relay", || {
+                nats.published_on("vezha.cmd.").len() > before
+            }),
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0015")),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+        assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
+    }
+}
+
+/// An agent that answered `success` with an output that is not JSON (500 `0x000D0034`), or a
+/// relay reply that is no command result at all (500 `0x00FF000D`), has run the command: the row
+/// is marked `unknown`, and neither the output nor the parse error is in it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row() {
+    use super::characterization::AgentReply;
+    for (reply, code, agent_text) in [
+        (AgentReply::NotJson, "0x000D0034", "this is not json"),
+        (AgentReply::BadEnvelope, "0x00FF000D", "this is not an envelope"),
+    ] {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::Nats(reply), &dirs).await;
+        for route in &INTEGRITY_WRITES {
+            let response = call(
+                &built,
+                Some(Who::Owner),
+                route.method,
+                route.path,
+                route.body,
+            )
+            .await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::INTERNAL_SERVER_ERROR, Some(code)),
+                "{reply:?} {}: {}",
+                route.path,
+                response.text()
+            );
+            assert_unknown_outcome_row(&built, route, "unparsable_reply", agent_text).await;
+            assert_unknown_outcome_row(&built, route, "unparsable_reply", "expected value").await;
+        }
+    }
+}
+
+/// What does NOT leave a row (VEZHA-142 policy, VEZHA-211): a call the agent failed, refused or
+/// could not be reached for, and an unknown-outcome error that is not one (the agent said
+/// `success: false`). Refused callers are covered by the tests of the gates.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_that_certainly_did_not_run_leave_no_row() {
+    use super::characterization::AgentReply;
+    // success=false from the agent (500 0x000D0033): did not run
+    let dirs = TestDirs::create();
+    let failing = build_database_app(&SUITE, Env::Nats(AgentReply::Failure), &dirs).await;
+    let seeded = scalar(&failing, "SELECT count(*)::text FROM audit_log").await;
+    for route in &INTEGRITY_WRITES {
+        let response = call(
+            &failing,
+            Some(Who::Owner),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(
+            code_of(&response).as_deref(),
+            Some("0x000D0033"),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+    }
+    assert_eq!(
+        scalar(&failing, "SELECT count(*)::text FROM audit_log").await,
+        seeded
+    );
+    // no agent reachable at all (502 0x000D0011: nothing was sent): the plain app has neither a
+    // hub agent nor a relay
+    let dirs = TestDirs::create();
+    let offline = build_database_app(&SUITE, Env::AgentOffline, &dirs).await;
+    let seeded = scalar(&offline, "SELECT count(*)::text FROM audit_log").await;
+    for route in &INTEGRITY_WRITES {
+        let response = call(
+            &offline,
+            Some(Who::Owner),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::BAD_GATEWAY, Some("0x000D0011")),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+    }
+    assert_eq!(
+        scalar(&offline, "SELECT count(*)::text FROM audit_log").await,
+        seeded
+    );
+}
+
+/// The no-op policy (VEZHA-211): `{"ok":true,"note":"watch did not exist"}` for a watch delete and
+/// `{"ok":true,"started":false,"busy":true}` for a snapshot run are accepted replies that the
+/// caller gets unchanged, but nothing happened on the host, so they are NOT audited as actions
+/// (the same rule as a refusal, VEZHA-142); the other seven writes with a plain `{"ok":true}` are.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_the_agent_reports_as_no_ops_leave_no_row() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::NoOp),
+        &dirs,
+    )
+    .await;
+    let all_rows = "SELECT count(*)::text FROM audit_log";
+    let seeded = scalar(&built, all_rows).await.parse::<usize>().unwrap();
+    for route in &INTEGRITY_WRITES {
+        let response = call(
+            &built,
+            Some(Who::Owner),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", route.path);
+        let expected = match route.command_type {
+            26 => serde_json::json!({"ok": true, "note": "watch did not exist"}),
+            33 => serde_json::json!({"ok": true, "started": false, "busy": true}),
+            _ => serde_json::json!({"ok": true}),
+        };
+        assert_eq!(response.json(), expected, "{}", route.path);
+        let rows = scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = '{}' \
+                 AND actor_id = '{{owner_user_id}}'",
+                route.action
+            ),
+        )
+        .await;
+        let is_no_op = matches!(route.command_type, 26 | 33);
+        assert_eq!(
+            rows,
+            if is_no_op { "0" } else { "1" },
+            "{}: {}",
+            route.path,
+            route.action
+        );
+    }
+    assert_eq!(
+        scalar(&built, all_rows).await,
+        (seeded + INTEGRITY_WRITES.len() - 2).to_string()
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn service_container_and_prune_commands_ride_nats_when_the_agent_is_on_another_node() {

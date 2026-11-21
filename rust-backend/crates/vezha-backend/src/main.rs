@@ -15257,20 +15257,20 @@ async fn forensic_start(
     require_total_license(&state, server_id).await?;
     let days = body.days.unwrap_or(7).clamp(1, 30);
     let params = HashMap::from([("days".to_string(), days.to_string())]);
-    let result = run_agent_json_command(&state, server_id, 20, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        20,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "ForensicReportStart",
-            serde_json::json!({ "days": days }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "ForensicReportStart",
+            metadata: serde_json::json!({ "days": days }),
+        },
+    )
+    .await
 }
 
 async fn forensic_status(
@@ -15322,20 +15322,20 @@ async fn forensic_delete(
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 23, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        23,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "ForensicReportDelete",
-            serde_json::json!({ "report_id": report_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "ForensicReportDelete",
+            metadata: serde_json::json!({ "report_id": report_id }),
+        },
+    )
+    .await
 }
 
 // ───── Directory integrity (Total plan) ─────
@@ -15404,20 +15404,20 @@ async fn integrity_watch_create(
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let params = build_watch_set_params(None, &body)?;
-    let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        25,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchCreate",
-            serde_json::json!({ "path": body.path }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchCreate",
+            metadata: serde_json::json!({ "path": body.path }),
+        },
+    )
+    .await
 }
 
 async fn integrity_watch_get(
@@ -15445,20 +15445,20 @@ async fn integrity_watch_update(
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = build_watch_set_params(Some(&watch_id), &body)?;
-    let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        25,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchUpdate",
-            serde_json::json!({ "watch_id": watch_id, "path": body.path }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchUpdate",
+            metadata: serde_json::json!({ "watch_id": watch_id, "path": body.path }),
+        },
+    )
+    .await
 }
 
 async fn integrity_watch_delete(
@@ -15472,20 +15472,20 @@ async fn integrity_watch_delete(
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 26, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        26,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchDelete",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchDelete",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 // ───── Per-watch lifecycle ─────
@@ -15501,20 +15501,20 @@ async fn integrity_reset_baseline(
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 27, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        27,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityBaselineReset",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityBaselineReset",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 async fn integrity_snapshot_list(
@@ -15540,20 +15540,20 @@ async fn integrity_snapshot_run_now(
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 33, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        33,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegritySnapshotRun",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegritySnapshotRun",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 async fn integrity_diff_start(
@@ -15578,20 +15578,20 @@ async fn integrity_diff_start(
         ("from_ts".to_string(), body.from_ts),
         ("to_ts".to_string(), body.to_ts),
     ]);
-    let result = run_agent_json_command(&state, server_id, 29, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        29,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityDiffStart",
-            audit,
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityDiffStart",
+            metadata: audit,
+        },
+    )
+    .await
 }
 
 async fn integrity_diff_status(
@@ -15657,22 +15657,22 @@ async fn integrity_diff_delete(
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 32, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        32,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityDiffDelete",
+            auth: &auth,
+            action: "IntegrityDiffDelete",
             // the watch id of the path is never sent to the agent nor validated by this
             // route, so it is not written either
-            serde_json::json!({ "report_id": report_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            metadata: serde_json::json!({ "report_id": report_id }),
+        },
+    )
+    .await
 }
 
 /// Shared upsert-params builder. The agent treats empty `watch_id` as
@@ -18062,6 +18062,98 @@ async fn audit_server_write(
         ip.as_deref(),
     )
     .await;
+}
+
+/// Whether the agent ANSWERED that the command changed nothing (VEZHA-211): the delete of a
+/// watch that was already gone (`{"ok": true, "note": "watch did not exist"}`) and a snapshot
+/// run that did not start because another cycle was running (`{"ok": true, "started": false,
+/// "busy": true}`; `agent/src/integrity.rs`). Both are accepted replies (`agent_reply_accepted`)
+/// but no action happened on the host, which is what an audit row records, so they leave no
+/// row: the same rule as for a refusal and for an agent failure (VEZHA-142), and what the
+/// caller wanted to know (the watch is gone, a cycle is running) is in the reply it gets.
+fn agent_reply_changed_nothing(reply: &serde_json::Value) -> bool {
+    reply.get("started").and_then(serde_json::Value::as_bool) == Some(false)
+        || reply.get("note").and_then(serde_json::Value::as_str) == Some("watch did not exist")
+}
+
+/// Why the outcome of an agent command that WAS sent is unknown (VEZHA-211), from the error
+/// the call ended in; `None` for every other error. The command had left the backend and the
+/// agent may well have run it:
+/// - the 30 s wait ended with no answer (504, `0x000D0013` on the local stream, `0x000D0015` on
+///   the NATS relay: the hub and the relay only time out after the command was sent),
+/// - the agent answered with an output that is not JSON (`0x000D0034`), or the NATS reply
+///   envelope was not (`0x00FF000D`).
+///
+/// Errors that happen BEFORE the command leaves (no agent, a failed publish) and the agent's own
+/// `success: false` (`0x000D0033`) mean it did not run, and stay unaudited.
+fn unknown_outcome_reason(error: &ApiError) -> Option<&'static str> {
+    match error.code {
+        0x000D0013 | 0x000D0015 => Some("timeout"),
+        0x000D0034 | 0x00FF000D => Some("unparsable_reply"),
+        _ => None,
+    }
+}
+
+/// The audit row an integrity / forensic write leaves, written by
+/// `run_agent_json_command_audited` once the call has ended (VEZHA-104, VEZHA-211).
+struct AuditedWrite<'a> {
+    headers: &'a HeaderMap,
+    /// The cluster of the server, as the role gate returned it.
+    cluster_id: Uuid,
+    auth: &'a AuthContext,
+    action: &'static str,
+    /// Small JSON, ids and paths only: never what the agent answered.
+    metadata: serde_json::Value,
+}
+
+/// `run_agent_json_command` for a write that leaves an audit row. The row is a record of what
+/// was done on the host, so:
+/// - the agent ACCEPTED the command and changed something: one row with `metadata`;
+/// - the call ended with an unknown outcome (`unknown_outcome_reason`): one row with the same
+///   action and `metadata` plus `"outcome": "unknown"` and a fixed `"reason"` (`timeout` or
+///   `unparsable_reply`), never the agent's text; a row without `outcome` is a success;
+/// - the agent refused, failed, answered that nothing changed (`agent_reply_changed_nothing`),
+///   or the command never left: no row. A refused CALLER (a role or membership 403) never gets
+///   here, and is not recorded either (the policy of VEZHA-142).
+///
+/// The reply or the error is returned as it always was.
+async fn run_agent_json_command_audited(
+    state: &AppState,
+    server_id: Uuid,
+    cmd_type: i32,
+    params: HashMap<String, String>,
+    audit: AuditedWrite<'_>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let outcome = run_agent_json_command(state, server_id, cmd_type, params).await;
+    let metadata = match &outcome {
+        Ok(Json(reply))
+            if agent_reply_accepted(reply) && !agent_reply_changed_nothing(reply) =>
+        {
+            Some(audit.metadata.clone())
+        }
+        Ok(_) => None,
+        Err(error) => unknown_outcome_reason(error).map(|reason| {
+            let mut metadata = audit.metadata.clone();
+            if let Some(map) = metadata.as_object_mut() {
+                map.insert("outcome".into(), serde_json::json!("unknown"));
+                map.insert("reason".into(), serde_json::json!(reason));
+            }
+            metadata
+        }),
+    };
+    if let Some(metadata) = metadata {
+        audit_server_write(
+            state,
+            audit.headers,
+            audit.cluster_id,
+            audit.auth,
+            server_id,
+            audit.action,
+            metadata,
+        )
+        .await;
+    }
+    outcome
 }
 
 /// Membership check plus the caller's effective rank against `max_rank`

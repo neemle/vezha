@@ -442,6 +442,17 @@ pub(crate) enum AgentReply {
     /// `success` with the output `{"error":"from snapshot not found: baseline"}`: the
     /// other refusal shape of the real agent (diff start), with no `ok` at all.
     ErrorOnly,
+    /// (VEZHA-211) Never answers: the backend ends the call with its own 30 s timeout (504
+    /// `0x000D0015`), a call whose outcome on the host is unknown.
+    Silent,
+    /// (VEZHA-211) Answers with bytes that are no command result envelope at all (500
+    /// `0x00FF000D`): the command was sent, so its outcome is unknown too.
+    BadEnvelope,
+    /// (VEZHA-211) `success` with the replies of the real agent that say nothing changed: the
+    /// watch delete (command 26) `{"ok":true,"note":"watch did not exist"}`, the snapshot run
+    /// (33) `{"ok":true,"started":false,"busy":true}`, and plain `{"ok":true}` for every other
+    /// command.
+    NoOp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -953,6 +964,20 @@ async fn start_stubs(env: Env) -> Stubs {
             nats.respond("vezha.cmd.", move |request| {
                 let command_type = request.json()["command_type"].clone();
                 let (success, output, error) = match reply {
+                    AgentReply::Silent => return None,
+                    AgentReply::BadEnvelope => return Some(b"this is not an envelope".to_vec()),
+                    AgentReply::NoOp => (
+                        true,
+                        match command_type.as_i64() {
+                            Some(26) => serde_json::json!({"ok": true, "note": "watch did not exist"}),
+                            Some(33) => {
+                                serde_json::json!({"ok": true, "started": false, "busy": true})
+                            }
+                            _ => serde_json::json!({"ok": true}),
+                        }
+                        .to_string(),
+                        "",
+                    ),
                     AgentReply::Json => (
                         true,
                         serde_json::json!({"stub": true, "commandType": command_type}).to_string(),
@@ -1331,6 +1356,9 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 AgentReply::Empty => "success and an empty output",
                 AgentReply::Refused => "success and the output {\"ok\":false,\"error\":...}",
                 AgentReply::ErrorOnly => "success and the output {\"error\":...}",
+                AgentReply::Silent => "no answer at all",
+                AgentReply::BadEnvelope => "bytes that are not a command result",
+                AgentReply::NoOp => "success and the no-op outputs of the real agent",
             }
         )],
         Env::Agent(script) => vec![format!(

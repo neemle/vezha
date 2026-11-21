@@ -531,6 +531,59 @@ fn the_agent_reply_of_a_refused_integrity_write_is_not_accepted() {
     }
 }
 
+/// No-op replies (VEZHA-211): the two accepted replies of the real agent that say nothing changed
+/// leave no audit row, and nothing else is read as a no-op.
+#[test]
+fn the_agent_replies_that_changed_nothing_are_the_two_the_agent_sends() {
+    use serde_json::json;
+    for reply in [
+        json!({"ok": true, "note": "watch did not exist"}),
+        json!({"ok": true, "started": false, "busy": true}),
+    ] {
+        assert!(agent_reply_accepted(&reply), "{reply} is an accepted reply");
+        assert!(agent_reply_changed_nothing(&reply), "{reply} changed nothing");
+    }
+    for reply in [
+        json!({"ok": true}),
+        json!({"ok": true, "started": true}),
+        json!({"ok": true, "baselineBuilding": true}),
+        json!({"ok": true, "watchId": "w1", "baselineBuilding": true}),
+        json!({"reportId": "r1"}),
+        json!({"ok": true, "note": "something else"}),
+        json!({"started": "no"}),
+        json!({}),
+    ] {
+        assert!(!agent_reply_changed_nothing(&reply), "{reply} did something");
+    }
+}
+
+/// Which failed calls leave an outcome-unknown row (VEZHA-211): exactly those that ended after the
+/// command was sent, with no usable answer.
+#[test]
+fn only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome() {
+    let error = |code: u64| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code,
+        message: "irrelevant".into(),
+    };
+    for (code, reason) in [
+        (0x000D0013, "timeout"),
+        (0x000D0015, "timeout"),
+        (0x000D0034, "unparsable_reply"),
+        (0x00FF000D, "unparsable_reply"),
+    ] {
+        assert_eq!(unknown_outcome_reason(&error(code)), Some(reason), "{code:#x}");
+    }
+    // the command never left (no agent, a failed subscribe, flush or publish), the agent said
+    // `success: false`, the hub failed to send or lost the waiter: not recorded
+    for code in [
+        0x000D0011, 0x000D0012, 0x000D0014, 0x000D0008, 0x000D0009, 0x000D000A, 0x000D000B,
+        0x000D0033, 0x000B000E, 0x00030022,
+    ] {
+        assert_eq!(unknown_outcome_reason(&error(code)), None, "{code:#x}");
+    }
+}
+
 /// `with_grants_table`: `cluster_access_grants` is a table of older deployments that the business
 /// schema never creates (the handlers fall back on "undefined table"); a grant holder acts as the
 /// owner only where the table exists, and a member row wins over a grant (a Viewer who also holds
@@ -717,10 +770,19 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
             .collect();
-        if name.starts_with("execute_agent_command") || name == "run_agent_json_command" {
+        if name.starts_with("execute_agent_command")
+            || name == "run_agent_json_command"
+            || name == "run_agent_json_command_audited"
+        {
             continue; // the senders themselves
         }
-        for marker in ["run_agent_json_command(", "execute_agent_command("] {
+        // `run_agent_json_command_audited(state, server_id, command, params, audit)` is the same
+        // send with an audit row (VEZHA-211): the command is the third argument of all three
+        for marker in [
+            "run_agent_json_command(",
+            "run_agent_json_command_audited(",
+            "execute_agent_command(",
+        ] {
             let mut from = 0;
             while let Some(found) = signature[from..].find(marker) {
                 let call = from + found;
@@ -804,6 +866,12 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
         source.matches(".send_command(").count(),
         1,
         "a second way to send a command to a connected agent"
+    );
+    // every integrity / forensic write goes through the audited sender: the nine routes, once each
+    assert_eq!(
+        source.matches("run_agent_json_command_audited(").count(),
+        9 + 1, // the nine handlers and the definition
+        "an integrity / forensic write that sends without the audit row, or a new one"
     );
     assert_eq!(
         source.matches("format!(\"vezha.cmd.{server_id}\")").count(),
