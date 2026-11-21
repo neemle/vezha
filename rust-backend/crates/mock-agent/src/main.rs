@@ -62,6 +62,10 @@ struct Cli {
     /// Self-terminate after N seconds. 0 = run forever (default).
     #[arg(long, default_value_t = 0)]
     duration_secs: u64,
+    /// Endpoint of the agent stream when it is not the enrollment endpoint (the backend's
+    /// `business-api` mode serves the stream, `enrollment` mode the join). Default: `--endpoint`.
+    #[arg(long)]
+    stream_endpoint: Option<String>,
     /// Report one host process whose full command line is this text (for checks of what a
     /// caller of the live-telemetry stream is shown: VEZHA-215). Its executable is the first
     /// word. Default: no process entries.
@@ -159,11 +163,15 @@ async fn enrol_or_reconnect(cli: &Cli) -> Result<EnrolResult> {
 }
 
 async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
-    let channel = Channel::from_shared(cli.endpoint.clone())?
-        .connect_timeout(Duration::from_secs(10))
-        .connect()
-        .await
-        .context("connect ingress")?;
+    let channel = Channel::from_shared(
+        cli.stream_endpoint
+            .clone()
+            .unwrap_or_else(|| cli.endpoint.clone()),
+    )?
+    .connect_timeout(Duration::from_secs(10))
+    .connect()
+    .await
+    .context("connect ingress")?;
     let mut client = AgentControlClient::new(channel);
 
     let (tx, rx) = mpsc::channel::<AgentToServer>(64);
