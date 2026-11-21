@@ -18573,6 +18573,105 @@ mod tests {
         }
     }
 
+    /// VEZHA-202 QA: swagger lists, per status, exactly the `0x0006xxxx` codes the two Email OTP
+    /// handlers answer with. The handler source is the oracle: every `ApiError::<kind>(0x0006....`
+    /// in `send_channel_otp` / `verify_channel_otp` must be named under that kind's status in the
+    /// operation's responses, and no `0x0006....` code may be documented that the handler does not
+    /// return (the shared `0x0006001B` helper and the `0x00FF0006` uuid parse are added by hand).
+    #[test]
+    fn swagger_documents_exactly_the_codes_the_email_otp_handlers_return() {
+        use std::collections::BTreeSet;
+
+        /// Every `0x` + 8 hex digits in `text`, with the offset it starts at.
+        fn codes_in(text: &str) -> Vec<(usize, String)> {
+            let mut found = Vec::new();
+            let mut from = 0;
+            while let Some(at) = text[from..].find("0x") {
+                let idx = from + at;
+                from = idx + 2;
+                if let Some(code) = text.get(idx..idx + 10)
+                    && code[2..].chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    found.push((idx, code.to_string()));
+                }
+            }
+            found
+        }
+
+        let spec = serde_json::from_str::<serde_json::Value>(SWAGGER_SPEC_JSON)
+            .expect("swagger spec json should be valid");
+        let source = include_str!("main.rs");
+        let routes = [
+            ("send-otp", "async fn send_channel_otp("),
+            ("verify-otp", "async fn verify_channel_otp("),
+        ];
+        for (route, handler) in routes {
+            let start = source.find(handler).expect("the handler is in main.rs");
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").expect("the handler ends at column 0")];
+
+            // (status, code) the handler itself returns
+            let mut returned: BTreeSet<(String, String)> = BTreeSet::new();
+            for (at, code) in codes_in(body) {
+                if !code.starts_with("0x0006") {
+                    continue;
+                }
+                let Some(ctor) = body[..at].rfind("ApiError::") else {
+                    continue;
+                };
+                let after = &body[ctor + "ApiError::".len()..at];
+                let (kind, args) = after.split_once('(').unwrap_or((after, "x"));
+                if !args.trim().is_empty() {
+                    continue; // a comment or a string that mentions a code, not a constructor call
+                }
+                let status = match kind {
+                    "bad_request" => "400",
+                    "unauthorized" => "401",
+                    "forbidden" => "403",
+                    "not_found" => "404",
+                    "too_many_requests" => "429",
+                    "internal" => "500",
+                    other => panic!("{route}: unknown ApiError kind {other}"),
+                };
+                returned.insert((status.to_string(), code));
+            }
+            // answers that come from a helper and not from a literal in the handler body
+            returned.insert(("429".to_string(), "0x0006001B".to_string())); // email_verify_locked_error
+            returned.insert(("400".to_string(), "0x00FF0006".to_string())); // parse_uuid
+
+            let operation = spec["paths"]
+                [format!("/api/notifications/channels/{{channel_id}}/{route}")]["post"]
+                .as_object()
+                .unwrap_or_else(|| panic!("swagger has no POST for {route}"));
+            let mut documented: BTreeSet<(String, String)> = BTreeSet::new();
+            for (status, response) in operation["responses"].as_object().expect("responses") {
+                let description = response["description"].as_str().expect("description");
+                for (_, code) in codes_in(description) {
+                    documented.insert((status.clone(), code));
+                }
+            }
+
+            for (status, code) in &returned {
+                assert!(
+                    documented.contains(&(status.clone(), code.clone())),
+                    "{route}: the handler returns {status} {code} but swagger does not document it"
+                );
+            }
+            for (status, code) in &documented {
+                if code.starts_with("0x0006") {
+                    assert!(
+                        returned.contains(&(status.clone(), code.clone())),
+                        "{route}: swagger documents {status} {code} but the handler never returns it"
+                    );
+                }
+            }
+            assert!(
+                returned.len() >= 6,
+                "{route}: the scan of the handler found too little ({returned:?})"
+            );
+        }
+    }
+
     #[test]
     fn find_invalid_chart_ids_reports_unknown_values() {
         let selected = vec![
