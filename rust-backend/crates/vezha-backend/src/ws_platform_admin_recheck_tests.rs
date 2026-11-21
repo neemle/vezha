@@ -722,7 +722,7 @@ async fn db_a_blackhole_cannot_hold_a_demoted_platform_admins_sessions_past_the_
     tokio::time::sleep(StdDuration::from_millis(200)).await;
     assert!(
         !dashboard.is_finished() && !tunnel.is_finished(),
-        "the outage lasts, so do the sessions (no bound: VEZHA-214)"
+        "the outage lasts, so do the sessions (administrators' sessions are exempt from the unanswered-tick limit: VEZHA-214)"
     );
 
     // the network is back: the next tick reads the flag and ends both

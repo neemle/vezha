@@ -17585,8 +17585,10 @@ fn extract_streaming_token<'a>(
 /// Without it a session is authorised once, at its upgrade, and a user blocked, deleted,
 /// removed from the cluster or demoted mid-session keeps it until they close the tab.
 ///
-/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so that revoking a user takes
-/// effect within a minute) and asks our own database, in this order:
+/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s). A revocation takes effect up to 60 s
+/// later while the database answers; during a database outage, at the next tick that can read the
+/// status (VEZHA-214; see the unanswered-tick limit below). It asks our own database, in this
+/// order:
 ///
 /// 1. the account status of the captured user id (`read_account_standing`, the statement of
 ///    `reject_if_blocked_or_deleted`, which also returns the STORED platform-admin flag of the
@@ -17630,9 +17632,9 @@ fn extract_streaming_token<'a>(
 /// default): at the limit the session ends with a log line; an answered tick resets the count.
 /// Administrators are exempt (`SessionRecheck::holds_admin_authority`: their tunnels are the
 /// repair terminals of the very outage), decided from what the session already holds, never from
-/// a query. So a non-administrator revoked while this process cannot reach the database keeps
-/// the session for at most the limit's worth of ticks (up to a minute more for the revocation
-/// itself); an administrator, until a tick can ask. This is a conservative default of an OWNER
+/// a query. So the revocation latency is up to 60 s while the database answers; during a database
+/// outage a non-administrator's session is kept for at most the limit's worth of ticks and an
+/// administrator's until the next tick that can read the status. This is a conservative default of an OWNER
 /// decision (the limit, and whether 0 = no bound is wanted, are the owner's to change by the
 /// variable). Only a 403 / 404 closes otherwise.
 ///

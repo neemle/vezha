@@ -200,8 +200,10 @@ then the SAME gate the route used at the upgrade (`SessionRecheck`): the Admin g
 for the SSE stream, nothing more for the dashboard socket (`SessionRecheck::PlatformAdmin`: its only
 gate is the platform-admin flag, see the next paragraph but one). A 403 or 404 ends the session (a WebSocket is dropped with no close
 frame, an SSE body simply ends, no final event); any other answer (a failed lookup, a 500, a 503)
-keeps it and logs a warn, with no bound on how many ticks in a row (the outage grace is VEZHA-214;
-a tick that gets no answer at all is bounded in time, see below). A demotion below Admin
+keeps it and logs a warn. How many such ticks in a row are kept is bounded for a NON-administrator
+since VEZHA-214 (`SESSION_UNANSWERED_TICK_LIMIT`, default 5, 0 = no bound, start-up refuses a value
+above 1440; an answered tick resets the count; see "The outage grace" below); a tick that gets no
+answer at all is bounded in time, see below. A demotion below Admin
 ends a tunnel and does not end an SSE stream (membership only; it does redact the command lines of an Admin-level stream from the next event, VEZHA-215). `LookupFailure` is how the one
 gate ladder tells the two worlds apart: a request gate folds a failed membership lookup into "no
 access" (`Deny`, as always), the watchdog asks with `Surface` and gets a 500 it can keep. Without
@@ -324,7 +326,26 @@ connection (`PgConn`, an `Arc`), not a read guard of a lock, so the replacement 
 the application's own statements that are stuck on the old connection (with a guard held for the
 length of a statement, one stuck HTTP request would hold the revoked session open). The 10 s bound is the 10 s connect
 bound of `POSTGRES_CONNECT_TIMEOUT`: a reconnect the database does not answer is cut by the
-earlier of the two. The unbounded number of such ticks is unchanged (VEZHA-214).
+earlier of the two. The number of such ticks in a row is bounded for a non-administrator by
+VEZHA-214 (see "The outage grace" below).
+
+**The outage grace (VEZHA-214; the owner has not decided: the conservative default, changeable).**
+The watchdog counts the CONSECUTIVE ticks of a session that could not ask the database (the account
+status unreadable, a failed lookup in the gate, the tick's own 10 s bound run out). At
+`SESSION_UNANSWERED_TICK_LIMIT` (environment variable, default 5 = about 5 minutes of outage) the
+session of a NON-administrator ends with a warn line (setting, user, count); an answered tick resets
+the count. `0` turns the bound off (the behaviour before VEZHA-214), a value above 1440 stops the
+start-up. Administrators are exempt (their tunnels are the repair terminals of the outage), decided
+from what the session already holds and never from a query that could fail in the outage
+(`SessionRecheck::holds_admin_authority`): the dashboard socket, every tunnel and the historical
+stream (the Admin gate admits platform admins, cluster Owners, Admins and grant holders only), a
+platform admin's live stream, and a live stream that shows full command lines (re-read at each tick);
+a Manager's or Viewer's live stream is not exempt. The exemption is the authority of the upgrade: a
+demotion during an outage applies at the first tick that can ask. The live-telemetry stream
+(VEZHA-139) and the historical stream (VEZHA-220) run the same watchdog, so both get the bound.
+Tests: `src/session_grace_tests.rs` (the counting table, the setting's bounds, the configuration,
+who is exempt, the real watchdog on a cut database) and, against the real Postgres,
+`ws_session_recheck_tests::db_unanswered_ticks_end_a_members_session_at_the_limit_an_answer_resets_and_admins_stay`.
 
 Tests, all in `src/ws_session_recheck_tests.rs`: plain tier on `FaultyPostgres::never_answering_a_query`
 (`a_tick_that_gets_no_answer_gives_up_within_its_bound_and_keeps_every_kind_of_session`,
@@ -376,8 +397,8 @@ Decisions of the TL review of VEZHA-218 (what the design does NOT do, on purpose
 - The 10 s bound also discards a slow answer that would have come: a tick that takes longer than
   10 s keeps the session, so a database that is merely very slow (every tick over 10 s) keeps a
   revoked session open for as long as it stays that slow, where the late answer used to close it.
-  On a healthy database a tick takes milliseconds, so this is an outage case, with the unbounded
-  number of kept ticks of VEZHA-214.
+  On a healthy database a tick takes milliseconds, so this is an outage case, bounded for a
+  non-administrator by the outage grace of VEZHA-214.
 - The tick re-check covers the terminal, VNC and docker-exec WebSockets, the live-telemetry SSE
   stream, the HISTORICAL-metrics SSE stream (VEZHA-220: it used to have no watchdog at all) and
   the admin dashboard socket.
@@ -387,11 +408,14 @@ Decisions of the TL review of VEZHA-218 (what the design does NOT do, on purpose
 
 #### What a revoked user sees, and when (VEZHA-221)
 
-- **Latency: up to 60 s, plus the outage grace.** A revocation (removed from the cluster, blocked,
-  deleted, demoted below Admin for a tunnel, server deleted; VEZHA-139, 218, 219, 220) takes effect
-  at the NEXT watchdog tick, so the session lives up to `WS_REAUTH_INTERVAL` (60 s) after the change
-  in the database, and longer while ticks get no answer (VEZHA-214). A new upgrade or request is
-  refused at once; only the session that was already open waits for its tick.
+- **Latency: up to 60 s while the database answers; during a database outage until the next tick
+  that can read the status.** A revocation (removed from the cluster, blocked, deleted, demoted below
+  Admin for a tunnel, server deleted; VEZHA-139, 218, 219, 220) takes effect at the NEXT watchdog
+  tick, so the session lives up to `WS_REAUTH_INTERVAL` (60 s) after the change in the database while
+  the database answers. While ticks get no answer a non-administrator's session ends after
+  `SESSION_UNANSWERED_TICK_LIMIT` ticks in a row (5 by default), an administrator's stays until a tick
+  can read the status (VEZHA-214). A new upgrade or request is refused at once; only the session that
+  was already open waits for its tick.
 - **No signal on the wire (known limit).** The backend ends a tunnel by dropping its socket (no close
   frame, so the browser reports a plain 1006) and ends an SSE body without a final event. A final
   "access revoked" close frame or event was considered and NOT added: the socket is moved into the
@@ -812,7 +836,9 @@ an agent that is really connected to the hub.
   Admin gate) and drops to redacted lines from its next event when the caller is no longer an Admin
   (the stream is NOT closed: membership is all it needs); it never goes the other way (a promotion
   shows at the next stream), and a tick that cannot answer leaves the flag as it is (a demoted Admin
-  keeps full lines for the length of a database outage plus up to a minute; redacting on a failed
+  keeps full lines up to 60 s while the database answers; during a database outage until the next
+  tick that can read the status, such a stream being an administrator's and so exempt from the
+  unanswered-tick limit of VEZHA-214; redacting on a failed
   lookup was rejected: every blip would take the lines from every Admin until the next stream). The
   platform-admin half of the caller is the STORED flag the tick already reads with the account status
   (VEZHA-219, `current_authority`: no extra query, and a token that gave no verdict, `Unknown` or
