@@ -1,7 +1,9 @@
-//! The five server role gates (`verify_server_admin_access` for the remote-control routes,
+//! The six server role gates (`verify_server_admin_access` for the remote-control routes,
 //! `verify_server_container_logs_access` for the container logs read: VEZHA-141,
 //! `verify_server_manager_access` for service / container control and image prune: VEZHA-137,
 //! `verify_server_forensics_write_access` for the integrity and forensic write routes: VEZHA-104,
+//! `verify_server_integrity_admin_access` for the three of them that can blind the monitoring:
+//! VEZHA-211,
 //! `verify_server_forensics_read_access` for their seven read routes: VEZHA-216)
 //! against the documented ladder Owner > Admin > Manager > Viewer, on both storage paths.
 //!
@@ -20,11 +22,12 @@ use crate::pg_test_harness::TestDb;
 enum Expect {
     /// Every gate passes (Owner, Admin, platform admin, owner-equivalent grant).
     Both,
-    /// Only the manager-level gates pass (Manager): 0x000B0009 from the admin gate and 0x000B000C
-    /// from the container logs gate, which is Admin-level too.
+    /// Only the manager-level gates pass (Manager): 0x000B0009 from the admin gate, 0x000B000C
+    /// from the container logs gate and 0x000B000E from the integrity admin gate, which are
+    /// Admin-level too.
     ManagerOnly,
     /// A member whose role is too low for all of them (Viewer, an unknown role): 0x000B0009,
-    /// 0x000B000C, 0x000B000A, 0x000B000B and 0x000B000D.
+    /// 0x000B000C, 0x000B000E, 0x000B000A, 0x000B000B and 0x000B000D.
     Neither,
     /// No access to the cluster at all: 0x00030022 from both.
     Outsider,
@@ -50,6 +53,8 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
             code_of(verify_server_forensics_write_access(state, server, &case.auth).await);
         let forensics_read =
             code_of(verify_server_forensics_read_access(state, server, &case.auth).await);
+        let integrity_admin =
+            code_of(verify_server_integrity_admin_access(state, server, &case.auth).await);
         let (want_admin, want_logs, want_manager, want_forensics, want_forensics_read) =
             match case.expect {
                 Expect::Both => (
@@ -81,6 +86,16 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
                     forbidden(0x00030022),
                 ),
             };
+        let want_integrity_admin = match case.expect {
+            Expect::Both => Ok(cluster),
+            Expect::ManagerOnly | Expect::Neither => forbidden(0x000B000E),
+            Expect::Outsider => forbidden(0x00030022),
+        };
+        assert_eq!(
+            integrity_admin, want_integrity_admin,
+            "integrity admin gate (watch update / delete, baseline reset) for {}",
+            case.label
+        );
         // VEZHA-215: the live-telemetry stream asks the same ladder as the container-logs
         // gate whether the caller reads full process command lines, and answers a caller
         // below it with `false` (redacted) where the gate refuses; an outsider is refused
@@ -128,6 +143,9 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
             code_of(verify_server_forensics_write_access(state, unknown, &case.auth).await);
         let forensics_read =
             code_of(verify_server_forensics_read_access(state, unknown, &case.auth).await);
+        let integrity_admin =
+            code_of(verify_server_integrity_admin_access(state, unknown, &case.auth).await);
+        assert_eq!(admin, integrity_admin, "unknown server, {}", case.label);
         assert_eq!(admin, logs, "unknown server, {}", case.label);
         assert_eq!(admin, manager, "unknown server, {}", case.label);
         assert_eq!(admin, forensics, "unknown server, {}", case.label);
@@ -343,6 +361,106 @@ async fn the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
             .unwrap(),
         cluster
     );
+}
+
+/// The gate of the three operations that can blind the monitoring (VEZHA-211) has a code and a text
+/// of its own: a Manager keeps the other write gate but is refused here, Admin and Owner pass, and
+/// neither of the two codes it could be confused with (0x000B000B, 0x000B0009) is used.
+#[tokio::test]
+async fn the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_text() {
+    let app = TestApp::in_memory().await;
+    let state = app.state.clone();
+    let (owner, cluster, server, manager, admin, viewer) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    {
+        let mut store = state.store.write().await;
+        store.clusters.insert(
+            cluster,
+            Cluster {
+                id: cluster,
+                owner_id: owner,
+                name: "c".into(),
+                offline_threshold_seconds: 300,
+                metric_window_config_json: None,
+                selected_charts_json: None,
+                enabled_collectors_json: None,
+                created_at: datetime::now(),
+            },
+        );
+        store.servers.insert(
+            server,
+            Server {
+                id: server,
+                cluster_id: cluster,
+                name: "s".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+        store.cluster_members.insert(
+            cluster,
+            HashMap::from([
+                (manager, "Manager".to_string()),
+                (admin, "Admin".to_string()),
+                (viewer, "Viewer".to_string()),
+            ]),
+        );
+    }
+    let denied = verify_server_integrity_admin_access(&state, server, &caller(manager, false))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (denied.status, denied.code, denied.message.as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            0x000B000E,
+            "Admin or Owner role required to change or delete integrity watches or reset the baseline"
+        )
+    );
+    // the same Manager still passes the write gate of create / snapshot / diff / forensic scan
+    assert_eq!(
+        verify_server_forensics_write_access(&state, server, &caller(manager, false))
+            .await
+            .unwrap(),
+        cluster
+    );
+    let write = verify_server_forensics_write_access(&state, server, &caller(viewer, false))
+        .await
+        .unwrap_err();
+    assert_eq!(write.code, 0x000B000B);
+    let remote = verify_server_admin_access(&state, server, &caller(manager, false))
+        .await
+        .unwrap_err();
+    for other in [&write, &remote] {
+        assert_ne!(denied.code, other.code);
+        assert_ne!(denied.message, other.message);
+    }
+    // the lowest role that passes is Admin
+    for (who, is_admin) in [(admin, false), (owner, false), (Uuid::new_v4(), true)] {
+        assert_eq!(
+            verify_server_integrity_admin_access(&state, server, &caller(who, is_admin))
+                .await
+                .unwrap(),
+            cluster
+        );
+    }
 }
 
 /// The join and reconnect OTP routes (VEZHA-197) are cluster-level, not server-level, so they do
@@ -565,20 +683,29 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("the tests module of main.rs (this scan reads main.rs only: when the handlers move to other files, point it at those files)")];
-    // (gate, command numbers): the seven reads of VEZHA-216, the eight writes of VEZHA-104, the
-    // container logs (VEZHA-141) and the image prune (VEZHA-137)
-    let classes: [(&str, &[i32]); 4] = [
+    // (gate, command numbers): the seven reads of VEZHA-216, the writes of VEZHA-104 that stay at
+    // Manager, the delete (26) and the baseline reset (27) at Admin (VEZHA-211), the container logs
+    // (VEZHA-141) and the image prune (VEZHA-137). Command 25 is sent by two handlers (create and
+    // update) that differ in their gate: it is classified for the create and the update is listed
+    // as an override below.
+    let classes: [(&str, &[i32]); 5] = [
         (
             "verify_server_forensics_read_access",
             &[21, 22, 24, 28, 30, 31, 34],
         ),
         (
             "verify_server_forensics_write_access",
-            &[20, 23, 25, 26, 27, 29, 32, 33],
+            &[20, 23, 25, 29, 32, 33],
         ),
+        ("verify_server_integrity_admin_access", &[26, 27]),
         ("verify_server_container_logs_access", &[15]),
         ("verify_server_manager_access", &[18]),
     ];
+    let overrides: [(&str, &str); 1] = [(
+        "integrity_watch_update",
+        "verify_server_integrity_admin_access",
+    )];
+    let mut overridden: Vec<String> = Vec::new();
     let mut seen: Vec<i32> = Vec::new();
     let mut variable_senders: Vec<String> = Vec::new();
     for item in source.split("\n}\n") {
@@ -608,12 +735,28 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
                 match command.parse::<i32>() {
                     Ok(number) => {
                         seen.push(number);
-                        let (gate, _) = classes
+                        let (class_gate, _) = classes
                             .iter()
                             .find(|(_, numbers)| numbers.contains(&number))
                             .unwrap_or_else(|| {
                                 panic!("{name} sends command {number}, which no gate classifies")
                             });
+                        let gate = match overrides.iter().find(|(handler, _)| *handler == name) {
+                            Some((_, gate)) => {
+                                overridden.push(name.clone());
+                                gate
+                            }
+                            None => class_gate,
+                        };
+                        // a handler calls ITS gate and no other one of the classes
+                        for (other, _) in &classes {
+                            if other != gate {
+                                assert!(
+                                    gate_of(&format!("{other}(&state")).is_none(),
+                                    "{name} (command {number}) calls {other}, its gate is {gate}"
+                                );
+                            }
+                        }
                         let gate_at = gate_of(&format!("{gate}(&state"))
                             .unwrap_or_else(|| panic!("{name} sends {number} without {gate}"));
                         assert!(
@@ -648,6 +791,13 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
     variable_senders.sort();
     variable_senders.dedup();
     assert_eq!(variable_senders, ["control_container", "control_service"]);
+    overridden.sort();
+    overridden.dedup();
+    assert_eq!(
+        overridden,
+        ["integrity_watch_update"],
+        "a handler named in `overrides` no longer sends a command (renamed or moved?)"
+    );
     // exactly one way to put a command on the local stream, and the two NATS publishers
     // (the relay of execute_agent_command and the upgrade) are the only ones
     assert_eq!(

@@ -6998,6 +6998,10 @@ struct IntegrityWrite {
     params: &'static str,
     /// The `audit_log.action` of an allowed, successful call and its metadata.
     action: &'static str,
+    /// The routes that can blind the monitoring (watch update and delete, baseline reset) need
+    /// Admin or Owner (`verify_server_integrity_admin_access`, 0x000B000E: VEZHA-211); the other
+    /// six stay at Manager (`verify_server_forensics_write_access`, 0x000B000B).
+    admin_only: bool,
     audit: &'static str,
 }
 
@@ -7013,6 +7017,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 20,
         params: r#"{"days":"14"}"#,
         action: "ForensicReportStart",
+        admin_only: false,
         audit: r#"{"days":14}"#,
     },
     IntegrityWrite {
@@ -7022,6 +7027,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 23,
         params: r#"{"report_id":"report-1"}"#,
         action: "ForensicReportDelete",
+        admin_only: false,
         audit: r#"{"report_id":"report-1"}"#,
     },
     IntegrityWrite {
@@ -7031,6 +7037,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 25,
         params: r#"{"path":"/etc/nginx","name":"nginx","includes":"**/*.conf","excludes":"*.bak"}"#,
         action: "IntegrityWatchCreate",
+        admin_only: false,
         audit: r#"{"path":"/etc/nginx"}"#,
     },
     IntegrityWrite {
@@ -7040,6 +7047,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 25,
         params: r#"{"watch_id":"watch-1","path":"/etc/nginx","name":"nginx","includes":"**/*.conf","excludes":"*.bak"}"#,
         action: "IntegrityWatchUpdate",
+        admin_only: true,
         audit: r#"{"watch_id":"watch-1","path":"/etc/nginx"}"#,
     },
     IntegrityWrite {
@@ -7049,6 +7057,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 26,
         params: r#"{"watch_id":"watch-1"}"#,
         action: "IntegrityWatchDelete",
+        admin_only: true,
         audit: r#"{"watch_id":"watch-1"}"#,
     },
     IntegrityWrite {
@@ -7058,6 +7067,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 27,
         params: r#"{"watch_id":"watch-1"}"#,
         action: "IntegrityBaselineReset",
+        admin_only: true,
         audit: r#"{"watch_id":"watch-1"}"#,
     },
     IntegrityWrite {
@@ -7067,6 +7077,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 33,
         params: r#"{"watch_id":"watch-1"}"#,
         action: "IntegritySnapshotRun",
+        admin_only: false,
         audit: r#"{"watch_id":"watch-1"}"#,
     },
     IntegrityWrite {
@@ -7076,6 +7087,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 29,
         params: r#"{"watch_id":"watch-1","from_ts":"baseline","to_ts":"20260422T040000Z"}"#,
         action: "IntegrityDiffStart",
+        admin_only: false,
         audit: r#"{"watch_id":"watch-1","from_ts":"baseline","to_ts":"20260422T040000Z"}"#,
     },
     IntegrityWrite {
@@ -7085,13 +7097,62 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 32,
         params: r#"{"report_id":"report-1"}"#,
         action: "IntegrityDiffDelete",
+        admin_only: false,
         audit: r#"{"report_id":"report-1"}"#,
     },
 ];
 
-/// The callers that keep the nine routes: a cluster Manager (the lowest role
-/// allowed), a cluster Admin, the owner and a platform admin.
+/// The callers that keep the six Manager-level routes: a cluster Manager (the lowest role
+/// allowed), a cluster Admin, the owner and a platform admin. (The read routes use it too.)
 const INTEGRITY_ALLOWED: [Who; 4] = [Who::Manager, Who::ClusterAdmin, Who::Owner, Who::Admin];
+
+/// The same without the Manager: the three Admin-level routes (VEZHA-211).
+const INTEGRITY_ADMIN_ALLOWED: [Who; 3] = [Who::ClusterAdmin, Who::Owner, Who::Admin];
+
+/// The callers a write route keeps.
+fn integrity_allowed(route: &IntegrityWrite) -> &'static [Who] {
+    if route.admin_only {
+        &INTEGRITY_ADMIN_ALLOWED
+    } else {
+        &INTEGRITY_ALLOWED
+    }
+}
+
+/// The 403 a caller of too low a role gets from the write route.
+fn integrity_role_code(route: &IntegrityWrite) -> &'static str {
+    if route.admin_only {
+        "0x000B000E"
+    } else {
+        "0x000B000B"
+    }
+}
+
+fn integrity_role_text(route: &IntegrityWrite) -> &'static str {
+    if route.admin_only {
+        INTEGRITY_ADMIN_TEXT
+    } else {
+        INTEGRITY_VIEWER_TEXT
+    }
+}
+
+/// Every caller refused on a write route, with the answer: the role gate (a Viewer, and on the
+/// Admin-level routes a Manager too), the membership check (an outsider) and the account checks
+/// (blocked, deleted).
+fn integrity_denied(route: &IntegrityWrite) -> Vec<(Who, &'static str)> {
+    let mut denied = vec![(Who::Viewer, integrity_role_code(route))];
+    if route.admin_only {
+        denied.push((Who::Manager, "0x000B000E"));
+    }
+    denied.extend([
+        (Who::Outsider, "0x00030022"),
+        (Who::Blocked, "0x00010017"),
+        (Who::Deleted, "0x00010016"),
+    ]);
+    denied
+}
+
+const INTEGRITY_ADMIN_TEXT: &str =
+    "Admin or Owner role required to change or delete integrity watches or reset the baseline";
 
 fn json_of(text: &str) -> serde_json::Value {
     serde_json::from_str(text).expect("a JSON constant")
@@ -7104,7 +7165,7 @@ async fn integrity_write_routes_reach_the_agent_for_a_manager_an_admin_the_owner
     let (built, _dirs) = agent_app(AgentScript::Json).await;
     let agent = built.agent.as_ref().unwrap();
     for route in &INTEGRITY_WRITES {
-        for who in INTEGRITY_ALLOWED {
+        for &who in integrity_allowed(route) {
             let mark = agent.mark();
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
@@ -7158,7 +7219,7 @@ async fn integrity_write_routes_are_relayed_for_a_manager_to_an_agent_on_another
     .await;
     let nats = built.nats.as_ref().unwrap();
     for route in &INTEGRITY_WRITES {
-        for who in INTEGRITY_ALLOWED {
+        for &who in integrity_allowed(route) {
             let before = nats.published_on("vezha.cmd.").len();
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
@@ -7183,41 +7244,48 @@ async fn integrity_write_routes_are_relayed_for_a_manager_to_an_agent_on_another
     }
 }
 
-/// Every caller that must be refused on the nine routes, with the answer: the
-/// role gate of VEZHA-104 (a Viewer, 0x000B000B), the membership check (an
-/// outsider) and the account checks (blocked, deleted), which stay as they were.
-const INTEGRITY_DENIED: [(Who, &str); 4] = [
-    (Who::Viewer, "0x000B000B"),
-    (Who::Outsider, "0x00030022"),
-    (Who::Blocked, "0x00010017"),
-    (Who::Deleted, "0x00010016"),
-];
-
 const INTEGRITY_VIEWER_TEXT: &str = "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server";
 
 /// Requests a Viewer gets refused for BEFORE the id, the body or the licence is
 /// looked at (an invalid watch id, an empty path, a malformed stamp, a report id
-/// that is a path).
-const INTEGRITY_MALFORMED: [(&str, &str, Option<&str>); 4] = [
+/// that is a path), with the role code of the route (VEZHA-211: the watch update, delete and
+/// baseline reset have their own) and whether a Manager is refused there too.
+const INTEGRITY_MALFORMED: [(&str, &str, Option<&str>, &str); 6] = [
     (
         "PUT",
         "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b",
         Some(WATCH_JSON),
+        "0x000B000E",
     ),
     (
         "POST",
         "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
         Some(r#"{"path":""}"#),
+        "0x000B000B",
     ),
     (
         "POST",
         "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1/diff",
         Some(r#"{"fromTs":"2026-04-22","toTs":"baseline"}"#),
+        "0x000B000B",
     ),
     (
         "DELETE",
         "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/..%2Fetc%2Fpasswd",
         None,
+        "0x000B000B",
+    ),
+    (
+        "DELETE",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b",
+        None,
+        "0x000B000E",
+    ),
+    (
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b/reset-baseline",
+        None,
+        "0x000B000E",
     ),
 ];
 
@@ -7228,7 +7296,7 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
     let agent = built.agent.as_ref().unwrap();
     let mark = agent.mark();
     for route in &INTEGRITY_WRITES {
-        for (who, code) in INTEGRITY_DENIED {
+        for (who, code) in integrity_denied(route) {
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
@@ -7239,34 +7307,52 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
                 response.text()
             );
         }
-        // the answer for a Viewer names the integrity and forensic features
-        let viewer = call(
-            &built,
-            Some(Who::Viewer),
-            route.method,
-            route.path,
-            route.body,
-        )
-        .await;
-        assert_eq!(
-            viewer.json()["error"],
-            INTEGRITY_VIEWER_TEXT,
-            "{}",
-            route.path
-        );
+        // the answer for a Viewer names the integrity and forensic features (on the three
+        // Admin-level routes the Manager gets the same text as the Viewer: VEZHA-211)
+        let refused_roles: &[Who] = if route.admin_only {
+            &[Who::Viewer, Who::Manager]
+        } else {
+            &[Who::Viewer]
+        };
+        for &who in refused_roles {
+            let refused = call(&built, Some(who), route.method, route.path, route.body).await;
+            assert_eq!(
+                refused.json()["error"],
+                integrity_role_text(route),
+                "{who:?} {}",
+                route.path
+            );
+        }
         // no token at all is still the sign-in answer
         let anonymous = call(&built, None, route.method, route.path, route.body).await;
         assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{}", route.path);
     }
     // the role is decided before the request is looked at
-    for (method, path, body) in INTEGRITY_MALFORMED {
+    for (method, path, body, code) in INTEGRITY_MALFORMED {
         let response = call(&built, Some(Who::Viewer), method, path, body).await;
         assert_eq!(
             (response.status, code_of(&response).as_deref()),
-            (StatusCode::FORBIDDEN, Some("0x000B000B")),
+            (StatusCode::FORBIDDEN, Some(code)),
             "{method} {path}: {}",
             response.text()
         );
+        // a Manager is refused on the Admin-level ones before the id is looked at too, and
+        // passes the role on the others (a malformed id or body is then the 400 it always was)
+        let manager = call(&built, Some(Who::Manager), method, path, body).await;
+        if code == "0x000B000E" {
+            assert_eq!(
+                (manager.status, code_of(&manager).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "Manager {method} {path}: {}",
+                manager.text()
+            );
+        } else {
+            assert_ne!(
+                code_of(&manager).as_deref(),
+                Some("0x000B000B"),
+                "Manager {method} {path}"
+            );
+        }
     }
     assert!(
         sent_since(agent, mark).is_empty(),
@@ -7274,13 +7360,21 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
         sent_since(agent, mark)
     );
     // Order against the licence check (server db-01 has no Total licence): a
-    // Viewer is refused for its ROLE first; a Manager and a platform admin, who
-    // pass the role, still get the licence refusal they got before.
+    // Viewer is refused for its ROLE first, and so is a Manager on the three Admin-level
+    // routes; a Manager elsewhere and an Admin or platform admin, who pass the role, still
+    // get the licence refusal they got before.
     for route in &INTEGRITY_WRITES {
         let path = route.path.replace("{server_id}", "{db_server_id}");
+        let manager_code = if route.admin_only {
+            "0x000B000E"
+        } else {
+            "0x000D0032"
+        };
         for (who, code) in [
-            (Who::Viewer, "0x000B000B"),
-            (Who::Manager, "0x000D0032"),
+            (Who::Viewer, integrity_role_code(route)),
+            (Who::Manager, manager_code),
+            (Who::ClusterAdmin, "0x000D0032"),
+            (Who::Owner, "0x000D0032"),
             (Who::Admin, "0x000D0032"),
             (Who::Outsider, "0x00030022"),
         ] {
@@ -7335,7 +7429,7 @@ async fn integrity_write_routes_refuse_a_viewer_before_anything_is_published_to_
     let relayed = || nats.published_on("vezha.cmd.").len();
     let before = relayed();
     for route in &INTEGRITY_WRITES {
-        for (who, code) in INTEGRITY_DENIED {
+        for (who, code) in integrity_denied(route) {
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
@@ -7347,14 +7441,19 @@ async fn integrity_write_routes_refuse_a_viewer_before_anything_is_published_to_
         }
         let path = route.path.replace("{server_id}", "{db_server_id}");
         let response = call(&built, Some(Who::Viewer), route.method, &path, route.body).await;
-        assert_eq!(code_of(&response).as_deref(), Some("0x000B000B"), "{path}");
+        assert_eq!(
+            code_of(&response).as_deref(),
+            Some(integrity_role_code(route)),
+            "{path}"
+        );
     }
-    for (method, path, body) in INTEGRITY_MALFORMED {
+    for (method, path, body, code) in INTEGRITY_MALFORMED {
         let response = call(&built, Some(Who::Viewer), method, path, body).await;
-        assert_eq!(code_of(&response).as_deref(), Some("0x000B000B"), "{path}");
+        assert_eq!(code_of(&response).as_deref(), Some(code), "{path}");
     }
     assert_eq!(relayed(), before, "a refused call was relayed");
-    // and the lowest allowed role is relayed once per call
+    // and the lowest allowed role is relayed once per call: a Manager on the create route, an
+    // Admin on the three Admin-level ones
     let route = &INTEGRITY_WRITES[2];
     let response = call(
         &built,
@@ -7366,6 +7465,106 @@ async fn integrity_write_routes_refuse_a_viewer_before_anything_is_published_to_
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     assert_eq!(relayed(), before + 1);
+    for (done, route) in INTEGRITY_WRITES
+        .iter()
+        .filter(|route| route.admin_only)
+        .enumerate()
+    {
+        let response = call(
+            &built,
+            Some(Who::ClusterAdmin),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        assert_eq!(relayed(), before + 2 + done, "{}", route.path);
+    }
+}
+
+/// The decision of VEZHA-211 in one place (a documented default the owner may change): a Manager
+/// is refused on the three operations that can blind the monitoring, with the code and text of the
+/// Admin-level gate, and the agent is sent nothing; the same Manager keeps the other six writes;
+/// an Admin, the Owner and a platform admin keep all nine.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_manager_cannot_update_or_delete_a_watch_or_reset_a_baseline_but_keeps_the_other_six_writes()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let blinding: Vec<&IntegrityWrite> = INTEGRITY_WRITES
+        .iter()
+        .filter(|route| route.admin_only)
+        .collect();
+    assert_eq!(
+        blinding.iter().map(|r| r.action).collect::<Vec<_>>(),
+        [
+            "IntegrityWatchUpdate",
+            "IntegrityWatchDelete",
+            "IntegrityBaselineReset"
+        ]
+    );
+    for route in &INTEGRITY_WRITES {
+        let mark = agent.mark();
+        let response = call(
+            &built,
+            Some(Who::Manager),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        let sent = sent_since(agent, mark);
+        if route.admin_only {
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some("0x000B000E")),
+                "{} {}: {}",
+                route.method,
+                route.path,
+                response.text()
+            );
+            assert_eq!(response.json()["error"], INTEGRITY_ADMIN_TEXT);
+            assert!(sent.is_empty(), "{}: the agent got {sent:?}", route.path);
+        } else {
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+            assert_eq!(sent.len(), 1, "{}: {sent:?}", route.path);
+        }
+    }
+    // no audit row for the three refused calls, one for each of the six kept ones
+    for route in &INTEGRITY_WRITES {
+        let rows = scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = '{}' \
+                 AND actor_id = '{{manager_user_id}}'",
+                route.action
+            ),
+        )
+        .await;
+        assert_eq!(
+            rows,
+            if route.admin_only { "0" } else { "1" },
+            "{}",
+            route.action
+        );
+    }
+    // Admin, Owner and a platform admin keep all nine
+    for route in &INTEGRITY_WRITES {
+        for who in [Who::ClusterAdmin, Who::Owner, Who::Admin] {
+            let mark = agent.mark();
+            let response = call(&built, Some(who), route.method, route.path, route.body).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {}: {}",
+                route.path,
+                response.text()
+            );
+            assert_eq!(sent_since(agent, mark).len(), 1, "{who:?} {}", route.path);
+        }
+    }
 }
 
 /// One READ route of the directory-integrity and web-forensic features (VEZHA-216) with the
@@ -7994,7 +8193,7 @@ async fn integrity_write_routes_audit_an_allowed_success_and_nothing_else() {
     let seeded = scalar(&built, all_rows).await.parse::<usize>().unwrap();
     // A Viewer, an outsider, a blocked and a deleted account are refused: no row.
     for route in &INTEGRITY_WRITES {
-        for (who, _) in INTEGRITY_DENIED {
+        for (who, _) in integrity_denied(route) {
             call(&built, Some(who), route.method, route.path, route.body).await;
         }
     }
@@ -8007,8 +8206,14 @@ async fn integrity_write_routes_audit_an_allowed_success_and_nothing_else() {
         (Who::Owner, "owner_user_id"),
         (Who::Admin, "platform_admin_user_id"),
     ];
+    let mut expected_rows = 0;
     for route in &INTEGRITY_WRITES {
         for (who, user) in callers {
+            // a Manager is refused on the Admin-level routes (VEZHA-211): no row (above)
+            if !integrity_allowed(route).contains(&who) {
+                continue;
+            }
+            expected_rows += 1;
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(response.status, StatusCode::OK, "{who:?} {}", route.path);
             let (rows, metadata) = integrity_audit(&built, route.action, user).await;
@@ -8022,7 +8227,12 @@ async fn integrity_write_routes_audit_an_allowed_success_and_nothing_else() {
     }
     assert_eq!(
         scalar(&built, all_rows).await,
-        (seeded + INTEGRITY_WRITES.len() * callers.len()).to_string()
+        (seeded + expected_rows).to_string()
+    );
+    assert_eq!(
+        expected_rows,
+        9 * 4 - 3,
+        "nine routes, four callers, minus the three Managers"
     );
     // A call the agent fails is not an action that happened: no row.
     let dirs = TestDirs::create();

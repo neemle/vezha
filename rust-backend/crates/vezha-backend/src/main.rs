@@ -15440,7 +15440,8 @@ async fn integrity_watch_update(
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    // An update can switch the monitoring off (excludes `**`): Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = build_watch_set_params(Some(&watch_id), &body)?;
@@ -15466,7 +15467,8 @@ async fn integrity_watch_delete(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    // Deleting a watch removes its snapshots and baseline: Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
@@ -15494,7 +15496,8 @@ async fn integrity_reset_baseline(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    // A reset wipes every snapshot taken so far: Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
@@ -17911,10 +17914,11 @@ async fn verify_server_manager_access(
 }
 
 /// Role gate for the WRITE routes of the directory-integrity and web-forensic
-/// features (VEZHA-104): create / update / delete a watch, reset its baseline,
-/// run a snapshot now, start / delete a diff, start / delete a forensic report
-/// (a log scan of up to 30 days). The agent executes every one of them on the
-/// host, so the read-only Viewer role is refused. Same ladder, platform-admin
+/// features (VEZHA-104): create a watch, run a snapshot now, start / delete a
+/// diff, start / delete a forensic report (a log scan of up to 30 days). The
+/// agent executes every one of them on the host, so the read-only Viewer role
+/// is refused. Update / delete of a watch and the baseline reset, which can
+/// blind the monitoring, need `verify_server_integrity_admin_access` (VEZHA-211). Same ladder, platform-admin
 /// and grant-holder rules and membership-first order as
 /// `verify_server_manager_access` (Owner, Admin or Manager pass), with its own
 /// code and text because that message is about services and docker.
@@ -17935,6 +17939,39 @@ async fn verify_server_forensics_write_access(
         cluster_role_rank("Manager"),
         0x000B000B,
         "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
+    )
+    .await
+}
+
+/// Role gate for the three integrity operations that can BLIND file-integrity
+/// monitoring (VEZHA-211): update a watch (an update whose excludes are `**` watches
+/// nothing, which is a delete), delete a watch (its snapshots and baseline go with it) and
+/// reset a baseline (every snapshot taken so far is wiped, so earlier tampering is no
+/// longer a difference). Separation of duties: the Manager who creates watches, runs
+/// snapshots and starts diffs and scans (`verify_server_forensics_write_access`) cannot
+/// also switch the monitoring off. Owner or Admin (rank <= 2) pass; same ladder,
+/// platform-admin and grant-holder rules and membership-first order as the other gates,
+/// with its own code and text.
+///
+/// This is a DEFAULT of the product owner, documented in TESTING.md: the Manager level is
+/// restored by calling `verify_server_forensics_write_access` instead of this gate in the
+/// three handlers (`integrity_watch_update`, `integrity_watch_delete`,
+/// `integrity_reset_baseline`).
+///
+/// Call it right after `require_user`, before the licence check, before the ids are
+/// validated and before anything is sent to the agent.
+async fn verify_server_integrity_admin_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Admin"),
+        0x000B000E,
+        "Admin or Owner role required to change or delete integrity watches or reset the baseline",
     )
     .await
 }
