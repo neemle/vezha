@@ -90,6 +90,8 @@ mod notify;
 mod oidc_stub;
 #[cfg(test)]
 mod pg_test_harness;
+#[cfg(test)]
+mod pool_backoff_tests;
 mod proto;
 #[cfg(test)]
 mod redis_stub;
@@ -211,16 +213,90 @@ struct PoolHealth {
     /// the last of them minutes late (VEZHA-218: a condemned connection makes every caller
     /// try, and the database it stalled on is likely to be the one that does not answer).
     connect_failures: std::sync::atomic::AtomicU64,
+    /// The short hold-off after a reconnect that FAILED (VEZHA-214, see [`ReconnectBackoff`]).
+    backoff: ReconnectBackoff,
+    /// The bound of one reconnect attempt: `POSTGRES_CONNECT_TIMEOUT`, except in a test that
+    /// needs a short one (`PgPool::with_reconnect_settings`).
+    connect_limit: StdDuration,
 }
 
 impl PoolHealth {
     fn new() -> Arc<PoolHealth> {
+        Self::with_backoff(
+            ReconnectBackoff::new(RECONNECT_BACKOFF, Arc::new(Instant::now)),
+            POSTGRES_CONNECT_TIMEOUT,
+        )
+    }
+
+    fn with_backoff(backoff: ReconnectBackoff, connect_limit: StdDuration) -> Arc<PoolHealth> {
         Arc::new(PoolHealth {
+            connect_limit,
             generation: std::sync::atomic::AtomicU64::new(1),
             stalled: std::sync::atomic::AtomicU64::new(0),
             reconnecting: tokio::sync::Mutex::new(()),
             connect_failures: std::sync::atomic::AtomicU64::new(0),
+            backoff,
         })
+    }
+}
+
+/// How long `PgPool::get` refuses to try the database again after a reconnect FAILED
+/// (VEZHA-214). The callers that queued on the failing attempt already share its failure
+/// (`PoolHealth::connect_failures`); this covers the ones that ask just AFTER it: against a
+/// database that does not answer each of them would make an attempt of its own, a whole connect
+/// bound (10 s) long, one after another under the reconnect lock (N callers: about N x 10 s,
+/// the last of them minutes late). Within this window they get the pool's 503 at once instead,
+/// and the first caller after it tries for all. Short on purpose: a database that comes back is
+/// never masked for longer than this (the `Retry-After` of the 503, 5 s, is longer, so a client
+/// that obeys it finds the pool willing to try). The owner may change it here (one place).
+#[cfg(not(test))]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(1);
+/// No hold-off in a test process, unless the test asks for one (`PgPool::with_reconnect_settings`):
+/// the suites cut a database and restore it and expect the very next request to reconnect, which
+/// the production window would refuse for a second (the same remedy as `POSTGRES_CONNECT_TIMEOUT`).
+/// The window itself is tested with its own value and a clock the test moves; a source check pins
+/// the production value.
+#[cfg(test)]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::ZERO;
+
+/// The source of time of [`ReconnectBackoff`]: `Instant::now` in production, a test's own
+/// clock in the tests (they move it by hand instead of waiting).
+type BackoffClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// A negative cache for the reconnect of a [`PgPool`]: remembers when the last reconnect failed
+/// and says, for `window` after that, that no new attempt should be made. A success clears it
+/// (`succeeded`), so a recovered database is used at once.
+struct ReconnectBackoff {
+    window: StdDuration,
+    clock: BackoffClock,
+    failed_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl ReconnectBackoff {
+    fn new(window: StdDuration, clock: BackoffClock) -> Self {
+        Self {
+            window,
+            clock,
+            failed_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Is the last failure younger than the window?
+    fn holding_off(&self) -> bool {
+        let now = (self.clock)();
+        let failed_at = self.failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        failed_at.is_some_and(|at| now.saturating_duration_since(at) < self.window)
+    }
+
+    /// A reconnect failed just now.
+    fn failed(&self) {
+        let now = (self.clock)();
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+
+    /// A connection was made: no memory of failures.
+    fn succeeded(&self) {
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -254,14 +330,30 @@ impl PgPool {
         })
     }
 
+    /// TEST-ONLY: the same pool with its own reconnect bound, hold-off window and clock (a test
+    /// cannot wait 10 s per attempt, nor wait out the window, and moves the clock by hand).
+    #[cfg(test)]
+    fn with_reconnect_settings(
+        mut self,
+        connect_limit: StdDuration,
+        backoff_window: StdDuration,
+        clock: BackoffClock,
+    ) -> Self {
+        self.health =
+            PoolHealth::with_backoff(ReconnectBackoff::new(backoff_window, clock), connect_limit);
+        self
+    }
+
     /// Puts `new_client` in place of the connection of the pool (a brief write lock: no
-    /// statement runs under it).
+    /// statement runs under it). A connection was made, so the hold-off after a failed
+    /// reconnect is over.
     async fn install(&self, new_client: tokio_postgres::Client) {
         let mut guard = self.client.write().await;
         *guard = Arc::new(new_client);
         self.health
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.health.backoff.succeeded();
     }
 
     /// The identity of the connection the pool holds now (it changes with every replacement).
@@ -343,8 +435,16 @@ impl PgPool {
             // `PoolHealth::connect_failures`); the next caller after it tries again
             return Err(ApiError::pool_unavailable());
         }
+        if self.health.backoff.holding_off() {
+            // a reconnect failed a moment ago (`RECONNECT_BACKOFF`): no attempt of this caller's
+            // own, which against a database that does not answer would last the whole connect
+            // bound; the first caller after the window tries for everybody
+            tracing::debug!("database reconnect held off after a recent failure");
+            return Err(ApiError::pool_unavailable());
+        }
         info!("reconnecting to database");
-        match connect_postgres(&self.conn_str, "reconnect").await {
+        match connect_postgres_within(&self.conn_str, "reconnect", self.health.connect_limit).await
+        {
             Ok(new_client) => {
                 self.install(new_client).await;
                 info!("database reconnected");
@@ -358,6 +458,7 @@ impl PgPool {
                 self.health
                     .connect_failures
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.health.backoff.failed();
                 return Err(ApiError::pool_unavailable());
             }
         }
@@ -376,12 +477,15 @@ impl PgPool {
     /// error from a connection that died mid-operation).
     pub async fn force_reconnect(&self) {
         let _reconnecting = self.health.reconnecting.lock().await;
-        match connect_postgres(&self.conn_str, "force-reconnect").await {
+        match connect_postgres_within(&self.conn_str, "force-reconnect", self.health.connect_limit)
+            .await
+        {
             Ok(new_client) => {
                 self.install(new_client).await;
                 info!("database force-reconnected");
             }
             Err(e) => {
+                self.health.backoff.failed();
                 warn!(e = %format_args!("{e:#}"), "database force-reconnect failed");
             }
         }
