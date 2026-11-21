@@ -206,3 +206,69 @@ fn the_full_command_line_level_is_admin_like_the_container_logs() {
     assert!(cluster_role_rank("Manager") > cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE));
     assert!(cluster_role_rank("Viewer") > cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE));
 }
+
+/// The bytes of the SSE frame of one event, as the caller would read them.
+async fn frame(event: SseEvent) -> String {
+    let response = Sse::new(stream::iter([Ok::<_, Infallible>(event)])).into_response();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the frame");
+    String::from_utf8(bytes.to_vec()).expect("a text frame")
+}
+
+/// Another node's agent publishes its sample to Redis RAW (the encoded sample, command lines and
+/// all) and a stream on THIS node reads it back when the hub has none (VEZHA-215 QA): the event
+/// is built by the same function with the flag of the caller of that stream, so a Viewer reading
+/// the raw sample of another node still gets no argument and an Admin gets the line.
+#[tokio::test]
+async fn a_sample_another_nodes_agent_left_in_redis_is_redacted_for_each_caller() {
+    use prost::Message;
+    let server = Uuid::new_v4();
+    let redis = crate::redis_stub::RedisStub::start().await;
+    redis.put_blob(
+        &format!("vezha:telemetry:{server}"),
+        sample_telemetry(server).encode_to_vec(),
+    );
+    let connection = connect_redis_at(redis.url())
+        .await
+        .expect("a Redis connection to the stub");
+    let redis = Some(connection);
+    // this node has no agent of the server: the hub has no sample
+    let hub = grpc_modes::AgentHub::new();
+    assert!(hub.latest_telemetry(server).await.is_none());
+    for full in [false, true, false, false, true] {
+        let text = frame(build_sse_event(&hub, &redis, server, ALL_SECTIONS, full).await).await;
+        assert!(
+            text.contains("/usr/local/bin/backup") && text.contains("\"seq\":7"),
+            "the event of the Redis sample is empty: {text}"
+        );
+        assert_eq!(
+            text.contains(COMMAND_LINE_SECRET),
+            full,
+            "full = {full}: {text}"
+        );
+        assert_eq!(text.contains("--password"), full, "full = {full}: {text}");
+    }
+    // no sample anywhere: a comment, no data (and so nothing to redact)
+    let other = Uuid::new_v4();
+    let text = frame(build_sse_event(&hub, &redis, other, ALL_SECTIONS, true).await).await;
+    assert!(!text.contains("processEntries"), "{text}");
+}
+
+/// The caller of a tick as the tick sees it: with no business database the snapshot stands, and a
+/// caller who is not a platform admin is never made one by it.
+#[tokio::test]
+async fn the_stored_platform_admin_flag_stands_without_a_database_and_never_raises() {
+    let app = crate::http_harness::TestApp::in_memory().await;
+    assert!(app.state.business_db.is_none());
+    for is_admin in [false, true] {
+        let auth = AuthContext {
+            user_id: Uuid::new_v4(),
+            is_admin,
+        };
+        let got = stored_platform_admin_flag(&app.state, &auth)
+            .await
+            .expect("no database to fail");
+        assert_eq!((got.user_id, got.is_admin), (auth.user_id, is_admin));
+    }
+}

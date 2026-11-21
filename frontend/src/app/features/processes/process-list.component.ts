@@ -233,7 +233,11 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   }
 
   onAddFavorite(proc: ProcessEntry): void {
-    const pattern = proc.cmdline || proc.exe || proc.name;
+    // VEZHA-215: the pattern of a favourite is stored in the cluster and read by every member
+    // (GET process-favorites), and an Admin's `cmdline` is the FULL command line, arguments
+    // (secrets) included. The agent matches a favourite against the executable only, so the
+    // executable (the name when there is none) is both enough and safe to share.
+    const pattern = proc.exe || proc.name;
     let displayNameInput = proc.name;
     this.modal.confirm({
       nzTitle: 'Add Process Favorite',

@@ -24,6 +24,9 @@ struct Data {
     /// Every `SET key value ...` as received, in order: the key only (the ingress publishes its
     /// telemetry samples with `SET vezha:telemetry:<server> <protobuf> EX 30`, VEZHA-175).
     sets: Vec<String>,
+    /// Values a test put under a key, as bytes: what `GET key` answers (VEZHA-215: the sample of
+    /// another node's agent, which the live-telemetry stream reads from Redis).
+    blobs: HashMap<String, Vec<u8>>,
 }
 
 pub(crate) struct RedisStub {
@@ -78,8 +81,16 @@ fn execute(data: &mut Data, args: &[String]) -> Vec<u8> {
             data.sets.push(args[1].clone());
             b"+OK\r\n".to_vec()
         }
-        // `redis::cmd("GET")` of a telemetry key: nothing stored.
-        "GET" => bulk(None),
+        // `redis::cmd("GET")` of a telemetry key: what a test put there, else nothing stored.
+        "GET" => match args.get(1).and_then(|key| data.blobs.get(key)) {
+            Some(bytes) => {
+                let mut out = format!("${}\r\n", bytes.len()).into_bytes();
+                out.extend(bytes);
+                out.extend(b"\r\n");
+                out
+            }
+            None => bulk(None),
+        },
         "PING" => b"+PONG\r\n".to_vec(),
         "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
         other => format!("-ERR unknown command '{other}'\r\n").into_bytes(),
@@ -170,6 +181,15 @@ impl RedisStub {
             .iter()
             .filter(|set| set.as_str() == key)
             .count()
+    }
+
+    /// Makes `GET key` answer `bytes`.
+    pub(crate) fn put_blob(&self, key: &str, bytes: Vec<u8>) {
+        self.data
+            .lock()
+            .unwrap()
+            .blobs
+            .insert(key.to_string(), bytes);
     }
 
     /// The `EXPIRE` seconds recorded for `key`.

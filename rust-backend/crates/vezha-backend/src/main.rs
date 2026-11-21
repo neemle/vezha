@@ -17389,6 +17389,37 @@ async fn session_tick_within(
     }
 }
 
+/// The caller of a stream as the tick sees it: `is_admin` is the platform-admin flag of the
+/// STREAM'S UPGRADE (a snapshot taken when the stream opened), so a stream that shows full
+/// process command lines (VEZHA-215) asks the stored flag of `app_users` again (it is synced from
+/// the token at every authenticated request of the user). The flag is only ever lowered here
+/// (a promotion shows at the next stream), a lookup that fails is an error (500: the tick keeps
+/// the stream as it was) and with no business database the snapshot stands.
+async fn stored_platform_admin_flag(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Result<AuthContext, ApiError> {
+    let Some(ref pool) = state.business_db else {
+        return Ok(auth.clone());
+    };
+    if !auth.is_admin {
+        return Ok(auth.clone());
+    }
+    let guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*guard;
+    let row = client
+        .query_opt(
+            "SELECT is_admin FROM app_users WHERE id = $1",
+            &[&auth.user_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load the platform-admin flag", e))?;
+    Ok(AuthContext {
+        user_id: auth.user_id,
+        is_admin: row.is_some_and(|r| r.get::<_, bool>("is_admin")),
+    })
+}
+
 /// The unbounded body of a tick: the account status, then the gate of `recheck`.
 async fn ask_the_session_gates(
     state: &AppState,
@@ -17436,10 +17467,16 @@ async fn ask_the_session_gates(
                 // the membership gate and, for a stream that shows full command lines, the
                 // role (one ladder: the answer is the membership's)
                 Some(flag) => {
+                    // the platform-admin flag of the upgrade is a snapshot: ask the stored one
+                    // again (a platform admin who lost the role keeps no full lines)
+                    let auth = match stored_platform_admin_flag(state, auth).await {
+                        Ok(auth) => auth,
+                        Err(err) => return gate_verdict(user_id, *server_id, Err(err)),
+                    };
                     match server_role_allows_with(
                         state,
                         *server_id,
-                        auth,
+                        &auth,
                         cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE),
                         LookupFailure::Surface,
                     )
