@@ -108,10 +108,10 @@ impl Rig {
                 .await
                 .expect("the agent stream ended")
                 .expect("a status instead of a command");
-            if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload {
-                if command.command_type == 8 {
-                    break command.params["session_id"].clone();
-                }
+            if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload
+                && command.command_type == 8
+            {
+                break command.params["session_id"].clone();
             }
         };
         (*ws, session)
@@ -121,10 +121,10 @@ impl Rig {
     fn stops(&mut self) -> Vec<String> {
         let mut stops = Vec::new();
         while let Ok(Ok(message)) = self.agent.try_recv() {
-            if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload {
-                if command.command_type == 9 {
-                    stops.push(command.params["session_id"].clone());
-                }
+            if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload
+                && command.command_type == 9
+            {
+                stops.push(command.params["session_id"].clone());
             }
         }
         stops
@@ -160,7 +160,7 @@ fn flood(
                 delivered.fetch_add(1, Ordering::SeqCst);
                 n = n.wrapping_add(1);
             }
-            if n % 32 == 0 {
+            if n.is_multiple_of(32) {
                 tokio::task::yield_now().await;
             }
         }
