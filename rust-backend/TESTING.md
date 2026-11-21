@@ -796,6 +796,23 @@ an agent that is really connected to the hub.
   path, and moving the gate would change the code, the text and the status of every denial of the audit
   route (an unknown cluster, an outsider), which the suite 2 snapshots pin. There is no cluster-level
   helper to move it onto; one would be new code and a behaviour decision, not a refactor.
+  **QA of VEZHA-217 (judgements and extra tests).** The address of every new row is the one
+  `client_ip::stamp_client_ip` resolved (VEZHA-209: the TCP peer, or the entry the trusted proxy appended),
+  never a client-written `X-Forwarded-For` entry (the note that the audit IP is client-controlled is stale:
+  `the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one`). SERVICE
+  control is deliberately NOT given a row: the agent has no service-control arm (VEZHA-198), so an allowed
+  attempt does nothing on the host and a row would claim an action that never happened; add the row together
+  with the arm. A session whose start the agent refuses leaves an open and a close row: that pair is an
+  honest record of the attempt (who tried to open a VNC or exec session, and when) and costs one pair per
+  attempt; it is kept. One row per log read, control or prune and two per tunnel session is unbounded for an
+  Admin (the audit retention is VEZHA-206); a refused caller never writes (`a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries`).
+  The open row of a VNC or exec session is awaited before the session starts (the terminal does the same),
+  so a slow audit insert delays the start by its duration. Other QA tests: an offline agent writes no row
+  (`vnc_and_docker_exec_with_no_agent_to_reach_write_no_audit_row`), a failing audit table does not stop a
+  session (`a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_starting_relaying_or_ending`),
+  the 128-character id is recorded whole (`the_longest_valid_container_id_is_recorded_whole_and_one_character_more_is_refused_without_a_row`)
+  and the audit ROUTE shows only the allowed actions with metadata and never the log secret
+  (`the_audit_route_shows_only_the_allowed_container_actions_with_metadata_and_never_the_log_secret`).
 - **Integrity and forensic READ routes (VEZHA-216).** The seven read routes (forensic report status
   and chunk: agent commands 21 and 22; watch list and get: 34 and 24; snapshot list: 28; diff status
   and chunk: 30 and 31) need the Manager role or higher (`verify_server_forensics_read_access`, through

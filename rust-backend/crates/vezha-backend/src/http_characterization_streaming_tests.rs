@@ -9687,7 +9687,8 @@ async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_secon
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one() {
+async fn the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one()
+ {
     use super::http_harness::TestRequest;
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     // The harness runs with ONE trusted proxy: the rightmost `X-Forwarded-For` entry is the one
@@ -9753,11 +9754,13 @@ async fn the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_add
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries() {
+async fn a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries()
+ {
     let (built, _dirs) = agent_app(AgentScript::Secret).await;
     let seeded = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
     let addr = built.socket().await.addr();
-    let template = "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec";
+    let template =
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec";
     // Every refused kind of caller, repeatedly, on every audited route (HTTP and both tunnels):
     // the gate answers first, so the audit table never sees them.
     for _round in 0..5 {
@@ -9794,8 +9797,14 @@ async fn a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_
         // An Admin who does not upgrade (a plain GET), or names a bad container id: refused
         // before any session exists.
         for path in [VNC, template] {
-            let response =
-                http_request(addr, "GET", &resolve(&built, path), &auth(&built, Who::Owner), b"").await;
+            let response = http_request(
+                addr,
+                "GET",
+                &resolve(&built, path),
+                &auth(&built, Who::Owner),
+                b"",
+            )
+            .await;
             assert!(
                 response.status.is_client_error(),
                 "{path}: a plain GET is not a session: {}",
@@ -9809,7 +9818,11 @@ async fn a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_
     // give a (wrongly) late close row time to appear, then count
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
-    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log").await, seeded, "the fixture rows only");
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        seeded,
+        "the fixture rows only"
+    );
     // the same object does write for an allowed caller (the zero is not a dead probe)
     let response = call(&built, Some(Who::Owner), "GET", CONTAINER_LOGS, None).await;
     assert_eq!(response.status, StatusCode::OK);
@@ -9829,7 +9842,9 @@ async fn vnc_and_docker_exec_with_no_agent_to_reach_write_no_audit_row() {
     ] {
         match ws_connect(addr, &resolve(&built, path), &auth(&built, Who::Owner)).await {
             WsOutcome::Open(mut ws, _) => {
-                let end = ws.expect_end("the socket of an offline agent to end", STEP).await;
+                let end = ws
+                    .expect_end("the socket of an offline agent to end", STEP)
+                    .await;
                 assert!(
                     matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
                     "{path}: {end:?}"
@@ -9839,12 +9854,17 @@ async fn vnc_and_docker_exec_with_no_agent_to_reach_write_no_audit_row() {
         }
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log").await, seeded, "the fixture rows only");
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        seeded,
+        "the fixture rows only"
+    );
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_starting_relaying_or_ending() {
+async fn a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_starting_relaying_or_ending()
+ {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     plant_failing_audit_table(&built).await;
     for (path, start, stop) in [(VNC, 3, 4), (CONTAINER_EXEC, 16, 17)] {
@@ -9870,7 +9890,8 @@ async fn a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_s
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_longest_valid_container_id_is_recorded_whole_and_one_character_more_is_refused_without_a_row() {
+async fn the_longest_valid_container_id_is_recorded_whole_and_one_character_more_is_refused_without_a_row()
+ {
     let (built, _dirs) = agent_app(AgentScript::Secret).await;
     let longest = "a".repeat(128);
     let path = format!(
@@ -9893,7 +9914,8 @@ async fn the_longest_valid_container_id_is_recorded_whole_and_one_character_more
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_and_never_the_log_secret() {
+async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_and_never_the_log_secret()
+ {
     // The whole path a customer sees: callers of every role act through the real router and
     // sockets against a connected agent whose log line carries a secret, then an Admin reads the
     // audit log through its route.
@@ -9901,23 +9923,31 @@ async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_
     let addr = built.socket().await.addr();
     // Viewer: refused everywhere.
     assert_eq!(
-        call(&built, Some(Who::Viewer), "GET", CONTAINER_LOGS, None).await.status,
+        call(&built, Some(Who::Viewer), "GET", CONTAINER_LOGS, None)
+            .await
+            .status,
         StatusCode::FORBIDDEN
     );
     for path in [CONTAINER_RESTART, PRUNE] {
         assert_eq!(
-            call(&built, Some(Who::Viewer), "POST", path, None).await.status,
+            call(&built, Some(Who::Viewer), "POST", path, None)
+                .await
+                .status,
             StatusCode::FORBIDDEN
         );
     }
     // Manager: control and prune yes, logs and tunnels no.
     assert_eq!(
-        call(&built, Some(Who::Manager), "GET", CONTAINER_LOGS, None).await.status,
+        call(&built, Some(Who::Manager), "GET", CONTAINER_LOGS, None)
+            .await
+            .status,
         StatusCode::FORBIDDEN
     );
     for path in [CONTAINER_RESTART, PRUNE] {
         assert_eq!(
-            call(&built, Some(Who::Manager), "POST", path, None).await.status,
+            call(&built, Some(Who::Manager), "POST", path, None)
+                .await
+                .status,
             StatusCode::OK
         );
     }
@@ -9928,7 +9958,10 @@ async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_
     // Cluster admin: logs (the secret IS returned to him), then a VNC and an exec session.
     let logs = call(&built, Some(Who::ClusterAdmin), "GET", CONTAINER_LOGS, None).await;
     assert_eq!(logs.status, StatusCode::OK);
-    assert!(logs.text().contains("CANARY217"), "the allowed reader gets the log");
+    assert!(
+        logs.text().contains("CANARY217"),
+        "the allowed reader gets the log"
+    );
     let (mut vnc, _) = open_tunnel(&built, Who::ClusterAdmin, VNC, 3).await;
     vnc.send_close(1000, "bye").await;
     let (mut exec, _) = open_tunnel(&built, Who::ClusterAdmin, CONTAINER_EXEC, 16).await;
@@ -9953,7 +9986,10 @@ async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_
     let text = audit.text();
     eprintln!("AUDIT ROUTE OUTPUT (VEZHA-217 QA): {text}");
     for canary in ["hunter2", "CANARY217", "sk_live", "password=", "secrets"] {
-        assert!(!text.contains(canary), "{canary} is in the audit route output");
+        assert!(
+            !text.contains(canary),
+            "{canary} is in the audit route output"
+        );
     }
     let body = audit.json();
     let items = body["items"].as_array().expect("items");
@@ -9974,7 +10010,10 @@ async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_
         .collect();
     got.sort();
     let want: Vec<(String, String)> = [
-        ("ContainerLogsRead", r#"{"container_id":"c0ffee0123","tail":1000}"#),
+        (
+            "ContainerLogsRead",
+            r#"{"container_id":"c0ffee0123","tail":1000}"#,
+        ),
         ("ContainerRestart", r#"{"container_id":"c0ffee0123"}"#),
         ("DockerExecClose", r#"{"container_id":"c0ffee0123"}"#),
         ("DockerExecOpen", r#"{"container_id":"c0ffee0123"}"#),
