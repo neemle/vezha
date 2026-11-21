@@ -960,7 +960,9 @@ async fn run_the_tick_reports_a_withdrawn_flag<W: World>(world: W) {
         }
     }
     assert_eq!(
-        report(Person::Platform, Kind::Dashboard).await.admin_withdrawn,
+        report(Person::Platform, Kind::Dashboard)
+            .await
+            .admin_withdrawn,
         None
     );
 
@@ -970,7 +972,11 @@ async fn run_the_tick_reports_a_withdrawn_flag<W: World>(world: W) {
         viewer.answered && viewer.verdict == KEEP,
         "membership keeps the stream"
     );
-    assert_eq!(viewer.admin_withdrawn, Some(true), "...but the flag is gone");
+    assert_eq!(
+        viewer.admin_withdrawn,
+        Some(true),
+        "...but the flag is gone"
+    );
     // a tick the status did not answer says nothing
     assert_eq!(TickOutcome::unanswered().admin_withdrawn, None);
 
