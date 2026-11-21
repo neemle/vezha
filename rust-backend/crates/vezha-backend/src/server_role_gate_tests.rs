@@ -1,7 +1,8 @@
-//! The four server role gates (`verify_server_admin_access` for the remote-control routes,
+//! The five server role gates (`verify_server_admin_access` for the remote-control routes,
 //! `verify_server_container_logs_access` for the container logs read: VEZHA-141,
 //! `verify_server_manager_access` for service / container control and image prune: VEZHA-137,
-//! `verify_server_forensics_write_access` for the integrity and forensic write routes: VEZHA-104)
+//! `verify_server_forensics_write_access` for the integrity and forensic write routes: VEZHA-104,
+//! `verify_server_forensics_read_access` for their seven read routes: VEZHA-216)
 //! against the documented ladder Owner > Admin > Manager > Viewer, on both storage paths.
 //!
 //! The HTTP characterization suites only reach these gates through the database tier, so the
@@ -23,7 +24,7 @@ enum Expect {
     /// from the container logs gate, which is Admin-level too.
     ManagerOnly,
     /// A member whose role is too low for all of them (Viewer, an unknown role): 0x000B0009,
-    /// 0x000B000C, 0x000B000A and 0x000B000B.
+    /// 0x000B000C, 0x000B000A, 0x000B000B and 0x000B000D.
     Neither,
     /// No access to the cluster at all: 0x00030022 from both.
     Outsider,
@@ -47,27 +48,39 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
         let manager = code_of(verify_server_manager_access(state, server, &case.auth).await);
         let forensics =
             code_of(verify_server_forensics_write_access(state, server, &case.auth).await);
-        let (want_admin, want_logs, want_manager, want_forensics) = match case.expect {
-            Expect::Both => (Ok(cluster), Ok(cluster), Ok(cluster), Ok(cluster)),
-            Expect::ManagerOnly => (
-                forbidden(0x000B0009),
-                forbidden(0x000B000C),
-                Ok(cluster),
-                Ok(cluster),
-            ),
-            Expect::Neither => (
-                forbidden(0x000B0009),
-                forbidden(0x000B000C),
-                forbidden(0x000B000A),
-                forbidden(0x000B000B),
-            ),
-            Expect::Outsider => (
-                forbidden(0x00030022),
-                forbidden(0x00030022),
-                forbidden(0x00030022),
-                forbidden(0x00030022),
-            ),
-        };
+        let forensics_read =
+            code_of(verify_server_forensics_read_access(state, server, &case.auth).await);
+        let (want_admin, want_logs, want_manager, want_forensics, want_forensics_read) =
+            match case.expect {
+                Expect::Both => (
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                ),
+                Expect::ManagerOnly => (
+                    forbidden(0x000B0009),
+                    forbidden(0x000B000C),
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                ),
+                Expect::Neither => (
+                    forbidden(0x000B0009),
+                    forbidden(0x000B000C),
+                    forbidden(0x000B000A),
+                    forbidden(0x000B000B),
+                    forbidden(0x000B000D),
+                ),
+                Expect::Outsider => (
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                ),
+            };
         // VEZHA-215: the live-telemetry stream asks the same ladder as the container-logs
         // gate whether the caller reads full process command lines, and answers a caller
         // below it with `false` (redacted) where the gate refuses; an outsider is refused
@@ -99,6 +112,11 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
             "integrity / forensic write gate for {}",
             case.label
         );
+        assert_eq!(
+            forensics_read, want_forensics_read,
+            "integrity / forensic read gate for {}",
+            case.label
+        );
     }
     // An unknown server is a 404 for everyone, from both gates, before any role is looked at.
     for case in cases {
@@ -108,9 +126,12 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
         let manager = code_of(verify_server_manager_access(state, unknown, &case.auth).await);
         let forensics =
             code_of(verify_server_forensics_write_access(state, unknown, &case.auth).await);
+        let forensics_read =
+            code_of(verify_server_forensics_read_access(state, unknown, &case.auth).await);
         assert_eq!(admin, logs, "unknown server, {}", case.label);
         assert_eq!(admin, manager, "unknown server, {}", case.label);
         assert_eq!(admin, forensics, "unknown server, {}", case.label);
+        assert_eq!(admin, forensics_read, "unknown server, {}", case.label);
         let command_lines = caller_sees_full_command_lines(state, unknown, &case.auth)
             .await
             .map_err(|e| (e.status, e.code));
@@ -235,6 +256,93 @@ async fn role_gates_follow_the_ladder_without_a_business_database() {
         serde_json::json!({ "path": "/srv" }),
     )
     .await;
+}
+
+/// The refusal of the integrity / forensic READ gate (VEZHA-216) is a 403 with a code and a text of
+/// its own: 0x000B000B says "change integrity watches or run forensic scans", which is not what a
+/// Viewer did on a read route, and no other gate may share the code.
+#[tokio::test]
+async fn the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
+    let app = TestApp::in_memory().await;
+    let state = app.state.clone();
+    let (owner, cluster, server, viewer) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    {
+        let mut store = state.store.write().await;
+        store.clusters.insert(
+            cluster,
+            Cluster {
+                id: cluster,
+                owner_id: owner,
+                name: "c".into(),
+                offline_threshold_seconds: 300,
+                metric_window_config_json: None,
+                selected_charts_json: None,
+                enabled_collectors_json: None,
+                created_at: datetime::now(),
+            },
+        );
+        store.servers.insert(
+            server,
+            Server {
+                id: server,
+                cluster_id: cluster,
+                name: "s".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+        store
+            .cluster_members
+            .insert(cluster, HashMap::from([(viewer, "Viewer".to_string())]));
+    }
+    let denied = verify_server_forensics_read_access(&state, server, &caller(viewer, false))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (denied.status, denied.code, denied.message.as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            0x000B000D,
+            "Manager, Admin or Owner role required to read integrity watches, snapshots, diffs and forensic reports on a server"
+        )
+    );
+    let write = verify_server_forensics_write_access(&state, server, &caller(viewer, false))
+        .await
+        .unwrap_err();
+    assert_ne!(denied.code, write.code);
+    assert_ne!(denied.message, write.message);
+    // the lowest role that passes is Manager, not Admin
+    let manager = Uuid::new_v4();
+    state
+        .store
+        .write()
+        .await
+        .cluster_members
+        .get_mut(&cluster)
+        .unwrap()
+        .insert(manager, "Manager".to_string());
+    assert_eq!(
+        verify_server_forensics_read_access(&state, server, &caller(manager, false))
+            .await
+            .unwrap(),
+        cluster
+    );
 }
 
 /// The join and reconnect OTP routes (VEZHA-197) are cluster-level, not server-level, so they do
@@ -443,4 +551,113 @@ async fn role_gates_follow_the_ladder_on_the_database_with_the_grants_table() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn role_gates_follow_the_ladder_on_the_database_without_the_grants_table() {
     database_world(false).await;
+}
+
+/// Every handler that sends a command to an agent must call the gate of its command first. The
+/// QA of VEZHA-216 found no sibling of the seven read routes, and this keeps it that way: every
+/// handler of main.rs that reaches `execute_agent_command` / `run_agent_json_command` is
+/// classified by the command it sends; a handler that sends a command nobody classified, sends
+/// before it calls its gate, or sends without calling it, fails here, and so does a second way
+/// to put a command on the wire.
+#[test]
+fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first() {
+    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let source = &full[..full
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("the tests module of main.rs (this scan reads main.rs only: when the handlers move to other files, point it at those files)")];
+    // (gate, command numbers): the seven reads of VEZHA-216, the eight writes of VEZHA-104, the
+    // container logs (VEZHA-141) and the image prune (VEZHA-137)
+    let classes: [(&str, &[i32]); 4] = [
+        (
+            "verify_server_forensics_read_access",
+            &[21, 22, 24, 28, 30, 31, 34],
+        ),
+        (
+            "verify_server_forensics_write_access",
+            &[20, 23, 25, 26, 27, 29, 32, 33],
+        ),
+        ("verify_server_container_logs_access", &[15]),
+        ("verify_server_manager_access", &[18]),
+    ];
+    let mut seen: Vec<i32> = Vec::new();
+    let mut variable_senders: Vec<String> = Vec::new();
+    for item in source.split("\n}\n") {
+        let Some(at) = item.find("async fn ") else {
+            continue;
+        };
+        let signature = &item[at..];
+        let name: String = signature["async fn ".len()..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.starts_with("execute_agent_command") || name == "run_agent_json_command" {
+            continue; // the senders themselves
+        }
+        for marker in ["run_agent_json_command(", "execute_agent_command("] {
+            let mut from = 0;
+            while let Some(found) = signature[from..].find(marker) {
+                let call = from + found;
+                from = call + marker.len();
+                let command = signature[from..]
+                    .split(',')
+                    .nth(2)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let gate_of = |needle: &str| signature.find(needle);
+                match command.parse::<i32>() {
+                    Ok(number) => {
+                        seen.push(number);
+                        let (gate, _) = classes
+                            .iter()
+                            .find(|(_, numbers)| numbers.contains(&number))
+                            .unwrap_or_else(|| {
+                                panic!("{name} sends command {number}, which no gate classifies")
+                            });
+                        let gate_at = gate_of(&format!("{gate}(&state"))
+                            .unwrap_or_else(|| panic!("{name} sends {number} without {gate}"));
+                        assert!(
+                            gate_at < call,
+                            "{name} calls {gate} AFTER sending command {number}"
+                        );
+                        assert!(
+                            signature.find("require_user(").is_some_and(|u| u < gate_at),
+                            "{name}: require_user comes before {gate}"
+                        );
+                    }
+                    Err(_) => {
+                        // the service and container control routes build the number from the action
+                        variable_senders.push(name.clone());
+                        let gate_at = gate_of("verify_server_manager_access(&state")
+                            .unwrap_or_else(|| panic!("{name} sends {command} without the gate"));
+                        assert!(gate_at < call, "{name}: the gate comes after the send");
+                    }
+                }
+            }
+        }
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        vec![
+            15, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+        ],
+        "the command numbers the handlers send (a handler that moved out of main.rs or a new command: classify it above and add its gate)"
+    );
+    variable_senders.sort();
+    variable_senders.dedup();
+    assert_eq!(variable_senders, ["control_container", "control_service"]);
+    // exactly one way to put a command on the local stream, and the two NATS publishers
+    // (the relay of execute_agent_command and the upgrade) are the only ones
+    assert_eq!(
+        source.matches(".send_command(").count(),
+        1,
+        "a second way to send a command to a connected agent"
+    );
+    assert_eq!(
+        source.matches("format!(\"vezha.cmd.{server_id}\")").count(),
+        2,
+        "a second publisher on vezha.cmd.*"
+    );
 }

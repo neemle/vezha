@@ -292,7 +292,15 @@
     "delete": "Delete",
     "expires": "Expires:",
     "dismiss": "Dismiss",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "limit": {
+      "address": "Too many verification codes have been requested for this email address. Wait before requesting another.",
+      "unverified": "You have too many unverified email channels. Verify or delete some before adding another.",
+      "locked": "Verification is locked for this channel after too many failed attempts. No code can be sent or entered for now.",
+      "lockedNote": "Verification is locked for this channel after too many failed attempts.",
+      "daily": "You have reached the daily limit of verification codes. Wait before requesting another.",
+      "retryAfter": "Try again after {{time}}."
+    }
   },
   "processes": {
     "title": "Processes:",
@@ -612,6 +620,8 @@
     "title": "Directory Integrity",
     "licenseRequired": "Total license required",
     "licenseHint": "Directory integrity checking is available on the Total plan.",
+    "roleRequired": "Manager role required",
+    "roleHint": "Watches, snapshots and diffs of this server can be read by a Manager, Admin or Owner of the cluster. Ask one of them to change your role.",
     "addWatch": "Add watch",
     "editWatch": "Edit watch",
     "noWatch": "No watched directory",

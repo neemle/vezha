@@ -27,11 +27,28 @@ import { EmptyStateComponent } from '../../shared/components';
 import { LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { Server } from '../../core/models/server.model';
+import { getApiErrorMessage } from '../../core/utils/type-guards';
 import {
   IntegrityDiffReport,
   IntegritySnapshot,
   IntegrityWatch,
 } from '../../core/models/integrity.model';
+
+/** The code of the 403 the backend sends when the caller is below the Manager role on a read
+ *  route of the integrity and forensic features (VEZHA-216). The error body is
+ *  `{ error: <text>, code: '0x000B000D' }`. */
+export const INTEGRITY_READ_ROLE_CODE = '0x000B000D';
+
+/** A 403 for the role gate of the integrity read routes. */
+export function isIntegrityRoleRefusal(err: unknown): boolean {
+  if (!(err instanceof HttpErrorResponse) || err.status !== 403) return false;
+  const body: unknown = err.error;
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    (body as Record<string, unknown>)['code'] === INTEGRITY_READ_ROLE_CODE
+  );
+}
 
 const STATUS_POLL_MS = 2000;
 const FETCH_CHUNK_BYTES = 256 * 1024;
@@ -101,6 +118,8 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   readonly loading = signal(true);
   readonly errorMessage = signal('');
   readonly licenseError = signal(false);
+  /** The caller is below the Manager role: the read routes refuse them (VEZHA-216). */
+  readonly roleError = signal(false);
 
   readonly watches = signal<IntegrityWatch[]>([]);
   readonly ui = signal<Record<string, WatchUi>>({});
@@ -134,7 +153,11 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       }
       await this.refreshWatches();
     } catch (err) {
-      this.errorMessage.set(this.humanError(err));
+      if (isIntegrityRoleRefusal(err)) {
+        this.roleError.set(true);
+      } else {
+        this.errorMessage.set(this.humanError(err));
+      }
     } finally {
       this.loading.set(false);
     }
@@ -658,7 +681,9 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   }
 
   private humanError(err: unknown): string {
-    if (err instanceof HttpErrorResponse && err.error?.message) return err.error.message;
+    // The backend answers `{ error: <text>, code }`; an HttpErrorResponse is no Error, so
+    // without this it fell through to String(err) and showed "[object Object]".
+    if (err instanceof HttpErrorResponse) return getApiErrorMessage(err.error, err.message);
     if (err instanceof Error) return err.message;
     return String(err);
   }

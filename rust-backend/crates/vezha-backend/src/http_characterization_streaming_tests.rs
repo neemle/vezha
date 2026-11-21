@@ -7316,20 +7316,8 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
         assert_eq!(response.status, StatusCode::NOT_FOUND, "{unknown}");
     }
     assert!(sent_since(agent, mark).is_empty());
-    // the read routes of the same features stay open to a Viewer (not part of VEZHA-104)
-    for path in [
-        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
-        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1",
-        "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/report-1",
-    ] {
-        let response = call(&built, Some(Who::Viewer), "GET", path, None).await;
-        assert_eq!(
-            response.status,
-            StatusCode::OK,
-            "{path}: {}",
-            response.text()
-        );
-    }
+    // the read routes of the same features are refused to a Viewer too, with their own code
+    // (VEZHA-216; the dedicated tests below)
 }
 
 #[tokio::test]
@@ -7378,6 +7366,595 @@ async fn integrity_write_routes_refuse_a_viewer_before_anything_is_published_to_
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     assert_eq!(relayed(), before + 1);
+}
+
+/// One READ route of the directory-integrity and web-forensic features (VEZHA-216) with the
+/// command and parameters the agent must receive. Every one needs the Manager role or higher.
+struct IntegrityRead {
+    path: &'static str,
+    command_type: i32,
+    /// The parameters the backend builds, as JSON.
+    params: &'static str,
+}
+
+/// The seven read routes: forensic status (21) and fetch (22), watch list (34) and get (24),
+/// snapshot list (28), diff status (30) and fetch (31).
+const INTEGRITY_READS: [IntegrityRead; 7] = [
+    IntegrityRead {
+        path: "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/report-1",
+        command_type: 21,
+        params: r#"{"report_id":"report-1"}"#,
+    },
+    IntegrityRead {
+        path: "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/report-1/chunk?offset=10&maxBytes=4096",
+        command_type: 22,
+        params: r#"{"report_id":"report-1","offset":"10","max_bytes":"4096"}"#,
+    },
+    IntegrityRead {
+        path: "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+        command_type: 34,
+        params: r#"{}"#,
+    },
+    IntegrityRead {
+        path: "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1",
+        command_type: 24,
+        params: r#"{"watch_id":"watch-1"}"#,
+    },
+    IntegrityRead {
+        path: "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1/snapshots",
+        command_type: 28,
+        params: r#"{"watch_id":"watch-1"}"#,
+    },
+    IntegrityRead {
+        path: "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1/diff/report-1",
+        command_type: 30,
+        params: r#"{"report_id":"report-1"}"#,
+    },
+    IntegrityRead {
+        path: "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1/diff/report-1/chunk?offset=10&maxBytes=4096",
+        command_type: 31,
+        params: r#"{"report_id":"report-1","offset":"10","max_bytes":"4096"}"#,
+    },
+];
+
+/// Every caller refused on the seven read routes: the role gate of VEZHA-216 (a Viewer,
+/// 0x000B000D, a code of its own: the text of 0x000B000B talks about changing watches and
+/// running scans), the membership check (an outsider) and the account checks (blocked,
+/// deleted), which stay as they were.
+const INTEGRITY_READ_DENIED: [(Who, &str); 4] = [
+    (Who::Viewer, "0x000B000D"),
+    (Who::Outsider, "0x00030022"),
+    (Who::Blocked, "0x00010017"),
+    (Who::Deleted, "0x00010016"),
+];
+
+const INTEGRITY_READ_VIEWER_TEXT: &str = "Manager, Admin or Owner role required to read integrity watches, snapshots, diffs and forensic reports on a server";
+
+/// Requests a Viewer is refused for BEFORE the id is looked at (a watch id with a space, a
+/// report id that is a path, one that is too long).
+const INTEGRITY_READ_MALFORMED: [&str; 4] = [
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b",
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b/snapshots",
+    "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/..%2Fetc%2Fpasswd",
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1/diff/..%2Fetc%2Fpasswd/chunk",
+];
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_reach_the_agent_for_a_manager_an_admin_the_owner_and_a_platform_admin()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    for route in &INTEGRITY_READS {
+        for who in INTEGRITY_ALLOWED {
+            let mark = agent.mark();
+            let response = call(&built, Some(who), "GET", route.path, None).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {}: {}",
+                route.path,
+                response.text()
+            );
+            assert_eq!(
+                response.json(),
+                serde_json::json!({"stub": true, "commandType": route.command_type}),
+                "{who:?} {}",
+                route.path
+            );
+            let sent = sent_since(agent, mark);
+            let [
+                Received::Command {
+                    command_type,
+                    params,
+                    ..
+                },
+            ] = sent.as_slice()
+            else {
+                panic!(
+                    "{who:?} {}: expected exactly one command, got {sent:?}",
+                    route.path
+                );
+            };
+            assert_eq!(*command_type, route.command_type, "{who:?} {}", route.path);
+            assert_eq!(
+                serde_json::to_value(params).unwrap(),
+                json_of(route.params),
+                "{who:?} {}",
+                route.path
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_are_relayed_for_a_manager_to_an_agent_on_another_node() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    for route in &INTEGRITY_READS {
+        for who in INTEGRITY_ALLOWED {
+            let before = nats.published_on("vezha.cmd.").len();
+            let response = call(&built, Some(who), "GET", route.path, None).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {}: {}",
+                route.path,
+                response.text()
+            );
+            let relayed = nats.published_on("vezha.cmd.");
+            assert_eq!(relayed.len(), before + 1, "{who:?} {}", route.path);
+            assert_eq!(
+                relayed.last().unwrap().json(),
+                serde_json::json!({
+                    "command_type": route.command_type,
+                    "params": json_of(route.params)
+                }),
+                "{who:?} {}",
+                route.path
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_refuse_a_viewer_and_send_the_agent_nothing() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    for route in &INTEGRITY_READS {
+        for (who, code) in INTEGRITY_READ_DENIED {
+            let response = call(&built, Some(who), "GET", route.path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {}: {}",
+                route.path,
+                response.text()
+            );
+        }
+        // the answer for a Viewer names the READ of the integrity and forensic features, not
+        // the text of the write gate
+        let viewer = call(&built, Some(Who::Viewer), "GET", route.path, None).await;
+        assert_eq!(
+            viewer.json()["error"],
+            INTEGRITY_READ_VIEWER_TEXT,
+            "{}",
+            route.path
+        );
+        // no token at all is still the sign-in answer
+        let anonymous = call(&built, None, "GET", route.path, None).await;
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{}", route.path);
+    }
+    // the role is decided before the id is looked at
+    for path in INTEGRITY_READ_MALFORMED {
+        let response = call(&built, Some(Who::Viewer), "GET", path, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000B000D")),
+            "{path}: {}",
+            response.text()
+        );
+    }
+    assert!(
+        sent_since(agent, mark).is_empty(),
+        "a refused call reached the agent: {:?}",
+        sent_since(agent, mark)
+    );
+    // Order against the licence check (server db-01 has no Total licence): a Viewer is
+    // refused for its ROLE first; a Manager and a platform admin, who pass the role, still
+    // get the licence refusal they got before.
+    for route in &INTEGRITY_READS {
+        let path = route.path.replace("{server_id}", "{db_server_id}");
+        for (who, code) in [
+            (Who::Viewer, "0x000B000D"),
+            (Who::Manager, "0x000D0032"),
+            (Who::Admin, "0x000D0032"),
+            (Who::Outsider, "0x00030022"),
+        ] {
+            let response = call(&built, Some(who), "GET", &path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {path}: {}",
+                response.text()
+            );
+        }
+        // a server of another cluster: the Viewer is no member there
+        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let response = call(&built, Some(Who::Viewer), "GET", &other, None).await;
+        assert_eq!(
+            code_of(&response).as_deref(),
+            Some("0x00030022"),
+            "{other}: {}",
+            response.text()
+        );
+        // an unknown server stays a 404 for a Viewer too
+        let unknown = route
+            .path
+            .replace("{server_id}", "11111111-1111-1111-1111-111111111111");
+        let response = call(&built, Some(Who::Viewer), "GET", &unknown, None).await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND, "{unknown}");
+    }
+    assert!(
+        sent_since(agent, mark).is_empty(),
+        "a refused call reached the agent: {:?}",
+        sent_since(agent, mark)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_refuse_a_viewer_before_anything_is_published_to_an_agent_on_another_node()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let relayed = || nats.published_on("vezha.cmd.").len();
+    let before = relayed();
+    for route in &INTEGRITY_READS {
+        for (who, code) in INTEGRITY_READ_DENIED {
+            let response = call(&built, Some(who), "GET", route.path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {}: {}",
+                route.path,
+                response.text()
+            );
+        }
+        let path = route.path.replace("{server_id}", "{db_server_id}");
+        let response = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+        assert_eq!(code_of(&response).as_deref(), Some("0x000B000D"), "{path}");
+    }
+    for path in INTEGRITY_READ_MALFORMED {
+        let response = call(&built, Some(Who::Viewer), "GET", path, None).await;
+        assert_eq!(code_of(&response).as_deref(), Some("0x000B000D"), "{path}");
+    }
+    assert_eq!(relayed(), before, "a refused call was relayed");
+    // and the lowest allowed role is relayed once per call
+    let response = call(
+        &built,
+        Some(Who::Manager),
+        "GET",
+        INTEGRITY_READS[2].path,
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(relayed(), before + 1);
+}
+
+// ---- QA of VEZHA-216: role change, other clusters, unusable credentials, inference ----
+
+/// Every read route as `who`: the status and the code of the answer (`None` for a 200).
+async fn integrity_read_outcomes(built: &Built, who: Who) -> Vec<(u16, Option<String>)> {
+    let mut out = Vec::new();
+    for route in &INTEGRITY_READS {
+        let response = call(built, Some(who), "GET", route.path, None).await;
+        out.push((response.status.as_u16(), code_of(&response)));
+    }
+    out
+}
+
+/// The cached member role is no cache: a role change in `cluster_members` takes effect on the
+/// NEXT request, in both directions, and a removed member is an outsider at once. Nothing is
+/// sent to the agent for the requests that are refused.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_follow_a_role_change_on_the_next_request() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let fixture = built.fixture.as_ref().unwrap();
+    let set_role = |role: &str| {
+        fixture.resolve(&format!(
+            "UPDATE cluster_members SET role = '{role}' WHERE user_id = '{{user_id}}' AND cluster_id = '{{cluster_id}}'"
+        ))
+    };
+    let refused = |outcomes: &[(u16, Option<String>)], code: &str, step: &str| {
+        for (index, (status, got)) in outcomes.iter().enumerate() {
+            assert_eq!(
+                (*status, got.as_deref()),
+                (403, Some(code)),
+                "{step}: route {index}"
+            );
+        }
+    };
+    let mark = agent.mark();
+    // the Viewer fixture member: refused
+    refused(
+        &integrity_read_outcomes(&built, Who::Viewer).await,
+        "0x000B000D",
+        "as a Viewer",
+    );
+    assert!(sent_since(agent, mark).is_empty());
+    // promoted to Manager: the very next request of the SAME token goes through
+    run_sql(&built, "promote", &set_role("Manager")).await;
+    let promoted = integrity_read_outcomes(&built, Who::Viewer).await;
+    assert!(
+        promoted
+            .iter()
+            .all(|(status, code)| *status == 200 && code.is_none()),
+        "promoted to Manager: {promoted:?}"
+    );
+    assert_eq!(sent_since(agent, mark).len(), INTEGRITY_READS.len());
+    // demoted again: refused again, nothing more sent
+    run_sql(&built, "demote", &set_role("Viewer")).await;
+    let before = sent_since(agent, mark).len();
+    refused(
+        &integrity_read_outcomes(&built, Who::Viewer).await,
+        "0x000B000D",
+        "demoted again",
+    );
+    assert_eq!(sent_since(agent, mark).len(), before);
+    // an unknown role string never passes
+    run_sql(&built, "odd role", &set_role("Superuser")).await;
+    refused(
+        &integrity_read_outcomes(&built, Who::Viewer).await,
+        "0x000B000D",
+        "an unknown role",
+    );
+    // a Manager demoted to Viewer is refused, a Viewer promoted to Admin is let in
+    run_sql(
+        &built,
+        "demote the Manager",
+        &fixture.resolve(
+            "UPDATE cluster_members SET role = 'Viewer' WHERE user_id = '{manager_user_id}' AND cluster_id = '{cluster_id}'",
+        ),
+    )
+    .await;
+    refused(
+        &integrity_read_outcomes(&built, Who::Manager).await,
+        "0x000B000D",
+        "a demoted Manager",
+    );
+    run_sql(&built, "admin", &set_role("Admin")).await;
+    let admin = integrity_read_outcomes(&built, Who::Viewer).await;
+    assert!(
+        admin.iter().all(|(status, _)| *status == 200),
+        "promoted to Admin: {admin:?}"
+    );
+    // removed from the cluster: an outsider at once, with the membership answer
+    let before = sent_since(agent, mark).len();
+    run_sql(
+        &built,
+        "remove",
+        &fixture.resolve(
+            "DELETE FROM cluster_members WHERE user_id = '{user_id}' AND cluster_id = '{cluster_id}'",
+        ),
+    )
+    .await;
+    refused(
+        &integrity_read_outcomes(&built, Who::Viewer).await,
+        "0x00030022",
+        "removed from the cluster",
+    );
+    assert_eq!(sent_since(agent, mark).len(), before);
+}
+
+/// A role in ANOTHER cluster is worth nothing here: the gate takes the cluster from the server,
+/// not from the path. A Manager of cluster-b is an outsider on web-01; a Viewer of cluster-a who is
+/// Manager of cluster-b stays a Viewer on web-01 even when the path names cluster-b; the Manager
+/// of cluster-a is an outsider on the server of cluster-b. Nothing reaches the agent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_give_a_role_in_another_cluster_no_weight() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "managers of cluster-b",
+        &fixture.resolve(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES \
+             ('{other_cluster_id}', '{outsider_user_id}', 'Manager'), \
+             ('{other_cluster_id}', '{user_id}', 'Manager')",
+        ),
+    )
+    .await;
+    let mark = agent.mark();
+    for route in &INTEGRITY_READS {
+        // the outsider is Manager of cluster-b, and says so in the path
+        for path in [
+            route.path.to_string(),
+            route.path.replace("{cluster_id}", "{other_cluster_id}"),
+        ] {
+            let response = call(&built, Some(Who::Outsider), "GET", &path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some("0x00030022")),
+                "outsider (Manager of cluster-b) {path}: {}",
+                response.text()
+            );
+        }
+        // the Viewer of cluster-a is Manager of cluster-b: the path naming cluster-b changes nothing
+        for path in [
+            route.path.to_string(),
+            route.path.replace("{cluster_id}", "{other_cluster_id}"),
+        ] {
+            let response = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some("0x000B000D")),
+                "Viewer (Manager of cluster-b) {path}: {}",
+                response.text()
+            );
+        }
+        // the Manager of cluster-a on the server of cluster-b
+        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let response = call(&built, Some(Who::Manager), "GET", &other, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x00030022")),
+            "Manager of cluster-a on the server of cluster-b {other}: {}",
+            response.text()
+        );
+    }
+    assert!(
+        sent_since(agent, mark).is_empty(),
+        "a refused call reached the agent: {:?}",
+        sent_since(agent, mark)
+    );
+}
+
+/// Credentials that are no identity: nothing is decided on them, nothing reaches the agent. A
+/// garbage token, an expired one, a token in the Basic scheme and the static scrape-style string
+/// are 401 on all seven routes; a valid Viewer token in the `auth_token` cookie (the other way the
+/// backend reads a token) is refused for its ROLE like the bearer header.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_refuse_every_credential_that_is_no_manager_identity() {
+    use super::http_harness::TestRequest;
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let fixture = built.fixture.as_ref().unwrap();
+    let mark = agent.mark();
+    let expired = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Manager, Some(fixture)).expired());
+    let viewer = built.app.stub.mint(&token_spec(Who::Viewer, Some(fixture)));
+    for route in &INTEGRITY_READS {
+        let path = fixture.resolve(route.path);
+        let requests = [
+            (
+                "garbage bearer",
+                TestRequest::new("GET", &path).bearer("not-a-jwt"),
+            ),
+            (
+                "static scrape-style bearer",
+                TestRequest::new("GET", &path).bearer("static-scrape-token-for-qa"),
+            ),
+            (
+                "expired Manager bearer",
+                TestRequest::new("GET", &path).bearer(&expired),
+            ),
+            (
+                "Basic scheme",
+                TestRequest::new("GET", &path).header("authorization", "Basic dTpw"),
+            ),
+            ("no credential", TestRequest::new("GET", &path)),
+        ];
+        for (label, request) in requests {
+            let response = built.app.fetch(request).await;
+            assert_eq!(
+                response.status,
+                StatusCode::UNAUTHORIZED,
+                "{label} {path}: {}",
+                response.text()
+            );
+        }
+        let response = built
+            .app
+            .fetch(TestRequest::new("GET", &path).cookie("auth_token", &viewer))
+            .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000B000D")),
+            "Viewer cookie {path}: {}",
+            response.text()
+        );
+    }
+    assert!(
+        sent_since(agent, mark).is_empty(),
+        "a refused call reached the agent: {:?}",
+        sent_since(agent, mark)
+    );
+}
+
+/// What a refused Viewer can infer: nothing about the ids or the agent. The whole answer (status,
+/// code, text) is the same for an id that looks valid, one that is malformed, one that is far too
+/// long, and one with a query string meant to move the cursor; and the answer carries nothing the
+/// agent said (the fake agent answers every command with `"stub": true`).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_read_routes_give_a_viewer_the_same_answer_whatever_the_ids_and_the_query_say() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let long = "x".repeat(300);
+    let families: [(&str, [String; 4]); 3] = [
+        (
+            "forensic report",
+            [
+                "report-1".to_string(),
+                "..%2Fetc%2Fpasswd".to_string(),
+                long.clone(),
+                "report-1/chunk?offset=5&maxBytes=7".to_string(),
+            ],
+        ),
+        (
+            "watch",
+            [
+                "watch-1".to_string(),
+                "a%20b".to_string(),
+                long.clone(),
+                "watch-1/snapshots?x=1".to_string(),
+            ],
+        ),
+        (
+            "diff",
+            [
+                "watch-1/diff/report-1".to_string(),
+                "watch-1/diff/..%2Fx".to_string(),
+                format!("watch-1/diff/{long}"),
+                "watch-1/diff/report-1/chunk?offset=9".to_string(),
+            ],
+        ),
+    ];
+    let prefixes = [
+        "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/",
+    ];
+    for ((family, ids), prefix) in families.iter().zip(prefixes) {
+        let mut answers = Vec::new();
+        for id in ids {
+            let path = format!("{prefix}{id}");
+            let response = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+            assert_eq!(response.status, StatusCode::FORBIDDEN, "{family} {path}");
+            answers.push(response.text());
+        }
+        assert!(
+            answers.windows(2).all(|pair| pair[0] == pair[1]),
+            "{family}: the refusal differs with the id: {answers:?}"
+        );
+        assert!(!answers[0].contains("stub"), "{family}: {}", answers[0]);
+    }
+    assert!(sent_since(agent, mark).is_empty());
 }
 
 /// The `audit_log` rows of `action` that carry the caller, the cluster, the
