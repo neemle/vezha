@@ -2557,6 +2557,50 @@ NATS, and its agent kept the shells of the tunnels the hub had closed. Now `Agen
   at the registration, so they read `AgentHub::stream_cleanups` before the newer stream connects.
   The snapshot `grpc/duplicate_connection.snap` is the only one that changed (4 lines replaced by 6).
 
+### Caller classes of the pool and its cooldown (VEZHA-251)
+
+`PgPool::get` is `get_as(CallerClass::Standard)`; the four unauthenticated gRPC entry points
+(`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the hello admission) and the enrolment retry's
+forced reconnect go through `GrpcRuntimeState::db()` and `force_reconnect_as` with
+`CallerClass::Unauthenticated`, which is the only place a class other than the standard one is
+asked for (a source pin in `grpc_modes/pool_cooldown_tests.rs` keeps it so; every HTTP handler,
+`/api/health` included, stays standard). The class decides how long a caller waits for a
+reconnect, its own or another caller's: the standard class has `POSTGRES_CONNECT_TIMEOUT`, the
+unauthenticated one the shorter `UNAUTHENTICATED_CONNECT_TIMEOUT`. After a failed reconnect
+`RECONNECT_BACKOFF` turns callers away at once, without queueing and without an attempt, and the
+first caller after it tries for everybody; the pool and `db()` each log one `ERROR` per window,
+the next one with `held_back=N`, never a connection string. The failure of an attempt that
+stopped at the SHORT bound is held against the unauthenticated class only (a database that needs
+longer than that is slow, not gone, and an unauthenticated flood must not be able to keep the
+window open against authenticated requests); a failure that does not depend on the bound (a
+refusal, a closed connection, the standard class's own timeout) holds every class off. A
+forced reconnect that finds the connection already replaced by the caller it waited for makes no
+attempt of its own. The test builds keep a zero window and a 300 s bound; the tests that need
+the bounds make a pool with `with_reconnect_limits` and a clock they move by hand, and the
+production values are pinned by source checks. The tests are in `grpc_modes/pool_cooldown_tests.rs`
+(the dev's cases and the QA's: class isolation, queued waiters, cancellation, many waiters) and
+`pool_backoff_tests.rs`; none needs a database.
+
+Two limits of this design are known and accepted (VEZHA-251 TL):
+
+* A database that needs longer than `UNAUTHENTICATED_CONNECT_TIMEOUT` (2 s) per connect, combined
+  with a pool connection that is closed, keeps the unauthenticated paths (agent hello, join,
+  reconnect, mint) unavailable until any standard caller reconnects the pool: their own attempts
+  stop at 2 s and are held against their class for `RECONNECT_BACKOFF`, while a standard caller
+  (the 60 s watchdog tick, any HTTP request, `alert_eval`) waits the whole 10 s, succeeds, and
+  replaces the connection for everybody.
+* The connect bounds say nothing once a connection exists. The database part of the three
+  unauthenticated enrolment calls is therefore bounded as a whole
+  (`GrpcRuntimeState::within_db_bound`, `ENROLMENT_DB_CALL_TIMEOUT`, 15 s; the hello admission has
+  its own deadline): a connection that is up, answered its startup and swallows every statement
+  ends such a call with the fixed `Internal` text and is not handed out again (`mark_stalled`).
+  A server-side `SET statement_timeout` was NOT used: the pool connection is the one shared by every
+  HTTP handler, audit export and report, so a number for them is a product decision, and a server
+  that has stopped answering never enforces it. The authenticated HTTP paths still have no
+  statement bound of their own (the session tick has one, VEZHA-218): left to the owner (a statement bound for the shared
+  connection, with the longest legitimate statement measured first).
+  The tests are the last four of `pool_cooldown_tests.rs`, over `FaultyPostgres::never_answering_a_query`.
+
 ### Outbound stubs (VEZHA-47)
 
 Nothing may leave the test process. Each outbound dependency reachable from the
