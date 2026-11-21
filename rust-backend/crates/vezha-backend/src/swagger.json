@@ -1136,7 +1136,7 @@
           "403": {"description": "0x0006000C channel belongs to another user", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "0x0006000B channel not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "429": {"description": "0x0006001B verification is locked for this channel for 24 h after 25 failed attempts (a new code does not clear it); 0x00060019 too many codes requested for this address (3 an hour, 10 a day); 0x0006001C too many codes requested for this user in a day", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "500": {"description": "0x00060009 SMTP not configured; 0x0006000A database not available; 0x00FF0002 database error; 0x00FF0008..0x00FF000C the mail could not be built or sent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "500": {"description": "0x00060009 SMTP not configured; 0x0006000A database not available; 0x00090001 database temporarily unavailable (the connection could not be re-established); 0x00FF0002 database error; 0x00FF0008..0x00FF000C the mail could not be built or sent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1153,7 +1153,7 @@
           "403": {"description": "0x00060013 channel belongs to another user", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "0x00060012 channel not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "429": {"description": "0x00060018 the code's 5 attempts are used up, request a new code (send-otp); 0x0006001B verification is locked for this channel for 24 h after 25 failed attempts, a new code does not clear it", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "500": {"description": "0x00060011 database not available; 0x00FF0002 database error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "500": {"description": "0x00060011 database not available; 0x00090001 database temporarily unavailable (the connection could not be re-established); 0x00FF0002 database error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
