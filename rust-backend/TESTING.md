@@ -3246,6 +3246,25 @@ QA of VEZHA-132 added and decided the following (tests in `alert_eval/tests/qa13
     sends the Resolved notice to the edited selection (`targetUserId` cannot be edited). A rule
     deleted before the resolution sends no Resolved notice.
 
+Owner notes (decided at the TL review, none is changed in this slice):
+
+13. PRODUCT GAP, frontend: the rule form lists only the CREATOR's own channels, so a rule that
+    targets another member and ticks a channel names a channel the recipient does not own: it is
+    `foreign` (item 3) and the rule now notifies nobody (before this change it notified the creator
+    whatever was ticked). The safe ways today are a rule without a target, or a target and an empty
+    list (every verified channel of the target). The follow-up is a frontend/API change: when a
+    target is chosen the form must offer the target's channels (which needs an endpoint that lists
+    another member's channels without their addresses) or hide the channel picker. It is not done
+    here because it needs a new endpoint and frontend tests, which this slice does not run.
+14. LEAK, unchanged: a rule WITHOUT a target keeps notifying its creator through the creator's
+    verified channels even after the creator left the cluster (item 8), as the no-selection
+    behaviour had to stay unchanged. The owner decides whether the dispatch should also require the
+    creator to be of the cluster (the check of item 8 already exists and could be applied to the
+    creator too).
+15. BEHAVIOUR CHANGE, legacy data: a rule whose target is not a cluster member used to notify the
+    creator and now notifies nobody (item 8); a rule whose list names only the creator's channels
+    while it targets another member notifies nobody (item 13).
+
 The pure resolution is `parse_channel_selection` and `resolve_recipient_channels` (unit-tested with
 no database); the database tier tests fire real incidents and read what reached the NATS stub.
 
