@@ -242,6 +242,54 @@ fn only_a_503_carries_retry_after() {
     }
 }
 
+/// QA (VEZHA-214): a 503 that is a CONFIGURATION error (the agent upgrade without a
+/// `PUBLIC_BASE_URL`, VEZHA-225) is not a passing condition and carries no retry hint; every
+/// transient 503 (the pool, the account status, the license level) does. The refusal is the real
+/// one `upgrade_download_base` builds, not a stand-in.
+#[tokio::test]
+async fn a_configuration_503_carries_no_retry_after_and_the_transient_ones_do() {
+    let mut state = (*TestApp::in_memory().await.state).clone();
+    state.public_base_url = None;
+    state.dev_upgrade_url_from_headers = false;
+    let refusal = upgrade_download_base(&state, &HeaderMap::new()).expect_err("no base URL");
+    assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal.code, ERR_UPGRADE_BASE_URL_UNSET);
+    assert_eq!(refusal.retry_after_secs(), None);
+    let response = refusal.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        response.headers().get("retry-after").is_none(),
+        "a retry changes nothing until an operator sets PUBLIC_BASE_URL"
+    );
+    for transient in [
+        ApiError::pool_unavailable(),
+        account_status_unavailable(),
+        ApiError::service_unavailable(ERR_LICENSE_LEVEL_UNAVAILABLE, "x"),
+    ] {
+        let code = transient.code;
+        assert_eq!(transient.retry_after_secs(), Some(5), "{code:#x}");
+        assert_eq!(
+            transient
+                .into_response()
+                .headers()
+                .get("retry-after")
+                .map(|v| v.as_bytes()),
+            Some(RETRY_AFTER.as_bytes()),
+            "{code:#x}"
+        );
+    }
+    // the exemption list names only 503s that exist, and never a transient one
+    for code in NOT_TRANSIENT_503_CODES {
+        for transient in [
+            crate::ERR_POOL_UNAVAILABLE,
+            ERR_ACCOUNT_STATUS_UNAVAILABLE,
+            ERR_LICENSE_LEVEL_UNAVAILABLE,
+        ] {
+            assert_ne!(*code, transient);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // plain tier: the in-memory mode through the router (nothing may change)
 // ---------------------------------------------------------------------------

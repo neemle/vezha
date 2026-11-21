@@ -223,3 +223,40 @@ fn a_production_build_holds_off_for_one_second() {
         "the pool takes the window from the constant and the time from the system clock"
     );
 }
+
+/// QA (VEZHA-214): a caller that is HELD OFF does not renew the hold-off. The window is measured
+/// from the failed attempt alone: refusals inside it (however many, however late) leave its end
+/// where it was, so the database is never masked for longer than one window after the failure;
+/// the attempt that fails after the window starts a window of its own.
+#[tokio::test]
+async fn a_refusal_inside_the_window_does_not_extend_it() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = condemned_pool(&fake, &clock).await;
+    fake.refuse_new_connections();
+    assert!(pool.get().await.is_err(), "the failed attempt, at t = 0");
+    let attempts = fake.accepted();
+
+    // refusals late in the window; had one of them renewed it, t = 1.1 s would still be inside
+    clock.advance(StdDuration::from_millis(900));
+    for _ in 0..5 {
+        assert!(pool.get().await.is_err(), "held off at t = 0.9 s");
+    }
+    assert_eq!(fake.accepted(), attempts, "no attempt inside the window");
+    clock.advance(StdDuration::from_millis(200));
+    assert!(pool.get().await.is_err(), "the database still refuses");
+    assert_eq!(
+        fake.accepted(),
+        attempts + 1,
+        "t = 1.1 s: the window ended where the FAILURE put it, so this caller tried"
+    );
+
+    // the failure of that attempt starts a window of its own: 1.1 s -> 2.1 s
+    clock.advance(StdDuration::from_millis(900));
+    assert!(pool.get().await.is_err());
+    assert_eq!(fake.accepted(), attempts + 1, "t = 2.0 s: held off again");
+    clock.advance(StdDuration::from_millis(200));
+    fake.restore();
+    assert!(pool.get().await.is_ok(), "t = 2.2 s: the pool reconnects");
+    assert_eq!(fake.accepted(), attempts + 2);
+}

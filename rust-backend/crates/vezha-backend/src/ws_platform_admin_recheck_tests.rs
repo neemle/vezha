@@ -932,3 +932,191 @@ async fn db_a_demoted_platform_admin_holding_a_grant_keeps_the_tunnel_and_the_st
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// QA additions (VEZHA-214): the exemption from the unanswered-tick limit follows the flag
+// ---------------------------------------------------------------------------
+
+/// What the tick tells the count about the platform flag of the session, per kind and per person
+/// (QA VEZHA-214): a session captured as a platform admin whose STORED flag is withdrawn reports
+/// `Some(true)` even when the cluster keeps it open; one that still holds the flag, `Some(false)`;
+/// the dashboard socket never reports (it ends at once instead).
+async fn run_the_tick_reports_a_withdrawn_flag<W: World>(world: W) {
+    let report = |who: Person, kind: Kind| {
+        let user = world.user(who);
+        let session = recheck(&world, who, kind, true);
+        let state = world.state().clone();
+        async move { session_tick_outcome_within(&state, user, &session, SESSION_TICK_TIMEOUT).await }
+    };
+    for who in [Person::ViewerAdmin, Person::OwnerAdmin, Person::Platform] {
+        for kind in [Kind::Tunnel, Kind::Stream] {
+            let now = report(who, kind).await;
+            assert!(now.answered, "{who:?} {kind:?}");
+            assert_eq!(
+                now.admin_withdrawn,
+                Some(false),
+                "{who:?} {kind:?} with the flag"
+            );
+        }
+    }
+    assert_eq!(
+        report(Person::Platform, Kind::Dashboard).await.admin_withdrawn,
+        None
+    );
+
+    world.set_flag(Person::ViewerAdmin, false).await;
+    let viewer = report(Person::ViewerAdmin, Kind::Stream).await;
+    assert!(
+        viewer.answered && viewer.verdict == KEEP,
+        "membership keeps the stream"
+    );
+    assert_eq!(viewer.admin_withdrawn, Some(true), "...but the flag is gone");
+    // a tick the status did not answer says nothing
+    assert_eq!(TickOutcome::unanswered().admin_withdrawn, None);
+
+    // promoted again: the count learns that too
+    world.set_flag(Person::ViewerAdmin, true).await;
+    assert_eq!(
+        report(Person::ViewerAdmin, Kind::Stream)
+            .await
+            .admin_withdrawn,
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn memory_the_tick_reports_a_withdrawn_flag() {
+    run_the_tick_reports_a_withdrawn_flag(MemoryWorld::new().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_tick_reports_a_withdrawn_flag() {
+    run_the_tick_reports_a_withdrawn_flag(DatabaseWorld::new().await).await;
+}
+
+/// The count's side of it: once a tick has seen the flag withdrawn, a stream that held only the
+/// flag (a platform admin who is a plain member) is no administrator's for the limit; a stream the
+/// cluster's own Admin role gives (full command lines) stays one; a tunnel always is; a
+/// re-promotion (or a tick that did not read the flag) restores / keeps what was last learned.
+#[test]
+fn a_withdrawn_flag_ends_the_exemption_that_only_the_flag_gave() {
+    let (user, server) = (Uuid::new_v4(), Uuid::new_v4());
+    let platform = AuthContext {
+        user_id: user,
+        is_admin: true,
+    };
+    let stream = |flag: Option<bool>| SessionRecheck::ServerAccess {
+        server_id: server,
+        auth: platform.clone(),
+        full_command_lines: flag.map(|f| Arc::new(AtomicBool::new(f))),
+    };
+    let seen = |withdrawn: Option<bool>| TickOutcome {
+        verdict: KEEP,
+        answered: true,
+        admin_withdrawn: withdrawn,
+    };
+    let mut ticks = UnansweredTicks::default();
+    assert!(stream(None).holds_admin_authority(ticks.admin_withdrawn));
+    ticks.learn(&seen(Some(true)));
+    assert!(
+        !stream(None).holds_admin_authority(ticks.admin_withdrawn),
+        "only the flag gave it"
+    );
+    assert!(
+        stream(Some(true)).holds_admin_authority(ticks.admin_withdrawn),
+        "the cluster's Admin role still gives it"
+    );
+    assert!(
+        SessionRecheck::RemoteControl {
+            server_id: server,
+            auth: platform.clone()
+        }
+        .holds_admin_authority(ticks.admin_withdrawn),
+        "a tunnel passed the Admin gate at the tick that kept it"
+    );
+    ticks.learn(&seen(None));
+    assert!(
+        ticks.admin_withdrawn,
+        "a tick that did not read the flag keeps what was learned"
+    );
+    ticks.learn(&TickOutcome::unanswered());
+    assert!(ticks.admin_withdrawn);
+    ticks.learn(&seen(Some(false)));
+    assert!(
+        stream(None).holds_admin_authority(ticks.admin_withdrawn),
+        "promoted again"
+    );
+}
+
+/// The real watchdog on a database that drops packets after a platform admin who is only a Viewer
+/// member was demoted (QA VEZHA-214): the demotion is seen by an answered tick (membership keeps
+/// the stream), and when the network then drops everything the stream ends at the limit's tick,
+/// where an administrator nobody demoted is still open. Before the fix the stream kept the
+/// exemption of its upgrade for the whole outage.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outage() {
+    let (db, client, users, server) = DatabaseWorld::seed().await;
+    let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
+    let app = TestApp::builder()
+        .database_through(db, endpoint.url())
+        .build()
+        .await;
+    let mut state = (*app.state).clone();
+    state.session_unanswered_tick_limit = 3;
+    let state = Arc::new(state);
+    let (viewer, bystander) = (users["viewer_admin"], users["bystander"]);
+    let stream_of = |user: Uuid| {
+        tokio::spawn(session_watchdog(
+            state.clone(),
+            user,
+            SessionRecheck::ServerAccess {
+                server_id: server,
+                auth: AuthContext {
+                    user_id: user,
+                    is_admin: true,
+                },
+                full_command_lines: None,
+            },
+        ))
+    };
+    let demoted = stream_of(viewer);
+    let control = stream_of(bystander);
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    // demoted: an ANSWERED tick sees it and keeps the stream (a Viewer member may watch)
+    client
+        .batch_execute(&format!(
+            "UPDATE app_users SET is_admin = false WHERE id = '{viewer}'"
+        ))
+        .await
+        .unwrap();
+    let_the_watchdog_run().await;
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    assert!(!demoted.is_finished(), "membership keeps the stream");
+
+    // the network drops everything: three ticks in a row go unanswered
+    endpoint.blackhole();
+    for n in 1..=3 {
+        let attempts = endpoint.accepted() + endpoint.swallowed();
+        let_the_watchdog_run().await;
+        wait_until(
+            || endpoint.accepted() + endpoint.swallowed() > attempts,
+            "the tick to reach the black hole",
+        )
+        .await;
+        advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        assert_eq!(
+            demoted.is_finished(),
+            n == 3,
+            "tick {n} of 3 unanswered: a demoted admin's stream is an ordinary member's"
+        );
+        assert!(
+            !control.is_finished(),
+            "an administrator nobody demoted is exempt"
+        );
+    }
+    control.abort();
+}
