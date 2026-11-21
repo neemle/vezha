@@ -199,19 +199,20 @@ async fn a_connection_made_inside_the_window_clears_the_hold_off() {
     );
 }
 
-/// The production hold-off is one second and the test process has none (source check, like the
-/// connect bound's: nothing in a test run would notice a change to the production value).
+/// The production hold-off is three seconds (one until VEZHA-251) and the test process has none
+/// (source check, like the connect bound's: nothing in a test run would notice a change to the
+/// production value).
 #[test]
-fn a_production_build_holds_off_for_one_second() {
+fn a_production_build_holds_off_for_three_seconds() {
     let main = include_str!("main.rs").replace("\r\n", "\n");
     assert_eq!(main.matches("const RECONNECT_BACKOFF").count(), 2);
     assert_eq!(
         main.matches(
-            "#[cfg(not(test))]\nconst RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(1);\n"
+            "#[cfg(not(test))]\nconst RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(3);\n"
         )
         .count(),
         1,
-        "a production build holds off for 1 s after a failed reconnect"
+        "a production build holds off for 3 s after a failed reconnect"
     );
     assert_eq!(
         main.matches("#[cfg(test)]\nconst RECONNECT_BACKOFF: StdDuration = StdDuration::ZERO;\n")
