@@ -73,7 +73,12 @@ fn valid_inputs_pass() {
     let table: Vec<(&str, AlertRuleInput<'_>)> = vec![
         (
             "a full create",
-            input(Some("Above"), Some(600), level(true, true), level(true, true)),
+            input(
+                Some("Above"),
+                Some(600),
+                level(true, true),
+                level(true, true),
+            ),
         ),
         (
             "an absent cooldown (the default applies)",
@@ -81,19 +86,39 @@ fn valid_inputs_pass() {
         ),
         (
             "both levels off, no thresholds",
-            input(Some("Above"), Some(300), level(false, false), level(false, false)),
+            input(
+                Some("Above"),
+                Some(300),
+                level(false, false),
+                level(false, false),
+            ),
         ),
         (
             "a disabled level may carry a threshold",
-            input(Some("Above"), Some(300), level(false, true), level(false, true)),
+            input(
+                Some("Above"),
+                Some(300),
+                level(false, true),
+                level(false, true),
+            ),
         ),
         (
             "the lower cooldown bound",
-            input(Some("Above"), Some(1), level(true, true), level(false, false)),
+            input(
+                Some("Above"),
+                Some(1),
+                level(true, true),
+                level(false, false),
+            ),
         ),
         (
             "the upper cooldown bound",
-            input(Some("Above"), Some(86_400), level(true, true), level(false, false)),
+            input(
+                Some("Above"),
+                Some(86_400),
+                level(true, true),
+                level(false, false),
+            ),
         ),
         (
             "an update that touches nothing",
@@ -101,7 +126,12 @@ fn valid_inputs_pass() {
         ),
         (
             "an update that only changes the comparator",
-            input(Some("below"), None, level(false, false), level(false, false)),
+            input(
+                Some("below"),
+                None,
+                level(false, false),
+                level(false, false),
+            ),
         ),
         (
             "an update that enables a level and says its threshold",
@@ -116,15 +146,29 @@ fn valid_inputs_pass() {
 #[test]
 fn every_spelling_the_evaluator_understands_is_accepted_and_nothing_else() {
     for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
-        let case = input(Some(spelling), None, level(false, false), level(false, false));
-        assert_eq!(code_of(validate_alert_rule_input(&case)), None, "{spelling}");
+        let case = input(
+            Some(spelling),
+            None,
+            level(false, false),
+            level(false, false),
+        );
+        assert_eq!(
+            code_of(validate_alert_rule_input(&case)),
+            None,
+            "{spelling}"
+        );
         assert!(Comparator::parse(spelling).is_some(), "{spelling}");
     }
     for spelling in [
-        "", " ", "ABOVE", "BELOW", "Above ", " Above", ">", ">=", "<", "<=", "=", "!=", "gt", "Equal",
-        "Abové", "Above\0", MARKER,
+        "", " ", "ABOVE", "BELOW", "Above ", " Above", ">", ">=", "<", "<=", "=", "!=", "gt",
+        "Equal", "Abové", "Above\0", MARKER,
     ] {
-        let case = input(Some(spelling), None, level(false, false), level(false, false));
+        let case = input(
+            Some(spelling),
+            None,
+            level(false, false),
+            level(false, false),
+        );
         assert_eq!(
             code_of(validate_alert_rule_input(&case)),
             Some(BAD_COMPARATOR),
@@ -136,15 +180,7 @@ fn every_spelling_the_evaluator_understands_is_accepted_and_nothing_else() {
 
 #[test]
 fn cooldown_outside_the_bounds_is_refused() {
-    for cooldown in [
-        0,
-        -1,
-        -300,
-        i32::MIN,
-        86_401,
-        1_000_000,
-        i32::MAX,
-    ] {
+    for cooldown in [0, -1, -300, i32::MIN, 86_401, 1_000_000, i32::MAX] {
         let case = input(
             Some("Above"),
             Some(cooldown),
@@ -164,7 +200,11 @@ fn cooldown_outside_the_bounds_is_refused() {
             level(true, true),
             level(false, false),
         );
-        assert_eq!(code_of(validate_alert_rule_input(&case)), None, "{cooldown}");
+        assert_eq!(
+            code_of(validate_alert_rule_input(&case)),
+            None,
+            "{cooldown}"
+        );
     }
 }
 
@@ -177,7 +217,10 @@ fn an_enabled_level_without_a_threshold_is_refused_and_names_its_field() {
         level(false, false),
     );
     let error = validate_alert_rule_input(&warn).expect_err("warn without a threshold");
-    assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, MISSING_THRESHOLD));
+    assert_eq!(
+        (error.status, error.code),
+        (StatusCode::BAD_REQUEST, MISSING_THRESHOLD)
+    );
     assert!(error.message.contains("warnThreshold"), "{}", error.message);
     assert!(error.message.contains("warnEnabled"), "{}", error.message);
 
@@ -188,22 +231,46 @@ fn an_enabled_level_without_a_threshold_is_refused_and_names_its_field() {
         level(true, false),
     );
     let error = validate_alert_rule_input(&crit).expect_err("crit without a threshold");
-    assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, MISSING_THRESHOLD));
+    assert_eq!(
+        (error.status, error.code),
+        (StatusCode::BAD_REQUEST, MISSING_THRESHOLD)
+    );
     assert!(error.message.contains("critThreshold"), "{}", error.message);
     assert!(error.message.contains("critEnabled"), "{}", error.message);
 
     // an explicit zero is a threshold
-    let zero = input(Some("Above"), Some(300), level(true, true), level(true, true));
+    let zero = input(
+        Some("Above"),
+        Some(300),
+        level(true, true),
+        level(true, true),
+    );
     assert_eq!(code_of(validate_alert_rule_input(&zero)), None);
 }
 
 #[test]
 fn the_first_problem_found_wins_in_the_order_comparator_cooldown_warn_crit() {
     let all_wrong = input(Some("?"), Some(0), level(true, false), level(true, false));
-    assert_eq!(code_of(validate_alert_rule_input(&all_wrong)), Some(BAD_COMPARATOR));
-    let rest = input(Some("Above"), Some(0), level(true, false), level(true, false));
-    assert_eq!(code_of(validate_alert_rule_input(&rest)), Some(BAD_COOLDOWN));
-    let levels = input(Some("Above"), Some(60), level(true, false), level(true, false));
+    assert_eq!(
+        code_of(validate_alert_rule_input(&all_wrong)),
+        Some(BAD_COMPARATOR)
+    );
+    let rest = input(
+        Some("Above"),
+        Some(0),
+        level(true, false),
+        level(true, false),
+    );
+    assert_eq!(
+        code_of(validate_alert_rule_input(&rest)),
+        Some(BAD_COOLDOWN)
+    );
+    let levels = input(
+        Some("Above"),
+        Some(60),
+        level(true, false),
+        level(true, false),
+    );
     let error = validate_alert_rule_input(&levels).unwrap_err();
     assert!(error.message.contains("warnThreshold"), "{}", error.message);
 }
@@ -217,11 +284,19 @@ fn messages_name_the_field_and_never_echo_the_input() {
         level(false, false),
     ))
     .unwrap_err();
-    assert!(comparator.message.contains("comparator"), "{}", comparator.message);
+    assert!(
+        comparator.message.contains("comparator"),
+        "{}",
+        comparator.message
+    );
     assert!(!comparator.message.contains(MARKER));
     assert!(!comparator.message.contains("script"));
     for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
-        assert!(comparator.message.contains(spelling), "{}", comparator.message);
+        assert!(
+            comparator.message.contains(spelling),
+            "{}",
+            comparator.message
+        );
     }
     let cooldown = validate_alert_rule_input(&input(
         Some("Above"),
@@ -230,7 +305,11 @@ fn messages_name_the_field_and_never_echo_the_input() {
         level(false, false),
     ))
     .unwrap_err();
-    assert!(cooldown.message.contains("cooldownSeconds"), "{}", cooldown.message);
+    assert!(
+        cooldown.message.contains("cooldownSeconds"),
+        "{}",
+        cooldown.message
+    );
     assert!(!cooldown.message.contains("123456"), "{}", cooldown.message);
     assert!(cooldown.message.contains("1") && cooldown.message.contains("86400"));
 }
@@ -247,7 +326,9 @@ struct World {
 
 impl World {
     async fn new(app: TestApp) -> World {
-        let token = app.stub.mint(&TokenSpec::user("rules-owner@validation.test"));
+        let token = app
+            .stub
+            .mint(&TokenSpec::user("rules-owner@validation.test"));
         let created = app
             .fetch(
                 TestRequest::new("POST", "/api/clusters")
@@ -316,7 +397,12 @@ impl World {
     /// Creates a rule that must be accepted and returns its id.
     async fn create_ok(&self, body: &Value) -> String {
         let created = self.create(body).await;
-        assert_eq!(created.status, StatusCode::CREATED, "{body}: {}", created.text());
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{body}: {}",
+            created.text()
+        );
         created.json()["id"].as_str().unwrap().to_string()
     }
 }
@@ -341,7 +427,12 @@ fn body(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Value {
 }
 
 fn refusal(response: &HttpResponse, code: u64, field: &str, label: &str) {
-    assert_eq!(response.status, StatusCode::BAD_REQUEST, "{label}: {}", response.text());
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{label}: {}",
+        response.text()
+    );
     let json = response.json();
     assert_eq!(
         json["code"].as_str().map(str::to_ascii_uppercase),
@@ -356,26 +447,129 @@ fn refusal(response: &HttpResponse, code: u64, field: &str, label: &str) {
 async fn create_refuses_each_invalid_class(w: &World) {
     let before = w.rules().await.len();
     let classes: Vec<(&str, Value, u64, &str)> = vec![
-        ("unknown comparator >=", body(|b| { b.insert("comparator".into(), json!(">=")); }), BAD_COMPARATOR, "comparator"),
-        ("unknown comparator >", body(|b| { b.insert("comparator".into(), json!(">")); }), BAD_COMPARATOR, "comparator"),
-        ("upper case comparator", body(|b| { b.insert("comparator".into(), json!("ABOVE")); }), BAD_COMPARATOR, "comparator"),
-        ("empty comparator", body(|b| { b.insert("comparator".into(), json!("")); }), BAD_COMPARATOR, "comparator"),
-        ("comparator with a trailing blank", body(|b| { b.insert("comparator".into(), json!("Above ")); }), BAD_COMPARATOR, "comparator"),
-        ("a comparator that must not be echoed", body(|b| { b.insert("comparator".into(), json!(MARKER)); }), BAD_COMPARATOR, "comparator"),
-        ("cooldown 0", body(|b| { b.insert("cooldownSeconds".into(), json!(0)); }), BAD_COOLDOWN, "cooldownSeconds"),
-        ("cooldown -5", body(|b| { b.insert("cooldownSeconds".into(), json!(-5)); }), BAD_COOLDOWN, "cooldownSeconds"),
-        ("cooldown over a day", body(|b| { b.insert("cooldownSeconds".into(), json!(86_401)); }), BAD_COOLDOWN, "cooldownSeconds"),
-        ("cooldown i32::MAX", body(|b| { b.insert("cooldownSeconds".into(), json!(i32::MAX)); }), BAD_COOLDOWN, "cooldownSeconds"),
-        ("warn enabled, no threshold", body(|b| { b.remove("warnThreshold"); }), MISSING_THRESHOLD, "warnThreshold"),
-        ("warn enabled, null threshold", body(|b| { b.insert("warnThreshold".into(), Value::Null); }), MISSING_THRESHOLD, "warnThreshold"),
-        ("crit enabled, no threshold", body(|b| { b.remove("critThreshold"); }), MISSING_THRESHOLD, "critThreshold"),
-        ("both enabled, no thresholds at all", body(|b| { b.remove("warnThreshold"); b.remove("critThreshold"); }), MISSING_THRESHOLD, "warnThreshold"),
+        (
+            "unknown comparator >=",
+            body(|b| {
+                b.insert("comparator".into(), json!(">="));
+            }),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "unknown comparator >",
+            body(|b| {
+                b.insert("comparator".into(), json!(">"));
+            }),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "upper case comparator",
+            body(|b| {
+                b.insert("comparator".into(), json!("ABOVE"));
+            }),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "empty comparator",
+            body(|b| {
+                b.insert("comparator".into(), json!(""));
+            }),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "comparator with a trailing blank",
+            body(|b| {
+                b.insert("comparator".into(), json!("Above "));
+            }),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "a comparator that must not be echoed",
+            body(|b| {
+                b.insert("comparator".into(), json!(MARKER));
+            }),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "cooldown 0",
+            body(|b| {
+                b.insert("cooldownSeconds".into(), json!(0));
+            }),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
+        (
+            "cooldown -5",
+            body(|b| {
+                b.insert("cooldownSeconds".into(), json!(-5));
+            }),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
+        (
+            "cooldown over a day",
+            body(|b| {
+                b.insert("cooldownSeconds".into(), json!(86_401));
+            }),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
+        (
+            "cooldown i32::MAX",
+            body(|b| {
+                b.insert("cooldownSeconds".into(), json!(i32::MAX));
+            }),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
+        (
+            "warn enabled, no threshold",
+            body(|b| {
+                b.remove("warnThreshold");
+            }),
+            MISSING_THRESHOLD,
+            "warnThreshold",
+        ),
+        (
+            "warn enabled, null threshold",
+            body(|b| {
+                b.insert("warnThreshold".into(), Value::Null);
+            }),
+            MISSING_THRESHOLD,
+            "warnThreshold",
+        ),
+        (
+            "crit enabled, no threshold",
+            body(|b| {
+                b.remove("critThreshold");
+            }),
+            MISSING_THRESHOLD,
+            "critThreshold",
+        ),
+        (
+            "both enabled, no thresholds at all",
+            body(|b| {
+                b.remove("warnThreshold");
+                b.remove("critThreshold");
+            }),
+            MISSING_THRESHOLD,
+            "warnThreshold",
+        ),
     ];
     for (label, request, code, field) in classes {
         let response = w.create(&request).await;
         refusal(&response, code, field, label);
     }
-    assert_eq!(w.rules().await.len(), before, "a refused create stores nothing");
+    assert_eq!(
+        w.rules().await.len(),
+        before,
+        "a refused create stores nothing"
+    );
 }
 
 async fn create_accepts_the_valid_inputs(w: &World) {
@@ -410,7 +604,13 @@ async fn create_accepts_the_valid_inputs(w: &World) {
         }))
         .await;
     let stored = w.rule(&id).await;
-    assert_eq!((stored["warnThreshold"].clone(), stored["critThreshold"].clone()), (json!(0), json!(-5)));
+    assert_eq!(
+        (
+            stored["warnThreshold"].clone(),
+            stored["critThreshold"].clone()
+        ),
+        (json!(0), json!(-5))
+    );
     // a disabled level needs no threshold and keeps the stored 0
     let id = w
         .create_ok(&body(|b| {
@@ -419,7 +619,13 @@ async fn create_accepts_the_valid_inputs(w: &World) {
         }))
         .await;
     let stored = w.rule(&id).await;
-    assert_eq!((stored["critEnabled"].clone(), stored["critThreshold"].clone()), (json!(false), json!(0)));
+    assert_eq!(
+        (
+            stored["critEnabled"].clone(),
+            stored["critThreshold"].clone()
+        ),
+        (json!(false), json!(0))
+    );
     // both levels off and no thresholds: allowed (a rule that never fires, but it says so)
     w.create_ok(&body(|b| {
         b.insert("warnEnabled".into(), json!(false));
@@ -446,28 +652,101 @@ async fn update_refuses_each_invalid_class_and_changes_nothing(w: &World) {
             b.remove("warnThreshold");
         }))
         .await;
-    let (before_id, before_warn_only, before_crit_only) =
-        (w.rule(&id).await, w.rule(&warn_only).await, w.rule(&crit_only).await);
+    let (before_id, before_warn_only, before_crit_only) = (
+        w.rule(&id).await,
+        w.rule(&warn_only).await,
+        w.rule(&crit_only).await,
+    );
 
     let classes: Vec<(&str, &str, Value, u64, &str)> = vec![
-        ("unknown comparator", &id, json!({"comparator": ">="}), BAD_COMPARATOR, "comparator"),
-        ("a comparator that must not be echoed", &id, json!({"comparator": MARKER}), BAD_COMPARATOR, "comparator"),
-        ("empty comparator", &id, json!({"comparator": ""}), BAD_COMPARATOR, "comparator"),
-        ("cooldown 0", &id, json!({"cooldownSeconds": 0}), BAD_COOLDOWN, "cooldownSeconds"),
-        ("cooldown -1", &id, json!({"cooldownSeconds": -1}), BAD_COOLDOWN, "cooldownSeconds"),
-        ("cooldown over a day", &id, json!({"cooldownSeconds": 86_401}), BAD_COOLDOWN, "cooldownSeconds"),
+        (
+            "unknown comparator",
+            &id,
+            json!({"comparator": ">="}),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "a comparator that must not be echoed",
+            &id,
+            json!({"comparator": MARKER}),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "empty comparator",
+            &id,
+            json!({"comparator": ""}),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "cooldown 0",
+            &id,
+            json!({"cooldownSeconds": 0}),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
+        (
+            "cooldown -1",
+            &id,
+            json!({"cooldownSeconds": -1}),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
+        (
+            "cooldown over a day",
+            &id,
+            json!({"cooldownSeconds": 86_401}),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
         // nothing of a refused request is applied: the valid fields next to the bad one stay unsaved
-        ("a bad comparator next to valid fields", &id, json!({"metricKey": "mem.used", "warnThreshold": 11, "comparator": "x"}), BAD_COMPARATOR, "comparator"),
-        ("a bad cooldown next to valid fields", &id, json!({"metricKey": "mem.used", "comparator": "Below", "cooldownSeconds": 0}), BAD_COOLDOWN, "cooldownSeconds"),
-        ("enabling critical without a threshold", &warn_only, json!({"critEnabled": true}), MISSING_THRESHOLD, "critThreshold"),
-        ("enabling critical with a null threshold", &warn_only, json!({"critEnabled": true, "critThreshold": null}), MISSING_THRESHOLD, "critThreshold"),
-        ("enabling warning without a threshold", &crit_only, json!({"warnEnabled": true, "metricKey": "mem.used"}), MISSING_THRESHOLD, "warnThreshold"),
+        (
+            "a bad comparator next to valid fields",
+            &id,
+            json!({"metricKey": "mem.used", "warnThreshold": 11, "comparator": "x"}),
+            BAD_COMPARATOR,
+            "comparator",
+        ),
+        (
+            "a bad cooldown next to valid fields",
+            &id,
+            json!({"metricKey": "mem.used", "comparator": "Below", "cooldownSeconds": 0}),
+            BAD_COOLDOWN,
+            "cooldownSeconds",
+        ),
+        (
+            "enabling critical without a threshold",
+            &warn_only,
+            json!({"critEnabled": true}),
+            MISSING_THRESHOLD,
+            "critThreshold",
+        ),
+        (
+            "enabling critical with a null threshold",
+            &warn_only,
+            json!({"critEnabled": true, "critThreshold": null}),
+            MISSING_THRESHOLD,
+            "critThreshold",
+        ),
+        (
+            "enabling warning without a threshold",
+            &crit_only,
+            json!({"warnEnabled": true, "metricKey": "mem.used"}),
+            MISSING_THRESHOLD,
+            "warnThreshold",
+        ),
     ];
     for (label, target, request, code, field) in classes {
         let response = w.update(target, &request).await;
         refusal(&response, code, field, label);
     }
-    assert_eq!(w.rule(&id).await, before_id, "a refused update changes nothing");
+    assert_eq!(
+        w.rule(&id).await,
+        before_id,
+        "a refused update changes nothing"
+    );
     assert_eq!(w.rule(&warn_only).await, before_warn_only);
     assert_eq!(w.rule(&crit_only).await, before_crit_only);
 }
@@ -476,12 +755,22 @@ async fn update_accepts_the_valid_inputs(w: &World) {
     let id = w.create_ok(&body(|_| {})).await;
     for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
         let response = w.update(&id, &json!({ "comparator": spelling })).await;
-        assert_eq!(response.status, StatusCode::OK, "{spelling}: {}", response.text());
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{spelling}: {}",
+            response.text()
+        );
         assert_eq!(response.json()["comparator"], *spelling);
     }
     for cooldown in [1, 60, 86_400] {
         let response = w.update(&id, &json!({ "cooldownSeconds": cooldown })).await;
-        assert_eq!(response.status, StatusCode::OK, "{cooldown}: {}", response.text());
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{cooldown}: {}",
+            response.text()
+        );
         assert_eq!(response.json()["cooldownSeconds"], cooldown);
     }
     // nothing at all, and what the form always sends
@@ -492,8 +781,16 @@ async fn update_accepts_the_valid_inputs(w: &World) {
     });
     assert_eq!(w.update(&id, &form).await.status, StatusCode::OK);
     // a level that is already enabled may be switched on again, or have its threshold left alone
-    assert_eq!(w.update(&id, &json!({"critEnabled": true})).await.status, StatusCode::OK);
-    assert_eq!(w.update(&id, &json!({"warnEnabled": true, "metricKey": "x"})).await.status, StatusCode::OK);
+    assert_eq!(
+        w.update(&id, &json!({"critEnabled": true})).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        w.update(&id, &json!({"warnEnabled": true, "metricKey": "x"}))
+            .await
+            .status,
+        StatusCode::OK
+    );
 
     // enabling a disabled level with an explicit threshold (zero included) is fine
     let off = w
@@ -502,12 +799,16 @@ async fn update_accepts_the_valid_inputs(w: &World) {
             b.remove("critThreshold");
         }))
         .await;
-    let enabled = w.update(&off, &json!({"critEnabled": true, "critThreshold": 0})).await;
+    let enabled = w
+        .update(&off, &json!({"critEnabled": true, "critThreshold": 0}))
+        .await;
     assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.text());
     assert_eq!(enabled.json()["critEnabled"], true);
     assert_eq!(enabled.json()["critThreshold"], 0);
     // and a level that is switched off needs nothing
-    let disabled = w.update(&off, &json!({"warnEnabled": false, "critEnabled": false})).await;
+    let disabled = w
+        .update(&off, &json!({"warnEnabled": false, "critEnabled": false}))
+        .await;
     assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.text());
 }
 
@@ -586,5 +887,10 @@ async fn a_stored_rule_with_a_legacy_value_is_not_blocked_by_an_update_that_leav
     assert_eq!(renamed.json()["cooldownSeconds"], 0);
     // naming the bad field again is validated
     let again = w.update(&id, &json!({"comparator": ">"})).await;
-    refusal(&again, BAD_COMPARATOR, "comparator", "legacy comparator sent again");
+    refusal(
+        &again,
+        BAD_COMPARATOR,
+        "comparator",
+        "legacy comparator sent again",
+    );
 }

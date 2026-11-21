@@ -179,7 +179,11 @@ fn only_four_spellings_of_the_comparator_mean_anything() {
 #[test]
 fn the_comparator_constants_are_what_the_evaluator_fires_on() {
     for spelling in ABOVE_SPELLINGS {
-        assert_eq!(Comparator::parse(spelling), Some(Comparator::Above), "{spelling}");
+        assert_eq!(
+            Comparator::parse(spelling),
+            Some(Comparator::Above),
+            "{spelling}"
+        );
         assert_eq!(
             evaluate_threshold(&rule_with(spelling, Some(10), None), 10.0),
             Some(Severity::Warn),
@@ -192,7 +196,11 @@ fn the_comparator_constants_are_what_the_evaluator_fires_on() {
         );
     }
     for spelling in BELOW_SPELLINGS {
-        assert_eq!(Comparator::parse(spelling), Some(Comparator::Below), "{spelling}");
+        assert_eq!(
+            Comparator::parse(spelling),
+            Some(Comparator::Below),
+            "{spelling}"
+        );
         assert_eq!(
             evaluate_threshold(&rule_with(spelling, Some(10), None), 10.0),
             Some(Severity::Warn),
