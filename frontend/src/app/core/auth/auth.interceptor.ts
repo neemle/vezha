@@ -9,8 +9,6 @@ import { inject } from '@angular/core';
 import { Observable, from, switchMap, catchError, throwError } from 'rxjs';
 import { AuthService } from './auth.service';
 
-let isRefreshing = false;
-
 /** Read a non-HttpOnly cookie by name. Returns undefined if absent.
  *  Used for the CSRF synchronizer — we read `csrf_token` and echo
  *  it as `X-CSRF-Token` on every state-changing request. */
@@ -73,7 +71,10 @@ export const authInterceptor: HttpInterceptorFn = (
       if (
         error instanceof HttpErrorResponse &&
         error.status === 401 &&
-        !isRefreshing
+        // Never try to refresh in answer to the refresh call's own 401
+        // (it currently goes through fetch(), but a future HttpClient
+        // caller must not make the interceptor loop on itself).
+        !req.url.includes('/api/auth/refresh-cookie')
       ) {
         // While the SPA is on /auth/* (login redirect target,
         // OIDC callback, etc.) we let those components own the auth
@@ -85,24 +86,28 @@ export const authInterceptor: HttpInterceptorFn = (
           return throwError(() => error);
         }
 
-        isRefreshing = true;
-        return from(authService.silentRefresh()).pipe(
-          switchMap((success) => {
-            isRefreshing = false;
-            if (success) {
+        // Concurrent 401s share ONE refresh cycle (AuthService owns the
+        // in-flight promise, which always settles). There is deliberately
+        // no module-level "isRefreshing" flag here: a request cancelled
+        // mid-refresh would leave it set forever and every later 401
+        // would skip the refresh.
+        return from(authService.refreshSession()).pipe(
+          switchMap((outcome) => {
+            if (outcome === 'ok') {
               // After cookie-mode refresh, browser already has the
               // new auth_token cookie. Just retry the original
               // request without re-adding headers — the interceptor
               // will pick up the new csrf_token cookie too.
               return next(authedReq);
             }
-            void authService.login();
+            // Only an explicit 401/403 from refresh-cookie ends the
+            // session (VEZHA-212). On 'unavailable' (5xx, 429, network)
+            // the session is kept: surface the original error and let
+            // the caller retry; do NOT bounce the user to the IdP.
+            if (outcome === 'denied') {
+              void authService.login();
+            }
             return throwError(() => error);
-          }),
-          catchError((refreshError: unknown) => {
-            isRefreshing = false;
-            void authService.login();
-            return throwError(() => refreshError);
           }),
         );
       }

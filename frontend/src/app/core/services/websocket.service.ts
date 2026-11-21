@@ -75,6 +75,9 @@ export interface ReconnectingConnection {
   close(): void;
 }
 
+/** Longest a reconnect waits for the pre-reconnect cookie refresh. */
+export const REFRESH_WAIT_CAP_MS = 5_000;
+
 @Injectable({ providedIn: 'root' })
 export class WebSocketService {
   private readonly auth = inject(AuthService);
@@ -246,13 +249,28 @@ export class WebSocketService {
      * non-fatal — the open() below still runs; if the cookie really
      * is gone the user will land on the login page via the normal
      * 401 path on the next HTTP request.
+     *
+     * VEZHA-212: during a backend outage the refresh retries with its own
+     * bounded backoff and keeps the session (only 401/403 clears it).
+     * The reconnect must not sit behind that whole ladder, so we wait for
+     * the refresh at most `REFRESH_WAIT_CAP_MS` and then open the socket
+     * anyway; the refresh keeps running (shared, bounded) in the
+     * background and the ladder in `scheduleReconnect` drives the next try.
      */
     const refreshCookieIfReconnect = async (): Promise<void> => {
       if (!hadFirstOpen) return;
+      let capTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        await this.auth.silentRefresh();
+        await Promise.race([
+          this.auth.silentRefresh(),
+          new Promise<void>((resolve) => {
+            capTimer = setTimeout(resolve, REFRESH_WAIT_CAP_MS);
+          }),
+        ]);
       } catch {
         /* ignore — open() proceeds; cookie may still be valid */
+      } finally {
+        if (capTimer !== null) clearTimeout(capTimer);
       }
     };
 

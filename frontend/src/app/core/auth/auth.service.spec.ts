@@ -204,10 +204,367 @@ describe('AuthService', () => {
     });
   });
 
-  describe('silentRefresh', () => {
-    it('should return false when no refresh token is stored', async () => {
-      const result = await service.silentRefresh();
-      expect(result).toBe(false);
+  // -------------------------------------------------------------------------
+  // VEZHA-212: only 401/403 may end the session.
+  // -------------------------------------------------------------------------
+
+  const USER = { id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false };
+
+  interface FakeResponseInit {
+    headers?: Record<string, string>;
+    body?: unknown;
+  }
+
+  function fakeResponse(status: number, init: FakeResponseInit = {}): Response {
+    const headers = init.headers ?? {};
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (name: string) => headers[name] ?? headers[name.toLowerCase()] ?? null },
+      json: async () => init.body ?? { user: USER },
+    } as unknown as Response;
+  }
+
+  function seedSession(svc: AuthService): void {
+    svc.currentUser.set({ ...USER });
+    localStorage.setItem('vezha_user_profile', JSON.stringify(USER));
+  }
+
+  function sessionKept(svc: AuthService): boolean {
+    return svc.currentUser()?.id === USER.id && localStorage.getItem('vezha_user_profile') !== null;
+  }
+
+  describe('refreshSession / silentRefresh', () => {
+    let fetchMock: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      // Top of the jitter band: delays are exactly 1000, 2000, 4000, 8000, 10000 ms.
+      vi.spyOn(Math, 'random').mockReturnValue(1);
+      fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      seedSession(service);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it.each([401, 403])('%i clears the session immediately and does not retry', async (status) => {
+      fetchMock.mockResolvedValue(fakeResponse(status));
+
+      await expect(service.refreshSession()).resolves.toBe('denied');
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(service.currentUser()).toBeNull();
+      expect(localStorage.getItem('vezha_user_profile')).toBeNull();
+    });
+
+    it('silentRefresh() resolves false on 401 and true on success', async () => {
+      fetchMock.mockResolvedValueOnce(fakeResponse(401));
+      await expect(service.silentRefresh()).resolves.toBe(false);
+
+      seedSession(service);
+      fetchMock.mockResolvedValueOnce(fakeResponse(200));
+      await expect(service.silentRefresh()).resolves.toBe(true);
+    });
+
+    const transientFailures: [string, () => void][] = [
+      ['500', () => fetchMock.mockResolvedValue(fakeResponse(500))],
+      ['503', () => fetchMock.mockResolvedValue(fakeResponse(503))],
+      ['429', () => fetchMock.mockResolvedValue(fakeResponse(429))],
+      ['network error', () => fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))],
+    ];
+
+    it.each(transientFailures)('%s keeps the session and retries with backoff', async (_name, arrange) => {
+      arrange();
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(sessionKept(service)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(fetchMock).toHaveBeenCalledTimes(1); // first backoff is 1000 ms
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sessionKept(service)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await expect(outcome).resolves.toBe('unavailable');
+      expect(sessionKept(service)).toBe(true);
+    });
+
+    it('a 404 (not an authentication verdict) keeps the session without retrying', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(404));
+
+      await expect(service.refreshSession()).resolves.toBe('unavailable');
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(sessionKept(service)).toBe(true);
+    });
+
+    it('an unreadable 200 body is transient, not a logout', async () => {
+      const bad = fakeResponse(200);
+      (bad as unknown as { json: () => Promise<unknown> }).json = async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      };
+      fetchMock.mockResolvedValueOnce(bad).mockResolvedValue(fakeResponse(200));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      await expect(outcome).resolves.toBe('ok');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('honours Retry-After (seconds) instead of the computed backoff', async () => {
+      fetchMock
+        .mockResolvedValueOnce(fakeResponse(503, { headers: { 'Retry-After': '7' } }))
+        .mockResolvedValue(fakeResponse(200));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(6_999);
+      expect(fetchMock).toHaveBeenCalledTimes(1); // plain backoff would already have retried at 1000 ms
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      await expect(outcome).resolves.toBe('ok');
+    });
+
+    it('caps a hostile Retry-After at 60 s', async () => {
+      fetchMock
+        .mockResolvedValueOnce(fakeResponse(503, { headers: { 'Retry-After': '86400' } }))
+        .mockResolvedValue(fakeResponse(200));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await expect(outcome).resolves.toBe('ok');
+    });
+
+    it('backoff doubles, is capped per delay, and attempts are capped overall', async () => {
+      const callTimes: number[] = [];
+      fetchMock.mockImplementation(async () => {
+        callTimes.push(Date.now());
+        return fakeResponse(503);
+      });
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+      await expect(outcome).resolves.toBe('unavailable');
+      expect(fetchMock).toHaveBeenCalledTimes(6); // attempt cap
+      const gaps = callTimes.slice(1).map((t, i) => t - callTimes[i]);
+      expect(gaps).toEqual([1_000, 2_000, 4_000, 8_000, 10_000]); // 16 000 is capped to 10 000
+
+      // No further traffic once the cycle gave up.
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(sessionKept(service)).toBe(true);
+    });
+
+    it('success after retries restores the normal flow', async () => {
+      const refreshed = { ...USER, name: 'Renamed' };
+      fetchMock
+        .mockResolvedValueOnce(fakeResponse(503))
+        .mockResolvedValueOnce(fakeResponse(500))
+        .mockResolvedValueOnce(fakeResponse(200, { body: { user: refreshed } }));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(1_000 + 2_000);
+
+      await expect(outcome).resolves.toBe('ok');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(service.currentUser()?.name).toBe('Renamed');
+      expect(JSON.parse(localStorage.getItem('vezha_user_profile') as string).name).toBe('Renamed');
+
+      // A later cycle starts clean: one request, no leftover backoff state.
+      fetchMock.mockResolvedValueOnce(fakeResponse(200, { body: { user: refreshed } }));
+      await expect(service.refreshSession()).resolves.toBe('ok');
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    });
+
+    it('401 after earlier 503s still ends the session', async () => {
+      fetchMock.mockResolvedValueOnce(fakeResponse(503)).mockResolvedValue(fakeResponse(401));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      await expect(outcome).resolves.toBe('denied');
+      expect(service.currentUser()).toBeNull();
+    });
+
+    it('concurrent callers share one refresh cycle', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(200));
+
+      const a = service.refreshSession();
+      const b = service.refreshSession();
+      const c = service.silentRefresh();
+
+      expect(b).toBe(a);
+      await expect(Promise.all([a, b, c])).resolves.toEqual(['ok', 'ok', true]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('settles even when the request hangs forever (per-attempt timeout) and releases the shared slot', async () => {
+      const hang = (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        });
+      fetchMock.mockImplementation(hang);
+
+      let settled: string | null = null;
+      void service.refreshSession().then((o) => { settled = o; });
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+
+      expect(settled).toBe('unavailable');
+      expect(sessionKept(service)).toBe(true);
+
+      // The slot is free again: the next caller makes a fresh request that can succeed.
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValue(fakeResponse(200));
+      await expect(service.refreshSession()).resolves.toBe('ok');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('releases the shared slot after a failed cycle', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(404));
+      await service.refreshSession();
+      await service.refreshSession();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('destroying the service during a backoff settles the pending promise', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(503));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(10); // now sleeping in the first backoff
+      service.ngOnDestroy();
+
+      await expect(outcome).resolves.toBe('unavailable');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('a logout during a backoff stops the cycle and does not resurrect the session', async () => {
+      fetchMock.mockResolvedValueOnce(fakeResponse(503)).mockResolvedValue(fakeResponse(200));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(10);
+      (service as unknown as { clearSession(): void }).clearSession();
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      await expect(outcome).resolves.toBe('denied');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(service.currentUser()).toBeNull();
+    });
+  });
+
+  describe('session restore vs backend failures (/api/auth/me)', () => {
+    let fetchMock: ReturnType<typeof vi.fn>;
+    let svc: AuthService;
+    let http: HttpTestingController;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, 'random').mockReturnValue(1);
+      fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      localStorage.setItem('vezha_user_profile', JSON.stringify(USER));
+      TestBed.resetTestingModule();
+      TestBed.configureTestingModule({
+        providers: [provideZonelessChangeDetection(), provideHttpClient(), provideHttpClientTesting(), provideRouter([])],
+      });
+      svc = TestBed.inject(AuthService);
+      http = TestBed.inject(HttpTestingController);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it.each([500, 503, 429])('/me %i keeps the cached session, retries, and recovers', async (status) => {
+      http.expectOne('/api/auth/me').flush({}, { status, statusText: 'Unavailable' });
+      expect(sessionKept(svc)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(999);
+      http.expectNone('/api/auth/me');
+      await vi.advanceTimersByTimeAsync(1);
+      http.expectOne('/api/auth/me').flush({ ...USER, name: 'Fresh' });
+
+      expect(svc.currentUser()?.name).toBe('Fresh');
+      expect(fetchMock).not.toHaveBeenCalled(); // no refresh round-trip for a 5xx
+    });
+
+    it('/me network error keeps the session and retries', async () => {
+      http.expectOne('/api/auth/me').error(new ProgressEvent('error'));
+      expect(sessionKept(svc)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      http.expectOne('/api/auth/me').flush({ ...USER });
+      expect(sessionKept(svc)).toBe(true);
+    });
+
+    it('/me honours Retry-After', async () => {
+      http.expectOne('/api/auth/me').flush({}, { status: 503, statusText: 'Unavailable', headers: { 'Retry-After': '7' } });
+
+      await vi.advanceTimersByTimeAsync(6_999);
+      http.expectNone('/api/auth/me');
+      await vi.advanceTimersByTimeAsync(1);
+      http.expectOne('/api/auth/me').flush({ ...USER });
+    });
+
+    it('/me retries are bounded and the session survives exhaustion', async () => {
+      let requests = 0;
+      for (let i = 0; i < 6; i++) {
+        http.expectOne('/api/auth/me').flush({}, { status: 503, statusText: 'Unavailable' });
+        requests++;
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      expect(requests).toBe(6);
+      http.expectNone('/api/auth/me');
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      http.expectNone('/api/auth/me');
+      expect(sessionKept(svc)).toBe(true);
+    });
+
+    it('/me 401 triggers a refresh; a refresh 401 ends the session', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(401));
+
+      http.expectOne('/api/auth/me').flush({}, { status: 401, statusText: 'Unauthorized' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      http.expectNone('/api/auth/me'); // a 401 is not retried as "transient"
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(svc.currentUser()).toBeNull();
+      expect(localStorage.getItem('vezha_user_profile')).toBeNull();
+    });
+
+    it('/me 401 followed by a refresh 503 keeps the session', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(503));
+
+      http.expectOne('/api/auth/me').flush({}, { status: 401, statusText: 'Unauthorized' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(sessionKept(svc)).toBe(true);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(sessionKept(svc)).toBe(true);
+    });
+
+    it('/me 403 triggers a refresh and a refresh 403 ends the session', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(403));
+
+      http.expectOne('/api/auth/me').flush({}, { status: 403, statusText: 'Forbidden' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(svc.currentUser()).toBeNull();
     });
   });
 });
