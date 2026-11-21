@@ -144,8 +144,8 @@ then the only red step.
   lines. The other CRLF files in the index (`.gitignore`, `agent/Cargo.toml`, `agent/src/process/docker.rs`
   and five frontend files) are not scripts and break no tooling.
 - The `ci/baselines/` floors are refreshed at the train gate, not by these tickets (the agent clippy
-  baseline 28/22 is stale against the real 27/21, and the agent test floor 116 is below the 119 tests of
-  the merged tree).
+  baseline 28/22 is stale against the real 27/21, and the agent test floor 116 was below the 119 tests of
+  the merged tree; the agent test floor is now 121, equal to the 121 tests measured at the train-2 gate).
 - Optional: `.gitattributes` `eol` rules for `.github/**`, `*.toml` and `*.rs` (the meta-check tolerates
   CRLF there, so it is hygiene only).
 
@@ -161,7 +161,7 @@ script is built like `backend-tests.sh`:
 - it runs `cargo test --locked` in `agent/` under GNU `timeout` (`VEZHA_CI_AGENT_TIMEOUT`, 900 s; the step limit
   is 20 minutes, the job 35), so a hanging test fails with "TIMED OUT after N s" instead of at the job limit;
 - the run is green only when `test result:` lines exist, none reports a failed test, and the summed `passed`
-  count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction; 87 since the 11 tests, the 14 QA tests and the 4 TL tests of the agent upgrade download of VEZHA-225; 116 measured at the TRAIN 1 gate of 403d8c2).
+  count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction; 87 since the 11 tests, the 14 QA tests and the 4 TL tests of the agent upgrade download of VEZHA-225; 116 measured at the TRAIN 1 gate of 403d8c2; 121 measured at the train-2 gate of d2e46ee, the current floor).
   Zero tests, no `test result:` line, or a count under the floor fail with the reason; a higher count passes and
   prints the line to raise the floor to ("raise it: set 'agent <n>'"). Lower the floor only in the commit that
   removes tests on purpose. The `agent` line must be there exactly once with 1 to 9 digits (two lines, or a 20-digit
@@ -234,7 +234,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; a higher count never fails and the script
+`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee, which are the floors now committed; a higher count never fails and the script
 prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT` and `VEZHA_CI_DB_TIMEOUT`, 1200 s each), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
@@ -335,7 +335,7 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   `fake_agent.rs` and in `mock-agent`'s generated `proto` module were redundant under the threshold and are
   gone (QA of VEZHA-190: clippy unchanged at 171 in 26). A per-site allow on the 23 sites was not chosen: it would touch the
   file in 23 places while VEZHA-33..39 (the file moves) are still pending. The baseline is unchanged
-  (backend 171 in 26). Creating a `clippy.toml` is not tracked by cargo's fingerprint until a
+  (backend 171 in 26; the train-2 gate measured 162 in 24, and the baseline file was deliberately not refreshed). Creating a `clippy.toml` is not tracked by cargo's fingerprint until a
   source file changes (a warm `target/` keeps the old result); editing or deleting an existing one is (QA of
   VEZHA-190, Rust 1.100). Touch a source file or run `cargo clean -p vezha-backend` when experimenting.
   `crates/vezha-backend/tests/clippy_threshold_canary.rs` pins the value: a 177-byte error under
@@ -355,7 +355,7 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   advisories); the backend stays on 0.12 / 0.13 because 0.14 changes the `Debug` text of
   `tonic::Status`, which the ingress returns to the caller inside "failed to read first message: ..."
   (three rows of `grpc/handshake_first_message_matrix.snap`, a recorded, client-visible text). Everything else
-  builds and passes with 0.14 (plain 205 and DB 151 of 152). No advisory is open on tonic 0.12 in the backend.
+  builds and passes with 0.14 (plain 205 and DB 151 of 152, at the time of VEZHA-52, long before the train-1 and train-2 counts above). No advisory is open on tonic 0.12 in the backend.
   Decision for the owner: accept the new text and re-record, or map the status ourselves. The wire
   contract does not depend on it: a real agent on tonic 0.14 and one on 0.11 both enrolled and streamed
   against the backend binary (plaintext h2c, as deployed behind Traefik, and TLS through nginx), and
@@ -494,7 +494,7 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
 - **The `test-agent` job** (VEZHA-223): `agent-tests.sh` and its self-test were run in clean Linux containers
   (`rust:1.100.0`, Debian, as root and as an ordinary user) and the workflow was only parsed, so the job itself never
   ran on a GitHub runner: the Ubuntu `protoc`, the `rust-cache` key `agent-tests`, the 15 minute bound against the real
-  runner's cold build time, and that the agent tests (58 at the introduction, 116 now) also pass on `ubuntu-latest` (a hosted runner has a docker
+  runner's cold build time, and that the agent tests (58 at the introduction, 121 now) also pass on `ubuntu-latest` (a hosted runner has a docker
   daemon, which these tests never touch). The floor counts a Linux build without the `enigo` feature; macOS and
   Windows are not covered by it. Two limits of the script itself (found by the QA round, shown on a toy crate and
   a fake `cargo`, not fixed): the count is of `test result:` lines, so a test whose child process writes such a line

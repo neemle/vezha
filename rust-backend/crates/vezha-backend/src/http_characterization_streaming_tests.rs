@@ -1169,7 +1169,8 @@ use super::characterization::{scalar, token_spec};
 use super::fake_agent::{self, Received};
 use super::http_harness::next_client_ip;
 use super::socket_harness::{
-    STEP, SseStream, WsClient, WsEvent, WsOutcome, http_request, sse_open, within, ws_connect,
+    NO_PROGRESS, Observed, PROGRESS_CAP, STEP, SseStream, WsClient, WsEvent, WsOutcome,
+    http_request, sse_open, until_progress, within, ws_connect,
 };
 use super::{TERMINAL_AUDIT_CUT_MARKER, TERMINAL_AUDIT_LINE_CAP};
 
@@ -1311,17 +1312,69 @@ async fn ping_barrier(ws: &mut WsClient) -> Vec<WsEvent> {
     }
 }
 
-/// Polls a count query until it reaches `expected` (bounded); the audit rows of
-/// a tunnel are written by the session task after the socket work.
+/// Polls a count query until it reaches `expected`; the audit rows of a tunnel are written by
+/// the session task after the socket work. Progress-based (VEZHA-156 train 2 fix): the wait
+/// fails only when the value has not changed for `NO_PROGRESS`, never because a loaded host
+/// was slow.
 async fn wait_for_count(built: &Built, sql: &str, expected: &str) {
-    within(&format!("`{sql}` to return {expected}"), STEP, async {
-        loop {
-            if scalar(built, sql).await == expected {
-                return;
+    wait_for_count_progressing(built, sql, expected, None).await;
+}
+
+/// ONE connection for every poll of a wait. `scalar` opens a connection per call, and a wait
+/// polls every 25 ms: on a loaded host the server side of the dropped connections is not gone
+/// as fast as new ones come, and the probes themselves ran the database out of connections
+/// ("failed to connect to characterization-scalar-probe database", train 2).
+async fn probe_connection(built: &Built) -> tokio_postgres::Client {
+    connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "streaming-wait-probe",
+    )
+    .await
+    .expect("connect the probe")
+}
+
+/// `scalar` on a connection the caller keeps.
+async fn probe_scalar(client: &tokio_postgres::Client, built: &Built, sql: &str) -> String {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    client
+        .query_one(fixture.resolve(sql).as_str(), &[])
+        .await
+        .expect("probe query")
+        .get::<_, String>(0)
+}
+
+/// [`wait_for_count`] for a state that only appears at the END of work whose steps another
+/// query shows: `progress_sql` (say the number of rows written so far) is what is watched for
+/// movement while `sql` still has not reached `expected`. The rows of a session are written
+/// one insert at a time (about 24 ms each on a quiet host, several times that under load) and
+/// the close row comes after the last of them, so the count of the close row alone does not
+/// move for the whole write.
+async fn wait_for_count_progressing(
+    built: &Built,
+    sql: &str,
+    expected: &str,
+    progress_sql: Option<&str>,
+) {
+    let probe = probe_connection(built).await;
+    let probe = &probe;
+    until_progress(
+        &format!("`{sql}` to return {expected}"),
+        NO_PROGRESS,
+        PROGRESS_CAP,
+        || async move {
+            let value = probe_scalar(probe, built, sql).await;
+            if value == expected {
+                return Observed::Done(());
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
+            Observed::Pending(match progress_sql {
+                Some(progress_sql) => format!(
+                    "`{sql}` = {value}; progress `{progress_sql}` = {}",
+                    probe_scalar(probe, built, progress_sql).await
+                ),
+                None => format!("`{sql}` = {value}"),
+            })
+        },
+    )
     .await;
 }
 
@@ -8157,22 +8210,10 @@ async fn typed_rows(built: &Built) -> Vec<String> {
     }
 }
 
-/// The bound for a test that writes hundreds of rows one insert at a time (the rows of a session
-/// are written in order by one task: that is the price of the order).
-const BULK: Duration = Duration::from_secs(120);
-
-/// [`wait_for_count`] with a longer bound.
-async fn wait_for_count_within(built: &Built, sql: &str, expected: &str, limit: Duration) {
-    within(&format!("`{sql}` to return {expected}"), limit, async {
-        loop {
-            if scalar(built, sql).await == expected {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await;
-}
+/// The rows of the terminal audit written so far (the progress of a test that writes hundreds of
+/// rows one insert at a time: the rows of a session are written in order by one task, that is
+/// the price of the order, and the time it takes is the host's, not the test's).
+const COMMAND_ROWS: &str = "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'";
 
 /// Sends one frame and waits until the rows are `expected` long (a frame that adds no row is
 /// followed by a barrier line, see the callers: the writer is ordered, so a row that is not
@@ -8229,13 +8270,7 @@ async fn tunnel_terminal_audit_cuts_a_line_over_the_cap_and_keeps_every_byte() {
     ws.send_binary(&vec![b'z'; 1_000_000]).await;
     ws.send_binary(b"\x03done\r").await;
     let rows = 1_000_000 / cap;
-    wait_for_count_within(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
-        &(before + rows + 1).to_string(),
-        BULK,
-    )
-    .await;
+    wait_for_count(&built, COMMAND_ROWS, &(before + rows + 1).to_string()).await;
     let all = typed_rows(&built).await;
     assert_eq!(all.len(), before + rows + 1);
     assert!(
@@ -8298,12 +8333,53 @@ async fn tunnel_terminal_audit_rows_keep_typing_order_across_frames_and_precede_
         expected.push(format!("p{i:03}a"));
         expected.push(format!("p{i:03}b"));
     }
+    // The close is sent while a BACKLOG of rows is still queued (that is what the ordering
+    // assertion below is about: the relay must wait for the writer of the session), but not a
+    // backlog the product's own drain cannot write. At the end of a session the relay waits for
+    // the queued rows for `TERMINAL_AUDIT_DRAIN_LIMIT` (30 s) and DROPS the rest (counted and
+    // logged, VEZHA-156/214), so a host whose inserts take 200 ms (fsyncs of a disk that other
+    // builds share: 154 of the 1500 rows in 30 s) loses the tail of 1500 rows queued at the close
+    // however long the test waits afterwards (train 2: the 120 s timeouts were this, not a slow
+    // wait). So the close waits until the rows still to be written fit in half of the drain
+    // limit at the rate this host has shown so far, and in any case until at most
+    // `MAX_BACKLOG_AT_CLOSE` are left (a drain that long is a few seconds even on a starved
+    // host, while a stall of the database for the whole 30 s, seen once at load 50 with 92 rows
+    // left, drops what is queued whatever its size), watching the rows written as the progress.
+    // The close row still has a queue to wait for: the assertions below are unchanged.
+    const MAX_BACKLOG_AT_CLOSE: usize = 25;
+    let total = expected.len();
+    let drain_budget = super::TERMINAL_AUDIT_DRAIN_LIMIT.as_secs_f64() / 2.0;
+    let built_ref = &built;
+    let probe = probe_connection(built_ref).await;
+    let probe = &probe;
+    until_progress(
+        "the writer to catch up far enough to take the close",
+        NO_PROGRESS,
+        PROGRESS_CAP,
+        || async move {
+            let written: usize = probe_scalar(probe, built_ref, COMMAND_ROWS)
+                .await
+                .parse()
+                .expect("a row count");
+            let rate = written as f64 / started.elapsed().as_secs_f64();
+            if total - written <= ((rate * drain_budget) as usize).clamp(1, MAX_BACKLOG_AT_CLOSE) {
+                Observed::Done(())
+            } else {
+                Observed::Pending(format!(
+                    "{written} of {total} command rows written ({rate:.1} rows/s)"
+                ))
+            }
+        },
+    )
+    .await;
     ws.send_close(1000, "bye").await;
-    wait_for_count_within(
+    // the close row is written after the last command row (the relay waits for the writer of
+    // the session), so while it is not there the movement to watch is the rows written so far
+    wait_for_count_progressing(
         &built,
         "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
         "1",
-        BULK,
+        Some(COMMAND_ROWS),
     )
     .await;
     eprintln!(
@@ -8311,13 +8387,7 @@ async fn tunnel_terminal_audit_rows_keep_typing_order_across_frames_and_precede_
         expected.len(),
         started.elapsed()
     );
-    wait_for_count_within(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
-        &expected.len().to_string(),
-        BULK,
-    )
-    .await;
+    wait_for_count(&built, COMMAND_ROWS, &expected.len().to_string()).await;
     // the typing order, across frames
     assert_eq!(typed_rows(&built).await, expected);
     // and the close row is the last row of the session: every command row is older than it
