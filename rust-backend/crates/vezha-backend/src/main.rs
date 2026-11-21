@@ -6127,6 +6127,21 @@ async fn get_server(
     Ok(Json(server_to_response(server)))
 }
 
+/// Every error of the source chain of `err`, as its `Display`, joined with `: ` (VEZHA-229). The
+/// `Display` of a `tokio_postgres::Error` alone is only `db error`: the server's message is its
+/// cause. A `DbError` displays its severity and message only, never the detail (the failing row,
+/// the offending key), so a log line made of this never carries the value of a column.
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut current = err.source();
+    while let Some(cause) = current {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        current = cause.source();
+    }
+    text
+}
+
 async fn generate_join_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6190,7 +6205,7 @@ async fn generate_join_otp(
             )
             .await
         {
-            warn!(%e, %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
+            warn!(error = %error_chain(&e), %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
         }
 
         let mut store = state.store.write().await;
@@ -6310,7 +6325,7 @@ async fn generate_reconnect_otp(
             )
             .await
         {
-            warn!(%e, %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
+            warn!(error = %error_chain(&e), %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
         }
 
         let mut store = state.store.write().await;

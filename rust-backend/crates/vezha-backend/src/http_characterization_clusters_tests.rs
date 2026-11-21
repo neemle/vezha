@@ -1877,8 +1877,8 @@ fn the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_
         let (open, close) = (warn.find('"').unwrap(), warn.rfind('"').unwrap());
         let arguments = format!("{}{}", &warn[..open], &warn[close + 1..]);
         assert!(
-            arguments.contains("%e"),
-            "{name}: the error is logged: {warn}"
+            arguments.contains("%error_chain(&e)"),
+            "{name}: the whole error chain is logged (a bare `%e` is only `db error`): {warn}"
         );
         assert!(
             arguments.contains(&format!("%{subject}")),
@@ -1893,6 +1893,36 @@ fn the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_
             "{name}: the warning names the expiry: {warn}"
         );
     }
+}
+
+/// The text a warning gets for a database error: every cause of the chain in order, so the server's
+/// message reaches the log (the `Display` of the driver's error alone is `db error`).
+#[test]
+fn the_error_chain_of_a_warning_names_every_cause_in_order() {
+    #[derive(Debug)]
+    struct Link(&'static str, Option<Box<Link>>);
+    impl std::fmt::Display for Link {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Link {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|cause| cause as _)
+        }
+    }
+    let chain = Link(
+        "db error",
+        Some(Box::new(Link(
+            "ERROR: refused",
+            Some(Box::new(Link("deepest", None))),
+        ))),
+    );
+    assert_eq!(
+        crate::error_chain(&chain),
+        "db error: ERROR: refused: deepest"
+    );
+    assert_eq!(crate::error_chain(&Link("alone", None)), "alone");
 }
 
 /// No `INSERT INTO otps` of the production code has its result dropped, and a new writer of the
