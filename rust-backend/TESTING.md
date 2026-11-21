@@ -734,6 +734,32 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- Issuing a licence to a server (VEZHA-85): `POST servers/{id}/issue-license` refuses before it
+  writes: a level outside the create route's set (`Total`, `Level360`, `Level720`, `Free`, the
+  same `is_valid_license_level`) is a 400 `0x00080040`, an end date before the start date a 400
+  `0x00080041` (the same day stays a 0-month licence, as the create route's 0 months does; the
+  badly formed dates keep `0x00080035` / `0x00080036`, an unknown server its 404 first). The
+  writes are ONE statement (`ISSUE_LICENSE_SQL`, a `WITH` in the manner of `redeem_join_otp_sql`:
+  the activation of ingestion, which locks the server's row, the deactivation of the server's
+  current assignments with `deactivated_at = CURRENT_DATE`, the licence insert and the
+  assignment insert; the response row is read from the same statement), so the shared single
+  connection never sees a half-done issue and no `BEGIN` is used. The server therefore ends with
+  exactly one active assignment, the new licence's. The audit table is not written, today and
+  before. Three VEZHA-46 snapshots changed (the defects they pinned): `issue_license_ok`
+  (active assignments of web-01 `2 -> 3` became `2 -> 1`, the response is unchanged),
+  `issue_license_accepts_an_unknown_level` became `issue_license_refuses_an_unknown_level` (201 ->
+  400, licences `8 -> 8`) and `issue_license_end_before_start_gets_zero_months` became
+  `issue_license_refuses_an_end_before_the_start` (201 -> 400, `8 -> 8`); the new case
+  `issue_license_of_one_day_is_a_zero_month_licence` pins the boundary, and the matrix, the
+  ignored-server and the date-arithmetic snapshots did not change. Tests at the end of
+  `http_characterization_admin_tests.rs` prove the rest: every refused level and date leaves the
+  licences, assignments, ingest mode and audit rows byte for byte as they were; every valid level
+  still issues; a repeated issue leaves one active assignment each time and keeps the replaced
+  ones (deactivated today); four concurrent issues for two servers leave one active assignment
+  each and one assignment per licence; a trigger raising on the assignment insert leaves no
+  licence and changes nothing else; the VEZHA-162 resolver sees the new licence and no longer the
+  replaced one; a non-admin gets the same bytes whatever the body; and a plain-tier test reads
+  that the issue is one statement run once, after the refusals.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only

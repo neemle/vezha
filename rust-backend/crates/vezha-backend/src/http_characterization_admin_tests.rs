@@ -170,10 +170,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "PUT users/{id}/role sets app_users.is_admin, but the platform-admin claim of the user's token is authoritative and every authenticated request overwrites the flag from it: the promoted user is still refused (403 0x00080038) and the flag is false again after their next request. The route has no lasting effect on privileges (they live in Keycloak) while the customer list keeps showing the stale flag in between (VEZHA-84)",
     ),
     (
-        "issue_license_ok / issue_license_accepts_an_unknown_level / issue_license_end_before_start_gets_zero_months / issue_license_activates_an_ignored_server",
-        "POST servers/{id}/issue-license runs three writes without a transaction (licence, assignment, ingest_mode) and does not validate level ('Platinum' is stored; create_license does validate it) or the date order (end before start is accepted as a 0-month licence); it does not deactivate the server's current assignment, so the server ends up with TWO active assignments; the licence belongs to the cluster owner as customer (VEZHA-85)",
-    ),
-    (
         "list_servers_as_platform_admin / server_license_assignments_with_a_pending_assignment",
         "GET servers takes a server's active licence from the newest assignment that is not deactivated (and whose licence is active and not deleted) WITHOUT looking at its start date: app-01, whose only assignment starts in 2099 (isPending true in the assignment list), is shown with that licence's level, id and days remaining as if it were in force today (VEZHA-100)",
     ),
@@ -1238,24 +1234,35 @@ fn server_action_cases() -> Vec<Case> {
                 "SELECT count(*) FROM servers WHERE ingest_mode = 'Active'",
             ),
         ]),
+        // VEZHA-85: an unknown level and an end before the start are refused before any write
         case(
-            "issue_license_accepts_an_unknown_level",
+            "issue_license_refuses_an_unknown_level",
             "POST",
             ISSUE_LICENSE,
         )
         .bearer_of(Admin)
         .json(r#"{"level":"Platinum","startDate":"2020-01-01","endDate":"2120-01-01"}"#)
         .own_db()
-        .probe(P_LICENSES.0, P_LICENSES.1),
+        .probes(&[P_LICENSES, P_ASSIGNMENTS, P_ACTIVE_ASSIGNMENTS]),
         case(
-            "issue_license_end_before_start_gets_zero_months",
+            "issue_license_refuses_an_end_before_the_start",
             "POST",
             ISSUE_LICENSE,
         )
         .bearer_of(Admin)
         .json(r#"{"level":"Total","startDate":"2021-01-01","endDate":"2020-01-01"}"#)
         .own_db()
-        .probe(P_LICENSES.0, P_LICENSES.1),
+        .probes(&[P_LICENSES, P_ASSIGNMENTS, P_ACTIVE_ASSIGNMENTS]),
+        // the create route accepts 0 months (end = start); the same day stays a 0-month licence
+        case(
+            "issue_license_of_one_day_is_a_zero_month_licence",
+            "POST",
+            ISSUE_LICENSE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Total","startDate":"2021-01-01","endDate":"2021-01-01"}"#)
+        .own_db()
+        .probes(&[P_LICENSES, P_ASSIGNMENTS, P_ACTIVE_ASSIGNMENTS]),
         // duration_months = year difference * 12 + month difference, days ignored
         case(
             "issue_license_partial_year_duration_counts_calendar_months",
@@ -4708,4 +4715,559 @@ fn the_admin_server_summary_carries_last_seen_at_when_the_server_has_one() {
     );
     let never = crate::admin_server_summary_to_response(&server(None));
     assert_eq!(never.last_seen_at, None, "a server never heard stays null");
+}
+
+// ---- VEZHA-85: issue-license validates first, deactivates the current assignment, is one statement ----
+
+const ISSUE_DB_SERVER: &str = "/api/platform-admin/servers/{db_server_id}/issue-license";
+const INVALID_LEVEL_BODY: &str = r#"{"code":"0x00080040","error":"invalid license level"}"#;
+const END_BEFORE_START_BODY: &str =
+    r#"{"code":"0x00080041","error":"end_date must not be before start_date"}"#;
+
+fn issue_body(level: &str, start: &str, end: &str) -> String {
+    format!(r#"{{"level":"{level}","startDate":"{start}","endDate":"{end}"}}"#)
+}
+
+async fn issue(
+    built: &Built,
+    path: &str,
+    level: &str,
+    start: &str,
+    end: &str,
+) -> super::http_harness::HttpResponse {
+    call(
+        built,
+        Some(Who::Admin),
+        "POST",
+        path,
+        Some(&issue_body(level, start, end)),
+    )
+    .await
+}
+
+/// What a refused issue must leave alone, as one text: the licence rows, the assignments with
+/// their active flags, the ingest mode of db-01 (it starts at 'Ignore': a write that got through
+/// would have set it 'Active') and the audit rows.
+async fn issue_state(built: &Built) -> String {
+    scalar(
+        built,
+        "SELECT (SELECT count(*) FROM licenses)::text \
+         || ' | ' || (SELECT count(*) FROM server_license_assignments)::text \
+         || ' | active ' || (SELECT count(*) FROM server_license_assignments \
+                             WHERE deactivated_at IS NULL)::text \
+         || ' | deactivated today ' || (SELECT count(*) FROM server_license_assignments \
+                             WHERE deactivated_at = CURRENT_DATE)::text \
+         || ' | ' || (SELECT ingest_mode FROM servers WHERE id = '{db_server_id}') \
+         || ' | audit ' || (SELECT count(*) FROM audit_log)::text",
+    )
+    .await
+}
+
+/// Active (`deactivated_at IS NULL`) assignments of one fixture server.
+async fn active_of(built: &Built, server: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT count(*)::text FROM server_license_assignments \
+             WHERE server_id = '{{{server}}}' AND deactivated_at IS NULL"
+        ),
+    )
+    .await
+}
+
+/// An unknown level is the 400 `0x00080040` and nothing is written: not the licence, not an
+/// assignment, no deactivation of the current one, not the ingest mode. The levels are exactly
+/// the ones the create route accepts (`Total`, `Level360`, `Level720`, `Free`): the entitlement
+/// spellings `360` / `720`, other cases, blanks and the empty text are refused like any other.
+/// The level is judged before the dates, and an unknown server is still the 404 first.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_unknown_level_is_refused_and_nothing_is_written() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = issue_state(&built).await;
+    for level in [
+        "Platinum", "360", "720", "total", "TOTAL", "level360", " Total", "Total ", "", "Total\\n",
+    ] {
+        for path in [ISSUE_LICENSE, ISSUE_DB_SERVER] {
+            let refused = issue(&built, path, level, "2020-01-01", "2120-01-01").await;
+            assert_eq!(
+                refused.status,
+                StatusCode::BAD_REQUEST,
+                "{level:?}: {}",
+                refused.text()
+            );
+            assert_eq!(refused.text(), INVALID_LEVEL_BODY, "{level:?}");
+            assert_eq!(
+                issue_state(&built).await,
+                before,
+                "{level:?}: nothing was written"
+            );
+        }
+    }
+    // the level is judged before the dates (the create route does the same)
+    let both = issue(&built, ISSUE_LICENSE, "Platinum", "soon", "later").await;
+    assert_eq!(both.text(), INVALID_LEVEL_BODY);
+    // an unknown server stays the 404 whatever the body says
+    let unknown = issue(
+        &built,
+        "/api/platform-admin/servers/00000000-0000-4000-8000-00000000dead/issue-license",
+        "Platinum",
+        "2020-01-01",
+        "2120-01-01",
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
+    assert_eq!(issue_state(&built).await, before);
+}
+
+/// An end before the start is the 400 `0x00080041` and nothing is written, down to one day
+/// (inside a month, across a month and across a year). The same day is still accepted as a
+/// 0-month licence, as the create route's 0 months is. The badly formed dates keep their own
+/// answers.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_end_before_the_start_is_refused_and_nothing_is_written() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = issue_state(&built).await;
+    for (start, end) in [
+        ("2021-01-01", "2020-01-01"),
+        ("2026-05-02", "2026-05-01"),
+        ("2026-05-01", "2026-04-30"),
+        ("2026-01-01", "2025-12-31"),
+        ("2099-12-31", "2020-01-01"),
+    ] {
+        for path in [ISSUE_LICENSE, ISSUE_DB_SERVER] {
+            let refused = issue(&built, path, "Total", start, end).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::BAD_REQUEST,
+                "{start}..{end}: {}",
+                refused.text()
+            );
+            assert_eq!(refused.text(), END_BEFORE_START_BODY, "{start}..{end}");
+            assert_eq!(
+                issue_state(&built).await,
+                before,
+                "{start}..{end}: nothing was written"
+            );
+        }
+    }
+    for (start, end, code) in [
+        ("01/01/2020", "2021-01-01", "0x00080035"),
+        ("2020-01-01", "soon", "0x00080036"),
+    ] {
+        let bad = issue(&built, ISSUE_LICENSE, "Total", start, end).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+        assert_eq!(code_of(&bad).as_deref(), Some(code), "{start}..{end}");
+    }
+    assert_eq!(issue_state(&built).await, before);
+
+    // the boundary: the same day, the day after, a month after
+    for (end, months) in [("2026-05-01", 0), ("2026-05-02", 0), ("2026-06-01", 1)] {
+        let ok = issue(&built, ISSUE_LICENSE, "Total", "2026-05-01", end).await;
+        assert_eq!(ok.status, StatusCode::CREATED, "{end}: {}", ok.text());
+        assert_eq!(ok.json()["durationMonths"], months, "{end}");
+        assert_eq!(ok.json()["endDate"], end);
+    }
+}
+
+/// Every level of the create route's set still issues: 201, the level stored as sent, the
+/// licence belongs to the cluster owner and is created by the admin, ingestion is activated, and
+/// the assignment is the server's only active one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_valid_level_still_issues() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let owner = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("owner_user_id")
+        .to_string();
+    let admin = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("platform_admin_user_id")
+        .to_string();
+    for level in ["Total", "Level360", "Level720", "Free"] {
+        let ok = issue(&built, ISSUE_DB_SERVER, level, "2020-01-01", "2120-01-01").await;
+        assert_eq!(ok.status, StatusCode::CREATED, "{level}: {}", ok.text());
+        let json = ok.json();
+        assert_eq!(json["level"], level);
+        assert_eq!(json["customerId"], owner.as_str());
+        assert_eq!(json["createdByUserId"], admin.as_str());
+        assert_eq!(json["durationMonths"], 1200);
+        assert_eq!(json["isActive"], true, "{level}");
+        let id = json["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT ingest_mode FROM servers WHERE id = '{db_server_id}'"
+            )
+            .await,
+            "Active",
+            "{level}: ingestion is activated"
+        );
+        assert_eq!(active_of(&built, "db_server_id").await, "1", "{level}");
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT license_id::text || ' ' || activates_at::text \
+                 FROM server_license_assignments \
+                 WHERE server_id = '{db_server_id}' AND deactivated_at IS NULL"
+            )
+            .await,
+            format!("{id} 2020-01-01"),
+            "{level}: the one active assignment is the new licence's, from its start date"
+        );
+    }
+}
+
+/// Issuing again for a server replaces its current assignment: after every issue exactly one
+/// assignment of the server is active and it is the newest licence's; the ones it replaced are
+/// deactivated today and kept; another server's assignments are not touched. (VEZHA-46 pinned
+/// 2 -> 3 active assignments for web-01.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_repeated_issue_leaves_exactly_one_active_assignment() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    assert_eq!(
+        active_of(&built, "server_id").await,
+        "2",
+        "the fixture's web-01 holds two active assignments"
+    );
+    let others_sql = "SELECT string_agg(id::text || ':' || coalesce(deactivated_at::text, '-'), \
+                      ',' ORDER BY id) FROM server_license_assignments \
+                      WHERE server_id <> '{server_id}'";
+    let others = scalar(&built, others_sql).await;
+    for round in 1..=3 {
+        let ok = issue(
+            &built,
+            ISSUE_LICENSE,
+            "Level720",
+            "2020-01-01",
+            "2120-01-01",
+        )
+        .await;
+        assert_eq!(
+            ok.status,
+            StatusCode::CREATED,
+            "round {round}: {}",
+            ok.text()
+        );
+        let id = ok.json()["id"].as_str().unwrap().to_string();
+        assert_eq!(active_of(&built, "server_id").await, "1", "round {round}");
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT license_id::text FROM server_license_assignments \
+                 WHERE server_id = '{server_id}' AND deactivated_at IS NULL"
+            )
+            .await,
+            id,
+            "round {round}: the active assignment is the new licence's"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT count(*)::text FROM server_license_assignments \
+                 WHERE server_id = '{server_id}'"
+            )
+            .await,
+            (2 + round).to_string(),
+            "round {round}: replaced assignments are kept, not deleted"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT count(*)::text FROM server_license_assignments \
+                 WHERE server_id = '{server_id}' AND deactivated_at = CURRENT_DATE"
+            )
+            .await,
+            (1 + round).to_string(),
+            "round {round}: every replaced assignment is deactivated today"
+        );
+    }
+    assert_eq!(
+        scalar(&built, others_sql).await,
+        others,
+        "other servers' assignments are untouched"
+    );
+}
+
+/// Four issues at once for one server, and four for another: every one answers 201 with its own
+/// licence, each licence has exactly one assignment, and exactly one assignment of each server is
+/// active, one of its four new licences'. The pool shares one connection, so the statements
+/// queue on it; each is one statement, so none can see another's half-done state.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn four_concurrent_issues_leave_one_active_assignment_and_consistent_rows() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let levels = ["Total", "Level360", "Level720", "Free"];
+    let licences_before: i64 = scalar(&built, "SELECT count(*)::text FROM licenses")
+        .await
+        .parse()
+        .unwrap();
+    let answers = futures_util::future::join_all(levels.iter().flat_map(|level| {
+        [ISSUE_LICENSE, ISSUE_DB_SERVER]
+            .into_iter()
+            .map(|path| issue(&built, path, level, "2020-01-01", "2120-01-01"))
+    }))
+    .await;
+    let mut ids = Vec::new();
+    for answer in &answers {
+        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.text());
+        ids.push(answer.json()["id"].as_str().unwrap().to_string());
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 8, "eight different licences");
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM licenses").await,
+        (licences_before + 8).to_string()
+    );
+    let list = ids.join(",");
+    for server in ["server_id", "db_server_id"] {
+        assert_eq!(active_of(&built, server).await, "1", "{server}");
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM server_license_assignments sla \
+                     WHERE sla.server_id = '{{{server}}}' AND sla.deactivated_at IS NULL \
+                       AND sla.license_id::text = ANY(string_to_array('{list}', ','))"
+                )
+            )
+            .await,
+            "1",
+            "{server}: the active assignment is one of the new licences'"
+        );
+    }
+    // every new licence has exactly one assignment
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM licenses l \
+                 WHERE l.id::text = ANY(string_to_array('{list}', ',')) \
+                   AND (SELECT count(*) FROM server_license_assignments sla \
+                        WHERE sla.license_id = l.id) = 1"
+            )
+        )
+        .await,
+        "8",
+        "one assignment per new licence"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments \
+             WHERE server_id = '{server_id}'"
+        )
+        .await,
+        "6",
+        "web-01: its two old assignments and the four new ones"
+    );
+}
+
+/// Failure injection: a trigger raises on the assignment insert (the second write of the old
+/// handler, the third step of the statement now). The answer is the 500, and NOTHING is left of
+/// the issue: no licence row, no assignment, the current assignments are still active, ingestion
+/// of the ignored server is still 'Ignore'. With the trigger gone the same call works, so the
+/// trigger was the only cause.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_assignment_insert_leaves_no_licence_and_no_other_change() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = issue_state(&built).await;
+    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha85-fault")
+        .await
+        .expect("connect");
+    probe
+        .batch_execute(
+            "CREATE FUNCTION vezha85_fail_assignment() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted assignment failure'; END $f$; \
+             CREATE TRIGGER vezha85_fail_assignment BEFORE INSERT ON server_license_assignments \
+             FOR EACH ROW EXECUTE FUNCTION vezha85_fail_assignment();",
+        )
+        .await
+        .expect("plant the failing assignment table");
+    for path in [ISSUE_LICENSE, ISSUE_DB_SERVER] {
+        let failed = issue(&built, path, "Level720", "2020-01-01", "2120-01-01").await;
+        assert_eq!(
+            failed.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            failed.text()
+        );
+        assert_eq!(code_of(&failed).as_deref(), Some("0x00FF0002"));
+        assert!(
+            !failed.text().contains("planted"),
+            "the database's text is not shown: {}",
+            failed.text()
+        );
+        assert_eq!(
+            issue_state(&built).await,
+            before,
+            "nothing of the failed issue is left"
+        );
+    }
+    probe
+        .batch_execute("DROP TRIGGER vezha85_fail_assignment ON server_license_assignments;")
+        .await
+        .expect("remove the trigger");
+    let ok = issue(
+        &built,
+        ISSUE_DB_SERVER,
+        "Level720",
+        "2020-01-01",
+        "2120-01-01",
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
+    assert_ne!(issue_state(&built).await, before);
+}
+
+/// The VEZHA-162 resolver, on the rows the route leaves: a licence issued to a server that holds
+/// none (db-01: a cancelled licence) is the one it resolves; a licence issued to web-01 REPLACES
+/// the Total one it held (the highest level wins among the assignments in force, so before this
+/// ticket the replaced Total kept winning over a Level360 issued later).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_resolver_sees_the_issued_licence_and_not_the_replaced_one() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let (web, db_server) = (fixture.id("server_id"), fixture.id("db_server_id"));
+    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha85-resolver")
+        .await
+        .unwrap();
+    let licence_of = |server: Uuid| {
+        let probe = &probe;
+        async move {
+            crate::grpc_modes::load_licence_of_server(probe, server)
+                .await
+                .expect("load the licence of the server")
+                .licence
+        }
+    };
+    assert_eq!(
+        licence_of(web).await.map(|l| l.level),
+        Some(crate::licence_resolver::Level::Total)
+    );
+    assert!(licence_of(db_server).await.is_none());
+
+    let on_db = issue(
+        &built,
+        ISSUE_DB_SERVER,
+        "Level720",
+        "2020-01-01",
+        "2120-01-01",
+    )
+    .await;
+    assert_eq!(on_db.status, StatusCode::CREATED, "{}", on_db.text());
+    let seen = licence_of(db_server).await.expect("db-01 is now licensed");
+    assert_eq!(seen.level, crate::licence_resolver::Level::L720);
+    assert_eq!(
+        crate::datetime::day_to_string(seen.expires_on),
+        "2120-01-01"
+    );
+
+    let on_web = issue(
+        &built,
+        ISSUE_LICENSE,
+        "Level360",
+        "2020-01-01",
+        "2110-06-30",
+    )
+    .await;
+    assert_eq!(on_web.status, StatusCode::CREATED, "{}", on_web.text());
+    let seen = licence_of(web).await.expect("web-01 is still licensed");
+    assert_eq!(
+        seen.level,
+        crate::licence_resolver::Level::L360,
+        "the licence issued last replaced the Total one"
+    );
+    assert_eq!(
+        crate::datetime::day_to_string(seen.expires_on),
+        "2110-06-30"
+    );
+}
+
+/// The refusals of a non-admin are the same bytes with a bad body as with a good one, and write
+/// nothing: authorisation is judged before the body's level and dates.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_non_admin_gets_the_same_bytes_whatever_the_body() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = issue_state(&built).await;
+    for who in [
+        None,
+        Some(Who::User),
+        Some(Who::Owner),
+        Some(Who::ClusterAdmin),
+        Some(Who::Manager),
+        Some(Who::Viewer),
+        Some(Who::Outsider),
+        Some(Who::Blocked),
+        Some(Who::Deleted),
+    ] {
+        let good = call(&built, who, "POST", ISSUE_LICENSE, Some(ISSUE_BODY)).await;
+        for body in [
+            issue_body("Platinum", "2020-01-01", "2120-01-01"),
+            issue_body("Total", "2021-01-01", "2020-01-01"),
+        ] {
+            let bad = call(&built, who, "POST", ISSUE_LICENSE, Some(&body)).await;
+            assert_eq!(bad.status, good.status, "{who:?}: {body}");
+            assert_eq!(bad.text(), good.text(), "{who:?}: {body}");
+        }
+    }
+    assert_eq!(issue_state(&built).await, before, "nothing was written");
+}
+
+/// The plain tier, no database: the writes of the issue are ONE statement (a `WITH` of the
+/// activation, the deactivation and the two inserts: no `BEGIN`, no second statement), and the
+/// handler runs it once, after its refusals.
+#[test]
+fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
+    let sql = crate::ISSUE_LICENSE_SQL;
+    assert!(sql.starts_with("WITH "), "{sql}");
+    assert!(!sql.contains(';'), "one statement only: {sql}");
+    for part in [
+        "UPDATE servers SET ingest_mode = 'Active'",
+        "UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE",
+        "INSERT INTO licenses",
+        "INSERT INTO server_license_assignments",
+    ] {
+        assert_eq!(sql.matches(part).count(), 1, "{part}");
+    }
+    assert!(!sql.to_uppercase().contains("BEGIN"));
+
+    let source = include_str!("main.rs");
+    let start = source.find("async fn issue_license_to_server(").unwrap();
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert_eq!(body.matches("ISSUE_LICENSE_SQL").count(), 1);
+    assert_eq!(body.matches(".execute(").count(), 0, "no second write");
+    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    let run = body.find("ISSUE_LICENSE_SQL").unwrap();
+    for refusal in [
+        "is_valid_license_level(&payload.level)",
+        "0x00080041",
+        "0x00080035",
+        "0x00080036",
+    ] {
+        assert!(
+            body.find(refusal).expect(refusal) < run,
+            "{refusal} comes before the write"
+        );
+    }
 }
