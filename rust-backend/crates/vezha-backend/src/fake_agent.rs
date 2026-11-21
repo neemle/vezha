@@ -816,6 +816,18 @@ impl OpenStream {
             .expect("the stream is open");
     }
 
+    /// Queues one typed message if the call is still open; `false` when the server has already
+    /// ended it (no panic: for a test that sends to a stream that may be gone).
+    pub(crate) async fn try_send(&self, message: grpc::AgentToServer) -> bool {
+        match self.to_server.as_ref() {
+            Some(tx) => tx
+                .send(prost::Message::encode_to_vec(&message))
+                .await
+                .is_ok(),
+            None => false,
+        }
+    }
+
     /// Half-closes: the client sends no more (what an agent going away does).
     pub(crate) fn close_send(&mut self) {
         self.to_server = None;

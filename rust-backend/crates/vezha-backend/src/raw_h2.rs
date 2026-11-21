@@ -194,6 +194,20 @@ impl RawH2 {
         self.write(&frame(0, u8::from(end_stream), 1, bytes)).await;
     }
 
+    /// RESETS the call (an RST_STREAM frame with `code`, 8 is CANCEL): what a client that gives up
+    /// on a call looks like to the server (VEZHA-173 QA).
+    pub(crate) async fn reset_call(&self, code: u32) {
+        self.write(&frame(3, 0, 1, &code.to_be_bytes())).await;
+    }
+
+    /// Closes the TCP connection under the call without a word (a client that died or a network
+    /// that went away; VEZHA-173 QA): the write half is shut down, which the server reads as the
+    /// end of the connection in the middle of the call.
+    pub(crate) async fn close_connection(&self) {
+        let mut w = self.write.lock().await;
+        let _ = w.shutdown().await;
+    }
+
     async fn write(&self, bytes: &[u8]) {
         let mut w = self.write.lock().await;
         // a closed connection is a result the test reads from the state, not a panic here
