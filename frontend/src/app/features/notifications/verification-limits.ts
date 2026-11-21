@@ -24,6 +24,38 @@ export interface VerificationLimit {
  */
 export const VERIFICATION_LOCK_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Which verification lockouts a NEW code clears (VEZHA-202), read from the backend `send_channel_otp`
+ * and `verify_channel_otp` (`rust-backend/crates/vezha-backend/src/main.rs`):
+ *
+ * - 429 `0x00060018` (verify-otp): the stored code's 5 attempts are used up. `send-otp` stores a
+ *   fresh code and resets that count, so a new code CLEARS this lockout: the page offers a
+ *   "send a new code" button.
+ * - 429 `0x0006001B` (verify-otp AND send-otp): the 25-failure, 24 h lock of the channel. `send-otp`
+ *   refuses a locked channel with the same 429 and a new code is not even stored, so a new code does
+ *   NOT clear it: the page shows the locked note WITHOUT a button (see `VERIFICATION_LIMITS`).
+ *
+ * `0x00060018` is deliberately not in `VERIFICATION_LIMITS`: that table is the abuse caps, none of
+ * which a resend clears except by waiting.
+ */
+export const CODE_USED_UP_CODE = '0x00060018';
+
+/**
+ * 400 `0x0006000F` on send-otp: a code was mailed less than 2 minutes ago (the stored code is
+ * valid for 10 minutes and a resend is refused during its first 2). Not a limit and not a lock: the
+ * same request succeeds a little later, so the button stays and the page says to wait.
+ */
+export const RESEND_GUARD_CODE = '0x0006000F';
+
+/**
+ * 400 `0x00060014` on verify-otp: "invalid or expired verification code". The backend answers a
+ * wrong code, an expired one (over 10 minutes) and a missing one the same way on purpose, so the
+ * page cannot tell them apart. A NEW code helps in the expired and missing cases and harms nobody
+ * in the wrong one, so after this answer the code box gets a "send a new code" link (without it an
+ * expired code left the box open and no way to a new code until the page was reloaded).
+ */
+export const WRONG_CODE_CODE = '0x00060014';
+
 export const VERIFICATION_LIMITS: Readonly<Record<string, VerificationLimit>> = {
   // per destination address (3 mails an hour, 10 a day), sent on send-otp
   '0x00060019': { messageKey: 'notifications.limit.address', locksChannel: false },

@@ -325,20 +325,22 @@ describe('ChannelListComponent verification 429 codes (VEZHA-237)', () => {
   });
 
   describe('generic path unchanged', () => {
+    // 0x00060018 was the code used here until VEZHA-202 gave it its own handling (see
+    // channel-list.resend.spec.ts); 0x00060099 is a code no route returns.
     it('429 with another code keeps the backend text (send, verify, create)', () => {
-      service['sendVerifyOtp'].mockReturnValue(throwError(() => limitError('0x00060018')));
+      service['sendVerifyOtp'].mockReturnValue(throwError(() => limitError('0x00060099')));
       component.sendOtp(emailChannel);
       expect(lastError()).toBe(BACKEND_TEXT);
 
       component.verifyingChannelId = 'ch-email';
       component.otpCode = '1';
-      service['verifyChannelOtp'].mockReturnValue(throwError(() => limitError('0x00060018')));
+      service['verifyChannelOtp'].mockReturnValue(throwError(() => limitError('0x00060099')));
       component.verifyOtp('ch-email');
       expect(lastError()).toBe(BACKEND_TEXT);
       expect(component.verifyingChannelId).toBe('ch-email');
       expect(component.isLocked('ch-email')).toBe(false);
 
-      service['createChannel'].mockReturnValue(throwError(() => limitError('0x00060018')));
+      service['createChannel'].mockReturnValue(throwError(() => limitError('0x00060099')));
       component.newChannelType = 'Email';
       component.newChannelEmail = 'x@example.com';
       component.onCreate();
