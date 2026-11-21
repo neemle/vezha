@@ -1,0 +1,590 @@
+//! VEZHA-107: the alert-rule create and update routes refuse a comparator the evaluator does not
+//! know, a cooldown outside 1 .. 86400 seconds, and an enabled level without an explicit
+//! threshold, on both storage paths (in memory and the business database).
+//!
+//! Before the fix `POST .../alert-rules` stored any comparator text (an unknown one made a rule
+//! that never fires, silently), any cooldown (0 and negative included; the evaluator raises it to
+//! 60 s at firing time) and, for a level that was enabled without a threshold, a threshold of 0
+//! (a default rule fired as soon as the average reached 0). `PUT` did the same.
+//!
+//! The same checks run against the in-memory store (every `cargo test`) and against a database
+//! (`#[ignore]`d, needs `VEZHA_TEST_DATABASE_URL`: see rust-backend/TESTING.md). The database
+//! tier also records the refusals as snapshots in the alerts characterization suite.
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+
+use super::alert_eval::{ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator};
+use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
+use super::oidc_stub::TokenSpec;
+use super::pg_test_harness::TestDb;
+use super::{
+    ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevelInput, AlertRuleInput,
+    validate_alert_rule_input,
+};
+
+const BAD_COMPARATOR: u64 = 0x0005_0020;
+const BAD_COOLDOWN: u64 = 0x0005_0021;
+const MISSING_THRESHOLD: u64 = 0x0005_0022;
+
+/// A text that must never come back in an error message.
+const MARKER: &str = "marker-7f3a<script>";
+
+// ---------------------------------------------------------------------------------------------
+// the validator itself
+// ---------------------------------------------------------------------------------------------
+
+fn level(enabling: bool, threshold_given: bool) -> AlertLevelInput {
+    AlertLevelInput {
+        enabling,
+        threshold_given,
+    }
+}
+
+fn input<'a>(
+    comparator: Option<&'a str>,
+    cooldown_seconds: Option<i32>,
+    warn: AlertLevelInput,
+    crit: AlertLevelInput,
+) -> AlertRuleInput<'a> {
+    AlertRuleInput {
+        comparator,
+        cooldown_seconds,
+        warn,
+        crit,
+    }
+}
+
+fn code_of(result: Result<(), super::ApiError>) -> Option<u64> {
+    result.err().map(|e| {
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        e.code
+    })
+}
+
+#[test]
+fn the_bounds_are_one_second_to_one_day() {
+    assert_eq!(ALERT_COOLDOWN_MIN_SECONDS, 1);
+    assert_eq!(ALERT_COOLDOWN_MAX_SECONDS, 86_400);
+}
+
+#[test]
+fn valid_inputs_pass() {
+    let table: Vec<(&str, AlertRuleInput<'_>)> = vec![
+        (
+            "a full create",
+            input(Some("Above"), Some(600), level(true, true), level(true, true)),
+        ),
+        (
+            "an absent cooldown (the default applies)",
+            input(Some("Below"), None, level(true, true), level(false, false)),
+        ),
+        (
+            "both levels off, no thresholds",
+            input(Some("Above"), Some(300), level(false, false), level(false, false)),
+        ),
+        (
+            "a disabled level may carry a threshold",
+            input(Some("Above"), Some(300), level(false, true), level(false, true)),
+        ),
+        (
+            "the lower cooldown bound",
+            input(Some("Above"), Some(1), level(true, true), level(false, false)),
+        ),
+        (
+            "the upper cooldown bound",
+            input(Some("Above"), Some(86_400), level(true, true), level(false, false)),
+        ),
+        (
+            "an update that touches nothing",
+            input(None, None, level(false, false), level(false, false)),
+        ),
+        (
+            "an update that only changes the comparator",
+            input(Some("below"), None, level(false, false), level(false, false)),
+        ),
+        (
+            "an update that enables a level and says its threshold",
+            input(None, None, level(false, false), level(true, true)),
+        ),
+    ];
+    for (label, case) in table {
+        assert_eq!(code_of(validate_alert_rule_input(&case)), None, "{label}");
+    }
+}
+
+#[test]
+fn every_spelling_the_evaluator_understands_is_accepted_and_nothing_else() {
+    for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
+        let case = input(Some(spelling), None, level(false, false), level(false, false));
+        assert_eq!(code_of(validate_alert_rule_input(&case)), None, "{spelling}");
+        assert!(Comparator::parse(spelling).is_some(), "{spelling}");
+    }
+    for spelling in [
+        "", " ", "ABOVE", "BELOW", "Above ", " Above", ">", ">=", "<", "<=", "=", "!=", "gt", "Equal",
+        "Abové", "Above\0", MARKER,
+    ] {
+        let case = input(Some(spelling), None, level(false, false), level(false, false));
+        assert_eq!(
+            code_of(validate_alert_rule_input(&case)),
+            Some(BAD_COMPARATOR),
+            "{spelling:?}"
+        );
+        assert!(Comparator::parse(spelling).is_none(), "{spelling:?}");
+    }
+}
+
+#[test]
+fn cooldown_outside_the_bounds_is_refused() {
+    for cooldown in [
+        0,
+        -1,
+        -300,
+        i32::MIN,
+        86_401,
+        1_000_000,
+        i32::MAX,
+    ] {
+        let case = input(
+            Some("Above"),
+            Some(cooldown),
+            level(true, true),
+            level(false, false),
+        );
+        assert_eq!(
+            code_of(validate_alert_rule_input(&case)),
+            Some(BAD_COOLDOWN),
+            "{cooldown}"
+        );
+    }
+    for cooldown in [1, 2, 59, 60, 61, 300, 86_399, 86_400] {
+        let case = input(
+            Some("Above"),
+            Some(cooldown),
+            level(true, true),
+            level(false, false),
+        );
+        assert_eq!(code_of(validate_alert_rule_input(&case)), None, "{cooldown}");
+    }
+}
+
+#[test]
+fn an_enabled_level_without_a_threshold_is_refused_and_names_its_field() {
+    let warn = input(
+        Some("Above"),
+        Some(300),
+        level(true, false),
+        level(false, false),
+    );
+    let error = validate_alert_rule_input(&warn).expect_err("warn without a threshold");
+    assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, MISSING_THRESHOLD));
+    assert!(error.message.contains("warnThreshold"), "{}", error.message);
+    assert!(error.message.contains("warnEnabled"), "{}", error.message);
+
+    let crit = input(
+        Some("Above"),
+        Some(300),
+        level(false, false),
+        level(true, false),
+    );
+    let error = validate_alert_rule_input(&crit).expect_err("crit without a threshold");
+    assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, MISSING_THRESHOLD));
+    assert!(error.message.contains("critThreshold"), "{}", error.message);
+    assert!(error.message.contains("critEnabled"), "{}", error.message);
+
+    // an explicit zero is a threshold
+    let zero = input(Some("Above"), Some(300), level(true, true), level(true, true));
+    assert_eq!(code_of(validate_alert_rule_input(&zero)), None);
+}
+
+#[test]
+fn the_first_problem_found_wins_in_the_order_comparator_cooldown_warn_crit() {
+    let all_wrong = input(Some("?"), Some(0), level(true, false), level(true, false));
+    assert_eq!(code_of(validate_alert_rule_input(&all_wrong)), Some(BAD_COMPARATOR));
+    let rest = input(Some("Above"), Some(0), level(true, false), level(true, false));
+    assert_eq!(code_of(validate_alert_rule_input(&rest)), Some(BAD_COOLDOWN));
+    let levels = input(Some("Above"), Some(60), level(true, false), level(true, false));
+    let error = validate_alert_rule_input(&levels).unwrap_err();
+    assert!(error.message.contains("warnThreshold"), "{}", error.message);
+}
+
+#[test]
+fn messages_name_the_field_and_never_echo_the_input() {
+    let comparator = validate_alert_rule_input(&input(
+        Some(MARKER),
+        None,
+        level(false, false),
+        level(false, false),
+    ))
+    .unwrap_err();
+    assert!(comparator.message.contains("comparator"), "{}", comparator.message);
+    assert!(!comparator.message.contains(MARKER));
+    assert!(!comparator.message.contains("script"));
+    for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
+        assert!(comparator.message.contains(spelling), "{}", comparator.message);
+    }
+    let cooldown = validate_alert_rule_input(&input(
+        Some("Above"),
+        Some(-123_456),
+        level(false, false),
+        level(false, false),
+    ))
+    .unwrap_err();
+    assert!(cooldown.message.contains("cooldownSeconds"), "{}", cooldown.message);
+    assert!(!cooldown.message.contains("123456"), "{}", cooldown.message);
+    assert!(cooldown.message.contains("1") && cooldown.message.contains("86400"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// the routes
+// ---------------------------------------------------------------------------------------------
+
+struct World {
+    app: TestApp,
+    token: String,
+    cluster: String,
+}
+
+impl World {
+    async fn new(app: TestApp) -> World {
+        let token = app.stub.mint(&TokenSpec::user("rules-owner@validation.test"));
+        let created = app
+            .fetch(
+                TestRequest::new("POST", "/api/clusters")
+                    .client_ip(&next_client_ip())
+                    .bearer(&token)
+                    .json_body(r#"{"name":"validation","offlineThresholdSeconds":300}"#),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+        let cluster = created.json()["id"].as_str().unwrap().to_string();
+        World {
+            app,
+            token,
+            cluster,
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Option<&Value>) -> HttpResponse {
+        let mut request = TestRequest::new(method, path)
+            .client_ip(&next_client_ip())
+            .bearer(&self.token);
+        if let Some(body) = body {
+            request = request.json_body(&body.to_string());
+        }
+        self.app.fetch(request).await
+    }
+
+    async fn create(&self, body: &Value) -> HttpResponse {
+        self.send(
+            "POST",
+            &format!("/api/clusters/{}/alert-rules", self.cluster),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn update(&self, rule: &str, body: &Value) -> HttpResponse {
+        self.send(
+            "PUT",
+            &format!("/api/clusters/{}/alert-rules/{rule}", self.cluster),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn rules(&self) -> Vec<Value> {
+        let listed = self
+            .send(
+                "GET",
+                &format!("/api/clusters/{}/alert-rules", self.cluster),
+                None,
+            )
+            .await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+        listed.json().as_array().unwrap().clone()
+    }
+
+    async fn rule(&self, id: &str) -> Value {
+        self.rules()
+            .await
+            .into_iter()
+            .find(|rule| rule["id"] == id)
+            .expect("the rule is listed")
+    }
+
+    /// Creates a rule that must be accepted and returns its id.
+    async fn create_ok(&self, body: &Value) -> String {
+        let created = self.create(body).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{body}: {}", created.text());
+        created.json()["id"].as_str().unwrap().to_string()
+    }
+}
+
+/// A valid create body; `edit` changes it.
+fn body(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Value {
+    let mut map = json!({
+        "clusterId": "ignored",
+        "metricKey": "cpu.total",
+        "comparator": "Above",
+        "warnEnabled": true,
+        "warnThreshold": 70,
+        "critEnabled": true,
+        "critThreshold": 90,
+        "cooldownSeconds": 600,
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    edit(&mut map);
+    Value::Object(map)
+}
+
+fn refusal(response: &HttpResponse, code: u64, field: &str, label: &str) {
+    assert_eq!(response.status, StatusCode::BAD_REQUEST, "{label}: {}", response.text());
+    let json = response.json();
+    assert_eq!(
+        json["code"].as_str().map(str::to_ascii_uppercase),
+        Some(format!("0X{code:08X}")),
+        "{label}: {json}"
+    );
+    let message = json["error"].as_str().unwrap_or_default();
+    assert!(message.contains(field), "{label}: {message}");
+    assert!(!message.contains("marker-7f3a"), "{label}: {message}");
+}
+
+async fn create_refuses_each_invalid_class(w: &World) {
+    let before = w.rules().await.len();
+    let classes: Vec<(&str, Value, u64, &str)> = vec![
+        ("unknown comparator >=", body(|b| { b.insert("comparator".into(), json!(">=")); }), BAD_COMPARATOR, "comparator"),
+        ("unknown comparator >", body(|b| { b.insert("comparator".into(), json!(">")); }), BAD_COMPARATOR, "comparator"),
+        ("upper case comparator", body(|b| { b.insert("comparator".into(), json!("ABOVE")); }), BAD_COMPARATOR, "comparator"),
+        ("empty comparator", body(|b| { b.insert("comparator".into(), json!("")); }), BAD_COMPARATOR, "comparator"),
+        ("comparator with a trailing blank", body(|b| { b.insert("comparator".into(), json!("Above ")); }), BAD_COMPARATOR, "comparator"),
+        ("a comparator that must not be echoed", body(|b| { b.insert("comparator".into(), json!(MARKER)); }), BAD_COMPARATOR, "comparator"),
+        ("cooldown 0", body(|b| { b.insert("cooldownSeconds".into(), json!(0)); }), BAD_COOLDOWN, "cooldownSeconds"),
+        ("cooldown -5", body(|b| { b.insert("cooldownSeconds".into(), json!(-5)); }), BAD_COOLDOWN, "cooldownSeconds"),
+        ("cooldown over a day", body(|b| { b.insert("cooldownSeconds".into(), json!(86_401)); }), BAD_COOLDOWN, "cooldownSeconds"),
+        ("cooldown i32::MAX", body(|b| { b.insert("cooldownSeconds".into(), json!(i32::MAX)); }), BAD_COOLDOWN, "cooldownSeconds"),
+        ("warn enabled, no threshold", body(|b| { b.remove("warnThreshold"); }), MISSING_THRESHOLD, "warnThreshold"),
+        ("warn enabled, null threshold", body(|b| { b.insert("warnThreshold".into(), Value::Null); }), MISSING_THRESHOLD, "warnThreshold"),
+        ("crit enabled, no threshold", body(|b| { b.remove("critThreshold"); }), MISSING_THRESHOLD, "critThreshold"),
+        ("both enabled, no thresholds at all", body(|b| { b.remove("warnThreshold"); b.remove("critThreshold"); }), MISSING_THRESHOLD, "warnThreshold"),
+    ];
+    for (label, request, code, field) in classes {
+        let response = w.create(&request).await;
+        refusal(&response, code, field, label);
+    }
+    assert_eq!(w.rules().await.len(), before, "a refused create stores nothing");
+}
+
+async fn create_accepts_the_valid_inputs(w: &World) {
+    for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
+        let id = w
+            .create_ok(&body(|b| {
+                b.insert("comparator".into(), json!(spelling));
+            }))
+            .await;
+        assert_eq!(w.rule(&id).await["comparator"], *spelling);
+    }
+    for cooldown in [1, 59, 60, 86_400] {
+        let id = w
+            .create_ok(&body(|b| {
+                b.insert("cooldownSeconds".into(), json!(cooldown));
+            }))
+            .await;
+        assert_eq!(w.rule(&id).await["cooldownSeconds"], cooldown);
+    }
+    // no cooldown: the default of 300 s
+    let id = w
+        .create_ok(&body(|b| {
+            b.remove("cooldownSeconds");
+        }))
+        .await;
+    assert_eq!(w.rule(&id).await["cooldownSeconds"], 300);
+    // an explicit zero (and a negative number) is a threshold
+    let id = w
+        .create_ok(&body(|b| {
+            b.insert("warnThreshold".into(), json!(0));
+            b.insert("critThreshold".into(), json!(-5));
+        }))
+        .await;
+    let stored = w.rule(&id).await;
+    assert_eq!((stored["warnThreshold"].clone(), stored["critThreshold"].clone()), (json!(0), json!(-5)));
+    // a disabled level needs no threshold and keeps the stored 0
+    let id = w
+        .create_ok(&body(|b| {
+            b.insert("critEnabled".into(), json!(false));
+            b.remove("critThreshold");
+        }))
+        .await;
+    let stored = w.rule(&id).await;
+    assert_eq!((stored["critEnabled"].clone(), stored["critThreshold"].clone()), (json!(false), json!(0)));
+    // both levels off and no thresholds: allowed (a rule that never fires, but it says so)
+    w.create_ok(&body(|b| {
+        b.insert("warnEnabled".into(), json!(false));
+        b.insert("critEnabled".into(), json!(false));
+        b.remove("warnThreshold");
+        b.remove("critThreshold");
+    }))
+    .await;
+}
+
+async fn update_refuses_each_invalid_class_and_changes_nothing(w: &World) {
+    let id = w.create_ok(&body(|_| {})).await;
+    // a rule whose critical level is off and has never had a threshold
+    let warn_only = w
+        .create_ok(&body(|b| {
+            b.insert("critEnabled".into(), json!(false));
+            b.remove("critThreshold");
+        }))
+        .await;
+    // a rule whose warning level is off and has never had a threshold
+    let crit_only = w
+        .create_ok(&body(|b| {
+            b.insert("warnEnabled".into(), json!(false));
+            b.remove("warnThreshold");
+        }))
+        .await;
+    let (before_id, before_warn_only, before_crit_only) =
+        (w.rule(&id).await, w.rule(&warn_only).await, w.rule(&crit_only).await);
+
+    let classes: Vec<(&str, &str, Value, u64, &str)> = vec![
+        ("unknown comparator", &id, json!({"comparator": ">="}), BAD_COMPARATOR, "comparator"),
+        ("a comparator that must not be echoed", &id, json!({"comparator": MARKER}), BAD_COMPARATOR, "comparator"),
+        ("empty comparator", &id, json!({"comparator": ""}), BAD_COMPARATOR, "comparator"),
+        ("cooldown 0", &id, json!({"cooldownSeconds": 0}), BAD_COOLDOWN, "cooldownSeconds"),
+        ("cooldown -1", &id, json!({"cooldownSeconds": -1}), BAD_COOLDOWN, "cooldownSeconds"),
+        ("cooldown over a day", &id, json!({"cooldownSeconds": 86_401}), BAD_COOLDOWN, "cooldownSeconds"),
+        // nothing of a refused request is applied: the valid fields next to the bad one stay unsaved
+        ("a bad comparator next to valid fields", &id, json!({"metricKey": "mem.used", "warnThreshold": 11, "comparator": "x"}), BAD_COMPARATOR, "comparator"),
+        ("a bad cooldown next to valid fields", &id, json!({"metricKey": "mem.used", "comparator": "Below", "cooldownSeconds": 0}), BAD_COOLDOWN, "cooldownSeconds"),
+        ("enabling critical without a threshold", &warn_only, json!({"critEnabled": true}), MISSING_THRESHOLD, "critThreshold"),
+        ("enabling critical with a null threshold", &warn_only, json!({"critEnabled": true, "critThreshold": null}), MISSING_THRESHOLD, "critThreshold"),
+        ("enabling warning without a threshold", &crit_only, json!({"warnEnabled": true, "metricKey": "mem.used"}), MISSING_THRESHOLD, "warnThreshold"),
+    ];
+    for (label, target, request, code, field) in classes {
+        let response = w.update(target, &request).await;
+        refusal(&response, code, field, label);
+    }
+    assert_eq!(w.rule(&id).await, before_id, "a refused update changes nothing");
+    assert_eq!(w.rule(&warn_only).await, before_warn_only);
+    assert_eq!(w.rule(&crit_only).await, before_crit_only);
+}
+
+async fn update_accepts_the_valid_inputs(w: &World) {
+    let id = w.create_ok(&body(|_| {})).await;
+    for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
+        let response = w.update(&id, &json!({ "comparator": spelling })).await;
+        assert_eq!(response.status, StatusCode::OK, "{spelling}: {}", response.text());
+        assert_eq!(response.json()["comparator"], *spelling);
+    }
+    for cooldown in [1, 60, 86_400] {
+        let response = w.update(&id, &json!({ "cooldownSeconds": cooldown })).await;
+        assert_eq!(response.status, StatusCode::OK, "{cooldown}: {}", response.text());
+        assert_eq!(response.json()["cooldownSeconds"], cooldown);
+    }
+    // nothing at all, and what the form always sends
+    assert_eq!(w.update(&id, &json!({})).await.status, StatusCode::OK);
+    let form = json!({
+        "metricKey": "cpu.total", "comparator": "Below", "warnEnabled": true, "warnThreshold": 15,
+        "critEnabled": true, "critThreshold": 5, "cooldownSeconds": 120,
+    });
+    assert_eq!(w.update(&id, &form).await.status, StatusCode::OK);
+    // a level that is already enabled may be switched on again, or have its threshold left alone
+    assert_eq!(w.update(&id, &json!({"critEnabled": true})).await.status, StatusCode::OK);
+    assert_eq!(w.update(&id, &json!({"warnEnabled": true, "metricKey": "x"})).await.status, StatusCode::OK);
+
+    // enabling a disabled level with an explicit threshold (zero included) is fine
+    let off = w
+        .create_ok(&body(|b| {
+            b.insert("critEnabled".into(), json!(false));
+            b.remove("critThreshold");
+        }))
+        .await;
+    let enabled = w.update(&off, &json!({"critEnabled": true, "critThreshold": 0})).await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.text());
+    assert_eq!(enabled.json()["critEnabled"], true);
+    assert_eq!(enabled.json()["critThreshold"], 0);
+    // and a level that is switched off needs nothing
+    let disabled = w.update(&off, &json!({"warnEnabled": false, "critEnabled": false})).await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.text());
+}
+
+#[tokio::test]
+async fn in_memory_create_refuses_each_invalid_class() {
+    create_refuses_each_invalid_class(&World::new(TestApp::in_memory().await).await).await;
+}
+
+#[tokio::test]
+async fn in_memory_create_accepts_the_valid_inputs() {
+    create_accepts_the_valid_inputs(&World::new(TestApp::in_memory().await).await).await;
+}
+
+#[tokio::test]
+async fn in_memory_update_refuses_each_invalid_class_and_changes_nothing() {
+    update_refuses_each_invalid_class_and_changes_nothing(
+        &World::new(TestApp::in_memory().await).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn in_memory_update_accepts_the_valid_inputs() {
+    update_accepts_the_valid_inputs(&World::new(TestApp::in_memory().await).await).await;
+}
+
+async fn database_world() -> World {
+    let db = TestDb::create().await.expect("a test database");
+    World::new(TestApp::with_database(db).await).await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_create_refuses_each_invalid_class() {
+    create_refuses_each_invalid_class(&database_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_create_accepts_the_valid_inputs() {
+    create_accepts_the_valid_inputs(&database_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_update_refuses_each_invalid_class_and_changes_nothing() {
+    update_refuses_each_invalid_class_and_changes_nothing(&database_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_update_accepts_the_valid_inputs() {
+    update_accepts_the_valid_inputs(&database_world().await).await;
+}
+
+/// Rules stored before the fix keep working: the evaluator is unchanged and the stored rows are
+/// not validated again, so an old rule with a legacy comparator can still be listed (and a PUT
+/// that does not touch the bad field is not blocked by it).
+#[tokio::test]
+async fn a_stored_rule_with_a_legacy_value_is_not_blocked_by_an_update_that_leaves_it_alone() {
+    let w = World::new(TestApp::in_memory().await).await;
+    let id = w.create_ok(&body(|_| {})).await;
+    {
+        let mut store = w.app.state.store.write().await;
+        let rule = store
+            .alert_rules
+            .values_mut()
+            .next()
+            .expect("the rule is stored");
+        rule.comparator = ">".to_string();
+        rule.cooldown_seconds = 0;
+    }
+    let renamed = w.update(&id, &json!({"metricKey": "mem.used"})).await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    assert_eq!(renamed.json()["comparator"], ">");
+    assert_eq!(renamed.json()["cooldownSeconds"], 0);
+    // naming the bad field again is validated
+    let again = w.update(&id, &json!({"comparator": ">"})).await;
+    refusal(&again, BAD_COMPARATOR, "comparator", "legacy comparator sent again");
+}

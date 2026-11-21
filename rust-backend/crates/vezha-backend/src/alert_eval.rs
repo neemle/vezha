@@ -597,9 +597,51 @@ async fn update_window_and_get_avg(
     Ok(Some(sum / count as f64))
 }
 
+/// The spellings of the comparator that mean "fire when the average is at or above the
+/// threshold" (VEZHA-107). This and [`BELOW_SPELLINGS`] are the ONE list of comparators the
+/// evaluator understands: [`evaluate_threshold`] reads them through [`Comparator::parse`], and
+/// the alert-rule create / update validators (`validate_alert_rule_input` in main.rs) read the
+/// same constants, so a spelling can not be accepted by the API and ignored here, or the other
+/// way round.
+pub(crate) const ABOVE_SPELLINGS: [&str; 2] = ["Above", "above"];
+/// The spellings of the comparator that mean "at or below the threshold" (see
+/// [`ABOVE_SPELLINGS`]).
+pub(crate) const BELOW_SPELLINGS: [&str; 2] = ["Below", "below"];
+
+/// The direction of an alert rule's comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparator {
+    Above,
+    Below,
+}
+
+impl Comparator {
+    /// The comparator a stored or submitted text means; `None` for every other text (matching
+    /// is exact and case sensitive: `ABOVE`, `>` and ` Above` mean nothing).
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        if ABOVE_SPELLINGS.contains(&text) {
+            Some(Self::Above)
+        } else if BELOW_SPELLINGS.contains(&text) {
+            Some(Self::Below)
+        } else {
+            None
+        }
+    }
+
+    /// Every accepted spelling, for error messages.
+    pub(crate) fn spellings() -> String {
+        ABOVE_SPELLINGS
+            .iter()
+            .chain(BELOW_SPELLINGS.iter())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
-    match rule.comparator.as_str() {
-        "Above" | "above" => {
+    match Comparator::parse(rule.comparator.as_str()) {
+        Some(Comparator::Above) => {
             if rule.crit_enabled && avg >= rule.crit_threshold as f64 {
                 Some(Severity::Crit)
             } else if rule.warn_enabled && avg >= rule.warn_threshold as f64 {
@@ -608,7 +650,7 @@ fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
                 None
             }
         }
-        "Below" | "below" => {
+        Some(Comparator::Below) => {
             if rule.crit_enabled && avg <= rule.crit_threshold as f64 {
                 Some(Severity::Crit)
             } else if rule.warn_enabled && avg <= rule.warn_threshold as f64 {
@@ -617,7 +659,7 @@ fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
                 None
             }
         }
-        _ => None,
+        None => None,
     }
 }
 

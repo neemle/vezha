@@ -179,8 +179,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- silently dead or wrong alerts -------------------------------------
     (
-        "create_alert_rule_accepts_any_comparator / create_alert_rule_defaults / create_alert_rule_accepts_a_zero_and_a_negative_cooldown / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
-        "POST alert-rules stores any comparator text, any cooldown (0 and negative are stored; the evaluator uses at least 60 s) and any threshold pair, and omitted thresholds default to 0 with the level still enabled. The evaluator understands exactly `Above` / `above` / `Below` / `below`: every other comparator ('>' - the fixture's own rule uses it - '>=', 'ABOVE') makes a rule that never fires, silently, and a rule with warnEnabled and no threshold means 'Above 0'. Warn / crit ordering is not validated either (crit is checked first, so a reversed pair reports critical early). Proven by the snapshots and the evaluator test (VEZHA-107)",
+        "create_alert_rule_defaults / create_alert_rule_unknown_comparator_is_rejected / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
+        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and auto-resolve still uses the raw value: VEZHA-113); (3) warn / crit ordering is not validated (crit is checked first, so a reversed pair reports critical early: VEZHA-115). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
     ),
     (
         "create_alert_rule_accepts_a_group_of_another_cluster / create_alert_rule_accepts_a_group_that_does_not_exist / update_alert_rule_moves_it_into_a_group_it_may_not_see / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_accepts_a_target_user_outside_the_cluster",
@@ -630,7 +630,7 @@ const DIFF_REPORT: &str =
 const DIFF_CHUNK: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk";
 
 const RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","dimensionFilterJson":"{\"core\":\"all\"}","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":true,"critThreshold":90,"cooldownSeconds":600,"channelsJson":"[\"email\"]"}"#;
-const MINIMAL_RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"critEnabled":false}"#;
+const MINIMAL_RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"warnThreshold":0,"critEnabled":false}"#;
 const UPDATE_RULE_BODY: &str =
     r#"{"warnThreshold":65,"critEnabled":false,"cooldownSeconds":900,"comparator":"Below"}"#;
 const GROUP_BODY: &str = r#"{"clusterId":"{cluster_id}","name":"disk and load","cooldownSeconds":120,"channelsJson":"[\"email\"]"}"#;
@@ -957,15 +957,42 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .json(RULE_BODY)
             .own_db(),
-        case("create_alert_rule_accepts_any_comparator", "POST", RULES)
+        // VEZHA-107: the comparator, the cooldown and an enabled level's threshold are validated
+        case("create_alert_rule_unknown_comparator_is_rejected", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":">=","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#)
             .own_db()
             .probe(P_RULES_A.0, P_RULES_A.1),
-        case("create_alert_rule_accepts_a_zero_and_a_negative_cooldown", "POST", RULES)
+        case("create_alert_rule_zero_cooldown_is_rejected", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"cooldownSeconds":0}"#)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_negative_cooldown_is_rejected", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"cooldownSeconds":-5}"#)
-            .own_db(),
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_cooldown_over_a_day_is_rejected", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"cooldownSeconds":86401}"#)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_enabled_warning_without_a_threshold_is_rejected", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"critEnabled":false}"#)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_enabled_critical_without_a_threshold_is_rejected", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":false,"critEnabled":true}"#)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_accepts_the_bounds_of_the_cooldown_and_a_zero_threshold", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"below","warnEnabled":true,"warnThreshold":0,"critEnabled":true,"critThreshold":-5,"cooldownSeconds":86400}"#)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
         case("create_alert_rule_accepts_a_group_of_another_cluster", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"groupId":"{foreign_group_id}"}"#)
@@ -990,11 +1017,11 @@ fn rule_cases() -> Vec<Case> {
             )]),
         case("create_alert_rule_invalid_target_user_id", "POST", RULES)
             .bearer_of(Owner)
-            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"critEnabled":false,"targetUserId":"nobody"}"#)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"targetUserId":"nobody"}"#)
             .own_db(),
         case("create_alert_rule_invalid_group_id", "POST", RULES)
             .bearer_of(Owner)
-            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"critEnabled":false,"groupId":"nope"}"#)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"groupId":"nope"}"#)
             .own_db(),
         case("create_alert_rule_missing_fields_is_rejected_by_the_extractor", "POST", RULES)
             .bearer_of(Owner)
@@ -1053,6 +1080,36 @@ fn rule_cases() -> Vec<Case> {
         case("update_alert_rule_invalid_group_id", "PUT", RULE)
             .bearer_of(Owner)
             .json(r#"{"groupId":"nope"}"#)
+            .own_db(),
+        // VEZHA-107: the same checks as the create route, on the request merged with the rule
+        case("update_alert_rule_unknown_comparator_is_rejected", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(r#"{"metricKey":"mem.used_pct","comparator":">"}"#)
+            .own_db()
+            .probes(&[P_RULES]),
+        case("update_alert_rule_zero_cooldown_is_rejected", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(r#"{"cooldownSeconds":0}"#)
+            .own_db()
+            .probes(&[P_RULES]),
+        case("update_alert_rule_cooldown_over_a_day_is_rejected", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(r#"{"cooldownSeconds":86401}"#)
+            .own_db()
+            .probes(&[P_RULES]),
+        case("update_alert_rule_enabling_a_level_without_a_threshold_is_rejected", "PUT",
+            "/api/clusters/{cluster_id}/alert-rules/{manager_rule_id}")
+            .bearer_of(Manager)
+            .json(r#"{"critEnabled":true}"#)
+            .own_db(),
+        case("update_alert_rule_enabling_a_level_with_a_zero_threshold_is_accepted", "PUT",
+            "/api/clusters/{cluster_id}/alert-rules/{manager_rule_id}")
+            .bearer_of(Manager)
+            .json(r#"{"critEnabled":true,"critThreshold":0}"#)
+            .own_db(),
+        case("update_alert_rule_repeating_enabled_on_an_enabled_level_is_accepted", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(r#"{"warnEnabled":true,"critEnabled":true}"#)
             .own_db(),
         // ---- DELETE cluster alert-rules/{id} --------------------------------
         case("delete_alert_rule_ok", "DELETE", RULE)
