@@ -734,6 +734,82 @@ How the runner behaves (details in the `characterization.rs` header):
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
 
+### The metrics vacuum: one at a time, bounded, not back to back (VEZHA-83)
+
+What `VACUUM FULL metric_samples` does: it REWRITES the table into new files and takes an ACCESS
+EXCLUSIVE lock on it for as long as that takes, so the agents' ingest writes and every chart read
+wait. On a TimescaleDB hypertable it works chunk by chunk (not observable on the plain-Postgres
+stand-in, VEZHA-31). The route used to spawn one per call on the shared metrics connection and
+drop the result; since VEZHA-83 (`vacuum_gate.rs`, the tests in `vacuum_gate_tests.rs` and
+`vacuum_route_tests.rs`):
+
+- **First call**: 202, no body, as before; the run happens in a spawned task. Authorisation is
+  unchanged (401 without a bearer, `0x00080038` 403 for a non-admin, the 500 `0x00080029` without
+  a metrics database); the gate is looked at only after those.
+- **Second answer, while a run is in flight**: `409` with `0x0008003C` ("a metrics vacuum is
+  already running"); nothing is spawned. The claim is an RAII permit owned by the task: success,
+  failure, timeout, a panic and an abort all give it back.
+- **Third answer, right after a run**: `429` with `0x0008003D` ("a metrics vacuum ran recently"),
+  until `VACUUM_MIN_INTERVAL` (30 minutes) has passed on the gate's clock, counted from the END of
+  the previous run, whatever its outcome (a failed or timed-out run starts the interval too). The
+  429 carries no `Retry-After` (only the 503 of the outage contract has one).
+- **Bound**: the statement runs with `statement_timeout = VACUUM_RUN_LIMIT` (10 minutes) and
+  `lock_timeout = VACUUM_LOCK_WAIT_LIMIT` (30 seconds: an ACCESS EXCLUSIVE request that queues
+  behind a long reader would otherwise stall every later reader and ingest write for the whole run
+  limit); the task as a whole is dropped after `VACUUM_RUN_LIMIT + VACUUM_GRACE` (20 s) as the
+  backstop for a connection that stops answering. A database cancel is a "timed out" outcome, a
+  lock timeout or any other error a "failed" one.
+- **Connection**: the pool of the metrics database is ONE shared connection, and a server runs one
+  statement at a time per connection, so a long `VACUUM FULL` on it would queue every other metrics
+  statement (charts, scrapes, the health of the dashboard) behind it for its whole duration. The run
+  therefore opens a connection of its own (10 s connect bound), runs the statement outside any
+  transaction (`VACUUM` cannot run inside one) and closes it; it costs one extra connection for
+  the duration of a run, at most one at a time. `vacuum_route_tests` shows the shared connection
+  answering `SELECT 1` while a run waits on a lock.
+- **Outcome**: logged (info with `elapsed_ms` on success; warn with the cause on failure or
+  timeout; error when the task ended without an outcome) and counted (`VacuumGate::counts`:
+  started, completed, failed, timed out, aborted, refused while running, refused too soon; the
+  running values are in every log line). The counters are not in the `/metrics` scrape (that
+  would change the recorded snapshot of that route); exposing them is an owner decision.
+- The state is process memory: two backend replicas could run two vacuums at once.
+- **The run's connection is the pool's connection string, the pool's way**: the same
+  `connect_postgres_within` (same `NoTls`, same normalisation, so the same `sslmode` behaviour) with
+  the pool's own `conn_str`, so whatever reaches the pool reaches the run. A connect failure is
+  logged with the driver's text (`failed to connect to metrics-vacuum database: ...`), which carries
+  neither the connection string nor the password (tested for refused, unresolvable and both
+  spellings of the string); the connection string is not logged anywhere on this path. The session
+  settings are `SET` on that connection only (before the statement, outside a transaction); a test
+  shows the shared pool's `statement_timeout` / `lock_timeout` unchanged during and after a run and
+  the run's backend closed when it ends.
+- **A cooling metrics pool (VEZHA-214) does not change the answer**: the route never asks the pool,
+  so with the pool in its hold-off the answer is still the 202 it always was; the run makes ONE
+  connect attempt of its own (10 s bound), logs its failure, and starts the interval like any other
+  ended run, so a loop of calls during an outage costs one attempt per 30 minutes, not one per call.
+  Without a metrics database the route is still the 500 `0x00080029` and the gate is not touched.
+
+Owner notes (not implemented here): a run that ends by a failure holds the retry back for the whole
+interval (30 minutes), including a failure that held no lock at all (the connect failed during an
+outage): the interval protects the table from back-to-back
+exclusive-lock waits, and a failed run may have queued such a request for up to the 30 s lock wait,
+so it is counted the same as a completed run; the price is that an administrator must wait out the
+interval after a transient connect failure (restart of the backend clears it). Whether a failure
+before the statement started should be exempt is the owner's decision; the tech lead review left it
+as it is, because the same interval is what keeps a loop of calls during an outage (the cooling
+pool above) to one connect attempt per interval, and exempting a connect failure would trade that
+for an attempt per call (and change what the cooling-pool test pins). The tokio backstop drops the
+client, but the driver keeps the socket until the statement in flight is answered and the server
+does not look at a closed client while a statement runs: only `statement_timeout` cancels the
+statement on the server (the backstop frees the permit, not the database), and a
+cancel from outside (`pg_cancel_backend`, SQLSTATE 57014) is counted as a timeout too.
+
+Owner note (not implemented here): the real fix is a maintenance strategy that does not lock the
+table: a plain `VACUUM` (no rewrite, no exclusive lock), `pg_repack`, or the TimescaleDB compression
+policy that the retention work (BUG-004, BUG-005) already relies on. Which one, and whether this
+endpoint should remain, is the owner's decision. The numbers above are constants in
+`vacuum_gate.rs` and may be changed there. `POST servers/{id}/clear-metrics` still starts a plain
+`VACUUM metric_samples` on the shared connection, ungated (a plain `VACUUM` takes no exclusive lock,
+but it does occupy the shared connection while it runs).
+
 ### Suite 4: alerts, incidents, notifications, integrity, forensic (VEZHA-47)
 
 `src/http_characterization_alerts_tests.rs`, snapshots under `snapshots/alerts/`
@@ -926,7 +1002,7 @@ an agent that is really connected to the hub.
   path); the `?token=` query on every stream; the dashboard cadence and its counts;
   SSE: first event after 1 s, a new sample 1 s later, the on-demand collector
   config updates the hub pushes (and the 5 s debounce), the historical stream's
-  chunks / done / end, the swallowed chunk error and the 15 s keep-alive; the hub
+  chunks / done / end, the error event of a failed chunk (VEZHA-150) and the 15 s keep-alive; the hub
   path of the forensic / integrity proxies with a live agent and the 30 s command
   timeout (504 0x000D0013); the tunnels to an agent on ANOTHER node over NATS.
 - **Added in the QA round:** two streams for one server (the old one ending
@@ -973,6 +1049,61 @@ an agent that is really connected to the hub.
   union of the aggregate with the raw table, refresh lag, compression) is not exercised (VEZHA-31).
   The raw-sample min/max routes (`metrics-range`, the admin disk usage) only report instants and
   feed no bucket query; `metrics-range` is not called by the frontend.
+- **Historical stream: a failed chunk ends the stream (VEZHA-150).** Found by VEZHA-48: a chunk whose
+  query failed was logged and sent as an EMPTY chunk (`metrics: []`), the next chunks and `done` followed,
+  and the history view drew a silent gap. Now a chunk that cannot be read (its query fails, or the metrics
+  pool has no connection: a database outage) ENDS the stream with an SSE event NAMED `error`, data
+  `{"error": "failed to read historical metrics", "code": "0x000E0005"}` (the fixed text and the body of an
+  API error: no database text, no SQL; 0x000E0005 is the next free code of the 0x000E family, none of the
+  `vezha*` branches uses it), and nothing follows it: no later chunk and no `done`, the same shape as a
+  stream the session watchdog cut. The cause is logged at error level through `error_chain` (severity,
+  message, SQLSTATE; never the query's parameters or the DETAIL). The event is NAMED because a browser's
+  EventSource delivers a named `error` event to `onerror`, the handler the history view already has for a
+  stream that ends without `done` (it keeps the partial chart and shows the "incomplete" notice, or
+  "Failed to load historical metrics." when nothing was drawn); an unnamed event would reach `onmessage`
+  and be read as a chunk. So no frontend change was needed. **`done.chunk` decision: kept** at
+  `chunk` = `totalChunks` (4 of 4). Evidence: `historical-view.component.ts` reads `chunk` of data
+  events only (progress = `(chunk + 1) / totalChunks`) and ends on `done` without reading `chunk` (it sets
+  the progress to 100), so no client treats it as the index of the last chunk or relies on it being
+  `totalChunks`; a history with no data is `chunk` 0 of 0, which "the last index" (total - 1) cannot
+  express; and the success path of the VEZHA-154 stream stays byte for byte what it was (the
+  `historical_stream_owner_four_hourly_chunks_then_done` snapshot is unchanged). The swagger spec has no
+  entry for the stream route, so it did not change. Snapshots: none re-recorded (the swallowed error was
+  pinned by a test, not by a snapshot; the empty chunks 3 and 4 of the healthy snapshot are real empty
+  hours). Tests: `sse_historical_stream_ends_with_an_error_event_when_{the_first,a_middle,the_last}_chunk_fails`
+  (a view over `metric_samples_1m` raises a planted error at the chunk query number N; also pins the
+  chunks before it, nothing after it, the log), `..._with_a_vanished_aggregate_is_one_error_event` (the
+  old swallow test, now with a real undefined-table error), `..._ends_with_the_error_event_when_the_metrics_database_goes_away`
+  (the database stops accepting connections and its sessions are terminated while a chunk query is held:
+  the same event, no hang), `..._when_healthy_is_unnamed_data_events_then_done_with_no_error`; the 2400-chunk
+  cap stays pinned by `..._of_a_very_old_sparse_history_is_bounded`. The `pool.get()` branch (the pool
+  has no connection BETWEEN two chunks) shares the one error arm with the failed query; the dev round
+  left it untested and the TL review pinned it (see the TL round below).
+  **QA round (VEZHA-150).** (1) The wire: `..._wire_bytes_of_a_failed_chunk_end_with_exactly_one_error_event`
+  reads the BODY as bytes (not as parsed events) for a failure at the first, second and third of three
+  chunks: the bytes of the healthy chunks before it, then exactly `event: error\ndata: {...}\n\n`, no `id:`,
+  no `retry:` (a `retry:` would change the browser's reconnect delay), nothing after it; and
+  `..._wire_bytes_of_a_healthy_history_are_unchanged` pins the body of a healthy stream (no history, one
+  chunk, three chunks with an empty one, 26 chunks) byte for byte: it was first run against the integration
+  tip WITHOUT this ticket's change and passed there with the same expected text, so the healthy stream is
+  byte-identical to before. Planted: a `retry:` on the error event and a `done` after it each fail the
+  failed-chunk test (the second also the dev test of the last chunk). (2) The browser, checked in a real
+  browser (the Browser pane, a stub server writing the same bytes): an `event: error` block reaches
+  `EventSource.onerror` as a `MessageEvent` carrying the data, with the source still open (readyState 1), so
+  the history view's `onerror` (which calls `close()`) stops it and the server saw ONE request in 7 s; a stream
+  that merely ends WITHOUT closing the source is reconnected by the browser (3 requests in 7 s), which is why
+  the component's `close()` in `onerror` and on `done` matters: both exist, so a failed history is neither
+  replayed nor looped (no frontend change, no frontend test run).
+  **TL round (VEZHA-150).** The `pool.get()` failure between two chunks is pinned by
+  `sse_historical_stream_ends_with_the_error_event_when_the_pool_fails_between_chunks`: the gap itself
+  cannot be held, but the state that decides it can be made before it. With chunk query 3 of a long history
+  held at the gate, the test condemns the pool's one connection (`PgPool::mark_stalled`, what a caller that
+  gave up on a silent database does) and makes the metrics database refuse new connections
+  (`ALLOW_CONNECTIONS false`, no `pg_terminate_backend`, so the held query is not cut); the held query
+  finishes on its old connection and chunk 3 is delivered, the `get()` of chunk 4 must reconnect and cannot
+  (the pool answers 503 0x00090001 to it), and the stream ends with the same ONE error event, no fourth chunk
+  and no `done`; the log has the pool's line (`historical stream chunk: no metrics connection`), not the
+  query failure line, and no server id.
 - **Container logs (VEZHA-141).** `GET .../docker/containers/{id}/logs` needs the Admin or
   Owner role (`verify_server_container_logs_access`, 403 `0x000B000C`; the ladder of the terminal,
   VNC and docker exec gate `0x000B0009`, with its own text because that one names remote-control

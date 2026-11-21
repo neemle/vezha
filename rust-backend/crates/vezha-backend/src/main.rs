@@ -156,6 +156,11 @@ mod telemetry_redaction_tests;
 mod terminal_audit_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
+mod vacuum_gate;
+#[cfg(test)]
+mod vacuum_gate_tests;
+#[cfg(test)]
+mod vacuum_route_tests;
 mod verification_mail_guard;
 #[cfg(test)]
 mod verification_mail_guard_tests;
@@ -832,6 +837,9 @@ struct AppState {
     /// The platform-wide bounds on verification mail: per source, per recipient domain and a
     /// global daily ceiling (VEZHA-235).
     verification_mail: Arc<verification_mail_guard::VerificationMailGuard>,
+    /// Single flight, run bound and minimum interval of `POST /api/platform-admin/vacuum-metrics`
+    /// (VEZHA-83, see `vacuum_gate`). One per process.
+    metrics_vacuum: Arc<vacuum_gate::VacuumGate>,
 }
 
 #[derive(Clone)]
@@ -4333,6 +4341,7 @@ async fn build_app_state_from(
         verification_mail: Arc::new(verification_mail_guard::VerificationMailGuard::new(
             verification_mail_limits,
         )),
+        metrics_vacuum: vacuum_gate::VacuumGate::production(),
     }))
 }
 
@@ -11705,15 +11714,81 @@ async fn admin_vacuum_metrics(
         .metrics_db
         .as_ref()
         .ok_or_else(|| ApiError::internal(0x00080029, "metrics DB not available"))?;
-    let pool_clone = met_pool.clone();
-    tokio::spawn(async move {
-        if let Ok(client) = pool_clone.get().await {
-            let _ = client.execute("VACUUM FULL metric_samples", &[]).await;
-            info!("VACUUM FULL metric_samples completed");
-        }
-    });
+    // One run at a time, bounded, not back to back (VEZHA-83): a refused call spawns nothing. The
+    // run owns the gate's permit, ends in a logged and counted outcome and gives the gate back on
+    // every way out; the 202 below is the answer of the call that started it.
+    let conn_str = met_pool.conn_str.clone();
+    state
+        .metrics_vacuum
+        .spawn(move |limits| vacuum_full_metric_samples(conn_str, limits))
+        .map_err(|refusal| match refusal {
+            vacuum_gate::Refusal::AlreadyRunning => {
+                ApiError::conflict(0x0008003C, "a metrics vacuum is already running")
+            }
+            vacuum_gate::Refusal::TooSoon => {
+                ApiError::too_many_requests(0x0008003D, "a metrics vacuum ran recently")
+            }
+        })?;
 
     Ok(StatusCode::ACCEPTED)
+}
+
+/// `VACUUM FULL metric_samples` on a connection of its own (VEZHA-83). The pool of the metrics
+/// database is ONE shared connection and a server runs one statement at a time per connection, so
+/// on it a long `VACUUM FULL` would queue every other metrics statement behind it; here it is a
+/// new connection (bounded connect), outside any transaction (`VACUUM` cannot run inside one),
+/// that is closed when the run ends, however it ends (dropping the client closes it). The
+/// database enforces the bounds itself (`statement_timeout`, `lock_timeout`); the gate's tokio
+/// timeout around this future is the backstop. The errors carry the database's text, never a
+/// parameter (the statement has none).
+async fn vacuum_full_metric_samples(
+    conn_str: String,
+    limits: vacuum_gate::VacuumLimits,
+) -> Result<(), vacuum_gate::RunError> {
+    use vacuum_gate::RunError;
+
+    const CONNECT_LIMIT: StdDuration = StdDuration::from_secs(10);
+    let client = connect_postgres_within(&conn_str, "metrics-vacuum", CONNECT_LIMIT)
+        .await
+        .map_err(|e| RunError::Failed(format!("{e:#}")))?;
+    // a timeout of 0 means "none" to the server: never send one
+    let ms = |d: StdDuration| d.as_millis().max(1);
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}; SET lock_timeout = {}",
+            ms(limits.run_limit),
+            ms(limits.lock_wait_limit)
+        ))
+        .await
+        .map_err(|e| {
+            RunError::Failed(format!(
+                "could not set the run bounds: {}",
+                vacuum_error_text(&e)
+            ))
+        })?;
+    match client.execute("VACUUM FULL metric_samples", &[]).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => Err(RunError::TimedOut),
+        Err(e) => Err(RunError::Failed(vacuum_error_text(&e))),
+    }
+}
+
+/// What the database said, for the log: severity, message and SQLSTATE of its error (the driver's
+/// own `Display` of a database error is just "db error"). Never the error's detail or hint, which
+/// may quote data; the statement has no parameters in any case.
+fn vacuum_error_text(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => format!(
+            "{}: {} (SQLSTATE {})",
+            db.severity(),
+            db.message(),
+            db.code().code()
+        ),
+        None => match std::error::Error::source(e) {
+            Some(source) => format!("{e}: {source}"),
+            None => e.to_string(),
+        },
+    }
 }
 
 /// Query parameters for the Prometheus scrape endpoint.
@@ -13925,6 +14000,27 @@ fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Time
     chunks
 }
 
+/// Code of the error event that ends the historical stream when a chunk cannot be read
+/// (VEZHA-150; the next free code of the 0x000E family after `0x000E0004`).
+const ERR_HISTORY_STREAM_CHUNK: u64 = 0x000E0005;
+
+/// The text of that event: fixed, never the database's own text and never SQL.
+const HISTORY_STREAM_CHUNK_ERROR: &str = "failed to read historical metrics";
+
+/// The event that ends a historical stream whose chunk failed (VEZHA-150): an SSE event NAMED
+/// `error` whose data has the body of an [`ApiError`] (`{"error": text, "code": "0x000E0005"}`).
+/// The name is what the browser's `EventSource` routes to its `onerror` handler (an unnamed
+/// event would reach `onmessage` and be read as a chunk), the handler the history view already
+/// has for a stream that ends without `done`: it keeps the partial chart and says it is not the
+/// whole history, or says the load failed when nothing was drawn.
+fn history_stream_error_event() -> SseEvent {
+    let body = serde_json::json!({
+        "error": HISTORY_STREAM_CHUNK_ERROR,
+        "code": format!("0x{:08X}", ERR_HISTORY_STREAM_CHUNK),
+    });
+    SseEvent::default().event("error").data(body.to_string())
+}
+
 async fn stream_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14009,7 +14105,12 @@ async fn stream_historical_metrics(
             if idx > chunks.len() {
                 return None;
             }
-            // After processing all chunks, send the final done event
+            // After processing all chunks, send the final done event. Its `chunk` is `idx ==
+            // totalChunks`, the index one past the last data chunk, and it is kept as it is
+            // (VEZHA-150): the history view reads `chunk` of data events only (progress =
+            // (chunk + 1) / totalChunks) and ends on `done` without reading it, and a stream
+            // with no data has `chunk` 0 of 0, which a "last index" could not express. A stream
+            // that failed has no `done` at all: it ends with the error event.
             if idx == chunks.len() {
                 let chunk = HistoricalMetricsStreamChunk {
                     chunk: idx,
@@ -14033,7 +14134,16 @@ async fn stream_historical_metrics(
             // the RwLockReadGuard is released before we move pool.
             let metrics: Vec<MetricBucket> = {
                 let query_result = async {
-                    let met_client = pool.get().await.map_err(|_| ())?;
+                    let met_client = pool.get().await.map_err(|e| {
+                        // the pool's own answer: a fixed text and code, no SQL, no parameter
+                        error!(
+                            chunk = idx,
+                            total_chunks = total,
+                            code = %format!("0x{:08X}", e.code),
+                            "historical stream chunk: no metrics connection: {}",
+                            e.message
+                        );
+                    })?;
                     met_client
                         .query(
                             "SELECT \
@@ -14054,7 +14164,14 @@ async fn stream_historical_metrics(
                         )
                         .await
                         .map_err(|e| {
-                            error!(%e, "historical stream chunk query failed");
+                            // the cause WITHOUT the parameters (VEZHA-182, VEZHA-239: never the
+                            // Debug form, it carries the DETAIL); the client gets the fixed event
+                            error!(
+                                chunk = idx,
+                                total_chunks = total,
+                                error = %error_chain(&e),
+                                "historical stream chunk query failed"
+                            );
                         })
                 }
                 .await;
@@ -14069,7 +14186,18 @@ async fn stream_historical_metrics(
                             max: row.get("max_val"),
                         })
                         .collect(),
-                    Err(()) => vec![],
+                    // VEZHA-150: a chunk that cannot be read ENDS the stream with an error event.
+                    // Before, it was sent as an empty chunk and the stream went on to `done`: a
+                    // client drew a silent gap and could not tell it from an hour with no data.
+                    // The index after the `done` slot is past the end of the stream (`idx >
+                    // chunks.len()` above returns `None`), so nothing follows the error: no
+                    // more chunks and no `done`, as for a stream the watchdog cut.
+                    Err(()) => {
+                        return Some((
+                            Ok(history_stream_error_event()),
+                            (chunks.len() + 1, chunks, pool, sid, interval, total),
+                        ));
+                    }
                 }
             };
 
