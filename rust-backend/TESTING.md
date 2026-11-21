@@ -673,7 +673,27 @@ How the runner behaves (details in the `characterization.rs` header):
   which records its 401 / 403, its snapshots and the `?token=` query over a real
   loopback socket. The suite's questionable behaviour (a licence duration that panics the
   handler, Keycloak calls after the database write, no audit rows, ...) is
-  `PINNED_QUESTIONABLE`.
+  `PINNED_QUESTIONABLE`. A block of an already blocked customer keeps the time of
+  the first block (VEZHA-89: the block statement is `SET blocked_at =
+  COALESCE(blocked_at, NOW())`, one statement, so two concurrent blocks cannot
+  disagree; the case `block_customer_keeps_blocked_at_of_a_blocked_customer`
+  pins that the fixture user's 2025-01-01 survives, 1 -> 1, with the same 204 and
+  the same Keycloak calls as a first block). Dedicated database tests in
+  `http_characterization_admin_tests.rs` prove the rest: the same 204, no audit
+  row and the original `blockedAt` in the customer list after two blocks; a block of a
+  never-blocked customer sets now, an unblock clears the column and the next block
+  sets a new time; four concurrent blocks leave one time; a block held at the row
+  lock keeps the time another session committed while it waited (the race without
+  luck: a block that read first and wrote after, or wrote unconditionally, fails it);
+  and the owner gate of VEZHA-163 still refuses an owner blocked twice. QA added: a
+  repeated block meets a failing Keycloak (token 500 / 401, user call 500 / 404) with the
+  same answer, headers and calls as a first block and keeps the first time; a block of a
+  deleted customer is the 404 with no Keycloak call and leaves its `blocked_at` alone;
+  a block that waited at the row lock for a rival that deleted the customer answers 404
+  (no Keycloak call), one that waited for an unblock sets a NEW time, and an unblock that
+  waited for a block clears it; blocks racing unblocks leave the row blocked with a recent
+  time or clear, never half; and a plain-tier test reads the SQL text of the block and
+  unblock handlers (conditional, `deleted_at IS NULL`, written before Keycloak is asked).
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
