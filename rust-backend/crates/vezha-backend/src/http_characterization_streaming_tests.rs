@@ -9614,6 +9614,120 @@ async fn a_manager_cannot_update_or_delete_a_watch_or_reset_a_baseline_but_keeps
     }
 }
 
+/// The Total gate of the forensics and integrity routes through HTTP (VEZHA-162): the licence is
+/// judged by the loader and resolver the agent handshake uses, so the answer flips in both
+/// directions against what the gate's own copy of the rules said before. A PAUSED Total, and a
+/// Total that activates in the future, no longer open the routes (200 became 403); an old Total
+/// beside a newer 360 does (403 became 200: the newest row no longer wins whatever its level); a
+/// 360 alone still does not. A refused call reaches no agent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_total_gate_of_the_forensics_routes_follows_the_licence_the_handshake_resolves() {
+    async fn gate(built: &Built, label: &str, passes: bool) {
+        let agent = built.agent.as_ref().unwrap();
+        for (method, path, body) in [
+            (
+                INTEGRITY_WRITES[2].method,
+                INTEGRITY_WRITES[2].path,
+                INTEGRITY_WRITES[2].body,
+            ),
+            ("GET", INTEGRITY_READS[0].path, None),
+        ] {
+            let mark = agent.mark();
+            let response = call(built, Some(Who::Owner), method, path, body).await;
+            let sent = sent_since(agent, mark);
+            if passes {
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{label}: {method} {path}: {}",
+                    response.text()
+                );
+                assert_eq!(sent.len(), 1, "{label}: {method} {path}: {sent:?}");
+            } else {
+                assert_eq!(
+                    (response.status, code_of(&response).as_deref()),
+                    (StatusCode::FORBIDDEN, Some("0x000D0032")),
+                    "{label}: {method} {path}: {}",
+                    response.text()
+                );
+                assert!(sent.is_empty(), "{label}: {method} {path}: {sent:?}");
+            }
+        }
+    }
+
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let server = fixture.id("server_id");
+    let total = fixture.id("license_id");
+    let spare_360 = fixture.id("spare_license_id");
+    let assignment = fixture.id("assignment_id");
+
+    gate(&built, "a valid Total", true).await;
+
+    // 200 -> 403: a Total an admin paused
+    run_sql(
+        &built,
+        "pause",
+        &format!("UPDATE licenses SET paused_at = NOW() WHERE id = '{total}'"),
+    )
+    .await;
+    gate(&built, "a paused Total", false).await;
+    run_sql(
+        &built,
+        "unpause",
+        &format!("UPDATE licenses SET paused_at = NULL WHERE id = '{total}'"),
+    )
+    .await;
+    gate(&built, "the Total unpaused", true).await;
+
+    // 200 -> 403: a Total whose assignment activates in the future
+    run_sql(
+        &built,
+        "activates later",
+        &format!(
+            "UPDATE server_license_assignments SET activates_at = CURRENT_DATE + 5 \
+             WHERE id = '{assignment}'"
+        ),
+    )
+    .await;
+    gate(&built, "a Total that activates in 5 days", false).await;
+    run_sql(
+        &built,
+        "activates again",
+        &format!(
+            "UPDATE server_license_assignments SET activates_at = DATE '2020-01-01' \
+             WHERE id = '{assignment}'"
+        ),
+    )
+    .await;
+    gate(&built, "the Total active again", true).await;
+
+    // 403 -> 200: the old Total beside a NEWER 360 (the newest row won before: 360)
+    run_sql(
+        &built,
+        "newer 360",
+        &format!(
+            "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+             VALUES (gen_random_uuid(), '{server}', '{spare_360}', DATE '2021-01-01')"
+        ),
+    )
+    .await;
+    gate(&built, "an old Total and a newer 360", true).await;
+
+    // and a 360 alone is still not Total
+    run_sql(
+        &built,
+        "total deactivated",
+        &format!(
+            "UPDATE server_license_assignments SET deactivated_at = NOW() \
+             WHERE id = '{assignment}'"
+        ),
+    )
+    .await;
+    gate(&built, "a 360 alone", false).await;
+}
+
 /// One READ route of the directory-integrity and web-forensic features (VEZHA-216) with the
 /// command and parameters the agent must receive. Every one needs the Manager role or higher.
 struct IntegrityRead {
@@ -11976,6 +12090,10 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
     // first observation did not agree yet (VEZHA-228: evidence that the end of a round is a
     // moment that comes, not a state that is there at once)
     let (mut slowest_settle, mut late_rounds) = (Duration::ZERO, 0usize);
+    // VEZHA-247: every late arrival of every round: what arrived after the first observation of
+    // the end of its round (the kind, and the time since the cleanup of the old stream was
+    // observed). The distribution is printed at the end.
+    let mut late_arrivals: Vec<(&'static str, Duration)> = Vec::new();
     for round in 0..rounds {
         let cleanups = hub.stream_cleanups();
         let reconnect_at = 1 + next(4) as usize;
@@ -12041,7 +12159,16 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         let observing_since = Instant::now();
         let observe_until = observing_since + Duration::from_secs(30);
         let mut first_observation_agreed = true;
-        let (open_now, started_new, tunnels) = loop {
+        // VEZHA-247: what is late is named: a tunnel by its session id and generation, a socket by
+        // its index in the round, each with the time since the old stream's cleanup was observed
+        // (the observation that first saw it, so the time is an upper bound by one observation)
+        let mut observation = 0usize;
+        let mut hub_first: std::collections::HashMap<String, Duration> =
+            std::collections::HashMap::new();
+        let mut started_first: std::collections::HashMap<String, Duration> =
+            std::collections::HashMap::new();
+        let mut gone_at: Vec<Option<Duration>> = vec![None; sockets.len()];
+        let (open_now, started_new, tunnels, diagnostic) = loop {
             let checks = sockets
                 .iter_mut()
                 .zip(gone.iter_mut())
@@ -12051,22 +12178,59 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
                     }
                 });
             futures_util::future::join_all(checks).await;
+            let seen_at = observing_since.elapsed();
+            for (index, (gone, at)) in gone.iter().zip(gone_at.iter_mut()).enumerate() {
+                if *gone && at.is_none() {
+                    *at = Some(seen_at);
+                    if observation > 0 {
+                        eprintln!(
+                            "VEZHA-247 late: round {round} socket #{index} closed +{seen_at:?}"
+                        );
+                        late_arrivals.push(("socket closed", seen_at));
+                    }
+                }
+            }
             let open_now = gone.iter().filter(|gone| !**gone).count();
-            // the terminals whose shell the NEW stream was told to start
-            let started_new = new_agent
+            // the terminals whose shell the NEW stream was told to start (by session id)
+            let started_sessions: Vec<String> = new_agent
                 .received_since(0)
                 .into_iter()
-                .filter(|r| {
-                    matches!(
-                        r,
-                        Received::Command {
-                            command_type: 8,
-                            ..
-                        }
-                    )
+                .filter_map(|r| match r {
+                    Received::Command {
+                        command_type: 8,
+                        params,
+                        ..
+                    } => Some(params.get("session_id").cloned().unwrap_or_default()),
+                    _ => None,
                 })
-                .count();
-            let tunnels = hub.tunnel_count().await;
+                .collect();
+            let started_new = started_sessions.len();
+            let hub_sessions = hub.tunnel_sessions().await;
+            let tunnels = hub_sessions.len();
+            let seen_at = observing_since.elapsed();
+            for session in &started_sessions {
+                if !started_first.contains_key(session) {
+                    started_first.insert(session.clone(), seen_at);
+                    if observation > 0 {
+                        eprintln!(
+                            "VEZHA-247 late: round {round} start of {session} on the new stream +{seen_at:?}"
+                        );
+                        late_arrivals.push(("start command on the new stream", seen_at));
+                    }
+                }
+            }
+            for (session, generation) in &hub_sessions {
+                if !hub_first.contains_key(session) {
+                    hub_first.insert(session.clone(), seen_at);
+                    if observation > 0 {
+                        eprintln!(
+                            "VEZHA-247 late: round {round} tunnel {session} (generation {generation}) in the hub +{seen_at:?}"
+                        );
+                        late_arrivals.push(("tunnel first seen in the hub", seen_at));
+                    }
+                }
+            }
+            observation += 1;
             if tunnels == open_now && open_now == started_new {
                 agreed += 1;
             } else {
@@ -12074,7 +12238,23 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
                 first_observation_agreed = false;
             }
             if agreed >= 2 || Instant::now() >= observe_until {
-                break (open_now, started_new, tunnels);
+                // what the last observation saw, by name, for the messages below
+                let started: std::collections::HashSet<&String> = started_sessions.iter().collect();
+                let held: std::collections::HashSet<&String> =
+                    hub_sessions.iter().map(|(session, _)| session).collect();
+                let diagnostic = format!(
+                    " [{observation} observations over {:?}; hub tunnels never started (session, generation): {:?}; started but not in the hub: {:?}]",
+                    observing_since.elapsed(),
+                    hub_sessions
+                        .iter()
+                        .filter(|(session, _)| !started.contains(session))
+                        .collect::<Vec<_>>(),
+                    started_sessions
+                        .iter()
+                        .filter(|session| !held.contains(session))
+                        .collect::<Vec<_>>(),
+                );
+                break (open_now, started_new, tunnels, diagnostic);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
@@ -12090,11 +12270,11 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         }
         assert_eq!(
             tunnels, open_now,
-            "round {round}: the hub's tunnels and the open sockets differ"
+            "round {round}: the hub's tunnels and the open sockets differ{diagnostic}"
         );
         assert!(
             open_now <= started_new,
-            "round {round}: {} terminal(s) are open that the new stream never started (left dead on the old generation)",
+            "round {round}: {} terminal(s) are open that the new stream never started (left dead on the old generation){diagnostic}",
             open_now - started_new
         );
         // the other half of the guarantee in the header: a terminal whose start command went to
@@ -12103,7 +12283,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         // tunnels of the new generation, or a start command sent twice, passed)
         assert!(
             started_new <= open_now,
-            "round {round}: {} start command(s) of the NEW stream have no open terminal (a terminal closed although the new stream started its shell, or a shell started twice)",
+            "round {round}: {} start command(s) of the NEW stream have no open terminal (a terminal closed although the new stream started its shell, or a shell started twice){diagnostic}",
             started_new - open_now
         );
         assert!(
@@ -12122,6 +12302,24 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         .await;
         old_agent = new_agent;
     }
+    // VEZHA-247: the distribution of the late arrivals (what the fixed 150 ms of VEZHA-199 could
+    // not have seen), in milliseconds since the old stream's cleanup was observed
+    let mut late_ms: Vec<u128> = late_arrivals.iter().map(|(_, at)| at.as_millis()).collect();
+    late_ms.sort_unstable();
+    let percentile = |p: usize| {
+        late_ms
+            .get((late_ms.len().saturating_sub(1) * p) / 100)
+            .copied()
+            .unwrap_or(0)
+    };
+    eprintln!(
+        "VEZHA-247 late arrivals: {} in {rounds} rounds (ms after the old stream's cleanup: p50 {}, p90 {}, p99 {}, max {})",
+        late_ms.len(),
+        percentile(50),
+        percentile(90),
+        percentile(99),
+        late_ms.last().copied().unwrap_or(0)
+    );
     eprintln!(
         "VEZHA-199 QA race: {rounds} rounds, {opened} terminals opened, {still_open} open at the end, \
          {wrongly_closed} closed although the NEW stream started their shell, {dead} open and dead; \

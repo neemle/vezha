@@ -455,10 +455,12 @@ pub async fn run(
 }
 
 /// Inject a synthetic `license.days_until_expiry` metric into telemetry.
-/// Computes days remaining from the server's active license assignment end_date. The days are
-/// counted by the database from its own `CURRENT_DATE`, the date the filter above uses and the
-/// one every licence check uses (VEZHA-180): counting from the application's UTC date was a day
-/// off whenever the database's time zone is not UTC.
+/// Computes the days remaining of the licence the server holds, by the same loader and resolver
+/// as the handshake (VEZHA-162: a paused, not-yet-active, deleted or unknown-level licence is
+/// not counted; the metric counts to the nearest end date). The days are counted from the
+/// database's own `CURRENT_DATE`, the date every licence check uses (VEZHA-180): counting from
+/// the application's UTC date was a day off whenever the database's time zone is not UTC.
+/// -1: no active license.
 ///
 /// Any `license.*` metric already in the message is removed first (VEZHA-172): the hub adds its
 /// own cached `license.days_until_expiry` to each message, so without this a stored sample had
@@ -469,25 +471,9 @@ async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted)
     telemetry
         .metrics
         .retain(|m| !crate::telemetry_ingest::is_reserved_metric_key(&m.metric_key));
-    let row = db
-        .query_opt(
-            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = TRUE \
-             AND l.end_date >= CURRENT_DATE",
-            &[&telemetry.server_id],
-        )
-        .await;
-
-    let days = match row {
-        Ok(Some(r)) => {
-            let days: Option<i32> = r.get("days");
-            days.map_or(-1.0, f64::from) // -1: no active license
-        }
-        _ => -1.0,
+    let days = match crate::grpc_modes::load_licence_of_server(db, telemetry.server_id).await {
+        Ok(held) => held.days_for_metric(),
+        Err(_) => -1.0,
     };
 
     telemetry.metrics.push(MetricPoint {
