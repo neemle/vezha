@@ -15257,9 +15257,18 @@ async fn stream_live_telemetry(
     let incl_ws = query.include_web_stats.unwrap_or(false);
     let incl_sw = query.include_stream_web.unwrap_or(false);
 
-    // Register viewer presence for on-demand features. Stream Web and
-    // classic Web Stats share the same agent-side collector feature flag
-    // ("web_stats") — the agent runs both tailers when it's enabled.
+    // Register viewer presence for the on-demand collectors; the first viewer of a
+    // feature makes the hub push the agent a config that switches it on, and the
+    // last one leaving (the `ViewerGuard` below, dropped with the stream whatever
+    // ends it: client disconnect, watchdog, or a response that is never polled)
+    // switches it off again after a 5 s debounce. Stream Web and classic Web Stats
+    // share the same agent-side collector switch (`CollectionFeature::WebStats`:
+    // the agent runs the access-log tailer and the Stream Web collector behind it),
+    // so `includeWebStats` and `includeStreamWeb` both register ONE "web_stats"
+    // viewer (VEZHA-155; before it the hub did not know that name and ignored it).
+    // The flags only decide whether the collector runs and which section is copied
+    // into the event: who may read the stream is the membership check above, and
+    // that is unchanged.
     let mut features: Vec<&'static str> = Vec::new();
     if incl_proc {
         features.push("processes");

@@ -26,6 +26,10 @@ pub struct ViewerCounts {
     pub processes: AtomicU32,
     pub containers: AtomicU32,
     pub services: AtomicU32,
+    /// Viewers of the web collectors: `includeWebStats` and `includeStreamWeb` of the
+    /// live-telemetry route both register here (VEZHA-155), because the agent runs the
+    /// access-log tailer and the Stream Web collector behind its one `WebStats` switch.
+    pub web_stats: AtomicU32,
 }
 
 impl ViewerCounts {
@@ -34,6 +38,7 @@ impl ViewerCounts {
             processes: AtomicU32::new(0),
             containers: AtomicU32::new(0),
             services: AtomicU32::new(0),
+            web_stats: AtomicU32::new(0),
         }
     }
 }
@@ -733,7 +738,8 @@ impl AgentHub {
             .clone()
     }
 
-    /// Increment viewer count for a feature. Returns the new count.
+    /// Increment viewer count for a feature (`processes`, `containers`, `services` or
+    /// `web_stats`; any other name registers nothing and returns 0). Returns the new count.
     pub async fn increment_viewers(
         self: &Arc<Self>,
         server_id: Uuid,
@@ -744,6 +750,7 @@ impl AgentHub {
             "processes" => &counts.processes,
             "containers" => &counts.containers,
             "services" => &counts.services,
+            "web_stats" => &counts.web_stats,
             _ => return 0,
         };
         let new_val = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -771,6 +778,7 @@ impl AgentHub {
             "processes" => &counts.processes,
             "containers" => &counts.containers,
             "services" => &counts.services,
+            "web_stats" => &counts.web_stats,
             _ => return,
         };
         let prev = counter.fetch_sub(1, Ordering::Relaxed);
@@ -870,6 +878,16 @@ impl AgentHub {
         {
             active.push(grpc::CollectionFeature::Services as i32);
         }
+        // The web collectors (access-log tailer + Stream Web) are a system collector the cluster
+        // policy may list, and also follow the viewers of `includeWebStats` / `includeStreamWeb`
+        // (VEZHA-155): on while a viewer holds them, off after the last one, unless the cluster
+        // runs them anyway (then they are already in the list: never twice).
+        let web_stats = grpc::CollectionFeature::WebStats as i32;
+        let web_viewers = counts.web_stats.load(Ordering::Relaxed) > 0
+            || remote_cfg.active_features.contains(&web_stats);
+        if web_viewers && !active.contains(&web_stats) {
+            active.push(web_stats);
+        }
 
         let local_proc = counts.processes.load(Ordering::Relaxed) > 0;
         let proc_limit = if local_proc {
@@ -897,8 +915,14 @@ impl AgentHub {
             // No direct connection — relay via NATS (business-api mode)
             let nats_guard = self.nats_for_config.read().await;
             if let Some(ref nats) = *nats_guard {
+                // The ingress node ignores the system collectors of this message (it has the
+                // cluster policy itself) and reads only the on-demand ones. This node has no
+                // cluster policy, so its default list always names the web collectors: they
+                // travel in a field of their own, true only while a viewer of THIS node holds
+                // them (VEZHA-155). A node without the field (an older one) reads as no viewer.
                 let payload = serde_json::json!({
                     "active_collectors": active,
+                    "web_stats_viewers": counts.web_stats.load(Ordering::Relaxed) > 0,
                     "process_entry_limit": proc_limit,
                 });
                 let subject = format!("vezha.config.{server_id}");
@@ -3417,12 +3441,21 @@ async fn run_nats_config_sub(
                     // merges it instead of overwriting with zeros.
                     {
                         // Extract on-demand features (Processes=1, Containers=2, Services=3)
-                        let on_demand_features: Vec<i32> = active.iter()
+                        let mut on_demand_features: Vec<i32> = active.iter()
                             .filter(|&&f| f == grpc::CollectionFeature::Processes as i32
                                 || f == grpc::CollectionFeature::Containers as i32
                                 || f == grpc::CollectionFeature::Services as i32)
                             .copied()
                             .collect();
+                        // The web collectors (WebStats=16) are a system collector in the list
+                        // above, so a viewer of them has a field of its own (VEZHA-155).
+                        if payload
+                            .get("web_stats_viewers")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            on_demand_features.push(grpc::CollectionFeature::WebStats as i32);
+                        }
                         let mut remote = hub.remote_on_demand.write().await;
                         remote.insert(server_id, RemoteOnDemand {
                             process_entry_limit: proc_limit,

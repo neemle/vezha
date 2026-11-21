@@ -70,8 +70,11 @@ export class ClusterDetailComponent implements OnInit {
 
   readonly chartGroups = CHART_GROUPS;
 
-  // Monitored metrics (system collectors)
-  readonly ALL_COLLECTORS = ['cpu', 'memory', 'disk_io', 'network', 'filesystem', 'ssl'];
+  // Monitored metrics (system collectors). The ids are the names the backend maps to the
+  // agent's collection features (`web_stats` is feature 16: the access-log tailer and the
+  // Stream Web collector). One list: the default of a cluster that never saved its metrics
+  // (`enabledCollectors` null = everything) is derived from it, so the two cannot drift apart
+  // again (VEZHA-155: `web_stats` was missing, and saving the list switched the web collectors off).
   readonly collectorOptions = [
     { id: 'cpu', label: 'CPU' },
     { id: 'memory', label: 'Memory' },
@@ -79,7 +82,9 @@ export class ClusterDetailComponent implements OnInit {
     { id: 'network', label: 'Network' },
     { id: 'filesystem', label: 'Filesystem' },
     { id: 'ssl', label: 'SSL Certificates' },
+    { id: 'web_stats', label: 'Web Stats' },
   ];
+  readonly ALL_COLLECTORS = this.collectorOptions.map((item) => item.id);
   readonly enabledCollectorSet = signal<Set<string>>(new Set(this.ALL_COLLECTORS));
   readonly savingCollectors = signal(false);
 

@@ -40,7 +40,12 @@ pub struct CollectorManager {
     docker_running: Arc<AtomicBool>,
     container_running: Arc<AtomicBool>,
     service_running: Arc<AtomicBool>,
-    web_stats_running: Arc<AtomicBool>,
+    /// The run flag of the CURRENT run of the web collectors. Every start makes a fresh flag and a
+    /// stop clears the one it ends: a collector thread holds the flag of its own run, so one that
+    /// is still asleep when the next run starts (Stream Web sleeps 60 s between cycles) sees its own
+    /// flag false and exits, instead of seeing the new run's `true` and carrying on beside the
+    /// new thread (VEZHA-155: viewers now start and stop these collectors, so they restart often).
+    web_stats_running: Mutex<Arc<AtomicBool>>,
 }
 
 impl Drop for CollectorManager {
@@ -61,18 +66,25 @@ impl Drop for CollectorManager {
         self.docker_running.store(false, Ordering::Relaxed);
         self.container_running.store(false, Ordering::Relaxed);
         self.service_running.store(false, Ordering::Relaxed);
-        self.web_stats_running.store(false, Ordering::Relaxed);
+        self.web_stats_flag_guard().store(false, Ordering::Relaxed);
     }
 }
 
 impl CollectorManager {
+    /// The run flag of the web collectors (a poisoned lock still holds a usable flag).
+    fn web_stats_flag_guard(&self) -> std::sync::MutexGuard<'_, Arc<AtomicBool>> {
+        self.web_stats_running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn new() -> Self {
         Self {
             process_running: Arc::new(AtomicBool::new(false)),
             docker_running: Arc::new(AtomicBool::new(false)),
             container_running: Arc::new(AtomicBool::new(false)),
             service_running: Arc::new(AtomicBool::new(false)),
-            web_stats_running: Arc::new(AtomicBool::new(false)),
+            web_stats_running: Mutex::new(Arc::new(AtomicBool::new(false))),
         }
     }
 
@@ -132,14 +144,17 @@ impl CollectorManager {
         // to render based on the discovery capability flags the agent
         // emits every telemetry sample.
         let want_web_stats = all || set.contains(&(CollectionFeature::WebStats as i32));
-        if want_web_stats && !self.web_stats_running.load(Ordering::Relaxed) {
+        let mut web_run = self.web_stats_flag_guard();
+        if want_web_stats && !web_run.load(Ordering::Relaxed) {
             tracing::info!("Starting web stats + stream-web collectors");
-            self.web_stats_running.store(true, Ordering::Relaxed);
-            webstats::spawn_web_stats_collector(self.web_stats_running.clone());
-            streamweb::spawn_stream_web_collector(self.web_stats_running.clone());
-        } else if !want_web_stats && self.web_stats_running.load(Ordering::Relaxed) {
+            // a fresh flag for this run: see the field's comment
+            let run = Arc::new(AtomicBool::new(true));
+            *web_run = run.clone();
+            webstats::spawn_web_stats_collector(run.clone());
+            streamweb::spawn_stream_web_collector(run);
+        } else if !want_web_stats && web_run.load(Ordering::Relaxed) {
             tracing::info!("Stopping web stats + stream-web data collectors");
-            self.web_stats_running.store(false, Ordering::Relaxed);
+            web_run.store(false, Ordering::Relaxed);
             if let Ok(mut c) = webstats::WEB_STATS_CACHE.lock() { c.clear(); }
             if let Ok(mut c) = streamweb::STREAM_WEB_SNAPSHOTS.lock() { c.clear(); }
             // `STREAM_WEB_DISCOVERY` is left alone — owned by the always-on
@@ -457,4 +472,64 @@ fn read_web_stats() -> Vec<WebStatsEntry> {
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// VEZHA-155: viewers start and stop the web collectors, so they restart often. A collector
+    /// thread must hold the flag of ITS run: Stream Web sleeps 60 s between cycles, and a thread
+    /// that is still asleep when the next run starts used to wake to the new run's `true` and carry
+    /// on beside the thread of that run (one more duplicate for every restart under a minute).
+    #[test]
+    fn every_run_of_the_web_collectors_has_its_own_flag() {
+        let web = CollectionFeature::WebStats as i32;
+        let cpu = CollectionFeature::Cpu as i32;
+        let manager = CollectorManager::new();
+        assert!(!manager.web_stats_flag_guard().load(Ordering::Relaxed));
+
+        manager.apply_active_collectors(&[cpu, web]);
+        let first = manager.web_stats_flag_guard().clone();
+        assert!(
+            first.load(Ordering::Relaxed),
+            "the collectors did not start"
+        );
+
+        // applying the same list again is not a restart
+        manager.apply_active_collectors(&[cpu, web]);
+        assert!(Arc::ptr_eq(&first, &manager.web_stats_flag_guard()));
+
+        // the last viewer goes: this run's flag is cleared
+        manager.apply_active_collectors(&[cpu]);
+        assert!(
+            !first.load(Ordering::Relaxed),
+            "the collectors did not stop"
+        );
+
+        // a new viewer: a new run with a new flag, and the old run stays stopped
+        manager.apply_active_collectors(&[cpu, web]);
+        let second = manager.web_stats_flag_guard().clone();
+        assert!(second.load(Ordering::Relaxed));
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "the restart reused the flag of the stopped run"
+        );
+        assert!(
+            !first.load(Ordering::Relaxed),
+            "the stopped run was revived by the next one"
+        );
+
+        // dropping the manager stops the run it owns
+        manager.apply_active_collectors(&[cpu]);
+        manager.apply_active_collectors(&[cpu, web]);
+        let third = manager.web_stats_flag_guard().clone();
+        assert!(third.load(Ordering::Relaxed));
+        assert!(!second.load(Ordering::Relaxed));
+        drop(manager);
+        assert!(
+            !third.load(Ordering::Relaxed),
+            "the drop left the collectors running"
+        );
+    }
 }
