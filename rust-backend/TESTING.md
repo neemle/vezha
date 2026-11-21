@@ -2033,10 +2033,19 @@ accident). Now:
   that is down or wedged for long would hold EVERY agent's loop (the client is shared), not one tunnel's. Each
   of those publishes is bounded by `NATS_PUBLISH_BOUND` (2 s, `AgentHub::publish_to_nats_bounded`): the message is
   dropped (counted in `nats_publish_dropped`, one warn with the running total) and the NATS publishes of the loops
-  pause for 4 bounds (dropped and counted, no wait), so a wedged NATS costs a loop one bound in five, not one
-  bound per message. The telemetry is stored whatever NATS does; a frame of a NATS-relayed session that was
-  dropped is lost to that browser (core NATS is at-most-once anyway). Tests: `grpc_modes/tunnel_closed_tests/
-  publish_bound.rs` (the wedged client of the VEZHA-240 QA: four commands of room, the fifth publish waits) and
+  pause (dropped and counted, no wait) for one bound; after the pause ONE publish probes (the others stay skipped
+  while it waits): a probe the server takes ends the pause, one that times out doubles it (1, 2, 4 bounds, then 4),
+  so a wedged NATS costs a loop one bound in five at most, not one bound per message, and a NATS that recovered
+  loses the messages of one pause (a short blip: one bound = 2 s), not of the longest one. (The first QA cut
+  paused for a fixed 4 bounds = 8 s whatever happened; the TL changed it.) The telemetry is stored whatever NATS
+  does; a frame of a NATS-relayed session that was dropped is lost to that browser (core NATS is at-most-once
+  anyway). The telemetry `SET` into Redis, awaited in the same loop right before the NATS publish, has the same
+  bound and pause apart (`REDIS_PUBLISH_BOUND`, `redis_publish_dropped`): the connection manager of the redis
+  crate (0.27) has no response timeout, so a Redis that took the command and never answered would have held the
+  loop for good; a Redis that answers an error is not a wedge (the warn, no pause). Tests:
+  `grpc_modes/tunnel_closed_tests/publish_bound.rs` (the wedged client of the VEZHA-240 QA: four commands of room,
+  the fifth publish waits; paused-clock tests of the pause growth and the probe; a Redis stub that never answers
+  a `SET`, `RedisStub::stall_sets`) and
   `a_wedged_nats_connection_does_not_hold_the_agents_inbound_loop` (database tier, the real ingress). The
   browser-node side (`run_terminal_nats_with_audit`, `socket.send`) blocks only that session's task: the NATS
   client drops the messages of a subscription whose queue is full (a slow consumer) and never waits for it.

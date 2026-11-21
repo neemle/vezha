@@ -107,14 +107,21 @@ pub(crate) const TUNNEL_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// session, and the client's command queue (2048 slots) is full when the connection is wedged or
 /// down for long, so an unbounded publish would stop every agent's telemetry, command results and
 /// stream-end cleanup behind it, not one tunnel's. A publish that does not finish within this is
-/// dropped (counted, one warn) and, for [`NATS_PUBLISH_COOLDOWN_FACTOR`] times this, the loops
-/// publish nothing to NATS (dropped and counted, no wait) before one of them tries again: without
-/// the pause every message would cost the loop one bound in turn. Lowered per hub by tests
-/// (`AgentHub::set_nats_publish_bound`).
+/// dropped (counted, one warn) and the loops then publish nothing to NATS (dropped and counted, no
+/// wait) for a pause, after which ONE publish probes the connection: it resumes the publishing if
+/// the probe goes through, and each probe that times out doubles the pause (1, 2, 4 bounds, then
+/// [`PUBLISH_PAUSE_MAX_FACTOR`] bounds): without the pause every message would cost the loop one
+/// bound in turn, and a short blip costs the telemetry of one bound only. Lowered per hub by
+/// tests (`AgentHub::set_nats_publish_bound`).
 pub(crate) const NATS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
-/// How many bounds of [`NATS_PUBLISH_BOUND`] the NATS publishes of the agent loops stay paused
-/// after one timed out (so a fully wedged NATS costs a loop at most one bound in five).
-const NATS_PUBLISH_COOLDOWN_FACTOR: u32 = 4;
+/// The same bound for the `SET` of the telemetry sample into Redis, which the agent's loop awaits
+/// right before the NATS publish (VEZHA-171): the connection manager has no response timeout, so a
+/// Redis that accepted the command and never answers would hold the loop for good. Lowered per
+/// hub by tests (`AgentHub::set_redis_publish_bound`); it has the same pause as the NATS one.
+pub(crate) const REDIS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+/// The longest pause, in bounds, after publishes timed out one after the other (a fully wedged
+/// server costs a loop at most one bound in five).
+const PUBLISH_PAUSE_MAX_FACTOR: u32 = 4;
 /// The text of the hub error for a command whose waiter was dropped AFTER the command was sent
 /// (`AgentHub::await_result`). The backend maps it, like `Send to agent failed` (the command
 /// never left), to 500 `0x000D0008`; the audit of the integrity writes (VEZHA-211 QA) tells the
@@ -299,6 +306,89 @@ struct TunnelRelayCounters {
     /// NATS publishes of the agents' inbound loops that were given up (VEZHA-171): the one that
     /// waited the whole [`NATS_PUBLISH_BOUND`] and the ones skipped while the publishes are paused.
     nats_publish_dropped: AtomicU64,
+    /// The same for the telemetry `SET` into Redis (VEZHA-171), see [`REDIS_PUBLISH_BOUND`].
+    redis_publish_dropped: AtomicU64,
+}
+
+/// What a [`PublishGate`] remembers between publishes.
+#[derive(Default)]
+struct PublishPause {
+    /// Until when the publishes are skipped (set by a timeout, and by a probe for its own run).
+    until: Option<tokio::time::Instant>,
+    /// How many publishes timed out one after the other; 0 means the server is believed healthy.
+    streak: u32,
+}
+
+/// The bound and the pause of one kind of publish of the agents' inbound loops (VEZHA-171): NATS
+/// and the Redis `SET` of the telemetry each have one, shared by every agent loop of the hub.
+struct PublishGate {
+    /// The bound of one publish, in milliseconds (lowered by tests only).
+    bound_ms: AtomicU64,
+    pause: Mutex<PublishPause>,
+}
+
+impl PublishGate {
+    fn new(bound: StdDuration) -> Self {
+        Self {
+            bound_ms: AtomicU64::new(u64::try_from(bound.as_millis()).unwrap_or(u64::MAX)),
+            pause: Mutex::new(PublishPause::default()),
+        }
+    }
+
+    /// Runs one publish under the bound; `publish` resolves to whether the server took the
+    /// message. A publish that does not finish within the bound is cancelled (the message is not
+    /// sent), counted in `dropped` and logged with the running total, and the publishes of every
+    /// loop are skipped (counted, no wait) for a pause of one bound, which doubles with each
+    /// timeout in a row up to [`PUBLISH_PAUSE_MAX_FACTOR`] bounds. The first publish after a pause
+    /// is the probe (the others stay skipped for as long as it may take, one bound): a probe the
+    /// server takes ends the pause streak, so a server that recovered loses the messages of one
+    /// pause, not of the longest one. Returns whether the message was published.
+    async fn run(
+        &self,
+        dropped: &AtomicU64,
+        what: &'static str,
+        publish: impl Future<Output = bool>,
+    ) -> bool {
+        let bound = StdDuration::from_millis(self.bound_ms.load(Ordering::Relaxed));
+        let mut probing = false;
+        {
+            let mut pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = tokio::time::Instant::now();
+            if pause.until.is_some_and(|until| now < until) {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if pause.streak > 0 {
+                pause.until = Some(now + bound);
+                probing = true;
+            }
+        }
+        if let Ok(published) = tokio::time::timeout(bound, publish).await {
+            if published && probing {
+                *self.pause.lock().unwrap_or_else(PoisonError::into_inner) =
+                    PublishPause::default();
+            }
+            return published;
+        }
+        let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        let pause_for = {
+            let mut pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+            pause.streak = pause.streak.saturating_add(1);
+            let factor = (1u32 << (pause.streak - 1).min(8)).min(PUBLISH_PAUSE_MAX_FACTOR);
+            let pause_for = bound.saturating_mul(factor);
+            pause.until = Some(tokio::time::Instant::now() + pause_for);
+            pause_for
+        };
+        warn!(
+            what,
+            total,
+            bound_ms = bound.as_millis() as u64,
+            pause_ms = pause_for.as_millis() as u64,
+            "a publish held the agent stream for the whole bound (the server is wedged or down); \
+             it is dropped and these publishes of the agent streams pause",
+        );
+        false
+    }
 }
 
 /// A reading of [`TunnelRelayCounters`] (TEST ONLY: in production the running total is in the
@@ -334,6 +424,8 @@ pub(crate) struct TunnelRelayStats {
     /// NATS publishes of the agent loops given up: timed out, or skipped while paused
     /// (VEZHA-171).
     pub nats_publish_dropped: u64,
+    /// Telemetry `SET`s into Redis given up the same way (VEZHA-171).
+    pub redis_publish_dropped: u64,
 }
 
 /// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER=1` (or `true`): refuse `vezha.tunnel-out.*` messages that name
@@ -704,11 +796,11 @@ pub struct AgentHub {
     /// The bound of the wait for room in a tunnel's channel, in milliseconds (VEZHA-241):
     /// [`TUNNEL_SEND_TIMEOUT`], lowered by tests only.
     tunnel_send_timeout_ms: AtomicU64,
-    /// The bound of one NATS publish of an agent's inbound loop, in milliseconds (VEZHA-171):
+    /// The bound and the pause of the NATS publishes of the agents' inbound loops (VEZHA-171):
     /// [`NATS_PUBLISH_BOUND`], lowered by tests only.
-    nats_publish_bound_ms: AtomicU64,
-    /// Until when the agent loops publish nothing to NATS (set when a publish timed out).
-    nats_publish_paused_until: Mutex<Option<tokio::time::Instant>>,
+    nats_publish_gate: PublishGate,
+    /// The same for the telemetry `SET` into Redis: [`REDIS_PUBLISH_BOUND`].
+    redis_publish_gate: PublishGate,
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
     stream_cleanups: AtomicU64,
@@ -752,10 +844,8 @@ impl AgentHub {
             tunnel_send_timeout_ms: AtomicU64::new(
                 u64::try_from(TUNNEL_SEND_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             ),
-            nats_publish_bound_ms: AtomicU64::new(
-                u64::try_from(NATS_PUBLISH_BOUND.as_millis()).unwrap_or(u64::MAX),
-            ),
-            nats_publish_paused_until: Mutex::new(None),
+            nats_publish_gate: PublishGate::new(NATS_PUBLISH_BOUND),
+            redis_publish_gate: PublishGate::new(REDIS_PUBLISH_BOUND),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
             #[cfg(test)]
@@ -2092,6 +2182,7 @@ impl AgentHub {
                 .load(Ordering::Relaxed),
             stalled_closed: c.stalled_closed.load(Ordering::Relaxed),
             nats_publish_dropped: c.nats_publish_dropped.load(Ordering::Relaxed),
+            redis_publish_dropped: c.redis_publish_dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -2291,57 +2382,46 @@ impl AgentHub {
         self.tunnel_send_timeout_ms.store(millis, Ordering::Relaxed);
     }
 
-    /// Runs one NATS publish of an agent's inbound loop with a bound (VEZHA-171): `publish`
-    /// resolves to whether the client took the message. A publish that does not finish within
-    /// [`NATS_PUBLISH_BOUND`] is cancelled (the message is not queued: the client's send is cancel
-    /// safe), counted and logged once, and the publishes of every loop are skipped (counted, no
-    /// wait) for [`NATS_PUBLISH_COOLDOWN_FACTOR`] bounds, so a wedged connection holds a loop one
-    /// bound and not one per message. Returns whether the message was published.
+    /// Runs one NATS publish of an agent's inbound loop with the bound and the pause of
+    /// [`PublishGate::run`] (VEZHA-171): `publish` resolves to whether the client took the message
+    /// (the client's send is cancel safe, a cancelled one queues nothing).
     async fn publish_to_nats_bounded(
         &self,
         what: &'static str,
         publish: impl Future<Output = bool>,
     ) -> bool {
-        let paused_until = *self
-            .nats_publish_paused_until
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if paused_until.is_some_and(|until| tokio::time::Instant::now() < until) {
-            self.tunnel_relay
-                .nats_publish_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let bound = StdDuration::from_millis(self.nats_publish_bound_ms.load(Ordering::Relaxed));
-        if let Ok(published) = tokio::time::timeout(bound, publish).await {
-            return published;
-        }
-        let total = self
-            .tunnel_relay
-            .nats_publish_dropped
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
-        let pause = bound.saturating_mul(NATS_PUBLISH_COOLDOWN_FACTOR);
-        *self
-            .nats_publish_paused_until
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(tokio::time::Instant::now() + pause);
-        warn!(
-            what,
-            total,
-            bound_ms = bound.as_millis() as u64,
-            pause_ms = pause.as_millis() as u64,
-            "a NATS publish held the agent stream for the whole bound (the connection is wedged \
-             or down); it is dropped and the NATS publishes of the agent streams pause",
-        );
-        false
+        self.nats_publish_gate
+            .run(&self.tunnel_relay.nats_publish_dropped, what, publish)
+            .await
+    }
+
+    /// The `SET` of a telemetry sample into Redis, bounded the same way (VEZHA-171).
+    async fn publish_to_redis_bounded(&self, publish: impl Future<Output = bool>) -> bool {
+        self.redis_publish_gate
+            .run(
+                &self.tunnel_relay.redis_publish_dropped,
+                "telemetry to Redis",
+                publish,
+            )
+            .await
     }
 
     /// TEST ONLY (VEZHA-171): the bound of one NATS publish of an agent's inbound loop.
     #[cfg(test)]
     pub(crate) fn set_nats_publish_bound(&self, bound: StdDuration) {
         let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
-        self.nats_publish_bound_ms.store(millis, Ordering::Relaxed);
+        self.nats_publish_gate
+            .bound_ms
+            .store(millis, Ordering::Relaxed);
+    }
+
+    /// TEST ONLY (VEZHA-171): the bound of one telemetry `SET` into Redis.
+    #[cfg(test)]
+    pub(crate) fn set_redis_publish_bound(&self, bound: StdDuration) {
+        let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+        self.redis_publish_gate
+            .bound_ms
+            .store(millis, Ordering::Relaxed);
     }
 
     /// Closes the ONE tunnel whose consumer stopped reading (VEZHA-241): its entry is removed
@@ -3320,7 +3400,7 @@ async fn handle_agent_message(
                 .store_telemetry(server_id, generation, sample.clone())
                 .await
             {
-                publish_telemetry_to_redis(redis, server_id, &sample).await;
+                publish_telemetry_to_redis(hub, redis, server_id, &sample).await;
                 publish_telemetry_to_nats(hub, nats, server_id, &sample).await;
             }
         }
@@ -3346,6 +3426,7 @@ async fn handle_agent_message(
 }
 
 async fn publish_telemetry_to_redis(
+    hub: &AgentHub,
     redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
     sample: &grpc::TelemetrySample,
@@ -3355,16 +3436,25 @@ async fn publish_telemetry_to_redis(
     let key = format!("vezha:telemetry:{server_id}");
     let bytes = sample.encode_to_vec();
     let mut conn = conn.clone();
-    let result: Result<(), redis::RedisError> = redis::cmd("SET")
-        .arg(&key)
-        .arg(&bytes)
-        .arg("EX")
-        .arg(30_u32)
-        .query_async(&mut conn)
-        .await;
-    if let Err(e) = result {
-        warn!(%e, %server_id, "failed to publish telemetry to Redis");
-    }
+    // bounded (VEZHA-171): the connection manager has no response timeout, and a Redis that never
+    // answers must not hold the agent's loop; the sample is stored in the hub whatever Redis does
+    hub.publish_to_redis_bounded(async {
+        let result: Result<(), redis::RedisError> = redis::cmd("SET")
+            .arg(&key)
+            .arg(&bytes)
+            .arg("EX")
+            .arg(30_u32)
+            .query_async(&mut conn)
+            .await;
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(%e, %server_id, "failed to publish telemetry to Redis");
+                false
+            }
+        }
+    })
+    .await;
 }
 
 /// Publish telemetry to NATS for the AlertEvaluator to consume.
