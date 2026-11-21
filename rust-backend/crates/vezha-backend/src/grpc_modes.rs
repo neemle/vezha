@@ -212,9 +212,13 @@ pub(crate) struct TunnelRelayStats {
 /// publishes `vezha.tunnel-out.<session>.<kind>`, keeps working; switch it on when every ingress
 /// node is upgraded.
 fn tunnel_out_requires_owner_from_env() -> bool {
-    std::env::var("VEZHA_TUNNEL_OUT_REQUIRE_OWNER")
-        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-        .unwrap_or(false)
+    tunnel_out_requires_owner_from(std::env::var("VEZHA_TUNNEL_OUT_REQUIRE_OWNER").ok().as_deref())
+}
+
+/// The value of the switch (see [`tunnel_out_requires_owner_from_env`]): only `1` and `true`
+/// (any case, surrounding blanks ignored) switch it on.
+fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
 /// The most of a session id a log line shows (an agent names it: it is bounded and quoted).
@@ -4114,3 +4118,6 @@ mod tunnel_consumer_tests;
 
 #[cfg(test)]
 mod tunnel_out_ownership_tests;
+
+#[cfg(test)]
+pub(crate) mod tunnel_out_qa_tests;
