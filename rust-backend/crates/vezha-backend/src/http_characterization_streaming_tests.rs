@@ -3509,6 +3509,52 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
     }
 }
 
+/// VEZHA-174, the consumer side: the node that holds the browser socket relays a
+/// `vezha.tunnel-out.<session>.*` message to it only if it names the server the session was
+/// opened for. A message is hand-published (injected) on the NATS stub, as anything that can
+/// publish on an unauthenticated NATS can (VEZHA-210): the real routes and relay loops decide.
+/// The loops are in order, so the genuine frame that follows the refused ones is what the
+/// browser sees first; a refused message would show up before it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_tunnel_out_message_naming_another_agent_is_not_relayed_to_the_browser() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let other = uuid::Uuid::new_v4();
+
+    // the terminal loop and the loop of the other tunnels (VNC) are two pieces of code
+    for (path, start_kind, kind) in [
+        (TERMINAL_PATH, "start-terminal", "terminal"),
+        (VNC, "start-vnc", "vnc"),
+    ] {
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        let subject = |tail: &str| format!("vezha.tunnel-out.{session}.{kind}{tail}");
+        nats.inject(&subject(&format!(".{other}")), b"another agent's frame");
+        nats.inject(&subject(&format!(".{server}.extra")), b"malformed subject");
+        nats.inject(&subject(".not-a-server-id"), b"owner that is no id");
+        nats.inject(&subject(&format!(".{server}")), b"genuine frame");
+        assert_eq!(
+            expect_binary(&mut ws, "the first frame the browser gets").await,
+            b"genuine frame".to_vec(),
+            "{kind}: a message that names another agent reached the browser"
+        );
+        // an ingress node of the previous version publishes no owner: relayed (rolling upgrade)
+        nats.inject(&subject(""), b"legacy frame");
+        assert_eq!(
+            expect_binary(&mut ws, "a frame without an owner").await,
+            b"legacy frame".to_vec()
+        );
+        ws.send_close(1000, "bye").await;
+    }
+}
+
 // ---- the token in the query string ------------------------------------------
 
 #[tokio::test]

@@ -406,7 +406,11 @@ fn the_consumer_relays_only_what_names_its_own_server() {
         &subject(&format!("terminal.{}", mine.to_string().to_uppercase())),
         mine
     ));
-    assert!(admit(&hub, &subject(&format!("terminal.{}", mine.simple())), mine));
+    assert!(admit(
+        &hub,
+        &subject(&format!("terminal.{}", mine.simple())),
+        mine
+    ));
     assert_eq!(hub.tunnel_relay_stats(), TunnelRelayStats::default());
 
     // another agent's frames: dropped and counted

@@ -1009,6 +1009,45 @@ contains a certificate, a key, the test identity secret or a port.
   (dropped), a duplicate, a 2 MiB output; terminal / VNC bytes unchanged (3 MiB,
   order, scoping by server); the NATS relay (`vezha.cmd.*`, `vezha.tunnel.*`,
   `vezha.config.*`, `vezha.tunnel-out.*`).
+- **Who may feed a tunnel session over NATS** (VEZHA-174; `src/grpc_modes/tunnel_out_ownership_tests.rs`,
+  plain tier, the NATS stub; `a_tunnel_out_message_naming_another_agent_is_not_relayed_to_the_browser` in
+  `http_characterization_streaming_tests.rs`, database tier; the `nats_relay` snapshot of this suite). A tunnel
+  whose browser socket is on ANOTHER node than the agent's stream rides `vezha.tunnel-out.<session>.<kind>.<server id>`.
+  What is checked, and where:
+  - **Publisher** (the node with the agent's stream): the ingress records the session of every
+    `vezha.tunnel.<server>.to-agent.<session>.start-terminal|start-vnc|start-docker-exec` it handles for that
+    server (`AgentHub::record_nats_session`, forgotten by the stop, swept when the stream ends or is replaced) and
+    `relay_tunnel_to_nats` publishes a `TerminalData` / `VncData` only if the session is recorded for the agent that
+    sent it (`route_agent_tunnel_frame`). A frame for another agent's session, for a session nobody opened, for one
+    that was stopped, or for an id that is no session id (dots, wildcards, spaces) is dropped before NATS, counted
+    and logged without its payload. A session of the hub's own browser socket is the hub path's business as before
+    (it checks the owner itself) and publishes nothing. A start for a session already recorded for another server
+    starts nothing. The consumer of NATS never had an ownership record: it only knew the session id (a UUID the
+    browser node chose and subscribed to), so the owner is carried in the subject (the one extra token; the
+    `<session>.>` subscription already matches it, so no resubscription and no change of the old subject's meaning).
+  - **Consumer** (the node with the browser socket; both relay loops of `main.rs`, through `AgentHub::admit_tunnel_out`):
+    it knows which server it opened the session for and drops (counted, logged without payload, not counted as traffic
+    for the silence watchdog) a message that names another server or whose subject has another shape. A subject WITHOUT
+    an owner (`vezha.tunnel-out.<session>.<kind>`, an ingress node of the previous version) is still relayed, so a
+    rolling upgrade keeps working, unless `VEZHA_TUNNEL_OUT_REQUIRE_OWNER=1` is set (switch it on once every ingress
+    node is upgraded); the existing `tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing` injects that
+    old form and still passes.
+  - **Covered:** two agents, a session of one named by the other (dropped, counted); the normal relay of terminal, VNC
+    and docker exec for two agents at once with the exact subjects and bytes; stop and stream end; a stop of another
+    agent; hostile ids; the two ends agree on the subject; the consumer table (owner, other owner, every malformed
+    shape, the legacy form with the switch off and on); a hand-published message naming another agent, a malformed
+    subject and a non-id owner through the real routes of the terminal loop and of the VNC loop; source pins that both
+    loops ask the gate and the publisher asks the registry. Planted failures that fail them: the check removed or
+    comparing the wrong id on each side, the gate removed in either loop, the sweep removed.
+  - **Not covered, still possible:** NATS has no authentication (VEZHA-210). Anything that can publish on it can name
+    any owner in a subject, start a session for any server (and so have its frames published), or send commands and
+    tunnel input; the owner in the subject is as forgeable as any other part of an unauthenticated message, and the
+    legacy subject without an owner is relayed unless the switch is on. This change closes the case where an AGENT (an
+    authenticated gRPC stream) names a session that is not its own, and gives the consumer a record to refuse a
+    frame of the wrong agent. The generation of a tunnel frame and a duplicate identity (VEZHA-249) are not part of
+    it: a session is swept with the stream generation it was started on, but a frame carries no generation. The
+    counters are in-process (the running total is in every refusal's log line); they are not exported on `/metrics`
+    (the ingress mode serves none).
 - **Idle and keep-alive** (paused clock, no sleeping decides a result): an agent
   silent for an hour stays registered; behind a TCP forwarder that swallows every
   byte (`Blackhole`) the server drops the agent only after the h2 keep-alive
