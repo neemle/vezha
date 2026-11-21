@@ -713,6 +713,82 @@ How the runner behaves (details in the `characterization.rs` header):
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
 
+### The metrics vacuum: one at a time, bounded, not back to back (VEZHA-83)
+
+What `VACUUM FULL metric_samples` does: it REWRITES the table into new files and takes an ACCESS
+EXCLUSIVE lock on it for as long as that takes, so the agents' ingest writes and every chart read
+wait. On a TimescaleDB hypertable it works chunk by chunk (not observable on the plain-Postgres
+stand-in, VEZHA-31). The route used to spawn one per call on the shared metrics connection and
+drop the result; since VEZHA-83 (`vacuum_gate.rs`, the tests in `vacuum_gate_tests.rs` and
+`vacuum_route_tests.rs`):
+
+- **First call**: 202, no body, as before; the run happens in a spawned task. Authorisation is
+  unchanged (401 without a bearer, `0x00080038` 403 for a non-admin, the 500 `0x00080029` without
+  a metrics database); the gate is looked at only after those.
+- **Second answer, while a run is in flight**: `409` with `0x0008003C` ("a metrics vacuum is
+  already running"); nothing is spawned. The claim is an RAII permit owned by the task: success,
+  failure, timeout, a panic and an abort all give it back.
+- **Third answer, right after a run**: `429` with `0x0008003D` ("a metrics vacuum ran recently"),
+  until `VACUUM_MIN_INTERVAL` (30 minutes) has passed on the gate's clock, counted from the END of
+  the previous run, whatever its outcome (a failed or timed-out run starts the interval too). The
+  429 carries no `Retry-After` (only the 503 of the outage contract has one).
+- **Bound**: the statement runs with `statement_timeout = VACUUM_RUN_LIMIT` (10 minutes) and
+  `lock_timeout = VACUUM_LOCK_WAIT_LIMIT` (30 seconds: an ACCESS EXCLUSIVE request that queues
+  behind a long reader would otherwise stall every later reader and ingest write for the whole run
+  limit); the task as a whole is dropped after `VACUUM_RUN_LIMIT + VACUUM_GRACE` (20 s) as the
+  backstop for a connection that stops answering. A database cancel is a "timed out" outcome, a
+  lock timeout or any other error a "failed" one.
+- **Connection**: the pool of the metrics database is ONE shared connection, and a server runs one
+  statement at a time per connection, so a long `VACUUM FULL` on it would queue every other metrics
+  statement (charts, scrapes, the health of the dashboard) behind it for its whole duration. The run
+  therefore opens a connection of its own (10 s connect bound), runs the statement outside any
+  transaction (`VACUUM` cannot run inside one) and closes it; it costs one extra connection for
+  the duration of a run, at most one at a time. `vacuum_route_tests` shows the shared connection
+  answering `SELECT 1` while a run waits on a lock.
+- **Outcome**: logged (info with `elapsed_ms` on success; warn with the cause on failure or
+  timeout; error when the task ended without an outcome) and counted (`VacuumGate::counts`:
+  started, completed, failed, timed out, aborted, refused while running, refused too soon; the
+  running values are in every log line). The counters are not in the `/metrics` scrape (that
+  would change the recorded snapshot of that route); exposing them is an owner decision.
+- The state is process memory: two backend replicas could run two vacuums at once.
+- **The run's connection is the pool's connection string, the pool's way**: the same
+  `connect_postgres_within` (same `NoTls`, same normalisation, so the same `sslmode` behaviour) with
+  the pool's own `conn_str`, so whatever reaches the pool reaches the run. A connect failure is
+  logged with the driver's text (`failed to connect to metrics-vacuum database: ...`), which carries
+  neither the connection string nor the password (tested for refused, unresolvable and both
+  spellings of the string); the connection string is not logged anywhere on this path. The session
+  settings are `SET` on that connection only (before the statement, outside a transaction); a test
+  shows the shared pool's `statement_timeout` / `lock_timeout` unchanged during and after a run and
+  the run's backend closed when it ends.
+- **A cooling metrics pool (VEZHA-214) does not change the answer**: the route never asks the pool,
+  so with the pool in its hold-off the answer is still the 202 it always was; the run makes ONE
+  connect attempt of its own (10 s bound), logs its failure, and starts the interval like any other
+  ended run, so a loop of calls during an outage costs one attempt per 30 minutes, not one per call.
+  Without a metrics database the route is still the 500 `0x00080029` and the gate is not touched.
+
+Owner notes (not implemented here): a run that ends by a failure holds the retry back for the whole
+interval (30 minutes), including a failure that held no lock at all (the connect failed during an
+outage): the interval protects the table from back-to-back
+exclusive-lock waits, and a failed run may have queued such a request for up to the 30 s lock wait,
+so it is counted the same as a completed run; the price is that an administrator must wait out the
+interval after a transient connect failure (restart of the backend clears it). Whether a failure
+before the statement started should be exempt is the owner's decision; the tech lead review left it
+as it is, because the same interval is what keeps a loop of calls during an outage (the cooling
+pool above) to one connect attempt per interval, and exempting a connect failure would trade that
+for an attempt per call (and change what the cooling-pool test pins). The tokio backstop drops the
+client, but the driver keeps the socket until the statement in flight is answered and the server
+does not look at a closed client while a statement runs: only `statement_timeout` cancels the
+statement on the server (the backstop frees the permit, not the database), and a
+cancel from outside (`pg_cancel_backend`, SQLSTATE 57014) is counted as a timeout too.
+
+Owner note (not implemented here): the real fix is a maintenance strategy that does not lock the
+table: a plain `VACUUM` (no rewrite, no exclusive lock), `pg_repack`, or the TimescaleDB compression
+policy that the retention work (BUG-004, BUG-005) already relies on. Which one, and whether this
+endpoint should remain, is the owner's decision. The numbers above are constants in
+`vacuum_gate.rs` and may be changed there. `POST servers/{id}/clear-metrics` still starts a plain
+`VACUUM metric_samples` on the shared connection, ungated (a plain `VACUUM` takes no exclusive lock,
+but it does occupy the shared connection while it runs).
+
 ### Suite 4: alerts, incidents, notifications, integrity, forensic (VEZHA-47)
 
 `src/http_characterization_alerts_tests.rs`, snapshots under `snapshots/alerts/`
