@@ -131,20 +131,22 @@
                       <span nz-icon nzType="warning" class="license-warn"></span>
                     }
                   </li>
-                  <li nz-menu-item (click)="onGatedAction(server, 'terminal')">
-                    <span nz-icon nzType="code"></span>
-                    {{ 'servers.terminal' | translate }}
-                    @if (!hasLicense720(server)) {
-                      <span nz-icon nzType="warning" class="license-warn"></span>
-                    }
-                  </li>
-                  <li nz-menu-item (click)="onGatedAction(server, 'vnc')">
-                    <span nz-icon nzType="desktop"></span>
-                    {{ 'servers.remoteDesktop' | translate }}
-                    @if (!hasLicense720(server)) {
-                      <span nz-icon nzType="warning" class="license-warn"></span>
-                    }
-                  </li>
+                  @if (canRemoteControl()) {
+                    <li nz-menu-item (click)="onGatedAction(server, 'terminal')">
+                      <span nz-icon nzType="code"></span>
+                      {{ 'servers.terminal' | translate }}
+                      @if (!hasLicense720(server)) {
+                        <span nz-icon nzType="warning" class="license-warn"></span>
+                      }
+                    </li>
+                    <li nz-menu-item (click)="onGatedAction(server, 'vnc')">
+                      <span nz-icon nzType="desktop"></span>
+                      {{ 'servers.remoteDesktop' | translate }}
+                      @if (!hasLicense720(server)) {
+                        <span nz-icon nzType="warning" class="license-warn"></span>
+                      }
+                    </li>
+                  }
                   <!-- The admin-gated group below (upgrade, reconnect OTP, delete) has its own
                        dividers, so a caller who sees none of it gets no empty trailing group. -->
                   @if (canAdminServers() || canMintOtp()) {

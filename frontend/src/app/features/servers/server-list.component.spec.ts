@@ -385,7 +385,8 @@ describe('ServerListComponent', () => {
     }
 
     const ADMIN_ITEMS = ['servers.pause', 'servers.upgradeAgent', 'servers.reconnectOtp', 'servers.delete'];
-    const ALWAYS_ITEMS = ['servers.liveView', 'servers.processes', 'servers.terminal', 'servers.remoteDesktop'];
+    const ALWAYS_ITEMS = ['servers.liveView', 'servers.processes'];
+    const REMOTE_ITEMS = ['servers.terminal', 'servers.remoteDesktop'];
 
     const cases: { name: string; reply: Reply; admin: boolean }[] = [
       { name: 'Viewer', reply: { role: 'Viewer', isPlatformAdmin: false }, admin: false },
@@ -484,6 +485,68 @@ describe('ServerListComponent', () => {
         'servers.remoteDesktop', 'servers.reconnectOtp', 'servers.delete',
       ]);
       expect(dividers).toBe(2);
+    });
+
+    describe('Terminal and Remote Desktop follow the remote-control gate (VEZHA-227)', () => {
+      // backend: verify_server_admin_access (Owner or Admin) on the terminal and vnc tunnels,
+      // while Live View and Processes only need membership (live-telemetry)
+      const remoteCases: { name: string; reply: Reply; shown: boolean }[] = [
+        { name: 'Viewer', reply: { role: 'Viewer', isPlatformAdmin: false }, shown: false },
+        { name: 'Manager', reply: { role: 'Manager', isPlatformAdmin: false }, shown: false },
+        { name: 'Admin', reply: { role: 'Admin', isPlatformAdmin: false }, shown: true },
+        { name: 'Owner', reply: { role: 'Owner', isPlatformAdmin: false }, shown: true },
+        { name: 'platform admin without a member row', reply: { role: null, isPlatformAdmin: true }, shown: true },
+        { name: 'lower-case admin (exact comparison)', reply: { role: 'admin', isPlatformAdmin: false }, shown: false },
+      ];
+
+      for (const c of remoteCases) {
+        it(`${c.shown ? 'shows' : 'hides'} Terminal and Remote Desktop for ${c.name}, Live View and Processes always`, async () => {
+          clusterServiceSpy.getMyRole.mockReturnValue(of(c.reply));
+          await render();
+          expect(component.canRemoteControl()).toBe(c.shown);
+          const { items } = await openMenu();
+          expect(items).toEqual(expect.arrayContaining(ALWAYS_ITEMS));
+          for (const item of REMOTE_ITEMS) {
+            expect(items.includes(item)).toBe(c.shown);
+          }
+        });
+      }
+
+      it('hides both items while the role is loading and when my-role then fails with a server error', async () => {
+        const pending = new Subject<Reply>();
+        clusterServiceSpy.getMyRole.mockReturnValue(pending);
+        await render();
+        expect(component.canRemoteControl()).toBe(false);
+        pending.error(new HttpErrorResponse({ status: 500, statusText: 'x' }));
+        fixture.detectChanges();
+        expect(component.canRemoteControl()).toBe(false);
+      });
+
+      it('a grant-only caller (my-role 403, list loaded) sees both items', async () => {
+        clusterServiceSpy.getMyRole.mockReturnValue(forbidden());
+        await render();
+        expect(component.canRemoteControl()).toBe(true);
+        const { items } = await openMenu();
+        expect(items).toEqual(expect.arrayContaining(REMOTE_ITEMS));
+      });
+
+      it('keeps the licence modal for an Admin on a server below Level 720', async () => {
+        clusterServiceSpy.getMyRole.mockReturnValue(of({ role: 'Admin', isPlatformAdmin: false }));
+        await render();
+        const { items } = await openMenu();
+        expect(items).toEqual(expect.arrayContaining(REMOTE_ITEMS));
+        component.onGatedAction(mockServers[0], 'terminal');
+        expect(modalSpy.info).toHaveBeenCalledWith(
+          expect.objectContaining({ nzTitle: 'License Upgrade Required' }),
+        );
+      });
+
+      it('a Viewer on a server below Level 720 gets no Terminal or Remote Desktop entry, so no licence prompt for it', async () => {
+        clusterServiceSpy.getMyRole.mockReturnValue(of({ role: 'Viewer', isPlatformAdmin: false }));
+        await render();
+        const { items } = await openMenu();
+        expect(items).toEqual(ALWAYS_ITEMS);
+      });
     });
 
     describe('the cluster id of a reused component instance changes', () => {

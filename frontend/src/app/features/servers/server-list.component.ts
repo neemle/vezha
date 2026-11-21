@@ -37,6 +37,14 @@ const OTP_MINT_ROLES: readonly string[] = ['Owner', 'Admin'];
  *  `OTP_MINT_MIN_ROLE` for the OTP routes) that can move independently. */
 const SERVER_ADMIN_ROLES: readonly string[] = ['Owner', 'Admin'];
 
+/** Cluster roles that may open the Terminal and Remote Desktop tunnels (VEZHA-227). Mirrors
+ *  `verify_server_admin_access` in main.rs (`cluster_role_rank("Admin")`, code 0x000B0009, "Admin
+ *  or Owner role required for remote-control sessions") behind `ws_terminal` and `ws_vnc`: Owner
+ *  or Admin, platform admins always pass, grant holders count as Owner. A third list on purpose:
+ *  it is a third backend gate. Processes and Live View are NOT in this family: their route
+ *  (`live-telemetry`) only needs membership, so those items stay visible to every role. */
+const REMOTE_CONTROL_ROLES: readonly string[] = ['Owner', 'Admin'];
+
 interface MyRole {
   role: string | null;
   isPlatformAdmin: boolean;
@@ -102,6 +110,8 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   readonly canMintOtp = computed(() => this.roleAllows(OTP_MINT_ROLES));
   /** Pause / resume, agent upgrade (menu item and the tag of the version column) and delete. */
   readonly canAdminServers = computed(() => this.roleAllows(SERVER_ADMIN_ROLES));
+  /** Terminal and Remote Desktop menu items (the licence modal stays for those who see them). */
+  readonly canRemoteControl = computed(() => this.roleAllows(REMOTE_CONTROL_ROLES));
 
   private roleSub: Subscription | null = null;
   private serversSub: Subscription | null = null;
