@@ -7488,7 +7488,10 @@ async fn a_user_refused_by_its_own_cap_cannot_churn_the_tables_through_the_route
     let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
     set_mail_limits(&built, 1000, 100, 100);
     // thirty sends pass (the user's whole day), each from its own source to its own domain
-    add_channels(&built, "owner_user_id", 1, 45, |n| format!("u{n}@churn{n}.test")).await;
+    add_channels(&built, "owner_user_id", 1, 45, |n| {
+        format!("u{n}@churn{n}.test")
+    })
+    .await;
     for n in 1..=30 {
         let sent = send_from(&built, Who::Owner, n, &format!("203.0.113.{n}")).await;
         assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
