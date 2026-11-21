@@ -1200,3 +1200,357 @@ async fn the_poller_returns_at_once_without_a_token_or_with_an_empty_one() {
             .expect("returns without polling");
     }
 }
+
+// ---------------------------------------------------------------------------
+// VEZHA-134 (QA): the poller's bounds and its token, the send-otp mail bound, every failure
+// class in the log, and a flood. No database except the poller's own, which needs a `PgPool`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_production_poll_bounds_leave_room_for_the_long_poll() {
+    let limits = PollLimits::PRODUCTION;
+    assert_eq!(limits.connect, Duration::from_secs(5));
+    assert_eq!(limits.retry_pause, Duration::from_secs(5));
+    assert!(
+        limits.total > Duration::from_secs(TELEGRAM_LONG_POLL_SECS),
+        "a getUpdates held for the whole long poll must not be cut by the client: {:?}",
+        limits.total
+    );
+    assert!(
+        limits.total <= Duration::from_secs(60),
+        "a silent peer must be cut within a minute: {:?}",
+        limits.total
+    );
+}
+
+/// The text a poller log line gets for each kind of failure of a Telegram request: a refused
+/// connection, a request cut by the client's timeout, a connection closed without a response.
+/// reqwest prints the request URL (`/bot<token>/getUpdates`) in the error; the text of the log
+/// must keep the cause and lose the URL and the token.
+#[tokio::test]
+async fn the_error_text_of_a_failed_poll_has_the_cause_and_never_the_url_or_the_token() {
+    let dropping = TelegramStub::start().await;
+    dropping.set_mode(TelegramMode::Drop);
+    let hanging = TelegramStub::start().await;
+    hanging.set_mode(TelegramMode::Hang);
+    let unregistered = format!("123456:UNREGISTERED{}", Uuid::new_v4().simple());
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    for (class, token) in [
+        ("refused", unregistered),
+        ("dropped", dropping.token.clone()),
+        ("timed out", hanging.token.clone()),
+    ] {
+        let url = format!(
+            "{}/bot{token}/getUpdates?timeout=30&offset=0",
+            telegram_api_base(&token)
+        );
+        let e = http.get(&url).send().await.expect_err(class);
+        // premise: the raw error DOES carry the token, so the helper has something to remove
+        assert!(
+            e.to_string().contains(&token),
+            "{class}: the raw reqwest error no longer names the URL, the test proves nothing: {e}"
+        );
+        let text = telegram_error_text(e, &token);
+        let secret = token.split(':').nth(1).unwrap();
+        assert!(
+            !text.contains(&token) && !text.contains(secret) && !text.contains("/bot"),
+            "{class}: {text}"
+        );
+        assert!(text.len() > 10, "{class}: the cause is kept: {text}");
+    }
+    assert_eq!(
+        scrub_secret("a SECRET b SECRET", "SECRET"),
+        "a <redacted> b <redacted>"
+    );
+    assert_eq!(scrub_secret("unchanged", ""), "unchanged");
+}
+
+/// VEZHA-134 (QA): the log of a failed send-otp mail. A relay that accepts the connection and
+/// says nothing used to hang the HTTP request for ever (lettre's timeout bounds only the TCP
+/// connect): it is cut at the outer bound, the caller gets the same 500 / `0x00FF000C` as for any
+/// failed mail, the connection is closed, and the log names the domain, never the local part.
+#[tokio::test]
+async fn a_relay_that_goes_silent_during_send_otp_is_cut_at_the_dialogue_bound() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let mail = SmtpStub::start().await;
+    mail.set_mode(MailMode::Hang);
+    let config = smtp_config(&mail);
+    let domain = format!("otphang-{}.example", Uuid::new_v4().simple());
+    let local = format!("OtpOwner{}", Uuid::new_v4().simple());
+    let address = format!("{local}@{domain}");
+    let bound = Duration::from_millis(400);
+    let started = Instant::now();
+    // through `send_email` itself, with the bound a test gives that call
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(
+            bound,
+            crate::send_email(&config, &address, "Vezha Email Verification", "code 123456"),
+        ),
+    )
+    .await
+    .expect("send_email must return by itself: the dialogue is bounded");
+    let elapsed = started.elapsed();
+    let e = result.expect_err("a silent relay is a failed send");
+    assert!(elapsed >= bound, "cut before its bound: {elapsed:?}");
+    assert!(elapsed < bound * 5, "cut far after its bound: {elapsed:?}");
+    assert_eq!(e.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(e.code, 0x00FF000C);
+    assert!(e.message.contains("timed out"), "{}", e.message);
+    assert!(
+        !e.message.to_lowercase().contains(&local.to_lowercase()),
+        "{}",
+        e.message
+    );
+    wait_until("the cut connection to close", || {
+        mail.open_connections() == 0
+    })
+    .await;
+    assert_eq!(mail.connections().len(), 1, "no retry");
+
+    let text = logs.text();
+    let ours: Vec<&str> = text.lines().filter(|l| l.contains(&domain)).collect();
+    assert_eq!(ours.len(), 1, "one failure, one line: {ours:?}");
+    assert!(
+        ours[0].contains("ERROR") && ours[0].contains("timed out"),
+        "{}",
+        ours[0]
+    );
+    assert!(
+        !text.to_lowercase().contains(&local.to_lowercase()),
+        "the local part reached the log: {text}"
+    );
+}
+
+#[tokio::test]
+async fn send_email_with_a_working_relay_is_unchanged_by_the_dialogue_bound() {
+    let mail = SmtpStub::start().await;
+    let config = smtp_config(&mail);
+    crate::TEST_SMTP_DIALOGUE_TIMEOUT
+        .scope(
+            Duration::from_millis(5000),
+            crate::send_email(&config, "ok@vezha.test", "Vezha Email Verification", "code"),
+        )
+        .await
+        .expect("a working relay delivers");
+    assert_eq!(mail.messages().len(), 1);
+    assert_eq!(mail.messages()[0].rcpt_to, ["ok@vezha.test"]);
+}
+
+/// Every failure class of a Telegram delivery, through the worker: the log line names the chat
+/// and the class, never the bot token (not the URL, not a response body that quotes it).
+#[tokio::test]
+async fn no_telegram_failure_class_puts_the_bot_token_in_the_log() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let dropping = TelegramStub::start().await;
+    dropping.set_mode(TelegramMode::Drop);
+    let hanging = TelegramStub::start().await;
+    hanging.set_mode(TelegramMode::Hang);
+    let quoting = TelegramStub::start().await;
+    // a peer (or a proxy in front of it) that echoes the request URL in its error body
+    quoting.set_mode(TelegramMode::Fixed(
+        401,
+        format!(
+            r#"{{"ok":false,"description":"Unauthorized: bot{} rejected"}}"#,
+            quoting.token
+        ),
+    ));
+    let refused = format!("777777:REFUSED{}", Uuid::new_v4().simple());
+    let tokens = vec![
+        dropping.token.clone(),
+        hanging.token.clone(),
+        quoting.token.clone(),
+        refused,
+    ];
+    for (n, token) in tokens.into_iter().enumerate() {
+        let worker = start_bounded(short_limits(300, 600, 8), None, Some(token.clone())).await;
+        let chat_id =
+            8_100_000_000_000 + n as i64 * 1_000_000 + (Uuid::new_v4().as_u128() % 999_999) as i64;
+        worker.nats.inject(SUBJECT, &telegram_request(chat_id));
+        wait_until("the failure", || count(&worker.stats.failed) == 1).await;
+        let text = logs.text();
+        let ours: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains(&chat_id.to_string()))
+            .collect();
+        assert_eq!(ours.len(), 1, "class {n}: one failure, one line: {ours:?}");
+        let secret = token.split(':').nth(1).unwrap();
+        assert!(
+            !text.contains(&token) && !text.contains(secret),
+            "class {n}: the bot token reached the log: {}",
+            ours[0]
+        );
+        assert_eq!(count(&worker.stats.delivered), 0);
+    }
+}
+
+/// Every failure class of a mail delivery, through the worker: the line names the recipient's
+/// domain and never the local part, and a failed delivery is a failure (a refused or dropped
+/// connection, a refused login, an unparsable address), a silent relay a timeout.
+#[tokio::test]
+async fn no_mail_failure_class_puts_the_local_part_in_the_log() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let classes: [(&str, Option<MailMode>); 7] = [
+        ("drop", Some(MailMode::Drop)),
+        ("refuse-login", Some(MailMode::RefuseLogin)),
+        ("refuse-message", Some(MailMode::RefuseMessage)),
+        ("refuse-recipient", Some(MailMode::RefuseRecipientQuoting)),
+        ("hang", Some(MailMode::Hang)),
+        ("connection-refused", None),
+        ("unparsable", Some(MailMode::Accept)),
+    ];
+    for (name, mode) in classes {
+        let mail = SmtpStub::start().await;
+        let mut config = smtp_config(&mail);
+        match mode {
+            Some(mode) => mail.set_mode(mode),
+            None => {
+                // nothing listens on this loopback port once the listener is gone
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                config.port = listener.local_addr().unwrap().port();
+                drop(listener);
+            }
+        }
+        let worker = start_bounded(short_limits(300, 500, 8), Some(config), None).await;
+        let domain = format!("class-{}.example", Uuid::new_v4().simple());
+        let local = format!("Owner{}", Uuid::new_v4().simple());
+        let address = if name == "unparsable" {
+            // not a mailbox: the parser refuses it, and the text must not echo it
+            format!("{local} @@ {domain}")
+        } else {
+            format!("{local}@{domain}")
+        };
+        worker.nats.inject(SUBJECT, &email_request(&address, "s"));
+        wait_until("the failure", || count(&worker.stats.failed) == 1).await;
+        assert!(mail.messages().is_empty(), "{name}: nothing was delivered");
+        let text = logs.text();
+        let ours: Vec<&str> = text.lines().filter(|l| l.contains(&domain)).collect();
+        // `send_email` logs the failure and the worker logs it again: at least one line
+        assert!(!ours.is_empty(), "{name}: the failure is logged");
+        assert!(
+            !text.to_lowercase().contains(&local.to_lowercase()),
+            "{name}: the local part reached the log: {}",
+            ours[0]
+        );
+        assert_eq!(
+            count(&worker.stats.timed_out),
+            u64::from(name == "hang"),
+            "{name}"
+        );
+    }
+}
+
+/// A flood: the NATS client holds a bounded number of messages for a subscription (here 8; the
+/// default is 65 536) and drops the rest, so what the worker has not read is not in its memory;
+/// what it has read is bounded by the permits (one delivery in flight, the loop waits for the
+/// permit and does not spawn). Black box: 300 requests, a relay that never answers.
+#[tokio::test]
+async fn a_flood_behind_a_hung_relay_is_held_in_a_bounded_buffer_not_in_spawned_tasks() {
+    let mail = SmtpStub::start().await;
+    mail.set_mode(MailMode::Hang);
+    let nats = NatsStub::start().await;
+    let client = async_nats::ConnectOptions::new()
+        .subscription_capacity(8)
+        .connect(nats.url())
+        .await
+        .expect("connect to the NATS stub");
+    let stats = Arc::new(DeliveryStats::default());
+    let task = tokio::spawn(run_with(
+        short_limits(5000, 300, 1),
+        stats.clone(),
+        client,
+        Some(smtp_config(&mail)),
+        None,
+    ));
+    wait_until("the worker to subscribe", || {
+        nats.subscriptions().iter().any(|s| s == SUBJECT)
+    })
+    .await;
+    for n in 0..300 {
+        nats.inject(
+            SUBJECT,
+            &email_request("flood@vezha.test", &format!("s{n}")),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let handled = count(&stats.timed_out);
+    let peak = mail.peak_open_connections();
+    task.abort();
+    assert_eq!(peak, 1, "one permit: one connection at a time");
+    assert!(
+        (1..=60).contains(&handled),
+        "the client buffer (8) plus what raced in bounds what was ever read; handled {handled} of 300"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_poller_whose_peer_never_answers_is_cut_by_its_client_and_polls_again() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let (db, _client, _user) = link_world().await;
+    let bot = TelegramStub::start().await;
+    bot.set_mode(TelegramMode::Hang);
+    let pool = PgPool::new(db.url(), "poller").await.unwrap();
+    let limits = PollLimits {
+        connect: Duration::from_millis(300),
+        total: Duration::from_millis(300),
+        retry_pause: Duration::from_millis(50),
+    };
+    let task = tokio::spawn(telegram_poll_with(limits, pool, Some(bot.token.clone())));
+    // without a client timeout the second getUpdates is never sent: the first is held for an hour
+    wait_until("the third long poll", || {
+        bot.calls_of("getUpdates").len() >= 3
+    })
+    .await;
+    assert!(!task.is_finished(), "the poller keeps running");
+    task.abort();
+
+    let text = logs.text();
+    let secret = bot.token.split(':').nth(1).unwrap();
+    assert!(
+        !text.contains(&bot.token) && !text.contains(secret),
+        "the bot token reached the log: {text}"
+    );
+    let errors: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("Telegram polling error"))
+        .collect();
+    assert!(!errors.is_empty(), "the failed poll is logged");
+    assert!(
+        errors
+            .iter()
+            .all(|l| !l.contains("/bot") && !l.contains("getUpdates")),
+        "the request URL reached the log: {errors:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_poller_that_cannot_connect_logs_without_the_token_and_keeps_polling() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let (db, _client, _user) = link_world().await;
+    // no stub is registered for this token: the request goes to a closed loopback port
+    let token = format!("555555:POLLREFUSED{}", Uuid::new_v4().simple());
+    let pool = PgPool::new(db.url(), "poller").await.unwrap();
+    let limits = PollLimits {
+        connect: Duration::from_millis(300),
+        total: Duration::from_millis(300),
+        retry_pause: Duration::from_millis(50),
+    };
+    let task = tokio::spawn(telegram_poll_with(limits, pool, Some(token.clone())));
+    wait_until("two logged failures", || {
+        logs.text().matches("Telegram polling error").count() >= 2
+    })
+    .await;
+    assert!(!task.is_finished());
+    task.abort();
+    let text = logs.text();
+    let secret = token.split(':').nth(1).unwrap();
+    assert!(
+        !text.contains(&token) && !text.contains(secret),
+        "the bot token reached the log: {text}"
+    );
+}

@@ -14123,13 +14123,83 @@ const SMTP_CONNECT_TIMEOUT: StdDuration = notify::NOTIFY_SMTP_CONNECT_TIMEOUT;
 #[cfg(test)]
 const SMTP_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
+/// The bound on the whole SMTP dialogue of a mail sent from a request (`send-otp`, VEZHA-134):
+/// a relay that accepts the connection and then goes silent is not bounded by the connect
+/// timeout, and without this the HTTP request would hang with it. The same bound as one delivery
+/// of the notification worker.
+#[cfg(not(test))]
+const SMTP_DIALOGUE_TIMEOUT: StdDuration = notify::NOTIFY_DELIVERY_TIMEOUT;
+/// The same bound in a test process, long enough never to fire by itself; tested through
+/// `send_email_bounded` with its own limits.
+#[cfg(test)]
+const SMTP_DIALOGUE_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
+#[cfg(test)]
+tokio::task_local! {
+    /// TEST BUILDS ONLY: lets one test give `send_email` a short dialogue bound for the task it
+    /// runs in (the constant is 300 s there), so the wiring `send_email` -> `send_email_bounded`
+    /// is exercised and not only the bounded function.
+    static TEST_SMTP_DIALOGUE_TIMEOUT: StdDuration;
+}
+
+fn smtp_dialogue_timeout() -> StdDuration {
+    #[cfg(test)]
+    if let Ok(bound) = TEST_SMTP_DIALOGUE_TIMEOUT.try_with(|bound| *bound) {
+        return bound;
+    }
+    SMTP_DIALOGUE_TIMEOUT
+}
+
 async fn send_email(
     config: &SmtpConfig,
     to: &str,
     subject: &str,
     body: &str,
 ) -> Result<(), ApiError> {
-    send_email_within(config, to, subject, body, SMTP_CONNECT_TIMEOUT).await
+    send_email_bounded(
+        config,
+        to,
+        subject,
+        body,
+        SMTP_CONNECT_TIMEOUT,
+        smtp_dialogue_timeout(),
+    )
+    .await
+}
+
+/// [`send_email_within`] under an outer bound on the whole dialogue. On a timeout the caller
+/// gets the same 500 / `0x00FF000C` as for any other failed send, and the log names the domain.
+async fn send_email_bounded(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    connect_timeout: StdDuration,
+    total_timeout: StdDuration,
+) -> Result<(), ApiError> {
+    match tokio::time::timeout(
+        total_timeout,
+        send_email_within(config, to, subject, body, connect_timeout),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            error!(
+                recipient_domain = %mail_log_recipient(to),
+                %subject,
+                bound_ms = total_timeout.as_millis() as u64,
+                "failed to send email: the SMTP dialogue timed out"
+            );
+            Err(ApiError::internal(
+                0x00FF000C,
+                format!(
+                    "failed to send email: timed out after {} ms",
+                    total_timeout.as_millis()
+                ),
+            ))
+        }
+    }
 }
 
 async fn send_email_within(

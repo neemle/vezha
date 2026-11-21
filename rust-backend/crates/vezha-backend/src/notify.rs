@@ -559,8 +559,64 @@ async fn send_telegram(
     Ok(())
 }
 
+/// How long Telegram may hold one `getUpdates` request (the `timeout` query parameter).
+const TELEGRAM_LONG_POLL_SECS: u64 = 30;
+/// The bound on opening a connection to the Telegram Bot API from the poller (VEZHA-134).
+pub(crate) const TELEGRAM_POLL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The bound on one poller request. A `getUpdates` is held by Telegram for up to
+/// [`TELEGRAM_LONG_POLL_SECS`], so the total bound is that plus 15 s: a peer that stops
+/// answering is cut instead of hanging the poller for ever (VEZHA-134).
+pub(crate) const TELEGRAM_POLL_TOTAL_TIMEOUT: Duration =
+    Duration::from_secs(TELEGRAM_LONG_POLL_SECS + 15);
+/// The pause after a failed poll before the next one.
+pub(crate) const TELEGRAM_POLL_RETRY_PAUSE: Duration = Duration::from_secs(5);
+
+/// The bounds one poller runs with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PollLimits {
+    pub(crate) connect: Duration,
+    pub(crate) total: Duration,
+    pub(crate) retry_pause: Duration,
+}
+
+impl PollLimits {
+    pub(crate) const PRODUCTION: PollLimits = PollLimits {
+        connect: TELEGRAM_POLL_CONNECT_TIMEOUT,
+        total: TELEGRAM_POLL_TOTAL_TIMEOUT,
+        retry_pause: TELEGRAM_POLL_RETRY_PAUSE,
+    };
+}
+
+/// What `telegram_poll` uses.
+#[cfg(not(test))]
+const POLL_LIMITS: PollLimits = PollLimits::PRODUCTION;
+/// The same in a test process, with timeouts long enough never to fire by themselves (the reason
+/// of `RUN_LIMITS`); the bounds are tested through `telegram_poll_with` with short limits.
+#[cfg(test)]
+const POLL_LIMITS: PollLimits = PollLimits {
+    connect: Duration::from_secs(300),
+    total: Duration::from_secs(300),
+    retry_pause: TELEGRAM_POLL_RETRY_PAUSE,
+};
+
+/// The text of a failed Telegram request for a log line: the error and its causes, without the
+/// request URL (it carries the bot token: `/bot<token>/getUpdates`) and, as a second line of
+/// defence, without any occurrence of the token.
+fn telegram_error_text(e: reqwest::Error, bot_token: &str) -> String {
+    scrub_secret(&error_chain(&e.without_url()), bot_token)
+}
+
 /// Telegram bot long-poller — handles `/link <token>` commands.
 pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<String>) {
+    telegram_poll_with(POLL_LIMITS, business_pool, telegram_bot_token).await;
+}
+
+/// [`telegram_poll`] with explicit bounds (the tests use short ones).
+pub(crate) async fn telegram_poll_with(
+    limits: PollLimits,
+    business_pool: PgPool,
+    telegram_bot_token: Option<String>,
+) {
     let Some(bot_token) = telegram_bot_token else {
         warn!("Telegram bot token not configured, polling disabled");
         return;
@@ -572,7 +628,19 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
     }
 
     info!("Telegram bot polling started");
-    let http = reqwest::Client::new();
+    // Bounded like the worker's client: without a timeout a peer that accepts the request and
+    // never answers would hang the poller for ever.
+    let http = match reqwest::Client::builder()
+        .connect_timeout(limits.connect)
+        .timeout(limits.total)
+        .build()
+    {
+        Ok(http) => http,
+        Err(e) => {
+            error!(%e, "[0x00060004] failed to build the Telegram poller HTTP client");
+            return;
+        }
+    };
 
     // Delete any stale webhook
     let _ = http
@@ -587,14 +655,18 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
 
     loop {
         let url = format!(
-            "{}/bot{bot_token}/getUpdates?timeout=30&offset={offset}",
+            "{}/bot{bot_token}/getUpdates?timeout={TELEGRAM_LONG_POLL_SECS}&offset={offset}",
             telegram_api_base(&bot_token)
         );
         let resp = match http.get(&url).send().await {
             Ok(r) => r,
             Err(e) => {
-                warn!(%e, "Telegram polling error");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // the error text names the request URL, which carries the bot token
+                warn!(
+                    error = %telegram_error_text(e, &bot_token),
+                    "Telegram polling error"
+                );
+                tokio::time::sleep(limits.retry_pause).await;
                 continue;
             }
         };
@@ -602,7 +674,7 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
         let body = match resp.text().await {
             Ok(b) => b,
             Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(limits.retry_pause).await;
                 continue;
             }
         };
@@ -610,7 +682,7 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
         let doc: serde_json::Value = match serde_json::from_str(&body) {
             Ok(v) => v,
             Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(limits.retry_pause).await;
                 continue;
             }
         };
