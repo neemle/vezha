@@ -2501,6 +2501,17 @@ sweep for a 403 spelled in a way the first cannot see (`(StatusCode::FORBIDDEN, 
 table full of live keys scans its 4096 entries once per new key (about 140 microseconds in a debug build); a
 refusal of a membership gate (the outsider of a cluster route) is not logged, a server route's outsider is.
 
+**TL review of the ticket.** The terminal-audit order test of VEZHA-156
+(`tunnel_terminal_audit_rows_keep_typing_order_across_frames_and_precede_the_close_row`) failed twice in 21 solo
+runs of the QA branch and once in 16 alternating solo runs of the integration tip WITHOUT this branch (the branch:
+0 of 16 in the same alternation), each time at the 30 s `TERMINAL_AUDIT_DRAIN_LIMIT` on a machine shared with other
+builds: it is load-sensitive and the change touches nothing on its path (a passing gate runs the same queries as before,
+the OTP mint is not part of it). Recorded, not fixed here (the VEZHA-156 order test belongs to its own slice).
+`ten_thousand_probes_of_one_route_log_a_bounded_number_of_lines` makes 10 000 sequential requests and takes minutes on
+a loaded machine (its burst bound scales with the elapsed windows); it is short on an idle runner. Follow-up for the
+owner, not implemented: the membership refusals and `require_admin` (about 40 sites) can use `log_role_refusal` with
+the same sweep classification.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
