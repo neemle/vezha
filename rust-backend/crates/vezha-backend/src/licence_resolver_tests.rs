@@ -425,9 +425,9 @@ fn an_unknown_level_licenses_nothing_and_lends_no_expiry() {
         " ",
         "total",
         "TOTAL",
-        "Level360",
-        "Level720",
-        "Free",
+        "level360",
+        "Level 360",
+        "free",
         "360 ",
         " 720",
         "3600",
@@ -546,4 +546,215 @@ fn the_reported_expiry_is_the_winners_not_the_furthest_or_the_nearest() {
         resolve(&[far_360, mid_720, near_total]),
         won(Level::Total, 2)
     );
+}
+
+// ---------------------------------------------------------------------------
+// QA (VEZHA-162): the two spellings of a level, `Free`, one parser for both sides
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_api_spellings_level360_and_level720_are_the_levels_360_and_720() {
+    // `create_license` validates and stores `Level360` / `Level720`; the server-issue route and
+    // the UI store `360` / `720`. Both spellings are one level: an admin who created a
+    // `Level720` licence meant the 720 level.
+    for (text, level) in [
+        ("Level360", Level::L360),
+        ("Level720", Level::L720),
+        ("360", Level::L360),
+        ("720", Level::L720),
+    ] {
+        assert_eq!(Level::parse(text), Some(level), "{text}");
+        assert_eq!(resolve(&[with_level(text)]), won(level, 30), "{text}");
+    }
+    assert_eq!(Level::L360.canonical(), "360");
+    assert_eq!(Level::L720.canonical(), "720");
+    assert_eq!(Level::Total.canonical(), "Total");
+}
+
+#[test]
+fn the_two_spellings_of_one_level_rank_and_tie_alike() {
+    // Level720 beats a newer 360; the 720 that ends last wins whichever spelling it has
+    let level720 = Assignment {
+        end_date: d(10),
+        activates_at: d(-60),
+        ..with_level("Level720")
+    };
+    let newer_360 = Assignment {
+        end_date: d(90),
+        activates_at: d(-1),
+        ..with_level("360")
+    };
+    assert_eq!(
+        resolve(&[level720.clone(), newer_360]),
+        won(Level::L720, 10)
+    );
+    let bare_720 = Assignment {
+        end_date: d(25),
+        ..with_level("720")
+    };
+    assert_eq!(
+        resolve(&[level720.clone(), bare_720.clone()]),
+        won(Level::L720, 25)
+    );
+    assert_eq!(resolve(&[bare_720, level720]), won(Level::L720, 25));
+    // Total still beats Level720
+    assert_eq!(
+        resolve(&[with_level("Level720"), with_level("Total")]),
+        won(Level::Total, 30)
+    );
+}
+
+#[test]
+fn an_aliased_level_obeys_every_other_rule_too() {
+    for text in ["Level360", "Level720"] {
+        for (what, a) in [
+            (
+                "paused",
+                Assignment {
+                    paused: true,
+                    ..with_level(text)
+                },
+            ),
+            (
+                "expired",
+                Assignment {
+                    end_date: d(-1),
+                    ..with_level(text)
+                },
+            ),
+            (
+                "not yet active",
+                Assignment {
+                    activates_at: d(1),
+                    ..with_level(text)
+                },
+            ),
+            (
+                "deactivated",
+                Assignment {
+                    deactivated: true,
+                    ..with_level(text)
+                },
+            ),
+        ] {
+            assert_eq!(resolve(&[a]), None, "{what} {text}");
+        }
+    }
+}
+
+#[test]
+fn free_is_a_known_level_that_entitles_to_nothing_and_is_not_warned_about() {
+    let free = with_level("Free");
+    assert_eq!(Level::parse("Free"), None);
+    assert_eq!(resolve(std::slice::from_ref(&free)), None);
+    assert_eq!(unknown_level_count(std::slice::from_ref(&free), now()), 0);
+    // beside a real licence it neither wins nor lends its (later) expiry
+    let far_free = Assignment {
+        end_date: d(500),
+        ..free
+    };
+    assert_eq!(
+        resolve(&[far_free, with_level("360")]),
+        won(Level::L360, 30)
+    );
+}
+
+#[test]
+fn the_one_parser_is_exact_and_the_admin_api_set_is_unchanged() {
+    use crate::licence_resolver::parse_level_text;
+    // the set `create_license` and `update_user_license` have always accepted: exactly these
+    let admin_api: Vec<&str> = [
+        "360",
+        "720",
+        "Total",
+        "Level360",
+        "Level720",
+        "Free",
+        "total",
+        "TOTAL",
+        "level360",
+        "Level 360",
+        "Level3600",
+        " Total",
+        "Total ",
+        "Bogus",
+        "",
+        "Level0",
+        "Level1",
+        "Free ",
+        "free",
+    ]
+    .into_iter()
+    .filter(|t| parse_level_text(t).is_some_and(|l| l.admin_api))
+    .collect();
+    assert_eq!(admin_api, ["Total", "Level360", "Level720", "Free"]);
+    // the bare spellings are known levels the API does not take (a contract change to widen)
+    for bare in ["360", "720"] {
+        let parsed = parse_level_text(bare).expect("known");
+        assert!(!parsed.admin_api && parsed.entitlement.is_some(), "{bare}");
+    }
+    // and the HTTP validator is that parser, not a second list
+    for text in [
+        "360", "720", "Total", "Level360", "Level720", "Free", "Bogus", "", "total",
+    ] {
+        assert_eq!(
+            crate::is_valid_license_level(text),
+            parse_level_text(text).is_some_and(|l| l.admin_api),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn the_nearest_expiry_counts_only_licences_that_licence_the_server() {
+    use crate::licence_resolver::nearest_expiry;
+    let ends = |n: i64, a: Assignment| Assignment {
+        end_date: d(n),
+        ..a
+    };
+    // a lower level that ends sooner still counts for the metric (as before the ticket) ...
+    assert_eq!(
+        nearest_expiry(
+            &[ends(40, with_level("Total")), ends(5, with_level("360"))],
+            now()
+        ),
+        Some(d(5))
+    );
+    // ... but not a paused, not-yet-active, expired, deactivated, deleted, cancelled, unknown or
+    // Free one
+    let not_counted = [
+        Assignment {
+            paused: true,
+            ..ends(1, ok())
+        },
+        Assignment {
+            activates_at: d(1),
+            ..ends(2, ok())
+        },
+        Assignment {
+            start_date: d(-9),
+            ..ends(-1, ok())
+        },
+        Assignment {
+            deactivated: true,
+            ..ends(3, ok())
+        },
+        Assignment {
+            deleted: true,
+            ..ends(4, ok())
+        },
+        Assignment {
+            is_active: false,
+            ..ends(5, ok())
+        },
+        ends(6, with_level("Bogus")),
+        ends(7, with_level("Free")),
+    ];
+    assert_eq!(nearest_expiry(&not_counted, now()), None);
+    let mut all = not_counted.to_vec();
+    all.push(ends(20, with_level("Level720")));
+    assert_eq!(nearest_expiry(&all, now()), Some(d(20)));
+    all.reverse();
+    assert_eq!(nearest_expiry(&all, now()), Some(d(20)));
+    assert_eq!(nearest_expiry(&[ends(0, ok())], now()), Some(d(0)));
 }

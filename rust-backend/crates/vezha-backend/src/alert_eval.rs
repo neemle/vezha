@@ -398,30 +398,14 @@ pub async fn run(
 }
 
 /// Inject a synthetic `license.days_until_expiry` metric into telemetry.
-/// Computes days remaining from the server's active license assignment end_date. The days are
-/// counted by the database from its own `CURRENT_DATE`, the date the filter above uses and the
-/// one every licence check uses (VEZHA-180): counting from the application's UTC date was a day
-/// off whenever the database's time zone is not UTC.
+/// Computes the days remaining of the licence the server holds, by the same loader and resolver
+/// as the handshake (VEZHA-162: a paused, not-yet-active, deleted or unknown-level licence is
+/// not counted; the expiry is the winner's). The days are counted from the database's own
+/// `CURRENT_DATE`, the one every licence check uses (VEZHA-180). -1: no active license.
 async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted) {
-    let row = db
-        .query_opt(
-            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = TRUE \
-             AND l.end_date >= CURRENT_DATE",
-            &[&telemetry.server_id],
-        )
-        .await;
-
-    let days = match row {
-        Ok(Some(r)) => {
-            let days: Option<i32> = r.get("days");
-            days.map_or(-1.0, f64::from) // -1: no active license
-        }
-        _ => -1.0,
+    let days = match crate::grpc_modes::load_licence_of_server(db, telemetry.server_id).await {
+        Ok(held) => held.days_for_metric(),
+        Err(_) => -1.0,
     };
 
     telemetry.metrics.push(MetricPoint {

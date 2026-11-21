@@ -16,9 +16,11 @@
 //!   not yet active; the day it activates it is);
 //! * the licence's own dates cover `now`: `start_date <= now <= end_date` (a licence that ends
 //!   today is still valid: no grace day, no cut-off hour);
-//! * the level is one the ingress knows: `360`, `720` or `Total`. A level it does not know
-//!   (the text is never looked at beyond that) licenses NOTHING: such an assignment is left out,
-//!   so it can neither win nor lend its expiry to anything.
+//! * the level is one the platform knows ([`parse_level_text`]): `360` or `Level360`, `720` or
+//!   `Level720`, `Total` (both spellings of a level are the same level: the HTTP routes store
+//!   both), and `Free`, which entitles to nothing. A level it does not know (the text is never
+//!   looked at beyond that) licenses NOTHING: such an assignment is left out, so it can neither
+//!   win nor lend its expiry to anything.
 //!
 //! Among the assignments that pass, the HIGHEST level wins (360 < 720 < Total), not the most
 //! recently activated row; two of the same level: the one that ends LAST. The expiry that goes
@@ -41,20 +43,62 @@ pub(crate) enum Level {
 }
 
 impl Level {
-    /// The level a `licenses.level` text names, or `None` for any other text.
+    /// The level a `licenses.level` text names, or `None` for any other text and for `Free`
+    /// (which names no entitlement). `Level360` and `Level720` are the same levels as `360` and
+    /// `720` (see [`parse_level_text`]).
     pub(crate) fn parse(text: &str) -> Option<Level> {
-        match text {
-            "360" => Some(Level::L360),
-            "720" => Some(Level::L720),
-            "Total" => Some(Level::Total),
-            _ => None,
-        }
+        parse_level_text(text).and_then(|t| t.entitlement)
     }
 
     /// The proto's `LicenseLevel` number.
     pub(crate) fn proto(self) -> i32 {
         self as i32
     }
+
+    /// The one spelling the rest of the platform shows and compares (`effectiveLicenseLevel`,
+    /// the UI, BUG-002): `360`, `720`, `Total`.
+    pub(crate) fn canonical(self) -> &'static str {
+        match self {
+            Level::L360 => "360",
+            Level::L720 => "720",
+            Level::Total => "Total",
+        }
+    }
+}
+
+/// What a `licenses.level` text means (VEZHA-162).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelText {
+    /// The level it entitles to; `None` for `Free`, which entitles to nothing.
+    pub(crate) entitlement: Option<Level>,
+    /// Whether the admin API (`POST /api/platform-admin/licenses`, the user licence level)
+    /// accepts the text. That route has always taken `Total`, `Level360`, `Level720` and `Free`;
+    /// the bare `360` and `720` (what the server-issue route and the UI store, and what the
+    /// ingress has always read) are not in its set, and widening it is a contract change.
+    pub(crate) admin_api: bool,
+}
+
+/// The ONE parser of a licence level text, shared by the HTTP validator
+/// (`is_valid_license_level`) and the resolver, so that a spelling one side accepts is never a
+/// level the other side has not heard of. Both spellings of the two lower levels exist in the
+/// data: `create_license` validates and stores `Level360` / `Level720` while the server-issue
+/// route (which validates nothing) and the UI store `360` / `720`; the platform spec (UC-024,
+/// BUG-002) names the bare form as the resolver's. `None` for any other text, which is exact:
+/// no trimming and no case folding.
+pub(crate) fn parse_level_text(text: &str) -> Option<LevelText> {
+    let (entitlement, admin_api) = match text {
+        "360" => (Some(Level::L360), false),
+        "720" => (Some(Level::L720), false),
+        "Total" => (Some(Level::Total), true),
+        "Level360" => (Some(Level::L360), true),
+        "Level720" => (Some(Level::L720), true),
+        "Free" => (None, true),
+        _ => return None,
+    };
+    Some(LevelText {
+        entitlement,
+        admin_api,
+    })
 }
 
 /// One licence assignment of a server with the facts of its licence, as the database holds them.
@@ -114,11 +158,26 @@ pub(crate) fn resolve_effective_licence(
         .max_by_key(|l| (l.level, l.expires_on))
 }
 
-/// How many assignments would licence the server on `now` but for a level the ingress does not
-/// know. The handshake logs it (never the level text) so that such a row is not silent.
+/// The nearest last-valid day among the assignments that licence the server on `now` (known
+/// level that entitles to something, see [`resolve_effective_licence`]'s rules), `None` when
+/// none does. This is what the licence-days METRICS count to (`days until the nearest licence
+/// ends`, as before this ticket: a lower level that ends sooner than the winner still counts
+/// there); it differs from the winner's expiry that the Welcome tells only when licences of
+/// several levels overlap. Whether the metric should follow the winner is an owner decision.
+pub(crate) fn nearest_expiry(assignments: &[Assignment], now: Day) -> Option<Day> {
+    assignments
+        .iter()
+        .filter(|a| in_force(a, now) && Level::parse(&a.level).is_some())
+        .map(|a| a.end_date)
+        .min()
+}
+
+/// How many assignments would licence the server on `now` but for a level that is not one the
+/// platform knows (`Free` is known: it simply entitles to nothing). The handshake logs it
+/// (never the level text) so that such a row is not silent.
 pub(crate) fn unknown_level_count(assignments: &[Assignment], now: Day) -> usize {
     assignments
         .iter()
-        .filter(|a| in_force(a, now) && Level::parse(&a.level).is_none())
+        .filter(|a| in_force(a, now) && parse_level_text(&a.level).is_none())
         .count()
 }

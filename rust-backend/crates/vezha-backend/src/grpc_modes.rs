@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use crate::datetime::{self, Day, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
-use crate::licence_resolver::{Assignment, resolve_effective_licence, unknown_level_count};
+use crate::licence_resolver::{
+    Assignment, EffectiveLicence, nearest_expiry, resolve_effective_licence, unknown_level_count,
+};
 use crate::proto::v1 as grpc;
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
@@ -3698,11 +3700,39 @@ fn first_unknown_level_warning(owner_id: Uuid) -> bool {
 /// together with the database's own `CURRENT_DATE` (VEZHA-180), and judged by
 /// `resolve_effective_licence`: paused, not-yet-active and expired licences do not licence, the
 /// highest level wins, an unknown level licenses nothing (VEZHA-162).
-async fn resolve_license(
+/// The licence a server holds today, as the ONE loader every licence answer uses (VEZHA-162):
+/// the handshake and the 30 s refresh (`resolve_license`), the licence-days metrics
+/// (`compute_license_days`, the alert evaluator's `license.days_until_expiry`) and the HTTP
+/// side's effective level (`try_effective_license_level`: the displayed level and the Total
+/// gate). All the assignments of the server come in one statement, in a deterministic order,
+/// together with the database's own `CURRENT_DATE` (VEZHA-180).
+pub(crate) struct LicenceOfServer {
+    /// The database's today (the date the licence was judged by); `None` when the server has no
+    /// assignment at all.
+    pub(crate) today: Option<Day>,
+    pub(crate) licence: Option<EffectiveLicence>,
+    /// The nearest last day among the licences that count (see `nearest_expiry`).
+    pub(crate) nearest_end: Option<Day>,
+    /// Assignments that would licence but for a level nobody knows (see `unknown_level_count`).
+    pub(crate) unknown_levels: usize,
+}
+
+impl LicenceOfServer {
+    /// Days to the nearest last day among the licences that count, `-1` when none (the
+    /// licence-days metrics: as before VEZHA-162 the nearest end counts, not the winner's, but
+    /// only licences that licence the server today are counted).
+    pub(crate) fn days_for_metric(&self) -> f64 {
+        match (self.today, self.nearest_end) {
+            (Some(today), Some(end)) => datetime::days_between(end, today) as f64,
+            _ => -1.0,
+        }
+    }
+}
+
+pub(crate) async fn load_licence_of_server(
     db: &Client,
     server_id: Uuid,
-    owner_id: Uuid,
-) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
+) -> Result<LicenceOfServer, tokio_postgres::Error> {
     let rows = db
         .query(
             "SELECT CURRENT_DATE AS db_date, l.level, l.start_date, l.end_date, l.is_active, \
@@ -3714,10 +3744,14 @@ async fn resolve_license(
              ORDER BY sla.activates_at DESC, sla.created_at DESC, sla.id",
             &[&server_id],
         )
-        .await
-        .map_err(db_status)?;
+        .await?;
     let Some(first) = rows.first() else {
-        return Ok((0, None));
+        return Ok(LicenceOfServer {
+            today: None,
+            nearest_end: None,
+            licence: None,
+            unknown_levels: 0,
+        });
     };
     let db_date: Day = first.get("db_date");
     let assignments: Vec<Assignment> = rows
@@ -3733,16 +3767,31 @@ async fn resolve_license(
             deactivated: r.get("deactivated"),
         })
         .collect();
-    let unknown = unknown_level_count(&assignments, db_date);
-    if unknown > 0 && first_unknown_level_warning(owner_id) {
+    Ok(LicenceOfServer {
+        today: Some(db_date),
+        licence: resolve_effective_licence(&assignments, db_date),
+        nearest_end: nearest_expiry(&assignments, db_date),
+        unknown_levels: unknown_level_count(&assignments, db_date),
+    })
+}
+
+async fn resolve_license(
+    db: &Client,
+    server_id: Uuid,
+    owner_id: Uuid,
+) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
+    let held = load_licence_of_server(db, server_id)
+        .await
+        .map_err(db_status)?;
+    if held.unknown_levels > 0 && first_unknown_level_warning(owner_id) {
         warn!(
             %server_id,
             %owner_id,
-            unknown,
-            "licence assignment with a level the ingress does not know licenses nothing",
+            unknown = held.unknown_levels,
+            "licence assignment with a level the platform does not know licenses nothing",
         );
     }
-    Ok(match resolve_effective_licence(&assignments, db_date) {
+    Ok(match held.licence {
         Some(licence) => (
             licence.level.proto(),
             Some(to_prost_timestamp(datetime::end_of_day(licence.expires_on))),
@@ -3924,31 +3973,17 @@ async fn run_policy_loop(
     }
 }
 
-/// Days from the database's today to the nearest end date of the server's open licences,
-/// -1 when it has none (or the query fails). The day count is made BY THE DATABASE in the same
-/// statement that filters on `CURRENT_DATE` (VEZHA-180): `resolve_license` and every other
-/// licence check compare dates with the database's `CURRENT_DATE`, so counting from the
-/// application's UTC date made the count disagree with them by a day for hours every day
-/// whenever the database's time zone is not UTC.
+/// Days from the database's today to the last day of the licence the server holds (the one the
+/// handshake tells: `resolve_license`), -1 when it holds none (or the query fails). Since
+/// VEZHA-162 the count goes through the same loader and the same resolver as the handshake, so
+/// a paused, not-yet-active, deleted or unknown-level licence is no longer counted, and the
+/// expiry is the winner's, not the nearest of all. The date is the database's `CURRENT_DATE`
+/// of the same statement (VEZHA-180), so the count cannot disagree with the licence check by a
+/// day when the database's time zone is not UTC.
 pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
-    match db
-        .query_opt(
-            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = TRUE \
-             AND l.end_date >= CURRENT_DATE",
-            &[&server_id],
-        )
-        .await
-    {
-        Ok(Some(row)) => {
-            let days: Option<i32> = row.get("days");
-            days.map_or(-1.0, f64::from)
-        }
-        _ => -1.0,
+    match load_licence_of_server(db, server_id).await {
+        Ok(held) => held.days_for_metric(),
+        Err(_) => -1.0,
     }
 }
 

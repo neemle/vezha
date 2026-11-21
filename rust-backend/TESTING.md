@@ -486,6 +486,37 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/licence_resolver.rs`, `src/licence_resolver_tests.rs` | the pure resolver of the licence an agent is told at the handshake (VEZHA-162): paused, not-yet-active, expired and unknown-level assignments do not licence, the highest level wins (ties: latest expiry), the expiry is the winner's; the date is an argument (the database's `CURRENT_DATE`). 17 plain tests (state table, level order, ties, every date boundary, unknown levels, clock, input order); the handshake and policy-refresh tests through a real database are `the_handshake_tells_the_licence_the_resolver_decides` and `a_licence_paused_while_the_agent_is_connected_stops_it_at_the_next_policy_refresh` in `grpc_ingress_tests.rs` |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
+Licence level spellings and the HTTP copies of the licence rules (VEZHA-162, QA round). One level parser
+(`licence_resolver::parse_level_text`) serves the resolver and the HTTP validator `is_valid_license_level`:
+`360`/`Level360`, `720`/`Level720` and `Total` entitle (the two spellings of a level are the same level; the
+resolver tells `360`/`720`/`Total`, the bare form the UI compares), `Free` is known and entitles to nothing, any
+other text is unknown and licenses nothing. The set `create_license` and `update_user_license` accept is
+unchanged (`Total`, `Level360`, `Level720`, `Free`; the bare `360`/`720` are stored by the server-issue route,
+which validates nothing, and by the UI). The agent handshake, the 30 s refresh, the licence-days metrics
+(`compute_license_days`, the alert evaluator's `license.days_until_expiry`: nearest end among licences that
+licence the server) and the HTTP effective level (the level shown in the server list and detail and the Total
+gate `require_total_license`) all load the assignments with `grpc_modes::load_licence_of_server`. The admin
+server list subqueries and the licence labels (`license_is_active_today!`) are NOT swapped: owner decisions,
+see the ticket. Read-only SQL for the owner to count the licence rows per level spelling in production (run it
+on the business database yourself; nothing here runs it):
+
+```sql
+-- live licence rows per spelling, and how many of them are assigned to a server today
+SELECT l.level,
+       COUNT(*)                                                   AS live_licences,
+       COUNT(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM server_license_assignments sla
+           WHERE sla.license_id = l.id AND sla.deactivated_at IS NULL)) AS assigned_to_a_server,
+       COUNT(*) FILTER (WHERE l.paused_at IS NOT NULL)            AS paused
+FROM licenses l
+WHERE l.deleted_at IS NULL AND l.is_active AND l.end_date >= CURRENT_DATE
+GROUP BY l.level
+ORDER BY live_licences DESC;
+-- any level outside {360,720,Total,Level360,Level720,Free} licenses nothing:
+SELECT l.level, COUNT(*) FROM licenses l
+WHERE l.level NOT IN ('360','720','Total','Level360','Level720','Free') GROUP BY l.level;
+```
+
 ```powershell
 cd rust-backend
 cargo test -p vezha-backend http_characterization          # compare (no database)
