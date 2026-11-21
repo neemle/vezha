@@ -85,7 +85,7 @@ use futures_util::future::LocalBoxFuture;
 use uuid::Uuid;
 
 use super::characterization::{
-    Actor, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
+    Actor, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
@@ -195,8 +195,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "the only guard on block / delete / demote is 'not yourself': any platform admin can block or delete another platform admin (there is no last-admin or peer protection); a blocked admin is then refused at 0x00010017 before the role check (VEZHA-88)",
     ),
     (
-        "block_customer_refreshes_blocked_at_of_a_blocked_customer",
-        "blocking an already blocked customer overwrites blocked_at with now() and calls Keycloak again, so the time the account was first blocked is lost: the case's probe shows the fixture user's original 2025-01-01 blocked_at gone after the call (1 -> 0) (VEZHA-89)",
+        "block_customer_keeps_blocked_at_of_a_blocked_customer",
+        "blocking an already blocked customer keeps the time of the first block (VEZHA-89: the UPDATE keeps an existing blocked_at, the case's probe shows the fixture user's original 2025-01-01 still there, 1 -> 1) but still repeats the Keycloak calls (admin token + disable), as for a first block: the response and the Keycloak traffic are deliberately unchanged, only the stored time is kept",
     ),
     (
         "a_paused_user_can_still_use_the_api (dedicated test, no snapshot) / pause_user_ok",
@@ -229,7 +229,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "list_users_as_platform_admin / list_clusters_as_platform_admin / list_servers_as_platform_admin / list_customers_as_platform_admin",
-        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has lastSeenAt and the active licence null (GET servers shows the licence); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-93)",
+        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has the active licence null (GET servers shows the licence; its lastSeenAt was always null too, and is mapped since VEZHA-173: the snapshots still show null because the fixture's servers were never heard, `the_admin_server_summary_carries_last_seen_at_when_the_server_has_one` proves the mapping); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-93)",
     ),
     (
         "list_customers_invalid_dates_are_ignored / list_customers_unknown_sort_field_falls_back_to_creation_time / list_customers_page_size_is_clamped_to_200",
@@ -460,7 +460,7 @@ INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_d
    NOW() - interval '5 hours', NULL, NULL, true, NULL, NULL, NULL, NOW() - interval '1 day');
 
 -- A blocked user whose blocked_at is a fixed, old instant, so that a second block
--- (which overwrites it with now()) shows in a probe.
+-- (which must keep it, VEZHA-89) shows in a probe.
 UPDATE app_users SET blocked_at = TIMESTAMPTZ '2025-01-01 00:00:00+00' WHERE id = '@blocked_user_id@';
 
 -- Customer list orderings that differ per column (search `Sorting` finds exactly
@@ -617,7 +617,7 @@ const P_DELETED: (&str, &str) = (
     "SELECT count(*) FROM app_users WHERE deleted_at IS NOT NULL",
 );
 /// The blocked fixture user's blocked_at is a fixed 2025-01-01 instant: 1 while
-/// it is untouched, 0 once a block has overwritten it with now().
+/// it is untouched (a block keeps it, VEZHA-89), 0 if a block overwrote it with now().
 const P_BLOCKED_AT_KEPT: (&str, &str) = (
     "blocked user's blocked_at is still the original 2025-01-01",
     "SELECT count(*) FROM app_users WHERE id = '{blocked_user_id}' AND blocked_at = TIMESTAMPTZ '2025-01-01 00:00:00+00'",
@@ -1431,7 +1431,7 @@ fn customer_cases() -> Vec<Case> {
                     "SELECT count(*) FROM app_users WHERE blocked_at IS NOT NULL AND id NOT IN ('{outsider_user_id}', '{blocked_user_id}')",
                 ),
             ]),
-        case("block_customer_refreshes_blocked_at_of_a_blocked_customer", "POST", "/api/platform-admin/customers/{blocked_user_id}/block")
+        case("block_customer_keeps_blocked_at_of_a_blocked_customer", "POST", "/api/platform-admin/customers/{blocked_user_id}/block")
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
             .own_db()
@@ -2467,6 +2467,692 @@ async fn a_blocked_customer_is_refused_on_the_next_request_and_an_unblocked_one_
     );
 }
 
+// ---- VEZHA-89: blocking a blocked customer keeps the first blocked_at -------
+
+/// The instant the fixture gives its blocked user, and the one the tests below put on other
+/// customers to make "the first time" an old, fixed value (no sleeps, no clock to control).
+const FIRST_BLOCK: &str = "2025-01-01 00:00:00+00";
+
+const BLOCKED_USER_BLOCK: &str = "/api/platform-admin/customers/{blocked_user_id}/block";
+const OUTSIDER_UNBLOCK: &str = "/api/platform-admin/customers/{outsider_user_id}/unblock";
+const OWNER_BLOCK: &str = "/api/platform-admin/customers/{owner_user_id}/block";
+
+/// `blockedAt` of customer `id` as the platform admin's customer list shows it (`None` = null).
+async fn listed_blocked_at(built: &Built, id: Uuid) -> Option<String> {
+    let list = call(built, Some(Who::Admin), "GET", CUSTOMERS, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    let json = list.json();
+    let item = json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"].as_str() == Some(id.to_string().as_str()))
+        .unwrap_or_else(|| panic!("customer {id} is not in the list: {json}"))
+        .clone();
+    item["blockedAt"].as_str().map(str::to_string)
+}
+
+/// Does the customer's stored blocked_at equal [`FIRST_BLOCK`]?
+async fn blocked_at_is_first_block(built: &Built, id: Uuid) -> bool {
+    scalar(
+        built,
+        &format!(
+            "SELECT (blocked_at = TIMESTAMPTZ '{FIRST_BLOCK}')::text FROM app_users WHERE id = '{id}'"
+        ),
+    )
+    .await
+        == "true"
+}
+
+/// Is the customer's stored blocked_at a time of the last minute (a block that just happened)?
+async fn blocked_at_is_just_now(built: &Built, id: Uuid) -> bool {
+    scalar(
+        built,
+        &format!(
+            "SELECT coalesce(blocked_at > NOW() - interval '1 minute' AND blocked_at <= NOW(), false)::text FROM app_users WHERE id = '{id}'"
+        ),
+    )
+    .await
+        == "true"
+}
+
+async fn set_blocked_at_to_first_block(built: &Built, id: Uuid) {
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "admin-suite-probe")
+        .await
+        .unwrap();
+    client
+        .execute(
+            &format!(
+                "UPDATE app_users SET blocked_at = TIMESTAMPTZ '{FIRST_BLOCK}' WHERE id = '{id}'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+}
+
+/// What a second block shows from outside: the same 204 and empty body, the original time in the
+/// customer list and in the row, no audit row, and the Keycloak traffic of a first block (an admin
+/// token and the disable call, again).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn blocking_an_already_blocked_customer_keeps_the_first_time_and_changes_nothing_else() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let blocked = built.fixture.as_ref().unwrap().id("blocked_user_id");
+    let listed_before = listed_blocked_at(&built, blocked)
+        .await
+        .expect("the fixture user is listed as blocked");
+    assert!(
+        listed_before.starts_with("2025-01-01T00:00:00"),
+        "{listed_before}"
+    );
+    let audit_before = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    built.app.stub.clear_admin_calls();
+
+    for round in 1..=2 {
+        let again = call(&built, Some(Who::Admin), "POST", BLOCKED_USER_BLOCK, None).await;
+        assert_eq!(
+            again.status,
+            StatusCode::NO_CONTENT,
+            "round {round}: {}",
+            again.text()
+        );
+        assert!(again.text().is_empty(), "round {round}: {}", again.text());
+        assert_eq!(
+            listed_blocked_at(&built, blocked).await.as_deref(),
+            Some(listed_before.as_str()),
+            "round {round}: the customer list shows the first time"
+        );
+        assert!(
+            blocked_at_is_first_block(&built, blocked).await,
+            "round {round}: the stored time is the first one"
+        );
+        assert_eq!(
+            scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+            audit_before,
+            "round {round}: no audit row"
+        );
+        let calls: Vec<String> = built
+            .app
+            .stub
+            .admin_calls()
+            .iter()
+            .map(|c| format!("{} {}", c.method, c.path.rsplit('/').next().unwrap_or("")))
+            .collect();
+        assert_eq!(calls.len(), 2 * round, "round {round}: {calls:?}");
+        assert!(
+            calls[2 * round - 2].starts_with("POST token")
+                && calls[2 * round - 1].starts_with("PUT "),
+            "round {round}: {calls:?}"
+        );
+    }
+}
+
+/// A customer who was never blocked gets a new time; unblocking clears it and the next block sets
+/// another new one (not the first block's).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_block_of_a_never_blocked_customer_sets_the_time_and_an_unblock_then_block_sets_a_new_one()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    assert_eq!(listed_blocked_at(&built, outsider).await, None);
+
+    let first = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+    assert_eq!(first.status, StatusCode::NO_CONTENT, "{}", first.text());
+    assert!(
+        blocked_at_is_just_now(&built, outsider).await,
+        "a first block sets now()"
+    );
+    assert!(listed_blocked_at(&built, outsider).await.is_some());
+
+    // make the first time old and fixed, then block again: kept
+    set_blocked_at_to_first_block(&built, outsider).await;
+    let second = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+    assert_eq!(second.status, StatusCode::NO_CONTENT, "{}", second.text());
+    assert!(blocked_at_is_first_block(&built, outsider).await);
+
+    // unblock clears the column ...
+    let unblocked = call(&built, Some(Who::Admin), "POST", OUTSIDER_UNBLOCK, None).await;
+    assert_eq!(
+        unblocked.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        unblocked.text()
+    );
+    assert_eq!(listed_blocked_at(&built, outsider).await, None);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{outsider_user_id}'"
+        )
+        .await,
+        "true"
+    );
+    // ... so the next block starts a NEW time, not the old one
+    let third = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+    assert_eq!(third.status, StatusCode::NO_CONTENT, "{}", third.text());
+    assert!(
+        blocked_at_is_just_now(&built, outsider).await,
+        "the cycle ends with a new time"
+    );
+    assert!(!blocked_at_is_first_block(&built, outsider).await);
+}
+
+/// Four blocks at once of a customer blocked a long time ago: all answer 204 and every one of
+/// them leaves the first time in place (the UPDATE is conditional in itself, no read-then-write
+/// between two connections). The same four on a customer never blocked leave one time, set now.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn concurrent_blocks_of_one_customer_leave_one_time_and_the_first_one_wins() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+
+    // never blocked
+    let answers = futures_util::future::join_all(
+        (0..4).map(|_| call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None)),
+    )
+    .await;
+    for answer in &answers {
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
+    }
+    assert!(blocked_at_is_just_now(&built, outsider).await);
+    let settled = listed_blocked_at(&built, outsider).await;
+    assert!(settled.is_some());
+
+    // blocked long ago: nobody moves it
+    set_blocked_at_to_first_block(&built, outsider).await;
+    let answers = futures_util::future::join_all(
+        (0..4).map(|_| call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None)),
+    )
+    .await;
+    for answer in &answers {
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
+    }
+    assert!(
+        blocked_at_is_first_block(&built, outsider).await,
+        "four concurrent blocks left the first time alone"
+    );
+}
+
+/// The race itself, without luck: a block's UPDATE is held at the row's lock while another session
+/// writes the first block time and commits. The held statement must then keep that time. A block
+/// that read the column first and wrote after (or one that writes unconditionally) overwrites it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_block_held_at_the_row_lock_keeps_the_time_a_competing_block_committed_meanwhile() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let rival = connect_postgres(&url, "admin-suite-rival").await.unwrap();
+    let watcher = connect_postgres(&url, "admin-suite-watcher").await.unwrap();
+
+    rival
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM app_users WHERE id = '{outsider}' FOR UPDATE;"
+        ))
+        .await
+        .unwrap();
+
+    let block = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None);
+    let rival_commits = async {
+        // wait (bounded) until the handler's UPDATE is queued behind the lock
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE app_users SET blocked_at%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n == 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // always release the lock, so that a failed wait cannot hang the block
+        rival
+            .batch_execute(&format!(
+                "UPDATE app_users SET blocked_at = TIMESTAMPTZ '{FIRST_BLOCK}' WHERE id = '{outsider}'; COMMIT;"
+            ))
+            .await
+            .unwrap();
+        assert!(
+            waiting,
+            "the block's UPDATE never queued behind the row lock"
+        );
+    };
+    let (answer, ()) = tokio::join!(block, rival_commits);
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
+    assert!(
+        blocked_at_is_first_block(&built, outsider).await,
+        "the block that waited kept the time the other block committed"
+    );
+}
+
+/// VEZHA-163: the owner gate reads `blocked_at IS NOT NULL`, not its value, so a repeated block
+/// changes nothing for it: after one and after two blocks a blocked owner's join is refused like a
+/// wrong code (and the owner's own web request with 0x00010017).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_owner_gate_still_refuses_an_owner_who_was_blocked_twice() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let enrollment = crate::fake_agent::Enrollment::start(&built.app.state).await;
+    let client = enrollment.client().await;
+    let cluster = built.fixture.as_ref().unwrap().id("cluster_id");
+    let servers_before = scalar(
+        &built,
+        "SELECT count(*)::text FROM servers WHERE cluster_id = '{cluster_id}'",
+    )
+    .await;
+    let join = || crate::proto::v1::JoinWithOtpRequest {
+        otp: "222222".to_string(),
+        cluster_id: cluster.to_string(),
+        hostname: "joiner-01".to_string(),
+        os: "linux".to_string(),
+        os_version: "6.1".to_string(),
+        arch: "x86_64".to_string(),
+    };
+
+    for round in 1..=2 {
+        let blocked = call(&built, Some(Who::Admin), "POST", OWNER_BLOCK, None).await;
+        assert_eq!(
+            blocked.status,
+            StatusCode::NO_CONTENT,
+            "round {round}: {}",
+            blocked.text()
+        );
+        let refused = client
+            .join_with_otp(join())
+            .await
+            .expect_err("a blocked owner may not enrol servers");
+        assert_eq!(
+            format!("{:?} {}", refused.code(), refused.message()),
+            "NotFound [0x000C0002] Invalid or expired OTP",
+            "round {round}"
+        );
+        let own = call(&built, Some(Who::Owner), "GET", "/api/clusters", None).await;
+        assert_eq!(
+            (own.status, code_of(&own).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x00010017")),
+            "round {round}"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM servers WHERE cluster_id = '{cluster_id}'"
+        )
+        .await,
+        servers_before,
+        "no server was enrolled"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT attempts::text FROM cluster_join_otps WHERE cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "0",
+        "the refusal took no attempt from the stored code"
+    );
+}
+
+/// The Keycloak calls a handler made, as `METHOD last-path-segment` (`POST token`, `PUT <user>`:
+/// a user id is shown as `<user>`, so the calls about two customers compare equal).
+fn keycloak_calls(built: &Built) -> Vec<String> {
+    built
+        .app
+        .stub
+        .admin_calls()
+        .iter()
+        .map(|c| {
+            let last = c.path.rsplit('/').next().unwrap_or("");
+            let last = if Uuid::parse_str(last).is_ok() {
+                "<user>"
+            } else {
+                last
+            };
+            format!("{} {last}", c.method)
+        })
+        .collect()
+}
+
+/// Run `POST route` as the platform admin while its UPDATE is held at the row lock of customer
+/// `id` by another session; once the handler's UPDATE (a statement starting with
+/// `waiting_statement`) is queued behind the lock, the other session runs `rival_sql` and commits.
+/// Deterministic: the order of the two writers is fixed by the lock, not by timing. The lock is
+/// always released, so a failed wait cannot hang the handler.
+async fn answer_held_at_the_row_lock(
+    built: &Built,
+    id: Uuid,
+    route: &str,
+    waiting_statement: &str,
+    rival_sql: &str,
+) -> crate::http_harness::HttpResponse {
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let rival = connect_postgres(&url, "admin-suite-rival").await.unwrap();
+    let watcher = connect_postgres(&url, "admin-suite-watcher").await.unwrap();
+    rival
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM app_users WHERE id = '{id}' FOR UPDATE;"
+        ))
+        .await
+        .unwrap();
+    let request = call(built, Some(Who::Admin), "POST", route, None);
+    let rival_commits = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND query LIKE $1",
+                    &[&format!("{waiting_statement}%")],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n == 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        rival
+            .batch_execute(&format!("{rival_sql}; COMMIT;"))
+            .await
+            .unwrap();
+        assert!(
+            waiting,
+            "the handler's UPDATE never queued behind the row lock"
+        );
+    };
+    let (answer, ()) = tokio::join!(request, rival_commits);
+    answer
+}
+
+/// A second block that meets a failing Keycloak answers exactly what a first block answers in the
+/// same situation (status, content type, body), makes the same calls, and still leaves the first
+/// time in the row (the row is written before Keycloak is asked, as for a first block).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_repeated_block_meets_a_failing_keycloak_like_a_first_block_and_keeps_the_first_time() {
+    assert_clean_environment();
+    for mode in [
+        AdminMode::TokenStatus(500),
+        AdminMode::TokenStatus(401),
+        AdminMode::UsersStatus(500),
+        AdminMode::UsersStatus(404),
+    ] {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let fixture = built.fixture.as_ref().unwrap();
+        let (blocked, outsider) = (
+            fixture.id("blocked_user_id"),
+            fixture.id("outsider_user_id"),
+        );
+        built.app.stub.set_admin_mode(mode);
+
+        built.app.stub.clear_admin_calls();
+        let first = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+        let first_calls = keycloak_calls(&built);
+        built.app.stub.clear_admin_calls();
+        let repeated = call(&built, Some(Who::Admin), "POST", BLOCKED_USER_BLOCK, None).await;
+        let repeated_calls = keycloak_calls(&built);
+
+        assert_eq!(
+            (repeated.status, repeated.text()),
+            (first.status, first.text()),
+            "{mode:?}: the answer of a repeated block"
+        );
+        assert_eq!(
+            repeated.headers.get("content-type"),
+            first.headers.get("content-type"),
+            "{mode:?}: content type"
+        );
+        assert_eq!(
+            repeated_calls, first_calls,
+            "{mode:?}: the Keycloak traffic"
+        );
+        assert!(
+            blocked_at_is_first_block(&built, blocked).await,
+            "{mode:?}: the first time survived the failed repeat"
+        );
+        assert!(
+            blocked_at_is_just_now(&built, outsider).await,
+            "{mode:?}: the first block of the other customer was written before Keycloak failed"
+        );
+    }
+}
+
+/// A deleted customer is not blockable: 404 with no Keycloak call, and its blocked_at (whatever it
+/// had, set or null) is neither set nor refreshed. The conditional UPDATE keeps `deleted_at IS NULL`.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_deleted_customer_is_not_found_by_a_block_and_its_blocked_at_is_left_alone() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let deleted = built.fixture.as_ref().unwrap().id("deleted_user_id");
+    let route = "/api/platform-admin/customers/{deleted_user_id}/block";
+
+    for blocked_before in [false, true] {
+        if blocked_before {
+            set_blocked_at_to_first_block(&built, deleted).await;
+        }
+        built.app.stub.clear_admin_calls();
+        let answer = call(&built, Some(Who::Admin), "POST", route, None).await;
+        assert_eq!(
+            (answer.status, code_of(&answer).as_deref()),
+            (StatusCode::NOT_FOUND, Some("0x00080022")),
+            "blocked before: {blocked_before}: {}",
+            answer.text()
+        );
+        assert!(
+            keycloak_calls(&built).is_empty(),
+            "blocked before: {blocked_before}: no Keycloak call"
+        );
+        let stored = scalar(
+            &built,
+            "SELECT coalesce(blocked_at::text, 'null') FROM app_users WHERE id = '{deleted_user_id}'",
+        )
+        .await;
+        if blocked_before {
+            assert!(blocked_at_is_first_block(&built, deleted).await, "{stored}");
+        } else {
+            assert_eq!(stored, "null");
+        }
+    }
+}
+
+/// Three interleavings of a block and the writer it meets at the row lock, fixed by the lock:
+/// (a) the customer is deleted while the block waits: the re-checked WHERE no longer matches, 404,
+/// no Keycloak call, no time set; (b) an unblock commits while the block waits: the block starts
+/// a NEW time (the column was cleared); (c) a block commits while an unblock waits: the unblock
+/// clears it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_block_and_the_writer_it_waits_for_leave_a_coherent_row() {
+    assert_clean_environment();
+    const BLOCK_SQL: &str = "UPDATE app_users SET blocked_at = COALESCE";
+    const UNBLOCK_SQL: &str = "UPDATE app_users SET blocked_at = NULL";
+
+    // (a) deleted meanwhile
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    built.app.stub.clear_admin_calls();
+    let answer = answer_held_at_the_row_lock(
+        &built,
+        outsider,
+        CUSTOMER_BLOCK,
+        BLOCK_SQL,
+        &format!("UPDATE app_users SET deleted_at = NOW() WHERE id = '{outsider}'"),
+    )
+    .await;
+    assert_eq!(
+        (answer.status, code_of(&answer).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x00080022")),
+        "(a) {}",
+        answer.text()
+    );
+    assert!(keycloak_calls(&built).is_empty(), "(a) no Keycloak call");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{outsider_user_id}'"
+        )
+        .await,
+        "true",
+        "(a) a customer deleted while the block waited was not blocked"
+    );
+
+    // (b) unblocked meanwhile: the customer was blocked long ago, the rival clears it
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    set_blocked_at_to_first_block(&built, outsider).await;
+    let answer = answer_held_at_the_row_lock(
+        &built,
+        outsider,
+        CUSTOMER_BLOCK,
+        BLOCK_SQL,
+        &format!("UPDATE app_users SET blocked_at = NULL WHERE id = '{outsider}'"),
+    )
+    .await;
+    assert_eq!(
+        answer.status,
+        StatusCode::NO_CONTENT,
+        "(b) {}",
+        answer.text()
+    );
+    assert!(
+        blocked_at_is_just_now(&built, outsider).await,
+        "(b) the block that waited for an unblock sets a new time, not the old one"
+    );
+    assert!(!blocked_at_is_first_block(&built, outsider).await, "(b)");
+
+    // (c) blocked meanwhile: an unblock that waited for a block clears it
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    let answer = answer_held_at_the_row_lock(
+        &built,
+        outsider,
+        OUTSIDER_UNBLOCK,
+        UNBLOCK_SQL,
+        &format!(
+            "UPDATE app_users SET blocked_at = TIMESTAMPTZ '{FIRST_BLOCK}' WHERE id = '{outsider}'"
+        ),
+    )
+    .await;
+    assert_eq!(
+        answer.status,
+        StatusCode::NO_CONTENT,
+        "(c) {}",
+        answer.text()
+    );
+    assert_eq!(
+        listed_blocked_at(&built, outsider).await,
+        None,
+        "(c) the unblock that waited for a block cleared the time"
+    );
+}
+
+/// Blocks and unblocks of one customer at the same instant, repeated: every request answers 204 and
+/// the row is always coherent (blocked_at is NULL, or a recent time that the list shows), never a
+/// half state; a final block always leaves a time.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn blocks_racing_unblocks_leave_the_row_either_blocked_with_a_time_or_clear() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    for round in 0..8 {
+        let answers = futures_util::future::join_all((0..6).map(|n| {
+            let route = if n % 2 == 0 {
+                CUSTOMER_BLOCK
+            } else {
+                OUTSIDER_UNBLOCK
+            };
+            call(&built, Some(Who::Admin), "POST", route, None)
+        }))
+        .await;
+        for answer in &answers {
+            assert_eq!(
+                answer.status,
+                StatusCode::NO_CONTENT,
+                "round {round}: {}",
+                answer.text()
+            );
+        }
+        let listed = listed_blocked_at(&built, outsider).await;
+        let stored_recent = blocked_at_is_just_now(&built, outsider).await;
+        let stored_null = scalar(
+            &built,
+            "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+        )
+        .await
+            == "true";
+        assert_eq!(
+            (listed.is_some(), stored_recent, stored_null),
+            (!stored_null, !stored_null, stored_null),
+            "round {round}: the list and the row agree, and a set time is a recent one"
+        );
+    }
+    let last = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+    assert_eq!(last.status, StatusCode::NO_CONTENT);
+    assert!(blocked_at_is_just_now(&built, outsider).await);
+}
+
+/// Plain tier (no database): the SQL text of the two handlers. A block keeps an existing time in
+/// the one statement and only for a customer that is not deleted, and writes before Keycloak is
+/// asked; an unblock clears the column. A regression to an unconditional `SET blocked_at = NOW()`
+/// fails here without a database; the behaviour itself is pinned by the DB tests above.
+#[test]
+fn the_block_handler_keeps_an_existing_blocked_at_in_its_one_statement_and_unblock_clears_it() {
+    let main = include_str!("main.rs").replace("\r\n", "\n");
+    let from = main
+        .find("async fn admin_block_customer(")
+        .expect("admin_block_customer moved or renamed: point this guard at the new place");
+    let rest = &main[from..];
+    let split = rest
+        .find("async fn admin_unblock_customer(")
+        .expect("admin_unblock_customer moved or renamed: point this guard at the new place");
+    let (block, unblock) = rest.split_at(split);
+    let unblock = &unblock[..unblock
+        .find("async fn admin_delete_customer(")
+        .expect("the delete handler follows the unblock handler")];
+
+    let update = block
+        .find("UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \\\n")
+        .expect("the block UPDATE must keep an existing blocked_at (VEZHA-89)");
+    assert!(
+        block[update..].contains("WHERE id = $1 AND deleted_at IS NULL \\\n"),
+        "the block UPDATE must leave a deleted customer alone"
+    );
+    assert_eq!(
+        block.matches("blocked_at = ").count(),
+        1,
+        "exactly one statement writes blocked_at in the block handler"
+    );
+    assert!(
+        update
+            < block
+                .find("get_keycloak_admin_token")
+                .expect("the Keycloak admin token call"),
+        "the row is written before Keycloak is asked"
+    );
+    assert!(
+        unblock.contains("UPDATE app_users SET blocked_at = NULL \\\n"),
+        "an unblock must clear the column, so the next block starts a new time"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_deleted_customers_clusters_stay_usable_for_their_members() {
@@ -2825,4 +3511,38 @@ async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token()
             token.is_some()
         );
     }
+}
+
+/// VEZHA-93: the server row of the admin cluster list carries the server's `last_seen_at` (it was
+/// hard-coded `null`). Plain tier: the mapping alone; the value is written by the agent stream
+/// since VEZHA-173, so a connected agent's server shows when it was last heard.
+#[test]
+fn the_admin_server_summary_carries_last_seen_at_when_the_server_has_one() {
+    let at = crate::datetime::from_unix(1_700_000_000, 0).expect("a valid instant");
+    let server = |last_seen_at| crate::Server {
+        id: Uuid::nil(),
+        cluster_id: Uuid::nil(),
+        name: "web-01".to_string(),
+        hostname: None,
+        os: None,
+        pinned_ip: None,
+        platform_paused: false,
+        ingest_mode: "Active".to_string(),
+        alias: None,
+        ip_stick_mode: true,
+        created_at: at,
+        agent_version: None,
+        arch: None,
+        last_ip: None,
+        last_seen_at,
+        has_gui: None,
+    };
+    let seen = crate::admin_server_summary_to_response(&server(Some(at)));
+    assert_eq!(
+        seen.last_seen_at.as_deref(),
+        Some("2023-11-14T22:13:20+00:00"),
+        "a server that was heard shows when"
+    );
+    let never = crate::admin_server_summary_to_response(&server(None));
+    assert_eq!(never.last_seen_at, None, "a server never heard stays null");
 }
