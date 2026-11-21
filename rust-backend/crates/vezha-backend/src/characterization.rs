@@ -1061,8 +1061,10 @@ pub(crate) async fn build_database_app_behind_faults(
     Built,
     std::sync::Arc<crate::db_fault_harness::FaultyPostgres>,
 ) {
+    // (`Env::Metrics`, VEZHA-220: the metrics stand-in is reached directly; only the business
+    // pool is behind the faults)
     assert!(
-        matches!(env, Env::Plain | Env::Agent(_)),
+        matches!(env, Env::Plain | Env::Metrics | Env::Agent(_)),
         "{env:?} is not supported behind a fault endpoint"
     );
     let db = TestDb::create().await.expect("create the test database");
@@ -1070,10 +1072,18 @@ pub(crate) async fn build_database_app_behind_faults(
     let endpoint =
         std::sync::Arc::new(crate::db_fault_harness::FaultyPostgres::forwarding(db.url()).await);
     let stubs = start_stubs(env).await;
-    let app = builder_for(env, dirs, &stubs)
-        .database_through(db, endpoint.url())
-        .build()
-        .await;
+    let mut builder = builder_for(env, dirs, &stubs).database_through(db, endpoint.url());
+    if env == Env::Metrics {
+        let seed = suite
+            .seed_metrics
+            .expect("Env::Metrics needs the suite to provide seed_metrics");
+        let metrics_db = TestDb::create_empty()
+            .await
+            .expect("create the metrics stand-in database");
+        seed(&metrics_db, &fixture).await;
+        builder = builder.metrics_database(metrics_db);
+    }
+    let app = builder.build().await;
     let (mut ingress, mut agent) = (None, None);
     if let Env::Agent(script) = env {
         let (i, a) =

@@ -151,7 +151,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watchdog_tick / tunnel_watchdog_ends_all_three_tunnels_* / tunnel_watchdog_never_closes_a_session_that_is_still_authorised / sse_live_telemetry_ends_at_the_next_tick_* / sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_is_blocked / sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted",
-        "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s plus the tick's queries, between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage keeps a revoked user's session for its whole length plus up to a minute, with no bound (VEZHA-96 decision, the bound is VEZHA-214); (3) the platform-admin claim lives in the identity provider and is read at the upgrade only, so a platform admin whose claim is withdrawn keeps tunnels and the dashboard socket until they end; (4) the dashboard socket is re-checked for the account status only; (5) the historical-metrics SSE stream is authorised once and not re-checked (it is finite: it ends after its last chunk). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
+        "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s plus the tick's queries, between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage keeps a revoked user's session for its whole length plus up to a minute, with no bound (VEZHA-96 decision, the bound is VEZHA-214); (3) the platform-admin claim lives in the identity provider and is read at the upgrade only, so a platform admin whose claim is withdrawn keeps tunnels and the dashboard socket until they end; (4) the dashboard socket is re-checked for the account status only; (5) was the historical-metrics SSE stream, authorised once and not re-checked: FIXED by VEZHA-220, it is cut by the same watchdog with the Admin gate it is let in by (`sse_historical_stream_ends_at_the_next_tick_when_*`). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
     ),
     (
         "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
@@ -3415,6 +3415,323 @@ async fn sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is
         5,
         "{events:?}"
     );
+}
+
+// ---- the historical stream's session watchdog (VEZHA-220) ----------------------
+//
+// The historical-metrics stream is authorised once, at its start, by the Admin gate
+// `require_server_cluster_admin_db`, and used to be the only long-lived session nobody asked
+// again: a member removed (or blocked, or demoted) while a long history streamed kept receiving
+// it to the last hour. It is now cut by the same watchdog as the live stream, asking the Admin
+// gate of the tunnels (`SessionRecheck::RemoteControl`: the same decision as the route's own
+// gate, pinned for every kind of caller by
+// `ws_session_recheck_tests::db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree`).
+//
+// The stream of the fixture is four chunks and over in milliseconds, so the tests make it LONG
+// (`LONG_HISTORY_HOURS` hourly chunks, one bucket each) and HOLD it: `metric_samples_1m` becomes
+// a view whose scan waits at a gate the test opens chunk by chunk, so a test can stand with the
+// stream half delivered, change the rows behind it, jump the clock past a tick and see what the
+// tick did.
+
+/// Hours of history of web-01 in the long-stream tests: 200 chunks, the oldest sample at H-200 h.
+const LONG_HISTORY_HOURS: i64 = 200;
+
+/// Makes the history of web-01 long and gates its chunk queries. Returns a connection to the
+/// metrics stand-in for [`allow_chunks`] and [`wait_for_chunk_query`]. Nothing passes until the
+/// test allows it.
+async fn gate_the_history(built: &Built) -> tokio_postgres::Client {
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-gate")
+        .await
+        .expect("connect");
+    let web = built.fixture.as_ref().unwrap().id("server_id");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+                 ('{web}', 'cpu.total', 5, date_trunc('hour', NOW()) - interval '{LONG_HISTORY_HOURS} hours');
+             ALTER TABLE metric_samples_1m RENAME TO metric_samples_1m_real;
+             INSERT INTO metric_samples_1m_real (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT date_trunc('hour', NOW()) - make_interval(hours => h) + interval '10 minutes',
+                        '{web}', 'cpu.total', h, h, h, 1
+                 FROM generate_series(4, {LONG_HISTORY_HOURS}) AS h;
+             CREATE TABLE history_gate (allowed bigint NOT NULL);
+             INSERT INTO history_gate VALUES (0);
+             CREATE SEQUENCE history_calls;
+             CREATE FUNCTION history_gate_wait() RETURNS int LANGUAGE plpgsql AS $$
+             DECLARE n bigint := nextval('history_calls');
+             BEGIN
+                 LOOP
+                     EXIT WHEN n <= (SELECT allowed FROM history_gate);
+                     PERFORM pg_sleep(0.01);
+                 END LOOP;
+                 RETURN 1;
+             END $$;
+             CREATE VIEW metric_samples_1m AS
+                 SELECT r.* FROM metric_samples_1m_real r WHERE (SELECT history_gate_wait()) = 1;"
+        ))
+        .await
+        .expect("gate the history");
+    client
+}
+
+/// Lets the chunk queries up to number `n` (counted from the start of the stream) through.
+async fn allow_chunks(gate: &tokio_postgres::Client, n: i64) {
+    gate.execute("UPDATE history_gate SET allowed = $1", &[&n])
+        .await
+        .expect("move the gate");
+}
+
+/// Starts the count of chunk queries again and holds them all (the next stream starts at 1).
+async fn rewind_the_gate(gate: &tokio_postgres::Client) {
+    gate.batch_execute(
+        "SELECT setval('history_calls', 1, false); UPDATE history_gate SET allowed = 0",
+    )
+    .await
+    .expect("rewind the gate");
+}
+
+/// Waits (real time) until chunk query number `n` has reached the gate and is held there.
+async fn wait_for_chunk_query(gate: &tokio_postgres::Client, n: i64) {
+    within(&format!("chunk query {n} to reach the gate"), STEP, async {
+        loop {
+            let reached: i64 = gate
+                .query_one(
+                    "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM history_calls",
+                    &[],
+                )
+                .await
+                .expect("read the gate counter")
+                .get(0);
+            if reached >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// The next event that carries data (the keep-alive comments the jumps of the clock make are
+/// skipped).
+async fn next_data_event(stream: &mut SseStream, what: &str) -> serde_json::Value {
+    loop {
+        let event = stream.expect_event(what, STEP).await;
+        if event.iter().any(|line| line.starts_with("data: ")) {
+            return data_json(&event);
+        }
+    }
+}
+
+/// The data events among `events` (comments dropped), as JSON.
+fn data_events(events: &[Vec<String>]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter(|event| event.iter().any(|line| line.starts_with("data: ")))
+        .map(|event| data_json(event))
+        .collect()
+}
+
+/// A member whose access is revoked while a long history streams: the stream, held with three
+/// chunks delivered, ends at the next tick, with no further chunk and no `done` event (a client
+/// can tell a cut from a finished history), and the history does not resume when the hold is
+/// released. Unfixed, the stream is never ended: it waits for its hold and then runs to the end.
+async fn the_historical_stream_ends_at_the_next_tick_when(revoke: Revoke, user: &str) {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    allow_chunks(&gate, 3).await;
+    let mut stream = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
+    for chunk in 0..3 {
+        let event = next_data_event(&mut stream, "a chunk before the revocation").await;
+        assert_eq!(event["chunk"], chunk);
+        assert_eq!(event["done"], false);
+        assert!(event["totalChunks"].as_i64().unwrap() > LONG_HISTORY_HOURS);
+        assert_eq!(event["metrics"].as_array().unwrap().len(), 1, "{event}");
+    }
+    wait_for_chunk_query(&gate, 4).await;
+
+    // a tick that finds the user authorised leaves the half delivered stream alone
+    tick_and_settle().await;
+    assert!(
+        sse_is_still_open(&mut stream).await,
+        "a tick that found the user authorised ended the stream"
+    );
+
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(&built, "history-revoke", &revoke.sql(fixture, user)).await;
+    let_the_watchdog_run().await;
+    let leftovers = stream.read_to_end(STEP, 6).await;
+    assert!(
+        stream.ended(),
+        "{revoke:?}: the stream must end at the next tick, it is still held"
+    );
+    assert!(
+        data_events(&leftovers).is_empty(),
+        "{revoke:?}: a chunk or the done event came after the tick: {leftovers:?}"
+    );
+
+    // the hold is released: the history does not come back
+    allow_chunks(&gate, 1_000_000).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        stream
+            .next_event(Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+}
+
+macro_rules! historical_revocation_tests {
+    ($($name:ident => ($revoke:expr, $user:expr),)*) => {$(
+        #[tokio::test]
+        #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+        async fn $name() {
+            the_historical_stream_ends_at_the_next_tick_when($revoke, $user).await;
+        }
+    )*};
+}
+
+historical_revocation_tests! {
+    sse_historical_stream_ends_at_the_next_tick_when_the_member_is_removed => (Revoke::RemoveMember, "admin_user_id"),
+    sse_historical_stream_ends_at_the_next_tick_when_the_user_is_blocked => (Revoke::Block, "admin_user_id"),
+    sse_historical_stream_ends_at_the_next_tick_when_the_user_is_deleted => (Revoke::Delete, "admin_user_id"),
+    sse_historical_stream_ends_at_the_next_tick_when_the_admin_is_demoted_to_manager => (Revoke::DemoteToManager, "admin_user_id"),
+    sse_historical_stream_ends_at_the_next_tick_when_the_admin_is_demoted_to_viewer => (Revoke::DemoteToViewer, "admin_user_id"),
+    sse_historical_stream_ends_at_the_next_tick_when_the_server_is_deleted => (Revoke::DeleteServer, "admin_user_id"),
+    sse_historical_stream_ends_at_the_next_tick_when_the_server_moves_to_a_cluster_of_no_access => (Revoke::MoveServerToAClusterOfNoAccess, "admin_user_id"),
+}
+
+/// A member who keeps access gets the whole history, byte for byte what the stream sent before
+/// the watchdog: the same events, in the same order, ending with `done`, however many ticks go by
+/// while it is held half way and whatever happens to OTHER users meanwhile (a Manager removed, a
+/// Viewer blocked). The long hold does not make the tick give up on the business connection: the
+/// history is read on the metrics pool, the tick on the business pool, and the business
+/// connection is the same one at the end (a stalled tick would have replaced it).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_a_member_who_keeps_access_is_the_whole_history_across_ticks() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+
+    // the reference: nothing held, no tick
+    allow_chunks(&gate, 1_000_000).await;
+    let mut reference = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
+    assert_eq!(reference.head.header("cache-control"), Some("no-cache"));
+    let expected = data_events(&reference.read_to_end(STEP, 400).await);
+    assert!(
+        expected.len() as i64 > LONG_HISTORY_HOURS,
+        "{}",
+        expected.len()
+    );
+    assert_eq!(expected.last().unwrap()["done"], true);
+    for (index, event) in expected.iter().enumerate() {
+        assert_eq!(event["chunk"], index);
+    }
+
+    // the same history held after three chunks, with ticks and changes behind it
+    rewind_the_gate(&gate).await;
+    allow_chunks(&gate, 3).await;
+    let generation = built.app.state.business_db.as_ref().unwrap().generation();
+    let mut stream = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        got.push(next_data_event(&mut stream, "a chunk before the ticks").await);
+    }
+    wait_for_chunk_query(&gate, 4).await;
+    for tick in 1..=2 {
+        tick_and_settle().await;
+        assert!(
+            sse_is_still_open(&mut stream).await,
+            "the stream ended at tick {tick}, though its member kept the access"
+        );
+    }
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "history-others",
+        &format!(
+            "{}; {}",
+            Revoke::RemoveMember.sql(fixture, "manager_user_id"),
+            Revoke::Block.sql(fixture, "user_id")
+        ),
+    )
+    .await;
+    for tick in 3..=4 {
+        tick_and_settle().await;
+        assert!(
+            sse_is_still_open(&mut stream).await,
+            "the stream ended at tick {tick}, because of a change to other users"
+        );
+    }
+    assert_eq!(
+        built.app.state.business_db.as_ref().unwrap().generation(),
+        generation,
+        "a long history held on the metrics pool made the ticks replace the business connection"
+    );
+
+    allow_chunks(&gate, 1_000_000).await;
+    got.extend(data_events(&stream.read_to_end(STEP, 400).await));
+    assert!(stream.ended());
+    assert_eq!(got, expected, "the history changed");
+}
+
+/// A tick that gets no answer keeps the stream (the database drops packets: VEZHA-218), and the
+/// first tick that can ask after the network is back ends it, on the real router with real
+/// sockets, the production bound and a paused clock: the same rule as the live stream.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_survives_a_tick_nobody_answers_and_ends_at_the_next_one_that_can_ask()
+ {
+    let dirs = TestDirs::create();
+    let (built, endpoint) =
+        super::characterization::build_database_app_behind_faults(&SUITE, Env::Metrics, &dirs)
+            .await;
+    let gate = gate_the_history(&built).await;
+    allow_chunks(&gate, 3).await;
+    let mut stream = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
+    for _ in 0..3 {
+        next_data_event(&mut stream, "a chunk before the outage").await;
+    }
+    wait_for_chunk_query(&gate, 4).await;
+
+    // the member is removed, and then the network drops every packet to the business database
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "history-blackhole",
+        &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    endpoint.blackhole();
+
+    // tick 1: its statements go into the hole and wait, then the bound runs out: kept
+    let_the_watchdog_run().await;
+    eventually("a tick's statement to be swallowed", || {
+        endpoint.swallowed() >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        sse_is_still_open(&mut stream).await,
+        "a tick that waits ends nothing"
+    );
+    jump(Duration::from_secs(11)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        sse_is_still_open(&mut stream).await,
+        "a tick nobody answers must keep the historical stream"
+    );
+
+    // the network is back: the next tick asks on a new connection and sees the removal
+    endpoint.restore();
+    let_the_watchdog_run().await;
+    let leftovers = stream.read_to_end(STEP, 6).await;
+    assert!(
+        stream.ended(),
+        "the first tick that can ask must end the removed member's stream"
+    );
+    assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
 }
 
 // ---- the hub path of the agent proxies (suite 4's routes, live agent) ---------
