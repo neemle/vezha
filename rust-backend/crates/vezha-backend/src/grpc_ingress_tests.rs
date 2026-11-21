@@ -5249,12 +5249,10 @@ async fn a_mid_stream_read_failure_is_one_clean_log_line() {
         stream.send_raw(bytes).await;
         // the server ends the stream after the failed read
         let ended = tokio::time::timeout(STEP, async {
-            loop {
-                match stream.next(Duration::from_millis(200)).await {
-                    Inbound::Message(_) | Inbound::Silent => continue,
-                    _ => break,
-                }
-            }
+            while matches!(
+                stream.next(Duration::from_millis(200)).await,
+                Inbound::Message(_) | Inbound::Silent
+            ) {}
         })
         .await;
         assert!(ended.is_ok(), "{name}: the stream ended");

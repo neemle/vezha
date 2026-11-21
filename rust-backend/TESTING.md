@@ -1761,12 +1761,55 @@ reported is chosen after the work, in a fixed order. `now - timestamp` became `a
 timestamp of `i64::MIN` made the old subtraction overflow: a panic in a debug build).
 
 Tests: `src/grpc_modes/hello_refusal_tests.rs` (plain tier: the decode shapes over the real ingress
-server, the log without peer bytes, the causes, the uniform Welcome, a structural test that no branch
-skips the HMAC, and a timing smoke test within 0.75x to 1.35x on the best of 15 interleaved rounds);
+server, the log without peer bytes, the causes, the uniform Welcome, a source scan that no branch
+returns early, a COUNT of the proof work per branch, and a timing smoke test);
 `every_identity_refusal_is_the_same_welcome_on_the_wire` and
 `the_real_cause_of_an_identity_refusal_is_logged_with_the_server_id_only` in `grpc_ingress_tests.rs`
 (DB tier). Re-recorded snapshots: `handshake_identity_matrix`, `handshake_matrix`,
 `handshake_first_message_matrix`, and the header text of `handshake_licence_matrix`.
+
+QA additions (VEZHA-176 QA):
+
+* The structural guard counts instead of reading: `identity_mac` and `identity_compare` are the one
+  place the proof's MAC is computed and compared, and a test seam (`grpc_modes::proof_work`, per
+  thread, compiled only in tests) counts the calls and remembers the key.
+  `every_branch_of_the_identity_check_computes_one_mac_and_makes_one_comparison` asserts, for 16
+  branches (good proof,
+  wrong, stale, future, `i64::MIN`/`MAX`, no fields, not hex, empty, truncated, huge fields, and
+  the unknown-id variants), exactly one MAC under the caller's key and one comparison. The planted
+  "HMAC skipped for an unknown id" used to pass the source scan (the call was still in the function);
+  it now fails this test with `macs: 0`.
+  `the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_server` (DB tier) does
+  the same for `verify_hello_identity` against the real
+  database: the dummy key for an id that is not a server, the stored secret for a server with one,
+  nothing for a server without one.
+* The timing smoke test keeps taking rounds (at least 15, at most 400) until the fastest round of
+  every case sits inside its band, so load only delays it and a branch that really does less work
+  (0.2x to 0.5x) never gets inside. 20 runs under 8 busy loops: all green, 15 rounds each.
+* `the_whole_wire_envelope_of_every_identity_refusal_is_the_same_and_as_fast` (DB tier): headers,
+  Welcome bytes, the end of the stream and the trailers are the same for 10 refusals including
+  hellos with 3.5 MiB of fields and a timestamp at `i64::MAX`; the median latency of an unknown id,
+  a wrong proof, a stale proof and a hello without proof are within 0.95x to 1.0x on the real wire.
+* `a_server_id_that_is_not_a_uuid_gets_one_answer_and_never_reaches_the_log` (DB tier): NUL,
+  non-ASCII, an ANSI escape with a forged log line, a megabyte: one answer, none of it in the log.
+* `a_mid_stream_read_failure_is_one_clean_log_line` (DB tier): the `?err` of `run_agent_loop` is
+  tonic's `Debug` of the status; its text is the decoder's words with the message type and numbers,
+  escaped by `Debug`, never a string the peer chose: one line, no control character.
+* `an_unreadable_enrolment_request_gets_one_fixed_text_and_nothing_of_the_decoder` (plain tier):
+  tonic decodes the request of a UNARY Enrollment method before the handler and answered with its
+  own words (`failed to decode Protobuf message: JoinWithOtpRequest.otp: invalid string value`, `decoded
+  message length too large: found N bytes, the limit is: 4194304 bytes`). A layer on the enrolment
+  server (`scrub_decode_status`) keeps the gRPC code and sets `[0x000C0017] request could not be
+  read`; our handlers' own texts are untouched
+  (`the_decode_text_layer_leaves_the_texts_of_the_handlers_alone`, DB tier).
+
+What an unauthenticated peer can still learn (not changed here): a hello for an id that is NOT a
+UUID gets `Invalid server_id` (the format only); a hello for a server WITHOUT an identity secret is
+ADMITTED (TASK-039-A, VEZHA-158), a hello for any other id (unknown, or a server with a secret and
+no valid proof) is the uniform refusal. So the one oracle left is "this id is an existing server
+with no secret", which is also what lets that id be taken over; it does not tell an unknown id from
+an enrolled server any more. The other spellings of a UUID the parser accepts (simple, braced, URN,
+upper case) reach the same server and give the same answer.
 
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 

@@ -2548,8 +2548,9 @@ where
     info!(%bind_addr, "enrollment mode started");
 
     tonic::transport::Server::builder()
-        .layer(tower::ServiceBuilder::new().map_response(scrub_decode_status))
-        .add_service(grpc::enrollment_server::EnrollmentServer::new(service))
+        .add_service(ScrubDecodeStatus(
+            grpc::enrollment_server::EnrollmentServer::new(service),
+        ))
         .serve_with_shutdown(bind_addr, shutdown)
         .await
         .context("enrollment gRPC server terminated with error")
@@ -2584,16 +2585,50 @@ fn scrub_decode_status<B>(mut response: axum::http::Response<B>) -> axum::http::
     };
     if is_decode_failure {
         warn!("enrolment: a request could not be read (undecodable or over the size limit)");
-        headers.insert(
-            "grpc-message",
-            axum::http::HeaderValue::from_static(UNREADABLE_REQUEST_TEXT_ENCODED),
-        );
+        // (spaces percent-encoded, as `grpc-message` carries them)
+        if let Ok(text) =
+            axum::http::HeaderValue::from_str(&UNREADABLE_REQUEST_TEXT.replace(' ', "%20"))
+        {
+            headers.insert("grpc-message", text);
+        }
     }
     response
 }
 
-/// [`UNREADABLE_REQUEST_TEXT`] as it travels in `grpc-message` (spaces percent-encoded).
-const UNREADABLE_REQUEST_TEXT_ENCODED: &str = "[0x000C0017]%20request%20could%20not%20be%20read";
+/// The Enrollment service with [`scrub_decode_status`] applied to every response (a thin wrapper
+/// built on tonic's own re-exports: no new dependency).
+#[derive(Clone)]
+struct ScrubDecodeStatus<S>(S);
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for ScrubDecodeStatus<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for ScrubDecodeStatus<S>
+where
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
+        >,
+    S::Future: Send + 'static,
+    S::Error: 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut tonic::codegen::Context<'_>,
+    ) -> tonic::codegen::Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        let future = self.0.call(request);
+        Box::pin(async move { future.await.map(scrub_decode_status) })
+    }
+}
 
 pub async fn run_ingress_server<F>(
     bind_addr: SocketAddr,
