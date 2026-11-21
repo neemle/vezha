@@ -6,10 +6,16 @@
   } @else if (server()) {
     <div class="page-header">
       <h1>{{ 'vnc.title' | translate }} {{ server()!.name || server()!.hostname }}</h1>
-      <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+      <nz-tag [nzColor]="revoked() ? 'red' : connected() ? 'green' : 'orange'">
         {{ connected() ? ('vnc.connected' | translate) : ('vnc.disconnected' | translate) }}
       </nz-tag>
     </div>
+    @if (revoked()) {
+      <div class="error-message" role="alert">
+        <strong>{{ 'accessRevoked.title' | translate }}</strong>
+        {{ 'accessRevoked.hint' | translate }}
+      </div>
+    }
 
     @if (isWindows() && rdpState() === 'connected') {
       <div class="rdp-toolbar">
