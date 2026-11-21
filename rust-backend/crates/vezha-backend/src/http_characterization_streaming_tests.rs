@@ -3627,14 +3627,10 @@ async fn open_nats_tunnel_excluding(
     let prefix = format!("vezha.tunnel.{server}.to-agent.");
     let start = within("the start message on NATS", STEP, async {
         loop {
-            if let Some(p) = nats
-                .published_on(&prefix)
-                .into_iter()
-                .find(|p| {
-                    p.subject.ends_with(&format!(".{start_kind}"))
-                        && !known.iter().any(|s| p.subject.contains(*s))
-                })
-            {
+            if let Some(p) = nats.published_on(&prefix).into_iter().find(|p| {
+                p.subject.ends_with(&format!(".{start_kind}"))
+                    && !known.iter().any(|s| p.subject.contains(*s))
+            }) {
                 return p;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3938,7 +3934,10 @@ async fn a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends()
         ingress.end_agent(&agent).await;
         let (code, reason) = expect_agent_gone_close(&mut ws, start_kind).await;
         assert_eq!(code, 1000, "{start_kind}: a normal close");
-        assert!(!reason.is_empty(), "{start_kind}: the close frame names a reason");
+        assert!(
+            !reason.is_empty(),
+            "{start_kind}: the close frame names a reason"
+        );
     }
 }
 

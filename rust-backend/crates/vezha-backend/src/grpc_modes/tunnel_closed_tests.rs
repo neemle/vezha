@@ -295,7 +295,11 @@ async fn a_mass_end_publishes_at_most_the_cap() {
     let ended = Instant::now();
     rig.end(&a).await;
     let closed = rig.wait_closed(NATS_SESSIONS_PER_SERVER_MAX).await;
-    assert!(ended.elapsed() < SHORT_BOUND * 3, "took {:?}", ended.elapsed());
+    assert!(
+        ended.elapsed() < SHORT_BOUND * 3,
+        "took {:?}",
+        ended.elapsed()
+    );
     assert_eq!(closed.len(), NATS_SESSIONS_PER_SERVER_MAX);
     assert_eq!(
         rig.hub.tunnel_relay_stats().closed_published,
@@ -335,9 +339,7 @@ async fn a_browser_node_of_the_previous_version_gets_one_empty_frame() {
     let rig = rig().await;
     let a = rig.connect().await;
     let s = session();
-    let old_node = async_nats::connect(rig.stub.url())
-        .await
-        .expect("old node");
+    let old_node = async_nats::connect(rig.stub.url()).await.expect("old node");
     let mut sub = old_node
         .subscribe(format!("vezha.tunnel-out.{s}.>"))
         .await
@@ -373,7 +375,10 @@ async fn a_closed_message_of_the_sessions_owner_closes_and_is_never_a_payload() 
     );
     // frames are still frames, with an owner and (an older ingress node) without
     let terminal = format!("vezha.tunnel-out.{s}.terminal.{mine}");
-    assert_eq!(classify(&hub, &terminal, &s, mine), TunnelOutVerdict::Payload);
+    assert_eq!(
+        classify(&hub, &terminal, &s, mine),
+        TunnelOutVerdict::Payload
+    );
     let legacy = format!("vezha.tunnel-out.{s}.vnc");
     assert_eq!(classify(&hub, &legacy, &s, mine), TunnelOutVerdict::Payload);
     assert_eq!(hub.tunnel_relay_stats().out_legacy_accepted, 1);
@@ -409,11 +414,20 @@ async fn a_closed_message_without_an_owner_is_always_ignored() {
     let hub = AgentHub::new();
     let (s, mine) = (session(), Uuid::new_v4());
     let ownerless = format!("vezha.tunnel-out.{s}.closed");
-    assert_eq!(classify(&hub, &ownerless, &s, mine), TunnelOutVerdict::Refused);
+    assert_eq!(
+        classify(&hub, &ownerless, &s, mine),
+        TunnelOutVerdict::Refused
+    );
     hub.set_tunnel_out_requires_owner(true);
-    assert_eq!(classify(&hub, &ownerless, &s, mine), TunnelOutVerdict::Refused);
+    assert_eq!(
+        classify(&hub, &ownerless, &s, mine),
+        TunnelOutVerdict::Refused
+    );
     hub.set_tunnel_out_requires_owner(false);
-    assert_eq!(classify(&hub, &ownerless, &s, mine), TunnelOutVerdict::Refused);
+    assert_eq!(
+        classify(&hub, &ownerless, &s, mine),
+        TunnelOutVerdict::Refused
+    );
     let stats = hub.tunnel_relay_stats();
     assert_eq!(stats.out_closed_unattributed_ignored, 3);
     assert_eq!(
