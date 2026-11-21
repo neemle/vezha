@@ -385,6 +385,40 @@ Decisions of the TL review of VEZHA-218 (what the design does NOT do, on purpose
   socket still waits for the operating system (as before VEZHA-218; a session tick is the only
   caller that gives up on a statement).
 
+#### What a revoked user sees, and when (VEZHA-221)
+
+- **Latency: up to 60 s, plus the outage grace.** A revocation (removed from the cluster, blocked,
+  deleted, demoted below Admin for a tunnel, server deleted; VEZHA-139, 218, 219, 220) takes effect
+  at the NEXT watchdog tick, so the session lives up to `WS_REAUTH_INTERVAL` (60 s) after the change
+  in the database, and longer while ticks get no answer (VEZHA-214). A new upgrade or request is
+  refused at once; only the session that was already open waits for its tick.
+- **No signal on the wire (known limit).** The backend ends a tunnel by dropping its socket (no close
+  frame, so the browser reports a plain 1006) and ends an SSE body without a final event. A final
+  "access revoked" close frame or event was considered and NOT added: the socket is moved into the
+  session future that the watchdog drops (`run_ws_with_session_watchdog`), so a frame needs the relay
+  of three tunnel kinds restructured to hand the socket back, and the SSE stream ends through
+  `take_until`, which has no place for a last event. That is not tiny, so it stays a documented limit.
+  Swagger does not describe it (it is generally stale).
+- **So the browser asks (frontend, `core/services/access-probe.ts`).** After a socket of the terminal,
+  VNC or docker exec ends, `WebSocketService.connectReconnecting` (option `accessProbeUrl`) sends ONE
+  authenticated `GET /api/clusters/{cluster}/servers/{server}` before the next reconnect, at most once
+  per 15 s while upgrades keep failing and never while one is in flight. That route runs the
+  membership gate of the live-telemetry stream (and `require_user`, which refuses a blocked or
+  deleted account), so a 403 or 404 WITH A JSON BODY (the backend's `ApiError`; an HTML 403/404 of a
+  proxy is no verdict) means access was revoked: the socket stops for good and the page says so
+  (`accessRevoked.*` in the i18n files, `en` and `uk`; other languages fall back to `en`). A network
+  error, a timeout (5 s), 401 or 5xx is no verdict and the bounded, jittered 0.5 s to 5 s reconnect
+  ladder goes on. The container list does the same once when its `EventSource` ends CLOSED, before
+  choosing between the revoked message and the licence error (a probe that does not say revoked keeps
+  the licence message).
+- **Limit of the probe.** The tunnels use the Admin gate and the probe the membership gate, so a user
+  who was only DEMOTED to Manager or Viewer still reads the server: the probe says "accessible", the
+  terminal keeps reconnecting with the ladder (the upgrade is refused 403 each time) and shows the
+  old "[disconnected, reconnecting...]". A probe of the Admin gate itself would need a cheap GET behind
+  `verify_server_admin_access`; the only one today (container logs) round-trips to the agent. Other
+  live-stream pages (processes, services, web stats, stream web) still show their licence error when
+  their `EventSource` ends CLOSED after a revocation; the probe helper is reusable for them.
+
 ### HTTP characterization suites (VEZHA-44, VEZHA-45, VEZHA-46)
 
 Pin what the router answers today (status, selected headers, body) as
