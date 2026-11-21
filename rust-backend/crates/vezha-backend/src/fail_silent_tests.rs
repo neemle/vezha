@@ -142,22 +142,68 @@ async fn a_typed_line_that_cannot_be_audited_does_not_touch_the_session() {
         user_email: "op@vezha.test".to_string(),
         cmd_buf: String::new(),
         in_escape: false,
+        writer: None,
     };
+    // two separate frames and a two-line block in a third: every row is counted by the session's
+    // writer task (VEZHA-156: one task per session; it counts each row, it never skips a batch)
     for _ in 0..2 {
-        audit.ingest(format!("echo {SECRET}\r").as_bytes());
-        audit.flush_command();
+        audit.feed(format!("echo {SECRET}\r").as_bytes());
     }
-    for _ in 0..500 {
-        if failures() >= before + 2 {
-            break;
-        }
-        tokio::time::sleep(StdDuration::from_millis(10)).await;
-    }
-    assert!(failures() >= before + 2, "both lines were counted");
+    audit.feed(format!("echo {SECRET}\recho {SECRET}\r").as_bytes());
+    // the end of the session waits for the queue, so the counts are in when it returns
+    audit.finish().await;
+    assert!(
+        failures() >= before + 4,
+        "every one of the four lines was counted ({before} -> {})",
+        failures()
+    );
     assert!(audit.cmd_buf.is_empty(), "the terminal's buffer is its own");
-    audit.ingest(b"ls\r");
+    audit.feed(b"ls");
     assert_eq!(audit.cmd_buf.trim(), "ls", "the session keeps taking lines");
     assert!(!log.text().contains(SECRET), "no content in the log");
+}
+
+/// A database that takes the INSERT of a command row and never answers it (VEZHA-156): the end of
+/// the session must not wait for ever for the writer task (the handler would hang, and the
+/// TerminalClose row after it would never be written). `finish_within` stops the writer at its
+/// bound, counts the loss and logs it (without content); the lines typed after the stall are
+/// not an unbounded memory sink either, because the queue ends with the session.
+#[tokio::test]
+async fn the_end_of_a_session_does_not_wait_for_ever_for_a_stalled_audit_writer() {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let pool = PgPool::new(fake.url(), "fail-silent-test").await.unwrap();
+    let (log, _guard) = capture_warnings();
+    let before = failures();
+    let mut audit = TerminalAuditCtx {
+        pool: Some(pool),
+        cluster_id: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        server_id: Uuid::new_v4(),
+        ip: None,
+        user_email: "op@vezha.test".to_string(),
+        cmd_buf: String::new(),
+        in_escape: false,
+        writer: None,
+    };
+    audit.feed(format!("echo {SECRET}\rpwd\r").as_bytes());
+    let started = Instant::now();
+    audit.finish_within(StdDuration::from_millis(300)).await;
+    assert!(
+        started.elapsed() < StdDuration::from_secs(10),
+        "the drain is bounded, it took {:?}",
+        started.elapsed()
+    );
+    assert!(failures() > before, "the dropped queue is counted");
+    let log = log.text();
+    assert!(
+        log.lines().any(|line| line.contains("ERROR")
+            && line.contains("TerminalCommand")
+            && line.contains("audit row NOT written")
+            && line.contains("not written in time")),
+        "{log}"
+    );
+    assert!(!log.contains(SECRET), "no content in the log: {log}");
+    assert!(audit.writer.is_none(), "the writer is gone");
 }
 
 /// The three terminal rows and the server-write rows all go through the counting helper; a

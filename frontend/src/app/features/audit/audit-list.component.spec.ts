@@ -118,6 +118,27 @@ describe('AuditListComponent', () => {
     expect(component.totalItems()).toBe(0);
   });
 
+  // VEZHA-156: the terminal audit stores up to 8 KiB per row, usually without a space to break
+  // at; the command must wrap inside its cell instead of widening the whole table.
+  it('should wrap a long typed command inside its cell', async () => {
+    const command = 'x'.repeat(8192);
+    auditServiceSpy.getByCluster.mockReturnValue(of({
+      ...mockPage,
+      items: [{ ...mockPage.items[0], action: 'TerminalCommand', metadata: { command } }],
+    }));
+
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const cmd = (fixture.nativeElement as HTMLElement).querySelector('code.cmd') as HTMLElement;
+    expect(cmd).not.toBeNull();
+    expect(cmd.textContent).toBe(command);
+    const style = getComputedStyle(cmd);
+    expect(style.whiteSpace).toBe('pre-wrap');
+    expect(style.overflowWrap).toBe('anywhere');
+  });
+
   it('should start with default page size of 50', () => {
     expect(component.pageSize()).toBe(50);
   });
