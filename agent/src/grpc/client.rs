@@ -39,6 +39,37 @@ fn log_grpc_status_safely(prefix: &str, e: &tonic::Status) {
     }
 }
 
+/// The server's reason codes for a refused join (`0x000C0002`) or reconnect (`0x000C0003`) code
+/// (`NotFound`, "Invalid or expired OTP"). A wrong, expired, unknown and locked code are answered
+/// exactly alike on purpose (a distinct answer would tell a guesser which codes exist), so the
+/// agent cannot tell them apart either, and the one thing the user can do is the same for all
+/// of them: get a new code (VEZHA-232).
+const OTP_REFUSAL_CODES: &[&str] = &["0x000C0002", "0x000C0003"];
+
+/// The user-facing line for a refused enrolment code, or `None` for any other failure. The
+/// server's reason code stays in the line (for support). It must not say whether the code was
+/// locked, wrong or expired, and it must not promise that a retry will work: no retry loop.
+/// ASCII only (the Windows console).
+pub(crate) fn otp_refusal_hint(e: &tonic::Status) -> Option<String> {
+    if e.code() != tonic::Code::NotFound {
+        return None;
+    }
+    let code = OTP_REFUSAL_CODES
+        .iter()
+        .find(|c| e.message().contains(&format!("[{c}]")))?;
+    Some(format!(
+        "Invalid or expired code: ask an Admin for a new one [{code}]"
+    ))
+}
+
+/// Log an enrolment RPC failure, plus the hint of [`otp_refusal_hint`] when it applies.
+fn report_enrollment_failure(prefix: &str, e: &tonic::Status) {
+    log_grpc_status_safely(prefix, e);
+    if let Some(hint) = otp_refusal_hint(e) {
+        tracing::error!("{hint}");
+    }
+}
+
 use super::proto::{
     enrollment_client::EnrollmentClient,
     JoinWithOtpRequest, JoinWithOtpResponse,
@@ -69,7 +100,7 @@ pub async fn join_with_otp(
         })
         .await
         .map_err(|e| {
-            log_grpc_status_safely("JoinWithOtp RPC failed", &e);
+            report_enrollment_failure("JoinWithOtp RPC failed", &e);
             e
         })?;
 
@@ -91,7 +122,11 @@ pub async fn reconnect_with_otp(
             server_id: server_id.to_string(),
             reconnect_otp: otp.to_string(),
         })
-        .await?;
+        .await
+        .map_err(|e| {
+            report_enrollment_failure("ReconnectWithOtp RPC failed", &e);
+            e
+        })?;
 
     Ok(response.into_inner())
 }
@@ -203,6 +238,98 @@ mod tests {
             cur = s.source();
         }
         out
+    }
+
+    /// Runs `f` under a subscriber that writes the log lines into a buffer and returns them.
+    fn captured_log(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    const HINT: &str = "Invalid or expired code: ask an Admin for a new one";
+
+    /// VEZHA-232: the old output was only `JoinWithOtp RPC failed ... [0x000C0002] Invalid or
+    /// expired OTP`; it now carries the hint too, and the original line (with the server's code)
+    /// is still there.
+    #[test]
+    fn join_refusal_log_has_hint_and_keeps_the_original_line() {
+        let log = captured_log(|| {
+            report_enrollment_failure(
+                "JoinWithOtp RPC failed",
+                &tonic::Status::not_found("[0x000C0002] Invalid or expired OTP"),
+            )
+        });
+        assert!(log.contains("JoinWithOtp RPC failed: code="), "{log}");
+        assert!(log.contains("message=[0x000C0002] Invalid or expired OTP"), "{log}");
+        assert!(log.contains(&format!("{HINT} [0x000C0002]")), "{log}");
+    }
+
+    #[test]
+    fn reconnect_refusal_log_has_hint_with_its_own_code() {
+        let log = captured_log(|| {
+            report_enrollment_failure(
+                "ReconnectWithOtp RPC failed",
+                &tonic::Status::not_found("[0x000C0003] Invalid or expired OTP"),
+            )
+        });
+        assert!(log.contains("message=[0x000C0003] Invalid or expired OTP"), "{log}");
+        assert!(log.contains(&format!("{HINT} [0x000C0003]")), "{log}");
+        assert!(!log.contains("0x000C0002"), "{log}");
+    }
+
+    #[test]
+    fn hint_mapping_only_for_the_otp_refusal() {
+        let join = otp_refusal_hint(&tonic::Status::not_found("[0x000C0002] Invalid or expired OTP"));
+        assert_eq!(join.as_deref(), Some("Invalid or expired code: ask an Admin for a new one [0x000C0002]"));
+        let reconnect =
+            otp_refusal_hint(&tonic::Status::not_found("[0x000C0003] Invalid or expired OTP"));
+        assert_eq!(reconnect.as_deref(), Some("Invalid or expired code: ask an Admin for a new one [0x000C0003]"));
+        // other failures get no hint (and no retry advice): the server being down, a bad
+        // request, another reason code, the same code under another gRPC status
+        for s in [
+            tonic::Status::unavailable("[0x000C0001] database unavailable"),
+            tonic::Status::invalid_argument("[0x000C000C] malformed id"),
+            tonic::Status::unauthenticated("[0x000C0004] Invalid bootstrap token"),
+            tonic::Status::not_found("[0x000C000B] server not found"),
+            tonic::Status::internal("[0x000C0002] Invalid or expired OTP"),
+            tonic::Status::not_found("Invalid or expired OTP"),
+        ] {
+            assert_eq!(otp_refusal_hint(&s), None, "{s:?}");
+            let log = captured_log(|| report_enrollment_failure("X failed", &s));
+            assert!(!log.contains("ask an Admin"), "{log}");
+        }
+    }
+
+    /// The hint is the same for every refusal (no oracle: it must not name a lock, a wrong
+    /// code or an expiry), is ASCII, and does not promise that the lock goes away or stays.
+    #[test]
+    fn hint_is_uniform_ascii_and_says_nothing_about_the_lock() {
+        let hint = otp_refusal_hint(&tonic::Status::not_found("[0x000C0002] Invalid or expired OTP"))
+            .unwrap()
+            .to_lowercase();
+        assert!(hint.is_ascii());
+        for word in ["lock", "wrong", "attempt", "retry", "try again", "wait", "minute"] {
+            assert!(!hint.contains(word), "{hint}");
+        }
     }
 
     #[test]
