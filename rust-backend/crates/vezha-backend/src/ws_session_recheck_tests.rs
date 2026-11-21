@@ -1573,6 +1573,52 @@ async fn db_the_recheck_decides_every_case_of_the_table_without_the_grants_table
     run_table(|| DatabaseWorld::new(false), true, false).await;
 }
 
+/// The historical-metrics stream is let in by `require_server_cluster_admin_db` (after the status
+/// check of `require_user_from_token`) and cut by the `RemoteControl` recheck (VEZHA-220). They
+/// are two implementations of one rule, so a change to either must not leave a user the stream
+/// lets in and the tick ends at once, or the other way round: every user of the table, in every
+/// scenario of it, with and without the legacy grants table, is asked both ways.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree() {
+    let mut compared = 0;
+    for grants_table in [true, false] {
+        for scenario in SCENARIOS {
+            if matches!(scenario.change, Change::DeleteGrant(_)) && !grants_table {
+                continue;
+            }
+            let world = DatabaseWorld::new(grants_table).await;
+            world.apply(scenario.change).await;
+            for who in ALL
+                .into_iter()
+                .filter(|w| grants_table || !matches!(w, Who::GrantOnly | Who::GrantViewer))
+            {
+                let auth = world.auth(who);
+                let user = auth.user_id;
+                // what the route does at the start: the account, then the Admin gate
+                let admitted = reject_if_blocked_or_deleted(world.state(), &user)
+                    .await
+                    .is_ok()
+                    && require_server_cluster_admin_db(&world.client, world.server(), &auth)
+                        .await
+                        .is_ok();
+                let recheck = SessionRecheck::RemoteControl {
+                    server_id: world.server(),
+                    auth,
+                };
+                let kept = session_tick(world.state(), user, &recheck).await == KEEP;
+                assert_eq!(
+                    admitted, kept,
+                    "{} (grants table: {grants_table}): {who:?}: the route admits={admitted}, the tick keeps={kept}",
+                    scenario.name
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 100, "only {compared} cases were compared");
+}
+
 /// A gate that cannot be ASKED is not a gate that says no. The status lookup passes (`app_users`
 /// is fine) and one table of the gate is unreadable, which is what a failing statement in the
 /// middle of a tick looks like: the verdict is KEEP for both kinds of session, and the next tick,
