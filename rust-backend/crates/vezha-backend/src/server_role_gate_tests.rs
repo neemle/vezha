@@ -520,3 +520,112 @@ async fn role_gates_follow_the_ladder_on_the_database_with_the_grants_table() {
 async fn role_gates_follow_the_ladder_on_the_database_without_the_grants_table() {
     database_world(false).await;
 }
+
+/// Every handler that sends a command to an agent must call the gate of its command first. The
+/// QA of VEZHA-216 found no sibling of the seven read routes, and this keeps it that way: every
+/// handler of main.rs that reaches `execute_agent_command` / `run_agent_json_command` is
+/// classified by the command it sends; a handler that sends a command nobody classified, sends
+/// before it calls its gate, or sends without calling it, fails here, and so does a second way
+/// to put a command on the wire.
+#[test]
+fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first() {
+    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let source = &full[..full
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("the tests module of main.rs")];
+    // (gate, command numbers): the seven reads of VEZHA-216, the eight writes of VEZHA-104, the
+    // container logs (VEZHA-141) and the image prune (VEZHA-137)
+    let classes: [(&str, &[i32]); 4] = [
+        (
+            "verify_server_forensics_read_access",
+            &[21, 22, 24, 28, 30, 31, 34],
+        ),
+        (
+            "verify_server_forensics_write_access",
+            &[20, 23, 25, 26, 27, 29, 32, 33],
+        ),
+        ("verify_server_container_logs_access", &[15]),
+        ("verify_server_manager_access", &[18]),
+    ];
+    let mut seen: Vec<i32> = Vec::new();
+    let mut variable_senders: Vec<String> = Vec::new();
+    for item in source.split("\n}\n") {
+        let Some(at) = item.find("async fn ") else {
+            continue;
+        };
+        let signature = &item[at..];
+        let name: String = signature["async fn ".len()..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.starts_with("execute_agent_command") || name == "run_agent_json_command" {
+            continue; // the senders themselves
+        }
+        for marker in ["run_agent_json_command(", "execute_agent_command("] {
+            let mut from = 0;
+            while let Some(found) = signature[from..].find(marker) {
+                let call = from + found;
+                from = call + marker.len();
+                let command = signature[from..]
+                    .split(',')
+                    .nth(2)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let gate_of = |needle: &str| signature.find(needle);
+                match command.parse::<i32>() {
+                    Ok(number) => {
+                        seen.push(number);
+                        let (gate, _) = classes
+                            .iter()
+                            .find(|(_, numbers)| numbers.contains(&number))
+                            .unwrap_or_else(|| {
+                                panic!("{name} sends command {number}, which no gate classifies")
+                            });
+                        let gate_at = gate_of(&format!("{gate}(&state"))
+                            .unwrap_or_else(|| panic!("{name} sends {number} without {gate}"));
+                        assert!(
+                            gate_at < call,
+                            "{name} calls {gate} AFTER sending command {number}"
+                        );
+                        assert!(
+                            signature.find("require_user(").is_some_and(|u| u < gate_at),
+                            "{name}: require_user comes before {gate}"
+                        );
+                    }
+                    Err(_) => {
+                        // the service and container control routes build the number from the action
+                        variable_senders.push(name.clone());
+                        let gate_at = gate_of("verify_server_manager_access(&state")
+                            .unwrap_or_else(|| panic!("{name} sends {command} without the gate"));
+                        assert!(gate_at < call, "{name}: the gate comes after the send");
+                    }
+                }
+            }
+        }
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        vec![
+            15, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+        ],
+        "the command numbers the handlers send"
+    );
+    variable_senders.sort();
+    variable_senders.dedup();
+    assert_eq!(variable_senders, ["control_container", "control_service"]);
+    // exactly one way to put a command on the local stream, and the two NATS publishers
+    // (the relay of execute_agent_command and the upgrade) are the only ones
+    assert_eq!(
+        source.matches(".send_command(").count(),
+        1,
+        "a second way to send a command to a connected agent"
+    );
+    assert_eq!(
+        source.matches("format!(\"vezha.cmd.{server_id}\")").count(),
+        2,
+        "a second publisher on vezha.cmd.*"
+    );
+}
