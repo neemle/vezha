@@ -109,6 +109,8 @@ mod telegram_stub;
 #[cfg(test)]
 mod telemetry_redaction_tests;
 #[cfg(test)]
+mod terminal_audit_tests;
+#[cfg(test)]
 mod tunnel_relay_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;
@@ -16667,11 +16669,24 @@ struct TerminalAuditCtx {
 }
 
 impl TerminalAuditCtx {
-    /// Flush the buffered command to audit log in a background task (non-blocking).
-    fn flush_command(&mut self) {
+    /// Take the buffered line: trimmed, `None` when it is empty (an empty line stores no row).
+    fn take_line(&mut self) -> Option<String> {
         let cmd = self.cmd_buf.trim().to_string();
         self.cmd_buf.clear();
-        if cmd.is_empty() {
+        if cmd.is_empty() { None } else { Some(cmd) }
+    }
+
+    /// One frame of typed or pasted input: feed it to the line parser and write one audit row per
+    /// completed line, in order, in ONE background task (non-blocking; one task so that the rows
+    /// of a pasted block keep their order).
+    fn feed(&mut self, data: &[u8]) {
+        let lines = self.ingest(data);
+        self.audit_lines(lines);
+    }
+
+    /// Write the audit rows of completed lines in a background task (non-blocking).
+    fn audit_lines(&self, cmds: Vec<String>) {
+        if cmds.is_empty() {
             return;
         }
         let Some(ref pool) = self.pool else { return };
@@ -16685,13 +16700,14 @@ impl TerminalAuditCtx {
 
         // Fire-and-forget — don't block the relay loop
         tokio::spawn(async move {
-            let metadata = serde_json::json!({
-                "command": cmd,
-                "user_email": email,
-            })
-            .to_string();
+            let Ok(db) = pool.get().await else { return };
+            for cmd in cmds {
+                let metadata = serde_json::json!({
+                    "command": cmd,
+                    "user_email": email,
+                })
+                .to_string();
 
-            if let Ok(db) = pool.get().await {
                 write_audit_log(
                     &db,
                     cluster_id,
@@ -16707,7 +16723,12 @@ impl TerminalAuditCtx {
         });
     }
 
-    fn ingest(&mut self, data: &[u8]) {
+    /// The line parser. Returns the lines COMPLETED by this chunk, in order: CR, LF and CRLF each
+    /// end a line (a CRLF, or a CR and an LF in two chunks, gives an empty line, which stores
+    /// nothing), the unterminated tail stays in `cmd_buf` for the next chunk, and the edit rules
+    /// (backspace, Ctrl+C, escape sequences) apply inside every line.
+    fn ingest(&mut self, data: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
         for &b in data {
             // Skip ESC sequences: ESC [ ... letter, ESC O letter, CSI mouse etc.
             if b == 0x1b {
@@ -16734,7 +16755,8 @@ impl TerminalAuditCtx {
                 continue; // discard the final byte too
             }
             if b == b'\r' || b == b'\n' {
-                // Enter — will flush
+                // Enter: the line so far is complete
+                lines.extend(self.take_line());
             } else if b == 0x7f || b == 0x08 {
                 self.cmd_buf.pop();
             } else if b == 0x03 {
@@ -16747,10 +16769,7 @@ impl TerminalAuditCtx {
             }
             // else ignore control chars
         }
-    }
-
-    fn has_enter(data: &[u8]) -> bool {
-        data.contains(&b'\r') || data.contains(&b'\n')
+        lines
     }
 }
 
@@ -16945,10 +16964,7 @@ async fn run_terminal_local_with_audit(
                                     server_id, &session_id, data.to_vec(), 2,
                                 ).await;
                             } else {
-                                audit.ingest(&data);
-                                if TerminalAuditCtx::has_enter(&data) {
-                                    audit.flush_command();
-                                }
+                                audit.feed(&data);
                                 if let Err(e) = hub.send_terminal_data(
                                     server_id, &session_id, data.to_vec(), 1,
                                 ).await {
@@ -17121,10 +17137,7 @@ async fn run_terminal_nats_with_audit(
                         let suffix = if is_resize_json(&data) {
                             "terminal-resize"
                         } else {
-                            audit.ingest(&data);
-                            if TerminalAuditCtx::has_enter(&data) {
-                                audit.flush_command();
-                            }
+                            audit.feed(&data);
                             "terminal-data"
                         };
                         let subj = format!(

@@ -147,7 +147,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_only_an_admin_can_read_it",
-        "SEVERITY HIGH (reduced by VEZHA-138 part A, the recording itself is OPEN). The terminal audit buffers every typed line and stores it as a `TerminalCommand` row (not in the `TerminalClose` row: that one holds only the user's email), including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line, is its own bug VEZHA-156, pinned by `tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`). Since VEZHA-138 part A the cluster audit log is read by Owner and Admin only (suite 2, `matrix_get_audit`, 403 0x00070005 for Manager and Viewer), so a Viewer or Manager can no longer read an Admin's typed passwords, but any Admin, the Owner and a platform admin still can, and the rows hold the secrets at rest. Not fixed: the backend cannot tell an unechoed line from a command, and every option (record no input, redact by comparing with the echoed output, agent-side ECHO flag) is an audit-policy decision for the owner. Proof: test (VEZHA-138)",
+        "SEVERITY HIGH (reduced by VEZHA-138 part A, the recording itself is OPEN). The terminal audit buffers every typed line and stores it as a `TerminalCommand` row (not in the `TerminalClose` row: that one holds only the user's email), including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line so that a command could hide behind a benign first line, was its own bug and is FIXED by VEZHA-156: one row per line, in order; proof `tunnel_terminal_audit_stores_one_row_per_line_of_a_pasted_block`). Since VEZHA-138 part A the cluster audit log is read by Owner and Admin only (suite 2, `matrix_get_audit`, 403 0x00070005 for Manager and Viewer), so a Viewer or Manager can no longer read an Admin's typed passwords, but any Admin, the Owner and a platform admin still can, and the rows hold the secrets at rest. Not fixed: the backend cannot tell an unechoed line from a command, and every option (record no input, redact by comparing with the echoed output, agent-side ECHO flag) is an audit-policy decision for the owner. Proof: test (VEZHA-138)",
     ),
     (
         "tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watchdog_tick / tunnel_watchdog_ends_all_three_tunnels_* / tunnel_watchdog_never_closes_a_session_that_is_still_authorised / sse_live_telemetry_ends_at_the_next_tick_* / sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_is_blocked / sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted",
@@ -6556,11 +6556,10 @@ async fn typed_commands(built: &Built) -> String {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste()
- {
+async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
-    let lines: [(&[u8], &str); 9] = [
+    let lines: [(&[u8], &str); 8] = [
         (&b"ab\x7fc\r"[..], "ac"),       // DEL erases the last character
         (&b"ab\x08c\r"[..], "ac"),       // so does BS
         (&b"secret\x03ok\r"[..], "ok"),  // Ctrl+C drops the line typed so far
@@ -6568,7 +6567,6 @@ async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_c
         (&b"\x1b[1;5Cpwd\r"[..], "pwd"), // a CSI sequence with parameters
         (&b"\x1bOPid\r"[..], "id"),      // an SS3 sequence (F1)
         (&b"a\tb\r"[..], "ab"),          // Tab (completion) is ignored
-        (&b"one\rtwo\r"[..], "onetwo"), // a pasted block is ONE line: Enter mid-chunk does not split
         (&b"\x1b[200~echo hi\x1b[201~\r"[..], "echo hi"), // bracketed paste markers are stripped
     ];
     let mut expected = Vec::new();
@@ -6594,6 +6592,43 @@ async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_c
         &expected.len().to_string(),
     )
     .await;
+    assert_eq!(typed_commands(&built).await, expected.join("|"));
+}
+
+/// VEZHA-156: a block pasted in ONE WebSocket frame is stored as one row per line the shell would
+/// run (CR, LF and CRLF all end a line), in order; the unterminated tail waits for the next frame;
+/// a CRLF cut between two frames is one terminator; empty lines store nothing; the edit rules of
+/// the parser (backspace, Ctrl+C, escape sequences) apply inside every line of the block.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_stores_one_row_per_line_of_a_pasted_block() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    // (frame, the rows the frame adds)
+    let frames: [(&[u8], &[&str]); 11] = [
+        (&b"ls\rrm -rf /tmp/x\r"[..], &["ls", "rm -rf /tmp/x"]), // the ticket's block, CR
+        (&b"a\nb\n"[..], &["a", "b"]),                           // LF
+        (&b"c\r\nd\r\n"[..], &["c", "d"]),                       // CRLF
+        (&b"e\rf\ng\r\nh\r"[..], &["e", "f", "g", "h"]),         // mixed
+        (&b"i\rj"[..], &["i"]),                                  // the tail "j" stays pending
+        (&b"k\r"[..], &["jk"]),                                  // ... and joins the next frame
+        (&b"\r\r\n\n   \rl\r\n\r\n"[..], &["l"]),                // empty lines store nothing
+        (&b"m\r"[..], &["m"]),                                   // a CRLF cut between two frames:
+        (&b"\nn\r"[..], &["n"]),                                 // one terminator, no extra row
+        (&b"ab\x7fc\rx\x03y\r\x1b[Az\r"[..], &["ac", "y", "z"]), // edits apply per line
+        (&b"\x1b[200~p\rq\r\x1b[201~"[..], &["p", "q"]),         // bracketed paste markers
+    ];
+    let mut expected: Vec<&str> = Vec::new();
+    for (frame, rows) in frames {
+        ws.send_binary(frame).await;
+        expected.extend_from_slice(rows);
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+            &expected.len().to_string(),
+        )
+        .await;
+    }
     assert_eq!(typed_commands(&built).await, expected.join("|"));
 }
 
