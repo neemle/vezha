@@ -9,8 +9,6 @@ import { inject } from '@angular/core';
 import { Observable, from, switchMap, catchError, throwError } from 'rxjs';
 import { AuthService } from './auth.service';
 
-let isRefreshing = false;
-
 /** Read a non-HttpOnly cookie by name. Returns undefined if absent.
  *  Used for the CSRF synchronizer — we read `csrf_token` and echo
  *  it as `X-CSRF-Token` on every state-changing request. */
@@ -38,42 +36,53 @@ export const authInterceptor: HttpInterceptorFn = (
     return next(req);
   }
 
-  // Always send credentials for /api requests so cookies attach on
-  // both same-origin and dev-proxy setups.
-  let authedReq = req.url.startsWith('/api')
-    ? req.clone({ withCredentials: true })
-    : req;
+  // Decorate (credentials, legacy Bearer, CSRF echo) from the ORIGINAL
+  // request. Called again for the retry after a refresh: the backend mints
+  // a NEW csrf_token cookie on every refresh-cookie (set_auth_cookies), so
+  // a retried POST/PUT/PATCH/DELETE that re-sent the old X-CSRF-Token would
+  // be answered 403 0x00010027 by the CSRF guard (VEZHA-212 QA).
+  const decorate = (): HttpRequest<unknown> => {
+    // Always send credentials for /api requests so cookies attach on
+    // both same-origin and dev-proxy setups.
+    let out = req.url.startsWith('/api')
+      ? req.clone({ withCredentials: true })
+      : req;
 
-  // Bearer header path is preserved for legacy localStorage sessions
-  // and external API consumers (CLI, curl). Cookie auth is the
-  // primary path post-cutover; if no token is in localStorage the
-  // browser sends the cookie automatically.
-  const token = authService.getAccessToken();
-  if (token) {
-    authedReq = authedReq.clone({
-      setHeaders: { Authorization: `Bearer ${token}` },
-    });
-  }
-
-  // CSRF synchronizer (TASK-040-K cookie-cutover finale): every
-  // state-changing /api request echoes the csrf_token cookie value
-  // in X-CSRF-Token. Backend rejects mismatches when the request
-  // is using cookie auth (Bearer-auth requests bypass CSRF).
-  if (UNSAFE_METHODS.has(req.method.toUpperCase()) && req.url.startsWith('/api')) {
-    const csrf = readCookie('csrf_token');
-    if (csrf) {
-      authedReq = authedReq.clone({
-        setHeaders: { 'X-CSRF-Token': csrf },
+    // Bearer header path is preserved for legacy localStorage sessions
+    // and external API consumers (CLI, curl). Cookie auth is the
+    // primary path post-cutover; if no token is in localStorage the
+    // browser sends the cookie automatically.
+    const token = authService.getAccessToken();
+    if (token) {
+      out = out.clone({
+        setHeaders: { Authorization: `Bearer ${token}` },
       });
     }
-  }
 
-  return next(authedReq).pipe(
+    // CSRF synchronizer (TASK-040-K cookie-cutover finale): every
+    // state-changing /api request echoes the csrf_token cookie value
+    // in X-CSRF-Token. Backend rejects mismatches when the request
+    // is using cookie auth (Bearer-auth requests bypass CSRF).
+    if (UNSAFE_METHODS.has(req.method.toUpperCase()) && req.url.startsWith('/api')) {
+      const csrf = readCookie('csrf_token');
+      if (csrf) {
+        out = out.clone({
+          setHeaders: { 'X-CSRF-Token': csrf },
+        });
+      }
+    }
+    return out;
+  };
+
+  return next(decorate()).pipe(
     catchError((error: unknown) => {
       if (
         error instanceof HttpErrorResponse &&
         error.status === 401 &&
-        !isRefreshing
+        // Never try to refresh in answer to the refresh call's own 401
+        // (it currently goes through fetch(), but a future HttpClient
+        // caller must not make the interceptor loop on itself).
+        !req.url.includes('/api/auth/refresh-cookie')
       ) {
         // While the SPA is on /auth/* (login redirect target,
         // OIDC callback, etc.) we let those components own the auth
@@ -85,24 +94,29 @@ export const authInterceptor: HttpInterceptorFn = (
           return throwError(() => error);
         }
 
-        isRefreshing = true;
-        return from(authService.silentRefresh()).pipe(
-          switchMap((success) => {
-            isRefreshing = false;
-            if (success) {
-              // After cookie-mode refresh, browser already has the
-              // new auth_token cookie. Just retry the original
-              // request without re-adding headers — the interceptor
-              // will pick up the new csrf_token cookie too.
-              return next(authedReq);
+        // Concurrent 401s share ONE refresh cycle (AuthService owns the
+        // in-flight promise, which always settles). There is deliberately
+        // no module-level "isRefreshing" flag here: a request cancelled
+        // mid-refresh would leave it set forever and every later 401
+        // would skip the refresh.
+        return from(authService.refreshSession()).pipe(
+          switchMap((outcome) => {
+            if (outcome === 'ok') {
+              // After cookie-mode refresh the browser already has the
+              // new auth_token cookie AND a rotated csrf_token cookie:
+              // rebuild the request so X-CSRF-Token carries the new one.
+              return next(decorate());
             }
-            void authService.login();
+            // Only an explicit 401/403 from refresh-cookie ends the
+            // session (VEZHA-212). On 'unavailable' (5xx, 429, network)
+            // the session is kept: surface the original error and let
+            // the caller retry; do NOT bounce the user to the IdP.
+            // 'cancelled' (the user logged out while we waited) must not
+            // redirect either: it would race logout()'s own navigation.
+            if (outcome === 'denied') {
+              void authService.login();
+            }
             return throwError(() => error);
-          }),
-          catchError((refreshError: unknown) => {
-            isRefreshing = false;
-            void authService.login();
-            return throwError(() => refreshError);
           }),
         );
       }
