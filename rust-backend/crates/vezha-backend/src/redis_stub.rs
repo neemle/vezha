@@ -27,6 +27,9 @@ struct Data {
     /// Values a test put under a key, as bytes: what `GET key` answers (VEZHA-215: the sample of
     /// another node's agent, which the live-telemetry stream reads from Redis).
     blobs: HashMap<String, Vec<u8>>,
+    /// When set, a `SET` is received (and recorded) but never answered (VEZHA-171: a Redis that
+    /// accepted the command and hangs; the real connection manager has no response timeout).
+    stall_sets: bool,
 }
 
 pub(crate) struct RedisStub {
@@ -132,7 +135,15 @@ async fn serve(data: Arc<Mutex<Data>>, stream: TcpStream) {
             }
             args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
         }
-        let reply = execute(&mut data.lock().unwrap(), &args);
+        let (reply, stalled) = {
+            let mut data = data.lock().unwrap();
+            let reply = execute(&mut data, &args);
+            let is_set = args.first().is_some_and(|c| c.eq_ignore_ascii_case("SET"));
+            (reply, is_set && data.stall_sets)
+        };
+        if stalled {
+            continue;
+        }
         if write.write_all(&reply).await.is_err() {
             return;
         }
@@ -181,6 +192,12 @@ impl RedisStub {
             .iter()
             .filter(|set| set.as_str() == key)
             .count()
+    }
+
+    /// From now on a `SET` is received but never answered (VEZHA-171). The connection's replies
+    /// are matched to commands in order, so use a stalled stub for that test only.
+    pub(crate) fn stall_sets(&self) {
+        self.data.lock().unwrap().stall_sets = true;
     }
 
     /// Makes `GET key` answer `bytes`.
