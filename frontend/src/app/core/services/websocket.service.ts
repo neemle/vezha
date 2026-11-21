@@ -100,7 +100,7 @@ export const REFRESH_WAIT_CAP_MS = 5_000;
 
 /**
  * Least time between two access probes of one connection while its upgrades
- * keep failing (VEZHA-221). A successful open lifts the limit, so the first
+ * keep failing (VEZHA-221). A socket that delivered a frame lifts the limit, so the first
  * disconnect of a healthy session is always probed at once; during an outage
  * or an unexplained rejection the probes stay at most 4 a minute, a third of
  * the failed upgrades the ladder makes.
@@ -202,6 +202,11 @@ export class WebSocketService {
     // by a successful open) and whether one is in flight.
     let lastProbeAt = Number.NEGATIVE_INFINITY;
     let probing = false;
+    // A probe answered 401 (the idle access cookie had expired): the next
+    // disconnect, which follows the cookie refresh, may probe once more
+    // without waiting out the gap. Armed only by a 401 that was not itself
+    // such a retry, so it cannot chain.
+    let reprobeAfterAuth = false;
     // Empty Uint8Array used as the client keepalive payload. Reused
     // across ticks — no allocation per interval.
     const EMPTY_FRAME = new Uint8Array(0);
@@ -272,12 +277,14 @@ export class WebSocketService {
         disposed ||
         probing ||
         reconnectTimer !== null ||
-        Date.now() - lastProbeAt < ACCESS_PROBE_MIN_GAP_MS
+        (!reprobeAfterAuth && Date.now() - lastProbeAt < ACCESS_PROBE_MIN_GAP_MS)
       ) {
         scheduleReconnect(reason, idleMs);
         return;
       }
       probing = true;
+      const wasReprobe = reprobeAfterAuth;
+      reprobeAfterAuth = false;
       lastProbeAt = Date.now();
       let verdict: Awaited<ReturnType<typeof probeServerAccess>> = 'unknown';
       try {
@@ -286,6 +293,7 @@ export class WebSocketService {
         probing = false;
       }
       if (disposed) return; // closed (component destroyed) while we asked
+      if (verdict === 'unauthenticated' && !wasReprobe) reprobeAfterAuth = true;
       if (verdict === 'revoked') {
         giveUpRevoked();
         return;
@@ -417,7 +425,6 @@ export class WebSocketService {
         opts.onOpen?.({ reconnect, attempt });
         // A successful connection resets the back-off ladder.
         attempt = 0;
-        lastProbeAt = Number.NEGATIVE_INFINITY; // a healthy session's next drop is probed at once
         armWatchdog();
         armFirstByte();
         armKeepalive();
@@ -430,6 +437,11 @@ export class WebSocketService {
         if (!gotAnyFrame) {
           gotAnyFrame = true;
           cancelFirstByte();
+          // A socket that delivered data is a healthy session: its next drop
+          // is probed at once. Lifting the gap on a bare open would let a
+          // server that accepts and closes at once cost one probe per cycle.
+          lastProbeAt = Number.NEGATIVE_INFINITY;
+          reprobeAfterAuth = false;
         }
         opts.onMessage?.(ev);
       };

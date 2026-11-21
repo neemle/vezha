@@ -217,9 +217,68 @@ describe('WebSocketService revocation (VEZHA-221)', () => {
     await openThenCut();
     await vi.advanceTimersByTimeAsync(500);
     FakeSocket.instances[1].accept(); // healthy again, a moment later
+    FakeSocket.instances[1].onmessage?.({ data: 'prompt' }); // and it delivered data
     FakeSocket.instances[1].drop();
     await vi.advanceTimersByTimeAsync(0);
     expect(probeCalls()).toBe(2);
+    conn.close();
+  });
+
+  it('QA: a server that accepts and closes at once costs one probe, not one per cycle', async () => {
+    fetchMock.mockResolvedValue(answer(200));
+    const conn = connect();
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 6; i++) {
+      const sock = FakeSocket.instances[FakeSocket.instances.length - 1];
+      sock.accept(); // upgrade succeeds ...
+      sock.drop(); // ... and the server hangs up without a single frame
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(onReconnecting.mock.calls[i][0].delayMs as number);
+    }
+    expect(FakeSocket.instances.length).toBeGreaterThanOrEqual(7);
+    expect(probeCalls()).toBe(1);
+    conn.close();
+  });
+
+  it('QA: a 401 probe (idle cookie expired) is retried once after the refresh, then the verdict stands', async () => {
+    fetchMock.mockResolvedValueOnce(answer(401)).mockResolvedValue(answer(403));
+    const conn = connect();
+    await openThenCut();
+    expect(probeCalls()).toBe(1);
+    expect(onRevoked).not.toHaveBeenCalled();
+
+    // the reconnect (cookie refreshed) is refused; this disconnect is probed at
+    // once although the gap has not passed
+    await vi.advanceTimersByTimeAsync(500);
+    FakeSocket.instances[1].drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probeCalls()).toBe(2);
+    expect(onRevoked).toHaveBeenCalledTimes(1);
+    conn.close();
+  });
+
+  it('QA: a 401 retry that is answered 401 again does not chain into more probes', async () => {
+    fetchMock.mockResolvedValue(answer(401));
+    const conn = connect();
+    await openThenCut();
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(onReconnecting.mock.calls[i][0].delayMs as number);
+      FakeSocket.instances[FakeSocket.instances.length - 1].drop();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(probeCalls()).toBe(2); // the first and its single retry
+    expect(onRevoked).not.toHaveBeenCalled();
+    conn.close();
+  });
+
+  it('QA: revoked fires exactly once even when the socket close arrives again', async () => {
+    fetchMock.mockResolvedValue(answer(403));
+    const conn = connect();
+    await openThenCut();
+    FakeSocket.instances[0].drop(); // a late duplicate close event
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onRevoked).toHaveBeenCalledTimes(1);
+    expect(probeCalls()).toBe(1);
     conn.close();
   });
 

@@ -407,8 +407,13 @@ Decisions of the TL review of VEZHA-218 (what the design does NOT do, on purpose
   deleted account), so a 403 or 404 WITH A JSON BODY (the backend's `ApiError`; an HTML 403/404 of a
   proxy is no verdict) means access was revoked: the socket stops for good and the page says so
   (`accessRevoked.*` in the i18n files, `en` and `uk`; other languages fall back to `en`). A network
-  error, a timeout (5 s), 401 or 5xx is no verdict and the bounded, jittered 0.5 s to 5 s reconnect
-  ladder goes on. The container list does the same once when its `EventSource` ends CLOSED, before
+  error, a timeout (5 s) or 5xx is no verdict and the bounded, jittered 0.5 s to 5 s reconnect
+  ladder goes on. A 401 (the idle access cookie had expired, the refresh runs only with the next
+  reconnect) is no verdict either, but arms ONE more probe right after that refresh, without waiting
+  out the 15 s; a second 401 does not chain. Only a socket that delivered a frame lifts the 15 s gap
+  (a server that accepts and closes at once must not cost one probe per cycle). After the revoked
+  state there is no reconnect button: the user reloads the page once access is back (the banner
+  says so). The container list does the same once when its `EventSource` ends CLOSED, before
   choosing between the revoked message and the licence error (a probe that does not say revoked keeps
   the licence message).
 - **Limit of the probe.** The tunnels use the Admin gate and the probe the membership gate, so a user

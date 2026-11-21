@@ -26,7 +26,13 @@ export type AccessProbeResult =
   | 'revoked'
   /** 2xx: the server is still readable by this session. */
   | 'accessible'
-  /** Network error, timeout, 401, 5xx, a 403/404 that is not the backend's own: no verdict. */
+  /**
+   * 401: no usable session cookie (an idle tab's access cookie expires before
+   * the refresh runs). No verdict on the user's access, but a caller that is
+   * about to refresh the cookie may ask once more afterwards.
+   */
+  | 'unauthenticated'
+  /** Network error, timeout, 5xx, a 403/404 that is not the backend's own: no verdict. */
   | 'unknown';
 
 /** Longest the probe waits for an answer; a hung proxy must not park a reconnect. */
@@ -70,6 +76,7 @@ export async function probeServerAccess(
       const type = response.headers?.get('content-type') ?? '';
       return type.toLowerCase().includes('application/json') ? 'revoked' : 'unknown';
     }
+    if (response.status === 401) return 'unauthenticated';
     return response.ok ? 'accessible' : 'unknown';
   } catch {
     return 'unknown';
