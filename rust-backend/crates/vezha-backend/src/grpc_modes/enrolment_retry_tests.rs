@@ -423,7 +423,7 @@ fn the_retry_wraps_the_code_check_and_nothing_that_writes() {
     }
 
     assert_eq!(
-        source.matches("force_reconnect(").count(),
+        source.matches("force_reconnect_as(").count(),
         1,
         "the pool is force-reconnected by the one retry helper only"
     );
