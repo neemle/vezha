@@ -6866,7 +6866,9 @@ async fn integrity_read_routes_follow_a_role_change_on_the_next_request() {
     run_sql(&built, "promote", &set_role("Manager")).await;
     let promoted = integrity_read_outcomes(&built, Who::Viewer).await;
     assert!(
-        promoted.iter().all(|(status, code)| *status == 200 && code.is_none()),
+        promoted
+            .iter()
+            .all(|(status, code)| *status == 200 && code.is_none()),
         "promoted to Manager: {promoted:?}"
     );
     assert_eq!(sent_since(agent, mark).len(), INTEGRITY_READS.len());
@@ -7005,19 +7007,22 @@ async fn integrity_read_routes_refuse_every_credential_that_is_no_manager_identi
         .app
         .stub
         .mint(&token_spec(Who::Manager, Some(fixture)).expired());
-    let viewer = built
-        .app
-        .stub
-        .mint(&token_spec(Who::Viewer, Some(fixture)));
+    let viewer = built.app.stub.mint(&token_spec(Who::Viewer, Some(fixture)));
     for route in &INTEGRITY_READS {
         let path = fixture.resolve(route.path);
         let requests = [
-            ("garbage bearer", TestRequest::new("GET", &path).bearer("not-a-jwt")),
+            (
+                "garbage bearer",
+                TestRequest::new("GET", &path).bearer("not-a-jwt"),
+            ),
             (
                 "static scrape-style bearer",
                 TestRequest::new("GET", &path).bearer("static-scrape-token-for-qa"),
             ),
-            ("expired Manager bearer", TestRequest::new("GET", &path).bearer(&expired)),
+            (
+                "expired Manager bearer",
+                TestRequest::new("GET", &path).bearer(&expired),
+            ),
             (
                 "Basic scheme",
                 TestRequest::new("GET", &path).header("authorization", "Basic dTpw"),
