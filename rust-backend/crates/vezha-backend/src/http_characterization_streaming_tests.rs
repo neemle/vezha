@@ -3828,7 +3828,7 @@ async fn a_frame_an_agent_names_for_another_agents_session_never_reaches_that_ag
     let a = ingress.connect_agent(Uuid::new_v4()).await;
     let tunnel_relay = format!("vezha.tunnel.{server}.>");
     within("the ingress relay of B", STEP, async {
-        while !nats.subscriptions().iter().any(|s| *s == tunnel_relay) {
+        while !nats.subscriptions().contains(&tunnel_relay) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

@@ -501,7 +501,11 @@ async fn the_sessions_a_node_never_stops_are_held_up_to_the_cap_and_until_the_st
     );
     // the refused starts were not forwarded to the agent
     let sent_to_b = rig.b.commands_received();
-    assert_eq!(sent_to_b.len(), NATS_SESSIONS_PER_SERVER_MAX, "{sent_to_b:?}");
+    assert_eq!(
+        sent_to_b.len(),
+        NATS_SESSIONS_PER_SERVER_MAX,
+        "{sent_to_b:?}"
+    );
     let stats = rig.hub.tunnel_relay_stats();
     assert_eq!(stats.start_refused, 100);
     assert!(
