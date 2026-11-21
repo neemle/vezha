@@ -803,7 +803,79 @@ an agent that is really connected to the hub.
   before any gate runs; it carries no data. The frontend: the integrity page asks for the watch list on open
   for every member of a Total-licence server, so a Viewer gets this 403 on load; it shows "Manager role
   required" (`integrity.component.spec.ts`) and reads the error body `{ error, code }` through
-  `getApiErrorMessage`. The rest of the UI gating belongs to VEZHA-211 / 217.
+  `getApiErrorMessage`. The write controls of the page follow the next entry (VEZHA-211).
+- **Integrity and forensic WRITE routes: who may blind the monitoring, what is audited (VEZHA-211).**
+  Two decisions of the product owner are recorded here as DEFAULTS, taken so that the work could go
+  on and open to being changed: (1) **separation of duties.** Watch UPDATE, watch DELETE and baseline
+  RESET need Admin or Owner (`verify_server_integrity_admin_access`, through `verify_server_role`, 403
+  `0x000B000E`, text "Admin or Owner role required to change or delete integrity watches or reset the
+  baseline"; `0x000B0009` is the remote-control gate, `0x000B000C` the container-logs gate, `0x000B000A`,
+  `0x000B000B` and `0x000B000D` the Manager gates, so this one has its own). They are the three that
+  can switch file-integrity monitoring off: an update with `excludes` of `**` watches nothing, which is
+  a delete; a delete takes the snapshots and the baseline with it; a reset wipes every snapshot so far,
+  so an earlier tampering is no longer a difference. Order as everywhere (sign-in, membership, role,
+  THEN the Total licence, the id, the send): a Manager, a Viewer and an outsider get their refusal
+  before the licence and before the id is read, a platform admin and an owner-equivalent grant holder
+  pass, and a refused caller sends nothing to the agent over the local stream or the NATS relay. A
+  **Manager keeps** watch create, snapshot run-now, diff start and delete, forensic start and delete
+  (`verify_server_forensics_write_access`, `0x000B000B`): they only add monitoring or remove temporary
+  derived files the agent reaps itself. **To change the decision** call
+  `verify_server_forensics_write_access` instead of `verify_server_integrity_admin_access` in
+  `integrity_watch_update`, `integrity_watch_delete` and `integrity_reset_baseline` (and change the Admin
+  rows of `INTEGRITY_WRITES`, the three snapshots and the sweep's `overrides`/classes in
+  `server_role_gate_tests.rs`, and `canAdminister` in `integrity.component.ts`). (2) **Offender IPs and
+  diff reads** (the live-telemetry web-stats, forensic status and chunk, integrity diff status and
+  chunk): already decided by VEZHA-216 (Manager), nothing was added. Tests (suite 5, DB):
+  `a_manager_cannot_update_or_delete_a_watch_or_reset_a_baseline_but_keeps_the_other_six_writes` (the
+  decision in one place: refusal, text, nothing sent, no audit row; Admin, Owner and platform admin keep
+  all nine), and the existing `integrity_write_routes_*` tests, now per route (`admin_only`): the denied
+  callers with the role code of the route, the licence and malformed-request order, the relay;
+  in `server_role_gate_tests`: the six-gate ladder table on both storage paths,
+  `the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_text` and the sweep of agent-command
+  handlers (command 25 is sent by the create and the update, which differ in their gate: the update is
+  listed as an override; a handler may call its own gate and no other). Snapshots: the Manager and Viewer
+  rows of `matrix_put_integrity_watch`, `matrix_delete_integrity_watch` and
+  `matrix_post_integrity_reset_baseline` (`403 0x000B000E ... agent commands relayed: 0`); no other
+  snapshot changed except the swagger pin below.
+  **Audit (VEZHA-142 policy).** The nine routes write one row per call through
+  `run_agent_json_command_audited`: (a) the agent accepted the command and changed something: the row
+  of VEZHA-104 (action, server, cluster of the server, the address, small metadata of ids and paths);
+  (b) the command WAS SENT and the call ended with an UNKNOWN outcome, a 30 s timeout (504 `0x000D0013`
+  local stream, `0x000D0015` relay) or an unparsable reply (500 `0x000D0034` for an output that is not
+  JSON, `0x00FF000D` for a relay reply that is no command result): the SAME action and metadata plus
+  `"outcome": "unknown"` and `"reason"` of `timeout` or `unparsable_reply`, never the agent's text or
+  the parse error (the convention: a row WITHOUT `outcome` is a success, so no row changed; the field
+  is metadata only, there is no column for it); (c) no row when the command never left (no agent: 502
+  `0x000D0011`, a failed publish), when the agent said `success: false` (500 `0x000D0033`) or refused
+  inside a success (`{"ok": false, ...}`, a bare `error`), and, a decision recorded here, when the agent
+  answered that nothing changed: a watch delete `{"ok": true, "note": "watch did not exist"}` and a
+  snapshot run `{"ok": true, "started": false, "busy": true}`. Why not audited as no-ops: an audit row is
+  the record of an action on the host, those two replies are accepted but nothing happened, the policy
+  already leaves out a refusal and an agent failure for the same reason, a row "watch deleted" for a
+  watch that was not there would mislead whoever reads it, and the caller gets the note in the reply it
+  is shown; to record them instead, drop the `agent_reply_changed_nothing` condition and give the row
+  `"outcome": "noop"`. **Refused callers are NOT recorded** (a role or membership 403 stops before
+  anything is sent; whether to audit attempts at all stays with VEZHA-142). Left alone: 500
+  `0x000D0008` (the hub lost the waiter, or failed to send) is not told apart by code, so it is not
+  recorded either. Tests (suite 5, DB):
+  `integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row` and
+  `..._on_the_nats_relay_...` (the 30 s timer is moved by hand: 29 s must not end the call, 31 s must),
+  `integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row` (both shapes),
+  `integrity_writes_that_certainly_did_not_run_leave_no_row` and
+  `integrity_writes_the_agent_reports_as_no_ops_leave_no_row`; plain, in `server_role_gate_tests`:
+  `only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome` and
+  `the_agent_replies_that_changed_nothing_are_the_two_the_agent_sends`. The fake-agent replies
+  `AgentReply::{Silent, BadEnvelope, NoOp}` of `characterization.rs` exist for them.
+  **Frontend.** The integrity page reads `my-role` and hides, mirroring the gates exactly: update,
+  delete and reset below Admin; create, snapshot now and diff below Manager (a platform admin passes);
+  nothing is offered while the role loads or when it cannot be read. The web-stats error report is hidden
+  below Manager and its failure toast shows the API's `{ error, code }` text (`web-stats.component.spec.ts`,
+  `integrity.component.roles.spec.ts`). The lists are in `core/utils/integrity-roles.ts` under the names of
+  VEZHA-217's `server-roles.ts` (`SERVER_ADMIN_ROLES`, `SERVER_MANAGER_ROLES`); when that file is on the
+  branch, import it and delete this one. **Swagger:** the nine routes are documented with their 403 codes
+  and checked against the router and the gates by
+  `the_swagger_entries_of_the_nine_integrity_writes_match_the_router_and_the_gates`; the pin is
+  re-recorded (the seven read routes are still undocumented).
 - **Process command lines on the live-telemetry stream (VEZHA-215).** A command line routinely
   carries credentials (`--password=...`), so `GET .../servers/{id}/live-telemetry` sends the full
   `processEntries[].cmdline` only to an Owner, an Admin, a platform admin and a grant holder (the
