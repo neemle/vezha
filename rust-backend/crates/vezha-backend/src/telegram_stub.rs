@@ -39,6 +39,8 @@ pub(crate) enum TelegramMode {
     /// Accept the request and never answer it (an hour), like a peer that
     /// stopped responding.
     Hang,
+    /// Answer `200 {"ok":true,...}` after this long (a slow but working peer, VEZHA-134).
+    Slow(Duration),
 }
 
 /// One request the stub received.
@@ -135,6 +137,14 @@ async fn handle(
         TelegramMode::Hang => {
             tokio::time::sleep(Duration::from_secs(3600)).await;
             StatusCode::GATEWAY_TIMEOUT.into_response()
+        }
+        TelegramMode::Slow(delay) => {
+            tokio::time::sleep(delay).await;
+            (
+                [("content-type", "application/json")],
+                r#"{"ok":true,"result":true}"#,
+            )
+                .into_response()
         }
         TelegramMode::Fixed(status, text) => (
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),

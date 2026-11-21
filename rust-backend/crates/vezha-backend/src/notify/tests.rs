@@ -1238,15 +1238,22 @@ async fn the_error_text_of_a_failed_poll_has_the_cause_and_never_the_url_or_the_
         .timeout(Duration::from_millis(200))
         .build()
         .unwrap();
-    for (class, token) in [
-        ("refused", unregistered),
-        ("dropped", dropping.token.clone()),
-        ("timed out", hanging.token.clone()),
+    // a TLS failure: the plain-HTTP stub addressed as https, so the handshake cannot succeed
+    // (production always speaks TLS to api.telegram.org; a test cannot reach a real certificate)
+    let plain = TelegramStub::start().await;
+    for (class, token, tls) in [
+        ("refused", unregistered, false),
+        ("dropped", dropping.token.clone(), false),
+        ("timed out", hanging.token.clone(), false),
+        ("tls handshake", plain.token.clone(), true),
     ] {
-        let url = format!(
-            "{}/bot{token}/getUpdates?timeout=30&offset=0",
-            telegram_api_base(&token)
-        );
+        let base = telegram_api_base(&token);
+        let base = if tls {
+            base.replacen("http://", "https://", 1)
+        } else {
+            base
+        };
+        let url = format!("{base}/bot{token}/getUpdates?timeout=30&offset=0");
         let e = http.get(&url).send().await.expect_err(class);
         // premise: the raw error DOES carry the token, so the helper has something to remove
         assert!(
@@ -1598,4 +1605,34 @@ async fn when_the_subscription_ends_the_worker_waits_one_delivery_bound_at_most(
         "the hung delivery hit its own bound while the worker drained"
     );
     wait_until("the connection to close", || mail.open_connections() == 0).await;
+}
+
+/// A slow but working peer: its delivery is neither cut (it answers inside the bound) nor counted
+/// as a timeout, and the mail behind it does not wait for it.
+#[tokio::test]
+async fn a_slow_but_working_telegram_peer_is_delivered_and_does_not_hold_the_mail_behind_it() {
+    let mail = SmtpStub::start().await;
+    let bot = TelegramStub::start().await;
+    bot.set_mode(TelegramMode::Slow(Duration::from_millis(700)));
+    let worker = start_bounded(
+        short_limits(2000, 4000, 8),
+        Some(smtp_config(&mail)),
+        Some(bot.token.clone()),
+    )
+    .await;
+    let started = Instant::now();
+    worker.nats.inject(SUBJECT, &telegram_request(31));
+    worker
+        .nats
+        .inject(SUBJECT, &email_request("fast@vezha.test", "second"));
+    wait_until("the mail", || !mail.messages().is_empty()).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "the mail waited for the slow Telegram call: {:?}",
+        started.elapsed()
+    );
+    wait_until("both delivered", || count(&worker.stats.delivered) == 2).await;
+    assert!(started.elapsed() >= Duration::from_millis(700));
+    assert_eq!(count(&worker.stats.failed), 0);
+    assert_eq!(count(&worker.stats.timed_out), 0);
 }
