@@ -522,9 +522,9 @@ fn only_a_refusal_of_the_gate_ends_the_session() {
         KEEP
     );
     assert_eq!(
-        answer(StatusCode::INTERNAL_SERVER_ERROR, 0x0009_0001),
+        answer(StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001),
         KEEP,
-        "pool cannot connect"
+        "pool cannot connect (a 503 since VEZHA-214)"
     );
     assert_eq!(
         answer(StatusCode::INTERNAL_SERVER_ERROR, 0x0003_0023),
@@ -586,7 +586,13 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
         let err = has_cluster_membership_with(&state, cluster, &auth, LookupFailure::Surface)
             .await
             .expect_err("the watchdog is told the lookup failed");
-        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR, "{round}");
+        // a failed statement is the lookup's own 500; no connection is the pool's 503 (VEZHA-214)
+        let expected = if round == "no connection" {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        assert_eq!(err.status, expected, "{round}");
         assert!(!is_access_refusal(&err), "{round}: not a refusal");
     }
     assert_eq!(
