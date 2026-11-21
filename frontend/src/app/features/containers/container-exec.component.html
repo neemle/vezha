@@ -16,6 +16,9 @@
         {{ 'accessRevoked.hint' | translate }}
       </div>
     }
+    @if (restartBanner.visible()) {
+      <div class="restart-banner" role="status">{{ 'sessionRestart.banner' | translate }}</div>
+    }
     <nz-card class="terminal-card">
       <div class="terminal-container" #terminalContainer></div>
     </nz-card>

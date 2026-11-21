@@ -12,6 +12,12 @@
   outline: none;
 }
 
+// The dead session's last frame, until the new session's first frame (VEZHA-242).
+.vnc-stale {
+  opacity: 0.4;
+  filter: grayscale(0.7);
+}
+
 .vnc-hidden {
   display: none;
 }

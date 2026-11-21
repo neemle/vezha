@@ -20,6 +20,11 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { serverAccessProbeUrl } from '../../core/services/access-probe';
 import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
+import {
+  TERMINAL_SCROLLBACK_LINES,
+  writeSessionSeparator,
+  writeViewportHome,
+} from '../../core/services/terminal-session';
 import { Server } from '../../core/models/server.model';
 
 @Component({
@@ -53,6 +58,14 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
    */
   private wsConn: ReconnectingConnection | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  /**
+   * True while there is content since the last separator (starts true: the
+   * first session's text or its disconnect notes count). Dedupes separators
+   * on a rapid flap.
+   */
+  private outputSinceSeparator = true;
+  /** A reconnect note was written since the last separator (see onReconnected). */
+  private noteSinceSeparator = false;
 
   ngOnInit(): void {
     this.loadServer();
@@ -95,6 +108,8 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.terminal = new Terminal({
       cursorBlink: true,
+      // VEZHA-242: the buffer survives reconnects, so bound it explicitly.
+      scrollback: TERMINAL_SCROLLBACK_LINES,
       fontSize: 14,
       // Courier New ships everywhere but renders box-drawing and CJK
       // glyphs poorly. Stack a couple of better fixed-width fonts in
@@ -164,45 +179,43 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
           const note = this.translate.instant('accessRevoked.terminalNote');
           this.terminal?.write(`\r\n\x1b[31m${note}\x1b[0m\r\n`);
         },
-        onOpen: ({ reconnect }) => {
+        onOpen: () => {
           this.connected.set(true);
-          // Wipe the xterm buffer + scrollback before the new PTY
-          // starts emitting. The WS reconnect tears the old PTY
-          // down server-side (cmd.exe, Far Manager, vim — all gone),
-          // so there's nothing to preserve, only stale rows to clear.
-          //
-          // Without this, ConPTY's init bytes from the new session
-          // get appended below the dead PTY's last frame. Far Manager
-          // and any TUI that doesn't enter the alt-screen buffer
-          // draws on top, but its origin is shifted down by the
-          // leftover rows — and mouse clicks land on the wrong cell
-          // for the difference.
-          //
-          // This is purely a client-side display reset; no PTY,
-          // shell, or running process is affected.
-          //
-          // \x1bc is the VT-100 RIS (Reset to Initial State) escape
-          // — fully resets character attributes, scroll regions,
-          // alternate buffer, and any decorations xterm.js was
-          // tracking. xterm.reset() alone doesn't always wipe
-          // accumulated decorations on its own; the explicit RIS is
-          // belt-and-suspenders.
-          this.terminal?.write('\x1bc');
-          this.terminal?.reset();
           // Resend viewport dimensions so the new PTY matches the
           // xterm size, especially after a reconnect where the
           // browser window may have been resized during the outage.
           this.sendResize();
-          if (reconnect) {
-            this.terminal?.write(
-              '\x1b[32m[reconnected]\x1b[0m\r\n',
-            );
+        },
+        // VEZHA-242: the agent opened a NEW shell. The old PTY is gone
+        // server-side, but the xterm instance and its (bounded) scrollback
+        // are kept so the user keeps the context; only a separator is
+        // appended. (Before, the buffer was wiped here with RIS + reset().)
+        // Fires only for a re-open, never for the first connect and never
+        // after a revocation stop.
+        onReconnected: () => {
+          if (this.revoked() || !this.terminal) return;
+          // One separator per new session: a flap that opens and closes
+          // before any output arrives must not stack separators.
+          if (!this.outputSinceSeparator) {
+            // The flap printed only a "[disconnected...]" note into the
+            // empty viewport: push it away so the new PTY keeps the origin.
+            if (this.noteSinceSeparator) {
+              this.noteSinceSeparator = false;
+              writeViewportHome(this.terminal);
+            }
+            return;
           }
+          this.outputSinceSeparator = false;
+          this.noteSinceSeparator = false;
+          writeSessionSeparator(this.terminal, this.translate.instant('sessionRestart.banner'));
         },
         onMessage: (ev) => {
           const data = new Uint8Array(ev.data as ArrayBuffer);
           // Agent heartbeat frames are zero-length; skip the render.
-          if (data.byteLength > 0) this.terminal?.write(data);
+          if (data.byteLength > 0) {
+            this.outputSinceSeparator = true;
+            this.terminal?.write(data);
+          }
         },
         onReconnecting: ({ reason, idleMs, delayMs }) => {
           this.connected.set(false);
@@ -210,6 +223,7 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
             reason === 'stale'
               ? `[no data for ${Math.round(idleMs / 1000)}s, reconnecting in ${Math.round(delayMs / 1000)}s…]`
               : `[disconnected, reconnecting in ${Math.round(delayMs / 1000)}s…]`;
+          this.noteSinceSeparator = true;
           this.terminal?.write(`\r\n\x1b[33m${note}\x1b[0m\r\n`);
         },
       },
