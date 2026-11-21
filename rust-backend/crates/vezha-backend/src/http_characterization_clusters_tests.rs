@@ -2269,7 +2269,10 @@ async fn a_check_constraint_failure_of_the_unified_row_never_logs_the_code(join:
         line.contains("qa229_no_codes"),
         "the constraint is named: {line}"
     );
-    assert!(!line.contains("Failing row"), "the detail is logged: {line}");
+    assert!(
+        !line.contains("Failing row"),
+        "the detail is logged: {line}"
+    );
     for code in [first.as_str(), second.as_str()] {
         assert!(!line.contains(code), "the code {code} was logged: {line}");
     }
@@ -2352,7 +2355,7 @@ async fn a_failing_legacy_row_of_a_join_otp_refuses_the_mint_and_leaves_the_unif
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_failing_legacy_row_of_a_reconnect_otp_refuses_the_mint_and_leaves_the_unified_row_alone()
- {
+{
     a_failing_legacy_row_refuses_the_mint_and_leaves_the_unified_row_alone(false).await;
 }
 

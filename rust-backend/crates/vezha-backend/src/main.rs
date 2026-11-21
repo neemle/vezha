@@ -6139,10 +6139,12 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = Vec::new();
     let mut current = Some(err);
     while let Some(cause) = current {
-        parts.push(match cause.downcast_ref::<tokio_postgres::error::DbError>() {
-            Some(db) => format!("{}: {}", db.severity(), db.message()),
-            None => cause.to_string(),
-        });
+        parts.push(
+            match cause.downcast_ref::<tokio_postgres::error::DbError>() {
+                Some(db) => format!("{}: {}", db.severity(), db.message()),
+                None => cause.to_string(),
+            },
+        );
         current = cause.source();
     }
     parts.join(": ")
