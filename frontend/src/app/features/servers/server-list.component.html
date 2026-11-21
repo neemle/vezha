@@ -1,10 +1,12 @@
 <div class="page-container">
   <div class="page-header">
     <h1>{{ 'servers.title' | translate }}</h1>
-    <button nz-button nzType="primary" (click)="generateJoinOtp()">
-      <span nz-icon nzType="plus"></span>
-      {{ 'servers.generateOtp' | translate }}
-    </button>
+    @if (canMintOtp()) {
+      <button nz-button nzType="primary" (click)="generateJoinOtp()">
+        <span nz-icon nzType="plus"></span>
+        {{ 'servers.generateOtp' | translate }}
+      </button>
+    }
   </div>
 
   @if (otpResult()) {
@@ -78,7 +80,7 @@
             <td class="agent-version-cell" (click)="$event.stopPropagation()">
               @if (server.agentVersion) {
                 <span>{{ server.agentVersion }}</span>
-                @if (isAgentOutdated(server)) {
+                @if (isAgentOutdated(server) && canAdminServers()) {
                   <nz-tag nzColor="orange" class="upgrade-tag"
                           [title]="('servers.upgradeAvailable' | translate) + ': ' + server.latestAgentVersion"
                           (click)="upgradeAgent(server)">
@@ -112,10 +114,12 @@
               </button>
               <nz-dropdown-menu #actionMenu="nzDropdownMenu">
                 <ul nz-menu>
-                  <li nz-menu-item (click)="togglePause(server)">
-                    <span nz-icon [nzType]="server.platformPaused ? 'caret-right' : 'pause-circle'"></span>
-                    {{ server.platformPaused ? ('servers.unpause' | translate) : ('servers.pause' | translate) }}
-                  </li>
+                  @if (canAdminServers()) {
+                    <li nz-menu-item (click)="togglePause(server)">
+                      <span nz-icon [nzType]="server.platformPaused ? 'caret-right' : 'pause-circle'"></span>
+                      {{ server.platformPaused ? ('servers.unpause' | translate) : ('servers.pause' | translate) }}
+                    </li>
+                  }
                   <li nz-menu-item (click)="navigateToLiveView(server.id)">
                     <span nz-icon nzType="line-chart"></span>
                     {{ 'servers.liveView' | translate }}
@@ -127,36 +131,48 @@
                       <span nz-icon nzType="warning" class="license-warn"></span>
                     }
                   </li>
-                  <li nz-menu-item (click)="onGatedAction(server, 'terminal')">
-                    <span nz-icon nzType="code"></span>
-                    {{ 'servers.terminal' | translate }}
-                    @if (!hasLicense720(server)) {
-                      <span nz-icon nzType="warning" class="license-warn"></span>
-                    }
-                  </li>
-                  <li nz-menu-item (click)="onGatedAction(server, 'vnc')">
-                    <span nz-icon nzType="desktop"></span>
-                    {{ 'servers.remoteDesktop' | translate }}
-                    @if (!hasLicense720(server)) {
-                      <span nz-icon nzType="warning" class="license-warn"></span>
-                    }
-                  </li>
-                  <li nz-menu-divider></li>
-                  @if (isAgentOutdated(server)) {
+                  @if (canRemoteControl()) {
+                    <li nz-menu-item (click)="onGatedAction(server, 'terminal')">
+                      <span nz-icon nzType="code"></span>
+                      {{ 'servers.terminal' | translate }}
+                      @if (!hasLicense720(server)) {
+                        <span nz-icon nzType="warning" class="license-warn"></span>
+                      }
+                    </li>
+                    <li nz-menu-item (click)="onGatedAction(server, 'vnc')">
+                      <span nz-icon nzType="desktop"></span>
+                      {{ 'servers.remoteDesktop' | translate }}
+                      @if (!hasLicense720(server)) {
+                        <span nz-icon nzType="warning" class="license-warn"></span>
+                      }
+                    </li>
+                  }
+                  <!-- The admin-gated group below (upgrade, reconnect OTP, delete) has its own
+                       dividers, so a caller who sees none of it gets no empty trailing group. -->
+                  @if (canAdminServers() || canMintOtp()) {
+                    <li nz-menu-divider></li>
+                  }
+                  @if (canAdminServers() && isAgentOutdated(server)) {
                     <li nz-menu-item (click)="upgradeAgent(server)">
                       <span nz-icon nzType="cloud-upload"></span>
                       {{ 'servers.upgradeAgent' | translate }}
                     </li>
                   }
-                  <li nz-menu-item (click)="generateReconnectOtp(server.id)">
-                    <span nz-icon nzType="sync"></span>
-                    {{ 'servers.reconnectOtp' | translate }}
-                  </li>
-                  <li nz-menu-divider></li>
-                  <li nz-menu-item nzDanger (click)="confirmDelete(server)">
-                    <span nz-icon nzType="delete"></span>
-                    {{ 'servers.delete' | translate }}
-                  </li>
+                  @if (canMintOtp()) {
+                    <li nz-menu-item (click)="generateReconnectOtp(server.id)">
+                      <span nz-icon nzType="sync"></span>
+                      {{ 'servers.reconnectOtp' | translate }}
+                    </li>
+                  }
+                  @if (canAdminServers()) {
+                    @if (canMintOtp() || isAgentOutdated(server)) {
+                      <li nz-menu-divider></li>
+                    }
+                    <li nz-menu-item nzDanger (click)="confirmDelete(server)">
+                      <span nz-icon nzType="delete"></span>
+                      {{ 'servers.delete' | translate }}
+                    </li>
+                  }
                 </ul>
               </nz-dropdown-menu>
             </td>
