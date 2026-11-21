@@ -1,7 +1,7 @@
 gRPC AgentControl: the identity proof in the Hello (HMAC-SHA256 over
 `identity_v1|server_id|session_id|nonce|timestamp`, key = the secret MintCert issued).
 Mandatory only when the server row has an `identity_secret`; s_secret has one,
-s_total has none. The window is +-120 s. Every refusal gives the SAME message, and a
+s_total has none. The window is +-120 s, and a nonce of a verified proof is accepted ONCE per server (VEZHA-159). Every refusal gives the SAME message, and a
 refusal does not tell whether the secret, the nonce or the clock was wrong.
 
 no proof fields (a legacy agent on a server that HAS a secret)
@@ -14,11 +14,9 @@ valid proof, timestamp now
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
-the SAME hello again later (a replay: the nonce is never remembered)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+the SAME hello again later (a replay: the nonce was used by the first)
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
 
 HMAC with its last hex digit changed
   -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
