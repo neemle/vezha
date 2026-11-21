@@ -124,30 +124,69 @@ async fn the_sfx_is_preferred_and_unknown_names_missing_files_and_directories_ar
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A source pin: no whole-file read in the download route (the reading of a whole binary per
-/// request is the defect; a later edit that brings `tokio::fs::read` back must fail this).
+/// A source pin: no whole-file read in the download route nor in the start-up checksums (the
+/// reading of a whole binary per request is the defect; a later edit that brings `fs::read` back
+/// into either must fail this).
 #[test]
-fn the_download_route_does_not_read_a_whole_file() {
+fn the_download_route_and_the_start_up_checksums_do_not_read_a_whole_file() {
     let source = include_str!("main.rs");
-    let start = source
-        .find("async fn agent_download_response")
-        .expect("the download function");
-    let end = start
-        + source[start..]
-            .find("\nasync fn serve_metrics")
-            .expect("the function that follows it");
-    let body = &source[start..end];
-    for forbidden in [
-        "tokio::fs::read(",
-        "std::fs::read(",
-        "fs::read(",
-        "read_to_end",
+    for (from, to) in [
+        (
+            "async fn agent_download_response",
+            "\nasync fn serve_metrics",
+        ),
+        (
+            "fn compute_agent_binary_checksums_in",
+            "\nasync fn sync_legacy_users_into_app_users",
+        ),
     ] {
-        assert!(
-            !body.contains(forbidden),
-            "the download route must stream: {forbidden:?} found"
-        );
+        let start = source.find(from).expect("the function");
+        let end = start
+            + source[start..]
+                .find(to)
+                .expect("the function that follows it");
+        let body = &source[start..end];
+        for forbidden in [
+            "tokio::fs::read(",
+            "std::fs::read(",
+            "fs::read(",
+            "read_to_end",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "{from}: must read in chunks, {forbidden:?} found"
+            );
+        }
     }
+}
+
+/// The start-up checksum is the SHA-256 of the whole file, however many chunks it is read in;
+/// an empty file is a file; a directory in the way, or a missing file, is no binary.
+#[test]
+fn the_start_up_checksums_of_a_file_read_in_chunks_are_those_of_the_whole_file() {
+    use sha2::Digest;
+    let dir = scratch_dir("sums");
+    let name = AGENT_BINARY_FILENAMES[0];
+    let body = patterned(3 * AGENT_DOWNLOAD_CHUNK_BYTES + 17);
+    std::fs::write(dir.join(name), &body).unwrap();
+    std::fs::write(dir.join(AGENT_BINARY_FILENAMES[1]), b"").unwrap();
+    std::fs::create_dir(dir.join(AGENT_BINARY_FILENAMES[2])).unwrap();
+
+    let sums = compute_agent_binary_checksums_in(&dir);
+    assert_eq!(
+        sums.get(name),
+        Some(&(format!("{:x}", Sha256::digest(&body)), body.len() as u64))
+    );
+    assert_eq!(
+        sums.get(AGENT_BINARY_FILENAMES[1]),
+        Some(&(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+            0
+        ))
+    );
+    assert!(!sums.contains_key(AGENT_BINARY_FILENAMES[2]));
+    assert!(!sums.contains_key(AGENT_BINARY_FILENAMES[3]));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn lookup(pairs: &[(&'static str, &'static str)]) -> Map<&'static str, &'static str> {

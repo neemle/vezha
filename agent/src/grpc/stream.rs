@@ -563,12 +563,17 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                                         output: format!("Upgrading to {}", ver),
                                         ..Default::default()
                                     },
-                                    Err(e) => CommandResult {
-                                        command_id: cmd_id,
-                                        success: false,
-                                        error: e.to_string(),
-                                        ..Default::default()
-                                    },
+                                    Err(e) => {
+                                        // The reason also goes to the backend in the result, but
+                                        // an operator reading this host's log needs it here.
+                                        tracing::warn!("Upgrade refused or failed: {e}");
+                                        CommandResult {
+                                            command_id: cmd_id,
+                                            success: false,
+                                            error: e.to_string(),
+                                            ..Default::default()
+                                        }
+                                    }
                                 };
                             let _ = tx_cmd
                                 .send(AgentToServer {

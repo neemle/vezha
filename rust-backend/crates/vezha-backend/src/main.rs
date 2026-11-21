@@ -3550,18 +3550,12 @@ async fn build_app_state_from(
 /// startup; the result is cached in AppState so the upgrade endpoint can
 /// hand the digest to the agent without re-hashing the file each request.
 fn compute_agent_binary_checksums_in(base: &std::path::Path) -> HashMap<String, (String, u64)> {
-    use sha2::Digest;
-
     let mut out: HashMap<String, (String, u64)> = HashMap::new();
     for name in AGENT_BINARY_FILENAMES {
         let path = base.join(name);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let size = bytes.len() as u64;
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                let digest = format!("{:x}", hasher.finalize());
-                out.insert((*name).to_string(), (digest, size));
+        match sha256_and_size_of_file(&path) {
+            Ok(found) => {
+                out.insert((*name).to_string(), found);
             }
             Err(e) => {
                 warn!(%name, error = %e, "agent binary not found; upgrade unavailable for that target");
@@ -3569,6 +3563,28 @@ fn compute_agent_binary_checksums_in(base: &std::path::Path) -> HashMap<String, 
         }
     }
     out
+}
+
+/// SHA-256 (lowercase hex) and size of a file, read a chunk at a time: the binaries are about
+/// 190 MB each and are hashed at every start-up, which must not cost their size in memory
+/// (VEZHA-225 TL review: the whole-file read peaked at the size of the largest binary).
+fn sha256_and_size_of_file(path: &std::path::Path) -> std::io::Result<(String, u64)> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; AGENT_DOWNLOAD_CHUNK_BYTES];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((format!("{:x}", hasher.finalize()), size))
 }
 
 async fn sync_legacy_users_into_app_users(client: &mut tokio_postgres::Client) -> Result<()> {
