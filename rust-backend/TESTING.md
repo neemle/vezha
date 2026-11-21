@@ -773,8 +773,9 @@ exclusive-lock waits, and a failed run may have queued such a request for up to 
 so it is counted the same as a completed run; the price is that an administrator must wait out the
 interval after a transient connect failure (restart of the backend clears it). Whether a failure
 before the statement started should be exempt is the owner's decision. The tokio backstop drops the
-connection but a server only notices a closed client between statements: only `statement_timeout`
-cancels the statement on the server (the backstop frees the permit, not the database), and a
+client, but the driver keeps the socket until the statement in flight is answered and the server
+does not look at a closed client while a statement runs: only `statement_timeout` cancels the
+statement on the server (the backstop frees the permit, not the database), and a
 cancel from outside (`pg_cancel_backend`, SQLSTATE 57014) is counted as a timeout too.
 
 Owner note (not implemented here): the real fix is a maintenance strategy that does not lock the
