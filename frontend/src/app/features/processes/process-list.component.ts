@@ -29,6 +29,7 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { ProcessFavoriteService } from '../../core/api/process-favorite.service';
 import { ProcessFavorite } from '../../core/models/alert-rule.model';
+import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
 
 export interface ProcessEntry {
@@ -97,6 +98,9 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly licenseError = signal(false);
+  /** VEZHA-221: the live stream was refused because access to the server was revoked. */
+  readonly accessRevoked = signal(false);
+  private readonly closedStream = new ClosedStreamExplainer();
   readonly connected = signal(false);
   readonly processes = signal<ProcessEntry[]>([]);
   readonly expandedPid = signal<number | null>(null);
@@ -169,6 +173,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.closedStream.destroy();
     if (this.eventSource) {
       this.eventSource.onopen = null;
       this.eventSource.onmessage = null;
@@ -370,10 +375,23 @@ export class ProcessListComponent implements OnInit, OnDestroy {
       this.zone.run(() => {
         this.connected.set(false);
         if (this.eventSource?.readyState === EventSource.CLOSED) {
-          this.licenseError.set(true);
+          void this.explainClosedStream();
         }
       });
     };
+  }
+
+  /**
+   * VEZHA-221: the EventSource ended CLOSED. Ask the server's detail route
+   * once whether access was revoked; anything else keeps the licence message.
+   */
+  private async explainClosedStream(): Promise<void> {
+    const verdict = await this.closedStream.explain(this.clusterId(), this.serverId());
+    if (verdict === null) return;
+    this.zone.run(() => {
+      if (verdict === 'revoked') this.accessRevoked.set(true);
+      else this.licenseError.set(true);
+    });
   }
 
   private updateProcesses(entries: ProcessEntry[]): void {

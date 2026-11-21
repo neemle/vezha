@@ -161,9 +161,8 @@ export class WebSocketService {
    *     don't want the render tick.
    *   * `reconnectNow()` tears the current socket and reconnects
    *     immediately (useful after an auth token refresh).
-   *   * `close()` cancels everything permanently. Does NOT fire
-   *     `onClose` — `onClose` is fired only when the service
-   *     itself gives up (never, currently).
+   *   * `close()` cancels everything permanently and fires `onClose`.
+   *     (A revocation stop fires `onRevoked` instead, not `onClose`.)
    *   * VEZHA-221: with `accessProbeUrl` set, each disconnect is
    *     followed by one authenticated probe GET before the next
    *     reconnect (rate-limited, see `ACCESS_PROBE_MIN_GAP_MS`). A

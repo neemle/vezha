@@ -28,7 +28,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { probeServerAccess, serverAccessProbeUrl } from '../../core/services/access-probe';
+import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
 import { ContainerInfo } from '../../core/models/container.model';
 
@@ -89,9 +89,8 @@ export class ContainerListComponent implements OnInit, OnDestroy {
 
   searchTermValue = '';
   private eventSource: EventSource | null = null;
-  /** VEZHA-221: the closed stream is being explained (or was): probe once. */
-  private explaining = false;
-  private destroyed = false;
+  /** VEZHA-221: explains a CLOSED stream with one access probe (shared helper). */
+  private readonly closedStream = new ClosedStreamExplainer();
 
   readonly filteredContainers = computed(() => {
     const term = this.searchTerm().toLowerCase();
@@ -124,7 +123,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.destroyed = true;
+    this.closedStream.destroy();
     this.closeEventSource();
   }
 
@@ -347,18 +346,11 @@ export class ContainerListComponent implements OnInit, OnDestroy {
    * most once per component: a CLOSED source never reopens.
    */
   private async explainClosedStream(): Promise<void> {
-    if (this.explaining || this.destroyed) return;
-    this.explaining = true;
-    const verdict = await probeServerAccess(
-      serverAccessProbeUrl(this.clusterId(), this.serverId()),
-    );
-    if (this.destroyed) return;
+    const verdict = await this.closedStream.explain(this.clusterId(), this.serverId());
+    if (verdict === null) return;
     this.zone.run(() => {
-      if (verdict === 'revoked') {
-        this.accessRevoked.set(true);
-      } else {
-        this.licenseError.set(true);
-      }
+      if (verdict === 'revoked') this.accessRevoked.set(true);
+      else this.licenseError.set(true);
     });
   }
 

@@ -22,7 +22,8 @@ describe('WebSocketService revocation (VEZHA-221)', () => {
     onmessage: ((ev: unknown) => void) | null = null;
     onerror: (() => void) | null = null;
     constructor(public url: string) { FakeSocket.instances.push(this); }
-    send() {}
+    sent: unknown[] = [];
+    send(data: unknown) { this.sent.push(data); }
     close() { this.readyState = FakeSocket.CLOSED; }
     accept() { this.readyState = FakeSocket.OPEN; this.onopen?.(); }
     drop() { this.readyState = FakeSocket.CLOSED; this.onclose?.(); }
@@ -303,6 +304,61 @@ describe('WebSocketService revocation (VEZHA-221)', () => {
     expect(onReconnecting).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(500);
     expect(FakeSocket.instances).toHaveLength(2);
+    conn.close();
+  });
+
+  // VEZHA-222 x VEZHA-221: the client keepalive (an empty frame the CLIENT sends)
+  // is not a frame the server delivered, so it must neither lift the probe gap
+  // nor outlive a revocation.
+  it('client keepalive frames do not lift the probe gap: a drop right after one is not probed again', async () => {
+    fetchMock.mockResolvedValue(answer(503));
+    const conn = connect({ clientKeepaliveMs: 2_000 });
+    await openThenCut(); // probe 1 at t=0
+    expect(probeCalls()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(500); // backoff, second socket
+    const second = FakeSocket.instances[1];
+    second.accept();
+    await vi.advanceTimersByTimeAsync(4_000); // two keepalives sent, nothing received
+    expect(second.sent.length).toBeGreaterThanOrEqual(2);
+    second.drop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(probeCalls()).toBe(1); // still inside the 15 s gap
+    expect(onReconnecting).toHaveBeenCalledTimes(2);
+    conn.close();
+  });
+
+  it('a socket that delivered a frame lifts the gap even with the keepalive running', async () => {
+    fetchMock.mockResolvedValue(answer(503));
+    const conn = connect({ clientKeepaliveMs: 2_000 });
+    await openThenCut();
+    await vi.advanceTimersByTimeAsync(500);
+    const second = FakeSocket.instances[1];
+    second.accept();
+    second.onmessage?.({ data: new ArrayBuffer(1) });
+    second.drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probeCalls()).toBe(2);
+    conn.close();
+  });
+
+  it('a revoked connection leaves no keepalive timer and sends nothing more', async () => {
+    fetchMock.mockResolvedValue(answer(403));
+    const conn = connect({ clientKeepaliveMs: 2_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    const first = FakeSocket.instances[0];
+    first.accept();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(first.sent).toHaveLength(1);
+    first.drop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onRevoked).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(first.sent).toHaveLength(1);
+    expect(FakeSocket.instances).toHaveLength(1);
     conn.close();
   });
 

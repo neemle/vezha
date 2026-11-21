@@ -413,16 +413,19 @@ Decisions of the TL review of VEZHA-218 (what the design does NOT do, on purpose
   out the 15 s; a second 401 does not chain. Only a socket that delivered a frame lifts the 15 s gap
   (a server that accepts and closes at once must not cost one probe per cycle). After the revoked
   state there is no reconnect button: the user reloads the page once access is back (the banner
-  says so). The container list does the same once when its `EventSource` ends CLOSED, before
-  choosing between the revoked message and the licence error (a probe that does not say revoked keeps
-  the licence message).
+  says so). The container list, process list, service list, web stats and stream web do the same
+  once per page when their `EventSource` ends CLOSED (shared `ClosedStreamExplainer` in
+  `core/services/closed-stream-explainer.ts`), before choosing between the revoked card and the
+  licence error (a probe that does not say revoked keeps the licence message). Known limit
+  (pre-existing): if the SSE was refused with 401 (an idle tab whose access cookie expired and was not
+  refreshed), the probe answers 401 too, no verdict, and these pages show the licence error; reloading
+  the page fixes it.
 - **Limit of the probe.** The tunnels use the Admin gate and the probe the membership gate, so a user
   who was only DEMOTED to Manager or Viewer still reads the server: the probe says "accessible", the
   terminal keeps reconnecting with the ladder (the upgrade is refused 403 each time) and shows the
   old "[disconnected, reconnecting...]". A probe of the Admin gate itself would need a cheap GET behind
-  `verify_server_admin_access`; the only one today (container logs) round-trips to the agent. Other
-  live-stream pages (processes, services, web stats, stream web) still show their licence error when
-  their `EventSource` ends CLOSED after a revocation; the probe helper is reusable for them.
+  `verify_server_admin_access`; the only one today (container logs) round-trips to the agent. The
+  integrity page has a licence error but no `EventSource`, so it has nothing to explain.
 
 ### HTTP characterization suites (VEZHA-44, VEZHA-45, VEZHA-46)
 
