@@ -969,6 +969,44 @@ fn the_metrics_of_a_sample_are_limited_to_what_one_nats_message_can_carry() {
 }
 
 #[test]
+fn over_the_budget_the_web_metrics_are_cut_and_the_system_metrics_survive() {
+    // The agent collects cpu, memory, network, disk, filesystem and certificates first and
+    // appends the web metrics last (`collect_telemetry_sample`), and the cut keeps the FIRST
+    // metrics that fit: so a host with thousands of virtual hosts loses web metrics, never the
+    // system ones the default alert rules read.
+    let mut metrics = vec![
+        point("cpu.total", 12.5),
+        point("mem.used_pct", 40.0),
+        labelled("fs.used_pct", &[("mount", "/")], 55.0),
+    ];
+    let vhost = "h".repeat(150);
+    for vh in 0..1_200 {
+        for k in [
+            "web.requests_per_min",
+            "web.2xx_per_min",
+            "web.error_rate_pct",
+        ] {
+            metrics.push(labelled(k, &[("vhost", &format!("{vh}{vhost}"))], 2.0));
+        }
+    }
+    let total = metrics.len();
+    let report = filter_metrics(&mut metrics);
+    assert!(report.over_limit > 0, "the web metrics are over the budget");
+    assert_eq!(metrics.len() as u64 + report.over_limit, total as u64);
+    assert_eq!(
+        keys(&metrics)[..3],
+        ["cpu.total", "mem.used_pct", "fs.used_pct"]
+    );
+    assert!(
+        metrics.len() > 3
+            && metrics
+                .iter()
+                .skip(3)
+                .all(|m| m.metric_key.starts_with("web."))
+    );
+}
+
+#[test]
 fn escapes_count_as_the_bytes_they_take_in_json() {
     assert_eq!(json_len("abc"), 3);
     assert_eq!(json_len("a\"b\\c"), 7);

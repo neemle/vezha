@@ -80,7 +80,13 @@ pub(crate) const MAX_METRICS_PER_SAMPLE: usize = 10_000;
 /// bigger one and the publish was dropped without a trace, so a sample over it never reached the
 /// evaluator or the metrics database. The budget leaves the rest of the megabyte to the envelope
 /// (server id, session id, sequence) and to the backend's own licence metric. The metrics over
-/// the budget (the last ones) are dropped and counted instead.
+/// the budget (the last ones) are dropped and counted instead. The agent puts the system metrics
+/// (cpu, memory, network, disk, filesystem, certificates) first and the web ones last
+/// (`collect_telemetry_sample`), so what is cut is the tail of the web metrics of a host with
+/// thousands of virtual hosts, never the system metrics; no reordering is done here.
+/// The other publishers on NATS (tunnel frames, incident events, config relay) are not covered by
+/// this budget: events and config are a few hundred bytes, a tunnel frame is whatever the agent
+/// sends (a VNC JPEG frame, terminal output chunks), see the note in TESTING.md.
 pub(crate) const NATS_METRICS_BUDGET_BYTES: usize = 900_000;
 
 /// The longest session id in bytes (the agent sends a UUID); it is part of the NATS message and of
