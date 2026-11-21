@@ -11,3 +11,10 @@ ci/** text eol=lf
 # checkout breaks bash (`case ... in\r`: syntax error) and shellcheck (SC1017). scripts/build-agent-*.sh
 # were committed with CRLF; this also renormalises them.
 *.sh text eol=lf
+
+# Dockerfiles build in Linux containers and scripts/ci/check-toolchain-pin.sh reads them (VEZHA-246):
+# always LF, so a Windows checkout with core.autocrlf=true cannot restage them as CRLF
+# (Dockerfile.services, Dockerfile.tests and docker/Dockerfile.agent-{macos,windows} were committed with CRLF).
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.Dockerfile text eol=lf
