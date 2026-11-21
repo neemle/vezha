@@ -2855,6 +2855,7 @@ async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
         super::oidc_stub::SeedUser::new("late-arrival@vezha.test")
             .insert(&client)
             .await;
+        Instant::now()
     });
     // 3 s cadence: not immediate, not far beyond it. The cadence is measured from the
     // ARRIVAL of the first snapshot to the arrival of the fourth, over three intervals, so
@@ -2886,7 +2887,7 @@ async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
     // The new user shows in the snapshots built after the insert ended. On a slow host the
     // insert can end after the fourth snapshot was built, so once it has ended a few more
     // snapshots are read until one follows the database; the count never goes back.
-    insert.await.expect("the insert of the new user");
+    let inserted_at = insert.await.expect("the insert of the new user");
     for n in 5..=7 {
         if totals.last() == Some(&(before + 1)) {
             break;
@@ -2902,6 +2903,23 @@ async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
         totals.windows(2).all(|pair| pair[0] <= pair[1]),
         "{totals:?}"
     );
+    // "Every time": a snapshot that cannot have been built before the insert ended must show the
+    // new user (VEZHA-228 QA: reading snapshots until the user appears would pass a dashboard that
+    // rebuilds its totals only every few snapshots). Snapshot number k is built at least
+    // (k - 1) intervals of 2.4 s (the lower bound asserted above) after the first one was sent, and
+    // the first was sent before `first_at` was taken (the reading of it can lag: 1.5 s of slack).
+    // So the first snapshot after a quick insert must show the user, as before this ticket, and a
+    // slow insert (a loaded host) only exempts the snapshots that may have been built before it.
+    let inserted_after_first = inserted_at.saturating_duration_since(first_at);
+    for (index, total) in totals.iter().enumerate() {
+        let earliest_build = (Duration::from_millis(2400) * u32::try_from(index).unwrap())
+            .saturating_sub(Duration::from_millis(1500));
+        assert!(
+            *total == before + 1 || earliest_build <= inserted_after_first,
+            "snapshot number {} was built at least {earliest_build:?} after the first, the new user was inserted {inserted_after_first:?} after it, and the snapshot still shows {total} users: the dashboard is not rebuilt from the database every time: {totals:?}",
+            index + 1
+        );
+    }
     // a client close ends the stream: the loop sees the close frame
     ws.send_close(1000, "bye").await;
     let end = ws
@@ -6365,16 +6383,31 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         let new_agent = new_agent.expect("the new agent");
         wait_hub_routes_to(&hub, server, &new_agent).await;
         wait_for_stream_cleanups(&hub, cleanups + 1).await;
+        // The one thing the hub guarantees at THIS moment, whatever the speed of the host
+        // (VEZHA-228 QA): the sweeps are not timers, they run inside `register` and inside
+        // the cleanup of the ended stream, and the cleanup has just been observed, so no tunnel
+        // recorded with the old generation is left in the registry. What is in it now was
+        // recorded with the new generation, and each of those tunnels gets its start command on
+        // the new stream (a little later, from its relay task). So the registry cannot hold
+        // more tunnels now than the new stream is told to start in the end: a sweep that is
+        // late (a timer, a retry, an old-stream notice that must be noticed first) leaves
+        // old-generation tunnels here, which are never started on the new stream, and this is
+        // checked below against the settled number, with no timing involved.
+        let tunnels_at_the_end = hub.tunnel_count().await;
         // The round has ended, but the relay task of each terminal is still running on its own:
         // it registers its tunnel, sends the start command, or ends when the hub closed its
         // tunnel, and on a host that is slow that takes as long as it takes (VEZHA-228: a fixed
         // 150 ms was not enough under load, and a socket whose relay had not yet started looked
         // open and unregistered). So the end state is awaited, not assumed: the round is
         // observed again and again until the hub's tunnels, the sockets that are still open and
-        // the shells the NEW stream was told to start agree on two observations in a row, or
-        // for at most 30 s. A state that does not settle (a tunnel left in the hub with its
-        // socket gone, a socket left open on a stream that ended, a terminal open that the new
-        // stream never started) is what the assertions below report, from the last observation.
+        // the shells the NEW stream was told to start agree (one shell per open terminal, none
+        // for a terminal that is closed) on two observations in a row, or for at most 30 s. A
+        // state that does not settle (a tunnel left in the hub with its socket gone, a socket
+        // left open on a stream that ended, a terminal open that the new stream never started,
+        // a terminal closed although the new stream started its shell, a shell started twice)
+        // is what the assertions below report, from the last observation. The 30 s only bounds
+        // the scheduling of the relay tasks of a starved host: the hub's own part (the sweeps) is
+        // pinned without any time by the registry size taken above.
         let mut gone = vec![false; sockets.len()];
         let mut agreed = 0;
         let observing_since = Instant::now();
@@ -6406,7 +6439,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
                 })
                 .count();
             let tunnels = hub.tunnel_count().await;
-            if tunnels == open_now && open_now <= started_new {
+            if tunnels == open_now && open_now == started_new {
                 agreed += 1;
             } else {
                 agreed = 0;
@@ -6436,6 +6469,19 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
             "round {round}: {} terminal(s) are open that the new stream never started (left dead on the old generation)",
             open_now - started_new
         );
+        // the other half of the guarantee in the header: a terminal whose start command went to
+        // the NEW stream stays open (an old sweep must not close it), and its shell is started
+        // once (VEZHA-228 QA: this was only counted, so an old stream's sweep that also closed the
+        // tunnels of the new generation, or a start command sent twice, passed)
+        assert!(
+            started_new <= open_now,
+            "round {round}: {} start command(s) of the NEW stream have no open terminal (a terminal closed although the new stream started its shell, or a shell started twice)",
+            started_new - open_now
+        );
+        assert!(
+            tunnels_at_the_end <= started_new,
+            "round {round}: the hub held {tunnels_at_the_end} tunnels when the old stream's cleanup had run, but the new stream was told to start {started_new}: tunnels of the old generation outlived the sweeps"
+        );
         // the next round: close what is open (the stop reaches the new stream), the new stream becomes the old one
         for ws in sockets.iter_mut() {
             ws.send_close(1000, "done").await;
@@ -6455,6 +6501,9 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
          the slowest round took {slowest_settle:?} to settle"
     );
     // the second number is the start-command race of `register_tunnel_guarded` (the generation is
-    // read at registration, the command goes to whichever stream is current at that moment)
+    // read at registration, the command goes to whichever stream is current at that moment); both
+    // are zero since the start command goes through `fire_command_on_tunnel` (VEZHA-199 TL), and
+    // each round asserts it, this repeats it for the totals
     assert_eq!(dead, 0);
+    assert_eq!(wrongly_closed, 0);
 }
