@@ -496,14 +496,18 @@ async fn a_failed_alert_mail_is_logged_by_domain_not_by_address() {
     assert_eq!(ours.len(), 1, "one failure, one line: {ours:?}");
     let line = ours[0];
     assert!(line.contains("ERROR"), "{line}");
-    assert!(line.contains("0x00060002"), "the error code is kept: {line}");
+    assert!(
+        line.contains("0x00060002"),
+        "the error code is kept: {line}"
+    );
     assert!(
         line.contains(&format!("recipient_domain={domain}")),
         "the domain is kept: {line}"
     );
     assert!(line.contains("550"), "the error class is kept: {line}");
     assert!(
-        text.lines().all(|l| !l.to_lowercase().contains("secretowner")),
+        text.lines()
+            .all(|l| !l.to_lowercase().contains("secretowner")),
         "the address reached the log: {text}"
     );
 }

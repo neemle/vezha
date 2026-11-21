@@ -4929,8 +4929,15 @@ fn the_mail_log_recipient_helper_handles_malformed_and_unusual_addresses() {
     assert_eq!(log("a@b@c@vezha.test"), "vezha.test");
     assert_eq!(log("\"a@b\"@vezha.test"), "vezha.test");
     // control characters inside the domain are dropped: no line break, no escape sequence
-    assert_eq!(log("person@vezha.test\nERROR forged"), "vezha.testerror forged");
-    assert!(!log("person@a\r\nb\u{1b}[31mc").chars().any(char::is_control));
+    assert_eq!(
+        log("person@vezha.test\nERROR forged"),
+        "vezha.testerror forged"
+    );
+    assert!(
+        !log("person@a\r\nb\u{1b}[31mc")
+            .chars()
+            .any(char::is_control)
+    );
     // a very long local part is never part of the output
     let long_local = "L".repeat(5000);
     let out = log(&format!("{long_local}@vezha.test"));
@@ -4946,23 +4953,35 @@ fn the_mail_log_recipient_helper_handles_malformed_and_unusual_addresses() {
 fn a_mail_error_text_is_scrubbed_of_the_recipient_address() {
     let scrub = super::redact_mail_address;
     assert_eq!(
-        scrub("permanent error (550): <Person@Vezha.Test> no such user", "person@vezha.test"),
+        scrub(
+            "permanent error (550): <Person@Vezha.Test> no such user",
+            "person@vezha.test"
+        ),
         "permanent error (550): <<address redacted>> no such user"
     );
     // a `Name <address>` recipient is searched by its bare address, every occurrence
     assert_eq!(
-        scrub("a person@vezha.test b person@vezha.test", "Doe, Jane <person@vezha.test>"),
+        scrub(
+            "a person@vezha.test b person@vezha.test",
+            "Doe, Jane <person@vezha.test>"
+        ),
         "a <address redacted> b <address redacted>"
     );
     // surrounding blanks of the stored address do not hide it
-    assert_eq!(scrub("x person@vezha.test", " person@vezha.test\n"), "x <address redacted>");
+    assert_eq!(
+        scrub("x person@vezha.test", " person@vezha.test\n"),
+        "x <address redacted>"
+    );
     // non-ASCII text around and inside the address is kept whole (no split character)
     assert_eq!(
         scrub("ошибка: jörg@vezha.test — отказ", "jörg@vezha.test"),
         "ошибка: <address redacted> — отказ"
     );
     // no address to look for: unchanged, never a panic
-    assert_eq!(scrub("550 no such mailbox", "no address at all"), "550 no such mailbox");
+    assert_eq!(
+        scrub("550 no such mailbox", "no address at all"),
+        "550 no such mailbox"
+    );
     assert_eq!(scrub("550 no such mailbox", ""), "550 no such mailbox");
     assert_eq!(scrub("", "person@vezha.test"), "");
     // a text shorter than the address

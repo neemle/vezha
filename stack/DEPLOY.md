@@ -394,6 +394,84 @@ To update Vezha to a new version:
 
 ---
 
+## Proposed one-off cleanup: orphaned email verification codes (VEZHA-239)
+
+**Status: PROPOSAL for the owner. Nothing here has been run, and no migration file was added
+(that is the owner's decision; per the house rule, no direct database mutation outside
+migrations: run it only if the owner approves it as a one-off, or turn it into a migration).**
+
+Before VEZHA-201 the delete-channel route removed the `notification_channels` row but never the
+channel's `otps` row (`otp_type = 'email_verify'`, `subject_id` = the channel id), so every email
+channel that was added, mailed and deleted left a row behind (about 186 bytes each; the
+backend re-reads `otps` into memory at start). A hard delete of a channel's owner row cascades to
+the channels the same way, without touching `otps`. The current image removes the row together
+with the channel; this cleans up what is already there.
+
+What the rows are: one-time codes with a 10-minute life. An orphan can never be redeemed (its
+channel is gone), so deleting it is safe. It is irreversible (the code is not kept anywhere
+else), which does not matter for a code nobody can use. Only `email_verify` rows whose channel
+id is not in `notification_channels` are touched; join codes, reconnect codes and the rows of
+channels that still exist are not. The backend's in-memory copy of an orphan stays until the
+next restart of the process (inert: nothing reads it, no channel has that id).
+
+Run both against the **business** database (`VEZHA_BUSINESS_DB`, the `postgres` service), for
+example `docker exec -it <postgres container> psql -U "$VEZHA_POSTGRES_USER" "$VEZHA_BUSINESS_DB"`.
+Neither statement selects the `otp` column: never print a code.
+
+**1. Detection (read-only).** Note the `orphans` number.
+
+```sql
+SELECT count(*)                                  AS orphans,
+       count(*) FILTER (WHERE o.expires_at > now()) AS not_yet_expired,
+       min(o.created_at)                         AS oldest,
+       max(o.created_at)                         AS newest
+FROM otps o
+WHERE o.otp_type = 'email_verify'
+  AND NOT EXISTS (SELECT 1 FROM notification_channels c WHERE c.id = o.subject_id);
+```
+
+`oldest` should predate the VEZHA-201 release and `newest` should not move after it. If `newest`
+keeps moving, an old image replica is still running (see "Updating"); finish the update first.
+
+**2. Deletion (one transaction, row-count checked).** Put the `orphans` number of step 1 into the
+`SET LOCAL` line. If the number of rows the statement finds differs from it, the statement raises an
+error and nothing is deleted (a `COMMIT` of an aborted transaction is a rollback).
+
+```sql
+BEGIN;
+SET LOCAL vezha.expected_orphans = '<the orphans number from step 1>';
+DO $$
+DECLARE
+    expected bigint := current_setting('vezha.expected_orphans')::bigint;
+    deleted  bigint;
+BEGIN
+    WITH gone AS (
+        DELETE FROM otps o
+        WHERE o.otp_type = 'email_verify'
+          AND NOT EXISTS (SELECT 1 FROM notification_channels c WHERE c.id = o.subject_id)
+        RETURNING 1
+    )
+    SELECT count(*) INTO deleted FROM gone;
+    IF deleted <> expected THEN
+        RAISE EXCEPTION 'deleted % orphaned email_verify codes, expected %: nothing is changed',
+            deleted, expected;
+    END IF;
+    RAISE NOTICE 'deleted % orphaned email_verify codes', deleted;
+END $$;
+-- Look at the NOTICE, then re-run the detection query: orphans must be 0.
+COMMIT;   -- or ROLLBACK; to leave everything as it was
+```
+
+**Rollback.** Before `COMMIT`: `ROLLBACK;`. After it there is nothing to restore and nothing that
+needs restoring: the codes were single-use, expired within 10 minutes of being sent, and belonged to
+channels that no longer exist. Running step 2 again after the commit finds 0 rows (set the number
+to 0).
+
+**Not covered here.** Expired codes of channels that still exist stay until the owner of the
+channel asks for a new code (that replaces the row); they are bounded by one row per channel.
+
+---
+
 ## Troubleshooting
 
 ### Keycloak: "Failed to create user in identity provider"
