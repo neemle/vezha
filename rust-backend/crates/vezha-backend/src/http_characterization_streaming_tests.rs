@@ -12070,7 +12070,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
                     *at = Some(seen_at);
                     if observation > 0 {
                         eprintln!(
-                            "VEZHA-247 late arrival: round {round}: the socket of terminal #{index} was seen closed {seen_at:?} after the old stream's cleanup"
+                            "VEZHA-247 late: round {round} socket #{index} closed +{seen_at:?}"
                         );
                         late_arrivals.push(("socket closed", seen_at));
                     }
@@ -12099,7 +12099,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
                     started_first.insert(session.clone(), seen_at);
                     if observation > 0 {
                         eprintln!(
-                            "VEZHA-247 late arrival: round {round}: the start command of tunnel {session} reached the new stream {seen_at:?} after the old stream's cleanup"
+                            "VEZHA-247 late: round {round} start of {session} on the new stream +{seen_at:?}"
                         );
                         late_arrivals.push(("start command on the new stream", seen_at));
                     }
@@ -12110,7 +12110,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
                     hub_first.insert(session.clone(), seen_at);
                     if observation > 0 {
                         eprintln!(
-                            "VEZHA-247 late arrival: round {round}: tunnel {session} (generation {generation}) was first seen in the hub {seen_at:?} after the old stream's cleanup"
+                            "VEZHA-247 late: round {round} tunnel {session} (generation {generation}) in the hub +{seen_at:?}"
                         );
                         late_arrivals.push(("tunnel first seen in the hub", seen_at));
                     }
@@ -12129,7 +12129,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
                 let held: std::collections::HashSet<&String> =
                     hub_sessions.iter().map(|(session, _)| session).collect();
                 let diagnostic = format!(
-                    " [after {observation} observations over {:?}; hub tunnels the new stream never started (session, generation): {:?}; sessions the new stream started that the hub no longer holds: {:?}]",
+                    " [{observation} observations over {:?}; hub tunnels never started (session, generation): {:?}; started but not in the hub: {:?}]",
                     observing_since.elapsed(),
                     hub_sessions
                         .iter()
@@ -12199,7 +12199,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
             .unwrap_or(0)
     };
     eprintln!(
-        "VEZHA-247 late arrivals: {} in {rounds} rounds (ms after the old stream's cleanup: p50 {}, p90 {}, p99 {}, max {}); all: {late_ms:?}",
+        "VEZHA-247 late arrivals: {} in {rounds} rounds (ms after the old stream's cleanup: p50 {}, p90 {}, p99 {}, max {})",
         late_ms.len(),
         percentile(50),
         percentile(90),

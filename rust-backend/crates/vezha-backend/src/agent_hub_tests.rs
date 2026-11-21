@@ -4816,14 +4816,19 @@ async fn a_start_in_flight_when_a_newer_stream_registers_never_reaches_the_newer
         assert_eq!(guard.generation(), Some(first));
         let gate = hub.gate_tunnel_step(TunnelStep::BeforeStartSend);
         let guard = Arc::new(guard);
-        let firing = {
+        let mut firing = {
             let (hub, guard) = (hub.clone(), guard.clone());
             tokio::spawn(async move {
                 hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
                     .await
             })
         };
-        gate.reached().await; // the generation matched, the sender is taken
+        // the generation matched, the sender is taken (a start that is refused before the gate fails
+        // the test at once instead of waiting for it)
+        tokio::select! {
+            () = gate.reached() => {}
+            refused = &mut firing => panic!("the start of the current stream was refused: {refused:?}"),
+        }
         let (second, mut second_rx) = open_stream(&hub, server).await; // replaces and sweeps
         assert_eq!(second, first + 1);
         gate.release();
