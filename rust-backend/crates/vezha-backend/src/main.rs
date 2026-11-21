@@ -93,6 +93,8 @@ mod notify;
 mod oidc_stub;
 mod pagination;
 #[cfg(test)]
+mod pagination_route_tests;
+#[cfg(test)]
 mod pagination_tests;
 #[cfg(test)]
 mod pg_test_harness;

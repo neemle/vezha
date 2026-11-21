@@ -5865,6 +5865,133 @@ async fn a_page_number_near_the_i64_limit_is_an_empty_page_not_an_overflow() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_incident_pages_add_up_and_a_page_that_wrapped_before_is_empty() {
+    // VEZHA-130 QA. The three role branches each have their own LIMIT / OFFSET: walking the pages
+    // of every size must visit every row the role sees exactly once (an off-by-one in the offset
+    // loses or repeats a row), a page or size below 1 is page 1 / size 1, and what the query
+    // extractor cannot read is a 400 and never reaches the window. On a release build of the base
+    // 0e64e03 `page=4611686018427387905&pageSize=100` wrapped to offset 0 and answered the FIRST
+    // page instead of an empty one (observed on the real binary), `pageSize=2` answered a 500.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let ids = |response: &HttpResponse| -> Vec<String> {
+        response.json()["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().expect("an id").to_string())
+            .collect()
+    };
+    for who in [Who::Owner, Who::Manager, Who::Viewer] {
+        let list = |query: &str| {
+            let path = format!("/api/clusters/{{cluster_id}}/incidents?{query}");
+            let built = &built;
+            async move { call(built, Some(who), "GET", &path, None).await }
+        };
+        let all = list("page=1&pageSize=100").await;
+        assert_eq!(all.status, StatusCode::OK, "{who:?}: {}", all.text());
+        let total = all.json()["total"].as_i64().expect("a total") as usize;
+        let mut everything = ids(&all);
+        everything.sort();
+        assert_eq!(
+            everything.len(),
+            total,
+            "{who:?}: one page of 100 holds them all"
+        );
+        assert!(
+            total >= 1 || !matches!(who, Who::Owner),
+            "the owner sees the fixture incidents"
+        );
+
+        for size in [1usize, 2, 3] {
+            let mut seen = Vec::new();
+            let pages = total.div_ceil(size);
+            for page in 1..=pages + 2 {
+                let response = list(&format!("page={page}&pageSize={size}")).await;
+                assert_eq!(response.status, StatusCode::OK, "{who:?} {page}/{size}");
+                let body = response.json();
+                assert_eq!(body["page"].as_u64(), Some(page as u64));
+                assert_eq!(body["pageSize"].as_u64(), Some(size as u64));
+                assert_eq!(body["total"].as_u64(), Some(total as u64));
+                let on_page = ids(&response);
+                if page <= pages {
+                    let expected = if page < pages {
+                        size
+                    } else {
+                        total - size * (pages - 1)
+                    };
+                    assert_eq!(
+                        on_page.len(),
+                        expected,
+                        "{who:?} page {page} of size {size}"
+                    );
+                } else {
+                    assert!(on_page.is_empty(), "{who:?} page {page} is past the end");
+                }
+                seen.extend(on_page);
+            }
+            seen.sort();
+            assert_eq!(
+                seen, everything,
+                "{who:?} size {size}: every row once, none lost"
+            );
+        }
+
+        // a page or a size below 1 is page 1 / size 1, as in range
+        let first = list("page=1&pageSize=2").await;
+        for query in [
+            "page=0&pageSize=2",
+            "page=-1&pageSize=2",
+            "page=-9223372036854775808&pageSize=2",
+        ] {
+            let response = list(query).await;
+            assert_eq!(response.status, StatusCode::OK, "{who:?} {query}");
+            assert_eq!(response.json()["page"].as_i64(), Some(1), "{who:?} {query}");
+            assert_eq!(ids(&response), ids(&first), "{who:?} {query}");
+        }
+        let one = list("pageSize=0").await;
+        assert_eq!(one.json()["pageSize"].as_i64(), Some(1), "{who:?}");
+        assert_eq!(ids(&one).len(), 1, "{who:?}");
+
+        // the first page that overflows for size 2 and the pages the base wrapped to a small offset
+        for query in [
+            "page=4611686018427387904&pageSize=2",
+            "page=4611686018427387905&pageSize=2",
+            "page=4611686018427387905&pageSize=100",
+            "page=4294967296&pageSize=100",
+        ] {
+            let response = list(query).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {query}: {}",
+                response.text()
+            );
+            assert!(ids(&response).is_empty(), "{who:?} {query} is past the end");
+            assert_eq!(
+                response.json()["total"].as_u64(),
+                Some(total as u64),
+                "{who:?} {query}"
+            );
+        }
+
+        // not readable as an i64: refused by the extractor
+        for query in [
+            "page=9223372036854775808",
+            "page=18446744073709551615",
+            "pageSize=9223372036854775808",
+            "page=abc",
+            "page=1.5",
+            "page=1&page=2",
+        ] {
+            let response = list(query).await;
+            assert_eq!(response.status, StatusCode::BAD_REQUEST, "{who:?} {query}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_link_token_from_the_route_is_redeemed_by_the_poller_into_a_verified_channel() {
     use super::telegram_stub::TelegramStub;
 
