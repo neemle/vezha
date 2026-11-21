@@ -87,6 +87,9 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod licence_resolver;
+#[cfg(test)]
+mod licence_resolver_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;

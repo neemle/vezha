@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::datetime::{self, Day, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
+use crate::licence_resolver::{Assignment, resolve_effective_licence, unknown_level_count};
 use crate::proto::v1 as grpc;
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
@@ -3631,7 +3632,7 @@ async fn resolve_server_policy(
     let mut mode = 1i32; // Active
     let mut reasons: Vec<i32> = Vec::new();
 
-    let (eff_license, expires) = resolve_license(db, server_id).await?;
+    let (eff_license, expires) = resolve_license(db, server_id, owner_id).await?;
     if eff_license == 0 {
         mode = 2;
         reasons.push(1); // LicenseExpired
@@ -3675,37 +3676,79 @@ async fn resolve_server_policy(
     })
 }
 
+/// The owners whose unknown licence level has been warned about (VEZHA-162): the policy is
+/// resolved again every 30 s per server, and one bad row must not fill the log.
+static UNKNOWN_LEVEL_WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<Uuid>>> =
+    std::sync::OnceLock::new();
+
+/// An upper bound on the owners remembered, so that the set cannot grow without limit.
+const UNKNOWN_LEVEL_WARNED_MAX: usize = 4096;
+
+/// True the first time `owner_id` is seen (and while there is room to remember it).
+fn first_unknown_level_warning(owner_id: Uuid) -> bool {
+    let mut seen = UNKNOWN_LEVEL_WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    seen.len() < UNKNOWN_LEVEL_WARNED_MAX && seen.insert(owner_id)
+}
+
+/// The licence the Welcome and the policy refresh tell the agent: `(level, expiry)`, `(0, None)`
+/// when the server holds none. ALL the assignments of the server are loaded in one statement,
+/// together with the database's own `CURRENT_DATE` (VEZHA-180), and judged by
+/// `resolve_effective_licence`: paused, not-yet-active and expired licences do not licence, the
+/// highest level wins, an unknown level licenses nothing (VEZHA-162).
 async fn resolve_license(
     db: &Client,
     server_id: Uuid,
+    owner_id: Uuid,
 ) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
-    let row = db
-        .query_opt(
-            "SELECT l.level, l.end_date \
+    let rows = db
+        .query(
+            "SELECT CURRENT_DATE AS db_date, l.level, l.start_date, l.end_date, l.is_active, \
+                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
+                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
              FROM server_license_assignments sla \
              JOIN licenses l ON l.id = sla.license_id \
              WHERE sla.server_id = $1 \
-               AND sla.deactivated_at IS NULL \
-               AND l.is_active = true \
-               AND l.deleted_at IS NULL \
-               AND l.start_date <= CURRENT_DATE \
-               AND l.end_date >= CURRENT_DATE \
-             ORDER BY sla.activates_at DESC LIMIT 1",
+             ORDER BY sla.activates_at DESC, sla.created_at DESC, sla.id",
             &[&server_id],
         )
         .await
         .map_err(db_status)?;
-    let Some(r) = row else { return Ok((0, None)) };
-    let level: String = r.get("level");
-    let end: Day = r.get("end_date");
-    let eff = match level.as_str() {
-        "360" => 1,
-        "720" => 2,
-        "Total" => 3,
-        _ => 0,
+    let Some(first) = rows.first() else {
+        return Ok((0, None));
     };
-    let ts = datetime::end_of_day(end);
-    Ok((eff, Some(to_prost_timestamp(ts))))
+    let db_date: Day = first.get("db_date");
+    let assignments: Vec<Assignment> = rows
+        .iter()
+        .map(|r| Assignment {
+            level: r.get("level"),
+            start_date: r.get("start_date"),
+            end_date: r.get("end_date"),
+            is_active: r.get("is_active"),
+            paused: r.get("paused"),
+            deleted: r.get("deleted"),
+            activates_at: r.get("activates_at"),
+            deactivated: r.get("deactivated"),
+        })
+        .collect();
+    let unknown = unknown_level_count(&assignments, db_date);
+    if unknown > 0 && first_unknown_level_warning(owner_id) {
+        warn!(
+            %server_id,
+            %owner_id,
+            unknown,
+            "licence assignment with a level the ingress does not know licenses nothing",
+        );
+    }
+    Ok(match resolve_effective_licence(&assignments, db_date) {
+        Some(licence) => (
+            licence.level.proto(),
+            Some(to_prost_timestamp(datetime::end_of_day(licence.expires_on))),
+        ),
+        None => (0, None),
+    })
 }
 
 async fn check_geo_blocks(

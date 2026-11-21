@@ -1,0 +1,124 @@
+//! The effective licence of a server, decided in one place (VEZHA-162).
+//!
+//! The agent handshake (`grpc_modes::resolve_license`, called for the Welcome and for every
+//! 30 s policy refresh) loads every licence assignment of the server and hands them to
+//! [`resolve_effective_licence`], which is PURE: no database, no clock. The caller passes the
+//! date to judge by, and the handshake passes the database's own `CURRENT_DATE`, read in the
+//! same statement as the assignments (VEZHA-180), so a database zone that is not UTC cannot
+//! make the two disagree about the day.
+//!
+//! The rules, for one assignment to licence the server at `now`:
+//!
+//! * the licence is not paused by an admin (`paused_at` set), not deleted (`deleted_at` set)
+//!   and still `is_active` (a cancel clears it);
+//! * the assignment is not deactivated (`deactivated_at` set);
+//! * the assignment has begun: `activates_at <= now` (an assignment scheduled for the future is
+//!   not yet active; the day it activates it is);
+//! * the licence's own dates cover `now`: `start_date <= now <= end_date` (a licence that ends
+//!   today is still valid: no grace day, no cut-off hour);
+//! * the level is one the ingress knows: `360`, `720` or `Total`. A level it does not know
+//!   (the text is never looked at beyond that) licenses NOTHING: such an assignment is left out,
+//!   so it can neither win nor lend its expiry to anything.
+//!
+//! Among the assignments that pass, the HIGHEST level wins (360 < 720 < Total), not the most
+//! recently activated row; two of the same level: the one that ends LAST. The expiry that goes
+//! to the agent is the winning assignment's own end date. No assignment passes: `None`, which
+//! the handshake tells the agent as the unlicensed state (`effective_license` unspecified, no
+//! expiry, ingest mode Ignore with the reason LicenseExpired: what the agent stops on, it
+//! reads only the ingest mode).
+//!
+//! The result does not depend on the order of `assignments`.
+
+use crate::datetime::Day;
+
+/// A licence level the ingress knows, in the ORDER of the proto's `LicenseLevel`: a higher one
+/// wins. The numbers are the proto's (`LICENSE_LEVEL_360 = 1`, `_720 = 2`, `_TOTAL = 3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Level {
+    L360 = 1,
+    L720 = 2,
+    Total = 3,
+}
+
+impl Level {
+    /// The level a `licenses.level` text names, or `None` for any other text.
+    pub(crate) fn parse(text: &str) -> Option<Level> {
+        match text {
+            "360" => Some(Level::L360),
+            "720" => Some(Level::L720),
+            "Total" => Some(Level::Total),
+            _ => None,
+        }
+    }
+
+    /// The proto's `LicenseLevel` number.
+    pub(crate) fn proto(self) -> i32 {
+        self as i32
+    }
+}
+
+/// One licence assignment of a server with the facts of its licence, as the database holds them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Assignment {
+    /// `licenses.level`, unparsed.
+    pub(crate) level: String,
+    /// `licenses.start_date` and `licenses.end_date` (the last valid day).
+    pub(crate) start_date: Day,
+    pub(crate) end_date: Day,
+    /// `licenses.is_active` (a cancel clears it).
+    pub(crate) is_active: bool,
+    /// `licenses.paused_at IS NOT NULL`: an admin paused the licence.
+    pub(crate) paused: bool,
+    /// `licenses.deleted_at IS NOT NULL`.
+    pub(crate) deleted: bool,
+    /// `server_license_assignments.activates_at`.
+    pub(crate) activates_at: Day,
+    /// `server_license_assignments.deactivated_at IS NOT NULL`.
+    pub(crate) deactivated: bool,
+}
+
+/// What the agent is told it is licensed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EffectiveLicence {
+    pub(crate) level: Level,
+    /// The last valid day of the winning assignment's licence.
+    pub(crate) expires_on: Day,
+}
+
+/// Whether `a` licenses its server on `now`, apart from the level: every rule above but the last.
+fn in_force(a: &Assignment, now: Day) -> bool {
+    a.is_active
+        && !a.paused
+        && !a.deleted
+        && !a.deactivated
+        && a.activates_at <= now
+        && a.start_date <= now
+        && a.end_date >= now
+}
+
+/// The licence a server holds on `now`, or `None` when it holds none (see the module rules).
+pub(crate) fn resolve_effective_licence(
+    assignments: &[Assignment],
+    now: Day,
+) -> Option<EffectiveLicence> {
+    assignments
+        .iter()
+        .filter(|a| in_force(a, now))
+        .filter_map(|a| {
+            Level::parse(&a.level).map(|level| EffectiveLicence {
+                level,
+                expires_on: a.end_date,
+            })
+        })
+        // the highest level, then the latest end: both orders are total on this pair
+        .max_by_key(|l| (l.level, l.expires_on))
+}
+
+/// How many assignments would licence the server on `now` but for a level the ingress does not
+/// know. The handshake logs it (never the level text) so that such a row is not silent.
+pub(crate) fn unknown_level_count(assignments: &[Assignment], now: Day) -> usize {
+    assignments
+        .iter()
+        .filter(|a| in_force(a, now) && Level::parse(&a.level).is_none())
+        .count()
+}
