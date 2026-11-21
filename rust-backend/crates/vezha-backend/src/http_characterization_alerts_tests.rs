@@ -5821,7 +5821,8 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
             .await
             .unwrap()
             .get(0);
-        written == 10
+        // at least: more than ten rows is a defect the counts below report, not a wait to time out
+        written >= 10
     })
     .await;
 

@@ -570,6 +570,48 @@ impl World {
         self.biz.query_one(sql, &[]).await.unwrap().get(0)
     }
 
+    /// A check at the INSIDE edge of a cooldown (an incident placed `margin` short of the window
+    /// and expected to still silence the evaluation, so that the count stays `expected`).
+    /// `place` sets the start of the incident relative to the database's `NOW()`, `evaluate` runs
+    /// the evaluation, `count_sql` counts the incidents afterwards and `undo` removes what an
+    /// evaluation that was not silenced added.
+    ///
+    /// The clock keeps running between `place` and the evaluation, so the incident is only still
+    /// inside if the evaluation ran within `margin` of the placement, which a starved host does
+    /// not guarantee (VEZHA-228: a 0.5 s margin crossed under load, and the test failed with a
+    /// second incident). The time from before `place` to after the count bounds that gap from
+    /// above, so a count that is not the expected one is a failure only when it came within the
+    /// margin; one that took longer says nothing about the boundary and the check is made again
+    /// (at most 50 times, then the last count stands). A real defect (a clamp of 59 s) shows on
+    /// every attempt that is quick enough, and a slow attempt cannot hide it: a wrong count is
+    /// only ever repeated, never accepted.
+    async fn inside_the_edge<F, Fut>(
+        &self,
+        margin: std::time::Duration,
+        place: &str,
+        mut evaluate: F,
+        count_sql: &str,
+        expected: i64,
+        undo: &str,
+    ) -> i64
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let mut attempt = 0;
+        loop {
+            let started = std::time::Instant::now();
+            self.biz.execute(place, &[]).await.unwrap();
+            evaluate().await;
+            let count = self.count(count_sql).await;
+            attempt += 1;
+            if count == expected || started.elapsed() < margin || attempt >= 50 {
+                return count;
+            }
+            self.biz.execute(undo, &[]).await.unwrap();
+        }
+    }
+
     /// A stored rule of the fixture's owner in cluster A.
     async fn rule(
         &self,
@@ -910,25 +952,28 @@ async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_coo
     assert_eq!(w.published("vezha.incident.started").await.len(), 1);
 
     // the same rule, 299 s later: still inside its 300 s window
-    w.biz
-        .execute(
+    let count = w
+        .inside_the_edge(
+            std::time::Duration::from_millis(900),
             "UPDATE incidents SET started_at = NOW() - interval '299 seconds'",
-            &[],
+            || {
+                fire_incident(
+                    &w.biz,
+                    &w.met,
+                    &w.client,
+                    &cpu,
+                    web,
+                    cluster,
+                    Severity::Warn,
+                    90.0,
+                )
+            },
+            "SELECT count(*) FROM incidents",
+            1,
+            "DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at, id LIMIT 1)",
         )
-        .await
-        .unwrap();
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &cpu,
-        web,
-        cluster,
-        Severity::Warn,
-        90.0,
-    )
-    .await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+        .await;
+    assert_eq!(count, 1);
 
     // 301 s later: outside it
     w.biz
@@ -999,27 +1044,28 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
         1
     );
 
-    w.biz
-        .execute("UPDATE incidents SET started_at = NOW() - interval '59.5 seconds' WHERE type = 'MetricAlert'", &[])
-        .await
-        .unwrap();
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &rule,
-        web,
-        cluster,
-        Severity::Warn,
-        90.0,
-    )
-    .await;
-    assert_eq!(
-        w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert'")
-            .await,
-        1,
-        "59.5 s < 60 s"
-    );
+    let count = w
+        .inside_the_edge(
+            std::time::Duration::from_millis(400),
+            "UPDATE incidents SET started_at = NOW() - interval '59.5 seconds' WHERE type = 'MetricAlert'",
+            || {
+                fire_incident(
+                    &w.biz,
+                    &w.met,
+                    &w.client,
+                    &rule,
+                    web,
+                    cluster,
+                    Severity::Warn,
+                    90.0,
+                )
+            },
+            "SELECT count(*) FROM incidents WHERE type = 'MetricAlert'",
+            1,
+            "DELETE FROM incidents WHERE type = 'MetricAlert' AND id <> (SELECT id FROM incidents WHERE type = 'MetricAlert' ORDER BY started_at, id LIMIT 1)",
+        )
+        .await;
+    assert_eq!(count, 1, "59.5 s < 60 s");
 
     w.biz
         .execute("UPDATE incidents SET started_at = NOW() - interval '60.5 seconds' WHERE type = 'MetricAlert'", &[])
@@ -1829,29 +1875,46 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     )
     .await;
     for (age, expected) in [("59.5", 1), ("60.5", 2)] {
-        w.biz
-            .execute(
-                &format!("UPDATE incidents SET started_at = NOW() - interval '{age} seconds'"),
-                &[],
+        let place = format!("UPDATE incidents SET started_at = NOW() - interval '{age} seconds'");
+        let count = if expected == 1 {
+            // the inside edge: only still inside if the evaluation runs within 0.5 s (see the helper)
+            w.inside_the_edge(
+                std::time::Duration::from_millis(400),
+                &place,
+                || {
+                    fire_incident(
+                        &w.biz,
+                        &w.met,
+                        &w.client,
+                        &rule,
+                        web,
+                        cluster,
+                        Severity::Warn,
+                        90.0,
+                    )
+                },
+                "SELECT count(*) FROM incidents",
+                1,
+                "DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at, id LIMIT 1)",
             )
             .await
-            .unwrap();
-        fire_incident(
-            &w.biz,
-            &w.met,
-            &w.client,
-            &rule,
-            web,
-            cluster,
-            Severity::Warn,
-            90.0,
-        )
-        .await;
-        assert_eq!(
-            w.count("SELECT count(*) FROM incidents").await,
-            expected,
-            "standalone, started {age} s ago"
-        );
+        } else {
+            // the outside edge only gets further outside while the clock runs
+            w.biz.execute(&place, &[]).await.unwrap();
+            fire_incident(
+                &w.biz,
+                &w.met,
+                &w.client,
+                &rule,
+                web,
+                cluster,
+                Severity::Warn,
+                90.0,
+            )
+            .await;
+            w.count("SELECT count(*) FROM incidents").await
+        };
+        assert_eq!(count, expected, "standalone, started {age} s ago");
         // keep exactly one open incident for the next step
         w.biz.execute("DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at DESC LIMIT 1)", &[]).await.unwrap();
     }
