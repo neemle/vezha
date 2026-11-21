@@ -99,9 +99,9 @@ in plain scripts so they can be run in a container:
   attribute that compiles it out (the canary is the only thing that notices a raised threshold;
   a deliberate change moves both files, and the check follows, it holds no copy of the number).
   The host agent's `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` (VEZHA-246)
-  are checked the same way as soon as either exists; `require_agent_canary=1` at the top of the
-  script makes their absence an error (set it when VEZHA-246 is merged: until then a tree
-  without both passes). The two thresholds are each pinned to their own canary, not to each other.
+  are checked the same way, and are required (`require_agent_canary=1` at the top of the script;
+  the switch is kept so the self-test can show both states: 0 would let a tree without both pass).
+  The two thresholds are each pinned to their own canary, not to each other.
 - `test-toolchain-pin.sh` covers both scripts: it plants each of those deletions and mismatches in
   a copy of the tree, and it runs `setup-rust.sh` in the copy with a fake `rustup`/`rustc`/`cargo`
   (no install, no network) to show that a bumped Dockerfile, a deleted `ci.yml` step or a deleted
@@ -127,6 +127,26 @@ clippy steps already used `!cancelled()` so that one gate's failure does not hid
 read `!cancelled() && steps.setup-rust.outcome == 'success'`: still independent of each other, but
 skipped when the toolchain step (which runs the guards) failed or was skipped. The guard failure is
 then the only red step.
+
+**Owner decisions and actions left by VEZHA-243 / VEZHA-246** (nothing here is enforced by a file):
+
+- GitHub repository settings: make `lint-rust`, `test-backend`, `test-agent` and `audit-rust` required
+  status checks, and add a CODEOWNERS rule for `scripts/ci/`, `ci/` and `.github/workflows/`. Without
+  them one commit that removes a guard together with the meta-check's own checks is caught only by review.
+- Agent clippy threshold: keep `large-error-threshold = 177` in `agent/clippy.toml` (the backend's value,
+  one number in both crates; the agent's `Status` is 8 bytes, so 177 is looser than the default 128 for
+  the agent), or delete `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` and fall back to
+  the default 128 (then also set `require_agent_canary=0` in `check-ci-guards.sh`; the case count of the
+  self-test changes with it).
+- `rust-backend/crates/vezha-backend/src/swagger.json` is CRLF in git. Its pin does NOT need that: `snapshot.rs` hashes the
+  LF-normalised body, so an LF file gives the same digest. Left untouched; normalising it to LF (and
+  adding it to `.gitattributes`) would stop a Windows `git add --renormalize` from restaging about 3,400
+  lines. The other CRLF files in the index (`.gitignore`, `agent/Cargo.toml`, `agent/src/process/docker.rs`
+  and five frontend files) are not scripts and break no tooling.
+- The `ci/baselines/` floors are refreshed at the train gate, not by these tickets (the agent clippy
+  baseline 28/22 is stale against the real 27/21, the agent test floor 87 is far below the real count).
+- Optional: `.gitattributes` `eol` rules for `.github/**`, `*.toml` and `*.rs` (the meta-check tolerates
+  CRLF there, so it is hygiene only).
 
 ### The agent tests (VEZHA-223)
 
@@ -305,8 +325,11 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   `async fn` under `#[allow(clippy::all)]`, and the agent's tonic 0.14 boxes `Status` to 8 bytes, so no
   agent function trips the lint even at the default 128; the 177 is the backend's value, kept for one
   threshold in both crates, and is looser than the default for the agent). The agent canary and
-  `agent/clippy.toml` are covered by the meta-check `scripts/ci/check-ci-guards.sh` of VEZHA-243 once that is
-  merged (there is no such script on a tree without it; set its `require_agent_canary=1` when both are in).
+  `agent/clippy.toml` are covered by the meta-check `scripts/ci/check-ci-guards.sh` (VEZHA-243; see "Guarding
+  the guards" above): both files are required there (`require_agent_canary=1`), so deleting either fails every
+  Rust job. Owner decision: keep 177 for both crates, or delete `agent/clippy.toml` and the agent canary
+  (and set `require_agent_canary=0`, or drop the agent line of the meta-check) to fall back to the stricter
+  default 128, which needs no workaround for the agent.
   The former allows in
   `fake_agent.rs` and in `mock-agent`'s generated `proto` module were redundant under the threshold and are
   gone (QA of VEZHA-190: clippy unchanged at 171 in 26). A per-site allow on the 23 sites was not chosen: it would touch the
@@ -489,3 +512,7 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   without GitHub: that the `steps.setup-rust.outcome == 'success'`
   condition skips the later `lint-rust` gates after a failed guard, and that a required status check
   is configured for the jobs (repository settings).
+- **The agent clippy.toml and the Dockerfile line endings** (VEZHA-246): no image was built (only
+  `docker build --check`, which pulls nothing); the Windows and macOS agent code (cfg-gated, `enigo`
+  feature) was not linted; a Windows checkout with `core.autocrlf=true` was simulated in a clone, not on
+  a real runner.

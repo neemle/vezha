@@ -31,8 +31,8 @@
 #      the lint for larger errors and the baseline gate, which only fails on NEW warnings, would not
 #      notice. A deliberate move changes both files. The same holds for the host agent
 #      (agent/clippy.toml + agent/tests/clippy_threshold_canary.rs, VEZHA-246) once one of the two
-#      exists (both are then required; set require_agent_canary=1 below when VEZHA-246 is merged,
-#      to make their absence an error as well).
+#      exists; both are required (require_agent_canary=1 below, set when VEZHA-246 was merged), so
+#      the absence of either is an error.
 #
 # What it cannot do (review, CODEOWNERS and the required status checks, see ci/README.md): stop one
 # commit that removes a guard and this script's own checks together; notice a step that runs a
@@ -50,9 +50,10 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
-# VEZHA-246 adds agent/clippy.toml and the agent canary. Until it is merged they are optional (a
-# tree without both passes); once either exists, both must, and agree. Change to 1 when merged.
-require_agent_canary=0
+# VEZHA-246 added agent/clippy.toml and the agent canary, so both are required (1). The switch
+# stays so that the self-test can show both states; 0 would make a tree without both pass (while
+# one of the two exists, both must, and agree).
+require_agent_canary=1
 
 status=0
 report() {
