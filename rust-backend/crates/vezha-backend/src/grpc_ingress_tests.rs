@@ -7331,6 +7331,114 @@ async fn the_web_collectors_follow_the_web_stats_viewer_field_of_a_relayed_confi
     }
 }
 
+/// VEZHA-155 QA: the whole chain across two nodes, not just the ingress half. A second hub plays the
+/// browser node (it has a NATS client and no agent of its own), its viewers go out as
+/// `vezha.config.<server>` messages through the NATS stub, and the ingress node's relay turns them
+/// into the config updates the agent gets. The cluster policy lists the CPU collector only, so the
+/// agent runs the web collectors exactly while a viewer of EITHER node holds them (the last message
+/// of the browser node must not switch off a collector that a local viewer of the ingress node
+/// still holds), and the other on-demand collector of the same message (containers) is neither
+/// started nor stopped by the web viewer.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_web_viewer_of_a_browser_node_and_one_of_the_ingress_node_share_the_agents_web_collectors()
+ {
+    let world = World::create().await;
+    let nats = crate::nats_stub::NatsStub::start().await;
+    let ingress_client = async_nats::connect(nats.url())
+        .await
+        .expect("ingress NATS client");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(ingress_client),
+            redis: None,
+        },
+    )
+    .await;
+    let business = async_nats::connect(nats.url())
+        .await
+        .expect("business NATS client");
+    let ingress_hub = world.app.state.agent_hub.clone();
+    let browser_hub = crate::grpc_modes::AgentHub::new();
+    browser_hub.set_nats_for_config(business).await;
+    let a = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    wait_online(&ingress_hub, a).await;
+    within("the config relay subscription", STEP, async {
+        while !nats
+            .subscriptions()
+            .iter()
+            .any(|s| s == &format!("vezha.config.{a}"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // the cluster policy lists the CPU collector only: in the hub now, and in the database, so that
+    // the 30 s policy refresh of the ingress (which re-reads it) keeps it that way
+    world
+        .exec("UPDATE clusters SET enabled_collectors_json = '[\"cpu\"]';")
+        .await;
+    ingress_hub
+        .set_cluster_collectors(a, vec!["cpu".to_string()])
+        .await;
+    let (cpu, containers, web) = (
+        grpc::CollectionFeature::Cpu as i32,
+        grpc::CollectionFeature::Containers as i32,
+        grpc::CollectionFeature::WebStats as i32,
+    );
+    // the next config update the agent gets after `mark`
+    let next = |mark: usize| {
+        let agent = &agent;
+        async move {
+            agent
+                .wait_for("a config update", mark, STEP, |r| match r {
+                    Received::ConfigUpdate { active_collectors } => Some(active_collectors.clone()),
+                    _ => None,
+                })
+                .await
+        }
+    };
+    // a containers viewer of the browser node: only containers
+    let mark = agent.mark();
+    browser_hub.increment_viewers(a, "containers").await;
+    assert_eq!(next(mark).await, vec![cpu, containers]);
+    // a web viewer of the browser node: the web collectors join, containers stay
+    let mark = agent.mark();
+    browser_hub.increment_viewers(a, "web_stats").await;
+    assert_eq!(next(mark).await, vec![cpu, containers, web]);
+    // it leaves: after the debounce the web collectors go, containers stay
+    let mark = agent.mark();
+    let left = std::time::Instant::now();
+    browser_hub.decrement_viewers(a, "web_stats").await;
+    assert_eq!(next(mark).await, vec![cpu, containers]);
+    assert!(left.elapsed() >= Duration::from_millis(4500), "no debounce");
+    // a viewer of the ingress node itself (its own hub, the direct connection): on again
+    let mark = agent.mark();
+    ingress_hub.increment_viewers(a, "web_stats").await;
+    assert_eq!(next(mark).await, vec![cpu, containers, web]);
+    // the browser node's viewer comes and goes: its last message says "no web viewer", and the
+    // collectors stay on for the viewer of the ingress node
+    let mark = agent.mark();
+    browser_hub.increment_viewers(a, "web_stats").await;
+    assert_eq!(next(mark).await, vec![cpu, containers, web]);
+    let mark = agent.mark();
+    let left = std::time::Instant::now();
+    browser_hub.decrement_viewers(a, "web_stats").await;
+    assert_eq!(next(mark).await, vec![cpu, containers, web]);
+    assert!(left.elapsed() >= Duration::from_millis(4500), "no debounce");
+    // the ingress node's viewer leaves: now they go
+    let mark = agent.mark();
+    ingress_hub.decrement_viewers(a, "web_stats").await;
+    assert_eq!(next(mark).await, vec![cpu, containers]);
+    // and the last containers viewer of the browser node
+    let mark = agent.mark();
+    browser_hub.decrement_viewers(a, "containers").await;
+    assert_eq!(next(mark).await, vec![cpu]);
+}
+
 /// VEZHA-240 through the real service: the stream task of the ingress tells the browser node, over
 /// NATS, when the stream that runs a relayed session ends or is replaced. A browser node (a second
 /// NATS client) starts sessions on the agent's stream; the end of the stream publishes

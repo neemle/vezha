@@ -5,6 +5,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { ClusterDetailComponent } from './cluster-detail.component';
@@ -44,7 +45,7 @@ describe('ClusterDetailComponent', () => {
     clusterServiceSpy.getInvitations.mockReturnValue(of([]));
 
     await TestBed.configureTestingModule({
-      imports: [ClusterDetailComponent],
+      imports: [ClusterDetailComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
@@ -146,5 +147,71 @@ describe('ClusterDetailComponent', () => {
 
     expect(component.saving()).toBe(false);
     expect(messageSpy.error).toHaveBeenCalledWith('Failed to update: Bad Request');
+  });
+
+  // VEZHA-155: the web collectors (agent feature 16, backend name `web_stats`) were missing from the
+  // list, so saving the metric selection from this page removed them from the cluster's policy.
+  describe('monitored metrics (collectors)', () => {
+    const savedIds = (): string[] => clusterServiceSpy.update.mock.calls.at(-1)[1].enabledCollectors;
+
+    beforeEach(() => {
+      clusterServiceSpy.update.mockReturnValue(of(mockCluster));
+    });
+
+    it('offers Web Stats as the backend name web_stats', () => {
+      expect(component.collectorOptions).toContainEqual({ id: 'web_stats', label: 'Web Stats' });
+    });
+
+    it('defaults to every offered collector, web_stats included, from one list', () => {
+      expect(component.ALL_COLLECTORS).toEqual(component.collectorOptions.map((o) => o.id));
+      expect(component.ALL_COLLECTORS).toContain('web_stats');
+      expect([...component.enabledCollectorSet()].sort()).toEqual([...component.ALL_COLLECTORS].sort());
+    });
+
+    it('shows a Web Stats checkbox on the page', () => {
+      component.ngOnInit();
+      fixture.detectChanges();
+      const labels = Array.from<HTMLElement>(
+        fixture.nativeElement.querySelectorAll('.metrics-card label[nz-checkbox]'),
+      ).map((l) => l.textContent?.trim());
+      expect(labels).toContain('Web Stats');
+      expect(labels).toHaveLength(component.collectorOptions.length);
+    });
+
+    it('saves web_stats for a cluster that never saved its metrics (null = all)', () => {
+      component.ngOnInit();
+      component.saveCollectors();
+      expect(savedIds().sort()).toEqual([...component.ALL_COLLECTORS].sort());
+      expect(savedIds()).toContain('web_stats');
+    });
+
+    it('keeps web_stats when another metric is unchecked and saved', () => {
+      component.ngOnInit();
+      component.toggleCollector('ssl', false);
+      component.saveCollectors();
+      expect(savedIds()).toContain('web_stats');
+      expect(savedIds()).not.toContain('ssl');
+    });
+
+    it('shows web_stats unchecked for a saved list without it, and saves it once checked', () => {
+      clusterServiceSpy.getById.mockReturnValue(
+        of({ ...mockCluster, enabledCollectors: ['cpu', 'memory'] }),
+      );
+      component.ngOnInit();
+      expect(component.enabledCollectorSet().has('web_stats')).toBe(false);
+      component.toggleCollector('web_stats', true);
+      component.saveCollectors();
+      expect(savedIds().sort()).toEqual(['cpu', 'memory', 'web_stats']);
+    });
+
+    it('saving does not drop an id the page does not know (round trip of unknown ids)', () => {
+      clusterServiceSpy.getById.mockReturnValue(
+        of({ ...mockCluster, enabledCollectors: ['cpu', 'web_stats', 'some_future_collector'] }),
+      );
+      component.ngOnInit();
+      component.toggleCollector('cpu', false);
+      component.saveCollectors();
+      expect(savedIds().sort()).toEqual(['some_future_collector', 'web_stats']);
+    });
   });
 });

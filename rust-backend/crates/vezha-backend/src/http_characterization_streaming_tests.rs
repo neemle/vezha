@@ -207,7 +207,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "sse_web_stats_and_stream_web_flags_together_register_a_viewer_and_release_it_on_drop / sse_include_web_stats_alone_registers_a_viewer_and_releases_it_on_drop / sse_include_stream_web_alone_registers_a_viewer_and_releases_it_on_drop / sse_web_collectors_stay_on_until_the_last_of_two_web_viewers_leaves / sse_web_flags_of_a_caller_the_route_refuses_register_no_viewer / live_telemetry_with_the_other_optional_sections_asked_for",
-        "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-155: `includeWebStats` and `includeStreamWeb` pushed the feature name `web_stats` into the viewer list, but `AgentHub::increment_viewers` knew only processes, containers and services and returned at once for `web_stats`, so no collector config was pushed and the agent's web collectors ran only when the cluster's policy listed them; the cluster page cannot list them, so a cluster that had saved its collectors never got web data however many viewers asked, while a comment said the flags enabled them). Now both flags register ONE `web_stats` viewer (the agent runs the access-log tailer and the Stream Web collector behind its one `WebStats` switch, `CollectorManager::apply_active_collectors`): the first viewer makes the hub push a config that lists the web collectors, the last one leaving (the stream's `ViewerGuard`: client drop, watchdog end, or a response never polled) switches them off after the 5 s debounce, a refused caller (401, 403, 404) registers nothing, and a cluster that runs them anyway keeps them. Across nodes the browser node sends the viewer in its own `web_stats_viewers` field of the NATS config message (its default list always names the web collectors, so the list cannot carry it). Who may read the stream is unchanged (membership only, no role or licence step), and the sections the flags copy are unchanged (`webStats` and `streamWeb` shapes are in the snapshot of `live_telemetry_with_the_other_optional_sections_asked_for`). Still open: a Viewer-role member can now start the web collectors on a host whose cluster policy left them out (the same as the other on-demand collectors), and the proto comment of `CollectionFeature::WEB_STATS` still calls it a system, always-on feature. Proof: tests (VEZHA-155)",
+        "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-155: `includeWebStats` and `includeStreamWeb` pushed the feature name `web_stats` into the viewer list, but `AgentHub::increment_viewers` knew only processes, containers and services and returned at once for `web_stats`, so no collector config was pushed and the agent's web collectors ran only when the cluster's policy listed them; the cluster page cannot list them, so a cluster that had saved its collectors never got web data however many viewers asked, while a comment said the flags enabled them). Now both flags register ONE `web_stats` viewer (the agent runs the access-log tailer and the Stream Web collector behind its one `WebStats` switch, `CollectorManager::apply_active_collectors`): the first viewer makes the hub push a config that lists the web collectors, the last one leaving (the stream's `ViewerGuard`: client drop, watchdog end, or a response never polled) switches them off after the 5 s debounce, a refused caller (401, 403, 404) registers nothing, and a cluster that runs them anyway keeps them. Across nodes the browser node sends the viewer in its own `web_stats_viewers` field of the NATS config message (its default list always names the web collectors, so the list cannot carry it). Who may read the stream is unchanged (membership only, no role or licence step), and the sections the flags copy are unchanged (`webStats` and `streamWeb` shapes are in the snapshot of `live_telemetry_with_the_other_optional_sections_asked_for`). Recorded, not changed: a Viewer-role member can start the web collectors on a host whose cluster policy left them out, exactly as every member role, the owner and a platform admin can start the containers collector (`sse_every_member_role_may_start_the_web_collectors_like_the_containers_one_and_nobody_else`); the cluster page now offers `web_stats` (value 16) in its collector list, so saving the list no longer drops it, and the proto comment of `CollectionFeature::WEB_STATS` no longer calls it always-on. Proof: tests (VEZHA-155)",
     ),
 ];
 
@@ -6654,6 +6654,293 @@ async fn sse_web_flags_of_a_caller_the_route_refuses_register_no_viewer() {
     );
     // nothing is held: the next viewer is the first
     assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+}
+
+// ---- VEZHA-155 QA: the web collectors through the real backend and the fake agent ----
+
+/// The `active_collectors` of every config update in `received`, oldest first.
+fn config_lists(received: Vec<Received>) -> Vec<Vec<i32>> {
+    received
+        .into_iter()
+        .filter_map(|r| match r {
+            Received::ConfigUpdate { active_collectors } => Some(active_collectors),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The cluster's policy lists exactly `names` (the saved collectors): in the hub now, and in the
+/// database, so that the 30 s policy refresh of the ingress, which re-reads it, keeps it that way.
+async fn set_cluster_policy(built: &Built, names: &[&str]) {
+    let fixture = built.fixture.as_ref().unwrap();
+    let json = serde_json::to_string(names).unwrap();
+    run_sql(
+        built,
+        "the cluster's saved collectors",
+        &format!(
+            "UPDATE clusters SET enabled_collectors_json = '{json}' WHERE id = '{}'",
+            fixture.id("cluster_id")
+        ),
+    )
+    .await;
+    built
+        .app
+        .state
+        .agent_hub
+        .set_cluster_collectors(
+            fixture.id("server_id"),
+            names.iter().map(|n| n.to_string()).collect(),
+        )
+        .await;
+}
+
+/// Waits until the agent has been sent a config whose list is `expected` after `mark` and returns
+/// how long it took.
+async fn agent_config_is(built: &Built, mark: usize, expected: &[i32]) -> Duration {
+    let started = Instant::now();
+    let expected = expected.to_vec();
+    agent_got(
+        built,
+        &format!("the config update {expected:?}"),
+        mark,
+        move |r| match r {
+            Received::ConfigUpdate { active_collectors } if *active_collectors == expected => {
+                Some(())
+            }
+            _ => None,
+        },
+    )
+    .await;
+    started.elapsed()
+}
+
+const FEATURE_CPU: i32 = 10;
+const FEATURE_CONTAINERS: i32 = 2;
+const FEATURE_PROCESSES: i32 = 1;
+
+/// A web viewer that goes and comes back WITHIN the 5 s debounce is never switched off, whichever of
+/// the two orders the server sees the close and the new connection in; the collectors stop once,
+/// after the last stream.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_a_web_viewer_that_comes_back_within_the_debounce_never_stops_the_collectors() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    set_cluster_policy(&built, &["cpu"]).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let first = open_sse(&built, Who::Viewer, &live_with("includeWebStats=true")).await;
+    agent_config_is(&built, mark, &[FEATURE_CPU, WEB_COLLECTORS]).await;
+    drop(first);
+    // back before the debounce can have run out (the server needs up to one event tick, 1 s,
+    // to see the close; the debounce counts from there)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let second = open_sse(&built, Who::Viewer, &live_with("includeStreamWeb=true")).await;
+    // well past the debounce of the first stream: nothing switched the collectors off
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let lists = config_lists(agent.received_since(mark));
+    assert!(
+        lists.iter().all(|l| l.contains(&WEB_COLLECTORS)),
+        "the collectors were stopped under a viewer: {lists:?}"
+    );
+    // the last stream goes: they stop, once
+    let leave = agent.mark();
+    drop(second);
+    agent_config_is(&built, leave, &[FEATURE_CPU]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        config_lists(agent.received_since(leave)),
+        vec![vec![FEATURE_CPU]]
+    );
+}
+
+/// A web viewer that comes back AFTER the debounce finds the collectors off and switches them on
+/// again: on, off, on, off (nothing extra, nothing missing).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_a_web_viewer_that_comes_back_after_the_debounce_switches_the_collectors_on_again() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    set_cluster_policy(&built, &["cpu"]).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let first = open_sse(&built, Who::Viewer, &live_with("includeWebStats=true")).await;
+    agent_config_is(&built, mark, &[FEATURE_CPU, WEB_COLLECTORS]).await;
+    drop(first);
+    agent_config_is(&built, mark, &[FEATURE_CPU]).await;
+    let second = open_sse(&built, Who::Viewer, &live_with("includeWebStats=true")).await;
+    drop(second);
+    let last = agent.mark();
+    // (the second one's own off follows its debounce)
+    agent_config_is(&built, last, &[FEATURE_CPU]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        config_lists(agent.received_since(mark)),
+        vec![
+            vec![FEATURE_CPU, WEB_COLLECTORS],
+            vec![FEATURE_CPU],
+            vec![FEATURE_CPU, WEB_COLLECTORS],
+            vec![FEATURE_CPU]
+        ]
+    );
+}
+
+/// The web viewers and the other on-demand viewers do not disturb each other on any path of the
+/// guard, including a stream that holds several kinds: dropping one stream releases exactly the
+/// kinds it registered. The agent is sent each change once: nothing for a second viewer of a kind
+/// already held, and the web collectors come and go without touching the containers.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_web_and_containers_viewers_do_not_release_or_start_each_others_collectors() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    set_cluster_policy(&built, &["cpu"]).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    // 1. a web page: web on
+    let web = open_sse(&built, Who::Viewer, &live_with("includeWebStats=true")).await;
+    // 2. a stream that holds containers AND web (a second web viewer: no push for web); containers on
+    let both = open_sse(
+        &built,
+        Who::Viewer,
+        &live_with("includeContainers=true&includeStreamWeb=true&includeWebStats=true"),
+    )
+    .await;
+    // 3. a containers page (a second containers viewer: no push)
+    let containers = open_sse(&built, Who::Viewer, &live_with("includeContainers=true")).await;
+    // 4. a process viewer rides on top: processes on
+    let processes = open_sse(&built, Who::Viewer, &live_with("includeProcesses=true")).await;
+    // the stream of two kinds goes: web 2 -> 1, containers 2 -> 1; nothing may be pushed
+    drop(both);
+    // (the server sees the close at its next event, within 1 s)
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // the web page goes: web 1 -> 0; after the debounce web is off, containers and processes stay
+    drop(web);
+    agent_config_is(
+        &built,
+        mark,
+        &[FEATURE_CPU, FEATURE_PROCESSES, FEATURE_CONTAINERS],
+    )
+    .await;
+    // the process viewer goes: processes off, containers stay
+    drop(processes);
+    agent_config_is(&built, mark, &[FEATURE_CPU, FEATURE_CONTAINERS]).await;
+    // the last containers page goes: containers off
+    drop(containers);
+    agent_config_is(&built, mark, &[FEATURE_CPU]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        config_lists(agent.received_since(mark)),
+        vec![
+            vec![FEATURE_CPU, WEB_COLLECTORS],
+            vec![FEATURE_CPU, FEATURE_CONTAINERS, WEB_COLLECTORS],
+            vec![
+                FEATURE_CPU,
+                FEATURE_PROCESSES,
+                FEATURE_CONTAINERS,
+                WEB_COLLECTORS
+            ],
+            vec![FEATURE_CPU, FEATURE_PROCESSES, FEATURE_CONTAINERS],
+            vec![FEATURE_CPU, FEATURE_CONTAINERS],
+            vec![FEATURE_CPU],
+        ]
+    );
+}
+
+/// A cluster whose policy already lists the web collectors keeps them listed ONCE through every
+/// viewer change (the agent must never be told to stop them, nor sent the number twice), whether
+/// the cluster saved its collectors or never did (no list at all = everything).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_a_cluster_that_runs_the_web_collectors_anyway_keeps_them_listed_once() {
+    let system = [10, 11, 12, 13, 14, 15];
+    for (saved, expected_base) in [
+        // saved with the web collectors
+        (
+            Some(vec!["cpu", "web_stats"]),
+            vec![FEATURE_CPU, WEB_COLLECTORS],
+        ),
+        // never saved: the default, everything
+        (None, [system.to_vec(), vec![WEB_COLLECTORS]].concat()),
+    ] {
+        let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+        if let Some(names) = &saved {
+            set_cluster_policy(&built, names).await;
+        }
+        let agent = built.agent.as_ref().unwrap();
+        let mark = agent.mark();
+        let stream = open_sse(&built, Who::Viewer, &live_with("includeWebStats=true")).await;
+        agent_config_is(&built, mark, &expected_base).await;
+        drop(stream);
+        // the viewer's departure pushes the same list again: the web collectors are still listed
+        let leave = agent.mark();
+        let after = agent_config_is(&built, leave, &expected_base).await;
+        assert!(
+            after >= Duration::from_millis(3000),
+            "{saved:?}: pushed {after:?} after the drop"
+        );
+        for list in config_lists(agent.received_since(mark)) {
+            assert_eq!(
+                list.iter().filter(|f| **f == WEB_COLLECTORS).count(),
+                1,
+                "{saved:?}: {list:?}"
+            );
+            assert_eq!(list, expected_base, "{saved:?}");
+        }
+    }
+}
+
+/// Who may start the web collectors: exactly who may start the containers collector (the route's
+/// membership check; every member role, and a platform admin, and the owner), and nobody else (an
+/// outsider 403, no token 401, an unknown server 404 push nothing). Recorded for VEZHA-155: a
+/// Viewer-role member can start them on a host whose policy left them out, like the others.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_one_and_nobody_else()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    set_cluster_policy(&built, &["cpu"]).await;
+    let agent = built.agent.as_ref().unwrap();
+    for who in [
+        Who::Viewer,
+        Who::Manager,
+        Who::ClusterAdmin,
+        Who::Owner,
+        Who::Admin,
+    ] {
+        let mark = agent.mark();
+        let web = open_sse(&built, who, &live_with("includeWebStats=true")).await;
+        agent_config_is(&built, mark, &[FEATURE_CPU, WEB_COLLECTORS]).await;
+        let containers = open_sse(&built, who, &live_with("includeContainers=true")).await;
+        agent_config_is(
+            &built,
+            mark,
+            &[FEATURE_CPU, FEATURE_CONTAINERS, WEB_COLLECTORS],
+        )
+        .await;
+        drop(web);
+        drop(containers);
+        agent_config_is(&built, mark, &[FEATURE_CPU]).await;
+    }
+    // the refused: no config at all
+    let mark = agent.mark();
+    let addr = built.socket().await.addr();
+    let web = resolve(&built, &live_with("includeWebStats=true"));
+    let containers = resolve(&built, &live_with("includeContainers=true"));
+    let unknown = resolve(
+        &built,
+        "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/live-telemetry?includeWebStats=true",
+    );
+    for path in [&web, &containers] {
+        let denied = sse_open(addr, path, &auth(&built, Who::Outsider)).await;
+        assert_eq!(denied.head.status, StatusCode::FORBIDDEN, "{path}");
+        let anonymous = sse_open(addr, path, &[]).await;
+        assert_eq!(anonymous.head.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let missing = sse_open(addr, &unknown, &auth(&built, Who::Owner)).await;
+    assert_eq!(missing.head.status, StatusCode::NOT_FOUND);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        config_lists(agent.received_since(mark)).is_empty(),
+        "a refused caller made the hub push a config"
+    );
 }
 
 /// `(command, count)` of the TerminalCommand rows, oldest first.
