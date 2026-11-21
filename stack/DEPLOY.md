@@ -396,8 +396,8 @@ To update Vezha to a new version:
    nothing here is run by the stack).** Since VEZHA-197 only a cluster Admin or Owner can mint a join
    or reconnect code. A code that a Viewer or Manager minted on the OLD build stays valid for up to
    10 minutes after it was minted, and then expires by itself. If you cannot wait, and only after
-   EVERY `business-api` and `enrollment` replica runs the new image (an old replica keeps minting for
-   any member), connect to the business database as its superuser and run, once:
+   EVERY `business-api` replica runs the new image (an old replica keeps minting for any member; only
+   `business-api` serves the mint routes, the `enrollment` replicas only check codes), connect to the business database as its superuser and run, once:
 
    ```sql
    BEGIN;

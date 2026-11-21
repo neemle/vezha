@@ -357,6 +357,75 @@ async fn a_failing_statement_answers_a_fixed_text_and_logs_the_database_error() 
     assert_eq!(status.message(), "[0x000C000D] database operation failed");
 }
 
+/// VEZHA-229 TL: the log of a failed statement never carries the DETAIL of the database's error.
+/// The fake server answers with a message, a SQLSTATE, a constraint name, and also the failing row,
+/// a hint and a context (what a real CHECK or unique violation sends: the row holds the one-time
+/// code). `db_status` (gRPC) and `db_error` (HTTP) log the severity, message, SQLSTATE and
+/// constraint name, on one line, and nothing else of the error; the answers stay the fixed texts.
+/// The `Debug` form of the same error (what both used to log with `?err`) carries all of them.
+#[tokio::test]
+async fn a_failed_statement_is_logged_without_the_detail_of_the_database_error() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "vezha229-tl").await.unwrap();
+    let marker = Uuid::new_v4();
+    let (status, api) = async {
+        let guard = pool.get().await.unwrap();
+        let client: &tokio_postgres::Client = &*guard;
+        let first = client
+            .query_opt("SELECT 1", &[])
+            .await
+            .expect_err("every statement fails");
+        let second = client
+            .query_opt("SELECT 1", &[])
+            .await
+            .expect_err("every statement fails");
+        let debug = format!("{first:?}");
+        for part in [
+            "fault-detail-secret-row",
+            "fault-hint-secret",
+            "fault-where-secret",
+        ] {
+            assert!(debug.contains(part), "premise: the Debug form carries {part}");
+        }
+        (
+            db_status(first),
+            crate::db_error("failed to test the log of a database error", second),
+        )
+    }
+    .instrument(tracing::error_span!("vezha229_tl_probe", %marker))
+    .await;
+    assert_eq!(status.message(), "[0x000C000D] database operation failed");
+    assert_eq!(api.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(api.code, 0x00FF0002);
+    assert_eq!(api.message, "failed to test the log of a database error");
+    let mine: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|line| line.contains(&marker.to_string()))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(mine.len(), 2, "one line per failure: {mine:?}");
+    for line in mine {
+        for kept in [
+            "fault-endpoint-secret",
+            "SQLSTATE 57014",
+            "constraint fault_check_name",
+        ] {
+            assert!(line.contains(kept), "the diagnostic `{kept}` is lost: {line}");
+        }
+        for leaked in [
+            "fault-detail-secret-row",
+            "424242",
+            "Failing row",
+            "fault-hint-secret",
+            "fault-where-secret",
+        ] {
+            assert!(!line.contains(leaked), "`{leaked}` reached the log: {line}");
+        }
+    }
+}
+
 /// The CA initialisation site (`[0x000C0010]`, behind `db()`): a live connection whose statements
 /// fail. MintCert would fail earlier on this endpoint (the server lookup), so `ca()` is called
 /// directly. The answer is its own fixed text; the database error stays in the log (QA of VEZHA-182:

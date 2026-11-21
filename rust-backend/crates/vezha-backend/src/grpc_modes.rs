@@ -1785,7 +1785,7 @@ impl GrpcRuntimeState {
                     .await
                     .map(Arc::new)
                     .map_err(|e| {
-                        error!(?e, "ensure_ca_credentials failed");
+                        error!(error = %crate::error_chain(e.as_ref()), "ensure_ca_credentials failed");
                         Status::internal("[0x000C0010] CA initialisation failed")
                     })
             })
@@ -2043,7 +2043,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             )
             .await
             .map_err(|err| {
-                error!(%server_id, ?err, "persist identity secret");
+                error!(%server_id, error = %crate::error_chain(&err), "persist identity secret");
                 Status::internal("[0x000C0012] persist identity secret")
             })?;
         }
@@ -3485,7 +3485,7 @@ fn parse_env_i32(key: &str, default_value: i32) -> i32 {
 }
 
 fn db_status(err: tokio_postgres::Error) -> Status {
-    error!(?err, "grpc database operation failed");
+    error!(error = %crate::error_chain(&err), "grpc database operation failed");
     let mut status = Status::internal("[0x000C000D] database operation failed");
     // The class is decided HERE, where the driver's error is still typed (VEZHA-231). The text
     // is one fixed text for every database failure (VEZHA-182) and says nothing about the class;

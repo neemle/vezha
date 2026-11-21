@@ -2249,7 +2249,7 @@ pub(crate) async fn connect_postgres_within(
 
     tokio::spawn(async move {
         if let Err(err) = task.await {
-            error!(?err, "postgres connection task ended with error");
+            error!(error = %error_chain(&err), "postgres connection task ended with error");
         }
     });
 
@@ -4646,7 +4646,7 @@ async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Resul
         .map_err(|err| {
             warn!(
                 %user_id,
-                ?err,
+                error = %error_chain(&err),
                 "account status lookup failed; refusing the request"
             );
             account_status_unavailable()
@@ -6143,15 +6143,29 @@ async fn get_server(
 /// `HINT` lines (tokio-postgres 0.7.18), and the detail of a constraint failure carries the failing
 /// row or key (`Key (otp)=(123456) already exists`, `Failing row contains (..., 123456, ...)`): a
 /// log line made of the plain `Display` would print a code. A `DbError` is therefore written as its
-/// severity and message only, on one line (VEZHA-229 QA; pinned by the database tests that use a
-/// real unique and a real check violation).
+/// severity, message, SQLSTATE and (when there is one) constraint NAME, on one line, and never its
+/// `DETAIL`, `HINT`, `WHERE`, column or datatype (VEZHA-229 QA and TL; pinned by the database
+/// tests that use a real unique and a real check violation). The `Debug` form of the same error
+/// carries all of those, so no log line may use `?err` for a database error: this is THE helper
+/// for every one (`db_error`, `db_status` and the other database-error log sites use it).
 fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = Vec::new();
     let mut current = Some(err);
     while let Some(cause) = current {
         parts.push(
             match cause.downcast_ref::<tokio_postgres::error::DbError>() {
-                Some(db) => format!("{}: {}", db.severity(), db.message()),
+                Some(db) => {
+                    let mut text = format!("{}: {}", db.severity(), db.message());
+                    match db.constraint() {
+                        Some(constraint) => text.push_str(&format!(
+                            " (SQLSTATE {}, constraint {constraint})",
+                            db.code().code()
+                        )),
+                        None => text.push_str(&format!(" (SQLSTATE {})", db.code().code())),
+                    }
+                    // one line: a message of a RAISE in a trigger may hold a line break
+                    text.replace(['\r', '\n'], " ")
+                }
                 None => cause.to_string(),
             },
         );
@@ -13449,7 +13463,9 @@ async fn column_exists(
 }
 
 fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {
-    error!(?err, "{message}");
+    // never the Debug form of the error: it carries the DETAIL (the failing row or key, a one-time
+    // code included); the response text is the fixed `message` (VEZHA-182, VEZHA-229)
+    error!(error = %error_chain(&err), "{message}");
     ApiError::internal(0x00FF0002, message)
 }
 
@@ -17731,7 +17747,7 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
             )
             .await
             .map_err(|e| {
-                error!(?e, "db error looking up server");
+                error!(error = %error_chain(&e), "db error looking up server");
                 ApiError::internal(0x00030023, "database error")
             })?;
         let Some(record) = row else {
@@ -17773,7 +17789,7 @@ impl LookupFailure {
 
     fn query_failed(self, err: &tokio_postgres::Error) -> Result<(), ApiError> {
         if self == LookupFailure::Surface {
-            warn!(?err, "cluster membership lookup failed");
+            warn!(error = %error_chain(err), "cluster membership lookup failed");
         }
         self.fold(ApiError::internal(
             ERR_MEMBERSHIP_LOOKUP_FAILED,

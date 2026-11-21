@@ -1925,6 +1925,58 @@ fn the_error_chain_of_a_warning_names_every_cause_in_order() {
     assert_eq!(crate::error_chain(&Link("alone", None)), "alone");
 }
 
+const GRPC_MODES_SOURCE: &str = include_str!("grpc_modes.rs");
+
+/// The log sites of a `tokio_postgres` error (VEZHA-229 TL): none prints the error's `Debug` form
+/// (`?err`), which carries the DETAIL of a constraint failure (the failing row, a one-time code
+/// included); each goes through `error_chain`, and `error_chain` itself never reads the detail, the
+/// hint or the context. A new log site of a database error belongs in this list.
+#[test]
+fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() {
+    let main = main_production_source();
+    let grpc = &GRPC_MODES_SOURCE[..GRPC_MODES_SOURCE
+        .find("\n#[cfg(test)]")
+        .expect("grpc_modes.rs ends with its test modules")];
+    let sites: [(&str, &str); 8] = [
+        (main, "\"db error looking up server\""),
+        (main, "\"cluster membership lookup failed\""),
+        (main, "\"account status lookup failed; refusing the request\""),
+        (main, "\"postgres connection task ended with error\""),
+        (grpc, "\"persist identity secret\""),
+        (grpc, "\"grpc database operation failed\""),
+        (grpc, "\"ensure_ca_credentials failed\""),
+        (main, "fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {"),
+    ];
+    for (source, message) in sites {
+        let at = source
+            .find(message)
+            .unwrap_or_else(|| panic!("the log site {message} is gone"));
+        // a log call: from its `error!(`/`warn!(` to its message; `db_error`: its whole body
+        let call = if message.starts_with("fn ") {
+            &source[at..at + source[at..].find("\n}\n").expect("end of the function")]
+        } else {
+            &source[source[..at].rfind("!(").expect("a macro call")..at]
+        };
+        assert!(
+            call.contains("error_chain("),
+            "{message} does not log through error_chain: {call}"
+        );
+        assert!(
+            !call.contains("?err") && !call.contains("?e,"),
+            "{message} logs the Debug form of a database error: {call}"
+        );
+    }
+    let chain_start = main.find("fn error_chain(").expect("error_chain exists");
+    let chain_end = chain_start + main[chain_start..].find("\n}\n").expect("end of error_chain");
+    let chain = &main[chain_start..chain_end];
+    for field in [".detail(", ".hint(", ".where_(", ".column(", ".table(", ".schema("] {
+        assert!(
+            !chain.contains(field),
+            "error_chain reads {field}: the detail of a database error is not for a log"
+        );
+    }
+}
+
 /// No `INSERT INTO otps` of the production code has its result dropped, and a new writer of the
 /// table has to be looked at here (today: the join mint, the reconnect mint, the channel
 /// verification mail).
@@ -2219,6 +2271,12 @@ async fn the_error_chain_of_a_real_unique_violation_never_prints_the_key_in_its_
         chain.contains("duplicate key value violates unique constraint"),
         "the server's message is in the chain: {chain}"
     );
+    // the diagnostic value that is safe is kept (VEZHA-229 TL): the SQLSTATE and the constraint name
+    assert!(
+        chain.contains("SQLSTATE 23505") && chain.contains("constraint qa229_codes_pkey"),
+        "the SQLSTATE and the constraint name are in the chain: {chain}"
+    );
+    assert!(!chain.contains('\n'), "one line: {chain}");
     assert!(
         !chain.contains("424242") && !chain.contains("already exists"),
         "the chain must not carry the detail: {chain}"
@@ -2357,6 +2415,102 @@ async fn a_failing_legacy_row_of_a_join_otp_refuses_the_mint_and_leaves_the_unif
 async fn a_failing_legacy_row_of_a_reconnect_otp_refuses_the_mint_and_leaves_the_unified_row_alone()
 {
     a_failing_legacy_row_refuses_the_mint_and_leaves_the_unified_row_alone(false).await;
+}
+
+/// QA's defect 2, fixed by the TL (VEZHA-229): the failing LEGACY statement is the real mint and goes
+/// through `db_error`, which used to log the `Debug` form of the database error. A CHECK constraint
+/// on the legacy table fails the update of the existing row with `DETAIL: Failing row contains
+/// (<subject>, <the new code>, ...)`. The answer is the fixed 500 of VEZHA-182 (no constraint name,
+/// no database text, no code) and the log line names the message, the SQLSTATE and the constraint
+/// and carries neither the failing row (which holds the subject, hence none here) nor a code.
+async fn a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(join: bool) {
+    let world = UnifiedOtpWorld::create(join).await;
+    let first = world.mint().await;
+    let (constraint, fixed) = if join {
+        ("tl229_legacy_join", "failed to persist cluster join OTP")
+    } else {
+        ("tl229_legacy_reconnect", "failed to persist reconnect OTP")
+    };
+    world
+        .probe
+        .batch_execute(&format!(
+            "ALTER TABLE {} ADD CONSTRAINT {constraint} CHECK (otp = 'never') NOT VALID",
+            world.legacy_table
+        ))
+        .await
+        .expect("add the constraint");
+    // the premise: the same failure carries the failing row, with the subject, in its detail
+    let premise = world
+        .probe
+        .batch_execute(&format!(
+            "UPDATE {} SET otp = '987654' WHERE {} = '{}'",
+            world.legacy_table,
+            if join { "cluster_id" } else { "server_id" },
+            world.subject
+        ))
+        .await
+        .expect_err("the constraint refuses an update");
+    assert!(
+        premise
+            .as_db_error()
+            .and_then(|db| db.detail())
+            .is_some_and(|detail| detail.contains(&world.subject) && detail.contains("987654")),
+        "premise: the detail of the failure carries the failing row: {premise:?}"
+    );
+    let response = world.mint_response().await;
+    assert_eq!(
+        response.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        response.text()
+    );
+    let body = response.text();
+    assert!(body.contains(fixed), "the fixed text of the answer: {body}");
+    for hidden in [constraint, "violates", "Failing row", first.as_str()] {
+        assert!(!body.contains(hidden), "the body leaks `{hidden}`: {body}");
+    }
+    assert_eq!(world.legacy().await, first, "the legacy row is untouched");
+    let mine: Vec<String> = crate::enrolment_otp_tests::capture_warnings()
+        .text()
+        .lines()
+        .filter(|line| line.contains(constraint))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(mine.len(), 1, "one error line names the constraint: {mine:?}");
+    let line = &mine[0];
+    assert!(line.contains(fixed), "the message of the call site: {line}");
+    assert!(
+        line.contains("SQLSTATE 23514") && line.contains("violates check constraint"),
+        "the diagnostic value is kept: {line}"
+    );
+    for leaked in [world.subject.as_str(), "Failing row", "DETAIL", "detail:"] {
+        assert!(!line.contains(leaked), "`{leaked}` reached the log: {line}");
+    }
+    // no code: a code is six digits and nothing else of the line is a run of six digits
+    let digits = line
+        .as_bytes()
+        .split(|byte| !byte.is_ascii_digit())
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    assert!(digits < 6, "a run of six digits (a code?) in the log: {line}");
+    assert!(
+        world.lines().is_empty(),
+        "nothing else names the subject: {:?}",
+        world.lines()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_check_failure_of_the_legacy_row_of_a_join_otp_is_logged_without_the_failing_row() {
+    a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_check_failure_of_the_legacy_row_of_a_reconnect_otp_is_logged_without_the_failing_row() {
+    a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(false).await;
 }
 
 /// The connection of the business database is really lost while the unified statement runs: a
