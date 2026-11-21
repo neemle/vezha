@@ -4,6 +4,7 @@ use std::env;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -102,6 +103,8 @@ mod snapshot;
 mod socket_harness;
 #[cfg(test)]
 mod telegram_stub;
+#[cfg(test)]
+mod telemetry_redaction_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
 #[cfg(test)]
@@ -14407,7 +14410,11 @@ async fn stream_live_telemetry(
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000E0004, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Membership first (the answer of every server route), then, from the same ladder, whether
+    // the caller's role may read full process command lines (VEZHA-215): see
+    // `FULL_COMMAND_LINE_MIN_ROLE`.
+    let sees_full_command_lines = caller_sees_full_command_lines(&state, server_id, &auth).await?;
+    let full_command_lines = Arc::new(AtomicBool::new(sees_full_command_lines));
     let hub = state.agent_hub.clone();
     let redis = state.redis_conn.clone();
     let incl_proc = query.include_processes.unwrap_or(false);
@@ -14440,10 +14447,13 @@ async fn stream_live_telemetry(
         hub.clone(),
         redis,
         server_id,
-        incl_svc,
-        incl_ctr,
-        incl_ws,
-        incl_sw,
+        TelemetrySections {
+            services: incl_svc,
+            containers: incl_ctr,
+            web_stats: incl_ws,
+            stream_web: incl_sw,
+        },
+        full_command_lines.clone(),
         features,
         server_id,
     );
@@ -14452,12 +14462,20 @@ async fn stream_live_telemetry(
     // When it decides the access is gone the stream simply ENDS (a plain close of the body,
     // no final event, as the WebSocket watchdog drops its socket without a close frame); the
     // viewer guard inside the stream is dropped with it. A tick that cannot get an answer
-    // keeps the stream. No role is looked at: a demotion does not end it.
+    // keeps the stream. A demotion does not end it (membership is all the stream needs), but
+    // VEZHA-215: a stream that started with full command lines asks the role again at the
+    // tick and drops to redacted lines when the caller is no longer an Admin (see
+    // `SessionRecheck::ServerAccess`); a stream never goes the other way (a promotion shows at
+    // the next stream).
     let user_id = auth.user_id;
     let watchdog = session_watchdog(
         state,
         user_id,
-        SessionRecheck::ServerAccess { server_id, auth },
+        SessionRecheck::ServerAccess {
+            server_id,
+            auth,
+            full_command_lines: Some(full_command_lines),
+        },
     );
     Ok(Sse::new(s.take_until(watchdog)).keep_alive(KeepAlive::default()))
 }
@@ -14482,14 +14500,55 @@ impl Drop for ViewerGuard {
     }
 }
 
+/// The optional sections of a live-telemetry event the caller asked for (the `include*` query
+/// flags).
+#[derive(Clone, Copy)]
+struct TelemetrySections {
+    services: bool,
+    containers: bool,
+    web_stats: bool,
+    stream_web: bool,
+}
+
+/// The role a caller needs to read the FULL command line of a host process on the
+/// live-telemetry stream (VEZHA-215). A command line routinely carries credentials
+/// (`--password=...`, tokens, connection strings), and the terminal, VNC, docker exec and
+/// container-log routes already need Admin to reach the same kind of data, so the command
+/// lines are held to that level: Owner, Admin and platform admin (rank <= 2, through the same
+/// ladder as `verify_server_role`: grant holders count as Owner). Below it (Manager, Viewer) a
+/// process still appears, with `cmdline` replaced by its executable path (see
+/// `redacted_command_line`).
+const FULL_COMMAND_LINE_MIN_ROLE: &str = "Admin";
+
+/// Membership (an outsider gets the "No access to this server" answer of every server route,
+/// an unknown server a 404), then whether the caller's effective role reaches
+/// [`FULL_COMMAND_LINE_MIN_ROLE`]: `Ok(true)` for an Owner, an Admin, a platform admin and a
+/// grant holder, `Ok(false)` for a Manager, a Viewer and a role the ladder does not know. The
+/// same ladder, platform-admin and grant-holder rules as the container-logs gate
+/// (`verify_server_container_logs_access`), asked through `server_role_allows_with` so that a
+/// caller below the level is not refused but redacted.
+async fn caller_sees_full_command_lines(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<bool, ApiError> {
+    let (_cluster_id, allowed) = server_role_allows_with(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE),
+        LookupFailure::Deny,
+    )
+    .await?;
+    Ok(allowed)
+}
+
 fn telemetry_event_stream(
     hub: Arc<grpc_modes::AgentHub>,
     redis: Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
-    include_services: bool,
-    include_containers: bool,
-    include_web_stats: bool,
-    include_stream_web: bool,
+    sections: TelemetrySections,
+    full_command_lines: Arc<AtomicBool>,
     features: Vec<&'static str>,
     _viewer_server_id: Uuid,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
@@ -14498,30 +14557,24 @@ fn telemetry_event_stream(
         server_id,
         features,
     });
-    stream::unfold((hub, redis, guard), move |(hub, redis, guard)| async move {
-        tokio::time::sleep(StdDuration::from_secs(1)).await;
-        let event = build_sse_event(
-            &hub,
-            &redis,
-            server_id,
-            include_services,
-            include_containers,
-            include_web_stats,
-            include_stream_web,
-        )
-        .await;
-        Some((Ok(event), (hub, redis, guard)))
-    })
+    stream::unfold(
+        (hub, redis, guard, full_command_lines),
+        move |(hub, redis, guard, full_command_lines)| async move {
+            tokio::time::sleep(StdDuration::from_secs(1)).await;
+            // read at every event: the watchdog tick may have lowered it (VEZHA-215)
+            let full = full_command_lines.load(AtomicOrdering::SeqCst);
+            let event = build_sse_event(&hub, &redis, server_id, sections, full).await;
+            Some((Ok(event), (hub, redis, guard, full_command_lines)))
+        },
+    )
 }
 
 async fn build_sse_event(
     hub: &grpc_modes::AgentHub,
     redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
-    include_services: bool,
-    include_containers: bool,
-    include_web_stats: bool,
-    include_stream_web: bool,
+    sections: TelemetrySections,
+    full_command_lines: bool,
 ) -> SseEvent {
     let sample = if let Some(s) = hub.latest_telemetry(server_id).await {
         s
@@ -14530,13 +14583,7 @@ async fn build_sse_event(
     } else {
         return SseEvent::default().comment("no data");
     };
-    let dto = build_telemetry_dto(
-        &sample,
-        include_services,
-        include_containers,
-        include_web_stats,
-        include_stream_web,
-    );
+    let dto = build_telemetry_dto(&sample, sections, full_command_lines);
     let json = serde_json::to_string(&dto).unwrap_or_default();
     SseEvent::default().data(json)
 }
@@ -14557,13 +14604,20 @@ async fn read_telemetry_from_redis(
     proto::v1::TelemetrySample::decode(&bytes[..]).ok()
 }
 
+/// The event of one caller. `sample` is the hub's single shared sample and is never touched:
+/// `full_command_lines` decides, per caller, whether the process entries are copied as they
+/// are or with the command line redacted (VEZHA-215).
 fn build_telemetry_dto(
     sample: &proto::v1::TelemetrySample,
-    include_services: bool,
-    include_containers: bool,
-    include_web_stats: bool,
-    include_stream_web: bool,
+    sections: TelemetrySections,
+    full_command_lines: bool,
 ) -> TelemetryEventDto {
+    let TelemetrySections {
+        services: include_services,
+        containers: include_containers,
+        web_stats: include_web_stats,
+        stream_web: include_stream_web,
+    } = sections;
     let ts = sample
         .timestamp
         .as_ref()
@@ -14585,7 +14639,7 @@ fn build_telemetry_dto(
             sample
                 .process_entries
                 .iter()
-                .map(convert_process_entry)
+                .map(|p| convert_process_entry(p, full_command_lines))
                 .collect(),
         ),
         services: if include_services {
@@ -14691,13 +14745,31 @@ fn process_group_kind_str(kind: i32) -> String {
     .to_string()
 }
 
-fn convert_process_entry(p: &proto::v1::ProcessEntry) -> ProcessEntryDto {
+/// What a caller below [`FULL_COMMAND_LINE_MIN_ROLE`] sees as the command line of a process
+/// (VEZHA-215): the executable path, or the process name when the agent could not read one
+/// (kernel threads, a process of another user). The arguments are the part that carries
+/// secrets; the executable is what the process list, its search and the favourites match on
+/// anyway (the agent's favourite match is by executable). Redacted, not dropped: the field
+/// keeps its place and its meaning "something to show and to search".
+fn redacted_command_line(p: &proto::v1::ProcessEntry) -> String {
+    if p.exe.is_empty() {
+        p.name.clone()
+    } else {
+        p.exe.clone()
+    }
+}
+
+fn convert_process_entry(p: &proto::v1::ProcessEntry, full_command_line: bool) -> ProcessEntryDto {
     ProcessEntryDto {
         pid: p.pid,
         ppid: p.ppid,
         name: p.name.clone(),
         exe: p.exe.clone(),
-        cmdline: p.cmdline.clone(),
+        cmdline: if full_command_line {
+            p.cmdline.clone()
+        } else {
+            redacted_command_line(p)
+        },
         status: p.status.clone(),
         user: p.user.clone(),
         cpu_pct: p.cpu_pct,
@@ -17199,7 +17271,10 @@ fn extract_streaming_token<'a>(
 /// the gate. Platform admin: 1 (the server's cluster) = 2 queries. Cluster Owner: 1 + 1 +
 /// 1 (owner) + 1 (role: owner) = 4. Admin member: 1 + 1 + 2 (owner, member-or-grant) + 2
 /// (owner, member) = 6. Grant holder: 1 + 1 + 2 + 3 = 7. SSE (membership only): 1 + 1 + the
-/// membership part (platform admin 2, Owner 3, member 4).
+/// membership part (platform admin 2, Owner 3, member 4). An SSE stream that shows full process
+/// command lines (VEZHA-215: Owner, Admin, platform admin, grant holder) pays the role ladder
+/// as well, the same count as the Admin gate above, until its caller stops passing it; a
+/// Viewer's or Manager's stream (redacted from the start) stays at the membership cost.
 const WS_REAUTH_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
 /// What the session watchdog asks again at every tick, besides the account status.
@@ -17210,9 +17285,20 @@ enum SessionRecheck {
     Account,
     /// The terminal, VNC and docker exec tunnels: the Admin gate of their upgrade.
     RemoteControl { server_id: Uuid, auth: AuthContext },
-    /// The live-telemetry stream: the membership gate of its upgrade. No role is looked at:
-    /// a demotion that leaves the user a member does not end the stream.
-    ServerAccess { server_id: Uuid, auth: AuthContext },
+    /// The live-telemetry stream: the membership gate of its upgrade. The role never ends the
+    /// stream: a demotion that leaves the user a member does not close it. It does matter for
+    /// the full process command lines (VEZHA-215): while `full_command_lines` is `Some(flag)`
+    /// and the flag is set, the tick also asks the role ladder of the stream's upgrade
+    /// (`FULL_COMMAND_LINE_MIN_ROLE`) and clears the flag when the caller no longer passes it,
+    /// so the stream goes on with redacted command lines from its next event. The flag is only
+    /// ever cleared here (a promotion shows at the next stream), a tick that cannot answer
+    /// leaves it as it is (like every other tick, a failed lookup keeps the session as it was),
+    /// and a stream that started redacted asks nothing more than the membership.
+    ServerAccess {
+        server_id: Uuid,
+        auth: AuthContext,
+        full_command_lines: Option<Arc<AtomicBool>>,
+    },
 }
 
 /// What one tick of the watchdog decided.
@@ -17337,9 +17423,46 @@ async fn ask_the_session_gates(
             *server_id,
             verify_server_admin_access_with(state, *server_id, auth, LookupFailure::Surface).await,
         ),
-        SessionRecheck::ServerAccess { server_id, auth } => (
+        SessionRecheck::ServerAccess {
+            server_id,
+            auth,
+            full_command_lines,
+        } => (
             *server_id,
-            verify_server_access_with(state, *server_id, auth, LookupFailure::Surface).await,
+            match full_command_lines
+                .as_ref()
+                .filter(|flag| flag.load(AtomicOrdering::SeqCst))
+            {
+                // the membership gate and, for a stream that shows full command lines, the
+                // role (one ladder: the answer is the membership's)
+                Some(flag) => {
+                    match server_role_allows_with(
+                        state,
+                        *server_id,
+                        auth,
+                        cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE),
+                        LookupFailure::Surface,
+                    )
+                    .await
+                    {
+                        Ok((cluster_id, allowed)) => {
+                            if !allowed {
+                                flag.store(false, AtomicOrdering::SeqCst);
+                                tracing::info!(
+                                    user_id = %user_id,
+                                    server_id = %server_id,
+                                    "live-telemetry stream: the caller is no longer an Admin; command lines are redacted from now on",
+                                );
+                            }
+                            Ok(cluster_id)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                None => {
+                    verify_server_access_with(state, *server_id, auth, LookupFailure::Surface).await
+                }
+            },
         ),
     };
     gate_verdict(user_id, server_id, gate)

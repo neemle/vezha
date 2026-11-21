@@ -202,7 +202,7 @@ which is not in our database). A 403 or 404 ends the session (a WebSocket is dro
 frame, an SSE body simply ends, no final event); any other answer (a failed lookup, a 500, a 503)
 keeps it and logs a warn, with no bound on how many ticks in a row (the outage grace is VEZHA-214;
 a tick that gets no answer at all is bounded in time, see below). A demotion below Admin
-ends a tunnel and does not end an SSE stream (membership only). `LookupFailure` is how the one
+ends a tunnel and does not end an SSE stream (membership only; it does redact the command lines of an Admin-level stream from the next event, VEZHA-215). `LookupFailure` is how the one
 gate ladder tells the two worlds apart: a request gate folds a failed membership lookup into "no
 access" (`Deny`, as always), the watchdog asks with `Surface` and gets a 500 it can keep. Without
 a business database the same gates read the in-memory store.
@@ -638,6 +638,33 @@ an agent that is really connected to the hub.
   `container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_nothing` (local stream) and
   `container_logs_refuse_a_manager_or_viewer_before_anything_is_published_to_an_agent_on_another_node`
   (NATS relay); the in-memory path is `server_role_gate_tests`.
+- **Process command lines on the live-telemetry stream (VEZHA-215).** A command line routinely
+  carries credentials (`--password=...`), so `GET .../servers/{id}/live-telemetry` sends the full
+  `processEntries[].cmdline` only to an Owner, an Admin, a platform admin and a grant holder (the
+  ladder of the container-logs gate: `caller_sees_full_command_lines` asks `server_role_allows_with`
+  for rank <= 2, `FULL_COMMAND_LINE_MIN_ROLE`). A Manager or Viewer gets the entry with `cmdline` =
+  its executable path (the process name when the agent knew no executable): redacted, not dropped,
+  same DTO, `exe`, `name`, `user` and the numbers unchanged. The flag is a bool down
+  `build_sse_event` -> `build_telemetry_dto` -> `convert_process_entry`; the hub's one shared sample
+  is never touched, so every stream redacts for its own caller. A role change MID-STREAM: the flag is
+  taken at stream start; a stream that started with full lines asks the role again at the existing
+  60 s watchdog tick (`SessionRecheck::ServerAccess { full_command_lines }`, the ladder cost of the
+  Admin gate) and drops to redacted lines from its next event when the caller is no longer an Admin
+  (the stream is NOT closed: membership is all it needs); it never goes the other way (a promotion
+  shows at the next stream), and a tick that cannot answer leaves the flag as it is. The fake agent's
+  sample now carries three processes (`fake_agent::sample_process_entries`: nginx, a backup job with
+  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so every live-telemetry
+  snapshot shows `processEntries`: `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
+  are the five roles side by side. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
+  builder, the shared sample, every section combination, the DTO keys, the level),
+  `live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only` (real tables),
+  `live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone`,
+  `live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick` (demotion and promotion),
+  and the `full command lines` rows of `server_role_gate_tests` (both storage paths, with and without
+  the grants table). No other route carries process entries: historical / snapshot / services /
+  containers read other fields, NATS carries metrics only (labels hold the executable path of a
+  process group, never its arguments) and Redis holds the raw sample for the other nodes' streams,
+  which redact the same way when they build their event.
 - **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
   (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
   logs route are checked AFTER the role and membership check of each route and before anything goes

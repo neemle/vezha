@@ -227,7 +227,11 @@ async fn verdicts<W: World>(world: &W, who: Who) -> Verdicts {
         server_id,
         auth: auth.clone(),
     };
-    let member = SessionRecheck::ServerAccess { server_id, auth };
+    let member = SessionRecheck::ServerAccess {
+        server_id,
+        auth,
+        full_command_lines: None,
+    };
     (
         session_tick(world.state(), user_id, &remote).await,
         session_tick(world.state(), user_id, &member).await,
@@ -585,6 +589,7 @@ async fn a_tick_that_cannot_read_the_status_keeps_every_kind_of_session() {
         SessionRecheck::ServerAccess {
             server_id: server,
             auth: auth.clone(),
+            full_command_lines: None,
         },
     ] {
         assert_eq!(session_tick(&state, user, &recheck).await, KEEP);
@@ -606,6 +611,7 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
     let member = |who| SessionRecheck::ServerAccess {
         server_id: world.server,
         auth: world.auth(who),
+        full_command_lines: None,
     };
     // (name, task): two authorised sessions that must survive and four that will be revoked
     let spawn_ws = |recheck: SessionRecheck, who: Who| {
@@ -756,6 +762,7 @@ fn rechecks(user: Uuid, server: Uuid) -> [SessionRecheck; 3] {
         SessionRecheck::ServerAccess {
             server_id: server,
             auth,
+            full_command_lines: None,
         },
     ]
 }
@@ -997,6 +1004,7 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
                 SessionRecheck::ServerAccess {
                     server_id: server,
                     auth,
+                    full_command_lines: None,
                 },
             )),
         };
@@ -1601,6 +1609,7 @@ async fn outage_then_revocation(kind: Kind) {
             SessionRecheck::ServerAccess {
                 server_id: server,
                 auth,
+                full_command_lines: None,
             },
         )),
     };
@@ -1693,6 +1702,7 @@ async fn blackhole_then_revocation(kind: Kind) {
             SessionRecheck::ServerAccess {
                 server_id: server,
                 auth,
+                full_command_lines: None,
             },
         )),
     };
@@ -1791,6 +1801,7 @@ async fn db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_con
             SessionRecheck::ServerAccess {
                 server_id: server,
                 auth,
+                full_command_lines: None,
             }
         } else {
             SessionRecheck::RemoteControl {
