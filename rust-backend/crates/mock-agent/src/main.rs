@@ -62,6 +62,11 @@ struct Cli {
     /// Self-terminate after N seconds. 0 = run forever (default).
     #[arg(long, default_value_t = 0)]
     duration_secs: u64,
+    /// Report one host process whose full command line is this text (for checks of what a
+    /// caller of the live-telemetry stream is shown: VEZHA-215). Its executable is the first
+    /// word. Default: no process entries.
+    #[arg(long)]
+    process_cmdline: Option<String>,
 }
 
 #[tokio::main]
@@ -224,7 +229,10 @@ async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
                 break;
             }
         }
-        let sample = synth_sample(&cli.pattern, tick);
+        let mut sample = synth_sample(&cli.pattern, tick);
+        if let Some(cmdline) = &cli.process_cmdline {
+            sample.process_entries = vec![process_entry(cmdline)];
+        }
         if tx
             .send(AgentToServer {
                 payload: Some(agent_to_server::Payload::Telemetry(sample)),
@@ -261,6 +269,24 @@ fn synth_sample(pattern: &str, tick: u64) -> TelemetrySample {
             point("mem.ram_total_mib", &[], 16384.0),
             point("fs.free_pct", &[("mount", "/")], 78.5),
         ],
+        ..Default::default()
+    }
+}
+
+/// A process entry with this command line; the executable is its first word.
+fn process_entry(cmdline: &str) -> proto::ProcessEntry {
+    let exe = cmdline.split_whitespace().next().unwrap_or_default();
+    proto::ProcessEntry {
+        pid: 4242,
+        ppid: 1,
+        name: exe.rsplit('/').next().unwrap_or(exe).to_string(),
+        exe: exe.to_string(),
+        cmdline: cmdline.to_string(),
+        status: "Run".into(),
+        user: "svc".into(),
+        cpu_pct: 1.0,
+        rss_mib: 64.0,
+        virt_mib: 128.0,
         ..Default::default()
     }
 }
