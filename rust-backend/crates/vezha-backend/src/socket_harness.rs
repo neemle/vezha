@@ -21,7 +21,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -48,6 +48,204 @@ pub(crate) async fn within<T>(what: &str, limit: Duration, fut: impl Future<Outp
         Ok(value) => value,
         Err(_) => panic!("timed out after {limit:?} waiting for {what}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Progress-based waits (train 2 fix slice for VEZHA-156 / VEZHA-165 / VEZHA-166)
+// ---------------------------------------------------------------------------
+//
+// A fixed bound (`STEP`, a 120 s `BULK`) is a statement about the SPEED of the host, and the
+// work these waits cover (hundreds of one-by-one inserts, fifty racing joins over one
+// connection) scales with the load of the host: a bound that is generous on a quiet machine
+// failed three DB-tier tests on a loaded one (load average 20-70 on 24 cores) although the code
+// under test was fine. A wait on DB or network WORK therefore does not fail because time passed;
+// it fails when nothing has moved for a long time ([`NO_PROGRESS`]) or when it has run for an
+// absurd time in total ([`PROGRESS_CAP`]), and the failure says what was observed. A wait whose
+// subject is a duration (a timer the product owns, an ordering that must hold within a bound)
+// keeps `within` and its fixed bound.
+
+/// How long a progress-based wait may observe no change at all before it fails.
+pub(crate) const NO_PROGRESS: Duration = Duration::from_secs(60);
+
+/// The absolute cap of a progress-based wait, however steadily it progresses.
+pub(crate) const PROGRESS_CAP: Duration = Duration::from_secs(600);
+
+/// The bound of ONE awaited task of which no progress can be observed from outside (a single
+/// join that is parked on a database lock, for example): the work takes milliseconds when the
+/// host is quiet, so this is a hang detector, not a speed assertion. Use [`join_with_progress`]
+/// or [`until_progress`] where the work has steps that can be seen.
+pub(crate) const LOADED_STEP: Duration = Duration::from_secs(60);
+
+/// How often [`until_progress`] observes.
+const OBSERVE_EVERY: Duration = Duration::from_millis(25);
+
+/// One observation of a progress-based wait.
+pub(crate) enum Observed<T> {
+    /// The awaited state is there.
+    Done(T),
+    /// Not yet; the text says what is seen NOW ("1200 of 1500 rows"). A change of the text since
+    /// the previous observation counts as progress, and the last text goes into the failure.
+    Pending(String),
+}
+
+/// What a progress-based wait has seen so far.
+struct Watch {
+    what: String,
+    no_progress: Duration,
+    cap: Duration,
+    started: Instant,
+    changed_at: Instant,
+    changes: usize,
+    first: String,
+    last: String,
+}
+
+impl Watch {
+    fn new(what: &str, no_progress: Duration, cap: Duration) -> Watch {
+        let now = Instant::now();
+        Watch {
+            what: what.to_string(),
+            no_progress,
+            cap,
+            started: now,
+            changed_at: now,
+            changes: 0,
+            first: "(nothing observed)".to_string(),
+            last: "(nothing observed)".to_string(),
+        }
+    }
+
+    /// Records an observation; a different one than the last is progress.
+    fn see(&mut self, seen: String) {
+        if self.changes == 0 {
+            self.first = seen.clone();
+        }
+        if self.changes == 0 || seen != self.last {
+            self.changes += 1;
+            self.changed_at = Instant::now();
+        }
+        self.last = seen;
+    }
+
+    /// How long the wait may still go on before the nearer of its two deadlines.
+    fn left(&self) -> Duration {
+        self.no_progress
+            .saturating_sub(self.changed_at.elapsed())
+            .min(self.cap.saturating_sub(self.started.elapsed()))
+    }
+
+    fn check(&self) {
+        let stalled = self.changed_at.elapsed() >= self.no_progress;
+        if !stalled && self.started.elapsed() < self.cap {
+            return;
+        }
+        let why = if stalled {
+            format!("no progress for {:?}", self.no_progress)
+        } else {
+            format!(
+                "the cap of {:?} was reached while it was still progressing",
+                self.cap
+            )
+        };
+        panic!(
+            "timed out after {:?} waiting for {}: {why}; progress observed: {} change(s), first \
+             observation `{}`, last observation `{}`",
+            self.started.elapsed(),
+            self.what,
+            self.changes,
+            self.first,
+            self.last
+        );
+    }
+}
+
+/// Observes `poll` until it is [`Observed::Done`]. Fails (panics, with the progress that was
+/// observed) after `no_progress` without a change of the observation, or after `cap` in total.
+/// A `poll` that itself hangs is cut at the same deadlines.
+pub(crate) async fn until_progress<T, Fut>(
+    what: &str,
+    no_progress: Duration,
+    cap: Duration,
+    mut poll: impl FnMut() -> Fut,
+) -> T
+where
+    Fut: Future<Output = Observed<T>>,
+{
+    let mut watch = Watch::new(what, no_progress, cap);
+    loop {
+        match tokio::time::timeout(watch.left(), poll()).await {
+            Ok(Observed::Done(value)) => return value,
+            Ok(Observed::Pending(seen)) => watch.see(seen),
+            Err(_) => {}
+        }
+        watch.check();
+        tokio::time::sleep(OBSERVE_EVERY).await;
+    }
+}
+
+/// Awaits `fut` while `probe` (a text that says what is moving elsewhere: the calls that a
+/// server has answered, the rows written) keeps changing. For ONE await whose own progress
+/// cannot be seen but whose host is shared with other work of the same test (fifty joins over one
+/// database connection are answered one after the other, so the last one waits for the other
+/// forty-nine). Fails after `no_progress` without a change of the probe or after `cap` in total.
+pub(crate) async fn await_with_progress<T>(
+    what: &str,
+    no_progress: Duration,
+    cap: Duration,
+    fut: impl Future<Output = T>,
+    mut probe: impl FnMut() -> String,
+) -> T {
+    tokio::pin!(fut);
+    let mut watch = Watch::new(what, no_progress, cap);
+    watch.see(probe());
+    loop {
+        match tokio::time::timeout(PROBE_EVERY.min(watch.left()), &mut fut).await {
+            Ok(value) => return value,
+            Err(_) => {
+                watch.see(probe());
+                watch.check();
+            }
+        }
+    }
+}
+
+/// How often [`await_with_progress`] looks at its probe while the future is pending.
+const PROBE_EVERY: Duration = Duration::from_millis(250);
+
+/// Awaits every task; each completion is progress. Returns the outputs in the order of `tasks`.
+/// Fails after `no_progress` without a completion or after `cap` in total, saying how many of
+/// the tasks had finished. A task that panicked fails at once with its panic.
+pub(crate) async fn join_with_progress<T>(
+    what: &str,
+    tasks: Vec<JoinHandle<T>>,
+    no_progress: Duration,
+    cap: Duration,
+) -> Vec<T> {
+    let total = tasks.len();
+    let mut watch = Watch::new(what, no_progress, cap);
+    watch.see(format!("0 of {total} tasks finished"));
+    let mut pending: futures_util::stream::FuturesUnordered<_> = tasks
+        .into_iter()
+        .enumerate()
+        .map(|(index, task)| async move { (index, task.await) })
+        .collect();
+    let mut done: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    let mut finished = 0usize;
+    while finished < total {
+        match tokio::time::timeout(watch.left(), pending.next()).await {
+            Ok(Some((index, output))) => {
+                done[index] =
+                    Some(output.unwrap_or_else(|e| panic!("{what}: task {index} failed: {e}")));
+                finished += 1;
+                watch.see(format!("{finished} of {total} tasks finished"));
+            }
+            Ok(None) => break,
+            Err(_) => watch.check(),
+        }
+    }
+    done.into_iter()
+        .map(|d| d.expect("every task finished"))
+        .collect()
 }
 
 /// The router served on a loopback port.

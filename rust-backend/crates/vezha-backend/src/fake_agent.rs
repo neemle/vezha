@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,7 +37,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::proto::v1 as grpc;
-use crate::socket_harness::{STEP, within};
+use crate::socket_harness::{
+    LOADED_STEP, NO_PROGRESS, PROGRESS_CAP, STEP, await_with_progress, within,
+};
 
 /// How a fake agent answers the commands the backend sends it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -311,6 +314,9 @@ pub(crate) struct Enrollment {
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
     runtime: Arc<crate::grpc_modes::GrpcRuntimeState>,
+    /// The calls of this server that have been answered, whoever made them: the progress a
+    /// waiting call watches (see `EnrollmentClient::unary_forwarded`).
+    calls_answered: Arc<AtomicU64>,
 }
 
 impl Enrollment {
@@ -388,6 +394,7 @@ impl Enrollment {
             shutdown: Some(tx),
             task,
             runtime,
+            calls_answered: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -415,6 +422,7 @@ impl Enrollment {
     pub(crate) async fn client(&self) -> EnrollmentClient {
         EnrollmentClient {
             channel: connect_channel(self.addr).await,
+            calls_answered: self.calls_answered.clone(),
         }
     }
 }
@@ -434,6 +442,7 @@ impl Drop for Enrollment {
 #[derive(Clone)]
 pub(crate) struct EnrollmentClient {
     channel: Channel,
+    calls_answered: Arc<AtomicU64>,
 }
 
 impl EnrollmentClient {
@@ -442,6 +451,7 @@ impl EnrollmentClient {
     pub(crate) async fn connect_to(addr: SocketAddr) -> EnrollmentClient {
         EnrollmentClient {
             channel: connect_channel(addr).await,
+            calls_answered: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -470,7 +480,7 @@ impl EnrollmentClient {
         Resp: prost::Message + Default + Send + Sync + 'static,
     {
         let mut client = tonic::client::Grpc::new(self.channel.clone());
-        within("the gRPC client to be ready", STEP, client.ready())
+        within("the gRPC client to be ready", LOADED_STEP, client.ready())
             .await
             .expect("the gRPC client is ready");
         let mut request = tonic::Request::new(request);
@@ -479,17 +489,32 @@ impl EnrollmentClient {
                 .metadata_mut()
                 .insert("x-forwarded-for", value.parse().expect("a header value"));
         }
-        let response = within(
+        // Not a fixed 10 s: the server answers its calls one after the other over its one
+        // database connection, so the last of fifty racing joins waits for the other forty-nine
+        // and on a loaded host that took 8-15 s (train 2: `n_way_joins_with_one_code...` failed
+        // with "timed out after 10s waiting for /vezha.v1.Enrollment/JoinWithOtp" at load 70
+        // although every call was answered). The call waits while the server keeps answering
+        // calls, and fails after a minute in which it answered none.
+        let calls_answered = self.calls_answered.clone();
+        let response = await_with_progress(
             path,
-            STEP,
+            NO_PROGRESS,
+            PROGRESS_CAP,
             client.unary(
                 request,
                 axum::http::uri::PathAndQuery::from_static(path),
                 tonic::codec::ProstCodec::<Req, Resp>::default(),
             ),
+            || {
+                format!(
+                    "{} Enrollment calls answered so far",
+                    calls_answered.load(Ordering::Relaxed)
+                )
+            },
         )
-        .await?;
-        Ok(response.into_inner())
+        .await;
+        self.calls_answered.fetch_add(1, Ordering::Relaxed);
+        Ok(response?.into_inner())
     }
 
     pub(crate) async fn join_with_otp(

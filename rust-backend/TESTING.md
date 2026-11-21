@@ -603,6 +603,19 @@ How the runner behaves (details in the `characterization.rs` header):
   longer than its margin and found the incident outside), and the connect bound of `connect_postgres`, which
   is 10 s in the binary and 300 s in a test process (`cfg(test)`, pinned by the source in
   `db_fault_harness.rs` as the production value is no longer reachable from a test).
+- Progress-based waits (train 2 fix slice for VEZHA-156 / 165 / 166). A wait on DB or network WORK is not a
+  fixed bound: `socket_harness` has `until_progress` (observe a state; the text it reports changing is the
+  progress), `join_with_progress` (every finished task is progress) and `await_with_progress` (one await,
+  watching a probe), which fail after `NO_PROGRESS` (60 s) without a change or after `PROGRESS_CAP` (10 min) in
+  total and say what they saw; `LOADED_STEP` (60 s) is the hang detector for ONE task whose work cannot be
+  seen. They serve `wait_for_count` of the streaming suite (one probe connection per wait, not one per 25 ms
+  poll), the joins of `race_joins` and `joins_held_at_the_write`, the calls of `EnrollmentClient` (a call
+  waits while its server keeps answering calls: the last of 50 racing joins waits for the other 49) and the
+  telemetry waits of the ingress suite. A wait whose subject IS a duration keeps `within`. The terminal audit
+  order test sends the close while a backlog is queued that the product's own drain can write: the relay
+  waits `TERMINAL_AUDIT_DRAIN_LIMIT` (30 s) for the queued rows at the end of a session and DROPS the rest
+  (counted, logged), so 1500 rows queued at the close are lost on a host whose inserts take more than 20 ms
+  each; the test now closes when the rows still to write fit in half of the drain limit at the rate seen so far.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a

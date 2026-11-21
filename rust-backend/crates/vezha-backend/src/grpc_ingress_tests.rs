@@ -58,7 +58,10 @@ use super::oidc_stub::SeedUser;
 use super::pg_test_harness::TestDb;
 use super::proto::v1 as grpc;
 use super::snapshot::{Normalizer, recorded_names, snapshots_dir, verify_snapshot};
-use super::socket_harness::{STEP, within};
+use super::socket_harness::{
+    LOADED_STEP, NO_PROGRESS, Observed, PROGRESS_CAP, STEP, join_with_progress, until_progress,
+    within,
+};
 
 mod agent_frames_tests;
 mod telemetry_ingest_tests;
@@ -2090,8 +2093,8 @@ async fn enrollment_mint_matrix() {
         .collect();
     let mut wins = 0;
     let mut refused = Vec::new();
-    for racer in racers {
-        match within("a mint racer", STEP, racer).await.expect("joined") {
+    for racer in join_with_progress("a mint racer", racers, NO_PROGRESS, PROGRESS_CAP).await {
+        match racer {
             Ok(_) => wins += 1,
             Err(status) => refused.push(status_text(&status)),
         }
@@ -3327,8 +3330,11 @@ async fn joins_held_at_the_write(
             })
         })
         .collect();
-    within("every join to wait on a lock", STEP, async {
-        loop {
+    until_progress(
+        "every join to wait on a lock",
+        NO_PROGRESS,
+        PROGRESS_CAP,
+        || async move {
             let waiting = world
                 .count(
                     "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
@@ -3337,25 +3343,18 @@ async fn joins_held_at_the_write(
                 )
                 .await;
             if waiting == total {
-                return;
+                Observed::Done(())
+            } else {
+                Observed::Pending(format!("{waiting} of {total} joins waiting on a lock"))
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+        },
+    )
     .await;
     locker
         .batch_execute("COMMIT")
         .await
         .expect("release the lock");
-    let mut results = Vec::new();
-    for task in tasks {
-        results.push(
-            within("a held join", STEP, task)
-                .await
-                .expect("a join task"),
-        );
-    }
-    results
+    join_with_progress("a held join", tasks, NO_PROGRESS, PROGRESS_CAP).await
 }
 
 /// What exactly one winner and `n - 1` refusals of a used code look like, and what is left.
@@ -3499,10 +3498,8 @@ async fn eight_concurrent_joins_with_one_otp_create_one_server() {
                     )
                 })
                 .collect();
-            let mut results = Vec::new();
-            for racer in racers {
-                results.push(within("a join racer", STEP, racer).await.expect("joined"));
-            }
+            let results =
+                join_with_progress("a join racer", racers, NO_PROGRESS, PROGRESS_CAP).await;
             assert_eq!(results.len(), 8, "{shape}, round {round}");
             assert_one_winner(&world, &results, before, main).await;
         }
@@ -3622,7 +3619,7 @@ async fn a_code_replaced_or_expired_between_the_check_and_the_redeem_is_not_rede
         );
         locker.batch_execute(change).await.expect("change the code");
         locker.batch_execute("COMMIT").await.expect("release");
-        let refused = within("the held join", STEP, join)
+        let refused = within("the held join", LOADED_STEP, join)
             .await
             .expect("task")
             .expect_err("the stored code is not the one that was compared");
@@ -3737,21 +3734,19 @@ async fn race_joins(
             })
         })
         .collect();
-    let mut results = Vec::new();
-    for task in tasks {
-        results.push(
-            within("a racing join", STEP, task)
-                .await
-                .expect("a join task"),
-        );
-    }
-    results
+    // every completed join is progress: fifty joins over one connection take as long as the host
+    // makes them take (8-15 s on a loaded one against the 10 s this used to wait), and the wait
+    // fails only when no join completes for `NO_PROGRESS`
+    join_with_progress("a racing join", tasks, NO_PROGRESS, PROGRESS_CAP).await
 }
 
 /// Waits until exactly one statement of the redeem (`WITH claimed AS ...`) waits for a lock.
 async fn wait_for_the_redeem_to_wait(world: &World) {
-    within("the redeem to wait for a lock", STEP, async {
-        loop {
+    until_progress(
+        "the redeem to wait for a lock",
+        NO_PROGRESS,
+        PROGRESS_CAP,
+        || async move {
             let waiting = world
                 .count(
                     "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
@@ -3759,11 +3754,12 @@ async fn wait_for_the_redeem_to_wait(world: &World) {
                 )
                 .await;
             if waiting == 1 {
-                return;
+                Observed::Done(())
+            } else {
+                Observed::Pending(format!("{waiting} redeem statement(s) waiting for a lock"))
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+        },
+    )
     .await;
 }
 
@@ -3927,13 +3923,17 @@ async fn a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster
         barrier.wait().await;
         let minted = world.http_join_otp("c_main").await;
         let joins = [
-            within("join", STEP, join).await.expect("task"),
-            within("second join", STEP, second_join)
+            within("join", LOADED_STEP, join).await.expect("task"),
+            within("second join", LOADED_STEP, second_join)
                 .await
                 .expect("task"),
         ];
-        let other_join = within("join other", STEP, join_other).await.expect("task");
-        let reconnect = within("reconnect", STEP, reconnect).await.expect("task");
+        let other_join = within("join other", LOADED_STEP, join_other)
+            .await
+            .expect("task");
+        let reconnect = within("reconnect", LOADED_STEP, reconnect)
+            .await
+            .expect("task");
         other_join.unwrap_or_else(|e| panic!("round {round}: the other cluster's join: {e:?}"));
         reconnect.unwrap_or_else(|e| panic!("round {round}: the reconnect: {e:?}"));
         let mut won = 0;
@@ -4010,7 +4010,7 @@ async fn a_connection_killed_in_the_middle_of_the_redeem_leaves_no_server_and_th
              WHERE datname = current_database() AND query LIKE 'WITH claimed AS%'",
         )
         .await;
-    let status = within("the killed join", STEP, join)
+    let status = within("the killed join", LOADED_STEP, join)
         .await
         .expect("task")
         .expect_err("the connection was killed");
@@ -4156,7 +4156,7 @@ async fn join_that_meets_a_cluster_deletion(delete_cluster: bool) {
         .batch_execute(&end)
         .await
         .expect("end of the deletion");
-    let joined = within("the join", STEP, join).await.expect("task");
+    let joined = within("the join", LOADED_STEP, join).await.expect("task");
     let after = probe(&world, other, owner).await;
     if delete_cluster {
         // the cluster is gone: nothing to enrol into, the answer of a used code
@@ -7801,15 +7801,19 @@ impl Telemetry {
     }
 
     async fn wait_rows(&self, server: Uuid, count: usize) -> Vec<(String, f64)> {
-        within("the metric rows to be written", STEP, async {
-            loop {
+        until_progress(
+            "the metric rows to be written",
+            NO_PROGRESS,
+            PROGRESS_CAP,
+            || async move {
                 let rows = self.rows_of(server).await;
                 if rows.len() >= count {
-                    return rows;
+                    Observed::Done(rows)
+                } else {
+                    Observed::Pending(format!("{} of {count} metric rows", rows.len()))
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -7818,26 +7822,41 @@ impl Telemetry {
     }
 
     async fn wait_accepted(&self, count: usize) {
-        within("the telemetry to reach NATS", STEP, async {
-            while self.accepted().len() < count {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        until_progress(
+            "the telemetry to reach NATS",
+            NO_PROGRESS,
+            PROGRESS_CAP,
+            || async move {
+                let seen = self.accepted().len();
+                if seen >= count {
+                    Observed::Done(())
+                } else {
+                    Observed::Pending(format!("{seen} of {count} messages on NATS"))
+                }
+            },
+        )
         .await;
     }
 }
 
 async fn wait_sample(hub: &Hub, server: Uuid, seq: u64) -> grpc::TelemetrySample {
-    within("the hub to hold the sample", STEP, async {
-        loop {
-            if let Some(t) = hub.latest_telemetry(server).await {
-                if t.seq == seq {
-                    return t;
+    until_progress(
+        "the hub to hold the sample",
+        NO_PROGRESS,
+        PROGRESS_CAP,
+        || async move {
+            let latest = hub.latest_telemetry(server).await;
+            match latest {
+                Some(t) if t.seq == seq => Observed::Done(t),
+                Some(t) => {
+                    Observed::Pending(format!("the hub holds seq {} (waiting for {seq})", t.seq))
+                }
+                None => {
+                    Observed::Pending(format!("the hub holds no sample (waiting for seq {seq})"))
                 }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -8011,34 +8030,25 @@ async fn telemetry_acceptance() {
     let admitted = settled - published_before;
     let rate_limited = (hub.telemetry_ingest_stats().rate_limited - dropped_before) as usize;
     // The 300 - n rows are written one by one by the evaluator, so the time they take is the
-    // speed of the host (VEZHA-228). The bound is on PROGRESS: the wait ends when the count has
-    // not moved for a stall bound, and a deadline far beyond any slow host stops a count that
+    // speed of the host (VEZHA-228). The bound is on PROGRESS (`until_progress`, the shared
+    // helper of the train 2 fix slice, which this loop was the first form of): the wait ends
+    // when the count has not moved for `NO_PROGRESS`, and `PROGRESS_CAP` stops a count that
     // crawls for ever.
-    let rate_rows = {
-        let (mut best, mut moved_at) = (0usize, tokio::time::Instant::now());
-        let overall = tokio::time::Instant::now() + Duration::from_secs(180);
-        loop {
-            let n = t
-                .rows_of(server)
-                .await
-                .iter()
-                .filter(|(k, _)| k == "rate.test")
-                .count();
-            if n >= admitted {
-                break n;
-            }
-            if n > best {
-                (best, moved_at) = (n, tokio::time::Instant::now());
-            }
-            assert!(
-                moved_at.elapsed() < Duration::from_secs(20)
-                    && tokio::time::Instant::now() < overall,
-                "timed out waiting for every rate row: {n} of {admitted} written, none new for {:?}",
-                moved_at.elapsed()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let rows_source = &t;
+    let rate_rows = until_progress("every rate row", NO_PROGRESS, PROGRESS_CAP, || async move {
+        let n = rows_source
+            .rows_of(server)
+            .await
+            .iter()
+            .filter(|(k, _)| k == "rate.test")
+            .count();
+        if n >= admitted {
+            Observed::Done(n)
+        } else {
+            Observed::Pending(format!("{n} of {admitted} rate rows written"))
         }
-    };
+    })
+    .await;
     let most = 30 + (elapsed.as_secs_f64() * 5.0).ceil() as usize + 1;
     lines.push(format!(
         "300 samples sent back to back: the burst of 30 plus at most the 5 a second the test took reach NATS (admitted count within 30 ..= 30 + 5 * seconds the test took: {}); the others are dropped and counted ({}); every admitted sample's rate row is written ({}); the stream is still open: {}",
