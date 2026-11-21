@@ -209,6 +209,14 @@ services:
         Host=postgres;Port=5432;Database=${VEZHA_BUSINESS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
+      # VEZHA-230: the lock-out protection of the join / reconnect codes (defaults 60 / 20 / 600).
+      # Uncomment together with the matching lines of stack.env (see DEPLOY.md, "Enrolment code
+      # lock-out"). The per-peer limit also needs TRUSTED_PROXY_COUNT here: without it a request
+      # that comes through Traefik is not limited per peer (only the cooldown protects the codes).
+      # ENROLMENT_LOCK_COOLDOWN_SECONDS: ${VEZHA_ENROLMENT_LOCK_COOLDOWN_SECONDS}
+      # ENROLMENT_PEER_FAILURE_LIMIT: ${VEZHA_ENROLMENT_PEER_FAILURE_LIMIT}
+      # ENROLMENT_PEER_FAILURE_WINDOW_SECONDS: ${VEZHA_ENROLMENT_PEER_FAILURE_WINDOW_SECONDS}
+      # TRUSTED_PROXY_COUNT: ${VEZHA_TRUSTED_PROXY_COUNT}
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"

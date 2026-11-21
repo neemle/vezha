@@ -485,13 +485,16 @@ async fn a_pool_that_cannot_reconnect_is_answered_at_once_and_the_enrolment_runs
     let (fake, service) = enrolment_service_over_a_dead_database().await;
     let before = fake.accepted();
     let refused = service
-        .do_join_with_otp(&grpc::JoinWithOtpRequest {
-            otp: "222222".to_string(),
-            cluster_id: Uuid::new_v4().to_string(),
-            hostname: "h".to_string(),
-            os: "linux".to_string(),
-            ..Default::default()
-        })
+        .do_join_with_otp(
+            &grpc::JoinWithOtpRequest {
+                otp: "222222".to_string(),
+                cluster_id: Uuid::new_v4().to_string(),
+                hostname: "h".to_string(),
+                os: "linux".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect_err("the database is gone");
     assert_eq!(refused.code(), Code::Internal);
@@ -508,10 +511,13 @@ async fn a_pool_that_cannot_reconnect_is_answered_at_once_and_the_enrolment_runs
 
     let before = fake.accepted();
     let refused = service
-        .do_reconnect_with_otp(&grpc::ReconnectWithOtpRequest {
-            server_id: Uuid::new_v4().to_string(),
-            reconnect_otp: "111111".to_string(),
-        })
+        .do_reconnect_with_otp(
+            &grpc::ReconnectWithOtpRequest {
+                server_id: Uuid::new_v4().to_string(),
+                reconnect_otp: "111111".to_string(),
+            },
+            None,
+        )
         .await
         .expect_err("the database is gone");
     assert_eq!(refused.message(), "[0x000C0001] database unavailable");

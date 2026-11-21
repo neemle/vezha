@@ -155,8 +155,47 @@ The login / register / refresh limit keys an IPv6 client on its **/64 prefix** (
 whole /64 and could otherwise take a new address for every request); IPv4 clients are keyed on the
 address. The audit log always stores the full address.
 
-The agents' gRPC services (`enrollment`, `ingress`) are not covered by this setting; they read
-the forwarded header on their own (geo-blocking of agents).
+The `ingress` gRPC service is not covered by this setting; it reads the forwarded header on its own
+(geo-blocking of agents). The `enrollment` service reads `TRUSTED_PROXY_COUNT` for the per-peer limit
+below (VEZHA-230).
+
+### Enrolment code lock-out: `ENROLMENT_*` (VEZHA-230)
+
+A join or reconnect code takes 5 guesses and is then locked (VEZHA-165). The lock used to last until an
+Admin minted a new code, so anyone who knew a cluster or server id could keep the outstanding code
+locked. Two settings of the `enrollment` service take that away; the numbers are **defaults the owner
+may change** (the arithmetic is in `rust-backend/TESTING.md`, "Enrolment code lock-out"):
+
+| Variable | Default | Description |
+|---|---|---|
+| `ENROLMENT_LOCK_COOLDOWN_SECONDS` | `60` | A used-up code unlocks itself this many seconds after the guess that used it up, and its count starts again (5 guesses per cooldown: about 50 over the 10 minutes a code lives, 5.6e-5 per code on 6 digits, against 5.6e-6 with the permanent lock; a value above 600 is the old "locked until the next code is minted"). Whole number 1-86400. While locked the right code is refused exactly like a wrong one. |
+| `ENROLMENT_PEER_FAILURE_LIMIT` | `20` | Failed join/reconnect requests one client address may make per window; after that the address is refused with the same answer WITHOUT touching any code (its flood cannot burn the legitimate code's guesses). `0` turns the per-peer limit off. Whole number 0-1000000. An IPv6 client counts as its /64. |
+| `ENROLMENT_PEER_FAILURE_WINDOW_SECONDS` | `600` | The window of the per-peer limit (fixed window). Whole number 1-86400. |
+
+A value that is not a whole number in range stops the `enrollment` service at start (it names the
+variable). The start log has one line with the values in force.
+
+**Who a "peer" is, behind Traefik.** The limit keys on the client address, which is decided by
+`TRUSTED_PROXY_COUNT` exactly as for the HTTP API (above). Behind Traefik every request reaches the
+service from Traefik's address, so with the count unset **the callers cannot be told apart**; a shared
+bucket would let one attacker use up the allowance of every customer, so the backend then applies **no
+per-peer limit** to a request that carries `X-Forwarded-For` (it logs a warning once every 10 minutes
+and one at start) and only the per-code cooldown protects the codes. To get the per-peer limit set the
+count for `enrollment` as well (a commented line in `stack.yml`, service `enrollment`, and the
+`VEZHA_TRUSTED_PROXY_COUNT` of `stack.env`; Traefik facing the clients directly = `1`). If you set it,
+the `enrollment` port must be reachable only through the proxy, as for `business-api`. On a direct
+deployment (no proxy) the TCP peer is used and nothing needs setting; a caller that adds an
+`X-Forwarded-For` header of its own then escapes the per-peer limit (the cooldown still holds).
+One address can keep a code locked for at most 4 cooldowns (240 s) per window; several addresses can
+still lock a code for its whole life; longer codes or binding the code to the agent are VEZHA-179 and
+VEZHA-233.
+
+**Schema.** The cooldown needs one column, `last_attempt_at TIMESTAMPTZ NULL` (no default), on
+`cluster_join_otps` and `server_reconnect_otps`. It is added by the schema script that every mode runs
+at start (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, additive, safe to run again, there is no
+separate migration step and no data to fill); nothing is run by hand on the database. A code that an
+older image locked has no timestamp and counts as expired (it unlocks at the first guess after the
+update).
 
 ### Tunnel ownership over NATS: `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` (optional, after a rolling upgrade)
 
@@ -448,6 +487,12 @@ To update Vezha to a new version:
    is `<metric>::<pattern>`) stays in that rule: check `SELECT id, metric_key FROM alert_rules WHERE
    metric_key LIKE '%::%'` for the same rows. A database backup taken before the update holds the old
    patterns until it is rotated out.
+
+   **Lock-out cooldown (VEZHA-230).** The image that adds the `last_attempt_at` column (the first
+   start of any mode adds it) also makes a lock expire after `ENROLMENT_LOCK_COOLDOWN_SECONDS`. An
+   OLD `enrollment` replica running beside a new one does not write the column and still refuses a
+   locked code until it is minted over, so update `vezha_enrollment` first and all at once, as
+   above. Nothing else has to be done on the database.
 
 ---
 

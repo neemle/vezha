@@ -1053,6 +1053,84 @@ an agent that is really connected to the hub.
   matrix row seeds its own code. What is left open is in `PINNED_QUESTIONABLE` (the lock is per code, so
   anyone who knows a cluster id can lock the outstanding code: a denial of enrolment; no per-IP limit; the
   codes are still 6 digits; the lock is not distinguishable from a wrong code).
+- **Enrolment code lock-out: cooldown and per-peer limit (VEZHA-230).** Under VEZHA-165 a used-up code
+  stayed locked until a new one was minted, so anyone who knew a cluster or server id (every cluster
+  member, anyone who sees the join command, the agent host) could keep every fresh mint locked: a denial
+  of enrolment, no takeover. Two rules, both in `grpc_modes.rs` and `enrolment_guard.rs` (the numbers
+  are DEFAULTS that the owner may change, by environment variable, see `stack/DEPLOY.md`):
+  1. **The lock expires.** `ENROLMENT_LOCK_COOLDOWN_SECONDS` (default **60**; 1 to 86 400, anything else
+     stops the start). The code remembers the time of its last counted guess (`last_attempt_at`, a new
+     NULLable column of both tables, added by the schema script like `attempts`: additive, no default,
+     no data to fill; a mint clears it; a used-up row with NULL, locked by an older build, counts as
+     expired). The attempt statement is still ONE `UPDATE`: a row with `attempts >= 5` is returned only
+     when `last_attempt_at + cooldown <= now`, and then the count starts again at 1 (`CASE WHEN attempts
+     >= 5 THEN 1 ELSE attempts + 1`; SET reads the row as it was, and a second guess at the same instant
+     re-checks the new row under READ COMMITTED, so exactly five are ever compared per lock). A refused
+     guess writes nothing, so hammering a locked code does not renew the lock. The right code during
+     the lock is refused with the answer of a wrong one (no lock-state leak). The clock is the
+     application's (`datetime::now()` read once per request and passed in, as for `expires_at`), so the
+     tests inject timestamps and move the clock of the server's guard; nothing sleeps.
+  2. **A peer that keeps failing is stopped before any code is touched.** `ENROLMENT_PEER_FAILURE_LIMIT`
+     (default **20**; 0 = no per-peer limit) failures per `ENROLMENT_PEER_FAILURE_WINDOW_SECONDS`
+     (default **600**, fixed window) per client address; an IPv6 client is its /64 (`client_ip::throttle_key`,
+     the key of the VEZHA-209 login throttle). Every refusal of a join or reconnect request counts as a
+     failure (wrong, expired, unknown id, locked): scanning ids is not free. A success counts nothing.
+     Once a peer has used its failures the request is answered with the same refusal BEFORE the database
+     is asked, so its guesses take nothing from any code and cannot burn the five guesses of the
+     legitimate one. The table is process memory (one replica, one table, like the login throttle),
+     capped at 10 000 peers: expired entries are swept once per window and when the table is full, then
+     the oldest tenth is dropped; a flood of addresses only costs its neighbours their count, a new
+     peer is never refused for the table being full.
+  **Who the peer is** is `ClientIpPolicy` of VEZHA-209 (`TRUSTED_PROXY_COUNT`, now also read by
+  `MODE=enrollment`; the stack passes it only if `stack.yml` is edited, see DEPLOY.md). With N >= 1 it
+  is the Nth entry from the right of `X-Forwarded-For` (gRPC metadata), never what the client wrote to
+  the left; when that entry cannot be found (no header, fewer entries than N, not an address: a count
+  above the real number of hops, or a call that never passed the proxy) there is no key and no
+  per-peer limit for that request (rate limited warning), never the proxy's address as a key (QA of
+  VEZHA-230). With 0 it is the TCP peer, but behind a proxy that is the PROXY and every caller shares it:
+  a shared bucket would let ONE attacker use up the allowance of everybody, which is worse than no
+  limit. So with `TRUSTED_PROXY_COUNT` unset a request that carries `X-Forwarded-For` (a proxy is
+  evidently in front) is not limited per peer at all and nothing is tracked for it (rate limited
+  warning, and one at start); only the per-code cooldown protects the codes. The cost: on a deployment
+  that really is direct, a caller that adds its own `X-Forwarded-For` header is not limited per peer
+  either. The production stack does not set the count for `enrollment` in the files of this repository,
+  so until the owner wires it (two commented lines, DEPLOY.md) production has the cooldown only.
+  **Arithmetic** (6-digit codes: 900 000 values, a code lives 10 minutes, an attacker who knows only
+  the id; distinct guesses, no re-sends):
+
+  | | compared guesses per mint | probability a mint is guessed |
+  |---|---|---|
+  | VEZHA-165 (lock until re-mint) | 5 | 5 / 900 000 = **5.6e-6** |
+  | cooldown 60 s (this ticket) | 5 x ceil(600 / 60) = 50 | 50 / 900 000 = **5.6e-5** (10x) |
+  | cooldown 60 s, ONE address, limit 20 per 10 min | 20 (4 bursts of 5; refused guesses count too, so no more), at most 40 when its window straddles | 20 / 900 000 = **2.2e-5** (at most 4.4e-5) |
+  | k addresses | min(50, 20 k) | 3 addresses reach the 50 of the cooldown alone |
+
+  The cooldown trades a permanent lock for roughly ten times the chance per mint (the owner may raise
+  it: 300 s gives 5 x 2 = 10 guesses per mint, 1.1e-5, twice today's). Denial: one address can keep a code locked for at most four
+  cooldowns (4 x 60 s = 240 s, 40 % of its life) per window and is then stopped for the rest of the
+  window, so the code is open for the other 60 % and an Admin can also re-mint; three addresses can still
+  keep a code locked for its whole life. That and the 6-digit space are the structural problem
+  (longer codes, binding the code to the agent: VEZHA-179, VEZHA-233); this ticket does not claim
+  them. Tests (`enrolment_lockout_tests.rs`, plus the changed callers in `enrolment_otp_tests.rs` and
+  `grpc_modes/enrolment_retry_tests.rs`; `Enrollment::start` in `fake_agent.rs` keeps the VEZHA-165
+  behaviour for the older tests, a day's cooldown and no peer limit): plain, the defaults and the
+  environment (names, ranges, errors), the peer table (limit, window, no extension while stopped, cap,
+  sweep, 0 = off), the peer key (TCP peer, proxy count 0 and 1 and 2, forged left entries, IPv6 /64,
+  IPv4-mapped, header with count 0 = no key and one warning per ten minutes), and source pins (the
+  peer is asked before the code check and counted after it outside the retry; one `UPDATE`, no read;
+  the mint clears the timestamp); DB, the statement with injected timestamps for both kinds (5 wrong
+  lock, the right code refused at +6, +30, +64 s and accepted at +65 s, count starts at 1; 50 compared
+  guesses per ten minutes; hammering does not extend; a NULL-timestamp lock is expired; a mint clears
+  both columns; an expired code is never given), forty connections at the instant a lock ends (exactly
+  five given, counts 1 to 5), the schema script, and through the real Enrollment server: the ticket's
+  steps (the lock ends by itself, same answer during it), a flooding peer stopped at its 21st request
+  with the code, its count and its timestamp untouched while another peer enrols at once, a peer limit
+  below the code's own (3: the flood leaves two attempts, the right code enrols with no waiting), the
+  peer behind the proxy (not the proxy's address; rotating the left entry or taking a new address in
+  one /64 gives no fresh allowance), and count 0 behind a proxy (nothing tracked, cooldown holds).
+  Planted failures (each makes at least one test fail; recorded in the ticket report): the cooldown
+  never expires, a throttled peer's guesses still burn the code, the peer key is the proxy's address, the
+  counter is read and written in two statements, the peer table is unbounded.
 - **Time.** No test sleeps to decide a result. The 504 and the watchdog jump the
   tokio clock (`tokio::time::pause` / `advance`, the dev-dependency feature
   `test-util`; the clock is resumed at once so real database I/O is not starved);

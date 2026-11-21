@@ -61,6 +61,9 @@ mod datetime_tests;
 mod db_fault_harness;
 #[cfg(test)]
 mod docker_input_tests;
+mod enrolment_guard;
+#[cfg(test)]
+mod enrolment_lockout_tests;
 #[cfg(test)]
 mod enrolment_otp_tests;
 #[cfg(test)]
@@ -1617,17 +1620,52 @@ async fn run_db_migrator_mode() -> Result<()> {
 
 async fn run_enrollment_mode() -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
-    let state = build_grpc_runtime_state().await?;
+    // VEZHA-230: the lock-out protection of the enrolment codes, from the environment; a value
+    // that is not a number in range stops the start, before the database is touched.
+    let guard = enrolment_guard_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
+    let state = build_grpc_runtime_state(Some(guard)).await?;
     grpc_modes::run_enrollment_server(bind_addr, state, shutdown_signal()).await
+}
+
+/// The enrolment lock-out protection (`ENROLMENT_LOCK_COOLDOWN_SECONDS`,
+/// `ENROLMENT_PEER_FAILURE_LIMIT`, `ENROLMENT_PEER_FAILURE_WINDOW_SECONDS`, and the
+/// `TRUSTED_PROXY_COUNT` that decides who a peer is) and what it says about it at start.
+fn enrolment_guard_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<grpc_modes::EnrolmentGuard>, String> {
+    let limits = grpc_modes::EnrolmentLimits::from_lookup(lookup)?;
+    let trusted_proxy_count =
+        client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())?;
+    info!(
+        lock_cooldown_seconds = limits.lock_cooldown_seconds,
+        peer_failure_limit = limits.peer_failure_limit,
+        peer_window_seconds = limits.peer_window_seconds,
+        trusted_proxy_count,
+        "enrolment code lock-out protection"
+    );
+    if trusted_proxy_count == 0 && limits.peer_failure_limit != 0 {
+        warn!(
+            "TRUSTED_PROXY_COUNT is 0 (unset) on the enrollment service: behind a reverse proxy the \
+             callers cannot be told apart, so the per-peer limit on wrong enrolment codes is skipped \
+             for every request that carries X-Forwarded-For and only the per-code cooldown protects \
+             the codes. Set TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md)"
+        );
+    }
+    Ok(Arc::new(grpc_modes::EnrolmentGuard::new(
+        limits,
+        trusted_proxy_count,
+    )))
 }
 
 async fn run_ingress_mode() -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
-    let state = build_grpc_runtime_state().await?;
+    let state = build_grpc_runtime_state(None).await?;
     grpc_modes::run_ingress_server(bind_addr, state, shutdown_signal()).await
 }
 
-async fn build_grpc_runtime_state() -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
+async fn build_grpc_runtime_state(
+    enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
+) -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
     let business_conn = required_business_connection_string()?;
     apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
     let pool = PgPool::new(&business_conn, "business").await?;
@@ -1635,13 +1673,12 @@ async fn build_grpc_runtime_state() -> Result<Arc<grpc_modes::GrpcRuntimeState>>
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
     let nats_client = connect_nats().await;
-    Ok(Arc::new(grpc_modes::GrpcRuntimeState::new(
-        pool,
-        agent_hub,
-        geoip_reader,
-        redis_conn,
-        nats_client,
-    )))
+    let mut state =
+        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
+    if let Some(guard) = enrolment_guard {
+        state = state.with_enrolment_guard(guard);
+    }
+    Ok(Arc::new(state))
 }
 
 async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::AgentHub>) {
@@ -2453,6 +2490,11 @@ CREATE TABLE IF NOT EXISTS cluster_join_otps (
 -- VEZHA-165: guesses taken by the stored code (grpc_modes::ENROLMENT_OTP_MAX_ATTEMPTS). The
 -- mint upsert resets it to 0 together with the code. Same shape as otps.attempts (VEZHA-102).
 ALTER TABLE cluster_join_otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+-- VEZHA-230: when the last guess was counted. A code whose attempts are used up stays locked until
+-- ENROLMENT_LOCK_COOLDOWN_SECONDS after it (then the count starts again). Nullable, no default: NULL
+-- = no guess counted yet, or the code was re-minted (the mint upsert clears it); a used-up row that
+-- has NULL (locked by an older build) counts as expired.
+ALTER TABLE cluster_join_otps ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ NULL;
 
 CREATE TABLE IF NOT EXISTS server_reconnect_otps (
     server_id UUID PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
@@ -2461,6 +2503,8 @@ CREATE TABLE IF NOT EXISTS server_reconnect_otps (
 );
 -- VEZHA-165: as cluster_join_otps.attempts.
 ALTER TABLE server_reconnect_otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+-- VEZHA-230: as cluster_join_otps.last_attempt_at.
+ALTER TABLE server_reconnect_otps ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ NULL;
 
 CREATE TABLE IF NOT EXISTS alert_rules (
     id UUID PRIMARY KEY,
@@ -6216,7 +6260,7 @@ async fn generate_join_otp(
         client
             .execute(
                 "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
                 &[&cluster_id, &otp, &expires_at],
             )
             .await
@@ -6334,7 +6378,7 @@ async fn generate_reconnect_otp(
         client
             .execute(
                 "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
                 &[&server_id, &otp, &expires_at],
             )
             .await

@@ -16,6 +16,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::datetime::{self, Day, Timestamp};
+pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
 use crate::proto::v1 as grpc;
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
@@ -2180,6 +2181,9 @@ pub struct GrpcRuntimeState {
     /// across concurrent enrollers without taking a global lock on
     /// the steady-state path.
     ca: Arc<tokio::sync::OnceCell<Arc<crate::ca::CaMaterial>>>,
+    /// The lock-out protection of the enrolment codes (VEZHA-230): the cooldown of a locked
+    /// code and the per-peer failure limit. The defaults until `with_enrolment_guard`.
+    enrolment_guard: Arc<EnrolmentGuard>,
 }
 
 #[derive(Clone)]
@@ -2204,7 +2208,15 @@ impl GrpcRuntimeState {
             redis_conn,
             nats_client,
             ca: Arc::new(tokio::sync::OnceCell::new()),
+            enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
         }
+    }
+
+    /// This runtime with the given enrolment lock-out protection (`MODE=enrollment` builds it
+    /// from the environment; the tests from literals).
+    pub(crate) fn with_enrolment_guard(mut self, guard: Arc<EnrolmentGuard>) -> Self {
+        self.enrolment_guard = guard;
+        self
     }
 
     /// Get (or initialise on first call) the cached internal CA.
@@ -2329,11 +2341,32 @@ struct EnrollmentGrpcService {
 }
 
 impl EnrollmentGrpcService {
+    /// The failure-limit key of the caller of `request` (VEZHA-230): its TCP peer and the
+    /// metadata it sent decide, through `TRUSTED_PROXY_COUNT` (`client_ip.rs`); `None` when the
+    /// callers cannot be told apart and the per-peer limit must not apply.
+    fn peer_key<T>(&self, request: &Request<T>) -> Option<String> {
+        let guard = &self.state.enrolment_guard;
+        let headers = request.metadata().clone().into_headers();
+        guard.peer_key(&headers, request.remote_addr(), guard.now().1)
+    }
+
+    /// `peer` is the failure-limit key of the caller (`EnrolmentGuard::peer_key`), `None` when it
+    /// cannot be told apart.
     async fn do_join_with_otp(
         &self,
         payload: &grpc::JoinWithOtpRequest,
+        peer: Option<&str>,
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
         let cluster_id = parse_uuid(&payload.cluster_id, "cluster_id")?;
+        // A peer that has used up its failures is refused here, BEFORE any code is touched
+        // (VEZHA-230): its guesses take no attempt from the stored code, so a flood from one
+        // address cannot lock the code of a cluster whose id it knows. The answer is the one of
+        // every other refusal.
+        let guard = &self.state.enrolment_guard;
+        let (now, now_instant) = guard.now();
+        if guard.peer_throttled(peer, now_instant) {
+            return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
+        }
         // The code check is the ONLY step that is run again after a closed connection (VEZHA-231):
         // it is one statement that takes the attempt, so a statement that never ran took none.
         // Nothing after it is retried, whatever the error was: the attempt is counted once the
@@ -2341,12 +2374,15 @@ impl EnrollmentGrpcService {
         // it validated the same code again and made a SECOND server).
         let this = self;
         let otp = payload.otp.as_str();
+        let cooldown = guard.limits().lock_cooldown_seconds;
         let valid = retry_once_if_closed(&self.state.business_db, "join_with_otp", || async move {
             let db = this.state.db().await?;
-            validate_join_otp(&db, cluster_id, otp).await
+            validate_join_otp(&db, cluster_id, otp, now, cooldown).await
         })
         .await?;
         if !valid {
+            // counted once per request (the retry above is inside the check, not around this)
+            guard.record_peer_failure(peer, now_instant);
             return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
         }
 
@@ -2375,21 +2411,30 @@ impl EnrollmentGrpcService {
     async fn do_reconnect_with_otp(
         &self,
         payload: &grpc::ReconnectWithOtpRequest,
+        peer: Option<&str>,
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
         let server_id = parse_uuid(&payload.server_id, "server_id")?;
+        // As in `do_join_with_otp`: a throttled peer is refused before any code is touched.
+        let guard = &self.state.enrolment_guard;
+        let (now, now_instant) = guard.now();
+        if guard.peer_throttled(peer, now_instant) {
+            return Err(Status::not_found("[0x000C0003] Invalid or expired OTP"));
+        }
         // As in `do_join_with_otp`: only the code check is run again after a closed connection.
         let this = self;
         let otp = payload.reconnect_otp.as_str();
+        let cooldown = guard.limits().lock_cooldown_seconds;
         let valid = retry_once_if_closed(
             &self.state.business_db,
             "reconnect_with_otp",
             || async move {
                 let db = this.state.db().await?;
-                validate_reconnect_otp(&db, server_id, otp).await
+                validate_reconnect_otp(&db, server_id, otp, now, cooldown).await
             },
         )
         .await?;
         if !valid {
+            guard.record_peer_failure(peer, now_instant);
             return Err(Status::not_found("[0x000C0003] Invalid or expired OTP"));
         }
 
@@ -2413,16 +2458,18 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
         // The one retry after a closed connection is inside `do_join_with_otp`, around the code
         // check only (VEZHA-231); a whole-request retry made a second server.
+        let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_join_with_otp(&payload).await
+        self.do_join_with_otp(&payload, peer.as_deref()).await
     }
 
     async fn reconnect_with_otp(
         &self,
         request: Request<grpc::ReconnectWithOtpRequest>,
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
+        let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_reconnect_with_otp(&payload).await
+        self.do_reconnect_with_otp(&payload, peer.as_deref()).await
     }
 
     async fn mint_cert(
@@ -3630,10 +3677,12 @@ fn rejected_welcome(message: &str) -> grpc::Welcome {
 /// emailed channel code of VEZHA-102 (`EMAIL_VERIFY_MAX_ATTEMPTS`). Once a stored code has
 /// been compared this many times it is locked: every later attempt is refused, the right code
 /// included, until the mint routes (`generate_join_otp` / `generate_reconnect_otp`) store a
-/// NEW code, which resets the count. A product parameter, still to be confirmed by the
-/// owner: raising it makes the 6-digit code easier to walk (each stored code gives a guesser
-/// this many chances in 900 000), lowering it makes a mistyped code, or an agent that
-/// retries after a network error, costlier.
+/// NEW code, which resets the count, or `ENROLMENT_LOCK_COOLDOWN_SECONDS` (default 60) have
+/// passed since the guess that used it up (VEZHA-230: the lock expires by itself, so knowing
+/// an id is no longer enough to keep a code locked for good). A product parameter, still to
+/// be confirmed by the owner: raising it makes the 6-digit code easier to walk (each stored
+/// code gives a guesser this many chances in 900 000 per cooldown), lowering it makes a
+/// mistyped code, or an agent that retries after a network error, costlier.
 pub(crate) const ENROLMENT_OTP_MAX_ATTEMPTS: i32 = 5;
 
 /// The two enrolment code kinds. Each lives in its own legacy table, keyed by the thing it
@@ -3651,16 +3700,33 @@ impl EnrolmentOtp {
     /// connections or replicas (a read followed by a write would let every parallel guess
     /// see the old count). An expired code, a locked code and a missing row all return no
     /// row, and nothing is ever inserted here.
+    ///
+    /// The lock expires by itself (VEZHA-230): `last_attempt_at` is the time of the last
+    /// counted guess, a code with `attempts >= N` is locked until `$4` seconds after it, and the
+    /// first guess after that starts the count again (`attempts` becomes 1, the SET reads the
+    /// row as it was before the statement). A refused guess changes nothing, so it cannot renew
+    /// a lock. A used-up row with no `last_attempt_at` (locked by a build older than this
+    /// column) is treated as expired: the cost of the upgrade is one early unlock. Parameters:
+    /// `$1` subject, `$2` now (the application's clock, as for `expires_at`), `$3` the limit,
+    /// `$4` the cooldown in seconds.
     fn take_attempt_sql(self) -> &'static str {
         match self {
             EnrolmentOtp::Join => {
-                "UPDATE cluster_join_otps SET attempts = attempts + 1 \
-                 WHERE cluster_id = $1 AND expires_at > $2 AND attempts < $3 \
+                "UPDATE cluster_join_otps \
+                 SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END, \
+                     last_attempt_at = $2 \
+                 WHERE cluster_id = $1 AND expires_at > $2 \
+                   AND (attempts < $3 OR last_attempt_at IS NULL \
+                        OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2) \
                  RETURNING otp, attempts"
             }
             EnrolmentOtp::Reconnect => {
-                "UPDATE server_reconnect_otps SET attempts = attempts + 1 \
-                 WHERE server_id = $1 AND expires_at > $2 AND attempts < $3 \
+                "UPDATE server_reconnect_otps \
+                 SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END, \
+                     last_attempt_at = $2 \
+                 WHERE server_id = $1 AND expires_at > $2 \
+                   AND (attempts < $3 OR last_attempt_at IS NULL \
+                        OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2) \
                  RETURNING otp, attempts"
             }
         }
@@ -3682,17 +3748,24 @@ pub(crate) enum EnrolmentAttempt {
 /// a server id for a reconnect code). Every attempt, right or wrong, takes one; an attempt
 /// that is refused takes none. Whether the code is used up is decided here, in the
 /// statement, before any comparison, so a lock-out is answered the same way for the right
-/// code and for a wrong one.
+/// code and for a wrong one. `now` is the application's clock (the caller reads it once per
+/// request; tests pass their own), `cooldown_seconds` how long a used-up code stays locked.
 pub(crate) async fn take_enrolment_otp_attempt(
     client: &Client,
     kind: EnrolmentOtp,
     subject: Uuid,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<EnrolmentAttempt, Status> {
-    let now = datetime::now();
     let row = client
         .query_opt(
             kind.take_attempt_sql(),
-            &[&subject, &now, &ENROLMENT_OTP_MAX_ATTEMPTS],
+            &[
+                &subject,
+                &now,
+                &ENROLMENT_OTP_MAX_ATTEMPTS,
+                &cooldown_seconds,
+            ],
         )
         .await
         .map_err(db_status)?;
@@ -3709,9 +3782,11 @@ async fn validate_enrolment_otp(
     kind: EnrolmentOtp,
     subject: Uuid,
     otp: &str,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<bool, Status> {
     let EnrolmentAttempt::Compare(saved_otp, attempts) =
-        take_enrolment_otp_attempt(client, kind, subject).await?
+        take_enrolment_otp_attempt(client, kind, subject, now, cooldown_seconds).await?
     else {
         return Ok(false);
     };
@@ -3724,7 +3799,8 @@ async fn validate_enrolment_otp(
             kind = ?kind,
             subject = %subject,
             attempts,
-            "enrolment code used up by wrong guesses; it is locked until a new code is made"
+            cooldown_seconds,
+            "enrolment code used up by wrong guesses; it is locked until the cooldown ends or a new code is made"
         );
     }
     Ok(right)
@@ -3734,16 +3810,36 @@ pub(crate) async fn validate_join_otp(
     client: &Client,
     cluster_id: Uuid,
     otp: &str,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<bool, Status> {
-    validate_enrolment_otp(client, EnrolmentOtp::Join, cluster_id, otp).await
+    validate_enrolment_otp(
+        client,
+        EnrolmentOtp::Join,
+        cluster_id,
+        otp,
+        now,
+        cooldown_seconds,
+    )
+    .await
 }
 
 pub(crate) async fn validate_reconnect_otp(
     client: &Client,
     server_id: Uuid,
     otp: &str,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<bool, Status> {
-    validate_enrolment_otp(client, EnrolmentOtp::Reconnect, server_id, otp).await
+    validate_enrolment_otp(
+        client,
+        EnrolmentOtp::Reconnect,
+        server_id,
+        otp,
+        now,
+        cooldown_seconds,
+    )
+    .await
 }
 
 async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String, Uuid), Status> {
