@@ -607,6 +607,8 @@
     "title": "Directory Integrity",
     "licenseRequired": "Total license required",
     "licenseHint": "Directory integrity checking is available on the Total plan.",
+    "roleRequired": "Manager role required",
+    "roleHint": "Watches, snapshots and diffs of this server can be read by a Manager, Admin or Owner of the cluster. Ask one of them to change your role.",
     "addWatch": "Add watch",
     "editWatch": "Edit watch",
     "noWatch": "No watched directory",

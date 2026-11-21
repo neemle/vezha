@@ -9,6 +9,14 @@
         <p>{{ 'integrity.licenseHint' | translate }}</p>
       </nz-card>
     </div>
+  } @else if (roleError()) {
+    <div class="error-card" data-testid="integrity-role-required">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>{{ 'integrity.roleRequired' | translate }}</h2>
+        <p>{{ 'integrity.roleHint' | translate }}</p>
+      </nz-card>
+    </div>
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {

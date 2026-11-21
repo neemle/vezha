@@ -711,6 +711,51 @@ an agent that is really connected to the hub.
   `container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_nothing` (local stream) and
   `container_logs_refuse_a_manager_or_viewer_before_anything_is_published_to_an_agent_on_another_node`
   (NATS relay); the in-memory path is `server_role_gate_tests`.
+- **Integrity and forensic READ routes (VEZHA-216).** The seven read routes (forensic report status
+  and chunk: agent commands 21 and 22; watch list and get: 34 and 24; snapshot list: 28; diff status
+  and chunk: 30 and 31) need the Manager role or higher (`verify_server_forensics_read_access`, through
+  `verify_server_role`, 403 `0x000B000D`, text "Manager, Admin or Owner role required to read integrity
+  watches, snapshots, diffs and forensic reports on a server"; `0x000B000B` is the write gate and its
+  text says "change integrity watches or run forensic scans", so the read gate has its own code, which
+  was unused repo-wide). Order as for the writes (VEZHA-104): sign-in, membership (an outsider still gets
+  `0x00030022`, an unknown server a 404), role, THEN the Total licence (`0x000D0032`), then the id; a
+  refused caller sends nothing to the agent, over the local gRPC stream or the NATS relay. Platform admin
+  and Owner (and an owner-equivalent grant holder) pass as everywhere. **Manager, not Admin** (decision,
+  evidence in the agent): no reply carries file contents or credentials. Commands 21 / 22 return the
+  web access-log analysis (`ips[]`: client IP, request counts, status mix, first / last seen; `reports[]`:
+  method and URL path per IP with the query string stripped; the access-log file paths), command 31 the
+  diff of two snapshots (`added` / `changed` / `deleted` with path, size and SHA-256 hash), commands 34 / 24
+  the watch configuration (watched directory, include / exclude globs, counts, sizes), 28 snapshot metadata
+  (timestamp, file count, size), 21 / 30 only progress. That is sensitive (client IPs and URLs, a map of
+  the host's files) but of the kind a Manager already produces: the Manager can create watches and
+  start and delete scans and diffs (VEZHA-104), so a read gate above Manager would let it start a report
+  it cannot read. Container logs, which commonly carry credentials, stay Admin (VEZHA-141). Snapshots:
+  the Viewer row of the seven `matrix_get_*` matrices of suite 4 (`forensic_report`, `forensic_chunk`,
+  `integrity_watches`, `integrity_watch`, `integrity_snapshots`, `integrity_diff`, `integrity_diff_chunk`)
+  now reads `403 0x000B000D ... agent commands relayed: 0`; no other snapshot changed, and the route
+  inventory and swagger are unchanged (same routes and handlers, no integrity route in the swagger).
+  Dedicated tests (suite 5): `integrity_read_routes_reach_the_agent_for_a_manager_an_admin_the_owner_and_a_platform_admin`
+  (command and parameters per route), `integrity_read_routes_are_relayed_for_a_manager_to_an_agent_on_another_node`,
+  `integrity_read_routes_refuse_a_viewer_and_send_the_agent_nothing` (gRPC fake agent: the denied callers, the
+  text, a malformed id, the licence order, another cluster, an unknown server) and
+  `integrity_read_routes_refuse_a_viewer_before_anything_is_published_to_an_agent_on_another_node` (NATS);
+  the in-memory path and the ladder (a table over Owner, Admin, Manager, Viewer, unknown roles, platform
+  admin, grant holder) are in `server_role_gate_tests`, with
+  `the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text`. QA added (suite 5, DB):
+  `integrity_read_routes_follow_a_role_change_on_the_next_request` (promote, demote, unknown role, removal:
+  the role is read per request, nothing sent for a refused call),
+  `integrity_read_routes_give_a_role_in_another_cluster_no_weight` (a Manager of cluster-b, the cluster named in
+  the path), `integrity_read_routes_refuse_every_credential_that_is_no_manager_identity` (garbage, expired,
+  static, Basic, no token: 401; a Viewer's `auth_token` cookie: the role refusal) and
+  `integrity_read_routes_give_a_viewer_the_same_answer_whatever_the_ids_and_the_query_say`; and, plain, in
+  `server_role_gate_tests`, `every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first`
+  (a source sweep of main.rs: every handler that sends an agent command is classified by command number and
+  calls its gate, after `require_user`, before the send; a new command number or a second way to put a command
+  on the wire fails it). A query string the extractor cannot parse (`offset=abc`) is a 400 for every caller
+  before any gate runs; it carries no data. The frontend: the integrity page asks for the watch list on open
+  for every member of a Total-licence server, so a Viewer gets this 403 on load; it shows "Manager role
+  required" (`integrity.component.spec.ts`) and reads the error body `{ error, code }` through
+  `getApiErrorMessage`. The rest of the UI gating belongs to VEZHA-211 / 217.
 - **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
   (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
   logs route are checked AFTER the role and membership check of each route and before anything goes
