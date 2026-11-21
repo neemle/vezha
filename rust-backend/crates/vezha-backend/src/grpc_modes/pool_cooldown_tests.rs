@@ -1005,3 +1005,211 @@ async fn callers_forcing_a_reconnect_together_make_one_attempt_when_the_database
         "and the pool hands it out as before"
     );
 }
+
+// ---------------------------------------------------------------------------
+// VEZHA-251 TL: a connection that is up and whose every statement stalls
+// ---------------------------------------------------------------------------
+//
+// The pool's connect bounds do nothing once a connection exists: a database or a network that
+// drops packets leaves the socket open, `is_closed()` stays false, and an enrolment call that
+// asks it a question waited for as long as its caller did (10-40 s were seen). The database part
+// of the three unauthenticated enrolment calls is bounded (`GrpcRuntimeState::within_db_bound`,
+// `ENROLMENT_DB_CALL_TIMEOUT`), and the connection that did not answer is not handed out again.
+// A server-side `statement_timeout` was not used for it: see the constant.
+
+/// The bound of the database part of an enrolment call, in these tests (production: 15 s).
+const CALL_BOUND: StdDuration = StdDuration::from_millis(400);
+
+/// An enrolment service over `pool` whose database part is bounded by `CALL_BOUND`.
+fn service_with_call_bound(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
+    EnrollmentGrpcService {
+        state: Arc::new(
+            GrpcRuntimeState::new(pool, app.state.agent_hub.clone(), None, None, None)
+                .with_db_call_limit(CALL_BOUND),
+        ),
+    }
+}
+
+/// THE QA FINDING: the connection is up, startup was answered, every statement is swallowed.
+/// `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (the owner gate and the server lookup, which
+/// is where the stall meets the third one) all end with the fixed text within the bound plus
+/// slack instead of waiting for ever; the connection they waited on is condemned, so the next
+/// caller gets a new one (one attempt at the database) instead of queueing behind the stalled
+/// one. Each call is also bounded from the outside, so that a regression fails instead of hanging.
+#[tokio::test]
+async fn enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_replace_the_connection()
+ {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    let app = TestApp::in_memory().await;
+    let service = service_with_call_bound(&app, pool.clone());
+    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
+    let attempts = fake.accepted();
+    let generation = pool.generation();
+
+    let outside = STANDARD;
+    let answers = concurrently(3, |i| {
+        let service = service.clone();
+        let token = token.clone();
+        async move {
+            let call = async {
+                use grpc::enrollment_server::Enrollment as _;
+                match i {
+                    0 => service
+                        .join_with_otp(Request::new(join_request()))
+                        .await
+                        .map(|_| ()),
+                    1 => service
+                        .reconnect_with_otp(Request::new(grpc::ReconnectWithOtpRequest {
+                            server_id: Uuid::new_v4().to_string(),
+                            reconnect_otp: "123456".to_string(),
+                        }))
+                        .await
+                        .map(|_| ()),
+                    _ => service
+                        .mint_cert(Request::new(grpc::MintCertRequest {
+                            bootstrap_token: token,
+                        }))
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            tokio::time::timeout(outside, call)
+                .await
+                .unwrap_or_else(|_| Err(Status::deadline_exceeded("still waiting: no bound")))
+        }
+    })
+    .await;
+
+    assert_eq!(answers.len(), 3);
+    for (took, answer) in &answers {
+        let status = answer.as_ref().expect_err("the statements never answer");
+        assert_fixed(status, "an enrolment call on a stalled connection");
+        assert!(
+            *took >= CALL_BOUND && *took < CALL_BOUND + SLACK,
+            "it ends at the call bound ({CALL_BOUND:?}), not before and not later: {took:?}"
+        );
+    }
+    assert!(
+        fake.swallowed() >= 3,
+        "premise: the statements really reached the dead end ({})",
+        fake.swallowed()
+    );
+    assert_eq!(
+        fake.accepted(),
+        attempts,
+        "the calls themselves made no new connection (nothing was closed)"
+    );
+    // the connection that did not answer is not handed out again: the next caller replaces it
+    let fresh = pool.get().await.expect("a new connection is made");
+    assert_eq!(fake.accepted(), attempts + 1, "one new connection");
+    assert_eq!(pool.generation(), generation + 1);
+    drop(fresh);
+}
+
+/// A call that has not asked the database for anything yet when its time runs out condemns
+/// nothing (a connection it never used is not its to blame), and a connection that was replaced
+/// during the call is not condemned for the call that began on the old one.
+#[tokio::test]
+async fn a_call_out_of_time_condemns_only_the_connection_it_used() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    let app = TestApp::in_memory().await;
+    let service = service_with_call_bound(&app, pool.clone());
+    let generation = pool.generation();
+
+    // a step that never touches the pool
+    let idle = service
+        .state
+        .within_db_bound(async {
+            tokio::time::sleep(STANDARD).await;
+            Ok(())
+        })
+        .await;
+    assert_fixed(&idle.expect_err("out of time"), "a step that never asked");
+    assert!(
+        pool.get().await.is_ok() && pool.generation() == generation,
+        "the connection it never used stays in place"
+    );
+
+    // a step that used a connection and then saw it replaced
+    let answer = service
+        .state
+        .within_db_bound(async {
+            let _held = service.state.db().await?;
+            pool.force_reconnect().await;
+            tokio::time::sleep(STANDARD).await;
+            Ok(())
+        })
+        .await;
+    assert_fixed(&answer.expect_err("out of time"), "a replaced connection");
+    let current = pool.generation();
+    assert_eq!(
+        current,
+        generation + 1,
+        "the forced reconnect, nothing else"
+    );
+    assert!(
+        pool.get().await.is_ok() && pool.generation() == current,
+        "the connection that replaced the one it used is not condemned for it"
+    );
+}
+
+/// A step that finishes in time is answered as before and costs nothing (the bound is invisible
+/// on a healthy database).
+#[tokio::test]
+async fn a_step_inside_the_call_bound_is_answered_as_before() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    let app = TestApp::in_memory().await;
+    let service = service_with_call_bound(&app, pool.clone());
+    let generation = pool.generation();
+    let answer = service
+        .state
+        .within_db_bound(async {
+            let _db = service.state.db().await?;
+            Ok(7)
+        })
+        .await;
+    assert_eq!(answer.unwrap(), 7);
+    let refused = service
+        .state
+        .within_db_bound(async { Err::<(), _>(Status::not_found("kept as it was")) })
+        .await
+        .expect_err("the step's own error");
+    assert_eq!(
+        refused.code(),
+        Code::NotFound,
+        "the step's error is not replaced"
+    );
+    assert_eq!(pool.generation(), generation);
+}
+
+/// The production value and the entry points are where the ticket put them (a source check:
+/// nothing in a test run would notice a changed constant or a call that was left out).
+#[test]
+fn the_production_call_bound_is_fifteen_seconds_and_bounds_the_three_enrolment_calls() {
+    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    assert_eq!(grpc.matches("const ENROLMENT_DB_CALL_TIMEOUT").count(), 2);
+    assert_eq!(
+        grpc.matches(
+            "#[cfg(not(test))]\nconst ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(15);\n"
+        )
+        .count(),
+        1,
+        "a production build bounds the database part of an enrolment call to 15 s"
+    );
+    assert_eq!(
+        grpc.matches(".within_db_bound(").count(),
+        5,
+        "join, reconnect, the owner gate and server lookup of mint, the CA, the identity secret"
+    );
+    assert_eq!(
+        grpc.matches("db_call_limit: ENROLMENT_DB_CALL_TIMEOUT")
+            .count(),
+        1
+    );
+}

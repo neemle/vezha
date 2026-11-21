@@ -2416,6 +2416,26 @@ production values are pinned by source checks. The tests are in `grpc_modes/pool
 (the dev's cases and the QA's: class isolation, queued waiters, cancellation, many waiters) and
 `pool_backoff_tests.rs`; none needs a database.
 
+Two limits of this design are known and accepted (VEZHA-251 TL):
+
+* A database that needs longer than `UNAUTHENTICATED_CONNECT_TIMEOUT` (2 s) per connect, combined
+  with a pool connection that is closed, keeps the unauthenticated paths (agent hello, join,
+  reconnect, mint) unavailable until any standard caller reconnects the pool: their own attempts
+  stop at 2 s and are held against their class for `RECONNECT_BACKOFF`, while a standard caller
+  (the 60 s watchdog tick, any HTTP request, `alert_eval`) waits the whole 10 s, succeeds, and
+  replaces the connection for everybody.
+* The connect bounds say nothing once a connection exists. The database part of the three
+  unauthenticated enrolment calls is therefore bounded as a whole
+  (`GrpcRuntimeState::within_db_bound`, `ENROLMENT_DB_CALL_TIMEOUT`, 15 s; the hello admission has
+  its own deadline): a connection that is up, answered its startup and swallows every statement
+  ends such a call with the fixed `Internal` text and is not handed out again (`mark_stalled`).
+  A server-side `SET statement_timeout` was NOT used: the pool connection is the one shared by every
+  HTTP handler, audit export and report, so a number for them is a product decision, and a server
+  that has stopped answering never enforces it. The authenticated HTTP paths still have no
+  statement bound of their own (the session tick has one, VEZHA-218): left to the owner (a statement bound for the shared
+  connection, with the longest legitimate statement measured first).
+  The tests are the last four of `pool_cooldown_tests.rs`, over `FaultyPostgres::never_answering_a_query`.
+
 ### Outbound stubs (VEZHA-47)
 
 Nothing may leave the test process. Each outbound dependency reachable from the

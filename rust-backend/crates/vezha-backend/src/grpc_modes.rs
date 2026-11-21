@@ -2658,7 +2658,31 @@ pub struct GrpcRuntimeState {
     /// The hello deadline and the per-peer stream limits of the agent ingress (VEZHA-170). The
     /// defaults until `with_ingress_guard`.
     ingress_guard: Arc<IngressGuard>,
+    /// How long the database part of an unauthenticated enrolment call may take in all
+    /// (`ENROLMENT_DB_CALL_TIMEOUT`, VEZHA-251).
+    db_call_limit: StdDuration,
 }
+
+/// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
+/// QA): a connection that is up and was answered at startup but whose every statement stalls (a
+/// database or network that drops packets: the socket stays open, `is_closed()` stays false)
+/// used to hold such a call for as long as the caller waited (10-40 s and more were seen), the
+/// pool's connect bounds being of no help once a connection exists. Every statement of these
+/// calls is one keyed statement answered in milliseconds (the CA's first seeding is the
+/// longest); 15 s is far above that (the agent has no bound of its own on these calls). A server-side
+/// `SET statement_timeout` was NOT used: the connection is the one shared request connection of
+/// the whole backend (audit exports, reports and aggregates run on it, and a bound for those is
+/// not this ticket's to choose), and a server that has stopped answering never enforces it. When
+/// the bound runs out the call ends with the same fixed `Internal` text as any other database
+/// failure, and the connection it was waiting on is not handed out again (`PgPool::mark_stalled`),
+/// so the next call reconnects. The owner may change it here (one place).
+#[cfg(not(test))]
+const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+/// No shorter than the connect bound in a test process (CPU load of the database tier); the
+/// bound is tested with its own value (`GrpcRuntimeState::with_db_call_limit`) and the production
+/// value is pinned by a source check.
+#[cfg(test)]
+const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
 #[derive(Clone)]
 struct BootstrapSession {
@@ -2684,6 +2708,49 @@ impl GrpcRuntimeState {
             ca: Arc::new(tokio::sync::OnceCell::new()),
             enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
             ingress_guard: Arc::new(IngressGuard::new(IngressLimits::default(), 0)),
+            db_call_limit: ENROLMENT_DB_CALL_TIMEOUT,
+        }
+    }
+
+    /// TEST-ONLY: this runtime with a bound of its own for the database part of an
+    /// unauthenticated enrolment call (VEZHA-251).
+    #[cfg(test)]
+    pub(crate) fn with_db_call_limit(mut self, limit: StdDuration) -> Self {
+        self.db_call_limit = limit;
+        self
+    }
+
+    /// Runs the database part of an unauthenticated enrolment call (`step`) for at most
+    /// `ENROLMENT_DB_CALL_TIMEOUT` (VEZHA-251 QA). Out of time, the call ends with the fixed
+    /// `Internal` text of every database failure, the step's future is dropped (every statement
+    /// of these calls is one atomic statement, none leaves a transaction open on the shared
+    /// connection) and the connection the step last used is not handed out again
+    /// (`PgPool::mark_stalled`; nothing is condemned when the step never got one, and a
+    /// connection that has been replaced since is not blamed). One `ERROR` per stalled
+    /// connection, not one per call.
+    async fn within_db_bound<T>(
+        &self,
+        step: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bounded = crate::TICK_CONNECTION.scope(asked.clone(), step);
+        match tokio::time::timeout(self.db_call_limit, bounded).await {
+            Ok(answer) => answer,
+            Err(_elapsed) => {
+                let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+                if asked != 0 && self.business_db.mark_stalled(asked) {
+                    error!(
+                        bound = ?self.db_call_limit,
+                        "grpc: the database did not answer an enrolment statement within its bound; the connection is replaced"
+                    );
+                } else {
+                    debug!(
+                        bound = ?self.db_call_limit,
+                        "grpc: enrolment database step out of time (connection already condemned or none handed out)"
+                    );
+                }
+                Err(Status::internal("[0x000C0001] database unavailable"))
+            }
         }
     }
 
@@ -2984,7 +3051,9 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // check only (VEZHA-231); a whole-request retry made a second server.
         let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_join_with_otp(&payload, peer.as_deref()).await
+        self.state
+            .within_db_bound(self.do_join_with_otp(&payload, peer.as_deref()))
+            .await
     }
 
     async fn reconnect_with_otp(
@@ -2993,7 +3062,9 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
         let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_reconnect_with_otp(&payload, peer.as_deref()).await
+        self.state
+            .within_db_bound(self.do_reconnect_with_otp(&payload, peer.as_deref()))
+            .await
     }
 
     async fn mint_cert(
@@ -3015,24 +3086,27 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // outlive an admin-side delete). Holding the DB guard across
         // the CA path is fine — `ensure_ca_credentials` uses its own
         // connection.
-        {
-            let db = self.state.db().await?;
-            // the owner gate (VEZHA-163): a token issued while the owner was in good standing
-            // (it lives 30 minutes) mints nothing once the owner is out. The caller is told what
-            // it is told for any token that cannot be used (the token is spent either way), never
-            // the owner's state; a failing lookup fails closed.
-            if !server_owner_may_run_agents(&db, server_id).await? {
-                return Err(Status::unauthenticated(
-                    "[0x000C0004] Invalid bootstrap token",
-                ));
-            }
-            ensure_server_exists(&db, server_id).await?;
-        }
+        // (each database step of this call is bounded, `within_db_bound`: VEZHA-251 QA)
+        self.state
+            .within_db_bound(async {
+                let db = self.state.db().await?;
+                // the owner gate (VEZHA-163): a token issued while the owner was in good standing
+                // (it lives 30 minutes) mints nothing once the owner is out. The caller is told
+                // what it is told for any token that cannot be used (the token is spent either
+                // way), never the owner's state; a failing lookup fails closed.
+                if !server_owner_may_run_agents(&db, server_id).await? {
+                    return Err(Status::unauthenticated(
+                        "[0x000C0004] Invalid bootstrap token",
+                    ));
+                }
+                ensure_server_exists(&db, server_id).await
+            })
+            .await?;
 
         // TASK-039-A — sign with the internal CA stored in DB,
         // replacing the previous DEV constants. `ca()` is cached
         // process-wide; first call seeds the row.
-        let ca = self.state.ca().await?;
+        let ca = self.state.within_db_bound(self.state.ca()).await?;
         let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
             error!(%server_id, ?e, "agent cert mint failed");
             Status::internal("[0x000C0011] cert minting failed")
@@ -3047,18 +3121,21 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             rand::rng().fill_bytes(&mut buf);
             buf
         };
-        {
-            let db = self.state.db().await?;
-            db.execute(
-                "UPDATE servers SET identity_secret = $2 WHERE id = $1",
-                &[&server_id, &(&identity_secret[..])],
-            )
-            .await
-            .map_err(|err| {
-                error!(%server_id, ?err, "persist identity secret");
-                Status::internal("[0x000C0012] persist identity secret")
-            })?;
-        }
+        self.state
+            .within_db_bound(async {
+                let db = self.state.db().await?;
+                db.execute(
+                    "UPDATE servers SET identity_secret = $2 WHERE id = $1",
+                    &[&server_id, &(&identity_secret[..])],
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| {
+                    error!(%server_id, ?err, "persist identity secret");
+                    Status::internal("[0x000C0012] persist identity secret")
+                })
+            })
+            .await?;
         let identity_secret_hex = identity_secret
             .iter()
             .map(|b| format!("{b:02x}"))
