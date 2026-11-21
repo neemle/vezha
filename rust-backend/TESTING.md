@@ -2655,6 +2655,60 @@ server with several rules or dimensions can raise more incidents, and so more ma
 Telegram messages, than before; the 8-in-flight bound limits the load on the relays, not the
 number of messages a recipient receives.
 
+### Who an incident is sent to (VEZHA-132)
+
+What the evaluator (`alert_eval.rs`: `fire_incident`, `fire_group_incident`, the resolved notice of
+`resolve_stale_incidents`, all through `send_notification_requests`) does with a rule's
+`channels_json` and `target_user_id`. What the routes store, read before writing this: the rule
+routes store `channelsJson` as free text with NO validation (the swagger says only `string`), and
+the frontend rule form writes `JSON.stringify(channelIds)`, a JSON array of NOTIFICATION CHANNEL IDS
+(uuid strings) picked from the CREATOR's own channels (`GET /api/notifications/channels` lists only
+the caller's); it omits the field when nothing is picked. `targetUserId` is the cluster member the
+rule is FOR (offered to cluster Admins at creation; validation of it is VEZHA-108, not done here).
+A group (`alert_rule_groups`) has a `channels_json` of the same shape and no target.
+`notification_channels` holds `id`, `user_id` (the owner), `type`, `config_json` (the address) and
+`verified`.
+
+Before this change both functions sent to every verified channel of `rule.user_id` (the creator)
+and ignored both fields: the evaluator did not even load `target_user_id`. Now:
+
+1. The RECIPIENT is `target_user_id` when the rule has one, else the creator. A group has no target
+   and notifies its creator. The resolved notice follows the rule the same way.
+2. The SELECTION is read from `channels_json`:
+   * absent, empty or blank text, JSON `null` and `[]` are NO selection: every verified channel of
+     the recipient (unchanged).
+   * a JSON array of strings with at least one uuid is a selection: each distinct uuid names one
+     channel, and entries that are not strings or not uuids are ignored and counted
+     (`invalid_entries`).
+   * anything that cannot be a list of channel ids is an UNUSABLE selection (malformed JSON, a JSON
+     value that is not an array, an array with a non-string element, a non-empty array that holds no
+     uuid at all, such as the `["email"]` / `["telegram"]` type names older fixtures wrote): it is
+     treated as NO selection, counted (`invalid_selection`) and logged. The alternative, skipping,
+     would silence the alert of a rule whose value could never have named a channel; falling back
+     still delivers only to the recipient's own verified channels, so nobody else is reached.
+3. A listed channel is USED only when it exists, belongs to the recipient and is verified. Otherwise
+   it is skipped and counted: `unknown` (no such channel, the owner deleted it), `foreign` (it
+   belongs to someone else than the recipient: NEVER used, whatever the list says, so a rule cannot
+   make the platform write to a stranger's address by naming the channel's id), `unverified`.
+   A channel is never replaced by another one of the recipient's: a list that matches nothing
+   notifies nobody.
+4. Consequence to know: a rule created by member A for member B whose list names A's channels
+   (which is all the form can offer, it lists the creator's own channels) matches nothing of B's:
+   those are `foreign` for the recipient B, so the rule notifies nobody until the list is cleared or
+   names B's channels. This is the safety rule, not an oversight.
+5. A dispatch that ends with no channel to use (the recipient has none verified, or the selection
+   matched nothing) is NOT an error: it is a warning line `no usable notification channel` and a
+   count, the incident is already stored and still raised.
+6. Counting is a log line naming the rule or group id, the recipient's user id and the counts, and
+   the process-wide counters of `alert_eval::DISPATCH_SKIPS`; no address, no chat id, no channel
+   configuration is ever in a log line or fetched for a channel the recipient does not own (the
+   query returns `config_json` for the recipient's rows only).
+7. A request published to `vezha.notification.request` carries `user_id` = the recipient (it was
+   the creator).
+
+The pure resolution is `parse_channel_selection` and `resolve_recipient_channels` (unit-tested with
+no database); the database tier tests fire real incidents and read what reached the NATS stub.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

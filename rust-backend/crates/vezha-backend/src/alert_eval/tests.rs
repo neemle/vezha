@@ -54,6 +54,7 @@ fn rule_with(comparator: &str, warn: Option<i32>, crit: Option<i32>) -> AlertRul
         crit_threshold: crit.unwrap_or(0),
         cooldown_seconds: 300,
         channels_json: None,
+        target_user_id: None,
         group_id: None,
     }
 }
@@ -1168,6 +1169,7 @@ impl World {
             crit_threshold: crit.unwrap_or(0),
             cooldown_seconds: cooldown,
             channels_json: None,
+            target_user_id: None,
             group_id,
         };
         self.biz
@@ -2147,6 +2149,9 @@ async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_t
 async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_none() {
     let log = capture_warnings();
     let w = world().await;
+    // a rule with no channel to notify is a warning of its own since VEZHA-132; the owner has
+    // channels here so that the only line about the rule is the filter's
+    w.channels().await;
     let mut filtered = w
         .rule("disk.used_pct", "Above", Some(80), None, 300, None)
         .await;
@@ -3269,6 +3274,9 @@ fn a_rule_fixed_after_it_was_logged_selects_again_and_a_later_break_is_not_logge
 async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until_fixed() {
     let log = capture_warnings();
     let w = world().await;
+    // see the first test of the filter logs: the owner has channels, so that the only lines
+    // about a rule are the filter's (VEZHA-132 warns about an incident with no channel)
+    w.channels().await;
     let group = Uuid::new_v4();
     w.biz
         .execute(
@@ -3364,6 +3372,8 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
     );
 }
 
+// VEZHA-132 developer tests
+mod dev132;
 // VEZHA-110 independent QA
 mod qa110;
 mod qa110_real_run;

@@ -49,7 +49,7 @@ pub struct MetricPoint {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)] // cluster_id/channels_json reserved for group-join + delivery
+#[allow(dead_code)] // cluster_id reserved for group-join
 struct AlertRule {
     id: Uuid,
     user_id: Uuid,
@@ -62,12 +62,14 @@ struct AlertRule {
     crit_enabled: bool,
     crit_threshold: i32,
     cooldown_seconds: i32,
+    /// The channel selection of the rule, read by [`parse_channel_selection`] (VEZHA-132).
     channels_json: Option<String>,
+    /// The member the rule is for; the recipient of its notifications (VEZHA-132).
+    target_user_id: Option<Uuid>,
     group_id: Option<Uuid>,
 }
 
 #[derive(Clone)]
-#[allow(dead_code)] // id/channels_json loaded eagerly, used only inside group-cooldown logic
 struct AlertRuleGroup {
     id: Uuid,
     user_id: Uuid,
@@ -544,7 +546,7 @@ async fn load_rules(
                     dimension_filter_json, comparator, \
                     warn_enabled, warn_threshold, \
                     crit_enabled, crit_threshold, \
-                    cooldown_seconds, channels_json, \
+                    cooldown_seconds, channels_json, target_user_id, \
                     group_id \
              FROM alert_rules WHERE cluster_id = $1",
             &[&cluster_id],
@@ -566,6 +568,7 @@ async fn load_rules(
             crit_threshold: r.get("crit_threshold"),
             cooldown_seconds: r.try_get("cooldown_seconds").unwrap_or(300),
             channels_json: r.try_get("channels_json").ok().flatten(),
+            target_user_id: r.try_get("target_user_id").ok().flatten(),
             group_id: r.try_get("group_id").ok().flatten(),
         })
         .collect())
@@ -933,7 +936,7 @@ async fn fire_incident(
         .map(|r| r.get::<_, String>("display_name"))
         .unwrap_or_else(|| server_id.to_string());
 
-    // Request notifications for all user's verified channels
+    // Request notifications for the rule's recipient and channel selection (VEZHA-132)
     let incident_url = format!(
         "https://app.vezha.io/clusters/{}/incidents/{}",
         cluster_id, incident_id
@@ -941,7 +944,7 @@ async fn fire_incident(
     send_notification_requests(
         db,
         nats,
-        rule.user_id,
+        &NotifyTo::rule(rule),
         &format!("Alert: {} {} threshold", rule.metric_key, severity_str),
         &format!(
             "Server {}: {} avg={:.2}, threshold={}\nIncident ID: {}\n\nView incident: {}",
@@ -1144,7 +1147,7 @@ async fn fire_group_incident(
     send_notification_requests(
         db,
         nats,
-        group.user_id,
+        &NotifyTo::group(group),
         &format!("Alert Group: {}", group.name),
         &format!(
             "Server {}: all conditions in '{}' met ({})\nIncident ID: {}\n\nView incident: {}",
@@ -1255,7 +1258,7 @@ async fn resolve_stale_incidents(
         if let Some(rule_id) = rule_id {
             if let Ok(Some(rule_row)) = db
                 .query_opt(
-                    "SELECT user_id, metric_key \
+                    "SELECT user_id, metric_key, channels_json, target_user_id \
                      FROM alert_rules WHERE id = $1",
                     &[&rule_id],
                 )
@@ -1263,6 +1266,11 @@ async fn resolve_stale_incidents(
             {
                 let user_id: Uuid = rule_row.get("user_id");
                 let metric_key: String = rule_row.get("metric_key");
+                // The resolved notice goes where the alert went (VEZHA-132).
+                let channels_json: Option<String> =
+                    rule_row.try_get("channels_json").ok().flatten();
+                let target_user_id: Option<Uuid> =
+                    rule_row.try_get("target_user_id").ok().flatten();
                 let server_display = db
                     .query_opt(
                         "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
@@ -1282,7 +1290,13 @@ async fn resolve_stale_incidents(
                 send_notification_requests(
                     db,
                     nats,
-                    user_id,
+                    &NotifyTo {
+                        source: rule_id,
+                        what: "rule",
+                        creator: user_id,
+                        target: target_user_id,
+                        channels_json: channels_json.as_deref(),
+                    },
                     &format!("Resolved: {}", metric_key),
                     &format!(
                         "Server {}: {} returned to normal range\nIncident ID: {}\n\nView incident: {}",
@@ -1295,33 +1309,285 @@ async fn resolve_stale_incidents(
     }
 }
 
+/// Who a rule's or group's notifications are for (VEZHA-132): the creator, the member the rule
+/// targets and the channel selection, with the id of the rule or group for the log lines.
+struct NotifyTo<'a> {
+    source: Uuid,
+    /// "rule" or "group", for the log lines.
+    what: &'static str,
+    creator: Uuid,
+    target: Option<Uuid>,
+    channels_json: Option<&'a str>,
+}
+
+impl<'a> NotifyTo<'a> {
+    fn rule(rule: &'a AlertRule) -> Self {
+        NotifyTo {
+            source: rule.id,
+            what: "rule",
+            creator: rule.user_id,
+            target: rule.target_user_id,
+            channels_json: rule.channels_json.as_deref(),
+        }
+    }
+
+    /// A group has no target: it notifies its creator, through its own selection.
+    fn group(group: &'a AlertRuleGroup) -> Self {
+        NotifyTo {
+            source: group.id,
+            what: "group",
+            creator: group.user_id,
+            target: None,
+            channels_json: group.channels_json.as_deref(),
+        }
+    }
+
+    /// The target when the rule has one, else the creator.
+    fn recipient(&self) -> Uuid {
+        self.target.unwrap_or(self.creator)
+    }
+}
+
+/// What a `channels_json` asks for (VEZHA-132; the rules are in `TESTING.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChannelSelection {
+    /// No selection: every verified channel of the recipient.
+    All,
+    /// Distinct channel ids in the order listed, and how many entries were ignored (not a uuid,
+    /// or past [`MAX_LISTED_CHANNELS`]).
+    Listed {
+        ids: Vec<Uuid>,
+        invalid_entries: usize,
+    },
+    /// Cannot be a list of channel ids (malformed, not an array, a non-string element, no uuid at
+    /// all). Acts as [`ChannelSelection::All`], counted and logged: it still reaches only the
+    /// recipient's own verified channels.
+    Unusable,
+}
+
+/// The most channel ids of one selection that are looked up; the rest count as ignored entries.
+/// A user holds a handful of channels, so this is a cap on a hostile value, not a policy.
+const MAX_LISTED_CHANNELS: usize = 256;
+
+fn parse_channel_selection(raw: Option<&str>) -> ChannelSelection {
+    let Some(raw) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return ChannelSelection::All;
+    };
+    let list = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Null) => return ChannelSelection::All,
+        Ok(serde_json::Value::Array(list)) => list,
+        _ => return ChannelSelection::Unusable,
+    };
+    if list.is_empty() {
+        return ChannelSelection::All;
+    }
+    let mut ids: Vec<Uuid> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut invalid_entries = 0;
+    for entry in &list {
+        let Some(text) = entry.as_str() else {
+            return ChannelSelection::Unusable;
+        };
+        match Uuid::parse_str(text.trim()) {
+            Ok(id) if seen.contains(&id) => {}
+            Ok(id) if ids.len() < MAX_LISTED_CHANNELS => {
+                seen.insert(id);
+                ids.push(id);
+            }
+            _ => invalid_entries += 1,
+        }
+    }
+    if ids.is_empty() {
+        ChannelSelection::Unusable
+    } else {
+        ChannelSelection::Listed {
+            ids,
+            invalid_entries,
+        }
+    }
+}
+
+/// A notification channel as the dispatcher reads it. `config_json` (the address) is only ever
+/// read for the recipient's own rows.
+#[derive(Debug, Clone)]
+struct ChannelRow {
+    id: Uuid,
+    owner: Uuid,
+    verified: bool,
+    kind: String,
+    config_json: Option<String>,
+}
+
+/// What a dispatch did not use, and why (no addresses, only counts).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DispatchSkips {
+    /// Listed ids of no channel.
+    unknown: usize,
+    /// Listed ids of a channel that belongs to someone else than the recipient.
+    foreign: usize,
+    /// Listed ids of an unverified channel of the recipient.
+    unverified: usize,
+    /// Entries of the list that were not channel ids.
+    invalid_entries: usize,
+    /// The whole value could not be a list of channel ids.
+    invalid_selection: bool,
+}
+
+/// Process-wide totals of what the dispatcher skipped, for the log line and the tests.
+pub(crate) struct DispatchCounters {
+    pub(crate) unknown: std::sync::atomic::AtomicU64,
+    pub(crate) foreign: std::sync::atomic::AtomicU64,
+    pub(crate) unverified: std::sync::atomic::AtomicU64,
+    pub(crate) invalid_entries: std::sync::atomic::AtomicU64,
+    pub(crate) invalid_selection: std::sync::atomic::AtomicU64,
+    /// Dispatches that ended with no channel to use.
+    pub(crate) no_channel: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) static DISPATCH_SKIPS: DispatchCounters = DispatchCounters {
+    unknown: std::sync::atomic::AtomicU64::new(0),
+    foreign: std::sync::atomic::AtomicU64::new(0),
+    unverified: std::sync::atomic::AtomicU64::new(0),
+    invalid_entries: std::sync::atomic::AtomicU64::new(0),
+    invalid_selection: std::sync::atomic::AtomicU64::new(0),
+    no_channel: std::sync::atomic::AtomicU64::new(0),
+};
+
+impl DispatchCounters {
+    fn add(&self, skips: &DispatchSkips, no_channel: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.unknown.fetch_add(skips.unknown as u64, Relaxed);
+        self.foreign.fetch_add(skips.foreign as u64, Relaxed);
+        self.unverified.fetch_add(skips.unverified as u64, Relaxed);
+        self.invalid_entries
+            .fetch_add(skips.invalid_entries as u64, Relaxed);
+        self.invalid_selection
+            .fetch_add(u64::from(skips.invalid_selection), Relaxed);
+        self.no_channel.fetch_add(u64::from(no_channel), Relaxed);
+    }
+
+    fn total(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.unknown.load(Relaxed)
+            + self.foreign.load(Relaxed)
+            + self.unverified.load(Relaxed)
+            + self.invalid_entries.load(Relaxed)
+            + self.invalid_selection.load(Relaxed)
+            + self.no_channel.load(Relaxed)
+    }
+}
+
+/// The channels a dispatch may use, and what it skipped (pure; VEZHA-132).
+///
+/// `rows` holds the recipient's channels and the rows of the listed ids, whoever owns them.
+/// A channel is used only when the recipient owns it and it is verified: an id listed for a
+/// channel of someone else is `foreign` and never used, whatever the selection says. A selection
+/// never falls back to other channels of the recipient: a list that matches nothing uses
+/// nothing (only `All`, and `Unusable`, which is not a selection, give the full set).
+fn resolve_recipient_channels<'a>(
+    recipient: Uuid,
+    selection: &ChannelSelection,
+    rows: &'a [ChannelRow],
+) -> (Vec<&'a ChannelRow>, DispatchSkips) {
+    let mut skips = DispatchSkips::default();
+    let used = match selection {
+        ChannelSelection::All | ChannelSelection::Unusable => {
+            skips.invalid_selection = matches!(selection, ChannelSelection::Unusable);
+            rows.iter()
+                .filter(|row| row.owner == recipient && row.verified)
+                .collect()
+        }
+        ChannelSelection::Listed {
+            ids,
+            invalid_entries,
+        } => {
+            skips.invalid_entries = *invalid_entries;
+            let mut used = Vec::new();
+            for id in ids {
+                match rows.iter().find(|row| row.id == *id) {
+                    None => skips.unknown += 1,
+                    Some(row) if row.owner != recipient => skips.foreign += 1,
+                    Some(row) if !row.verified => skips.unverified += 1,
+                    Some(row) => used.push(row),
+                }
+            }
+            used
+        }
+    };
+    (used, skips)
+}
+
 async fn send_notification_requests(
     db: &PgClient,
     nats: &async_nats::Client,
-    user_id: Uuid,
+    to: &NotifyTo<'_>,
     subject: &str,
     body: &str,
 ) {
-    let channels = db
+    let recipient = to.recipient();
+    let selection = parse_channel_selection(to.channels_json);
+    let listed: Vec<Uuid> = match &selection {
+        ChannelSelection::Listed { ids, .. } => ids.clone(),
+        _ => Vec::new(),
+    };
+    // The recipient's channels and the rows of the listed ids; the address is read for the
+    // recipient's own rows only, so a stranger's configuration never leaves the database.
+    let rows = db
         .query(
-            "SELECT id, type, config_json FROM notification_channels \
-             WHERE user_id = $1 AND verified = true",
-            &[&user_id],
+            "SELECT id, user_id, type, verified, \
+                    CASE WHEN user_id = $1 THEN config_json END AS config_json \
+             FROM notification_channels WHERE user_id = $1 OR id = ANY($2)",
+            &[&recipient, &listed],
         )
         .await;
 
-    let channels = match channels {
+    let rows = match rows {
         Ok(rows) => rows,
-        Err(_) => return,
+        Err(e) => {
+            warn!(%e, source = %to.source, "failed to read the notification channels");
+            return;
+        }
     };
+    let rows: Vec<ChannelRow> = rows
+        .iter()
+        .map(|row| ChannelRow {
+            id: row.get("id"),
+            owner: row.get("user_id"),
+            verified: row.try_get("verified").unwrap_or(false),
+            kind: row.get("type"),
+            config_json: row.try_get("config_json").ok().flatten(),
+        })
+        .collect();
 
-    for row in &channels {
-        let ch_type: String = row.get("type");
-        let config_json: String = row.get("config_json");
+    let (channels, skips) = resolve_recipient_channels(recipient, &selection, &rows);
+    let channels: Vec<(&ChannelRow, &str)> = channels
+        .into_iter()
+        .filter_map(|row| row.config_json.as_deref().map(|config| (row, config)))
+        .collect();
+    let no_channel = channels.is_empty();
+    if no_channel || skips != DispatchSkips::default() {
+        DISPATCH_SKIPS.add(&skips, no_channel);
+        // Counts and ids of users and of the rule or group; never an address or a chat id.
+        warn!(
+            source = %to.source, kind = to.what, recipient = %recipient,
+            used = channels.len(),
+            unknown = skips.unknown, foreign = skips.foreign, unverified = skips.unverified,
+            invalid_entries = skips.invalid_entries,
+            invalid_selection = skips.invalid_selection,
+            skipped_total = DISPATCH_SKIPS.total(),
+            "{}",
+            if no_channel {
+                "no usable notification channel for the incident"
+            } else {
+                "some notification channels were skipped or the channel selection was unusable"
+            }
+        );
+    }
 
+    for (row, config_json) in channels {
         let request = serde_json::json!({
-            "user_id": user_id,
-            "channel_type": ch_type,
+            "user_id": recipient,
+            "channel_type": row.kind,
             "config_json": config_json,
             "subject": subject,
             "body": body,
