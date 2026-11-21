@@ -931,17 +931,18 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   acknowledges it, and lets the evaluator resolve it.
 - **Incident visibility (VEZHA-123).** The incident list and the three by-id reads (the incident,
   its events, its metric samples) apply ONE predicate (`src/incident_visibility.rs`: a Viewer sees
-  the global incidents, a Manager the global ones and those of the servers they are targeted on,
-  an Admin, the Owner and a platform admin everything). An incident the list hides from a caller
+  the global incidents, a Manager the global ones and those of the rules that target them
+  (VEZHA-122, the next entry), an Admin, the Owner and a platform admin everything). An incident the list hides from a caller
   answers a by-id read like an unknown id: 404, the route's own code (`0x00040005`, `0x0004000B`,
   `0x00040012`), the same bytes, after the 401 / 403 of the access checks. The Viewer rows of
   `matrix_get_incident`, `matrix_get_incident_events` and `matrix_get_incident_metrics` and the
   case `get_incident_as_viewer_of_a_non_global_incident_is_not_found` pin that (they pinned the
   bypass before); dedicated database tests in the suite file compare the list with the three
   reads for every role (`every_incident_the_list_returns_is_readable_by_id_and_every_hidden_one_is_not`)
-  and the hidden answer with the unknown-id answer byte for byte. The Manager's filter joins on
-  the cluster, not on the server (VEZHA-122, not changed here): the by-id reads inherit that
-  behaviour with the list. QA added: the list is compared page by page (sizes 1..100, page 0, one
+  and the hidden answer with the unknown-id answer byte for byte. The Manager's filter used to
+  join on the cluster, not on the incident's rule (one rule targeting the Manager showed them
+  every non-global incident of the cluster); VEZHA-122 replaced it, in that one place, by the
+  rule of the next entry, so the list and the by-id reads changed together. QA added: the list is compared page by page (sizes 1..100, page 0, one
   past the end, the default window) with the three queries it replaced, kept verbatim in the suite
   file, for every role over the fixture plus edge incidents (no server, a dangling server, a server
   of another cluster, global ones, a deleted rule, a rule group, another cluster's global one) with
@@ -956,6 +957,36 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   single query (a timing difference); the 403 an outsider gets for an incident of a cluster it
   cannot access, against the 404 of an unknown id, is the access check that runs first, a larger
   existence signal than the timing one (owner decision).
+- **What a Manager sees of the incidents of a cluster (VEZHA-122).** The data model decides it.
+  An alert rule (`alert_rules`) belongs to ONE cluster, has an optional `target_user_id` (the
+  member the rule is for; the frontend rule form has one "for" member selector) and an optional
+  `group_id`, and has NO server filter: it is evaluated on the telemetry of EVERY server of its
+  cluster (`dimension_filter_json` narrows by metric label, not by server). An incident
+  (`incidents`) has NO `rule_id` column: the evaluator stores the rule that opened it as
+  `metadata_json.rule_id` (a rule incident, `fire_incident`) or the AND-group as
+  `metadata_json.group_id` (a group incident, `fire_group_incident`; it has no single rule), plus
+  the `server_id` it fired for. So a rule reaches a server only through the incidents it opened,
+  and the join is on the incident's rule, never on the cluster. The rule: **a Manager sees the
+  global incidents of the cluster and the non-global ones that a rule of THIS cluster whose
+  `target_user_id` is the Manager opened**, that is (a) `metadata_json.rule_id` is the id of such
+  a rule, or (b) `metadata_json.group_id` is the `group_id` of such a rule (a group incident is
+  shown to a Manager that a member rule of the group targets: the group itself has no target, but
+  the member rule the Manager is for is one of the conditions that fired it). The incident's
+  `server_id` is not consulted (the rule covers every server of its cluster, and an incident
+  stays the rule's when its server is gone). Everything else is hidden from a Manager unless it
+  is global: no `metadata_json`, metadata that is not JSON or not an object, neither key, or a
+  key that is not the id of a rule of this cluster that targets the Manager (a deleted rule; a
+  deleted group, since deleting a group detaches its rules; a rule of another cluster; a rule
+  that targets someone else or nobody; a rule the Manager only CREATED) is a dangling reference
+  and hides the incident. The decision follows the rule as it is NOW: re-targeting or deleting a
+  rule hides its incidents from the Manager at once, and targeting a Manager shows them the
+  incidents the rule already opened. Metadata text is tested with `pg_input_is_valid` before it
+  is cast, so one malformed row hides itself and cannot fail the list (PostgreSQL 16 or later;
+  the pinned image is 18). The predicate is `IncidentVisibility::ManagerScope` in
+  `src/incident_visibility.rs`, the only place; Viewer, Admin, Owner and platform admin are
+  unchanged. Owner notes, not changed here: a Manager can still acknowledge any non-global
+  incident of the cluster by id (VEZHA-124); a Manager targeted by one rule sees that rule's
+  incidents on every server of the cluster, which is the rule's own reach.
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
