@@ -229,7 +229,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "list_users_as_platform_admin / list_clusters_as_platform_admin / list_servers_as_platform_admin / list_customers_as_platform_admin",
-        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has lastSeenAt and the active licence null (GET servers shows the licence); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-93)",
+        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has the active licence null (GET servers shows the licence; its lastSeenAt was always null too, and is mapped since VEZHA-173: the snapshots still show null because the fixture's servers were never heard, `the_admin_server_summary_carries_last_seen_at_when_the_server_has_one` proves the mapping); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-93)",
     ),
     (
         "list_customers_invalid_dates_are_ignored / list_customers_unknown_sort_field_falls_back_to_creation_time / list_customers_page_size_is_clamped_to_200",
@@ -3511,4 +3511,38 @@ async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token()
             token.is_some()
         );
     }
+}
+
+/// VEZHA-93: the server row of the admin cluster list carries the server's `last_seen_at` (it was
+/// hard-coded `null`). Plain tier: the mapping alone; the value is written by the agent stream
+/// since VEZHA-173, so a connected agent's server shows when it was last heard.
+#[test]
+fn the_admin_server_summary_carries_last_seen_at_when_the_server_has_one() {
+    let at = crate::datetime::from_unix(1_700_000_000, 0).expect("a valid instant");
+    let server = |last_seen_at| crate::Server {
+        id: Uuid::nil(),
+        cluster_id: Uuid::nil(),
+        name: "web-01".to_string(),
+        hostname: None,
+        os: None,
+        pinned_ip: None,
+        platform_paused: false,
+        ingest_mode: "Active".to_string(),
+        alias: None,
+        ip_stick_mode: true,
+        created_at: at,
+        agent_version: None,
+        arch: None,
+        last_ip: None,
+        last_seen_at,
+        has_gui: None,
+    };
+    let seen = crate::admin_server_summary_to_response(&server(Some(at)));
+    assert_eq!(
+        seen.last_seen_at.as_deref(),
+        Some("2023-11-14T22:13:20+00:00"),
+        "a server that was heard shows when"
+    );
+    let never = crate::admin_server_summary_to_response(&server(None));
+    assert_eq!(never.last_seen_at, None, "a server never heard stays null");
 }
