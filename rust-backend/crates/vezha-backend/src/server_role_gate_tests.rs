@@ -532,7 +532,7 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
     let full = include_str!("main.rs").replace("\r\n", "\n");
     let source = &full[..full
         .rfind("\n#[cfg(test)]\nmod tests {")
-        .expect("the tests module of main.rs")];
+        .expect("the tests module of main.rs (this scan reads main.rs only: when the handlers move to other files, point it at those files)")];
     // (gate, command numbers): the seven reads of VEZHA-216, the eight writes of VEZHA-104, the
     // container logs (VEZHA-141) and the image prune (VEZHA-137)
     let classes: [(&str, &[i32]); 4] = [
@@ -611,7 +611,7 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
         vec![
             15, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
         ],
-        "the command numbers the handlers send"
+        "the command numbers the handlers send (a handler that moved out of main.rs or a new command: classify it above and add its gate)"
     );
     variable_senders.sort();
     variable_senders.dedup();
