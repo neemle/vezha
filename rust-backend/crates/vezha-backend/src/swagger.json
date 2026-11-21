@@ -1124,6 +1124,39 @@
         }
       }
     },
+    "/api/notifications/channels/{channel_id}/send-otp": {
+      "post": {
+        "summary": "Email a verification code for an unverified Email channel",
+        "description": "Stores a fresh 6-digit code (valid 10 minutes, 5 verification attempts) and mails it to the channel's address. A new code resets the attempt count, so it clears a 429 0x00060018 from verify-otp. It does NOT clear a 429 0x0006001B (24 h lock): a locked channel is refused here with the same 429. A resend within 2 minutes of the previous code is refused with 400 0x0006000F. Every error body is {\"error\": text, \"code\": \"0x000600NN\"}.",
+        "tags": ["Notifications"],
+        "parameters": [{"$ref": "#/components/parameters/channelId"}],
+        "responses": {
+          "200": {"description": "Verification code sent", "content": {"application/json": {"schema": {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}}}}}},
+          "400": {"description": "0x0006000D channel is not an Email channel; 0x0006000E channel already verified; 0x0006000F a code was sent less than 2 minutes ago, retry later; 0x00060010 no email address in the channel config; 0x00FF0006 invalid channel id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "0x0006000C channel belongs to another user", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "0x0006000B channel not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "0x0006001B verification is locked for this channel for 24 h after 25 failed attempts (a new code does not clear it); 0x00060019 too many codes requested for this address (3 an hour, 10 a day); 0x0006001C too many codes requested for this user in a day", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "500": {"description": "0x00060009 SMTP not configured; 0x0006000A database not available; 0x00FF0002 database error; 0x00FF0008..0x00FF000C the mail could not be built or sent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/notifications/channels/{channel_id}/verify-otp": {
+      "post": {
+        "summary": "Verify an Email channel with the emailed code",
+        "description": "Every attempt, right or wrong, takes one of the code's 5 attempts. Once they are used up the answer is 429 0x00060018 whatever the code, and only a new code (send-otp) clears it. After 25 failed attempts in all the channel is locked for 24 h (429 0x0006001B, for the right code too); a new code does not clear that. A wrong, expired or missing code is the same 400 0x00060014. Every error body is {\"error\": text, \"code\": \"0x000600NN\"}.",
+        "tags": ["Notifications"],
+        "parameters": [{"$ref": "#/components/parameters/channelId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["otp"], "properties": {"otp": {"type": "string"}}}}}},
+        "responses": {
+          "200": {"description": "Channel verified", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NotificationChannelResponse"}}}},
+          "400": {"description": "0x00060014 invalid or expired verification code; 0x00FF0006 invalid channel id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "0x00060013 channel belongs to another user", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "0x00060012 channel not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "0x00060018 the code's 5 attempts are used up, request a new code (send-otp); 0x0006001B verification is locked for this channel for 24 h after 25 failed attempts, a new code does not clear it", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "500": {"description": "0x00060011 database not available; 0x00FF0002 database error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
     "/api/notifications/telegram/link": {
       "post": {
         "summary": "Generate Telegram bot linking token",
