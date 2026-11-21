@@ -616,7 +616,13 @@ fn the_otp_minimum_role_is_admin_on_the_ladder_and_unknown_roles_are_refused() {
     }
     assert!(!caller_may_mint_otp(None), "no role at all");
     assert!(!caller_may_mint_otp(Some(u8::MAX)));
-    let denied = otp_role_denied(0x0003002A, "generate a server join OTP");
+    let denied = otp_role_denied(
+        &caller(Uuid::new_v4(), false),
+        GateResource::Cluster(Uuid::new_v4()),
+        Some(cluster_role_rank("Viewer")),
+        0x0003002A,
+        "generate a server join OTP",
+    );
     assert_eq!(
         (denied.status, denied.code, denied.message.as_str()),
         (
