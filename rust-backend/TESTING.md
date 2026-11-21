@@ -666,6 +666,19 @@ How the runner behaves (details in the `characterization.rs` header):
   admin token or is unreachable). TimescaleDB-dependent routes (disk usage,
   clear-metrics, vacuum-metrics) are recorded against the plain-Postgres
   stand-in and listed in `UNCOVERED_BEHAVIOURS` (needs the extension, VEZHA-31).
+  `POST servers/{id}/clear-metrics` (VEZHA-90) answers like the sibling server routes: a
+  malformed id is `400 invalid uuid` (0x00FF0006) and an unknown server `404 server not
+  found` (0x0008003E; 0x0008003F without a database), both after the admin check and before
+  any DELETE; a successful clear is a 204 and writes one `ServerMetricsClear` audit row
+  (actor, caller address, the server, no metrics data; best-effort like every audit row).
+  The snapshot `clear_metrics_invalid_uuid` replaced `clear_metrics_accepts_any_text_as_a_server_id`;
+  the database tests `clear_metrics_*` and `clearing_an_existing_server_*` prove "no DELETE"
+  with a sentinel row and a statement trigger that raises on any DELETE of `metric_samples`.
+  The QA tests add: every spelling the UUID parser takes (simple, upper-case, braced, urn) clears
+  and audits the canonical id; the row is read back through `GET /api/clusters/{id}/audit` by the
+  cluster owner although the platform admin is no member of that cluster; and without a business
+  database a server of the in-memory store is cleared (204, no audit row) and only it. Orphaned
+  samples of a deleted server can no longer be cleared through this route (404).
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give

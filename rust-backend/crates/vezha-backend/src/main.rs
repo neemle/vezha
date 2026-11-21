@@ -11693,23 +11693,63 @@ async fn admin_clear_server_metrics(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
+    // VEZHA-90: the id is a UUID and names a server that exists before any metrics are
+    // touched: the answers are those of the sibling `servers/{id}/...` routes (400
+    // `invalid uuid`, 404 `server not found`). It used to be free text, always a 204.
+    let server_id = parse_uuid(&server_id)?;
 
     let met_pool = state
         .metrics_db
         .as_ref()
         .ok_or_else(|| ApiError::internal(0x00080028, "metrics DB not available"))?;
+
+    // The server's cluster is the scope of the audit row below.
+    let cluster_id = if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &_pool_guard;
+        let row = client
+            .query_opt(
+                "SELECT cluster_id FROM servers WHERE id = $1",
+                &[&server_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up server", e))?
+            .ok_or_else(|| ApiError::not_found(0x0008003E, "server not found"))?;
+        row.get::<_, Uuid>("cluster_id")
+    } else {
+        let store = state.store.read().await;
+        store
+            .servers
+            .get(&server_id)
+            .map(|s| s.cluster_id)
+            .ok_or_else(|| ApiError::not_found(0x0008003F, "server not found"))?
+    };
+
     let met_client = met_pool.get().await?;
 
     let deleted = met_client
         .execute(
             "DELETE FROM metric_samples WHERE server_id = $1",
-            &[&server_id],
+            &[&server_id.to_string()],
         )
         .await
         .map_err(|e| db_error("failed to delete server metrics", e))?;
 
     info!(%server_id, deleted, "cleared server metrics");
+
+    // VEZHA-90: one audit row for the clear (who, from where, which server; never the
+    // metrics, not even their count). Best-effort like every audit row of this API.
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "ServerMetricsClear",
+        serde_json::json!({}),
+    )
+    .await;
 
     // VACUUM in background (can take time, don't block the response)
     let pool_clone = met_pool.clone();
