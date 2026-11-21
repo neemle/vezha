@@ -325,8 +325,15 @@ async fn db_a_run_over_its_bound_is_cancelled_and_counted_as_a_timeout() {
     );
     rig.clock.advance(limits.min_interval);
     assert_eq!(rig.call().await.status, StatusCode::ACCEPTED);
-    rig.until("the next run to complete", |c| c.completed == 1)
-        .await;
+    // The second run carries the same 1 s bound as the first, so on a loaded machine the real
+    // `VACUUM FULL` may itself outlast it (seen when the tier ran beside a compile): what is proven
+    // here is that the gate admitted it and that it ended in an outcome, not which of the two (a
+    // completed run is proven by `db_the_first_call_is_202_and_the_vacuum_completes`).
+    rig.until("the next run to end", |c| {
+        c.started == 2 && c.completed + c.timed_out == 2
+    })
+    .await;
+    assert_eq!(rig.gate.counts().failed, 0);
 }
 
 /// The lock wait is bounded too: a table that stays held longer than the lock wait limit ends
