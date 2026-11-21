@@ -87,6 +87,9 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod license_duration;
+#[cfg(test)]
+mod license_duration_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
@@ -95,6 +98,11 @@ mod nats_stub;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
+mod pagination;
+#[cfg(test)]
+mod pagination_route_tests;
+#[cfg(test)]
+mod pagination_tests;
 #[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
@@ -7210,9 +7218,13 @@ async fn list_incidents_by_cluster(
 ) -> Result<Json<IncidentListResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * page_size;
+    let window = pagination::page_window(
+        query.page,
+        query.page_size,
+        20,
+        pagination::INCIDENT_MAX_PAGE_SIZE,
+    );
+    let (page, page_size, offset) = (window.page, window.page_size, window.offset);
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -7373,8 +7385,8 @@ async fn list_incidents_by_cluster(
     let total = all.len() as i64;
     let items = all
         .into_iter()
-        .skip(offset as usize)
-        .take(page_size as usize)
+        .skip(window.skip())
+        .take(window.take())
         .map(|i| incident_to_response(i))
         .collect();
 
@@ -8926,8 +8938,13 @@ async fn get_audit_by_cluster(
             ));
         }
 
-        let page = query.page.unwrap_or(1).max(1);
-        let page_size = query.page_size.unwrap_or(50).max(1);
+        let window = pagination::page_window_u32(
+            query.page,
+            query.page_size,
+            50,
+            pagination::LIST_MAX_PAGE_SIZE,
+        );
+        let (page, page_size) = (window.page_u32(), window.page_size_u32());
         let from = parse_optional_datetime(query.from.as_deref())?;
         let to = parse_optional_datetime(query.to.as_deref())?;
 
@@ -8954,8 +8971,7 @@ async fn get_audit_by_cluster(
             .map_err(|err| db_error("failed to count audit entries", err))?;
         let total_count = total_row.get::<_, i64>("total");
         let total = total_count.clamp(0, i64::from(u32::MAX)) as u32;
-        let limit = i64::from(page_size);
-        let offset = i64::from(page.saturating_sub(1)) * limit;
+        let (limit, offset) = (window.page_size, window.offset);
 
         let rows = client
             .query(
@@ -9024,10 +9040,17 @@ async fn get_audit_by_cluster(
     }
 
     let _ = (&query.from, &query.to);
+    // the same clamps as the database path echo (VEZHA-130)
+    let window = pagination::page_window_u32(
+        query.page,
+        query.page_size,
+        50,
+        pagination::LIST_MAX_PAGE_SIZE,
+    );
     let response = AuditResponse {
         total: 0,
-        page: query.page.unwrap_or(1),
-        page_size: query.page_size.unwrap_or(50),
+        page: window.page_u32(),
+        page_size: window.page_size_u32(),
         items: Vec::new(),
     };
 
@@ -9812,10 +9835,14 @@ async fn list_admin_customers_db(
     client: &tokio_postgres::Client,
     query: &CustomerListQuery,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(50).max(1).min(200);
-    let limit = i64::from(page_size);
-    let offset = i64::from(page.saturating_sub(1)) * limit;
+    let window = pagination::page_window_u32(
+        query.page,
+        query.page_size,
+        50,
+        pagination::LIST_MAX_PAGE_SIZE,
+    );
+    let (page, page_size) = (window.page_u32(), window.page_size_u32());
+    let (limit, offset) = (window.page_size, window.offset);
     let search: Option<String> = query
         .search
         .as_deref()
@@ -9942,8 +9969,13 @@ async fn list_admin_customers_mem(
     state: &AppState,
     query: &CustomerListQuery,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(50).max(1).min(200);
+    let window = pagination::page_window_u32(
+        query.page,
+        query.page_size,
+        50,
+        pagination::LIST_MAX_PAGE_SIZE,
+    );
+    let (page, page_size) = (window.page_u32(), window.page_size_u32());
     let search_lower = query
         .search
         .as_deref()
@@ -9986,11 +10018,10 @@ async fn list_admin_customers_mem(
     });
 
     let total = users.len() as u32;
-    let skip = ((page - 1) * page_size) as usize;
     let page_users: Vec<&User> = users
         .into_iter()
-        .skip(skip)
-        .take(page_size as usize)
+        .skip(window.skip())
+        .take(window.take())
         .collect();
 
     let items = page_users
@@ -12509,6 +12540,23 @@ async fn delete_process_favorite(
 
 // ── TASK-029-F: Platform admin license lifecycle ────────────────
 
+/// The 400 of a refused licence duration: a fixed text per cause, never the value (VEZHA-130).
+fn license_duration_error(refusal: license_duration::DurationRefusal) -> ApiError {
+    match refusal {
+        license_duration::DurationRefusal::MonthsOutOfRange => ApiError::bad_request(
+            0x0008003A,
+            format!(
+                "durationMonths must be between {} and {}",
+                license_duration::MIN_DURATION_MONTHS,
+                license_duration::MAX_DURATION_MONTHS
+            ),
+        ),
+        license_duration::DurationRefusal::EndDateOutOfRange => {
+            ApiError::bad_request(0x0008003B, "license end date is out of range")
+        }
+    }
+}
+
 async fn create_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12520,6 +12568,8 @@ async fn create_license(
     if !is_valid_license_level(&payload.level) {
         return Err(ApiError::bad_request(0x0008002A, "invalid license level"));
     }
+    // a client-controlled count: checked before anything else is touched (VEZHA-130)
+    license_duration::months(payload.duration_months).map_err(license_duration_error)?;
 
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x0008002B, "DB required"));
@@ -12538,7 +12588,9 @@ async fn create_license(
             .map_err(|e| db_error("failed to read the database date", e))?
             .get::<_, Day>(0)
     };
-    let end_date = datetime::add_months(start_date, payload.duration_months as u32);
+    // a start date near the last supported date can still push the end date out of range
+    let end_date = license_duration::end_date(start_date, payload.duration_months)
+        .map_err(license_duration_error)?;
 
     let id = Uuid::new_v4();
     client

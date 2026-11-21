@@ -2317,6 +2317,61 @@ fn denial_of(response: &super::http_harness::HttpResponse) -> (StatusCode, Strin
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audit_page_window_is_clamped_and_never_overflows() {
+    // VEZHA-130: the page size had no upper bound (any u32 went to LIMIT) and the offset was
+    // computed by hand; both now come from `pagination::page_window` (page size at most 200).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let get = |query: &'static str| {
+        let built = &built;
+        async move {
+            let path = format!("/api/clusters/{{cluster_id}}/audit?{query}");
+            call(built, Some(Who::Owner), "GET", &path, None).await
+        }
+    };
+    // (query, page served, page size served, rows on the page); the fixture has 2 audit rows
+    for (query, page, size, rows) in [
+        ("page=1&pageSize=1000000", 1u64, 200u64, 2usize),
+        ("pageSize=201", 1, 200, 2),
+        ("pageSize=200", 1, 200, 2),
+        ("pageSize=0", 1, 1, 1),
+        ("page=0&pageSize=2", 1, 2, 2),
+        ("page=2&pageSize=1", 2, 1, 1),
+        // the largest u32 page with the largest page size: far past the end, an empty page
+        ("page=4294967295&pageSize=200", 4294967295, 200, 0),
+        ("page=4294967295&pageSize=4294967295", 4294967295, 200, 0),
+    ] {
+        let response = get(query).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{query}: {}",
+            response.text()
+        );
+        let body = response.json();
+        assert_eq!(body["page"].as_u64(), Some(page), "{query}");
+        assert_eq!(body["pageSize"].as_u64(), Some(size), "{query}");
+        assert_eq!(body["total"], 2, "{query}");
+        assert_eq!(
+            body["items"].as_array().map(Vec::len),
+            Some(rows),
+            "{query}"
+        );
+    }
+    // a page number that is not a u32 is refused by the query extractor (VEZHA-94), not computed
+    for query in ["page=9223372036854775807&pageSize=2", "page=4294967296"] {
+        let response = get(query).await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            response.text()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_audit_log_is_read_by_the_owner_and_admins_only() {
     // VEZHA-138: the rows carry what the terminal typed-line audit recorded, a
     // password typed at a sudo prompt included, so the read-only roles must not

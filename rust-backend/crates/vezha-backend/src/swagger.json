@@ -593,7 +593,7 @@
         "properties": {
           "customerId": {"type": "string", "format": "uuid"},
           "level": {"type": "string", "enum": ["360", "720", "Total"]},
-          "durationMonths": {"type": "integer"},
+          "durationMonths": {"type": "integer", "minimum": 0, "maximum": 1200, "description": "Licence length in months, 0 to 1200 (0 ends the day it starts); a value outside the range is refused with 400 (code 0x0008003A)"},
           "startDate": {"type": "string", "format": "date", "nullable": true}
         }
       },
@@ -1444,7 +1444,8 @@
         "tags": ["Licenses"],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateLicenseRequest"}}}},
         "responses": {
-          "201": {"description": "License created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LicenseResponse"}}}}
+          "201": {"description": "License created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LicenseResponse"}}}},
+          "400": {"description": "Invalid request: level is not a known licence level (code 0x0008002A); durationMonths is outside 0 to 1200 (code 0x0008003A); startDate is not a date (code 0x0008002C); startDate plus durationMonths is past the last supported date (code 0x0008003B)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
