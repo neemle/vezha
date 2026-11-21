@@ -12,7 +12,7 @@
 export type StatusClass = 'denied' | 'transient' | 'other';
 
 /** Result of a whole refresh cycle (all attempts). */
-export type RefreshOutcome = 'ok' | 'denied' | 'unavailable';
+export type RefreshOutcome = 'ok' | 'denied' | 'unavailable' | 'cancelled';
 
 /** Total tries per refresh cycle (first try + retries). */
 export const REFRESH_MAX_ATTEMPTS = 6;
@@ -22,6 +22,8 @@ export const BACKOFF_BASE_MS = 1_000;
 export const BACKOFF_CAP_MS = 10_000;
 /** Ceiling for a server-supplied Retry-After; a hostile or buggy value must not park the SPA. */
 export const RETRY_AFTER_CAP_MS = 60_000;
+/** Floor for a server-supplied delay: `Retry-After: 0` or a past date must not turn a cycle into back-to-back requests. */
+export const RETRY_MIN_DELAY_MS = 500;
 /** Per-attempt wall-clock bound so a hung request cannot leave a refresh unsettled. */
 export const REFRESH_ATTEMPT_TIMEOUT_MS = 15_000;
 
@@ -61,7 +63,8 @@ export function parseRetryAfterMs(
 /**
  * Delay before retry number `retryIndex` (1 = first retry).
  *
- * A Retry-After from the server wins (already capped). Otherwise
+ * A Retry-After from the server wins (already capped above, floored at
+ * `RETRY_MIN_DELAY_MS` here). Otherwise
  * exponential backoff `min(cap, base * 2^(n-1))` with "equal jitter":
  * uniformly in [delay/2, delay], so synchronised clients spread out without
  * ever retrying immediately. `random` is injectable for tests.
@@ -71,7 +74,7 @@ export function retryDelayMs(
   retryAfterMs: number | null,
   random: () => number = Math.random,
 ): number {
-  if (retryAfterMs !== null) return retryAfterMs;
+  if (retryAfterMs !== null) return Math.max(RETRY_MIN_DELAY_MS, retryAfterMs);
   const exp = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * Math.pow(2, Math.max(0, retryIndex - 1)));
   return Math.round(exp / 2 + random() * (exp / 2));
 }

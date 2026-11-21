@@ -2,6 +2,7 @@ import {
   BACKOFF_BASE_MS,
   BACKOFF_CAP_MS,
   RETRY_AFTER_CAP_MS,
+  RETRY_MIN_DELAY_MS,
   classifyStatus,
   parseRetryAfterMs,
   retryDelayMs,
@@ -72,6 +73,63 @@ describe('refresh-policy', () => {
     it('a Retry-After value replaces the computed delay', () => {
       expect(retryDelayMs(1, 7_000, () => 1)).toBe(7_000);
       expect(retryDelayMs(5, 500, () => 1)).toBe(500);
+    });
+
+    it('a Retry-After below the floor (0, past date) never yields an immediate retry', () => {
+      expect(retryDelayMs(1, 0, () => 1)).toBe(RETRY_MIN_DELAY_MS);
+      expect(retryDelayMs(3, 1, () => 0)).toBe(RETRY_MIN_DELAY_MS);
+    });
+
+    it('retry indexes 0 and negatives do not blow up the exponent', () => {
+      expect(retryDelayMs(0, null, () => 1)).toBe(BACKOFF_BASE_MS);
+      expect(retryDelayMs(-4, null, () => 1)).toBe(BACKOFF_BASE_MS);
+    });
+  });
+
+  describe('parseRetryAfterMs edge cases (QA)', () => {
+    const now = Date.parse('2026-06-01T12:00:00Z');
+
+    it.each([
+      ['Mon, 01 Jun 2026 12:00:30 GMT', 30_000], // IMF-fixdate
+      ['Monday, 01-Jun-26 12:00:30 GMT', 30_000], // obsolete RFC 850
+      ['Mon Jun  1 12:00:30 2026', null], // asctime has no zone: local-time dependent, only assert it parses to a number or null
+    ])('HTTP-date form %j', (value, expected) => {
+      const got = parseRetryAfterMs(value, now);
+      if (expected === null) {
+        expect(got === null || (got >= 0 && got <= RETRY_AFTER_CAP_MS)).toBe(true);
+      } else {
+        expect(got).toBe(expected);
+      }
+    });
+
+    it('a date far in the future is capped, a date in the past is 0', () => {
+      expect(parseRetryAfterMs('Fri, 01 Jan 2100 00:00:00 GMT', now)).toBe(RETRY_AFTER_CAP_MS);
+      expect(parseRetryAfterMs('Thu, 01 Jan 1970 00:00:00 GMT', now)).toBe(0);
+    });
+
+    it('digit strings beyond Number precision or safe range are capped, not NaN/Infinity', () => {
+      expect(parseRetryAfterMs('9'.repeat(400))).toBe(RETRY_AFTER_CAP_MS); // Number() -> Infinity
+      expect(parseRetryAfterMs('99999999999999999999')).toBe(RETRY_AFTER_CAP_MS);
+      expect(parseRetryAfterMs('0000000007')).toBe(7_000);
+    });
+
+    it.each(['NaN', 'Infinity', '-Infinity', '1e3', '0x10', '+5', '-0', '5s', '5 seconds', '1,5', '٣', '\u0000', 'Tue', 'May', 'GMT'])(
+      'junk %j is ignored (null), never NaN',
+      (value) => {
+        expect(parseRetryAfterMs(value, now)).toBeNull();
+      },
+    );
+
+    it('result is always a finite number within [0, cap] or null, for any header text', () => {
+      const samples = ['', ' ', '0', '1', '60', '61', '1e9', 'a', '2026', '12:00', 'Jun 2026', 'Mon, 31 Feb 2026 00:00:00 GMT'];
+      for (const s of samples) {
+        const v = parseRetryAfterMs(s, now);
+        if (v !== null) {
+          expect(Number.isFinite(v)).toBe(true);
+          expect(v).toBeGreaterThanOrEqual(0);
+          expect(v).toBeLessThanOrEqual(RETRY_AFTER_CAP_MS);
+        }
+      }
     });
   });
 });

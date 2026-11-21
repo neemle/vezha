@@ -227,6 +227,100 @@ describe('authInterceptor', () => {
     expect(status).toBe(401);
     expect(authServiceSpy.refreshSession).toHaveBeenCalledTimes(1);
   });
+
+  // --- VEZHA-212 QA additions ---------------------------------------------
+
+  describe('CSRF token rotation across the refresh (backend mints a new csrf_token on every refresh-cookie)', () => {
+    const clearCsrf = () => { document.cookie = 'csrf_token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/'; };
+    beforeEach(clearCsrf);
+    afterEach(clearCsrf);
+
+    it('the retried POST carries the NEW X-CSRF-Token, not the one captured before the refresh', async () => {
+      document.cookie = 'csrf_token=old-token; path=/';
+      authServiceSpy.refreshSession.mockImplementation(async () => {
+        document.cookie = 'csrf_token=new-token; path=/';
+        return 'ok' as RefreshOutcome;
+      });
+      const results: unknown[] = [];
+
+      httpClient.post('/api/things', { a: 1 }).subscribe({ next: (v) => results.push(v) });
+      const first = httpTesting.expectOne('/api/things');
+      expect(first.request.headers.get('X-CSRF-Token')).toBe('old-token');
+      first.flush({}, { status: 401, statusText: 'Unauthorized' });
+
+      const retry = await vi.waitFor(() => {
+        const [r] = httpTesting.match('/api/things');
+        expect(r).toBeDefined();
+        return r;
+      });
+      expect(retry.request.headers.get('X-CSRF-Token')).toBe('new-token');
+      retry.flush({ ok: true });
+      expect(results).toEqual([{ ok: true }]);
+    });
+
+    it('a csrf cookie that vanished with the refresh leaves no stale header on the retry', async () => {
+      document.cookie = 'csrf_token=old-token; path=/';
+      authServiceSpy.refreshSession.mockImplementation(async () => {
+        clearCsrf();
+        return 'ok' as RefreshOutcome;
+      });
+
+      httpClient.delete('/api/things/1').subscribe();
+      httpTesting.expectOne('/api/things/1').flush({}, { status: 401, statusText: 'Unauthorized' });
+
+      const retry = await vi.waitFor(() => {
+        const [r] = httpTesting.match('/api/things/1');
+        expect(r).toBeDefined();
+        return r;
+      });
+      expect(retry.request.headers.has('X-CSRF-Token')).toBe(false);
+      retry.flush({});
+    });
+
+    it('the retry keeps credentials and the legacy Bearer header, and a GET never gets a CSRF header', async () => {
+      document.cookie = 'csrf_token=t; path=/';
+      authServiceSpy.getAccessToken.mockReturnValue('legacy');
+      authServiceSpy.refreshSession.mockResolvedValue('ok' as RefreshOutcome);
+
+      httpClient.get('/api/things').subscribe();
+      httpTesting.expectOne('/api/things').flush({}, { status: 401, statusText: 'Unauthorized' });
+      const retry = await vi.waitFor(() => {
+        const [r] = httpTesting.match('/api/things');
+        expect(r).toBeDefined();
+        return r;
+      });
+      expect(retry.request.withCredentials).toBe(true);
+      expect(retry.request.headers.get('Authorization')).toBe('Bearer legacy');
+      expect(retry.request.headers.has('X-CSRF-Token')).toBe(false);
+      retry.flush({});
+    });
+  });
+
+  it('a cancelled refresh (user logged out while waiting) surfaces the 401 without a login redirect or retry', async () => {
+    authServiceSpy.refreshSession.mockResolvedValue('cancelled' as RefreshOutcome);
+    let status = 0;
+
+    httpClient.get('/api/clusters').subscribe({ error: (e) => { status = e.status; } });
+    httpTesting.expectOne('/api/clusters').flush({}, { status: 401, statusText: 'Unauthorized' });
+
+    await vi.waitFor(() => expect(status).toBe(401));
+    expect(authServiceSpy.login).not.toHaveBeenCalled();
+    httpTesting.expectNone('/api/clusters');
+  });
+
+  it('a 401 on an /auth/ route is left to the page: no refresh, no login', () => {
+    window.history.pushState({}, '', '/auth/callback');
+    try {
+      let status = 0;
+      httpClient.get('/api/clusters').subscribe({ error: (e) => { status = e.status; } });
+      httpTesting.expectOne('/api/clusters').flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(status).toBe(401);
+      expect(authServiceSpy.refreshSession).not.toHaveBeenCalled();
+      expect(authServiceSpy.login).not.toHaveBeenCalled();
+    } finally {
+      window.history.pushState({}, '', '/');
+    }
+  });
 });
 
 /**
@@ -332,5 +426,149 @@ describe('authInterceptor + AuthService during a backend outage (VEZHA-212)', ()
     expect(fetchMock).toHaveBeenCalledTimes(1);
     httpTesting.expectOne('/api/a').flush({});
     httpTesting.expectOne('/api/b').flush({});
+  });
+
+  // --- VEZHA-212 QA additions -------------------------------------------
+
+  const unauthorized = { status: 401, statusText: 'Unauthorized' };
+
+  it('concurrent 401s with a mixed refresh history (503, 503, then 200) are all retried off ONE cycle', async () => {
+    fetchMock.mockResolvedValueOnce(res(503)).mockResolvedValueOnce(res(503)).mockResolvedValue(res(200));
+    const done: string[] = [];
+
+    httpClient.get('/api/a').subscribe({ next: () => done.push('a') });
+    httpTesting.expectOne('/api/a').flush({}, unauthorized);
+    await vi.advanceTimersByTimeAsync(1_500); // cycle is backing off; b arrives mid-cycle
+    httpClient.get('/api/b').subscribe({ next: () => done.push('b') });
+    httpTesting.expectOne('/api/b').flush({}, unauthorized);
+    httpClient.get('/api/c').subscribe({ next: () => done.push('c') });
+    httpTesting.expectOne('/api/c').flush({}, unauthorized);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const k of ['a', 'b', 'c']) httpTesting.expectOne(`/api/${k}`).flush({});
+    expect(done.sort()).toEqual(['a', 'b', 'c']);
+    expect(auth.currentUser()?.id).toBe('u1');
+  });
+
+  it('concurrent 401s whose shared cycle is denied all surface their 401 and the session is gone once', async () => {
+    const login = vi.spyOn(auth, 'login').mockResolvedValue();
+    fetchMock.mockResolvedValueOnce(res(503)).mockResolvedValue(res(403));
+    const statuses: number[] = [];
+
+    for (const k of ['a', 'b']) {
+      httpClient.get(`/api/${k}`).subscribe({ error: (e) => statuses.push(e.status) });
+      httpTesting.expectOne(`/api/${k}`).flush({}, unauthorized);
+    }
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+    expect(statuses).toEqual([401, 401]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(auth.currentUser()).toBeNull();
+    expect(login).toHaveBeenCalledTimes(2); // one per waiting request; AuthService.login() coalesces them (see its spec)
+  });
+
+  it('a request cancelled mid-backoff does not stop the shared cycle, wedge the slot, or log anyone out', async () => {
+    fetchMock.mockResolvedValue(res(503));
+    const sub = httpClient.get('/api/a').subscribe({ error: () => undefined });
+    httpTesting.expectOne('/api/a').flush({}, unauthorized);
+    await vi.advanceTimersByTimeAsync(100);
+    sub.unsubscribe(); // component destroyed while the refresh backs off
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(6); // the cycle ran to its bound, once
+    expect(auth.currentUser()?.id).toBe('u1');
+
+    // The slot is free: a later 401 starts a fresh cycle and its retry succeeds.
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(res(200));
+    const results: unknown[] = [];
+    httpClient.get('/api/b').subscribe({ next: (v) => results.push(v) });
+    httpTesting.expectOne('/api/b').flush({}, unauthorized);
+    await vi.advanceTimersByTimeAsync(0);
+    httpTesting.expectOne('/api/b').flush({ fine: true });
+    expect(results).toEqual([{ fine: true }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('logout during the refresh backoff: no login() redirect fights logout, nothing is resurrected', async () => {
+    const login = vi.spyOn(auth, 'login').mockResolvedValue();
+    vi.spyOn(auth, 'loadOidcConfig').mockResolvedValue({ issuerUrl: 'https://kk.test/realms/v', clientId: 'c' });
+    fetchMock.mockImplementation((url: string) =>
+      String(url).includes('/logout') ? new Promise<Response>(() => undefined) : Promise.resolve(res(503)),
+    );
+    let status = 0;
+
+    httpClient.get('/api/a').subscribe({ error: (e) => { status = e.status; } });
+    httpTesting.expectOne('/api/a').flush({}, unauthorized);
+    await vi.advanceTimersByTimeAsync(100); // backing off after the first 503
+    void auth.logout();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(status).toBe(401);
+    expect(login).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('refresh-cookie'))).toHaveLength(1);
+  });
+
+  describe('restoreSession through the real interceptor', () => {
+    // NB: with the interceptor registered, the very first /me never reaches
+    // the network (the interceptor injects the AuthService that is still being
+    // constructed); the retry ladder sends it ~0.5-1 s later. These specs are
+    // written to hold either way: they advance past the first backoff.
+    function bootWithCachedProfile(): void {
+      TestBed.resetTestingModule();
+      localStorage.setItem('vezha_user_profile', JSON.stringify(USER));
+      TestBed.configureTestingModule({
+        providers: [
+          provideZonelessChangeDetection(),
+          provideHttpClient(withInterceptors([authInterceptor])),
+          provideHttpClientTesting(),
+          provideRouter([]),
+        ],
+      });
+      httpTesting = TestBed.inject(HttpTestingController);
+      auth = TestBed.inject(AuthService);
+    }
+
+    it('/me 401 + refresh 503 runs exactly ONE bounded refresh cycle and keeps the session', async () => {
+      bootWithCachedProfile();
+      const login = vi.spyOn(auth, 'login').mockResolvedValue();
+      fetchMock.mockResolvedValue(res(503));
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      httpTesting.expectOne('/api/auth/me').flush({}, unauthorized);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(6); // not 12
+      expect(login).not.toHaveBeenCalled();
+      expect(auth.currentUser()?.id).toBe('u1');
+      expect(localStorage.getItem('vezha_user_profile')).not.toBeNull();
+    });
+
+    it('/me 401 + refresh 401 ends the session with one refresh request and one login redirect', async () => {
+      bootWithCachedProfile();
+      const login = vi.spyOn(auth, 'login').mockResolvedValue();
+      fetchMock.mockResolvedValue(res(401));
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      httpTesting.expectOne('/api/auth/me').flush({}, unauthorized);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1); // not 2
+      expect(login).toHaveBeenCalledTimes(1);
+      expect(auth.currentUser()).toBeNull();
+    });
+
+    it('/me 503 for a while, then 200: the cached session is never dropped and the profile refreshes', async () => {
+      bootWithCachedProfile();
+      fetchMock.mockResolvedValue(res(200));
+      await vi.advanceTimersByTimeAsync(1_000);
+      httpTesting.expectOne('/api/auth/me').flush({}, { status: 503, statusText: 'x' });
+      expect(auth.currentUser()?.id).toBe('u1');
+      await vi.advanceTimersByTimeAsync(2_000);
+      httpTesting.expectOne('/api/auth/me').flush({ ...USER, name: 'Back' });
+      expect(auth.currentUser()?.name).toBe('Back');
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
   });
 });

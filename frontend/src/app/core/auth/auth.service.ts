@@ -1,6 +1,6 @@
 import { Injectable, signal, computed, OnDestroy } from '@angular/core';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { Subscription, retry, throwError, timer } from 'rxjs';
+import { Subscription, of, retry, switchMap, throwError, timer } from 'rxjs';
 import {
   User,
   OidcConfigResponse,
@@ -49,6 +49,7 @@ export class AuthService implements OnDestroy {
   /** Bumped by `clearSession`; a refresh cycle that sees it change stops
    *  instead of resurrecting a session the user just ended. */
   private sessionEpoch = 0;
+  private loginInFlight: Promise<void> | null = null;
   private destroyed = false;
   private pendingSleep: { timer: ReturnType<typeof setTimeout>; resolve: () => void } | null = null;
   private meSubscription: Subscription | null = null;
@@ -88,7 +89,19 @@ export class AuthService implements OnDestroy {
   // ---------------------------------------------------------------------------
 
   /** Redirect the browser to Keycloak login page. */
-  async login(): Promise<void> {
+  login(): Promise<void> {
+    // N concurrent 401s that share one denied refresh cycle each ask for a
+    // login (the interceptor no longer has a module-level "refreshing"
+    // flag); start the redirect once (VEZHA-212 QA).
+    if (this.loginInFlight) return this.loginInFlight;
+    const run: Promise<void> = this.beginLogin().finally(() => {
+      if (this.loginInFlight === run) this.loginInFlight = null;
+    });
+    this.loginInFlight = run;
+    return run;
+  }
+
+  private async beginLogin(): Promise<void> {
     const config = await this.loadOidcConfig();
     const { verifier, challenge } = await this.generatePkce();
     const state = this.randomString(32);
@@ -228,6 +241,9 @@ export class AuthService implements OnDestroy {
    *  - `'unavailable'` 5xx / 429 / 408 / network error / timeout (after the
    *                    bounded retries), or any other non-auth answer. The
    *                    local session is KEPT; the caller may try again later.
+   *  - `'cancelled'`   the session was ended locally (logout) while the cycle
+   *                    ran; nothing was restored and the caller must NOT
+   *                    redirect to login (logout() owns the navigation).
    *
    * Concurrent callers share one cycle. The returned promise always
    * settles (per-attempt timeout, bounded attempts, never rejects) and the
@@ -251,7 +267,7 @@ export class AuthService implements OnDestroy {
       if (result.kind === 'ok') {
         // The user logged out while the request was in flight: do not
         // resurrect the session.
-        if (epoch !== this.sessionEpoch) return 'denied';
+        if (epoch !== this.sessionEpoch) return 'cancelled';
         const user = result.user;
         this.currentUser.set({
           id: user.id,
@@ -277,7 +293,7 @@ export class AuthService implements OnDestroy {
       if (attempt === REFRESH_MAX_ATTEMPTS) break;
       await this.sleep(retryDelayMs(attempt, result.retryAfterMs));
       if (this.destroyed) return 'unavailable';
-      if (epoch !== this.sessionEpoch) return 'denied';
+      if (epoch !== this.sessionEpoch) return 'cancelled';
     }
     return 'unavailable';
   }
@@ -335,6 +351,9 @@ export class AuthService implements OnDestroy {
   /** Log out: ask the backend to clear HttpOnly cookies, wipe local
    *  state, then redirect to Keycloak's end-session endpoint. */
   async logout(): Promise<void> {
+    // Stop any refresh cycle / /me retry that is waiting out a backoff NOW,
+    // not after the (possibly slow, during an outage) requests below.
+    this.sessionEpoch += 1;
     const config = this.oidcConfig ?? await this.loadOidcConfig().catch(() => null);
     const idToken = localStorage.getItem(ID_TOKEN_KEY);
     // Backend clears the HttpOnly auth_token + auth_refresh_token
@@ -430,6 +449,12 @@ export class AuthService implements OnDestroy {
     //
     // VEZHA-212: only 401/403 may end the session. A 5xx / 429 / network
     // error keeps the cached user and retries /me with bounded backoff.
+    //
+    // The pipeline is NOT torn down by clearSession(): a 401 here runs the
+    // interceptor's refresh, whose "denied" verdict calls clearSession() and
+    // then must still reach the interceptor to trigger the login redirect.
+    // A session that ended meanwhile is detected by its epoch instead.
+    const epoch = this.sessionEpoch;
     this.meSubscription = this.http
       .get<AuthMeResponse>('/api/auth/me', { withCredentials: true })
       .pipe(
@@ -442,12 +467,19 @@ export class AuthService implements OnDestroy {
               err instanceof HttpErrorResponse
                 ? parseRetryAfterMs(err.headers?.get('Retry-After'))
                 : null;
-            return timer(retryDelayMs(retryIndex, retryAfter));
+            // A pending retry must not fire (nor repopulate a session) after
+            // the session ended: the timer re-checks the epoch when it fires.
+            return timer(retryDelayMs(retryIndex, retryAfter)).pipe(
+              switchMap(() =>
+                epoch === this.sessionEpoch ? of(0) : throwError(() => err),
+              ),
+            );
           },
         }),
       )
       .subscribe({
         next: (profile) => {
+          if (epoch !== this.sessionEpoch) return;
           localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
           this.currentUser.set({
             id: profile.id,
@@ -457,10 +489,14 @@ export class AuthService implements OnDestroy {
           });
         },
         error: (err: unknown) => {
+          if (epoch !== this.sessionEpoch) return;
           const status = err instanceof HttpErrorResponse ? err.status : 0;
-          if (classifyStatus(status) === 'denied') {
-            // 401/403 → access cookie expired. Try refresh; the refresh
-            // itself clears the session if (and only if) it is denied.
+          if (status === 403) {
+            // 403 → try a refresh; the refresh itself clears the session
+            // if (and only if) it is denied. A 401 is NOT handled here:
+            // the interceptor already ran a full refresh cycle for it
+            // (VEZHA-212 QA: a second one doubled the retry traffic during
+            // an outage and could log the user out twice over).
             void this.refreshSession();
           }
           // Transient failure that outlived the retries, or an unrelated
@@ -481,10 +517,8 @@ export class AuthService implements OnDestroy {
   }
 
   private clearSession(): void {
+    // Bumping the epoch also disarms a pending /me retry (see restoreSession).
     this.sessionEpoch += 1;
-    // A pending /me retry must not repopulate a session that just ended.
-    this.meSubscription?.unsubscribe();
-    this.meSubscription = null;
     if (this.refreshTimerId !== null) {
       clearTimeout(this.refreshTimerId);
       this.refreshTimerId = null;

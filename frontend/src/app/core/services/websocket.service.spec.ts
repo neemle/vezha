@@ -204,4 +204,80 @@ describe('WebSocketService reconnect during an outage (VEZHA-212)', () => {
     expect(FakeSocket.instances).toHaveLength(2);
     conn.close();
   });
+
+  // --- VEZHA-212 QA additions ---------------------------------------------
+
+  it('the socket opens exactly at the cap, not a tick before it', async () => {
+    const hangs = { silentRefresh: vi.fn(() => new Promise<boolean>(() => undefined)) };
+    TestBed.configureTestingModule({ providers: [WebSocketService, { provide: AuthService, useValue: hangs }] });
+    const ws = TestBed.inject(WebSocketService);
+
+    const conn = ws.connectReconnecting('/ws/x', opts);
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances[0].accept();
+    FakeSocket.instances[0].drop();
+    await vi.advanceTimersByTimeAsync(500); // reconnect timer fires, refresh pending
+    await vi.advanceTimersByTimeAsync(REFRESH_WAIT_CAP_MS - 1);
+    expect(FakeSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.instances).toHaveLength(2);
+    conn.close();
+  });
+
+  it('a refresh that REJECTS does not block or break the reconnect', async () => {
+    const boom = { silentRefresh: vi.fn(() => Promise.reject(new Error('boom'))) };
+    TestBed.configureTestingModule({ providers: [WebSocketService, { provide: AuthService, useValue: boom }] });
+    const conn = TestBed.inject(WebSocketService).connectReconnecting('/ws/x', opts);
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances[0].accept();
+    FakeSocket.instances[0].drop();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeSocket.instances).toHaveLength(2);
+    conn.close();
+  });
+
+  it('closing the connection while it waits for the refresh opens no socket afterwards', async () => {
+    const hangs = { silentRefresh: vi.fn(() => new Promise<boolean>(() => undefined)) };
+    TestBed.configureTestingModule({ providers: [WebSocketService, { provide: AuthService, useValue: hangs }] });
+    const conn = TestBed.inject(WebSocketService).connectReconnecting('/ws/x', opts);
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances[0].accept();
+    FakeSocket.instances[0].drop();
+    await vi.advanceTimersByTimeAsync(500);
+    conn.close(); // component destroyed during the wait
+    await vi.advanceTimersByTimeAsync(10 * REFRESH_WAIT_CAP_MS);
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+
+  it('the cap timer does not leak: no pending timers once the reconnect has proceeded', async () => {
+    const quick = { silentRefresh: vi.fn(async () => true) };
+    TestBed.configureTestingModule({ providers: [WebSocketService, { provide: AuthService, useValue: quick }] });
+    const conn = TestBed.inject(WebSocketService).connectReconnecting('/ws/x', opts);
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances[0].accept();
+    FakeSocket.instances[0].drop();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeSocket.instances).toHaveLength(2);
+    FakeSocket.instances[1].accept();
+    conn.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('several connections reconnecting at once share ONE refresh cycle during an outage (no refresh multiplication)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(res(503));
+    const { ws } = realAuthService(fetchMock);
+
+    const conns = [ws.connectReconnecting('/ws/a', opts), ws.connectReconnecting('/ws/b', opts), ws.connectReconnecting('/ws/c', opts)];
+    await vi.advanceTimersByTimeAsync(0);
+    FakeSocket.instances.forEach((s) => s.accept());
+    FakeSocket.instances.slice(0, 3).forEach((s) => s.drop());
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1); // one request for three sockets
+    await vi.advanceTimersByTimeAsync(REFRESH_WAIT_CAP_MS);
+    expect(FakeSocket.instances).toHaveLength(6); // all three reopened after the cap
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    conns.forEach((c) => c.close());
+    expect(fetchMock).toHaveBeenCalledTimes(6); // a single bounded cycle served all three sockets
+  });
 });

@@ -458,9 +458,142 @@ describe('AuthService', () => {
       (service as unknown as { clearSession(): void }).clearSession();
       await vi.advanceTimersByTimeAsync(1_000);
 
-      await expect(outcome).resolves.toBe('denied');
+      await expect(outcome).resolves.toBe('cancelled');
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(service.currentUser()).toBeNull();
+    });
+
+    // --- VEZHA-212 QA additions -------------------------------------------
+
+    it('a refresh that SUCCEEDS after the user logged out does not resurrect the session', async () => {
+      let release!: (r: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { release = resolve; }));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(10); // request in flight
+      (service as unknown as { clearSession(): void }).clearSession(); // logout completes meanwhile
+      release(fakeResponse(200));
+
+      await expect(outcome).resolves.toBe('cancelled');
+      expect(service.currentUser()).toBeNull();
+      expect(localStorage.getItem('vezha_user_profile')).toBeNull();
+    });
+
+    it('logout() stops a waiting cycle immediately (before its own requests finish) and the cycle reports cancelled', async () => {
+      vi.spyOn(service, 'loadOidcConfig').mockResolvedValue({ issuerUrl: 'https://kk.test/realms/v', clientId: 'c' });
+      // The refresh endpoint is down; /api/auth/logout never answers during the outage.
+      fetchMock.mockImplementation((url: string) =>
+        String(url).includes('/logout') ? new Promise<Response>(() => undefined) : Promise.resolve(fakeResponse(503)),
+      );
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(10); // sleeping in the first backoff
+      const refreshCalls = () => fetchMock.mock.calls.filter(([u]) => String(u).includes('refresh-cookie')).length;
+      expect(refreshCalls()).toBe(1);
+      void service.logout();
+      await vi.advanceTimersByTimeAsync(1_000); // the backoff ends while /logout is still pending
+
+      await expect(outcome).resolves.toBe('cancelled');
+      expect(refreshCalls()).toBe(1); // no further refresh request after logout began
+    });
+
+    it('a cancelled cycle never reports denied/ok to the next caller: a fresh cycle starts clean', async () => {
+      fetchMock.mockResolvedValueOnce(fakeResponse(503));
+      const first = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(10);
+      (service as unknown as { clearSession(): void }).clearSession();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(first).resolves.toBe('cancelled');
+
+      fetchMock.mockResolvedValue(fakeResponse(200));
+      await expect(service.refreshSession()).resolves.toBe('ok');
+    });
+
+    it('a 4xx other than 401/403/408/429 (e.g. 400) on a retry after 503s keeps the session and stops', async () => {
+      fetchMock.mockResolvedValueOnce(fakeResponse(503)).mockResolvedValue(fakeResponse(400));
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(outcome).resolves.toBe('unavailable');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sessionKept(service)).toBe(true);
+    });
+
+    it('a 200 whose body has no user is transient and bounded, never a logout', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(200, { body: {} }));
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await expect(outcome).resolves.toBe('unavailable');
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(sessionKept(service)).toBe(true);
+    });
+
+    it.each([
+      ['0', 500],
+      ['-3', undefined],
+      ['abc', undefined],
+      ['Thu, 01 Jan 1970 00:00:00 GMT', 500],
+    ])('Retry-After %j never produces a retry sooner than the 500 ms floor', async (value, floor) => {
+      fetchMock
+        .mockResolvedValueOnce(fakeResponse(503, { headers: { 'Retry-After': value } }))
+        .mockResolvedValue(fakeResponse(200));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(499);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      if (floor !== undefined) {
+        await vi.advanceTimersByTimeAsync(1);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      } else {
+        // unparseable: normal jittered backoff (1000 ms with random()=1)
+        await vi.advanceTimersByTimeAsync(501);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      }
+      await expect(outcome).resolves.toBe('ok');
+    });
+
+    it('a Retry-After given as an HTTP date in the future is honoured (and capped)', async () => {
+      vi.setSystemTime(new Date('2026-06-01T12:00:00.000Z')); // second-aligned: HTTP dates are exact
+      const at = (s: number) => new Date(Date.now() + s * 1000).toUTCString();
+      fetchMock
+        .mockResolvedValueOnce(fakeResponse(503, { headers: { 'Retry-After': at(5) } }))
+        .mockResolvedValueOnce(fakeResponse(503, { headers: { 'Retry-After': at(3600) } }))
+        .mockResolvedValue(fakeResponse(200));
+
+      const outcome = service.refreshSession();
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2); // retried at the date, 5 s
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(fetchMock).toHaveBeenCalledTimes(2); // 3600 s date capped at 60 s, not before
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      await expect(outcome).resolves.toBe('ok');
+    });
+  });
+
+  describe('login() coalescing (concurrent denied 401s)', () => {
+    it('concurrent login() calls start one redirect; a later one starts a new one', async () => {
+      const load = vi.spyOn(service, 'loadOidcConfig').mockResolvedValue({
+        issuerUrl: 'https://kk.test/realms/vezha',
+        clientId: 'vezha-app',
+      });
+      const a = service.login();
+      const b = service.login();
+      expect(b).toBe(a);
+      await a;
+      expect(load).toHaveBeenCalledTimes(1);
+
+      await service.login();
+      expect(load).toHaveBeenCalledTimes(2);
+    });
+
+    it('a failed login() releases the slot so the next attempt can run', async () => {
+      const load = vi.spyOn(service, 'loadOidcConfig').mockRejectedValueOnce(new Error('offline'));
+      await expect(service.login()).rejects.toThrow('offline');
+      load.mockResolvedValue({ issuerUrl: 'https://kk.test/realms/vezha', clientId: 'vezha-app' });
+      await service.login();
+      expect(load).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -534,28 +667,66 @@ describe('AuthService', () => {
       expect(sessionKept(svc)).toBe(true);
     });
 
-    it('/me 401 triggers a refresh; a refresh 401 ends the session', async () => {
-      fetchMock.mockResolvedValue(fakeResponse(401));
-
+    // A /me 401 is refreshed by the auth interceptor (see the integration
+    // specs in auth.interceptor.spec.ts); the service must not start a second
+    // cycle of its own for it (VEZHA-212 QA, dev finding 3).
+    it('/me 401 is not retried as transient and does not start a refresh cycle by itself', async () => {
       http.expectOne('/api/auth/me').flush({}, { status: 401, statusText: 'Unauthorized' });
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
 
-      http.expectNone('/api/auth/me'); // a 401 is not retried as "transient"
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(svc.currentUser()).toBeNull();
-      expect(localStorage.getItem('vezha_user_profile')).toBeNull();
+      http.expectNone('/api/auth/me');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(sessionKept(svc)).toBe(true); // ending the session is the refresh's verdict, not /me's
     });
 
-    it('/me 401 followed by a refresh 503 keeps the session', async () => {
+    it('/me 403 followed by a refresh 503 keeps the session', async () => {
       fetchMock.mockResolvedValue(fakeResponse(503));
 
-      http.expectOne('/api/auth/me').flush({}, { status: 401, statusText: 'Unauthorized' });
+      http.expectOne('/api/auth/me').flush({}, { status: 403, statusText: 'Forbidden' });
       await vi.advanceTimersByTimeAsync(0);
 
       expect(sessionKept(svc)).toBe(true);
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       expect(fetchMock).toHaveBeenCalledTimes(6);
       expect(sessionKept(svc)).toBe(true);
+    });
+
+    it('a logout while /me waits out its backoff cancels the retry: no resurrected profile', async () => {
+      http.expectOne('/api/auth/me').flush({}, { status: 503, statusText: 'Unavailable' });
+      expect(sessionKept(svc)).toBe(true);
+
+      (svc as unknown as { clearSession(): void }).clearSession();
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      http.expectNone('/api/auth/me');
+      expect(svc.currentUser()).toBeNull();
+      expect(localStorage.getItem('vezha_user_profile')).toBeNull();
+    });
+
+    it('destroying the service while /me waits out its backoff cancels the retry', async () => {
+      http.expectOne('/api/auth/me').flush({}, { status: 503, statusText: 'Unavailable' });
+      svc.ngOnDestroy();
+      await vi.advanceTimersByTimeAsync(60_000);
+      http.expectNone('/api/auth/me');
+    });
+
+    it('/me with a 400 is not retried and keeps the cached session', async () => {
+      http.expectOne('/api/auth/me').flush({}, { status: 400, statusText: 'Bad Request' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      http.expectNone('/api/auth/me');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(sessionKept(svc)).toBe(true);
+    });
+
+    it('/me 403 triggers a refresh and a refresh 401 ends the session', async () => {
+      fetchMock.mockResolvedValue(fakeResponse(401));
+
+      http.expectOne('/api/auth/me').flush({}, { status: 403, statusText: 'Forbidden' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(svc.currentUser()).toBeNull();
+      expect(localStorage.getItem('vezha_user_profile')).toBeNull();
     });
 
     it('/me 403 triggers a refresh and a refresh 403 ends the session', async () => {
