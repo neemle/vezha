@@ -8,6 +8,9 @@ import { TranslateModule } from '@ngx-translate/core';
 import { authInterceptor } from './auth.interceptor';
 import { AuthService, RefreshOutcome } from './auth.service';
 
+/** The legacy localStorage access token the interceptor sends as a Bearer header. */
+const TOKEN_KEY = 'vezha_access_token';
+
 @Component({ standalone: true, template: '' })
 class DummyComponent {}
 
@@ -15,7 +18,6 @@ describe('authInterceptor', () => {
   let httpClient: HttpClient;
   let httpTesting: HttpTestingController;
   let authServiceSpy: {
-    getAccessToken: ReturnType<typeof vi.fn>;
     getRefreshToken: ReturnType<typeof vi.fn>;
     refreshSession: ReturnType<typeof vi.fn>;
     login: ReturnType<typeof vi.fn>;
@@ -25,7 +27,6 @@ describe('authInterceptor', () => {
     localStorage.clear();
 
     authServiceSpy = {
-      getAccessToken: vi.fn().mockReturnValue(null),
       getRefreshToken: vi.fn().mockReturnValue(null),
       refreshSession: vi.fn().mockResolvedValue('denied' as RefreshOutcome),
       login: vi.fn().mockResolvedValue(undefined),
@@ -52,7 +53,7 @@ describe('authInterceptor', () => {
   });
 
   it('should not add Authorization header to oidc-config requests', () => {
-    authServiceSpy.getAccessToken.mockReturnValue('some-token');
+    localStorage.setItem(TOKEN_KEY, 'some-token');
 
     httpClient.get('/api/auth/oidc-config').subscribe();
 
@@ -62,7 +63,7 @@ describe('authInterceptor', () => {
   });
 
   it('should add Authorization header when token is present', () => {
-    authServiceSpy.getAccessToken.mockReturnValue('my-access-token');
+    localStorage.setItem(TOKEN_KEY, 'my-access-token');
 
     httpClient.get('/api/clusters').subscribe();
 
@@ -72,7 +73,7 @@ describe('authInterceptor', () => {
   });
 
   it('should not add Authorization header when no token is present', () => {
-    authServiceSpy.getAccessToken.mockReturnValue(null);
+    localStorage.removeItem(TOKEN_KEY);
 
     httpClient.get('/api/clusters').subscribe();
 
@@ -82,7 +83,7 @@ describe('authInterceptor', () => {
   });
 
   it('should pass through non-401 errors', () => {
-    authServiceSpy.getAccessToken.mockReturnValue('my-token');
+    localStorage.setItem(TOKEN_KEY, 'my-token');
     let errorCaught = false;
 
     httpClient.get('/api/clusters').subscribe({
@@ -112,7 +113,7 @@ describe('authInterceptor', () => {
   });
 
   it('on 401 refreshes, then retries the original request and delivers its response', async () => {
-    authServiceSpy.getAccessToken.mockReturnValue('expired-token');
+    localStorage.setItem(TOKEN_KEY, 'expired-token');
     authServiceSpy.refreshSession.mockResolvedValue('ok' as RefreshOutcome);
     const results: unknown[] = [];
 
@@ -133,7 +134,7 @@ describe('authInterceptor', () => {
   });
 
   it('calls login and surfaces the 401 when the refresh is denied (401/403)', async () => {
-    authServiceSpy.getAccessToken.mockReturnValue('expired-token');
+    localStorage.setItem(TOKEN_KEY, 'expired-token');
     authServiceSpy.refreshSession.mockResolvedValue('denied' as RefreshOutcome);
     let status = 0;
 
@@ -145,7 +146,7 @@ describe('authInterceptor', () => {
   });
 
   it('keeps the session (no login redirect) and surfaces the 401 when the refresh is unavailable (5xx/network)', async () => {
-    authServiceSpy.getAccessToken.mockReturnValue('expired-token');
+    localStorage.setItem(TOKEN_KEY, 'expired-token');
     authServiceSpy.refreshSession.mockResolvedValue('unavailable' as RefreshOutcome);
     let status = 0;
 
@@ -279,7 +280,7 @@ describe('authInterceptor', () => {
 
     it('the retry keeps credentials and the legacy Bearer header, and a GET never gets a CSRF header', async () => {
       document.cookie = 'csrf_token=t; path=/';
-      authServiceSpy.getAccessToken.mockReturnValue('legacy');
+      localStorage.setItem(TOKEN_KEY, 'legacy');
       authServiceSpy.refreshSession.mockResolvedValue('ok' as RefreshOutcome);
 
       httpClient.get('/api/things').subscribe();
@@ -511,10 +512,10 @@ describe('authInterceptor + AuthService during a backend outage (VEZHA-212)', ()
   });
 
   describe('restoreSession through the real interceptor', () => {
-    // NB: with the interceptor registered, the very first /me never reaches
-    // the network (the interceptor injects the AuthService that is still being
-    // constructed); the retry ladder sends it ~0.5-1 s later. These specs are
-    // written to hold either way: they advance past the first backoff.
+    // The AuthService constructor fires the first /me while the interceptor
+    // runs, i.e. while the service is still being constructed. The interceptor
+    // therefore must not inject(AuthService) eagerly (NG0200, which used to
+    // drop the first /me and cost one of its 6 attempts; VEZHA-212 TL).
     function bootWithCachedProfile(): void {
       TestBed.resetTestingModule();
       localStorage.setItem('vezha_user_profile', JSON.stringify(USER));
@@ -530,12 +531,30 @@ describe('authInterceptor + AuthService during a backend outage (VEZHA-212)', ()
       auth = TestBed.inject(AuthService);
     }
 
+    it('the first /me reaches the network during construction, with no timer wait (interceptor does not inject the half-built AuthService)', () => {
+      bootWithCachedProfile();
+
+      // No timers advanced, no await: it must already be pending.
+      const req = httpTesting.expectOne('/api/auth/me');
+      expect(req.request.withCredentials).toBe(true);
+      req.flush(USER);
+      expect(auth.currentUser()?.id).toBe('u1');
+    });
+
+    it('the first /me carries the legacy Bearer token read without the AuthService', () => {
+      localStorage.setItem(TOKEN_KEY, 'legacy-token');
+      bootWithCachedProfile();
+
+      const req = httpTesting.expectOne('/api/auth/me');
+      expect(req.request.headers.get('Authorization')).toBe('Bearer legacy-token');
+      req.flush(USER);
+    });
+
     it('/me 401 + refresh 503 runs exactly ONE bounded refresh cycle and keeps the session', async () => {
       bootWithCachedProfile();
       const login = vi.spyOn(auth, 'login').mockResolvedValue();
       fetchMock.mockResolvedValue(res(503));
 
-      await vi.advanceTimersByTimeAsync(1_000);
       httpTesting.expectOne('/api/auth/me').flush({}, unauthorized);
       await vi.advanceTimersByTimeAsync(10 * 60_000);
 
@@ -550,7 +569,6 @@ describe('authInterceptor + AuthService during a backend outage (VEZHA-212)', ()
       const login = vi.spyOn(auth, 'login').mockResolvedValue();
       fetchMock.mockResolvedValue(res(401));
 
-      await vi.advanceTimersByTimeAsync(1_000);
       httpTesting.expectOne('/api/auth/me').flush({}, unauthorized);
       await vi.advanceTimersByTimeAsync(10_000);
 
@@ -562,7 +580,6 @@ describe('authInterceptor + AuthService during a backend outage (VEZHA-212)', ()
     it('/me 503 for a while, then 200: the cached session is never dropped and the profile refreshes', async () => {
       bootWithCachedProfile();
       fetchMock.mockResolvedValue(res(200));
-      await vi.advanceTimersByTimeAsync(1_000);
       httpTesting.expectOne('/api/auth/me').flush({}, { status: 503, statusText: 'x' });
       expect(auth.currentUser()?.id).toBe('u1');
       await vi.advanceTimersByTimeAsync(2_000);

@@ -38,6 +38,18 @@ const OIDC_STATE_KEY = 'vezha_oidc_state';
 const ID_TOKEN_KEY = 'vezha_id_token';
 const OIDC_CONFIG_KEY = 'vezha_oidc_config';
 
+/**
+ * Legacy localStorage access token, readable WITHOUT the AuthService
+ * instance. The HTTP interceptor needs it for every request, including the
+ * first /api/auth/me that the AuthService constructor itself fires
+ * (restoreSession); resolving the service from the interceptor at that moment
+ * is a circular dependency (NG0200) that dropped the first /me before it
+ * reached the network (VEZHA-212 TL).
+ */
+export function readStoredAccessToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
 @Injectable({ providedIn: 'root' })
 export class AuthService implements OnDestroy {
   private readonly http: HttpClient;
@@ -384,7 +396,7 @@ export class AuthService implements OnDestroy {
   }
 
   getAccessToken(): string | null {
-    return localStorage.getItem(TOKEN_KEY);
+    return readStoredAccessToken();
   }
 
   getRefreshToken(): string | null {

@@ -5,9 +5,9 @@ import {
   HttpErrorResponse,
   HttpEvent,
 } from '@angular/common/http';
-import { inject } from '@angular/core';
+import { Injector, inject } from '@angular/core';
 import { Observable, from, switchMap, catchError, throwError } from 'rxjs';
-import { AuthService } from './auth.service';
+import { AuthService, readStoredAccessToken } from './auth.service';
 
 /** Read a non-HttpOnly cookie by name. Returns undefined if absent.
  *  Used for the CSRF synchronizer — we read `csrf_token` and echo
@@ -29,7 +29,14 @@ export const authInterceptor: HttpInterceptorFn = (
   req: HttpRequest<unknown>,
   next: HttpHandlerFn,
 ): Observable<HttpEvent<unknown>> => {
-  const authService = inject(AuthService);
+  // The AuthService is resolved lazily, only on the 401 path. It is NOT
+  // injected here: AuthService's constructor fires the first /api/auth/me
+  // (restoreSession), which runs this interceptor synchronously while the
+  // service is still being constructed, so inject(AuthService) would throw a
+  // circular-dependency error (NG0200) and the first /me would never reach
+  // the network (VEZHA-212 TL). A response (and so a 401) is always async,
+  // by which time the service exists.
+  const injector = inject(Injector);
 
   // Skip auth header for the OIDC config endpoint
   if (req.url.includes('/api/auth/oidc-config')) {
@@ -52,7 +59,7 @@ export const authInterceptor: HttpInterceptorFn = (
     // and external API consumers (CLI, curl). Cookie auth is the
     // primary path post-cutover; if no token is in localStorage the
     // browser sends the cookie automatically.
-    const token = authService.getAccessToken();
+    const token = readStoredAccessToken();
     if (token) {
       out = out.clone({
         setHeaders: { Authorization: `Bearer ${token}` },
@@ -93,6 +100,8 @@ export const authInterceptor: HttpInterceptorFn = (
         if (onAuthRoute) {
           return throwError(() => error);
         }
+
+        const authService = injector.get(AuthService);
 
         // Concurrent 401s share ONE refresh cycle (AuthService owns the
         // in-flight promise, which always settles). There is deliberately
