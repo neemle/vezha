@@ -675,3 +675,333 @@ fn the_production_bound_is_two_seconds_and_only_the_unauthenticated_entry_points
         "no unauthenticated path may reach the pool with the long bound"
     );
 }
+
+// ---------------------------------------------------------------------------
+// VEZHA-251 QA: the hold-off of an unauthenticated attempt is the unauthenticated class's own
+// ---------------------------------------------------------------------------
+//
+// An unauthenticated attempt that gives up at its SHORT bound (2 s) proves nothing about a
+// database that merely needs 3 s to answer, which the standard class (10 s) would have served.
+// If that failure started the hold-off every caller shares, anybody on the network could keep
+// the window open with a call every few seconds and turn every authenticated request away from a
+// slow-but-alive database (and the callers that queued on the failed attempt would share its
+// failure too). The failure of an attempt that stopped at the unauthenticated bound is therefore
+// held against the unauthenticated class only; a failure that does not depend on the bound (a
+// refusal, a closed connection, the standard class's own timeout) is every caller's.
+
+/// A pool like `pool_on`, with the standard bound of the caller's choice.
+async fn pool_with_standard_bound(
+    fake: &FaultyPostgres,
+    clock: &ManualClock,
+    standard: StdDuration,
+) -> PgPool {
+    PgPool::new(fake.url(), "vezha251")
+        .await
+        .unwrap()
+        .with_reconnect_limits(standard, UNAUTH, WINDOW, clock.as_clock())
+}
+
+fn assert_pool_unavailable(err: &crate::ApiError, what: &str) {
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+    assert_eq!(err.code, 0x0009_0001, "{what}");
+}
+
+/// THE AMPLIFIER. A database that answers, only slower than the unauthenticated bound: the
+/// unauthenticated attempt gives up, the standard caller right after it is NOT turned away and
+/// gets its connection; the unauthenticated class itself is still held off for the window, and
+/// the connection the standard caller made ends it. Three rounds, so a flood that comes back
+/// every window never starves the standard class.
+#[tokio::test]
+async fn an_unauthenticated_attempt_that_gives_up_does_not_hold_off_standard_callers() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+
+    for round in 0..3_u32 {
+        assert!(pool.mark_stalled(pool.generation()), "round {round}");
+        fake.blackhole();
+        let Err(err) = pool.get_as(crate::CallerClass::Unauthenticated).await else {
+            panic!("round {round}: the attempt outlasts the unauthenticated bound");
+        };
+        assert_pool_unavailable(&err, "the unauthenticated attempt");
+        // the database turns out to be alive (it was only slow): no time passes on the clock
+        fake.restore();
+        let attempts = fake.accepted();
+
+        let started = Instant::now();
+        let Err(err) = pool.get_as(crate::CallerClass::Unauthenticated).await else {
+            panic!("round {round}: the unauthenticated class is held off for the window");
+        };
+        assert_pool_unavailable(&err, "an unauthenticated call inside its window");
+        assert!(started.elapsed() < SLACK);
+        assert_eq!(
+            fake.accepted(),
+            attempts,
+            "round {round}: and it makes no attempt"
+        );
+
+        assert!(
+            pool.get().await.is_ok(),
+            "round {round}: a standard caller is not held off by an unauthenticated failure"
+        );
+        assert_eq!(
+            fake.accepted(),
+            attempts + 1,
+            "round {round}: its own attempt"
+        );
+        assert!(
+            pool.get_as(crate::CallerClass::Unauthenticated)
+                .await
+                .is_ok(),
+            "round {round}: the connection the standard caller made ends the window of the other class too"
+        );
+        assert_eq!(fake.accepted(), attempts + 1);
+        // and the connection counts as proof that the database answers: when it goes bad again
+        // at once, no window of the earlier failure is left over for the unauthenticated class
+        assert!(pool.mark_stalled(pool.generation()), "round {round}");
+        assert!(
+            pool.get_as(crate::CallerClass::Unauthenticated)
+                .await
+                .is_ok(),
+            "round {round}: a success forgets the failure of the unauthenticated class as well"
+        );
+        assert_eq!(fake.accepted(), attempts + 2);
+    }
+}
+
+/// A standard caller that queued on the unauthenticated attempt while it ran does not share its
+/// failure either: it makes the attempt the unauthenticated bound cut short, with its own bound.
+#[tokio::test]
+async fn a_standard_caller_queued_behind_an_unauthenticated_attempt_tries_for_itself() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    hung(&fake, &pool).await;
+    let attempts = fake.accepted();
+
+    let unauthenticated = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            pool.get_as(crate::CallerClass::Unauthenticated)
+                .await
+                .is_err()
+        }
+    });
+    for _ in 0..500 {
+        if fake.accepted() > attempts {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert_eq!(fake.accepted(), attempts + 1, "premise: the attempt runs");
+    let standard = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.get().await.map(|_| ()) }
+    });
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    fake.restore(); // the database was only slow
+
+    assert!(
+        unauthenticated.await.unwrap(),
+        "the unauthenticated attempt gave up at its bound"
+    );
+    assert!(
+        standard.await.unwrap().is_ok(),
+        "the standard caller made its own attempt and got the connection"
+    );
+    assert_eq!(fake.accepted(), attempts + 2, "one attempt each");
+}
+
+/// A failure that does not depend on the short bound is every caller's: a connection that is
+/// refused (here: accepted and closed) ends the unauthenticated attempt at once, the standard
+/// class is turned away for the window as well, and tries again after it.
+#[tokio::test]
+async fn a_refusal_seen_by_an_unauthenticated_caller_holds_off_every_class() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    fake.cut();
+    until_closed(&pool).await;
+    let attempts = fake.accepted();
+
+    assert!(
+        pool.get_as(crate::CallerClass::Unauthenticated)
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.accepted(), attempts + 1, "the refused attempt");
+    let Err(err) = pool.get().await else {
+        panic!("the database refuses");
+    };
+    assert_pool_unavailable(&err, "a standard caller inside the window");
+    assert_eq!(fake.accepted(), attempts + 1, "and it did not try");
+
+    fake.restore();
+    clock.advance(WINDOW);
+    assert!(
+        pool.get().await.is_ok(),
+        "after the window it tries and succeeds"
+    );
+    assert_eq!(fake.accepted(), attempts + 2);
+}
+
+/// The other direction: the standard class gave up at ITS bound (a database that does not answer
+/// even in 10 s), so every class is held off, and an unauthenticated call (a plain one and the
+/// enrolment retry's forced reconnect) is turned away at once without an attempt.
+#[tokio::test]
+async fn a_failure_at_the_standard_bound_holds_off_the_unauthenticated_class_too() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_with_standard_bound(&fake, &clock, StdDuration::from_millis(900)).await;
+    hung(&fake, &pool).await;
+    assert!(pool.get().await.is_err(), "the standard attempt runs out");
+    let attempts = fake.accepted();
+
+    let started = Instant::now();
+    let Err(err) = pool.get_as(crate::CallerClass::Unauthenticated).await else {
+        panic!("held off");
+    };
+    assert_pool_unavailable(&err, "an unauthenticated call");
+    pool.force_reconnect_as(crate::CallerClass::Unauthenticated)
+        .await;
+    assert!(started.elapsed() < SLACK, "both at once");
+    assert_eq!(fake.accepted(), attempts, "no attempt of either");
+}
+
+/// The forced reconnect of the enrolment retry keeps the two classes apart as well: after an
+/// unauthenticated one gave up at its bound, another unauthenticated one makes no attempt, and a
+/// standard one (`force_reconnect`, forcing is its point) still does.
+#[tokio::test]
+async fn a_forced_reconnect_that_gave_up_at_the_short_bound_holds_off_only_its_own_class() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    fake.blackhole();
+    let attempts = fake.accepted();
+    pool.force_reconnect_as(crate::CallerClass::Unauthenticated)
+        .await;
+    assert_eq!(fake.accepted(), attempts + 1, "the attempt of the first");
+
+    pool.force_reconnect_as(crate::CallerClass::Unauthenticated)
+        .await;
+    assert_eq!(
+        fake.accepted(),
+        attempts + 1,
+        "the second unauthenticated one is held off"
+    );
+    // a standard caller is not held off by it, and the database is slow, not gone
+    fake.restore();
+    let generation = pool.generation();
+    pool.force_reconnect().await;
+    assert_eq!(fake.accepted(), attempts + 2, "the standard one tries");
+    assert_eq!(
+        pool.generation(),
+        generation + 1,
+        "and replaces the connection"
+    );
+}
+
+/// Cancellation: a caller dropped while it holds the reconnect lock (the client reset the call,
+/// or a timeout dropped the request) frees the lock and records no failure, so the next caller
+/// is not held off and not blocked.
+#[tokio::test]
+async fn a_caller_dropped_during_its_attempt_leaves_the_pool_usable() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    hung(&fake, &pool).await;
+    let attempts = fake.accepted();
+
+    let dropped = tokio::time::timeout(
+        StdDuration::from_millis(100),
+        pool.get_as(crate::CallerClass::Unauthenticated),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "premise: the caller was dropped inside its attempt"
+    );
+    assert_eq!(
+        fake.accepted(),
+        attempts + 1,
+        "premise: the attempt had started"
+    );
+    fake.restore();
+
+    let started = Instant::now();
+    assert!(
+        pool.get_as(crate::CallerClass::Unauthenticated)
+            .await
+            .is_ok(),
+        "no lock left behind and no window recorded: the next caller reconnects"
+    );
+    assert!(started.elapsed() < SLACK);
+    assert_eq!(fake.accepted(), attempts + 2);
+}
+
+/// Many callers queued on one reconnect that SUCCEEDS: one attempt for all of them (no thundering
+/// herd of connects), and each of them gets the connection.
+#[tokio::test]
+async fn many_waiters_on_one_successful_reconnect_make_one_attempt() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    assert!(pool.mark_stalled(pool.generation()));
+    let attempts = fake.accepted();
+    let answers = concurrently(40, |i| {
+        let pool = pool.clone();
+        async move {
+            let class = if i % 2 == 0 {
+                crate::CallerClass::Standard
+            } else {
+                crate::CallerClass::Unauthenticated
+            };
+            pool.get_as(class)
+                .await
+                .map(|_| ())
+                .map_err(|_| Status::internal("pool"))
+        }
+    })
+    .await;
+    for (took, answer) in &answers {
+        assert!(answer.is_ok(), "every waiter gets the connection");
+        assert!(*took < SLACK, "{took:?}");
+    }
+    assert_eq!(
+        fake.accepted(),
+        attempts + 1,
+        "one attempt for forty callers"
+    );
+}
+
+/// The enrolment retry after a closed connection, many callers at once, the database UP again:
+/// one forced reconnect for all of them. Each of them used to force one of its own, one after
+/// the other, each replacing the connection the one before it had just made.
+#[tokio::test]
+async fn callers_forcing_a_reconnect_together_make_one_attempt_when_the_database_is_up() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    let attempts = fake.accepted();
+    let generation = pool.generation();
+    let answers = concurrently(8, |_| {
+        let pool = pool.clone();
+        async move {
+            pool.force_reconnect_as(crate::CallerClass::Unauthenticated)
+                .await;
+            Ok(())
+        }
+    })
+    .await;
+    assert_eq!(answers.len(), 8);
+    assert_eq!(
+        fake.accepted(),
+        attempts + 1,
+        "one forced reconnect for the eight of them"
+    );
+    assert_eq!(pool.generation(), generation + 1, "one new connection");
+    assert!(
+        pool.get().await.is_ok(),
+        "and the pool hands it out as before"
+    );
+}
