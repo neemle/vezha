@@ -2014,7 +2014,9 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
             Ok(true) => {}
             Ok(false) => {
                 missing += 1;
-                warn!(%id, %email, "user exists in Vezha but not in Keycloak (use admin UI to delete)");
+                // the account's address is personal data: the id finds the user, the domain tells
+                // which tenant (VEZHA-239)
+                warn!(%id, email_domain = %mail_log_recipient(&email), "user exists in Vezha but not in Keycloak (use admin UI to delete)");
             }
             Err(_) => {
                 errors += 1;
@@ -14023,7 +14025,22 @@ async fn send_email(
     Ok(())
 }
 
-/// What the mail log says about a recipient: the domain after the last `@` (lower case, control
+/// A character a log line must never carry: a control character (a line break, an escape sequence
+/// that recolours or rewrites a terminal), a Unicode line or paragraph separator, or a bidirectional
+/// override / invisible mark (the text would read differently from what it says). The mail log
+/// helpers drop these from anything that came from a mailbox name or an SMTP server.
+fn is_log_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}' | '\u{200E}' | '\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// What the mail log says about a recipient: the domain after the last `@` (lower case, log-unsafe
 /// characters dropped, at most 255 characters), or `-` when there is none (no `@`, or nothing
 /// after it). Never the local part, never a display name.
 fn mail_log_recipient(to: &str) -> String {
@@ -14032,7 +14049,7 @@ fn mail_log_recipient(to: &str) -> String {
             .trim()
             .to_lowercase()
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !is_log_unsafe(*c))
             .take(255)
             .collect(),
         None => String::new(),
@@ -14044,11 +14061,69 @@ fn mail_log_recipient(to: &str) -> String {
     }
 }
 
-/// `text` with every occurrence of the recipient's bare address (ASCII case ignored) replaced by
-/// `<address redacted>`, for texts that come back from an SMTP server or the mail library and may
-/// quote it. The bare address is what sits between `<` and `>` of a `Name <address>` recipient, or
-/// the whole trimmed string. A recipient with no `@` has no address to find; the local part alone
-/// is not searched for (a short one would mangle the text).
+/// A character that can be part of the local part or the domain of an address in running text.
+fn is_address_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+/// A character with its simple lower-case form (the character itself when the lower case is not
+/// exactly one character), so a comparison keeps the character count and never splits one.
+fn fold_char(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+/// `text` with every occurrence of `needle` (Unicode simple case folding) replaced by
+/// `<address redacted>`. With `local_part` the needle is the `local@` of an address: it only counts
+/// at the start of a word (the character before it is not part of an address) and the domain run
+/// after it (letters, digits, `.`, `-`, without a closing `.` or `-`) is replaced with it.
+fn replace_address(text: &str, needle: &str, local_part: bool) -> String {
+    let haystack: Vec<char> = text.chars().collect();
+    let folded: Vec<char> = haystack.iter().map(|c| fold_char(*c)).collect();
+    let needle: Vec<char> = needle.chars().map(fold_char).collect();
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < haystack.len() {
+        let hit = folded[at..].starts_with(&needle)
+            && (!local_part || at == 0 || !is_address_char(haystack[at - 1]));
+        if hit {
+            let start = at + needle.len();
+            let mut end = start;
+            if local_part {
+                while end < haystack.len()
+                    && (haystack[end].is_alphanumeric() || matches!(haystack[end], '.' | '-'))
+                {
+                    end += 1;
+                }
+                while end > start && matches!(haystack[end - 1], '.' | '-') {
+                    end -= 1;
+                }
+            }
+            out.push_str("<address redacted>");
+            at = end;
+        } else {
+            out.push(haystack[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// `text` as it may be logged and returned: every occurrence of the recipient's address replaced by
+/// `<address redacted>` and the log-unsafe characters replaced by a blank, for texts that come back
+/// from an SMTP server (often a remote mail server's own words: "550 <address> unknown") or from
+/// the mail library. The bare address is what sits between `<` and `>` of a `Name <address>`
+/// recipient, or the whole trimmed string. Searched (case folded): the whole address; then
+/// `local@domain` for the local part as written and without a `+tag`, since a server may quote
+/// either or rewrite the domain. A local part with no `@` after it is NOT searched for: a short or
+/// common one ("a", "info", "550") would mangle the very text that makes the error useful, and no
+/// threshold makes the scrub complete. A recipient with no `@` has no address to find.
 fn redact_mail_address(text: &str, to: &str) -> String {
     let to = to.trim();
     let address = match (to.rfind('<'), to.rfind('>')) {
@@ -14056,25 +14131,24 @@ fn redact_mail_address(text: &str, to: &str) -> String {
         _ => to,
     }
     .trim();
-    if !address.contains('@') {
-        return text.to_string();
-    }
-    let (haystack, needle) = (text.as_bytes(), address.as_bytes());
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut at = 0;
-    while at < haystack.len() {
-        if haystack[at..].len() >= needle.len()
-            && haystack[at..at + needle.len()].eq_ignore_ascii_case(needle)
-        {
-            out.extend_from_slice(b"<address redacted>");
-            at += needle.len();
-        } else {
-            out.push(haystack[at]);
-            at += 1;
+    let scrubbed = match address.rsplit_once('@') {
+        None => text.to_string(),
+        Some((local, _)) => {
+            let mut out = replace_address(text, address, false);
+            if !local.is_empty() {
+                out = replace_address(&out, &format!("{local}@"), true);
+                let base = local.split('+').next().unwrap_or("");
+                if !base.is_empty() && base != local {
+                    out = replace_address(&out, &format!("{base}@"), true);
+                }
+            }
+            out
         }
-    }
-    // the needle is whole UTF-8 and UTF-8 is self-synchronising, so a match never splits a char
-    String::from_utf8(out).unwrap_or_else(|_| "<unprintable>".to_string())
+    };
+    scrubbed
+        .chars()
+        .map(|c| if is_log_unsafe(c) { ' ' } else { c })
+        .collect()
 }
 
 fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
