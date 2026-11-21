@@ -11168,8 +11168,13 @@ async fn update_user_role(
 }
 
 /// Block a customer: sets `app_users.blocked_at = NOW()` and disables the
-/// user in Keycloak so token exchange is rejected. Safe to call multiple
-/// times; already-blocked users are refreshed to the current NOW().
+/// user in Keycloak so token exchange is rejected. Idempotent: an already
+/// blocked customer keeps the time of the FIRST block (VEZHA-89). The keeping
+/// is done by the one statement (`COALESCE(blocked_at, NOW())`), not by a read
+/// before it: the row lock the UPDATE takes makes a second block, concurrent or
+/// not, see the value the first one wrote. The answer and the Keycloak calls
+/// are those of a first block; unblock clears the column, so the next block
+/// starts a new time.
 async fn admin_block_customer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11190,7 +11195,7 @@ async fn admin_block_customer(
 
     let row = client
         .query_opt(
-            "UPDATE app_users SET blocked_at = NOW() \
+            "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
              WHERE id = $1 AND deleted_at IS NULL \
              RETURNING id",
             &[&customer_id],

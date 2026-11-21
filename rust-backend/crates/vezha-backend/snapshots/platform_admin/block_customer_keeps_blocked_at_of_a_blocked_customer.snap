@@ -10,7 +10,7 @@ POST /api/platform-admin/customers/{blocked_user_id}/block
 database rows, before -> after the call:
   blocked users: 1 -> 1
   deleted users: 1 -> 1
-  blocked user's blocked_at is still the original 2025-01-01: 1 -> 0
+  blocked user's blocked_at is still the original 2025-01-01: 1 -> 1
 
 keycloak admin API calls the backend made:
   1. POST /realms/master/protocol/openid-connect/token

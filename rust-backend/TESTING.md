@@ -617,7 +617,19 @@ How the runner behaves (details in the `characterization.rs` header):
   which records its 401 / 403, its snapshots and the `?token=` query over a real
   loopback socket. The suite's questionable behaviour (a licence duration that panics the
   handler, Keycloak calls after the database write, no audit rows, ...) is
-  `PINNED_QUESTIONABLE`.
+  `PINNED_QUESTIONABLE`. A block of an already blocked customer keeps the time of
+  the first block (VEZHA-89: the block statement is `SET blocked_at =
+  COALESCE(blocked_at, NOW())`, one statement, so two concurrent blocks cannot
+  disagree; the case `block_customer_keeps_blocked_at_of_a_blocked_customer`
+  pins that the fixture user's 2025-01-01 survives, 1 -> 1, with the same 204 and
+  the same Keycloak calls as a first block). Dedicated database tests in
+  `http_characterization_admin_tests.rs` prove the rest: the same 204, no audit
+  row and the original `blockedAt` in the customer list after two blocks; a block of a
+  never-blocked customer sets now, an unblock clears the column and the next block
+  sets a new time; four concurrent blocks leave one time; a block held at the row
+  lock keeps the time another session committed while it waited (the race without
+  luck: a block that read first and wrote after, or wrote unconditionally, fails it);
+  and the owner gate of VEZHA-163 still refuses an owner blocked twice.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
