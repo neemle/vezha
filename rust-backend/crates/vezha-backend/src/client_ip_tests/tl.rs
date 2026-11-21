@@ -16,9 +16,7 @@ use super::{
     ACKNOWLEDGE, NOT_THROTTLED, THROTTLED, app_with_count, login, owner_request, peer_of,
     stored_ips,
 };
-use crate::characterization::{
-    Env, TestDirs, assert_clean_environment, build_database_app,
-};
+use crate::characterization::{Env, TestDirs, assert_clean_environment, build_database_app};
 use crate::client_ip::{
     ClientIpPolicy, NO_PEER_WARNING, PRODUCTION_WITHOUT_PROXY_COUNT_WARNING, startup_advice,
     throttle_key,
@@ -37,7 +35,10 @@ fn unit_an_ipv6_address_is_throttled_by_its_64_prefix_and_an_ipv4_address_by_its
     assert_eq!(throttle_key("2001:db8:1:2::"), "2001:db8:1:2::/64");
     assert_eq!(throttle_key("::1"), "::/64");
     // the neighbouring /64 is another client
-    assert_ne!(throttle_key("2001:db8:1:2::1"), throttle_key("2001:db8:1:3::1"));
+    assert_ne!(
+        throttle_key("2001:db8:1:2::1"),
+        throttle_key("2001:db8:1:3::1")
+    );
     // an IPv4 address and an IPv6 prefix never share a key; what is not an address is left
     // alone (the stamped value is always an address, but the function must not panic)
     assert_ne!(throttle_key("0.0.0.0"), throttle_key("::"));
@@ -60,7 +61,10 @@ async fn http_an_ipv6_client_cannot_dodge_the_login_throttle_by_rotating_inside_
         "2001:db8:209:a1:1:2:3:4",
     ] {
         let r = login(&app, &[], Some(peer_of(rotated))).await;
-        assert_eq!(r.status, THROTTLED, "{rotated} is the same /64 as the first");
+        assert_eq!(
+            r.status, THROTTLED,
+            "{rotated} is the same /64 as the first"
+        );
     }
     // another /64 is another client, and so is an IPv4 address
     let r = login(&app, &[], Some(peer_of("2001:db8:209:a2::1"))).await;
@@ -105,7 +109,10 @@ async fn http_a_request_with_no_peer_is_warned_about_once_per_ten_minutes() {
     let start = Instant::now();
     assert!(policy.no_peer_warning_due(start));
     assert!(!policy.no_peer_warning_due(start + Duration::from_secs(599)));
-    assert!(policy.warning_due(start), "the other warning has its own memory");
+    assert!(
+        policy.warning_due(start),
+        "the other warning has its own memory"
+    );
     assert!(policy.no_peer_warning_due(start + Duration::from_secs(600)));
     // what the warning says, and nothing of the caller's
     assert!(NO_PEER_WARNING.contains("no peer address"));
@@ -120,7 +127,11 @@ fn unit_production_with_no_trusted_proxy_count_is_advised_at_start_and_nothing_e
     );
     assert_eq!(startup_advice(true, 1), None);
     assert_eq!(startup_advice(true, 2), None);
-    assert_eq!(startup_advice(false, 0), None, "a development start is quiet");
+    assert_eq!(
+        startup_advice(false, 0),
+        None,
+        "a development start is quiet"
+    );
     assert_eq!(startup_advice(false, 1), None);
     for needle in [
         "PRODUCTION is set",
@@ -140,7 +151,8 @@ fn unit_production_with_no_trusted_proxy_count_is_advised_at_start_and_nothing_e
         .expect("run_business_api");
     let end = main[start..].find("\n}\n").expect("end") + start;
     assert!(
-        main[start..end].contains("client_ip::startup_advice(!expose_swagger, trusted_proxy_count)"),
+        main[start..end]
+            .contains("client_ip::startup_advice(!expose_swagger, trusted_proxy_count)"),
         "run_business_api must log the advice for PRODUCTION without a count"
     );
     let limiter = main
