@@ -2539,9 +2539,25 @@ async fn dispatch_tunnel_command(
         _ => return,
     };
     let mut params = HashMap::from([("session_id".to_string(), session_id.to_string())]);
-    if cmd == 16 && !payload.is_empty() {
-        let cid = String::from_utf8_lossy(&payload).to_string();
-        params.insert("container_id".to_string(), cid);
+    if cmd == 16 {
+        // The payload is the container id a publisher on `vezha.tunnel.*` chose (VEZHA-210: who
+        // can publish there is not decided here). Check it with the rule the HTTP routes use
+        // (VEZHA-196) before it reaches the agent: defence in depth, the agent checks it too.
+        // A missing, non-UTF-8 or invalid id starts nothing.
+        let valid = std::str::from_utf8(&payload)
+            .ok()
+            .filter(|id| crate::is_valid_container_id(id));
+        let Some(cid) = valid else {
+            warn!(
+                %server_id,
+                session_id,
+                payload_len = payload.len(),
+                payload = ?String::from_utf8_lossy(&payload).chars().take(64).collect::<String>(),
+                "dropped a start-docker-exec tunnel command: the container id is missing or invalid"
+            );
+            return;
+        };
+        params.insert("container_id".to_string(), cid.to_string());
     }
     let _ = hub.fire_command(server_id, cmd, params).await;
 }
@@ -3465,3 +3481,6 @@ mod db_outage_tests;
 
 #[cfg(test)]
 mod enrolment_retry_tests;
+
+#[cfg(test)]
+mod tunnel_consumer_tests;

@@ -10,7 +10,7 @@ content-type: application/json
 
 {
   "accepted": true,
-  "downloadUrl": "https://app.vezha.test/api/downloads/vezha-agent-linux-musl-x86_64",
+  "downloadUrl": "https://public.vezha.test/api/downloads/vezha-agent-linux-musl-x86_64",
   "expectedSha256": "<token>",
   "fileSize": 41,
   "targetVersion": "<latest-agent-version>"

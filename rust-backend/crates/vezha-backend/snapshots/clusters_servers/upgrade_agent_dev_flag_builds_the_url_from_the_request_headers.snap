@@ -1,7 +1,8 @@
 POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
 > auth: bearer token of a cluster owner
-> header: host: attacker.example
-> agent: a Linux agent binary is installed and the agent of server web-01 is connected
+> header: x-forwarded-host: dev.vezha.test:8443
+> header: x-forwarded-proto: http
+> agent: a Linux agent binary is installed and the agent of server web-01 is connected; PUBLIC_BASE_URL is not set, INSECURE_DEV_UPGRADE_URL_FROM_HEADERS is on
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 
 202 Accepted
@@ -9,7 +10,7 @@ content-type: application/json
 
 {
   "accepted": true,
-  "downloadUrl": "https://attacker.example/api/downloads/vezha-agent-linux-musl-x86_64",
+  "downloadUrl": "http://dev.vezha.test:8443/api/downloads/vezha-agent-linux-musl-x86_64",
   "expectedSha256": "<token>",
   "fileSize": 41,
   "targetVersion": "<latest-agent-version>"

@@ -165,6 +165,10 @@ services:
       PRODUNCTION: ${PRODUNCTION:-}
       produnction: ${produnction:-}
       GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/app/geoip/GeoLite2-Country.mmdb}
+      # VEZHA-225: where agents download their upgrade from (scheme + host, no path); blank =
+      # unset = the upgrade action is refused. For local development only, with it blank,
+      # INSECURE_DEV_UPGRADE_URL_FROM_HEADERS=1 in .env builds the URL from the request headers.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     depends_on:
       postgres:
         condition: service_healthy

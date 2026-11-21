@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Build-time-embedded Ed25519 signing public key (hex-encoded, 64
 /// chars = 32 bytes). Generated once by the operator on a workstation
@@ -26,13 +27,15 @@ pub async fn perform_upgrade(
     expected_sha256: &str,
     target_version: &str,
     signature_b64: &str,
+    expected_size: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
-        "Upgrade requested: {} (sha={}, url={}, signed={})",
+        "Upgrade requested: {} (sha={}, url={}, signed={}, size={:?})",
         target_version,
         expected_sha256,
         url,
         !signature_b64.is_empty(),
+        expected_size,
     );
 
     if url.is_empty() {
@@ -64,6 +67,9 @@ pub async fn perform_upgrade(
         );
     }
 
+    // One upgrade at a time (see UPGRADE_RUNNING).
+    let slot = UpgradeSlot::take().ok_or("another upgrade is already running")?;
+
     // 1. Find the install path (NOT current_exe, which is memfd for xsfx)
     let install_path = resolve_install_path()?;
     tracing::info!("Install path: {}", install_path.display());
@@ -72,18 +78,14 @@ pub async fn perform_upgrade(
     let tmp_path = install_path.with_extension("new");
     // Clean up any leftover from a previous failed attempt
     let _ = fs::remove_file(&tmp_path);
-    download_file(url, &tmp_path).await?;
-
-    // 3. Verify SHA256
-    let actual_sha = sha256_file(&tmp_path)?;
-    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "checksum mismatch: expected {}, got {}",
-            expected_sha256, actual_sha
-        )
-        .into());
-    }
+    // 3. Download (bounded, streamed, hashed as it arrives) and verify SHA256
+    let actual_sha = download_verified(
+        url,
+        expected_sha256,
+        &tmp_path,
+        &download_limits(expected_size),
+    )
+    .await?;
 
     // 4. Verify Ed25519 signature over the SHA256 bytes (when enforced).
     if !SIGNING_PUBKEY_HEX.is_empty() {
@@ -105,6 +107,8 @@ pub async fn perform_upgrade(
     swap_binary(&install_path, &tmp_path)?;
 
     tracing::info!("Binary swapped. Restarting service shortly...");
+    // Keep the slot until the process is gone: no second upgrade in the meantime.
+    std::mem::forget(slot);
     // Return first so the caller can send the success CommandResult over
     // gRPC (previously the process exited before it was ever sent), then
     // restart after a short grace period.
@@ -302,25 +306,268 @@ fn resolve_install_path() -> Result<PathBuf, Box<dyn std::error::Error + Send + 
     Err("unsupported platform".into())
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The largest body an upgrade download may have when the cloud did not say how big the binary
+/// is (an older backend sends no `expected_size`), and the ceiling when it did. The agent
+/// binaries are a few tens of megabytes; this is a limit on what an unbounded body can cost, not
+/// a size to aim at (VEZHA-225).
+pub const MAX_UPGRADE_BYTES: u64 = 256 * 1024 * 1024;
+/// The bound on the whole download, connect to the last byte: a server that sends a byte a
+/// minute cannot hold the upgrade (and its temp file) open forever.
+pub const UPGRADE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// The bound on opening the connection.
+pub const UPGRADE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The redirects of the same host one download follows (a proxy's http -> https hop and a CDN
+/// path rewrite are the usual ones).
+const MAX_UPGRADE_REDIRECTS: usize = 3;
+
+/// What one upgrade download may cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadLimits {
+    /// The body may not be longer than this (a longer `Content-Length` is refused before the body
+    /// is read, a stream without one is cut at the limit).
+    pub max_bytes: u64,
+    /// Connect to the last byte.
+    pub total_timeout: Duration,
+    pub connect_timeout: Duration,
+}
+
+/// The `expected_size` parameter of an upgrade command: a whole number of bytes written with
+/// ASCII digits only; anything else (absent, empty, signed, spaced, too big for a `u64`) is
+/// "no size", and the download is then bounded by [`MAX_UPGRADE_BYTES`].
+pub fn expected_size_param(params: &std::collections::HashMap<String, String>) -> Option<u64> {
+    let value = params.get("expected_size")?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+/// The limits for a download of a binary the cloud says is `expected_size` bytes: exactly that
+/// size (the SHA-256 would refuse any other length anyway), never above [`MAX_UPGRADE_BYTES`];
+/// without a usable size, [`MAX_UPGRADE_BYTES`].
+pub fn download_limits(expected_size: Option<u64>) -> DownloadLimits {
+    let max_bytes = match expected_size {
+        Some(n) if n > 0 => n.min(MAX_UPGRADE_BYTES),
+        _ => MAX_UPGRADE_BYTES,
+    };
+    DownloadLimits {
+        max_bytes,
+        total_timeout: UPGRADE_DOWNLOAD_TIMEOUT,
+        connect_timeout: UPGRADE_CONNECT_TIMEOUT,
+    }
+}
+
+/// Download `url` to `dest` under `limits`, streaming: the body goes to the file chunk by chunk
+/// while its SHA-256 is computed, nothing is held in memory but one chunk, and the file is
+/// removed on any failure. Returns the SHA-256 (lowercase hex) of what was written.
 async fn download_file(
     url: &str,
     dest: &Path,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let response = reqwest::Client::new().get(url).send().await?;
-    if !response.status().is_success() {
-        return Err(format!("download failed: HTTP {}", response.status()).into());
+    limits: &DownloadLimits,
+) -> Result<String, BoxError> {
+    // The file goes with the guard unless the download ends well: an error, a timeout, and also a
+    // future that is dropped half way (the task was aborted) leave nothing next to the install.
+    let mut guard = RemoveOnDrop::new(dest);
+    let outcome = match tokio::time::timeout(
+        limits.total_timeout,
+        download_stream(url, dest, limits),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "download timed out after {} s",
+            limits.total_timeout.as_secs_f64()
+        )
+        .into()),
+    };
+    if outcome.is_ok() {
+        guard.keep();
     }
-    let bytes = response.bytes().await?;
-    fs::write(dest, &bytes)?;
-    Ok(())
+    outcome
 }
 
-fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+/// Removes a file when dropped, unless [`RemoveOnDrop::keep`] was called.
+struct RemoveOnDrop<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> RemoveOnDrop<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn keep(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+/// Only one upgrade at a time: two downloads to the same temp file would leave the installed
+/// binary a mix of the two (the first to finish renames the file the second is still writing
+/// into place), and the restart of the first would then run a half-written binary.
+static UPGRADE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The right to upgrade; released when dropped (an error, a cancelled task). A successful upgrade
+/// keeps it until the process exits (a second command in the 2 s before the restart is refused).
+struct UpgradeSlot;
+
+impl UpgradeSlot {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        UPGRADE_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for UpgradeSlot {
+    fn drop(&mut self) {
+        UPGRADE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn download_stream(
+    url: &str,
+    dest: &Path,
+    limits: &DownloadLimits,
+) -> Result<String, BoxError> {
     use sha2::{Digest, Sha256};
-    let data = fs::read(path)?;
+    use tokio::io::AsyncWriteExt;
+
+    let origin = reqwest::Url::parse(url).map_err(|e| format!("invalid download_url: {e}"))?;
+    if !matches!(origin.scheme(), "http" | "https") {
+        return Err(format!(
+            "download refused: scheme {:?} is not http(s)",
+            origin.scheme()
+        )
+        .into());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(limits.connect_timeout)
+        .redirect(same_host_redirects(&origin))
+        .build()?;
+    let mut response = client.get(origin).send().await?;
+    let status = response.status();
+    if status.is_redirection() {
+        // The policy stopped it: another host, a drop from https to http, or too many hops.
+        let to = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("?");
+        return Err(format!(
+            "download refused: redirect ({status}) to {to} not followed (another host, \
+             https to http, or too many redirects)"
+        )
+        .into());
+    }
+    if !status.is_success() {
+        return Err(format!("download failed: HTTP {status}").into());
+    }
+    if let Some(len) = response.content_length() {
+        if len > limits.max_bytes {
+            return Err(format!(
+                "download refused: Content-Length {len} exceeds the limit of {} bytes",
+                limits.max_bytes
+            )
+            .into());
+        }
+    }
+
+    // A fresh file that is ours alone: `create_new` (O_EXCL) never follows a symlink left at the
+    // name, and 0600 until the hash has passed (the swap makes it executable).
+    let _ = fs::remove_file(dest);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(dest).await?;
     let mut hasher = Sha256::new();
-    hasher.update(&data);
+    let mut written: u64 = 0;
+    while let Some(chunk) = response.chunk().await? {
+        written += chunk.len() as u64;
+        if written > limits.max_bytes {
+            return Err(format!(
+                "download refused: the body exceeds the limit of {} bytes",
+                limits.max_bytes
+            )
+            .into());
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    file.sync_all().await?;
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Whether the download that started at `origin` may follow a redirect to `next`, after the
+/// requests in `previous` (the first of them is the `origin` itself): the same host AND the same
+/// port (a redirect to another port of the host reaches another service of it), the one exception
+/// being a proxy's plain `http` -> `https` hop between the default ports; never from https to
+/// http; no user info in the target; at most [`MAX_UPGRADE_REDIRECTS`] redirects.
+fn redirect_allowed(origin: &reqwest::Url, previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    let same_host = match (origin.host_str(), next.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    let same_port = next.port_or_known_default() == origin.port_or_known_default();
+    let default_ports_upgrade = origin.scheme() == "http"
+        && origin.port().is_none()
+        && next.scheme() == "https"
+        && next.port().is_none();
+    let downgrade =
+        next.scheme() == "http" && previous.last().is_some_and(|prev| prev.scheme() == "https");
+    let user_info = !next.username().is_empty() || next.password().is_some();
+    same_host
+        && (same_port || default_ports_upgrade)
+        && !downgrade
+        && !user_info
+        && previous.len() <= MAX_UPGRADE_REDIRECTS
+}
+
+/// The redirect policy of a download: [`redirect_allowed`]; anything else is stopped (the 3xx
+/// answer comes back and [`download_stream`] refuses it).
+fn same_host_redirects(origin: &reqwest::Url) -> reqwest::redirect::Policy {
+    let origin = origin.clone();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if redirect_allowed(&origin, attempt.previous(), attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Download to `dest` and check the SHA-256: on a mismatch (or any failure) `dest` is gone.
+async fn download_verified(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+    limits: &DownloadLimits,
+) -> Result<String, BoxError> {
+    let actual_sha = download_file(url, dest, limits).await?;
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "checksum mismatch: expected {}, got {}",
+            expected_sha256, actual_sha
+        )
+        .into());
+    }
+    Ok(actual_sha)
 }
 
 #[cfg(unix)]
@@ -354,3 +601,6 @@ fn swap_binary(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

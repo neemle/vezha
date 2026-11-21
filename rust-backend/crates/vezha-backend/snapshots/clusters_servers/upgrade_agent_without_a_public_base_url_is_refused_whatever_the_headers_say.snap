@@ -1,0 +1,15 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+> auth: bearer token of a cluster owner
+> header: host: attacker.example
+> header: x-forwarded-host: attacker.example:8443
+> header: x-forwarded-proto: http
+> agent: a Linux agent binary is installed and the agent of server web-01 is connected; PUBLIC_BASE_URL is not set
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+503 Service Unavailable
+content-type: application/json
+
+{
+  "code": "0x000D0016",
+  "error": "agent upgrade is not available: the server has no PUBLIC_BASE_URL configured"
+}

@@ -157,6 +157,11 @@ services:
       SMTP_FROM: ${VEZHA_SMTP_FROM}
       TELEGRAM_BOT_TOKEN: ${VEZHA_TELEGRAM_BOT_TOKEN}
       GEOIP_DB_PATH: ${VEZHA_GEOIP_DB_PATH}
+      # VEZHA-225: the public base URL agents download their upgrade from (scheme + host, no path).
+      # Without it the "upgrade agent" action is refused (503): the URL is never taken from the
+      # request's Host / X-Forwarded-Host. Uncomment together with VEZHA_PUBLIC_BASE_URL in
+      # stack.env (see DEPLOY.md, "Agent upgrades").
+      # PUBLIC_BASE_URL: ${VEZHA_PUBLIC_BASE_URL}
       VEZHA_TOPN_DEFAULT: ${VEZHA_TOPN_DEFAULT}
       LIVEVIEW_BUFFER_MINUTES: ${VEZHA_LIVEVIEW_BUFFER_MINUTES}
       DEFAULT_METRIC_WINDOW_SECONDS: ${VEZHA_DEFAULT_METRIC_WINDOW_SECONDS}
