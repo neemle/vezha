@@ -2765,6 +2765,100 @@ async fn a_terminal_browser_that_keeps_reading_gets_every_frame_once_in_order_an
     );
 }
 
+/// THE REPRO OF D1 (VEZHA-241 QA, branch `vezha241-qa-repro`, commit 0b455fd), a known failure of the
+/// dev tip that passes with the fix of the TL review. The frame that waits for room is released not
+/// when the browser reads but when the kernel send buffer of the relay's socket has drained far
+/// enough to signal "writable" again (Linux wakes a writer only when about half of the queued bytes
+/// are gone), so against a steady reader of a few hundred KB/s the wait for ONE frame lasted longer
+/// than the bound and the hub closed the tunnel (and killed the shell) of a browser that was
+/// reading all the time. The fix is `TCP_NOTSENT_LOWAT` on the browser sockets (`browser_socket.rs`:
+/// the socket is writable again as soon as its UNSENT backlog is small); the plain-tier tests of
+/// `tunnel_relay_tests.rs` pin it at 30, 50 and 100 frames a second with the production bound.
+///
+/// The policy side of the same route: a browser that reads SLOWLY but steadily (about 200 frames a
+/// second, a full channel the whole time) is not stalled. 6000 frames of 4 KiB are flooded at it
+/// (more than the channel and the kernel buffers hold, so the stream task of the agent waits for
+/// room all along); its tunnel is never cut off, no stop is sent, and every frame arrives once and
+/// in order. The bound is lowered to 1.5 s, so the 7.5 s of slow reading is five bounds.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_terminal_browser_that_reads_slowly_but_steadily_keeps_its_tunnel_under_a_flood() {
+    const FRAMES: u32 = 6000;
+    const SLOWLY: u32 = 1500;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let hub = built.app.state.agent_hub.clone();
+    hub.set_tunnel_send_timeout(Duration::from_millis(1500));
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let mark = agent.mark();
+    let flood = async {
+        for n in 0..FRAMES {
+            let mut frame = vec![b'y'; 4096];
+            frame[..4].copy_from_slice(&n.to_be_bytes());
+            agent.send_terminal(&session, &frame, 1).await;
+        }
+    };
+    let reader = async {
+        let started = std::time::Instant::now();
+        for n in 0..FRAMES {
+            let frame = match loop {
+                match ws.next_event(STEP).await {
+                    Some(WsEvent::Ping(_) | WsEvent::Pong(_)) => continue,
+                    event => break event,
+                }
+            } {
+                Some(WsEvent::Binary(frame)) => frame,
+                other => {
+                    let stops = agent
+                        .received_since(mark)
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                r,
+                                Received::Command {
+                                    command_type: 9,
+                                    ..
+                                }
+                            )
+                        })
+                        .count();
+                    panic!(
+                        "the socket ended at frame {n} of {FRAMES} after {:?}: {other:?}; \
+                         tunnels in the hub {}, stops sent to the agent {stops}",
+                        started.elapsed(),
+                        hub.tunnel_count().await
+                    );
+                }
+            };
+            assert_eq!(
+                u32::from_be_bytes(frame[..4].try_into().unwrap()),
+                n,
+                "a frame came out of order, twice, or not at all"
+            );
+            if n < SLOWLY {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        started.elapsed()
+    };
+    let (_, took) = tokio::join!(flood, reader);
+    assert!(
+        took >= Duration::from_secs(5),
+        "the slow part of the read took {took:?}: the channel was not full for several bounds"
+    );
+    assert_eq!(hub.tunnel_count().await, 1, "a slow reader was cut off");
+    assert!(
+        !agent.received_since(mark).iter().any(|r| matches!(
+            r,
+            Received::Command {
+                command_type: 9,
+                ..
+            }
+        )),
+        "the hub stopped the session of a browser that was reading"
+    );
+}
+
 // ---- tunnels to an agent on ANOTHER node (the NATS relay) -------------------
 
 /// Opens a tunnel against an app whose agent is NOT in this node's hub but NATS

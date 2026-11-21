@@ -8,7 +8,7 @@ use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
 use futures_util::{Stream, StreamExt};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use tokio_postgres::Client;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
@@ -70,10 +70,22 @@ pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// How long a tunnel frame from an agent waits for room in the full channel of its browser
 /// consumer before that tunnel is closed (VEZHA-241). The wait is on the agent's own stream
 /// task, which also carries its telemetry, command results and the cleanup at the end of its
-/// stream: a consumer that is slow but reading within this keeps its tunnel (the 8 MiB buffer
-/// absorbs bursts), one that does not is cut off and the stream goes on. A working policy of
-/// the orchestrator of VEZHA-241 (the owner may change the value); tests lower it per hub
-/// (`AgentHub::set_tunnel_send_timeout`).
+/// stream.
+///
+/// THE POLICY: a consumer that is slow but READING keeps its tunnel, however long a flood lasts
+/// (the 8 MiB channel absorbs bursts and then the agent is held back, which is the backpressure
+/// a `cat bigfile` needs); only a consumer that STOPS reading is closed. "Stops reading" is
+/// measured as: the channel is full and no frame was taken out of it for this long. The relay
+/// takes a frame out as soon as its socket has taken the previous one, and with
+/// `TCP_NOTSENT_LOWAT` on the browser sockets (`browser_socket.rs`) that is about one frame of
+/// 4 KiB per `bound`, so the consumer is kept as long as it reads about 1 KB/s or more and is
+/// cut off below that. (Without the option the kernel reports a socket writable again only
+/// after half of its 4 MiB send buffer drained, and the same bound cut off readers of a few
+/// hundred KB/s: VEZHA-241 QA, defect D1.) A dead browser is found when its buffers are full
+/// (the channel's 8 MiB plus the kernel's) plus one bound.
+///
+/// A working policy of the orchestrator of VEZHA-241 (the owner may change the value); tests
+/// lower it per hub (`AgentHub::set_tunnel_send_timeout`).
 pub(crate) const TUNNEL_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
@@ -104,10 +116,32 @@ struct TunnelEntry {
     tx: mpsc::Sender<Vec<u8>>,
     /// Set just before the hub drops `tx` because the stream ended (see [`TunnelGuard`]).
     stream_ended: Arc<AtomicBool>,
+    /// Set (and the relay woken) when the hub closes the tunnel because its consumer stopped
+    /// reading (VEZHA-241): the relay may be blocked in `socket.send` to that consumer, which
+    /// the dropped sender cannot interrupt.
+    stall: Arc<StallSignal>,
     /// The command type that stops the agent-side session (VEZHA-175): when a newer stream
     /// replaces the stream that runs the session, the hub sends it to the OLD stream before it
     /// lets the old stream's channel go (the replaced live agent would keep the shell otherwise).
     stop_cmd: Option<i32>,
+}
+
+/// How the hub tells the relay of a tunnel that it closed the tunnel because the browser stopped
+/// reading (VEZHA-241). The sender of the channel is dropped as well, but the relay can be inside
+/// `socket.send` to the stalled browser, where nothing but this wakes it: it then ends the socket
+/// (a close frame if the socket still takes one) instead of staying until the browser reads.
+#[derive(Default)]
+struct StallSignal {
+    closed: AtomicBool,
+    wake: Notify,
+}
+
+impl StallSignal {
+    /// The hub: the flag first, then the wake (a permit is kept when nobody waits yet).
+    fn signal(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
 }
 
 /// A tunnel the hub closed because the stream that owned it was replaced or ended.
@@ -1255,6 +1289,7 @@ impl AgentHub {
         stop_cmd: Option<i32>,
     ) -> TunnelGuard {
         let stream_ended = Arc::new(AtomicBool::new(false));
+        let stall = Arc::new(StallSignal::default());
         let recorded;
         {
             // order: tunnel_senders, then connections
@@ -1281,6 +1316,7 @@ impl AgentHub {
                             generation,
                             tx,
                             stream_ended: stream_ended.clone(),
+                            stall: stall.clone(),
                             stop_cmd,
                         },
                     );
@@ -1298,6 +1334,7 @@ impl AgentHub {
             senders: self.tunnel_senders.clone(),
             session_id,
             stream_ended,
+            stall,
             server_id,
             generation: recorded,
         }
@@ -1390,11 +1427,20 @@ impl AgentHub {
     /// THE WAIT FOR ROOM IS BOUNDED (VEZHA-241): this runs on the agent's own stream task, so a
     /// browser that stopped reading (a full channel, 8 MiB in production) would otherwise stop
     /// that agent's telemetry, command results and the cleanup at the end of its stream for as
-    /// long as the browser stays stalled. A consumer that is slow but reading keeps its tunnel
-    /// (a send that finds room within [`AgentHub::tunnel_send_timeout`], [`TUNNEL_SEND_TIMEOUT`]
-    /// by default, is a burst absorbed, as before). One that does not is cut off: only THAT
-    /// tunnel is closed ([`AgentHub::close_stalled_tunnel`]), the frame that found no room is
-    /// dropped with it, and the stream goes on.
+    /// long as the browser stays stalled. A frame that finds the channel full waits for room, at
+    /// most [`AgentHub::tunnel_send_timeout`] ([`TUNNEL_SEND_TIMEOUT`] by default): a consumer
+    /// that is slow but reading frees a slot within that (the relay's send completes as the
+    /// socket takes the bytes, see `browser_socket.rs`) and keeps its tunnel, the burst
+    /// backpressure of the 8 MiB buffer is unchanged. One that does not is cut off: THAT tunnel
+    /// is closed ([`AgentHub::close_stalled_tunnel`]), the frame that found no room is dropped
+    /// with it, and the stream goes on.
+    ///
+    /// The other tunnels of the same agent that had frames queued when the wait began and had
+    /// none taken by the end of it are closed in the same breath ("companions"): this task is the
+    /// only sender into any of them and it was right here, so a channel that holds as much as it
+    /// did has not had one frame read for the whole bound. That is the very test the frame that
+    /// waited failed. Without it every stalled tunnel of an agent would cost its stream one
+    /// bound in turn (4 stalled browsers: 16 s before the agent's other traffic moved).
     pub(crate) async fn deliver_tunnel_data(
         &self,
         session_id: &str,
@@ -1412,12 +1458,9 @@ impl AgentHub {
         let target = {
             let tunnels = self.tunnel_senders.read().await;
             match tunnels.get(session_id) {
-                Some(tunnel) if tunnel.server_id == from_server_id => Some(StalledCandidate {
-                    tx: tunnel.tx.clone(),
-                    own: tunnel.stream_ended.clone(),
-                    generation: tunnel.generation,
-                    stop_cmd: tunnel.stop_cmd,
-                }),
+                Some(tunnel) if tunnel.server_id == from_server_id => {
+                    Some(TunnelHandle::of(session_id, tunnel))
+                }
                 Some(tunnel) => {
                     warn!(
                         %session_id, %from_server_id, expected = %tunnel.server_id,
@@ -1434,6 +1477,11 @@ impl AgentHub {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
             Err(mpsc::error::TrySendError::Full(data)) => data,
         };
+        // The wait begins: note which other tunnels of this agent hold frames, and how many
+        // slots they have free now (see the companions above).
+        let companions = self
+            .companions_with_queued_frames(from_server_id, &target)
+            .await;
         // No lock is held here. `send_timeout` is cancel safe (the frame is dropped when this
         // future is: the stream was evicted, or it ended).
         match target
@@ -1443,10 +1491,37 @@ impl AgentHub {
         {
             Ok(()) | Err(mpsc::error::SendTimeoutError::Closed(_)) => {}
             Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
-                self.close_stalled_tunnel(session_id, from_server_id, target)
-                    .await;
+                self.close_stalled_tunnel(from_server_id, target).await;
+                for companion in companions {
+                    if !companion.tx.is_closed() && companion.tx.capacity() == companion.free {
+                        self.close_stalled_tunnel(from_server_id, companion).await;
+                    }
+                }
             }
         }
+    }
+
+    /// The other tunnels of the stream `target` runs on that hold at least one frame right now,
+    /// each with the number of free slots its channel has (see
+    /// [`AgentHub::deliver_tunnel_data`], "companions"). Takes the read lock for the scan only.
+    async fn companions_with_queued_frames(
+        &self,
+        server_id: Uuid,
+        target: &TunnelHandle,
+    ) -> Vec<TunnelHandle> {
+        self.tunnel_senders
+            .read()
+            .await
+            .iter()
+            .filter(|(session_id, tunnel)| {
+                session_id.as_str() != target.session_id
+                    && tunnel.server_id == server_id
+                    && tunnel.generation == target.generation
+                    && !tunnel.tx.is_closed()
+                    && tunnel.tx.capacity() < tunnel.tx.max_capacity()
+            })
+            .map(|(session_id, tunnel)| TunnelHandle::of(session_id, tunnel))
+            .collect()
     }
 
     /// The bound of the wait for room in a tunnel's channel (see [`TUNNEL_SEND_TIMEOUT`]).
@@ -1466,7 +1541,9 @@ impl AgentHub {
     /// again, or a tunnel already swept by the end of its stream, is left alone) and the flag of
     /// its guard is set before the sender goes, so the relay loop that finds its channel closed
     /// sends no second stop. Dropping the hub's sender ends the relay loop of the browser socket
-    /// once it has read what was queued, the same way the end of a stream does (VEZHA-199).
+    /// once it has read what was queued, the same way the end of a stream does (VEZHA-199), and
+    /// the relay is woken by [`TunnelGuard::stalled`] in case it is stuck in `socket.send` to
+    /// the stalled browser: it then ends the socket at once.
     ///
     /// The agent learns of it: the stop command of the session's kind goes to the stream that
     /// runs the session (the entry's generation, still the registered one), so its shell, VNC or
@@ -1477,25 +1554,21 @@ impl AgentHub {
     ///
     /// One `warn` per tunnel: the entry is removed here once, and later frames of the session
     /// find no entry.
-    async fn close_stalled_tunnel(
-        &self,
-        session_id: &str,
-        server_id: Uuid,
-        stalled: StalledCandidate,
-    ) {
+    async fn close_stalled_tunnel(&self, server_id: Uuid, stalled: TunnelHandle) {
         {
             let mut tunnels = self.tunnel_senders.write().await;
             let still_ours = tunnels
-                .get(session_id)
+                .get(&stalled.session_id)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.stream_ended, &stalled.own));
             if !still_ours {
                 return;
             }
             stalled.own.store(true, Ordering::SeqCst);
-            tunnels.remove(session_id);
+            stalled.stall.signal();
+            tunnels.remove(&stalled.session_id);
         }
         warn!(
-            %server_id, %session_id, generation = stalled.generation,
+            %server_id, session_id = %stalled.session_id, generation = stalled.generation,
             timeout_ms = self.tunnel_send_timeout_ms.load(Ordering::Relaxed),
             "tunnel closed: its consumer did not read for the whole bound while its channel was full",
         );
@@ -1517,22 +1590,40 @@ impl AgentHub {
                 server_id,
                 stalled.generation,
                 tx,
-                vec![Ok(stop_message(stop_cmd, session_id))],
+                vec![Ok(stop_message(stop_cmd, &stalled.session_id))],
             );
         }
     }
 }
 
-/// What a tunnel delivery keeps of its entry once the registry lock is released (VEZHA-241):
-/// the sender, the identity of the entry, and what the hub needs to close it when its consumer
+/// What a tunnel delivery keeps of an entry once the registry lock is released (VEZHA-241): the
+/// sender, the identity of the entry, and what the hub needs to close it when its consumer
 /// stalls.
-struct StalledCandidate {
+struct TunnelHandle {
+    session_id: String,
     tx: mpsc::Sender<Vec<u8>>,
     /// The entry's flag: told apart from another entry under the same session id by
     /// [`Arc::ptr_eq`], and set when the hub closes the tunnel.
     own: Arc<AtomicBool>,
+    stall: Arc<StallSignal>,
     generation: StreamGeneration,
     stop_cmd: Option<i32>,
+    /// The free slots of the channel when the handle was taken (what a companion is judged by).
+    free: usize,
+}
+
+impl TunnelHandle {
+    fn of(session_id: &str, tunnel: &TunnelEntry) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            tx: tunnel.tx.clone(),
+            own: tunnel.stream_ended.clone(),
+            stall: tunnel.stall.clone(),
+            generation: tunnel.generation,
+            stop_cmd: tunnel.stop_cmd,
+            free: tunnel.tx.capacity(),
+        }
+    }
 }
 
 /// RAII handle returned by `AgentHub::register_tunnel_guarded`. Dropping
@@ -1549,6 +1640,7 @@ pub struct TunnelGuard {
     senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
     session_id: String,
     stream_ended: Arc<AtomicBool>,
+    stall: Arc<StallSignal>,
     /// The server the tunnel was opened for.
     server_id: Uuid,
     /// The generation of the stream the tunnel was recorded on (`None`: no stream was
@@ -1567,6 +1659,21 @@ impl TunnelGuard {
     /// sender that ends the loop.
     pub fn agent_stream_ended(&self) -> bool {
         self.stream_ended.load(Ordering::SeqCst)
+    }
+
+    /// True when the hub closed this tunnel because its consumer stopped reading (VEZHA-241):
+    /// the output still queued for it was not taken and will not be, and the browser has to be
+    /// told ([`TunnelGuard::stalled`] wakes the relay that is stuck sending to it).
+    pub fn closed_for_stall(&self) -> bool {
+        self.stall.closed.load(Ordering::SeqCst)
+    }
+
+    /// Resolves when the hub closes this tunnel because its consumer stopped reading
+    /// (VEZHA-241), at once if it already has (the wake is kept). The relay races its
+    /// `socket.send` against this: a send to a browser whose window is closed would otherwise
+    /// never end, and the socket would linger until the browser read again.
+    pub async fn stalled(&self) {
+        self.stall.wake.notified().await;
     }
 
     /// TEST ONLY: the generation of the agent stream this tunnel was recorded on, `None` when
