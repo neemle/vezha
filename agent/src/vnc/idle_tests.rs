@@ -623,7 +623,8 @@ impl VncManager {
     }
 
     async fn clear_rdp(&self, id: &str, bridge: &mpsc::WeakUnboundedSender<Vec<u8>>) {
-        clear_rdp_input(&mut self.sessions.write().await, id, bridge);
+        let mut map = self.sessions.write().await;
+        clear_rdp_input(&mut map, id, bridge);
     }
 }
 
@@ -637,7 +638,10 @@ async fn ended_bridge_clears_its_own_rdp_input() {
     assert!(mgr.has_rdp("s").await);
 
     mgr.clear_rdp("s", &bridge).await;
-    assert!(!mgr.has_rdp("s").await, "the ended bridge must free the viewer");
+    assert!(
+        !mgr.has_rdp("s").await,
+        "the ended bridge must free the viewer"
+    );
 
     // A session that is gone is not an error.
     mgr.clear_rdp("nobody", &bridge).await;
@@ -697,11 +701,22 @@ async fn empty_keepalive_frames_keep_a_watch_only_session_alive() {
         tokio::time::sleep(Duration::from_secs(20)).await;
         mgr.handle_input("watcher", b"").await;
     }
-    assert!(mgr.last_activity("watcher").await.is_some(), "watcher was reaped");
+    assert!(
+        mgr.last_activity("watcher").await.is_some(),
+        "watcher was reaped"
+    );
     assert!(
         mgr.last_activity("orphan").await.is_none(),
         "the orphan was not reaped"
     );
-    assert_eq!(started_stopped(&mut rx, "watcher"), (0, 0));
-    assert_eq!(started_stopped(&mut rx, "orphan"), (0, 1));
+    // One drain for both ids (each helper call empties the channel).
+    let mut stopped: Vec<String> = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(agent_to_server::Payload::VncData(v)) = msg.payload {
+            if v.action == i32::from(VncAction::Stopped) {
+                stopped.push(v.session_id);
+            }
+        }
+    }
+    assert_eq!(stopped, vec!["orphan".to_string()]);
 }

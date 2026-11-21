@@ -58,7 +58,7 @@ struct VncSessionEntry {
     capture_cancel: CancellationToken,
     /// Set while an RDP bridge session is running for this viewer; input
     /// bytes are forwarded to it instead of the local injector.
-    #[cfg(windows)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     rdp_input: Option<mpsc::UnboundedSender<Vec<u8>>>,
     quality: u8,
     fps: u32,
@@ -183,7 +183,6 @@ impl VncManager {
             VncSessionEntry {
                 cancel: cancel.clone(),
                 capture_cancel: capture_cancel.clone(),
-                #[cfg(windows)]
                 rdp_input: None,
                 quality,
                 fps,
@@ -275,7 +274,8 @@ impl VncManager {
                     rdp::run(sid.clone(), tx, login, quality, fps, cancel, rdp_rx).await;
                     // Bridge ended (error, wrong password, viewer left): allow
                     // the viewer to try another login on the same WebSocket.
-                    clear_rdp_input(&mut sessions.write().await, &sid, &bridge);
+                    let mut map = sessions.write().await;
+                    clear_rdp_input(&mut map, &sid, &bridge);
                 });
             });
         if let Err(e) = spawned {
@@ -400,7 +400,9 @@ fn clear_rdp_input(
     session_id: &str,
     bridge: &mpsc::WeakUnboundedSender<Vec<u8>>,
 ) {
-    let Some(entry) = sessions.get_mut(session_id) else { return };
+    let Some(entry) = sessions.get_mut(session_id) else {
+        return;
+    };
     let ours = match (&entry.rdp_input, bridge.upgrade()) {
         (Some(current), Some(mine)) => current.same_channel(&mine),
         _ => false,
