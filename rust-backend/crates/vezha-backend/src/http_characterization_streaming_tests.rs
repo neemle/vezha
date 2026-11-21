@@ -3756,6 +3756,108 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
     }
 }
 
+/// VEZHA-174, the consumer side: the node that holds the browser socket relays a
+/// `vezha.tunnel-out.<session>.*` message to it only if it names the server the session was
+/// opened for. A message is hand-published (injected) on the NATS stub, as anything that can
+/// publish on an unauthenticated NATS can (VEZHA-210): the real routes and relay loops decide.
+/// The loops are in order, so the genuine frame that follows the refused ones is what the
+/// browser sees first; a refused message would show up before it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_tunnel_out_message_naming_another_agent_is_not_relayed_to_the_browser() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let other = uuid::Uuid::new_v4();
+
+    // the terminal loop and the loop of the other tunnels (VNC) are two pieces of code
+    for (path, start_kind, kind) in [
+        (TERMINAL_PATH, "start-terminal", "terminal"),
+        (VNC, "start-vnc", "vnc"),
+    ] {
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        let subject = |tail: &str| format!("vezha.tunnel-out.{session}.{kind}{tail}");
+        nats.inject(&subject(&format!(".{other}")), b"another agent's frame");
+        nats.inject(&subject(&format!(".{server}.extra")), b"malformed subject");
+        nats.inject(&subject(".not-a-server-id"), b"owner that is no id");
+        nats.inject(&subject(&format!(".{server}")), b"genuine frame");
+        assert_eq!(
+            expect_binary(&mut ws, "the first frame the browser gets").await,
+            b"genuine frame".to_vec(),
+            "{kind}: a message that names another agent reached the browser"
+        );
+        // an ingress node of the previous version publishes no owner: relayed (rolling upgrade)
+        nats.inject(&subject(""), b"legacy frame");
+        assert_eq!(
+            expect_binary(&mut ws, "a frame without an owner").await,
+            b"legacy frame".to_vec()
+        );
+        ws.send_close(1000, "bye").await;
+    }
+}
+
+/// VEZHA-174, both nodes for real: the browser node is the app under test (its terminal and VNC
+/// routes, agent not in its hub, NATS on a stub), the ingress node is a second hub with two
+/// registered agent streams, B (the server of the session) and A (another server), each with
+/// the relay subscriptions production starts, sharing the NATS stub. The browser opens a
+/// session on B; agent A then sends a frame naming that session id, followed by B's own frame:
+/// the browser must see B's frame first (A's never reaches it), and B's later frames still flow.
+/// On the unfixed ingress A's frame is published on `vezha.tunnel-out.<session>.<kind>` and the
+/// browser receives it first.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_frame_an_agent_names_for_another_agents_session_never_reaches_that_agents_browser() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let ingress = IngressNode::start(nats.url()).await;
+    let mut b = ingress.connect_agent(server).await;
+    let a = ingress.connect_agent(Uuid::new_v4()).await;
+    let tunnel_relay = format!("vezha.tunnel.{server}.>");
+    within("the ingress relay of B", STEP, async {
+        while !nats.subscriptions().iter().any(|s| *s == tunnel_relay) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    for (path, start_kind, start_command, vnc) in [
+        (TERMINAL_PATH, "start-terminal", 8, false),
+        (VNC, "start-vnc", 3, true),
+    ] {
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        b.wait_command(start_command).await;
+        ingress.frame(&a, &session, vnc, b"forged by agent A").await;
+        ingress
+            .frame(&b, &session, vnc, b"genuine from agent B")
+            .await;
+        assert_eq!(
+            expect_binary(&mut ws, "the first frame the browser of B gets").await,
+            b"genuine from agent B".to_vec(),
+            "{start_kind}: a frame agent A named for B's session reached B's browser"
+        );
+        ingress.frame(&b, &session, vnc, b"second from B").await;
+        assert_eq!(
+            expect_binary(&mut ws, "B's next frame").await,
+            b"second from B".to_vec()
+        );
+        ws.send_close(1000, "bye").await;
+    }
+}
+
 // ---- the token in the query string ------------------------------------------
 
 #[tokio::test]

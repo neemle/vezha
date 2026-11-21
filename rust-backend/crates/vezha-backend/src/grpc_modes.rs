@@ -131,6 +131,153 @@ struct TunnelEntry {
     stop_cmd: Option<i32>,
 }
 
+/// One tunnel session a browser on another node opened over NATS for an agent connected to this
+/// node (VEZHA-174), as [`AgentHub::nats_sessions`] keeps it.
+struct NatsSession {
+    /// The server the start message named: only this agent may feed the session.
+    server_id: Uuid,
+    /// The generation of the stream the session was started on (swept with it).
+    generation: StreamGeneration,
+}
+
+/// What [`AgentHub::record_nats_session`] decided about a start message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NatsSessionRecord {
+    /// The session is recorded for the server (a repeated start of the same pair is too).
+    Recorded,
+    /// No stream is registered for the server: there is nothing to run the session on.
+    Offline,
+    /// The session id is already recorded for ANOTHER server: it is not taken over.
+    Conflict,
+    /// The session id is not a token a subject can carry (empty, long, or other characters than
+    /// `[A-Za-z0-9_-]`): the browser side uses UUIDs.
+    Invalid,
+}
+
+/// What the agent-to-NATS direction does with one tunnel frame an agent sent
+/// ([`AgentHub::route_agent_tunnel_frame`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelFrameRoute {
+    /// A session a browser on another node opened for THIS agent: publish it on NATS.
+    Publish,
+    /// A session of this node's own hub (its browser socket is here): the hub path decides
+    /// (it checks the owner itself) and nothing is published.
+    HubOnly,
+    /// The frame names a session that is not this agent's, or no session at all: dropped.
+    Refused,
+}
+
+/// The longest session id a NATS tunnel start is recorded for (a UUID is 36).
+const NATS_SESSION_ID_MAX: usize = 128;
+
+/// The least time between two warn lines of one kind of refusal (VEZHA-174 QA).
+const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
+
+/// Lets one warn line per [`REFUSAL_LOG_INTERVAL_MS`] through for a kind of refusal: a hostile
+/// agent (or NATS publisher) that sends a refused frame per packet would otherwise write a log
+/// line per packet. The counters still count every refusal; the line says how many lines the
+/// gate held back since the previous one.
+struct RefusalLogGate {
+    origin: std::time::Instant,
+    /// Milliseconds since `origin` of the last line let through; `u64::MAX` before the first.
+    last_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl Default for RefusalLogGate {
+    fn default() -> Self {
+        RefusalLogGate {
+            origin: std::time::Instant::now(),
+            last_ms: AtomicU64::new(u64::MAX),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+}
+
+impl RefusalLogGate {
+    /// `Some(lines held back since the last line)` when a line may be written now, else `None`.
+    fn permit(&self, now: std::time::Instant) -> Option<u64> {
+        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        let due = last == u64::MAX || now_ms >= last.saturating_add(REFUSAL_LOG_INTERVAL_MS);
+        if due
+            && self
+                .last_ms
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Some(self.suppressed.swap(0, Ordering::Relaxed));
+        }
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+/// Counters of the NATS tunnel ownership checks (VEZHA-174). Process-lifetime, per hub.
+#[derive(Default)]
+struct TunnelRelayCounters {
+    /// Gates of the warn lines: frames naming another server's session, refused starts, and the
+    /// consumer's refusals.
+    log_foreign: RefusalLogGate,
+    log_start: RefusalLogGate,
+    log_out: RefusalLogGate,
+    published: AtomicU64,
+    refused_foreign: AtomicU64,
+    refused_unknown: AtomicU64,
+    start_refused: AtomicU64,
+    out_wrong_owner: AtomicU64,
+    out_malformed: AtomicU64,
+    out_unattributed_refused: AtomicU64,
+    out_legacy_accepted: AtomicU64,
+}
+
+/// A reading of [`TunnelRelayCounters`] (TEST ONLY: in production the running total is in the
+/// log line of every refusal).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TunnelRelayStats {
+    /// Frames published on `vezha.tunnel-out.*` (the sessions this agent owns).
+    pub published: u64,
+    /// Frames dropped before NATS: the session is recorded for another server.
+    pub refused_foreign: u64,
+    /// Frames dropped before NATS: no node session and no hub tunnel of that id (a session that
+    /// never existed, one that was just stopped, or an id that is no session id at all).
+    pub refused_unknown: u64,
+    /// Start messages not acted on: the session id belongs to another server, or is no valid id.
+    pub start_refused: u64,
+    /// Messages the consumer dropped: they name an owner other than the session's server.
+    pub out_wrong_owner: u64,
+    /// Messages the consumer dropped: a subject that is not `<kind>` or `<kind>.<server id>`.
+    pub out_malformed: u64,
+    /// Messages the consumer dropped: no owner named, and the switch that requires one is on.
+    pub out_unattributed_refused: u64,
+    /// Messages the consumer relayed although they named no owner (an older ingress node).
+    pub out_legacy_accepted: u64,
+}
+
+/// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER=1` (or `true`): refuse `vezha.tunnel-out.*` messages that name
+/// no owner. Off by default so that a rolling upgrade, in which an older ingress node still
+/// publishes `vezha.tunnel-out.<session>.<kind>`, keeps working; switch it on when every ingress
+/// node is upgraded.
+fn tunnel_out_requires_owner_from_env() -> bool {
+    tunnel_out_requires_owner_from(
+        std::env::var("VEZHA_TUNNEL_OUT_REQUIRE_OWNER")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The value of the switch (see [`tunnel_out_requires_owner_from_env`]): only `1` and `true`
+/// (any case, surrounding blanks ignored) switch it on.
+fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+/// The most of a session id a log line shows (an agent names it: it is bounded and quoted).
+fn log_session_id(session_id: &str) -> String {
+    session_id.chars().take(64).collect()
+}
+
 /// How the hub tells the relay of a tunnel that it closed the tunnel because the browser stopped
 /// reading (VEZHA-241). The sender of the channel is dropped as well, but the relay can be inside
 /// `socket.send` to the stalled browser, where nothing but this wakes it: it then ends the socket
@@ -347,6 +494,24 @@ pub struct AgentHub {
     /// sent to a replaced stream (`AgentHub::notify_replaced_stream`: `try_send`, and a spawned
     /// bounded send when the channel is full).
     tunnel_senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
+    /// The tunnel sessions a browser on ANOTHER node opened for an agent connected here, over
+    /// NATS (VEZHA-174): session_id -> [`NatsSession`] (the server the `vezha.tunnel.*.start-*`
+    /// message named, and the generation of the stream the start went to). It is what the
+    /// agent-to-NATS direction checks before it publishes on `vezha.tunnel-out.*`
+    /// ([`AgentHub::route_agent_tunnel_frame`]); `tunnel_senders` only knows the sessions whose
+    /// browser socket is on THIS node.
+    ///
+    /// Recorded when the consumer of `vezha.tunnel.<server>.>` handles a start, removed by the
+    /// matching stop, and swept with the stream's tunnels when the stream ends or is replaced
+    /// ([`AgentHub::close_tunnels_where`]). Same lock level as `tunnel_senders`: never held
+    /// together with it; `connections` is read under it only to take the generation (the order
+    /// of `tunnel_senders` -> `connections`).
+    nats_sessions: RwLock<HashMap<String, NatsSession>>,
+    /// What the NATS tunnel ownership checks did (VEZHA-174), for tests and operators.
+    tunnel_relay: TunnelRelayCounters,
+    /// Whether the consumer of `vezha.tunnel-out.*` refuses messages that name no owner (the
+    /// subject of an older ingress node): see [`AgentHub::admit_tunnel_out`].
+    tunnel_out_requires_owner: AtomicBool,
     /// Tracks which servers have an active NATS relay.
     nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
     /// Cached license days-until-expiry per server (updated by policy loop).
@@ -397,6 +562,9 @@ impl AgentHub {
             latest_telemetry: RwLock::new(HashMap::new()),
             command_waiters: RwLock::new(HashMap::new()),
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
+            nats_sessions: RwLock::new(HashMap::new()),
+            tunnel_relay: TunnelRelayCounters::default(),
+            tunnel_out_requires_owner: AtomicBool::new(tunnel_out_requires_owner_from_env()),
             nats_relays: RwLock::new(HashMap::new()),
             license_days: RwLock::new(HashMap::new()),
             viewer_counts: RwLock::new(HashMap::new()),
@@ -936,8 +1104,9 @@ impl AgentHub {
     /// socket sees its channel closed (after the bytes already queued) and ends. Tunnels
     /// of other generations and of other servers stay. Returns the tunnels that were closed.
     ///
-    /// Takes the `tunnel_senders` write lock only; the caller must not hold `connections`
-    /// or `latest_telemetry` (lock order, see `tunnel_senders`).
+    /// Takes the `tunnel_senders` write lock, then (after releasing it) the `nats_sessions` write
+    /// lock to sweep the NATS sessions of the same streams (VEZHA-174); the caller must not hold
+    /// `connections` or `latest_telemetry` (lock order, see `tunnel_senders`).
     async fn close_tunnels_of(
         &self,
         server_id: Uuid,
@@ -975,6 +1144,14 @@ impl AgentHub {
                     true
                 }
             });
+        // The NATS sessions of the same streams go with them (VEZHA-174): the agent stopped
+        // those sessions when its stream ended (or was replaced), so frames that still name
+        // them are not its own any more. Not part of `closed`: no browser socket of this node
+        // waits on them, and nothing is sent to the agent for them.
+        self.nats_sessions
+            .write()
+            .await
+            .retain(|_, session| !(session.server_id == server_id && closes(session.generation)));
         closed
     }
 
@@ -1342,6 +1519,237 @@ impl AgentHub {
             stall,
             server_id,
             generation: recorded,
+        }
+    }
+
+    /// Records the tunnel session a `vezha.tunnel.<server>.to-agent.<session>.start-*` message
+    /// opened for `server_id` (VEZHA-174), so that the agent-to-NATS direction can tell the
+    /// agent's own session from one it only names ([`AgentHub::route_agent_tunnel_frame`]).
+    /// The generation is read and the entry inserted under one hold of the `nats_sessions`
+    /// write lock (then `connections` read), as [`AgentHub::register_tunnel_with_stop`] does,
+    /// so a stream that ends meanwhile either has its sweep take this entry or is not the
+    /// generation recorded. A session id already recorded for another server is not taken over.
+    pub(crate) async fn record_nats_session(
+        &self,
+        server_id: Uuid,
+        session_id: &str,
+    ) -> NatsSessionRecord {
+        let usable = !session_id.is_empty()
+            && session_id.len() <= NATS_SESSION_ID_MAX
+            && session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !usable {
+            return NatsSessionRecord::Invalid;
+        }
+        let mut sessions = self.nats_sessions.write().await;
+        if sessions
+            .get(session_id)
+            .is_some_and(|session| session.server_id != server_id)
+        {
+            return NatsSessionRecord::Conflict;
+        }
+        let generation = self
+            .connections
+            .read()
+            .await
+            .get(&server_id)
+            .map(|registration| registration.generation);
+        let Some(generation) = generation else {
+            return NatsSessionRecord::Offline;
+        };
+        sessions.insert(
+            session_id.to_string(),
+            NatsSession {
+                server_id,
+                generation,
+            },
+        );
+        NatsSessionRecord::Recorded
+    }
+
+    /// Forgets the NATS tunnel session `session_id` of `server_id` (its stop message). Another
+    /// server's entry of that id is left alone.
+    pub(crate) async fn forget_nats_session(&self, server_id: Uuid, session_id: &str) {
+        let mut sessions = self.nats_sessions.write().await;
+        if sessions
+            .get(session_id)
+            .is_some_and(|session| session.server_id == server_id)
+        {
+            sessions.remove(session_id);
+        }
+    }
+
+    /// TEST ONLY (VEZHA-174): how many NATS tunnel sessions the hub records (a leak shows as a
+    /// count that does not return to zero).
+    #[cfg(test)]
+    pub(crate) async fn nats_session_count(&self) -> usize {
+        self.nats_sessions.read().await.len()
+    }
+
+    /// Decides what happens to a tunnel frame the agent behind `from_server_id` sent for
+    /// `session_id` when NATS is on (VEZHA-174): published on `vezha.tunnel-out.*` only if the
+    /// session is one a browser on another node opened for THIS agent. The hub path
+    /// ([`AgentHub::deliver_tunnel_data`]) checks the owner of its own sessions; this is the same
+    /// check for the sessions of the NATS path, which the hub never saw. A refused frame is
+    /// counted and logged WITHOUT its payload (the session id is bounded and quoted: the agent
+    /// names it).
+    pub(crate) async fn route_agent_tunnel_frame(
+        &self,
+        session_id: &str,
+        from_server_id: Uuid,
+        kind: &str,
+        payload_len: usize,
+    ) -> TunnelFrameRoute {
+        let recorded = self
+            .nats_sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|session| session.server_id);
+        match recorded {
+            Some(owner) if owner == from_server_id => return TunnelFrameRoute::Publish,
+            Some(owner) => {
+                let total = self
+                    .tunnel_relay
+                    .refused_foreign
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if let Some(suppressed) = self
+                    .tunnel_relay
+                    .log_foreign
+                    .permit(std::time::Instant::now())
+                {
+                    warn!(
+                        %from_server_id, owner = %owner, kind, payload_len, total, suppressed,
+                        session_id = ?log_session_id(session_id),
+                        "tunnel frame names a session of another server; not published on NATS",
+                    );
+                }
+                return TunnelFrameRoute::Refused;
+            }
+            None => {}
+        }
+        if self.tunnel_senders.read().await.contains_key(session_id) {
+            return TunnelFrameRoute::HubOnly;
+        }
+        let total = self
+            .tunnel_relay
+            .refused_unknown
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        debug!(
+            %from_server_id, kind, payload_len, total,
+            session_id = ?log_session_id(session_id),
+            "tunnel frame names no session opened for this agent; not published on NATS",
+        );
+        TunnelFrameRoute::Refused
+    }
+
+    /// The consumer side (VEZHA-174): should the browser node of the NATS tunnel session
+    /// `session_id`, opened for `expected_server`, relay this `vezha.tunnel-out.*` message to its
+    /// socket? The node knows which server it opened the session for (the id it put in the start
+    /// message); the ingress node names the agent the frame came from in the subject,
+    /// `vezha.tunnel-out.<session>.<kind>.<server id>`, so a message whose owner is another
+    /// server, or whose subject has another shape, is dropped (counted, logged without its
+    /// payload).
+    ///
+    /// A subject WITHOUT an owner, `vezha.tunnel-out.<session>.<kind>` (an ingress node of the
+    /// previous version, or a test publisher), is relayed and counted as legacy unless
+    /// [`AgentHub::set_tunnel_out_requires_owner`] (`VEZHA_TUNNEL_OUT_REQUIRE_OWNER`) is on.
+    /// Who may publish on NATS at all is VEZHA-210's question: the owner in the subject is as
+    /// forgeable as any other part of an unauthenticated message.
+    pub(crate) fn admit_tunnel_out(
+        &self,
+        subject: &str,
+        session_id: &str,
+        expected_server: Uuid,
+        payload_len: usize,
+    ) -> bool {
+        let rest = subject
+            .strip_prefix("vezha.tunnel-out.")
+            .and_then(|rest| rest.strip_prefix(session_id))
+            .and_then(|rest| rest.strip_prefix('.'));
+        let (kind, owner) = match rest.map(|rest| rest.split_once('.')) {
+            Some(Some((kind, owner))) => (kind, Some(owner)),
+            Some(None) => (rest.unwrap_or_default(), None),
+            None => ("", None),
+        };
+        let counters = &self.tunnel_relay;
+        let malformed = kind.is_empty() || owner.is_some_and(|o| o.is_empty() || o.contains('.'));
+        if malformed {
+            let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                warn!(
+                    %expected_server, payload_len, total, suppressed,
+                    "tunnel-out message with a malformed subject; not relayed to the browser",
+                );
+            }
+            return false;
+        }
+        let Some(owner) = owner else {
+            if self.tunnel_out_requires_owner.load(Ordering::Relaxed) {
+                let total = counters
+                    .out_unattributed_refused
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, payload_len, total, suppressed,
+                        "tunnel-out message names no owner and owners are required; not relayed to the browser",
+                    );
+                }
+                return false;
+            }
+            counters.out_legacy_accepted.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        match Uuid::parse_str(owner) {
+            Ok(owner_id) if owner_id == expected_server => true,
+            Ok(owner_id) => {
+                let total = counters.out_wrong_owner.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, claimed_owner = %owner_id, payload_len, total, suppressed,
+                        "tunnel-out message names another server than the session's; not relayed to the browser",
+                    );
+                }
+                false
+            }
+            Err(_) => {
+                let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, payload_len, total, suppressed,
+                        "tunnel-out message names an owner that is not a server id; not relayed to the browser",
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// TEST ONLY: requires (or stops requiring) an owner in `vezha.tunnel-out.*` subjects
+    /// ([`AgentHub::admit_tunnel_out`]; production reads `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` once).
+    #[cfg(test)]
+    pub(crate) fn set_tunnel_out_requires_owner(&self, required: bool) {
+        self.tunnel_out_requires_owner
+            .store(required, Ordering::Relaxed);
+    }
+
+    /// TEST ONLY: what the NATS tunnel ownership checks did so far (VEZHA-174).
+    #[cfg(test)]
+    pub(crate) fn tunnel_relay_stats(&self) -> TunnelRelayStats {
+        let c = &self.tunnel_relay;
+        TunnelRelayStats {
+            published: c.published.load(Ordering::Relaxed),
+            refused_foreign: c.refused_foreign.load(Ordering::Relaxed),
+            refused_unknown: c.refused_unknown.load(Ordering::Relaxed),
+            start_refused: c.start_refused.load(Ordering::Relaxed),
+            out_wrong_owner: c.out_wrong_owner.load(Ordering::Relaxed),
+            out_malformed: c.out_malformed.load(Ordering::Relaxed),
+            out_unattributed_refused: c.out_unattributed_refused.load(Ordering::Relaxed),
+            out_legacy_accepted: c.out_legacy_accepted.load(Ordering::Relaxed),
         }
     }
 
@@ -2474,12 +2882,12 @@ async fn handle_agent_message(
             hub.deliver_command_result(&cid, result, server_id).await;
         }
         grpc::agent_to_server::Payload::TerminalData(td) => {
-            relay_tunnel_to_nats(nats, &td.session_id, "terminal", &td.data).await;
+            relay_tunnel_to_nats(hub, nats, server_id, &td.session_id, "terminal", &td.data).await;
             hub.deliver_tunnel_data(&td.session_id, td.data, server_id)
                 .await;
         }
         grpc::agent_to_server::Payload::VncData(vd) => {
-            relay_tunnel_to_nats(nats, &vd.session_id, "vnc", &vd.data).await;
+            relay_tunnel_to_nats(hub, nats, server_id, &vd.session_id, "vnc", &vd.data).await;
             hub.deliver_tunnel_data(&vd.session_id, vd.data, server_id)
                 .await;
         }
@@ -2538,15 +2946,34 @@ async fn publish_telemetry_to_nats(
     let _ = nats.publish("vezha.telemetry.accepted", bytes.into()).await;
 }
 
+/// Publishes a tunnel frame of the agent behind `server_id` for the browser node of the session,
+/// on `vezha.tunnel-out.<session>.<kind>.<server id>` (VEZHA-174), but only for a session that
+/// browser node opened for THIS agent ([`AgentHub::route_agent_tunnel_frame`]): a session id
+/// the agent merely names (another agent's, one that does not exist, one with dots or
+/// wildcards in it) publishes nothing. The server id is the authenticated identity of the
+/// stream, never a field of the frame. The browser node's `vezha.tunnel-out.<session>.>`
+/// subscription also matches the older `<session>.<kind>` subject, so the extra token needs no
+/// change of subscription (rolling upgrade).
 async fn relay_tunnel_to_nats(
+    hub: &AgentHub,
     nats: &Option<async_nats::Client>,
+    server_id: Uuid,
     session_id: &str,
     kind: &str,
     data: &[u8],
 ) {
     let Some(nats) = nats else { return };
-    let subject = format!("vezha.tunnel-out.{session_id}.{kind}");
-    let _ = nats.publish(subject, data.to_vec().into()).await;
+    if hub
+        .route_agent_tunnel_frame(session_id, server_id, kind, data.len())
+        .await
+        != TunnelFrameRoute::Publish
+    {
+        return;
+    }
+    let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
+    if nats.publish(subject, data.to_vec().into()).await.is_ok() {
+        hub.tunnel_relay.published.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Runs in ingress mode: listens for command and tunnel requests from
@@ -2802,6 +3229,36 @@ async fn dispatch_tunnel_command(
             return;
         };
         params.insert("container_id".to_string(), cid.to_string());
+    }
+    // The session the browser node names is the one this agent may feed from now on, and only
+    // until its stop (VEZHA-174): the agent-to-NATS direction publishes frames of recorded
+    // sessions only. Nothing is started for a session that cannot be recorded.
+    if matches!(cmd, 3 | 8 | 16) {
+        match hub.record_nats_session(server_id, session_id).await {
+            NatsSessionRecord::Recorded => {}
+            // no stream here (a relay that outlived its agent, or the agent is on another
+            // node): the start would have reached nobody, as before
+            NatsSessionRecord::Offline => return,
+            record => {
+                let total = hub
+                    .tunnel_relay
+                    .start_refused
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if let Some(suppressed) =
+                    hub.tunnel_relay.log_start.permit(std::time::Instant::now())
+                {
+                    warn!(
+                        %server_id, kind, ?record, total, suppressed,
+                        session_id = ?log_session_id(session_id),
+                        "dropped a tunnel start: its session cannot be recorded for this agent"
+                    );
+                }
+                return;
+            }
+        }
+    } else {
+        hub.forget_nats_session(server_id, session_id).await;
     }
     let _ = hub.fire_command(server_id, cmd, params).await;
 }
@@ -3728,3 +4185,9 @@ mod enrolment_retry_tests;
 
 #[cfg(test)]
 mod tunnel_consumer_tests;
+
+#[cfg(test)]
+mod tunnel_out_ownership_tests;
+
+#[cfg(test)]
+pub(crate) mod tunnel_out_qa_tests;

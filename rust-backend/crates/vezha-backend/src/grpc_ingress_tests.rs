@@ -214,7 +214,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "nats_relay",
-        "SEVERITY MEDIUM. The NATS path relays every TerminalData / VncData an agent sends to `vezha.tunnel-out.<session>.<kind>` whatever session id the AGENT names, with no check that the session was opened for this server (the in-process hub path does check). Whether the business-api consumer of that subject re-checks is not verified here. Commands, tunnel input and config updates ride NATS without any check by the ingress that the publisher is authorised: NATS itself must be closed to anyone but the backend. Proof: test (the ingress side) (VEZHA-174)",
+        "SEVERITY MEDIUM (the part VEZHA-174 left). An AGENT can no longer have a frame published for a session that was not opened for it (the ingress records the sessions of `vezha.tunnel.<server>.to-agent.<session>.start-*` and publishes only those, as `vezha.tunnel-out.<session>.<kind>.<server>`), and the node that holds the browser socket relays only a message that names its session's server. But NATS itself has no authentication: anything that can publish can name any owner, start a session for any server or inject commands, tunnel input and config updates, and a subject without an owner (an older ingress node) is still relayed unless VEZHA_TUNNEL_OUT_REQUIRE_OWNER is set. NATS must be closed to anyone but the backend. Proof: test (VEZHA-210)",
     ),
     (
         "a_second_stream_for_one_server_evicts_the_first / two_live_processes_with_one_server_id_stop_evicting_each_other_after_three_evictions",
@@ -7141,24 +7141,90 @@ async fn nats_relay() {
         collectors.iter().map(|f| enum_name::<grpc::CollectionFeature>(*f)).collect::<Vec<_>>()
     ));
 
-    // agent -> NATS: tunnel-out
+    // agent -> NATS: tunnel-out (VEZHA-174). The browser node (`business`) opens two sessions,
+    // one for each of the two agents; only frames of the agent a session was opened for are
+    // published, whatever session id an agent names.
+    let (mark_a, mark_b) = (agent.mark(), failing.mark());
+    for (server, session, kind) in [
+        (a, "owned-by-a", "start-terminal"),
+        (b, "owned-by-b", "start-vnc"),
+    ] {
+        business
+            .publish(
+                format!("vezha.tunnel.{server}.to-agent.{session}.{kind}"),
+                Vec::new().into(),
+            )
+            .await
+            .expect("publish");
+    }
+    // the start reaches its agent after the session is recorded (8 start terminal, 3 start vnc)
+    let started = |wanted: i32, session: &'static str| {
+        move |r: &Received| match r {
+            Received::Command {
+                command_type,
+                params,
+                ..
+            } if *command_type == wanted
+                && params.get("session_id").map(String::as_str) == Some(session) =>
+            {
+                Some(())
+            }
+            _ => None,
+        }
+    };
+    agent
+        .wait_for(
+            "the start of a's session",
+            mark_a,
+            STEP,
+            started(8, "owned-by-a"),
+        )
+        .await;
+    failing
+        .wait_for(
+            "the start of b's session",
+            mark_b,
+            STEP,
+            started(3, "owned-by-b"),
+        )
+        .await;
+    // the other agent names the session of `a`, `a` names the session of the other agent and
+    // sessions that were never opened: all dropped before NATS
+    failing
+        .send_terminal("owned-by-a", b"forged by the other agent", 1)
+        .await;
+    agent.send_vnc("owned-by-b", &[6, 6], 1).await;
     agent
         .send_terminal("any-session-at-all", b"output", 1)
         .await;
     agent.send_vnc("another-session", &[9, 9], 1).await;
+    within("the refusals", STEP, async {
+        while hub.tunnel_relay_stats().refused_foreign < 2
+            || hub.tunnel_relay_stats().refused_unknown < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // their own sessions go out
+    agent.send_terminal("owned-by-a", b"output", 1).await;
+    failing.send_vnc("owned-by-b", &[9, 9], 1).await;
     within("the tunnel-out messages", STEP, async {
         while nats.published_on("vezha.tunnel-out.").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    let out: Vec<String> = nats
+    let mut out: Vec<String> = nats
         .published_on("vezha.tunnel-out.")
         .iter()
         .map(|p| format!("{} <- {} bytes", p.subject, p.payload.len()))
         .collect();
+    out.sort();
     lines.push(format!(
-        "agent -> NATS: every TerminalData / VncData is published on vezha.tunnel-out.<session>.<kind> whatever session id the AGENT names, with no check that the session was opened for this server (the hub path checks):\n    {}",
+        "agent -> NATS: a TerminalData / VncData is published on vezha.tunnel-out.<session>.<kind>.<server> only for a session a browser node opened for THAT agent (start-terminal / start-vnc on vezha.tunnel.<server>.to-agent.<session>); a session of the other agent, or one nobody opened, is dropped and counted (foreign {}, unknown {}):\n    {}",
+        hub.tunnel_relay_stats().refused_foreign,
+        hub.tunnel_relay_stats().refused_unknown,
         out.join("\n    ")
     ));
 
