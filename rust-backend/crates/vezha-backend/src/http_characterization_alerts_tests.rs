@@ -5801,6 +5801,31 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     })
     .await;
 
+    // The evaluator writes the rows of a message BEFORE it evaluates it, but the incident can
+    // be resolved by the first of the three messages (it is older than the rule's cooldown by
+    // now), so when the resolution is seen the rows of the other two may still be unwritten
+    // (VEZHA-228: 8 of the 10 samples under load). Everything below counts samples, so wait
+    // until the evaluator has written all ten messages.
+    let metrics_client = connect_postgres(
+        built.app.metrics_db.as_ref().unwrap().url(),
+        "alerts-suite-metrics-probe",
+    )
+    .await
+    .unwrap();
+    wait_for("the evaluator to write all ten messages", || async {
+        let written: i64 = metrics_client
+            .query_one(
+                "SELECT count(*) FROM metric_samples WHERE metric_key = 'load.1m'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        // at least: more than ten rows is a defect the counts below report, not a wait to time out
+        written >= 10
+    })
+    .await;
+
     let after = call(&built, Some(Who::Owner), "GET", &incident_path, None)
         .await
         .json();
@@ -5848,12 +5873,6 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     .json();
     assert_eq!(metrics.as_array().unwrap().len(), 10, "{metrics}");
     // every message also wrote the synthetic licence metric
-    let metrics_client = connect_postgres(
-        built.app.metrics_db.as_ref().unwrap().url(),
-        "alerts-suite-metrics-probe",
-    )
-    .await
-    .unwrap();
     let license_samples: i64 = metrics_client
         .query_one(
             "SELECT count(*) FROM metric_samples WHERE metric_key = 'license.days_until_expiry'",

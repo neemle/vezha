@@ -5889,7 +5889,13 @@ async fn telemetry_acceptance() {
     }
     wait_sample(&hub, server, 1299).await;
     t.wait_accepted(published_before + 300).await;
-    let rate_rows = within("every rate row", STEP, async {
+    // The 300 rows are written one by one by the evaluator, so the time they take is the
+    // speed of the host (VEZHA-228: more than 10 s on an overloaded one). The bound is on
+    // PROGRESS: the wait ends when the count has not moved for a stall bound, and a deadline
+    // far beyond any slow host stops a count that crawls for ever.
+    let rate_rows = {
+        let (mut best, mut moved_at) = (0usize, tokio::time::Instant::now());
+        let overall = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             let n = t
                 .rows_of(server)
@@ -5898,12 +5904,20 @@ async fn telemetry_acceptance() {
                 .filter(|(k, _)| k == "rate.test")
                 .count();
             if n >= 300 {
-                return n;
+                break n;
             }
+            if n > best {
+                (best, moved_at) = (n, tokio::time::Instant::now());
+            }
+            assert!(
+                moved_at.elapsed() < Duration::from_secs(20)
+                    && tokio::time::Instant::now() < overall,
+                "timed out waiting for every rate row: {n} of 300 written, none new for {:?}",
+                moved_at.elapsed()
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    })
-    .await;
+    };
     lines.push(format!(
         "300 samples sent back to back: all 300 reach NATS and all {rate_rows} rate rows are written; the hub ends on seq 1299 (no rate limit)"
     ));

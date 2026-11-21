@@ -386,6 +386,21 @@ How the runner behaves (details in the `characterization.rs` header):
   starvation guard and still fires when the process gets a few percent of one CPU (`docker run --cpus 4` plus 48
   busy loops; not seen at 48 busy loops without a quota); the guard measures starvation of the process, not only
   a deadlock.
+- Timing under load (VEZHA-228). The same overload (48 busy loops, two suites at once) failed a few more tests
+  that read the state of a system in motion at a fixed moment, and each now observes the event instead:
+  the end of a terminal round of `terminals_opened_every_few_milliseconds_...` (the relay tasks of the terminals
+  register, start and close on their own, so the hub's tunnels, the open sockets and the shells the new stream
+  was told to start are read again until they agree on two observations in a row, 30 s at most, and the hub's
+  own part is pinned without time: the sweeps run inside `register` and the cleanup, so right after the
+  cleanup the registry holds no more tunnels than the new stream starts in the end; a terminal closed although
+  the new stream started its shell, or a shell started twice, now fails the round), the 300 rate rows of
+  `telemetry_acceptance` (bounded by progress: 20 s without a new row, 180 s in all), the cadence of the
+  dashboard (arrival to arrival over three intervals; a snapshot that cannot have been built before the new user
+  was inserted must show the user), the evaluator's rows in the incident test, the 59.5 s and 299 s inside
+  edges of the cooldown tests in `alert_eval/tests.rs` (`World::inside_the_edge` repeats a check that took
+  longer than its margin and found the incident outside), and the connect bound of `connect_postgres`, which
+  is 10 s in the binary and 300 s in a test process (`cfg(test)`, pinned by the source in
+  `db_fault_harness.rs` as the production value is no longer reachable from a test).
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a

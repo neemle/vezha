@@ -600,6 +600,43 @@ mod tests {
         );
     }
 
+    /// A test process connects with a 300 s bound, a production build with 10 s (VEZHA-228: the
+    /// two `cfg` constants in `main.rs`), and the tests above go through
+    /// `connect_postgres_within` with their own limit, so nothing in a test run would notice if
+    /// the production value were changed or the `cfg` attributes were swapped. This pins them by
+    /// the source, as the other pins of this crate do.
+    #[test]
+    fn a_production_build_keeps_the_ten_second_connect_bound() {
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        assert_eq!(
+            main.matches("const POSTGRES_CONNECT_TIMEOUT").count(),
+            2,
+            "exactly one production and one test constant"
+        );
+        assert_eq!(
+            main.matches(
+                "#[cfg(not(test))]\nconst POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);\n"
+            )
+            .count(),
+            1,
+            "a production build waits 10 s for a database that does not answer"
+        );
+        assert_eq!(
+            main.matches(
+                "#[cfg(test)]\nconst POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);\n"
+            )
+            .count(),
+            1,
+            "a test process waits 300 s"
+        );
+        assert!(
+            main.contains(
+                "connect_postgres_within(connection, label, POSTGRES_CONNECT_TIMEOUT).await"
+            ),
+            "connect_postgres takes the bound from the constant"
+        );
+    }
+
     /// The bound does not slow a refusal: a port nobody listens on fails at once,
     /// with the connect error and not the timeout, even with a long bound.
     #[tokio::test]
