@@ -1461,6 +1461,19 @@ impl AgentHub {
         self.tunnel_senders.read().await.len()
     }
 
+    /// TEST ONLY (VEZHA-247): the session id and the recorded generation of every tunnel the hub
+    /// holds (the same registry [`AgentHub::tunnel_count`] counts), so that a test can name the
+    /// tunnel that is late or left behind instead of only counting.
+    #[cfg(test)]
+    pub(crate) async fn tunnel_sessions(&self) -> Vec<(String, StreamGeneration)> {
+        self.tunnel_senders
+            .read()
+            .await
+            .iter()
+            .map(|(session, entry)| (session.clone(), entry.generation))
+            .collect()
+    }
+
     /// TEST ONLY (VEZHA-199): the generation `server_id` is registered with right now.
     #[cfg(test)]
     pub(crate) async fn current_generation(&self, server_id: Uuid) -> Option<StreamGeneration> {
