@@ -818,6 +818,47 @@ pub struct AgentHub {
     /// parks here until the test notifies it (see [`AgentHub::gate_stores`]).
     #[cfg(test)]
     store_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// TEST ONLY (VEZHA-247): the armed gates of the tunnel steps ([`AgentHub::gate_tunnel_step`]).
+    #[cfg(test)]
+    tunnel_gates: Mutex<Vec<(TunnelStep, Arc<TunnelGate>)>>,
+}
+
+/// TEST ONLY (VEZHA-247): the await points of a tunnel's life where a test can park the hub to
+/// run the steps of a race one at a time ([`AgentHub::gate_tunnel_step`]).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelStep {
+    /// `register_tunnel_with_stop`: the `tunnel_senders` write lock is held, the generation is
+    /// not read yet.
+    BeforeGenerationRead,
+    /// `register_tunnel_with_stop`: the generation is read (`connections` released), the entry
+    /// is not inserted yet.
+    AfterGenerationRead,
+    /// `fire_command_on_tunnel`: the generation matched and the sender is taken, nothing is
+    /// sent yet (no lock is held).
+    BeforeStartSend,
+}
+
+/// TEST ONLY (VEZHA-247): a one-shot gate. The hub parks at the armed step until `release`;
+/// `reached` completes once it is parked (both are permits, so the order of the calls is free).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TunnelGate {
+    reached: Notify,
+    release: Notify,
+}
+
+#[cfg(test)]
+impl TunnelGate {
+    /// Completes when the hub is parked at the gate.
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the parked hub (or the next one to arrive) go on.
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// On-demand collection settings received from business-api via NATS.
@@ -861,6 +902,8 @@ impl AgentHub {
             stream_cleanups: AtomicU64::new(0),
             #[cfg(test)]
             store_gate: Mutex::new(None),
+            #[cfg(test)]
+            tunnel_gates: Mutex::new(Vec::new()),
         })
     }
 
@@ -1597,6 +1640,19 @@ impl AgentHub {
         self.tunnel_senders.read().await.len()
     }
 
+    /// TEST ONLY (VEZHA-247): the session id and the recorded generation of every tunnel the hub
+    /// holds (the same registry [`AgentHub::tunnel_count`] counts), so that a test can name the
+    /// tunnel that is late or left behind instead of only counting.
+    #[cfg(test)]
+    pub(crate) async fn tunnel_sessions(&self) -> Vec<(String, StreamGeneration)> {
+        self.tunnel_senders
+            .read()
+            .await
+            .iter()
+            .map(|(session, entry)| (session.clone(), entry.generation))
+            .collect()
+    }
+
     /// TEST ONLY (VEZHA-199): the generation `server_id` is registered with right now.
     #[cfg(test)]
     pub(crate) async fn current_generation(&self, server_id: Uuid) -> Option<StreamGeneration> {
@@ -1699,6 +1755,37 @@ impl AgentHub {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// TEST ONLY (VEZHA-247): arms a one-shot gate at `step`: the next tunnel step that gets there
+    /// parks until the returned gate is released (that step consumes the arming).
+    #[cfg(test)]
+    pub(crate) fn gate_tunnel_step(&self, step: TunnelStep) -> Arc<TunnelGate> {
+        let gate = Arc::new(TunnelGate::default());
+        self.tunnel_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((step, gate.clone()));
+        gate
+    }
+
+    /// TEST ONLY (VEZHA-247): the park of [`AgentHub::gate_tunnel_step`] (no lock is held across it).
+    #[cfg(test)]
+    async fn pass_tunnel_gate(&self, step: TunnelStep) {
+        let gate = {
+            let mut gates = self
+                .tunnel_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates
+                .iter()
+                .position(|(armed, _)| *armed == step)
+                .map(|at| gates.remove(at).1)
+        };
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
     pub async fn latest_telemetry(&self, sid: Uuid) -> Option<grpc::TelemetrySample> {
         self.latest_telemetry.read().await.get(&sid).cloned()
     }
@@ -1772,6 +1859,8 @@ impl AgentHub {
             .filter(|registration| registration.generation == generation)
             .map(|registration| registration.tx.clone())
             .ok_or_else(|| "The agent stream that owns the tunnel has ended".to_string())?;
+        #[cfg(test)]
+        self.pass_tunnel_gate(TunnelStep::BeforeStartSend).await;
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: Uuid::new_v4().to_string(),
             command_type: cmd_type,
@@ -1869,6 +1958,9 @@ impl AgentHub {
         {
             // order: tunnel_senders, then connections
             let mut tunnels = self.tunnel_senders.write().await;
+            #[cfg(test)]
+            self.pass_tunnel_gate(TunnelStep::BeforeGenerationRead)
+                .await;
             let generation = self
                 .connections
                 .read()
@@ -1880,7 +1972,10 @@ impl AgentHub {
             // nothing can run between the two). It gives the stress test of VEZHA-199 a window
             // to hit if the read and the insert were ever split across two lock holds.
             #[cfg(test)]
-            tokio::task::yield_now().await;
+            {
+                tokio::task::yield_now().await;
+                self.pass_tunnel_gate(TunnelStep::AfterGenerationRead).await;
+            }
             recorded = generation;
             match generation {
                 Some(generation) => {
@@ -2664,6 +2759,9 @@ pub struct GrpcRuntimeState {
     /// How long the database part of an unauthenticated enrolment call may take in all
     /// (`ENROLMENT_DB_CALL_TIMEOUT`, VEZHA-251).
     db_call_limit: StdDuration,
+    /// The nonces of the hellos whose identity proof verified (VEZHA-159): per process, like the
+    /// hub; one hello is admitted once per window.
+    hello_replay: Arc<crate::nonce_cache::ReplayGuard>,
 }
 
 /// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
@@ -2701,6 +2799,7 @@ impl GrpcRuntimeState {
         redis_conn: Option<redis::aio::ConnectionManager>,
         nats_client: Option<async_nats::Client>,
     ) -> Self {
+        let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(redis_conn.clone()));
         Self {
             business_db,
             bootstrap_tokens: Arc::new(RwLock::new(HashMap::new())),
@@ -2712,6 +2811,7 @@ impl GrpcRuntimeState {
             enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
             ingress_guard: Arc::new(IngressGuard::new(IngressLimits::default(), 0)),
             db_call_limit: ENROLMENT_DB_CALL_TIMEOUT,
+            hello_replay,
         }
     }
 
@@ -2762,6 +2862,12 @@ impl GrpcRuntimeState {
     pub(crate) fn with_ingress_guard(mut self, guard: Arc<IngressGuard>) -> Self {
         self.ingress_guard = guard;
         self
+    }
+
+    /// The memory of the hello nonces (VEZHA-159).
+    #[cfg(test)]
+    pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {
+        &self.hello_replay
     }
 
     /// This runtime with the given enrolment lock-out protection (`MODE=enrollment` builds it
@@ -3328,6 +3434,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 peer_ip,
                 forwarded_ip,
                 self.state.geoip_reader.as_deref(),
+                &self.state.hello_replay,
             )
             .await
         };
@@ -3514,6 +3621,7 @@ async fn resolve_admission(
     peer_ip: Option<IpAddr>,
     forwarded_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    replay: &crate::nonce_cache::ReplayGuard,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
         return Ok((None, rejected_welcome("Invalid server_id")));
@@ -3529,13 +3637,38 @@ async fn resolve_admission(
     // VEZHA-176: this is ALSO the lookup of the server (one query, whether the id exists or
     // not), and every way of failing it is one answer: the peer is not told whether the id
     // exists or which part of the proof was wrong. The real cause is logged, with the id only.
-    if let HelloIdentity::Refused(cause) = verify_hello_identity(db, server_id, hello).await? {
+    let identity = verify_hello_identity(db, server_id, hello).await?;
+    if let HelloIdentity::Refused(cause) = identity {
         log_identity_refusal(
             &UNKNOWN_SERVER_HELLO_WARN,
             std::time::Instant::now(),
             UNKNOWN_SERVER_HELLO_WARN_WINDOW,
             server_id,
             cause,
+        );
+        return Ok((None, identity_refusal()));
+    }
+    // VEZHA-159: a proof is good ONCE. The nonce of a proof that verified is remembered, and a
+    // second hello with the same (server, nonce) is refused with the answer of a wrong proof
+    // (it must not be told apart). A legacy hello proved nothing and remembers nothing. This
+    // comes BEFORE the owner gate below: a replayed capture must not learn "cluster disabled"
+    // (that answer is only for a hello whose proof is still fresh).
+    if matches!(identity, HelloIdentity::Proven)
+        && replay
+            .admit(
+                server_id,
+                &hello.identity_nonce_hex,
+                hello.identity_timestamp,
+            )
+            .await
+            .is_err()
+    {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            IdentityCause::Replayed,
         );
         return Ok((None, identity_refusal()));
     }
@@ -5053,7 +5186,8 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 ///   * Secret stored, no HMAC fields on the Hello → refused.
 ///   * Secret stored, HMAC mismatches → refused.
 ///   * Secret stored, timestamp outside ±120 s of now → refused.
-///   * All present and matching → [`HelloIdentity::Proven`].
+///   * All present and matching → [`HelloIdentity::Proven`] (the one case whose nonce is
+///     remembered by the caller, VEZHA-159: a proof is good once).
 ///
 /// The caller answers every refusal with [`identity_refusal`], whatever the cause: the cause is
 /// for the server log only.
@@ -5085,6 +5219,14 @@ pub(crate) async fn verify_hello_identity(
             }
         },
     };
+    // VEZHA-159 TL: the proof's MAC runs over the session id and the nonce BEFORE anything is
+    // verified, and both are the peer's strings (up to the 4 MiB message limit: ~166 ms of HMAC
+    // in a debug build, per unauthenticated hello). A real agent sends a UUID, 32 hex characters
+    // and 64 hex characters, so a field over the cap is not one: refused like every other
+    // unproven hello, whether or not the id is a server (the cap does not depend on `known`).
+    if identity_fields_too_long(hello) {
+        return Ok(HelloIdentity::Refused(IdentityCause::FieldTooLong));
+    }
     match check_identity_proof(&key, known, server_id, hello, datetime::unix_now()) {
         Ok(()) => Ok(HelloIdentity::Proven),
         Err(cause) => Ok(HelloIdentity::Refused(cause)),
@@ -5140,9 +5282,24 @@ pub(crate) const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-pr
 
 /// The window of the proof's timestamp around the server's clock, in seconds. Agent and backend
 /// should be NTP-synced; 2 minutes is generous for clock skew without giving attackers a useful
-/// window for capture-and-replay (the nonce is not remembered: a hello replayed inside the window
-/// is admitted, pinned by `handshake_identity_matrix`).
+/// window for capture-and-replay: the nonce of a proof that verified is remembered for this window
+/// plus a margin (VEZHA-159, `nonce_cache`), so a hello replayed inside the window is refused with
+/// the answer of a wrong proof (pinned by `handshake_identity_matrix`). The memory is per process
+/// unless Redis is configured.
 const IDENTITY_PROOF_WINDOW_SECS: u64 = 120;
+
+/// The longest session id, nonce or proof (in bytes) a hello may carry for its identity proof to
+/// be looked at at all (VEZHA-159 TL). The agent sends a UUID (36), 32 hex characters (the 16
+/// random bytes of the nonce) and 64 hex characters (the HMAC-SHA256); this is eight times the
+/// longest of them. The reason it exists: the MAC is computed over these strings before the proof
+/// is verified, and they may be megabytes.
+pub(crate) const IDENTITY_FIELD_MAX_BYTES: usize = 256;
+
+fn identity_fields_too_long(hello: &grpc::Hello) -> bool {
+    hello.session_id.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_nonce_hex.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_hmac_hex.len() > IDENTITY_FIELD_MAX_BYTES
+}
 
 /// What the identity check of a hello came to.
 pub(crate) enum HelloIdentity {
@@ -5158,6 +5315,10 @@ pub(crate) enum HelloIdentity {
 /// answer for all of them (VEZHA-176).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdentityCause {
+    /// The proof verified, but its nonce was already used inside the window (VEZHA-159).
+    Replayed,
+    /// The session id, the nonce or the proof is longer than [`IDENTITY_FIELD_MAX_BYTES`].
+    FieldTooLong,
     UnknownServer,
     ProofMissing,
     TimestampOutsideWindow,
@@ -5169,6 +5330,8 @@ impl IdentityCause {
     /// A fixed word for the server log (no value of the peer).
     fn as_log(self) -> &'static str {
         match self {
+            Self::Replayed => "nonce already used (replay)",
+            Self::FieldTooLong => "session id, nonce or proof too long",
             Self::UnknownServer => "unknown server",
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",

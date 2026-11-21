@@ -105,6 +105,9 @@ mod mail_stub;
 mod metrics;
 #[cfg(test)]
 mod nats_stub;
+mod nonce_cache;
+#[cfg(test)]
+mod nonce_cache_tests;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
@@ -125,6 +128,12 @@ mod proto;
 mod raw_h2;
 #[cfg(test)]
 mod redis_stub;
+#[cfg(test)]
+mod role_refusal_corpus_tests;
+#[cfg(test)]
+mod role_refusal_log_tests;
+#[cfg(test)]
+mod role_refusal_qa_tests;
 #[cfg(test)]
 mod route_inventory_tests;
 #[cfg(test)]
@@ -6094,7 +6103,14 @@ async fn update_cluster(
                 .map_err(|e| db_error("failed to check cluster membership", e))?
                 .is_some();
             if !is_cluster_admin {
-                return Err(ApiError::forbidden(0x00020008, "cluster update denied"));
+                return Err(refuse_role(
+                    &auth,
+                    GateResource::Cluster(cluster_id),
+                    "Admin",
+                    "unknown",
+                    0x00020008,
+                    "cluster update denied",
+                ));
             }
         }
 
@@ -6137,7 +6153,14 @@ async fn update_cluster(
         .ok_or_else(|| ApiError::not_found(0x00020009, "cluster not found"))?;
 
     if cluster.owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x0002000A, "cluster update denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Owner",
+            "unknown",
+            0x0002000A,
+            "cluster update denied",
+        ));
     }
 
     if let Some(name) = name {
@@ -6181,7 +6204,14 @@ async fn delete_cluster(
             .map(|row| row.get::<_, Uuid>("owner_id"))
             .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
         if owner_id != auth.user_id {
-            return Err(ApiError::forbidden(0x0002000C, "cluster delete denied"));
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Owner",
+                "unknown",
+                0x0002000C,
+                "cluster delete denied",
+            ));
         }
 
         let has_server = client
@@ -6224,7 +6254,14 @@ async fn delete_cluster(
         .map(|cluster| cluster.owner_id)
         .ok_or_else(|| ApiError::not_found(0x0002000E, "cluster not found"))?;
     if owner_id != auth.user_id {
-        return Err(ApiError::forbidden(0x0002000F, "cluster delete denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Owner",
+            "unknown",
+            0x0002000F,
+            "cluster delete denied",
+        ));
     }
 
     let has_server = store
@@ -6272,13 +6309,21 @@ async fn add_cluster_member(
             .await?
             .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x00020013,
                 "cluster membership change denied",
             ));
         }
         if requested_rank < caller_rank {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:grant_not_above_own",
+                role_label(Some(caller_rank)),
                 0x00020014,
                 "cannot grant role higher than own",
             ));
@@ -6349,13 +6394,21 @@ async fn add_cluster_member(
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
         .ok_or_else(|| ApiError::not_found(0x00020017, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x00020018,
             "cluster membership change denied",
         ));
     }
     if requested_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:grant_not_above_own",
+            role_label(Some(caller_rank)),
             0x00020019,
             "cannot grant role higher than own",
         ));
@@ -6393,7 +6446,11 @@ async fn remove_cluster_member(
             .await?
             .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x0002001D,
                 "cluster membership change denied",
             ));
@@ -6409,7 +6466,14 @@ async fn remove_cluster_member(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(0x0002001E, "owner cannot be removed"));
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:owner_is_not_removable",
+                role_label(Some(caller_rank)),
+                0x0002001E,
+                "owner cannot be removed",
+            ));
         }
 
         // Check target role — cannot remove equal or higher role
@@ -6426,7 +6490,11 @@ async fn remove_cluster_member(
         let target_role: String = target_row.get("role");
         let target_rank = cluster_role_rank(&target_role);
         if target_rank <= caller_rank && user_id != auth.user_id {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:target_below_caller",
+                role_label(Some(caller_rank)),
                 0x00020020,
                 "cannot remove member with equal or higher role",
             ));
@@ -6453,7 +6521,11 @@ async fn remove_cluster_member(
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
         .ok_or_else(|| ApiError::not_found(0x00020021, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x00020022,
             "cluster membership change denied",
         ));
@@ -6464,7 +6536,14 @@ async fn remove_cluster_member(
         .get(&cluster_id)
         .ok_or_else(|| ApiError::not_found(0x00020023, "cluster not found"))?;
     if user_id == cluster.owner_id {
-        return Err(ApiError::forbidden(0x00020024, "owner cannot be removed"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:owner_is_not_removable",
+            role_label(Some(caller_rank)),
+            0x00020024,
+            "owner cannot be removed",
+        ));
     }
 
     let members = store.cluster_members.entry(cluster_id).or_default();
@@ -6473,7 +6552,11 @@ async fn remove_cluster_member(
         .ok_or_else(|| ApiError::not_found(0x00020025, "cluster member not found"))?;
     let target_rank = cluster_role_rank(target_role);
     if target_rank <= caller_rank && user_id != auth.user_id {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:target_below_caller",
+            role_label(Some(caller_rank)),
             0x00020026,
             "cannot remove member with equal or higher role",
         ));
@@ -6507,7 +6590,11 @@ async fn update_member_role(
             .await?
             .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x00020029,
                 "cluster membership change denied",
             ));
@@ -6523,12 +6610,23 @@ async fn update_member_role(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(0x0002002A, "cannot change owner role"));
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:owner_role_is_fixed",
+                role_label(Some(caller_rank)),
+                0x0002002A,
+                "cannot change owner role",
+            ));
         }
 
         // Cannot assign role higher than own
         if new_rank < caller_rank {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:grant_not_above_own",
+                role_label(Some(caller_rank)),
                 0x0002002B,
                 "cannot assign role higher than own",
             ));
@@ -6569,7 +6667,11 @@ async fn update_member_role(
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
         .ok_or_else(|| ApiError::not_found(0x0002002E, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x0002002F,
             "cluster membership change denied",
         ));
@@ -6579,10 +6681,21 @@ async fn update_member_role(
         .get(&cluster_id)
         .ok_or_else(|| ApiError::not_found(0x00020030, "cluster not found"))?;
     if user_id == cluster.owner_id {
-        return Err(ApiError::forbidden(0x00020031, "cannot change owner role"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:owner_role_is_fixed",
+            role_label(Some(caller_rank)),
+            0x00020031,
+            "cannot change owner role",
+        ));
     }
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:grant_not_above_own",
+            role_label(Some(caller_rank)),
             0x00020032,
             "cannot assign role higher than own",
         ));
@@ -6768,7 +6881,13 @@ async fn generate_join_otp(
         // checked before any code is generated or stored.
         let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
         if !caller_may_mint_otp(caller_rank) {
-            return Err(otp_role_denied(0x0003002A, "generate a server join OTP"));
+            return Err(otp_role_denied(
+                &auth,
+                GateResource::Cluster(cluster.id),
+                caller_rank,
+                0x0003002A,
+                "generate a server join OTP",
+            ));
         }
 
         let otp = generate_numeric_otp();
@@ -6796,6 +6915,21 @@ async fn generate_join_otp(
             )
             .await;
 
+        // VEZHA-226: a SUCCESSFUL mint of a code that enrols a server is a sensitive allowed
+        // action like the exec / VNC / container / integrity rows (VEZHA-211, VEZHA-217): one
+        // row with the ids and never the code. A refusal is only logged (`refuse_role`).
+        write_audit_log(
+            client,
+            cluster.id,
+            auth.user_id,
+            "JoinOtpGenerate",
+            "Cluster",
+            Some(cluster.id),
+            None,
+            extract_client_ip(&headers).as_deref(),
+        )
+        .await;
+
         let mut store = state.store.write().await;
         store.otps.insert(
             ("cluster_join".to_string(), cluster_id),
@@ -6821,8 +6955,15 @@ async fn generate_join_otp(
         return Err(ApiError::forbidden(0x0003000E, "cluster access denied"));
     }
     // VEZHA-197, as on the database path, with its own code.
-    if !caller_may_mint_otp(get_caller_cluster_role_mem(&store, cluster_id, &auth)) {
-        return Err(otp_role_denied(0x0003002B, "generate a server join OTP"));
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth);
+    if !caller_may_mint_otp(caller_rank) {
+        return Err(otp_role_denied(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            caller_rank,
+            0x0003002B,
+            "generate a server join OTP",
+        ));
     }
 
     let otp = generate_numeric_otp();
@@ -6885,6 +7026,9 @@ async fn generate_reconnect_otp(
         let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
         if !caller_may_mint_otp(caller_rank) {
             return Err(otp_role_denied(
+                &auth,
+                GateResource::Server(server_id),
+                caller_rank,
                 0x0003002C,
                 "generate a server reconnect OTP",
             ));
@@ -6912,6 +7056,19 @@ async fn generate_reconnect_otp(
                 &[&server_id, &otp, &expires_at],
             )
             .await;
+
+        // VEZHA-226: see `generate_join_otp`; the row is under the cluster of the SERVER.
+        write_audit_log(
+            client,
+            cluster.id,
+            auth.user_id,
+            "ReconnectOtpGenerate",
+            "Server",
+            Some(server_id),
+            None,
+            extract_client_ip(&headers).as_deref(),
+        )
+        .await;
 
         let mut store = state.store.write().await;
         store.otps.insert(
@@ -6947,6 +7104,9 @@ async fn generate_reconnect_otp(
     let caller_rank = get_caller_cluster_role_mem(&store, server.cluster_id, &auth);
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
+            &auth,
+            GateResource::Server(server_id),
+            caller_rank,
             0x0003002D,
             "generate a server reconnect OTP",
         ));
@@ -8111,13 +8271,21 @@ async fn acknowledge_incident(
     // Viewer cannot acknowledge
     match role.as_str() {
         "Viewer" => {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Manager",
+                "Viewer",
                 0x00040019,
                 "viewers cannot acknowledge incidents",
             ));
         }
         "Manager" if incident.is_global => {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                "Manager",
                 0x0004001A,
                 "managers cannot acknowledge global incidents",
             ));
@@ -9296,7 +9464,11 @@ async fn get_audit_by_cluster(
             .await?
             .unwrap_or(u8::MAX);
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x00070005,
                 "Admin or Owner role required to read the audit log",
             ));
@@ -9397,7 +9569,11 @@ async fn get_audit_by_cluster(
     }
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).unwrap_or(u8::MAX);
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x00070006,
             "Admin or Owner role required to read the audit log",
         ));
@@ -12021,7 +12197,14 @@ async fn list_cluster_invitations(
         .await?
         .ok_or_else(|| ApiError::not_found(0x0002003D, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x0002003E, "admin access required"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x0002003E,
+            "admin access required",
+        ));
     }
 
     let rows = client
@@ -12072,11 +12255,22 @@ async fn update_cluster_invitation(
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020041, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00020042, "admin access required"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00020042,
+            "admin access required",
+        ));
     }
     let new_rank = cluster_role_rank(&payload.role);
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:grant_not_above_own",
+            role_label(Some(caller_rank)),
             0x00020043,
             "cannot assign role higher than own",
         ));
@@ -12122,7 +12316,14 @@ async fn cancel_cluster_invitation(
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020046, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00020047, "admin access required"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00020047,
+            "admin access required",
+        ));
     }
 
     let removed = client
@@ -12235,10 +12436,25 @@ async fn update_server(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030016, "server not found"))?;
     let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::forbidden(0x00030017, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+        refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(None),
+            0x00030017,
+            "server access denied",
+        )
+    })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00030018, "server access denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00030018,
+            "server access denied",
+        ));
     }
     let server = store.servers.get_mut(&server_id).unwrap();
     if let Some(name) = payload.name {
@@ -12289,10 +12505,25 @@ async fn pause_server(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030019, "server not found"))?;
     let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::forbidden(0x0003001A, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+        refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(None),
+            0x0003001A,
+            "server access denied",
+        )
+    })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x0003001B, "server access denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x0003001B,
+            "server access denied",
+        ));
     }
     let server = store.servers.get_mut(&server_id).unwrap();
     server.platform_paused = payload.platform_paused;
@@ -12374,10 +12605,25 @@ async fn delete_server(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x0003001C, "server not found"))?;
     let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::forbidden(0x0003001D, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+        refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(None),
+            0x0003001D,
+            "server access denied",
+        )
+    })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x0003001E, "server access denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x0003001E,
+            "server access denied",
+        ));
     }
     store.servers.remove(&server_id);
     store
@@ -14795,9 +15041,25 @@ async fn require_server_cluster_admin_db(
     let cluster_id: Uuid = row.get("cluster_id");
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, auth)
         .await?
-        .ok_or_else(|| ApiError::forbidden(0x00FF0004, "server access denied"))?;
+        .ok_or_else(|| {
+            refuse_role(
+                auth,
+                GateResource::Server(server_id),
+                "Admin",
+                role_label(None),
+                0x00FF0004,
+                "server access denied",
+            )
+        })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00FF0005, "server access denied"));
+        return Err(refuse_role(
+            auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00FF0005,
+            "server access denied",
+        ));
     }
     Ok(cluster_id)
 }
@@ -14833,14 +15095,16 @@ async fn require_license_of_cluster_owner_db(
         .map_err(|e| db_error("failed to check license ownership", e))?
         .map(|row| row.get::<_, bool>("owned"));
     if owned != Some(true) {
-        // A log line, not an audit_log row: no other refusal of this API is recorded
-        // there. It is what an operator can search for (audit rows: follow-up).
-        warn!(
-            user_id = %auth.user_id,
-            %server_id,
-            %license_id,
-            exists_and_foreign = owned == Some(false),
-            "license attach refused: the license is not the cluster owner's"
+        // A log line, not an audit_log row (VEZHA-226: a row per refusal would let a
+        // probing user fill the audit table), through the helper of every role refusal. The
+        // license id is a request input, so it is no longer in the line; whether it exists
+        // and is foreign is not logged either (the 404 hides it from the caller on purpose).
+        log_role_refusal(
+            auth,
+            GateResource::Server(server_id),
+            "rule:license_of_cluster_owner",
+            "unknown",
+            0x00080039,
         );
         return Err(ApiError::not_found(0x00080039, "license not found"));
     }
@@ -14880,11 +15144,188 @@ fn caller_may_mint_otp(caller_rank: Option<u8>) -> bool {
 
 /// The 403 of a caller whose role is below [`OTP_MINT_MIN_ROLE`]. `code` is the route's
 /// own code for its storage path; the text names the role, not anything the caller sent.
-fn otp_role_denied(code: u64, what: &str) -> ApiError {
-    ApiError::forbidden(
+/// The refusal is logged by [`refuse_role`] (VEZHA-226).
+fn otp_role_denied(
+    auth: &AuthContext,
+    resource: GateResource,
+    caller_rank: Option<u8>,
+    code: u64,
+    what: &str,
+) -> ApiError {
+    refuse_role(
+        auth,
+        resource,
+        OTP_MINT_MIN_ROLE,
+        role_label(caller_rank),
         code,
         format!("{OTP_MINT_MIN_ROLE} role or higher required to {what}"),
     )
+}
+
+/// The resource a role gate guards (VEZHA-226): the id is the one the gate already holds
+/// (the cluster, or the server of the route), never anything else the request carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateResource {
+    Cluster(Uuid),
+    Server(Uuid),
+}
+
+impl GateResource {
+    fn kind(self) -> &'static str {
+        match self {
+            GateResource::Cluster(_) => "cluster",
+            GateResource::Server(_) => "server",
+        }
+    }
+
+    fn id(self) -> Uuid {
+        match self {
+            GateResource::Cluster(id) | GateResource::Server(id) => id,
+        }
+    }
+}
+
+/// The name of a cluster role rank for the refusal log: `None` is a caller with no role in
+/// the cluster. A fixed vocabulary: never the text of a role row.
+fn role_label(rank: Option<u8>) -> &'static str {
+    match rank {
+        None => "none",
+        Some(1) => "Owner",
+        Some(2) => "Admin",
+        Some(3) => "Manager",
+        Some(4) => "Viewer",
+        // the rank `unwrap_or(u8::MAX)` gives a caller with no role, and the rank of a role
+        // text the ladder does not know: the gates that fold the two cannot tell them apart
+        Some(_) => "none_or_unrecognised",
+    }
+}
+
+/// How many refusals of one (user, resource, code) a minute may log before the rest are only
+/// counted (VEZHA-226): a probing user makes one request per second at best, and one line per
+/// request is the trace that is wanted, so the cap is a flood guard, not a sampler.
+const ROLE_REFUSAL_LOG_BURST: u32 = 10;
+/// The window of [`ROLE_REFUSAL_LOG_BURST`].
+const ROLE_REFUSAL_LOG_WINDOW: StdDuration = StdDuration::from_secs(60);
+/// The most (user, resource, code) triples the limiter remembers. A full table that holds no
+/// expired entry logs without counting: the limiter may never be the reason a refusal is lost.
+const ROLE_REFUSAL_LOG_MAX_KEYS: usize = 4096;
+
+/// What the limiter says about one refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusalLogging {
+    /// Log it; `suppressed` refusals of the same key were not logged since its last line.
+    Log {
+        suppressed: u32,
+    },
+    Suppress,
+}
+
+/// Per-process suppression of identical refusal lines: at most `burst` lines per `window` for
+/// a (user, resource id, code) key, then a counter that the key's next line carries. The clock
+/// is an argument so a test can move it.
+struct RefusalLogLimiter {
+    burst: u32,
+    window: StdDuration,
+    max_keys: usize,
+    /// key -> (start of the window, lines logged in it, refusals suppressed in it)
+    seen: HashMap<(Uuid, Uuid, u64), (Instant, u32, u32)>,
+}
+
+impl RefusalLogLimiter {
+    fn new(burst: u32, window: StdDuration, max_keys: usize) -> Self {
+        Self {
+            burst,
+            window,
+            max_keys,
+            seen: HashMap::new(),
+        }
+    }
+
+    fn admit(&mut self, key: (Uuid, Uuid, u64), now: Instant) -> RefusalLogging {
+        if self.seen.len() >= self.max_keys && !self.seen.contains_key(&key) {
+            let window = self.window;
+            self.seen
+                .retain(|_, (start, ..)| now.saturating_duration_since(*start) < window);
+            if self.seen.len() >= self.max_keys {
+                return RefusalLogging::Log { suppressed: 0 };
+            }
+        }
+        let entry = self.seen.entry(key).or_insert((now, 0, 0));
+        let mut carried = 0;
+        if now.saturating_duration_since(entry.0) >= self.window {
+            carried = entry.2;
+            *entry = (now, 0, 0);
+        }
+        if entry.1 < self.burst {
+            entry.1 += 1;
+            RefusalLogging::Log {
+                suppressed: carried,
+            }
+        } else {
+            entry.2 += 1;
+            RefusalLogging::Suppress
+        }
+    }
+}
+
+static ROLE_REFUSAL_LIMITER: std::sync::OnceLock<std::sync::Mutex<RefusalLogLimiter>> =
+    std::sync::OnceLock::new();
+
+/// The ONE place that records a refused role decision of a cluster or server gate
+/// (VEZHA-226): a `warn!` with a stable text and structured fields, so that a user probing the
+/// routes above their role leaves a trace an operator can search for. Fields: the user id, the
+/// resource kind and id (the ones the gate holds), the role the gate requires, the caller's
+/// role in the cluster (`none`, `unrecognised` or `unknown` when the gate did not look it up),
+/// and the stable error code. NEVER the request's body, query, headers, an email or any free
+/// text. It is a log line and not an `audit_log` row on purpose: a row per refusal would let a
+/// probing user fill the audit table (TESTING.md, "Role refusals"). Identical lines of one user
+/// are capped by [`RefusalLogLimiter`].
+fn log_role_refusal(
+    auth: &AuthContext,
+    resource: GateResource,
+    required: &str,
+    caller: &str,
+    code: u64,
+) {
+    let limiter = ROLE_REFUSAL_LIMITER.get_or_init(|| {
+        std::sync::Mutex::new(RefusalLogLimiter::new(
+            ROLE_REFUSAL_LOG_BURST,
+            ROLE_REFUSAL_LOG_WINDOW,
+            ROLE_REFUSAL_LOG_MAX_KEYS,
+        ))
+    });
+    let verdict = limiter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .admit((auth.user_id, resource.id(), code), Instant::now());
+    if let RefusalLogging::Log { suppressed } = verdict {
+        warn!(
+            user_id = %auth.user_id,
+            resource_kind = %resource.kind(),
+            resource_id = %resource.id(),
+            required_role = %required,
+            caller_role = %caller,
+            code = %format_args!("0x{code:08X}"),
+            suppressed_since_last_line = suppressed,
+            "role gate refused the request"
+        );
+    }
+}
+
+/// The 403 of a refused role decision, logged by [`log_role_refusal`]: every role refusal of
+/// a cluster or server gate is built here, so a refusal cannot be answered without leaving the
+/// line (the sweep in `role_refusal_log_tests` fails on a role 403 built any other way). The
+/// answer is exactly `ApiError::forbidden(code, text)`.
+fn refuse_role(
+    auth: &AuthContext,
+    resource: GateResource,
+    required: &str,
+    caller: &str,
+    code: u64,
+    text: impl Into<String>,
+) -> ApiError {
+    log_role_refusal(auth, resource, required, caller, code);
+    ApiError::forbidden(code, text)
 }
 
 /// Returns the caller's cluster role rank via DB lookup.
@@ -17140,10 +17581,26 @@ async fn upgrade_agent(
                 .clone();
             // Cluster-admin check via in-memory store
             let cluster_id = server.cluster_id;
-            let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-                .ok_or_else(|| ApiError::forbidden(0x000D0003, "server access denied"))?;
+            let caller_rank =
+                get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+                    refuse_role(
+                        &auth,
+                        GateResource::Server(server_id),
+                        "Admin",
+                        role_label(None),
+                        0x000D0003,
+                        "server access denied",
+                    )
+                })?;
             if caller_rank > cluster_role_rank("Admin") {
-                return Err(ApiError::forbidden(0x000D0004, "server access denied"));
+                return Err(refuse_role(
+                    &auth,
+                    GateResource::Server(server_id),
+                    "Admin",
+                    role_label(Some(caller_rank)),
+                    0x000D0004,
+                    "server access denied",
+                ));
             }
             server
         }
@@ -19480,10 +19937,16 @@ async fn verify_server_access_with(
     let cluster_id = get_server_cluster_id(state, server_id).await?;
     let has_access = has_cluster_membership_with(state, cluster_id, auth, on_failure).await?;
     if !has_access {
-        return Err(ApiError::forbidden(0x00030022, "No access to this server"));
+        return Err(ApiError::forbidden(
+            ERR_NO_ACCESS_TO_SERVER,
+            "No access to this server",
+        ));
     }
     Ok(cluster_id)
 }
+
+/// The code of the membership refusal of every server route ("No access to this server").
+const ERR_NO_ACCESS_TO_SERVER: u64 = 0x00030022;
 
 /// The one place that turns a minimum cluster role into a 403 for a server route:
 /// membership first (an outsider gets the "No access to this server" answer of every
@@ -19524,12 +19987,34 @@ async fn verify_server_role_with(
     text: &str,
     on_failure: LookupFailure,
 ) -> Result<Uuid, ApiError> {
-    let (cluster_id, allowed) =
-        server_role_allows_with(state, server_id, auth, max_rank, on_failure).await?;
-    if allowed {
+    let required = role_label(Some(max_rank));
+    let (cluster_id, rank) = match server_role_rank_with(state, server_id, auth, on_failure).await {
+        Ok(found) => found,
+        // an outsider: the membership answer of every server route, with the same line as a
+        // role refusal (VEZHA-226): it is a probe of a gated route all the same
+        Err(error) if error.code == ERR_NO_ACCESS_TO_SERVER => {
+            return Err(refuse_role(
+                auth,
+                GateResource::Server(server_id),
+                required,
+                role_label(None),
+                error.code,
+                error.message,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if rank <= max_rank {
         Ok(cluster_id)
     } else {
-        Err(ApiError::forbidden(code, text))
+        Err(refuse_role(
+            auth,
+            GateResource::Server(server_id),
+            required,
+            role_label(Some(rank)),
+            code,
+            text,
+        ))
     }
 }
 
@@ -19887,9 +20372,23 @@ async fn server_role_allows_with(
     max_rank: u8,
     on_failure: LookupFailure,
 ) -> Result<(Uuid, bool), ApiError> {
+    let (cluster_id, rank) = server_role_rank_with(state, server_id, auth, on_failure).await?;
+    Ok((cluster_id, auth.is_admin || rank <= max_rank))
+}
+
+/// The membership check and the caller's effective rank behind [`server_role_allows_with`],
+/// for the gates that also need the rank (the refusal log, VEZHA-226): the server's cluster id
+/// and the rank (a caller with no role, and an unrecognised role, rank `u8::MAX`; a platform
+/// admin ranks as Owner without a lookup).
+async fn server_role_rank_with(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+    on_failure: LookupFailure,
+) -> Result<(Uuid, u8), ApiError> {
     let cluster_id = verify_server_access_with(state, server_id, auth, on_failure).await?;
     if auth.is_admin {
-        return Ok((cluster_id, true));
+        return Ok((cluster_id, cluster_role_rank("Owner")));
     }
     let rank = if let Some(ref pool) = state.business_db {
         let guard = pool.get().await?;
@@ -19901,7 +20400,7 @@ async fn server_role_allows_with(
         let store = state.store.read().await;
         get_caller_cluster_role_mem(&store, cluster_id, auth).unwrap_or(u8::MAX)
     };
-    Ok((cluster_id, rank <= max_rank))
+    Ok((cluster_id, rank))
 }
 
 async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {
