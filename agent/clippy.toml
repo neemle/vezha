@@ -1,0 +1,20 @@
+# clippy configuration of the host agent (VEZHA-246; the backend counterpart is rust-backend/clippy.toml, VEZHA-190).
+#
+# `tonic::Status` is 176 bytes and is the error type of the gRPC client; clippy 1.100 flags a function
+# that returns `Result<_, Status>` with clippy::result_large_err (default threshold 128). The agent used
+# to carry `#[allow(clippy::result_large_err)]` on the generated `proto` module in src/grpc/mod.rs; that
+# allow hid every FUTURE large error type of the module and, at the time of VEZHA-246, silenced nothing
+# (the generated client methods are `async fn` under `#[allow(clippy::all)]` and the agent has no
+# synchronous function of its own that returns a Status). This threshold tolerates exactly a Status-sized
+# error and still flags anything larger, in every module of the agent.
+#
+# clippy flags an Err variant of `size >= large-error-threshold` bytes, so 177 = Status (176) + 1.
+# If tonic's Status grows, result_large_err appears at any synchronous `Result<_, Status>` function of
+# the agent: raise this value (and say why here) or box the error. If it shrinks, nothing changes.
+# 64-bit targets (the size is pointer-width dependent; the agent is built for x86_64 and aarch64).
+# Keep the value equal to rust-backend/clippy.toml.
+#
+# tests/clippy_threshold_canary.rs pins the value: it returns a 177-byte error under
+# `#[expect(clippy::result_large_err)]`, so raising the threshold above 177 turns the expectation into a
+# warning that the clippy gate rejects. Change that array length with this value.
+large-error-threshold = 177
