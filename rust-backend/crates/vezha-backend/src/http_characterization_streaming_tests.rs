@@ -3096,6 +3096,11 @@ async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Plain, &dirs).await;
     let addr = built.socket().await.addr();
+    // Taken BEFORE the handshake: the server builds its first snapshot after the upgrade, so
+    // every snapshot is built after this instant whatever the delay in reading the first one
+    // (VEZHA-228 TL: the freshness rule below is measured from here, with no slack for the
+    // reading of the first snapshot).
+    let opened_at = Instant::now();
     let WsOutcome::Open(mut ws, _) = ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
     else {
         panic!("the dashboard refused a platform admin");
@@ -3170,18 +3175,23 @@ async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
     );
     // "Every time": a snapshot that cannot have been built before the insert ended must show the
     // new user (VEZHA-228 QA: reading snapshots until the user appears would pass a dashboard that
-    // rebuilds its totals only every few snapshots). Snapshot number k is built at least
-    // (k - 1) intervals of 2.4 s (the lower bound asserted above) after the first one was sent, and
-    // the first was sent before `first_at` was taken (the reading of it can lag: 1.5 s of slack).
-    // So the first snapshot after a quick insert must show the user, as before this ticket, and a
-    // slow insert (a loaded host) only exempts the snapshots that may have been built before it.
-    let inserted_after_first = inserted_at.saturating_duration_since(first_at);
+    // rebuilds its totals only every few snapshots). The server builds a snapshot, sends it and
+    // sleeps 3 s before the next one, so snapshot number k is built at least (k - 1) intervals
+    // (taken as 2.4 s, the lower bound asserted above, which also covers a cadence that is not
+    // exactly 3 s) after the first one was built, and the first was built after `opened_at` (taken
+    // before the handshake). That bound does not depend on when the test READ any snapshot, so a
+    // starved test thread cannot break it (VEZHA-228 TL: the QA version measured from the reading
+    // of the first snapshot and allowed 1.5 s of slack for it). The new user was inserted
+    // `inserted_after_open` after `opened_at` at the latest (the clock is read after the commit),
+    // so a snapshot that cannot have been built before then must show the user: the first
+    // snapshot after a quick insert, as before this ticket, and a slow insert (a loaded host)
+    // only exempts the snapshots that may have been built before it.
+    let inserted_after_open = inserted_at.saturating_duration_since(opened_at);
     for (index, total) in totals.iter().enumerate() {
-        let earliest_build = (Duration::from_millis(2400) * u32::try_from(index).unwrap())
-            .saturating_sub(Duration::from_millis(1500));
+        let earliest_build = Duration::from_millis(2400) * u32::try_from(index).unwrap();
         assert!(
-            *total == before + 1 || earliest_build <= inserted_after_first,
-            "snapshot number {} was built at least {earliest_build:?} after the first, the new user was inserted {inserted_after_first:?} after it, and the snapshot still shows {total} users: the dashboard is not rebuilt from the database every time: {totals:?}",
+            *total == before + 1 || earliest_build <= inserted_after_open,
+            "snapshot number {} was built at least {earliest_build:?} after the handshake began, the new user was inserted {inserted_after_open:?} after it, and the snapshot still shows {total} users: the dashboard is not rebuilt from the database every time: {totals:?}",
             index + 1
         );
     }
