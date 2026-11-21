@@ -463,6 +463,131 @@ async fn the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_text()
     }
 }
 
+/// The swagger entries of the nine integrity / forensic WRITE routes (VEZHA-211) say what the code
+/// does: each is registered in main.rs with that method and handler, the handler calls the gate
+/// the spec names, and the 403 describes the code of THAT gate (and not the other write gate's).
+#[test]
+fn the_swagger_entries_of_the_nine_integrity_writes_match_the_router_and_the_gates() {
+    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let source = &full[..full
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("the tests module of main.rs")];
+    let spec: serde_json::Value =
+        serde_json::from_str(include_str!("swagger.json")).expect("swagger.json is JSON");
+    let body_of = |name: &str| -> String {
+        let at = source
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("no async fn {name}"));
+        source[at..].split("\n}\n").next().unwrap().to_string()
+    };
+    let code_of_gate = |gate: &str| -> String {
+        let body = body_of(gate);
+        let at = body
+            .find("0x000B")
+            .unwrap_or_else(|| panic!("{gate} has no 0x000B code"));
+        body[at..at + 10].to_string()
+    };
+    const WRITE_GATE: &str = "verify_server_forensics_write_access";
+    const ADMIN_GATE: &str = "verify_server_integrity_admin_access";
+    let servers = "/api/clusters/{cluster_id}/servers/{server_id}";
+    let routes: [(&str, String, &str, &str); 9] = [
+        (
+            "post",
+            format!("{servers}/integrity/watches"),
+            "integrity_watch_create",
+            WRITE_GATE,
+        ),
+        (
+            "put",
+            format!("{servers}/integrity/watches/{{watch_id}}"),
+            "integrity_watch_update",
+            ADMIN_GATE,
+        ),
+        (
+            "delete",
+            format!("{servers}/integrity/watches/{{watch_id}}"),
+            "integrity_watch_delete",
+            ADMIN_GATE,
+        ),
+        (
+            "post",
+            format!("{servers}/integrity/watches/{{watch_id}}/reset-baseline"),
+            "integrity_reset_baseline",
+            ADMIN_GATE,
+        ),
+        (
+            "post",
+            format!("{servers}/integrity/watches/{{watch_id}}/snapshots/run-now"),
+            "integrity_snapshot_run_now",
+            WRITE_GATE,
+        ),
+        (
+            "post",
+            format!("{servers}/integrity/watches/{{watch_id}}/diff"),
+            "integrity_diff_start",
+            WRITE_GATE,
+        ),
+        (
+            "delete",
+            format!("{servers}/integrity/watches/{{watch_id}}/diff/{{report_id}}"),
+            "integrity_diff_delete",
+            WRITE_GATE,
+        ),
+        (
+            "post",
+            format!("{servers}/web-stats/forensic-report"),
+            "forensic_start",
+            WRITE_GATE,
+        ),
+        (
+            "delete",
+            format!("{servers}/web-stats/forensic-report/{{report_id}}"),
+            "forensic_delete",
+            WRITE_GATE,
+        ),
+    ];
+    assert_eq!(code_of_gate(WRITE_GATE), "0x000B000B");
+    assert_eq!(code_of_gate(ADMIN_GATE), "0x000B000E");
+    for (method, path, handler, gate) in &routes {
+        // the router: the path literal is followed by this method on this handler
+        let at = source
+            .find(&format!("\"{path}\","))
+            .unwrap_or_else(|| panic!("{path} is not routed"));
+        let registration = &source[at..at + 220];
+        assert!(
+            registration.contains(&format!("{method}({handler})")),
+            "{path}: the router does not send {method} to {handler}: {registration}"
+        );
+        // the handler: its gate is the one this table says
+        let body = body_of(handler);
+        for other in [WRITE_GATE, ADMIN_GATE] {
+            assert_eq!(
+                body.contains(&format!("{other}(&state")),
+                other == *gate,
+                "{handler} and {other}"
+            );
+        }
+        // the spec: the operation exists and its 403 names the code of that gate, not the other's
+        let operation = &spec["paths"][path.as_str()][method];
+        assert!(
+            operation.is_object(),
+            "{method} {path} is not in swagger.json"
+        );
+        let forbidden = operation["responses"]["403"]["description"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{method} {path} documents no 403"));
+        let (own, foreign) = if *gate == ADMIN_GATE {
+            ("0x000B000E", "0x000B000B")
+        } else {
+            ("0x000B000B", "0x000B000E")
+        };
+        assert_eq!(code_of_gate(gate), own);
+        assert!(forbidden.contains(own), "{method} {path}: {forbidden}");
+        assert!(!forbidden.contains(foreign), "{method} {path}: {forbidden}");
+        assert!(forbidden.contains("0x00030022") && forbidden.contains("0x000D0032"));
+    }
+}
+
 /// The join and reconnect OTP routes (VEZHA-197) are cluster-level, not server-level, so they do
 /// not go through the four gates above; they share ONE minimum role, `OTP_MINT_MIN_ROLE`, and the
 /// one comparison `caller_may_mint_otp` on the same ladder. The HTTP tests of both routes are in
@@ -541,7 +666,10 @@ fn the_agent_replies_that_changed_nothing_are_the_two_the_agent_sends() {
         json!({"ok": true, "started": false, "busy": true}),
     ] {
         assert!(agent_reply_accepted(&reply), "{reply} is an accepted reply");
-        assert!(agent_reply_changed_nothing(&reply), "{reply} changed nothing");
+        assert!(
+            agent_reply_changed_nothing(&reply),
+            "{reply} changed nothing"
+        );
     }
     for reply in [
         json!({"ok": true}),
@@ -553,7 +681,10 @@ fn the_agent_replies_that_changed_nothing_are_the_two_the_agent_sends() {
         json!({"started": "no"}),
         json!({}),
     ] {
-        assert!(!agent_reply_changed_nothing(&reply), "{reply} did something");
+        assert!(
+            !agent_reply_changed_nothing(&reply),
+            "{reply} did something"
+        );
     }
 }
 
@@ -572,7 +703,11 @@ fn only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome() {
         (0x000D0034, "unparsable_reply"),
         (0x00FF000D, "unparsable_reply"),
     ] {
-        assert_eq!(unknown_outcome_reason(&error(code)), Some(reason), "{code:#x}");
+        assert_eq!(
+            unknown_outcome_reason(&error(code)),
+            Some(reason),
+            "{code:#x}"
+        );
     }
     // the command never left (no agent, a failed subscribe, flush or publish), the agent said
     // `success: false`, the hub failed to send or lost the waiter: not recorded
