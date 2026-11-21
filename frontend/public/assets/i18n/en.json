@@ -292,7 +292,15 @@
     "delete": "Delete",
     "expires": "Expires:",
     "dismiss": "Dismiss",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "limit": {
+      "address": "Too many verification codes have been requested for this email address. Wait before requesting another.",
+      "unverified": "You have too many unverified email channels. Verify or delete some before adding another.",
+      "locked": "Verification is locked for this channel after too many failed attempts. No code can be sent or entered for now.",
+      "lockedNote": "Verification is locked for this channel after too many failed attempts.",
+      "daily": "You have reached the daily limit of verification codes. Wait before requesting another.",
+      "retryAfter": "Try again after {{time}}."
+    }
   },
   "processes": {
     "title": "Processes:",

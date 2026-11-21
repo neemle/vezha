@@ -10,7 +10,7 @@ import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzDividerModule } from 'ng-zorro-antd/divider';
 import { NzModalModule, NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
@@ -21,7 +21,12 @@ import {
   CreateChannelDto,
   TelegramLinkResponse,
 } from '../../core/models/notification.model';
-import { getApiErrorMessage } from '../../core/utils/type-guards';
+import {
+  getApiErrorCode,
+  getApiErrorMessage,
+  parseRetryAfterSeconds,
+} from '../../core/utils/type-guards';
+import { VERIFICATION_LIMITS, VERIFICATION_LOCK_MS, VerificationLimit } from './verification-limits';
 
 @Component({
   selector: 'app-channel-list',
@@ -49,6 +54,8 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   private readonly notificationService = inject(NotificationService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
+  private readonly translate = inject(TranslateService);
+  private readonly datetime = new LocalDatetimePipe();
 
   @ViewChild('aliasModalContent') aliasModalContent!: TemplateRef<void>;
 
@@ -58,6 +65,12 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   readonly errorMessage = signal('');
   readonly showCreateForm = signal(false);
   readonly telegramLink = signal<TelegramLinkResponse | null>(null);
+  /**
+   * Channels whose verification the backend locked (429 0x0006001B): no code box, no send.
+   * Channel id to the time (ms) this page stops treating the lock as running; a reload forgets
+   * it (the next 0x0006001B teaches it again).
+   */
+  readonly lockedChannelIds = signal<ReadonlyMap<string, number>>(new Map());
 
   private linkPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -141,7 +154,8 @@ export class ChannelListComponent implements OnInit, OnDestroy {
         this.creating.set(false);
         if (err instanceof HttpErrorResponse) {
           this.message.error(
-            getApiErrorMessage(err.error, 'Failed to create channel'),
+            this.verificationLimitText(err) ??
+              getApiErrorMessage(err.error, 'Failed to create channel'),
           );
         }
       },
@@ -160,8 +174,13 @@ export class ChannelListComponent implements OnInit, OnDestroy {
       error: (err: unknown) => {
         this.sendingOtp.set(false);
         if (err instanceof HttpErrorResponse) {
+          const limit = this.verificationLimit(err);
+          if (limit?.locksChannel) {
+            this.lockChannel(channel.id);
+          }
           this.message.error(
-            getApiErrorMessage(err.error, 'Failed to send code'),
+            this.verificationLimitText(err, limit) ??
+              getApiErrorMessage(err.error, 'Failed to send code'),
           );
         }
       },
@@ -186,12 +205,69 @@ export class ChannelListComponent implements OnInit, OnDestroy {
         error: (err: unknown) => {
           this.verifyingOtp.set(false);
           if (err instanceof HttpErrorResponse) {
+            const limit = this.verificationLimit(err);
+            if (limit?.locksChannel) {
+              // Locked: no code, right or wrong, is accepted now. Close the code box instead
+              // of leaving it open for an answer that cannot change.
+              this.lockChannel(channelId);
+            }
             this.message.error(
-              getApiErrorMessage(err.error, 'Verification failed'),
+              this.verificationLimitText(err, limit) ??
+                getApiErrorMessage(err.error, 'Verification failed'),
             );
           }
         },
       });
+  }
+
+  isLocked(channelId: string): boolean {
+    const until = this.lockedChannelIds().get(channelId);
+    return until !== undefined && Date.now() < until;
+  }
+
+  private lockChannel(channelId: string): void {
+    this.lockedChannelIds.update((ids) =>
+      new Map(ids).set(channelId, Date.now() + VERIFICATION_LOCK_MS),
+    );
+    // Only this channel's box is closed and its code dropped: a code typed for another
+    // channel stays.
+    if (this.verifyingChannelId === channelId) {
+      this.verifyingChannelId = '';
+      this.otpCode = '';
+    }
+  }
+
+  /** The mapped limit for a 429 carrying one of the four verification codes, else null. */
+  private verificationLimit(err: HttpErrorResponse): VerificationLimit | null {
+    if (err.status !== 429) {
+      return null;
+    }
+    const code = getApiErrorCode(err.error);
+    if (code === null || !Object.hasOwn(VERIFICATION_LIMITS, code)) {
+      return null;
+    }
+    return VERIFICATION_LIMITS[code];
+  }
+
+  /**
+   * Translated message for a verification limit, or null when the error is not one (the
+   * caller then keeps its generic path). A retry time is appended only when the response
+   * carries a `Retry-After` header: the backend sends none today, so none is invented.
+   */
+  private verificationLimitText(
+    err: HttpErrorResponse,
+    limit: VerificationLimit | null = this.verificationLimit(err),
+  ): string | null {
+    if (limit === null) {
+      return null;
+    }
+    let text: string = this.translate.instant(limit.messageKey);
+    const seconds = parseRetryAfterSeconds(err.headers?.get('Retry-After'));
+    if (seconds !== null) {
+      const time = this.datetime.transform(new Date(Date.now() + seconds * 1000), 'human');
+      text += ' ' + this.translate.instant('notifications.limit.retryAfter', { time });
+    }
+    return text;
   }
 
   private resetForm(): void {
