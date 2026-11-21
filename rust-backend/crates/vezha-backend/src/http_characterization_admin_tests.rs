@@ -89,8 +89,8 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case, code_of,
-    matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, build_memory_app,
+    call, case, code_of, matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
     write_matrix as own_write_matrix,
 };
 use super::cluster_fixture;
@@ -340,6 +340,75 @@ async fn in_memory_cases_match_their_snapshots() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_cases_match_their_snapshots() {
     run_suite(&SUITE, Tier::Database).await;
+}
+
+// ---- VEZHA-130: the customer list's page window never overflows ----------------------------------
+
+/// `(query, page served, page size served)`: the clamps of `pagination::page_window` (page at
+/// least 1, page size in 1..=200) and the largest values a `u32` query can carry.
+const CUSTOMER_PAGE_WINDOWS: &[(&str, u64, u64)] = &[
+    ("pageSize=1000000", 1, 200),
+    ("pageSize=201", 1, 200),
+    ("pageSize=200", 1, 200),
+    ("pageSize=0", 1, 1),
+    ("page=0&pageSize=2", 1, 2),
+    ("page=2&pageSize=3", 2, 3),
+    ("page=4294967295&pageSize=200", 4294967295, 200),
+    ("page=4294967295&pageSize=4294967295", 4294967295, 200),
+];
+
+#[tokio::test]
+async fn the_customer_list_without_a_database_does_not_overflow_the_skip() {
+    // Without a database the page is cut with `skip((page - 1) * page_size)`: two u32s, which
+    // overflowed (a panic in a debug build, a wrapped skip in a release build) for
+    // `page=4294967295&pageSize=200`. Now the same window as the database path.
+    assert_clean_environment();
+    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let token = built.app.stub.mint(&token_spec(Who::Admin, None));
+    for (query, page, size) in CUSTOMER_PAGE_WINDOWS {
+        let request = TestRequest::new("GET", &format!("{CUSTOMERS}?{query}"))
+            .client_ip(&next_client_ip())
+            .bearer(&token);
+        let response = built.app.fetch(request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{query}: {}",
+            response.text()
+        );
+        let body = response.json();
+        assert_eq!(body["page"].as_u64(), Some(*page), "{query}");
+        assert_eq!(body["pageSize"].as_u64(), Some(*size), "{query}");
+        if *page > 2 {
+            assert_eq!(body["items"], serde_json::json!([]), "{query}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_customer_list_page_window_is_clamped_and_never_overflows() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let all = call(&built, Some(Who::Admin), "GET", CUSTOMERS, None).await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.text());
+    for (query, page, size) in CUSTOMER_PAGE_WINDOWS {
+        let path = format!("{CUSTOMERS}?{query}");
+        let response = call(&built, Some(Who::Admin), "GET", &path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{query}: {}",
+            response.text()
+        );
+        let body = response.json();
+        assert_eq!(body["page"].as_u64(), Some(*page), "{query}");
+        assert_eq!(body["pageSize"].as_u64(), Some(*size), "{query}");
+        assert_eq!(body["total"], all.json()["total"], "{query}");
+        if *page > 2 {
+            assert_eq!(body["items"], serde_json::json!([]), "{query}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
