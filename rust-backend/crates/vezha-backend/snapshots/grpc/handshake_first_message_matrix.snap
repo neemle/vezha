@@ -24,13 +24,13 @@ first message is a heartbeat
   -> STATUS InvalidArgument [0x000C0006] first message must be hello payload
 
 first message is not protobuf
-  -> STATUS Internal [0x000C0007] failed to read first message: status: Internal, message: "failed to decode Protobuf message: invalid wire type value: 7", details: [], metadata: MetadataMap { headers: {} }
+  -> STATUS Internal [0x000C0007] failed to read first message
 
 first message is a truncated hello
-  -> STATUS Internal [0x000C0007] failed to read first message: status: Internal, message: "failed to decode Protobuf message: AgentToServer.payload: buffer underflow", details: [], metadata: MetadataMap { headers: {} }
+  -> STATUS Internal [0x000C0007] failed to read first message
 
 first message over the 4 MiB decode limit (a 5 MiB hello)
-  -> STATUS Internal [0x000C0007] failed to read first message: status: OutOfRange, message: "Error, decoded message length too large: found 5242975 bytes, the limit is: 4194304 bytes", details: [], metadata: MetadataMap { headers: {} }
+  -> STATUS Internal [0x000C0007] failed to read first message
 
 two more hellos after the welcome (for another server, for an unknown one)
   -> the next message is the marker command (type 9); no second welcome; s_360 online: false, the first server still online: true

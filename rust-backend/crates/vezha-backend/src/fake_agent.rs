@@ -1421,6 +1421,10 @@ mod tests {
             panic!("not a welcome");
         };
         assert_ne!(welcome.admission, grpc::AdmissionStatus::Admitted as i32);
-        assert_eq!(welcome.rejection_message, "Server not found");
+        assert!(
+            welcome
+                .rejection_message
+                .starts_with("[0x000C0016] identity verification failed")
+        );
     }
 }

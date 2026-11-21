@@ -222,7 +222,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "handshake_matrix / handshake_identity_matrix / handshake_first_message_matrix",
-        "SEVERITY LOW. What a caller who knows only a server id learns: `Invalid server_id` (not a UUID) vs `Server not found` vs `Identity proof required` (the server exists AND is enrolled with a secret) vs an admission (it exists and is legacy), so an id is checkable and its protection level visible; every identity failure is reported with RejectionReason SERVER_NOT_FOUND although the server exists; a first message that cannot be decoded returns the nested tonic status as Debug text (`status: Internal, message: ..., details: [], metadata: MetadataMap { ... }`). Proof: snapshot rows (VEZHA-176)",
+        "SEVERITY LOW (what is left of VEZHA-176; the rest is fixed: an unknown id, a missing, stale, future, malformed or wrong proof all get ONE Welcome, reason INVALID_CERT and one text, with the cause in the server log, and a first message that cannot be decoded gets one fixed text instead of the Debug of the tonic status). What a caller who knows only a server id still learns: `Invalid server_id` (not a UUID) vs the uniform refusal vs an ADMISSION, which is what a server WITHOUT a secret (a legacy one) answers to any hello, so an id that is admitted is a legacy server and is taken over by its id alone (the first row of this list). The legacy admission is the transitional rule of TASK-039-A and is not changed by VEZHA-176. Proof: snapshot rows (VEZHA-176)",
     ),
     (
         "transport_security / code reading (run_ingress_server, ca::mint_agent_cert)",
@@ -3494,7 +3494,7 @@ async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on
         .expect("open");
     let welcome = stream.welcome().await;
     assert_eq!(welcome.admission, grpc::AdmissionStatus::Rejected as i32);
-    assert_eq!(welcome.rejection_message, "Identity proof required");
+    assert_eq!(welcome.rejection_message, UNIFORM_IDENTITY_REFUSAL);
     assert!(!hub.is_online(server).await);
 
     // with the secret from MintCert it is admitted, on the licence the join made
@@ -3553,7 +3553,7 @@ async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on
         .expect("open");
     assert_eq!(
         stream.welcome().await.rejection_message,
-        "Identity proof required"
+        UNIFORM_IDENTITY_REFUSAL
     );
     // ... and the new one does
     let new = sign_hello(
@@ -4253,8 +4253,9 @@ async fn handshake_licence_matrix() {
         "gRPC AgentControl: the policy in the Welcome for every licence and server state\n\
          (hello of a legacy agent, loopback, no GeoIP). `ingest` Ignore tells the agent to\n\
          stop sending telemetry; the ingress itself keeps accepting it (see telemetry_acceptance).\n\
-         The proto also declares IgnoreReason IP_MISMATCH and RejectionReason INVALID_CERT /\n\
-         IP_MISMATCH_REJECTED / CLUSTER_DISABLED: none of them is ever produced.\n\n{}",
+         The proto also declares IgnoreReason IP_MISMATCH and RejectionReason\n\
+         IP_MISMATCH_REJECTED / CLUSTER_DISABLED: none of them is ever produced (INVALID_CERT is,\n\
+         for every identity refusal: see handshake_identity_matrix).\n\n{}",
         rows.join("\n\n")
     );
     record("handshake_licence_matrix", &world.norm().text(&text));
@@ -4524,7 +4525,7 @@ async fn a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_
         .expect("open");
     assert_eq!(
         stream.welcome().await.rejection_message,
-        "Identity proof required"
+        UNIFORM_IDENTITY_REFUSAL
     );
     drop(real);
     drop(attacker);
@@ -4676,6 +4677,212 @@ async fn handshake_first_message_matrix() {
     );
     record("handshake_first_message_matrix", &world.norm().text(&text));
 }
+
+/// VEZHA-176: an unauthenticated peer must not learn from the answer to a hello whether a server
+/// id exists, whether it has an identity secret, or which part of the proof was wrong. Every
+/// refusal of the identity check is the SAME Welcome, byte for byte: reason and text.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_identity_refusal_is_the_same_welcome_on_the_wire() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let s = "s_secret";
+    let mut cases: Vec<(&str, grpc::Hello)> = vec![
+        (
+            "unknown server (random UUID)",
+            default_hello(Uuid::new_v4()),
+        ),
+        ("the nil UUID", default_hello(Uuid::nil())),
+    ];
+    cases.push((
+        "unknown server with a well-formed proof made with the real secret of another server",
+        sign_hello(default_hello(Uuid::new_v4()), SECRET_HEX, NONCE, now),
+    ));
+    cases.push((
+        "server with a secret, no proof (a legacy agent)",
+        hello_for(&world, s),
+    ));
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        let last = hello.identity_hmac_hex.pop().unwrap();
+        hello
+            .identity_hmac_hex
+            .push(if last == '0' { '1' } else { '0' });
+        cases.push(("wrong HMAC", hello));
+    }
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        hello.identity_hmac_hex = "zz".repeat(32);
+        cases.push(("HMAC that is not hex", hello));
+    }
+    cases.push((
+        "signed with another secret",
+        signed_hello(&world, s, &"ab".repeat(32), NONCE, now),
+    ));
+    cases.push((
+        "stale timestamp (125 s in the past, valid proof)",
+        signed_hello(&world, s, SECRET_HEX, NONCE, now - 125),
+    ));
+    cases.push((
+        "future timestamp (125 s ahead, valid proof)",
+        signed_hello(&world, s, SECRET_HEX, NONCE, now + 125),
+    ));
+    cases.push((
+        "a captured hello replayed an hour later (valid proof, old timestamp)",
+        signed_hello(&world, s, SECRET_HEX, NONCE, now - 3600),
+    ));
+    cases.push(("timestamp 0", signed_hello(&world, s, SECRET_HEX, NONCE, 0)));
+    cases.push((
+        "timestamp at the edge of the integer range",
+        signed_hello(&world, s, SECRET_HEX, NONCE, i64::MIN),
+    ));
+    cases.push((
+        "the pinned-IP server with a secret and no proof",
+        hello_for(&world, "s_secret_pinned"),
+    ));
+
+    let mut answers: Vec<(&str, grpc::Welcome)> = Vec::new();
+    for (label, hello) in cases {
+        let mut stream = ingress
+            .open_stream(Some(hello_message(hello)), &[])
+            .await
+            .expect("a refused hello is a Welcome, not a status");
+        answers.push((label, stream.welcome().await));
+    }
+    let (first_label, first) = &answers[0];
+    assert_eq!(
+        first.admission,
+        grpc::AdmissionStatus::Rejected as i32,
+        "{first_label}"
+    );
+    for (label, welcome) in &answers {
+        assert_eq!(
+            welcome.admission,
+            grpc::AdmissionStatus::Rejected as i32,
+            "{label}"
+        );
+        assert_eq!(
+            prost::Message::encode_to_vec(welcome),
+            prost::Message::encode_to_vec(first),
+            "`{label}` must answer byte for byte what `{first_label}` answers: {welcome:?} vs {first:?}"
+        );
+    }
+    for (label, welcome) in &answers {
+        assert_eq!(
+            welcome.rejection_reason,
+            grpc::RejectionReason::InvalidCert as i32,
+            "{label}: the uniform reason is the one that does not say 'no such server'"
+        );
+        assert_eq!(
+            welcome.rejection_message, UNIFORM_IDENTITY_REFUSAL,
+            "{label}"
+        );
+    }
+    // what the text must not say, whatever it says: that a server does not exist, has no secret
+    // or what part of the proof failed
+    let text = first.rejection_message.to_lowercase();
+    for needle in [
+        "not found",
+        "unknown",
+        "exist",
+        "no secret",
+        "hmac",
+        "nonce",
+        "timestamp",
+        "expired",
+        "replay",
+    ] {
+        assert!(!text.contains(needle), "the text names `{needle}`: {text}");
+    }
+    // none of them registered anything
+    for server in ["s_secret", "s_secret_pinned"] {
+        assert!(!world.app.state.agent_hub.is_online(world.id(server)).await);
+    }
+}
+
+/// The answer is the same for every case, so the log is where the operator reads which it was:
+/// the real cause and the server id, and nothing the peer chose (VEZHA-176).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_real_cause_of_an_identity_refusal_is_logged_with_the_server_id_only() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let unknown = Uuid::new_v4();
+    let secret_server = world.id("s_secret");
+    let mut wrong_proof = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
+    wrong_proof.identity_hmac_hex = "ab".repeat(32);
+    wrong_proof.hostname = "PEERHOST-marker".to_string();
+    wrong_proof.session_id = "PEERSESSION-marker".to_string();
+    let mut stale = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now - 600);
+    stale.agent_version = "PEERVERSION-marker".to_string();
+    let mut unknown_hello = default_hello(unknown);
+    unknown_hello.hostname = "PEERHOST-marker".to_string();
+    unknown_hello.identity_nonce_hex = "ee".repeat(16);
+    unknown_hello.identity_hmac_hex = "cd".repeat(32);
+    unknown_hello.identity_timestamp = now;
+    for hello in [unknown_hello, wrong_proof, stale] {
+        let mut stream = ingress
+            .open_stream(Some(hello_message(hello)), &[])
+            .await
+            .expect("open");
+        assert_eq!(
+            stream.welcome().await.rejection_message,
+            UNIFORM_IDENTITY_REFUSAL
+        );
+    }
+    let text = log.text();
+    let about = |id: Uuid| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.contains(&id.to_string()))
+            .map(str::to_string)
+            .collect()
+    };
+    let unknown_lines = about(unknown);
+    assert_eq!(unknown_lines.len(), 1, "{unknown_lines:?}");
+    assert!(unknown_lines[0].contains("WARN"), "{unknown_lines:?}");
+    assert!(
+        unknown_lines[0].contains("cause=\"unknown server\""),
+        "the real cause: {unknown_lines:?}"
+    );
+    let secret_lines = about(secret_server);
+    assert_eq!(secret_lines.len(), 2, "{secret_lines:?}");
+    assert!(
+        secret_lines
+            .iter()
+            .any(|l| l.contains("cause=\"proof does not match\"")),
+        "{secret_lines:?}"
+    );
+    assert!(
+        secret_lines
+            .iter()
+            .any(|l| l.contains("cause=\"timestamp outside the window\"")),
+        "{secret_lines:?}"
+    );
+    // the line is the message, the server id and the cause: nothing a peer chose
+    for (id, line) in unknown_lines
+        .iter()
+        .map(|line| (unknown, line))
+        .chain(secret_lines.iter().map(|line| (secret_server, line)))
+    {
+        // a UUID is hex: the id is taken out first so that a run of its digits is not mistaken
+        let line = line.replace(&id.to_string(), "<id>");
+        for chosen in ["PEER", "abab", "cdcd", "eeee", "marker", &"ab".repeat(32)] {
+            assert!(!line.contains(chosen), "`{chosen}` in the log line: {line}");
+        }
+        assert!(
+            line.contains("rejecting Hello: identity not proven"),
+            "{line}"
+        );
+    }
+    assert!(!text.contains("PEERHOST") && !text.contains("PEERSESSION"));
+    assert!(!text.contains("PEERVERSION"));
+}
+
+/// The text of the one answer to a hello whose identity was not proven (VEZHA-176).
+const UNIFORM_IDENTITY_REFUSAL: &str = "[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
 
 fn geo_entries() -> Vec<(&'static str, GeoRecord)> {
     let rec = |continent, country, subdivision, city| GeoRecord {
@@ -8354,7 +8561,7 @@ async fn a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_a
         .expect("open");
     assert_eq!(
         bare.welcome().await.rejection_message,
-        "Identity proof required"
+        UNIFORM_IDENTITY_REFUSAL
     );
 
     // the owner has an outstanding reconnect OTP; the attacker knows only the server id
@@ -8414,7 +8621,7 @@ async fn a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_a
         .expect("open");
     let welcome = old.welcome().await;
     assert_eq!(welcome.admission, grpc::AdmissionStatus::Rejected as i32);
-    assert_eq!(welcome.rejection_message, "Identity proof required");
+    assert_eq!(welcome.rejection_message, UNIFORM_IDENTITY_REFUSAL);
     let attacker = FakeAgent::connect_as(
         &ingress,
         sign_hello(
@@ -9567,7 +9774,7 @@ async fn a_rejected_welcome_carries_nothing_but_the_reason() {
         assert_eq!(w.admission, grpc::AdmissionStatus::Rejected as i32);
         assert_eq!(
             w.rejection_reason,
-            grpc::RejectionReason::ServerNotFound as i32
+            grpc::RejectionReason::InvalidCert as i32
         );
         assert!(!w.rejection_message.is_empty());
         assert_eq!(w.ingest_mode, 0);
