@@ -97,8 +97,8 @@ fn the_numbers_are_read_from_the_environment_by_the_documented_names() {
     assert_eq!(limits.peer_failure_limit, 7);
     assert_eq!(limits.peer_window_seconds, 3600);
     // 0 is a real value for the per-peer limit (no limit), never for the cooldown
-    let off = EnrolmentLimits::from_lookup(&lookup_of(&[("ENROLMENT_PEER_FAILURE_LIMIT", "0")]))
-        .unwrap();
+    let off =
+        EnrolmentLimits::from_lookup(&lookup_of(&[("ENROLMENT_PEER_FAILURE_LIMIT", "0")])).unwrap();
     assert_eq!(off.peer_failure_limit, 0);
     // the stack file and the docs spell the names this way
     for text in [
@@ -288,10 +288,7 @@ fn with_no_trusted_proxy_the_peer_is_the_tcp_address_and_a_header_is_not_believe
         Some("192.0.2.9")
     );
     // no address at all: no key (the limit does not apply)
-    assert_eq!(
-        policy.failure_limit_key(&HeaderMap::new(), None, now),
-        None
-    );
+    assert_eq!(policy.failure_limit_key(&HeaderMap::new(), None, now), None);
 }
 
 #[test]
@@ -310,11 +307,7 @@ fn with_no_trusted_proxy_a_forwarded_header_means_the_peers_cannot_be_told_apart
     assert_eq!(policy.indistinct_peer_warnings_logged(), 1);
     for second in 1..100 {
         assert_eq!(
-            policy.failure_limit_key(
-                &headers,
-                peer("10.0.0.2"),
-                t0 + Duration::from_secs(second)
-            ),
+            policy.failure_limit_key(&headers, peer("10.0.0.2"), t0 + Duration::from_secs(second)),
             None
         );
     }
@@ -343,7 +336,11 @@ fn behind_one_trusted_proxy_the_peer_is_the_entry_the_proxy_wrote_never_the_prox
     };
     assert_eq!(key("203.0.113.5"), "203.0.113.5");
     assert_ne!(key("203.0.113.5"), "10.0.0.2", "the proxy is not the key");
-    assert_ne!(key("203.0.113.5"), key("198.51.100.7"), "two callers, two keys");
+    assert_ne!(
+        key("203.0.113.5"),
+        key("198.51.100.7"),
+        "two callers, two keys"
+    );
     // what the client wrote to the left of the proxy's entry changes nothing: rotating it does
     // not give a fresh bucket
     assert_eq!(key("1.1.1.1, 203.0.113.5"), "203.0.113.5");
@@ -378,9 +375,16 @@ fn an_ipv6_peer_is_its_slash_64_so_a_new_address_per_request_does_not_get_a_fres
             .expect("a key")
     };
     assert_eq!(key("2001:db8:1:2::1"), "2001:db8:1:2::/64");
-    assert_eq!(key("2001:db8:1:2:ffff:eeee:dddd:cccc"), key("2001:db8:1:2::1"));
+    assert_eq!(
+        key("2001:db8:1:2:ffff:eeee:dddd:cccc"),
+        key("2001:db8:1:2::1")
+    );
     assert_eq!(key("[2001:db8:1:2::77]:443"), key("2001:db8:1:2::1"));
-    assert_ne!(key("2001:db8:1:3::1"), key("2001:db8:1:2::1"), "another /64");
+    assert_ne!(
+        key("2001:db8:1:3::1"),
+        key("2001:db8:1:2::1"),
+        "another /64"
+    );
     // direct (no proxy): the TCP peer, also by /64
     let direct = ClientIpPolicy::new(0);
     assert_eq!(
@@ -398,9 +402,15 @@ fn the_guard_clock_is_one_reading_for_the_database_and_the_peer_windows_and_can_
     guard.advance_clock(Duration::from_secs(61));
     let (ts1, i1) = guard.now();
     let database = datetime::seconds_between(ts1, ts0);
-    assert!((61..=62).contains(&database), "the timestamp moved {database} s");
+    assert!(
+        (61..=62).contains(&database),
+        "the timestamp moved {database} s"
+    );
     let instant = i1.duration_since(i0).as_secs();
-    assert!((61..=62).contains(&instant), "the instant moved {instant} s");
+    assert!(
+        (61..=62).contains(&instant),
+        "the instant moved {instant} s"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -454,7 +464,8 @@ fn a_throttled_peer_is_refused_before_the_code_is_touched_and_with_the_same_answ
             "the failure is counted after the check, outside the retry: {body}"
         );
         assert_eq!(
-            body.matches(&format!("Status::not_found(\"{refusal}\")")).count(),
+            body.matches(&format!("Status::not_found(\"{refusal}\")"))
+                .count(),
             2,
             "the throttled answer and the wrong-code answer are the same literal: {body}"
         );
@@ -480,9 +491,16 @@ fn the_attempt_is_one_update_that_checks_counts_and_unlocks_in_the_same_statemen
         "fn take_attempt_sql(self)",
         "/// What taking one attempt of a stored enrolment code found.",
     );
-    assert_eq!(source.matches("UPDATE ").count(), 2, "one per kind: {source}");
+    assert_eq!(
+        source.matches("UPDATE ").count(),
+        2,
+        "one per kind: {source}"
+    );
     assert!(!source.contains("SELECT"), "no separate read: {source}");
-    assert!(!source.contains("INSERT"), "nothing is ever inserted: {source}");
+    assert!(
+        !source.contains("INSERT"),
+        "nothing is ever inserted: {source}"
+    );
     for statement in source.split("UPDATE ").skip(1) {
         for needed in [
             "SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END",
@@ -495,7 +513,10 @@ fn the_attempt_is_one_update_that_checks_counts_and_unlocks_in_the_same_statemen
         }
     }
     // a refused attempt (a locked or expired code) is not a row, so it changes nothing
-    assert!(!source.contains("last_attempt_at = NOW()"), "the clock is passed in");
+    assert!(
+        !source.contains("last_attempt_at = NOW()"),
+        "the clock is passed in"
+    );
 }
 
 /// The mint routes clear the lock together with the count, so a fresh code never inherits an old
@@ -816,9 +837,16 @@ async fn a_row_locked_by_an_older_build_unlocks_a_mint_clears_the_lock_and_an_ex
             take(&client, kind, subject, now, 60).await;
         }
         assert_eq!(codes.row(kind, 0).await, (5, false));
-        assert_eq!(take(&client, kind, subject, now, 60).await, EnrolmentAttempt::Refused);
+        assert_eq!(
+            take(&client, kind, subject, now, 60).await,
+            EnrolmentAttempt::Refused
+        );
         codes.mint(kind, 0, "654321").await;
-        assert_eq!(codes.row(kind, 0).await, (0, true), "{kind:?}: the mint clears the lock");
+        assert_eq!(
+            codes.row(kind, 0).await,
+            (0, true),
+            "{kind:?}: the mint clears the lock"
+        );
         assert!(validate(&client, kind, subject, "654321", now, 60).await);
         // an expired code gives nothing, and takes no attempt, whatever the lock says
         codes
@@ -830,7 +858,11 @@ async fn a_row_locked_by_an_older_build_unlocks_a_mint_clears_the_lock_and_an_ex
             take(&client, kind, subject, datetime::now(), 60).await,
             EnrolmentAttempt::Refused
         );
-        assert_eq!(codes.row(kind, 0).await, (0, true), "{kind:?}: nothing was counted");
+        assert_eq!(
+            codes.row(kind, 0).await,
+            (0, true),
+            "{kind:?}: nothing was counted"
+        );
     }
 }
 
@@ -920,7 +952,10 @@ async fn the_schema_script_adds_a_nullable_last_attempt_at_to_existing_code_tabl
             .await
             .expect("the column exists")
             .get(0);
-        assert_eq!(definition, "YES timestamp with time zone no default", "{table}");
+        assert_eq!(
+            definition, "YES timestamp with time zone no default",
+            "{table}"
+        );
     }
     // an old code starts with no guesses taken and no time
     for kind in KINDS {
@@ -932,11 +967,7 @@ async fn the_schema_script_adds_a_nullable_last_attempt_at_to_existing_code_tabl
 // DB tier: through the real Enrollment server
 // ---------------------------------------------------------------------------
 
-fn guard_with(
-    cooldown: i64,
-    peer_limit: u32,
-    trusted_proxy_count: usize,
-) -> Arc<EnrolmentGuard> {
+fn guard_with(cooldown: i64, peer_limit: u32, trusted_proxy_count: usize) -> Arc<EnrolmentGuard> {
     Arc::new(EnrolmentGuard::new(
         EnrolmentLimits {
             lock_cooldown_seconds: cooldown,
@@ -972,8 +1003,11 @@ fn status_text(status: &tonic::Status) -> String {
     format!("{:?} {}", status.code(), status.message())
 }
 
+/// `Code message`, the headers (sorted, without `date`) and the details of a status.
+type WireStatus = (String, Vec<(String, Vec<u8>)>, Vec<u8>);
+
 /// The status as the wire shows it, without the `date` header.
-fn wire(status: &tonic::Status) -> (String, Vec<(String, Vec<u8>)>, Vec<u8>) {
+fn wire(status: &tonic::Status) -> WireStatus {
     let mut headers = status.metadata().clone().into_headers();
     headers.remove("date");
     let mut pairs: Vec<(String, Vec<u8>)> = headers
@@ -1046,7 +1080,11 @@ async fn through_the_server_the_lock_ends_by_itself_and_the_right_code_enrols_af
         let during = guess(&client, &codes, kind, 0, &stored, None)
             .await
             .expect_err("the right code during the lock");
-        assert_eq!(wire(&during), wrong_answers[0], "{kind:?}: no lock-state leak");
+        assert_eq!(
+            wire(&during),
+            wrong_answers[0],
+            "{kind:?}: no lock-state leak"
+        );
         guard.advance_clock(Duration::from_secs(50));
         let still = guess(&client, &codes, kind, 0, &stored, None)
             .await
@@ -1110,7 +1148,11 @@ async fn a_peer_that_floods_is_stopped_and_cannot_burn_the_code_and_another_peer
             .expect_err("a wrong code");
             assert_eq!(status_text(&refused), refusal_of(kind));
         }
-        assert_eq!(codes.row(kind, 0).await.0, 5, "{kind:?}: five were compared");
+        assert_eq!(
+            codes.row(kind, 0).await.0,
+            5,
+            "{kind:?}: five were compared"
+        );
         let stamped = codes.stamp(kind, 0).await;
         // the flood's lock ends; the attacker is still stopped, so the next 100 guesses (the
         // right code among them) reach no code: the count and the time stay as they were
@@ -1205,7 +1247,11 @@ async fn the_peer_is_the_address_behind_the_proxy_and_cannot_be_rotated() {
     for n in 0..4 {
         fail(format!("10.9.8.{n}, 203.0.113.66")).await;
     }
-    assert_eq!(guard.tracked_peers(), 1, "forging the left entry made no new bucket");
+    assert_eq!(
+        guard.tracked_peers(),
+        1,
+        "forging the left entry made no new bucket"
+    );
     // the fifth is refused at the door; prove it with the real code of a real cluster: the
     // right code is refused for this peer and the code is untouched
     let refused = client
@@ -1231,7 +1277,10 @@ async fn the_peer_is_the_address_behind_the_proxy_and_cannot_be_rotated() {
     }
     let refused = client
         .reconnect_with_otp_via(
-            reconnect_request(codes.servers[0], &codes.stored_code(EnrolmentOtp::Reconnect, 0)),
+            reconnect_request(
+                codes.servers[0],
+                &codes.stored_code(EnrolmentOtp::Reconnect, 0),
+            ),
             "2001:db8:5:6:ffff::9",
         )
         .await
@@ -1240,7 +1289,10 @@ async fn the_peer_is_the_address_behind_the_proxy_and_cannot_be_rotated() {
     assert_eq!(codes.row(EnrolmentOtp::Reconnect, 0).await, (0, true));
     client
         .reconnect_with_otp_via(
-            reconnect_request(codes.servers[0], &codes.stored_code(EnrolmentOtp::Reconnect, 0)),
+            reconnect_request(
+                codes.servers[0],
+                &codes.stored_code(EnrolmentOtp::Reconnect, 0),
+            ),
             "2001:db8:5:7::1",
         )
         .await
@@ -1268,7 +1320,11 @@ async fn when_the_peers_cannot_be_told_apart_the_peer_limit_is_skipped_and_the_c
             .await
             .expect_err("a wrong code");
     }
-    assert_eq!(guard.tracked_peers(), 0, "nobody is tracked behind an unknown proxy");
+    assert_eq!(
+        guard.tracked_peers(),
+        0,
+        "nobody is tracked behind an unknown proxy"
+    );
     assert_eq!(
         codes.row(EnrolmentOtp::Join, 0).await.0,
         5,
@@ -1286,7 +1342,10 @@ async fn when_the_peers_cannot_be_told_apart_the_peer_limit_is_skipped_and_the_c
     // direct callers (no header) are limited by their TCP address
     for n in 0..10 {
         client
-            .join_with_otp(join_request(codes.clusters[1], &format!("{:06}", 500_000 + n)))
+            .join_with_otp(join_request(
+                codes.clusters[1],
+                &format!("{:06}", 500_000 + n),
+            ))
             .await
             .expect_err("a wrong code");
     }

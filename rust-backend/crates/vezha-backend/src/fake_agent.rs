@@ -401,10 +401,9 @@ impl EnrollmentClient {
             .expect("the gRPC client is ready");
         let mut request = tonic::Request::new(request);
         if let Some(value) = forwarded_for {
-            request.metadata_mut().insert(
-                "x-forwarded-for",
-                value.parse().expect("a header value"),
-            );
+            request
+                .metadata_mut()
+                .insert("x-forwarded-for", value.parse().expect("a header value"));
         }
         let response = within(
             path,

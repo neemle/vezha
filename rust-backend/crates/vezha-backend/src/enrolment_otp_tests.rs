@@ -277,10 +277,15 @@ async fn a_code_is_never_given_out_more_than_five_times_while_a_mint_keeps_reset
             guessers.push(tokio::spawn(async move {
                 let mut given = Vec::new();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let EnrolmentAttempt::Compare(code, _) =
-                        take_enrolment_otp_attempt(&client, kind, subject, crate::datetime::now(), 600)
-                            .await
-                            .expect("the statement runs")
+                    if let EnrolmentAttempt::Compare(code, _) = take_enrolment_otp_attempt(
+                        &client,
+                        kind,
+                        subject,
+                        crate::datetime::now(),
+                        600,
+                    )
+                    .await
+                    .expect("the statement runs")
                     {
                         given.push(code);
                     }
