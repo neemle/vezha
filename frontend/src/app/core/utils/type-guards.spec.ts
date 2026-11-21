@@ -1,4 +1,52 @@
-import { getApiErrorMessage, parseJwtPayload } from './type-guards';
+import {
+  getApiErrorCode,
+  getApiErrorMessage,
+  parseJwtPayload,
+  parseRetryAfterSeconds,
+} from './type-guards';
+
+describe('getApiErrorCode', () => {
+  it('reads the code string; the hex digits are upper-cased', () => {
+    expect(getApiErrorCode({ error: 'x', code: '0x0006001B' })).toBe('0x0006001B');
+    expect(getApiErrorCode({ code: '0x0006001b' })).toBe('0x0006001B');
+    expect(getApiErrorCode({ code: '0X0006001b' })).toBe('0x0006001B');
+  });
+
+  it('is null for a body without a usable string code', () => {
+    expect(getApiErrorCode({ error: 'x' })).toBeNull();
+    expect(getApiErrorCode({ code: 25 })).toBeNull();
+    expect(getApiErrorCode({ code: '' })).toBeNull();
+    expect(getApiErrorCode(null)).toBeNull();
+    expect(getApiErrorCode('0x0006001B')).toBeNull();
+    expect(getApiErrorCode(undefined)).toBeNull();
+  });
+});
+
+describe('parseRetryAfterSeconds', () => {
+  const NOW = Date.parse('2026-11-21T10:00:00Z');
+
+  it('reads delta-seconds', () => {
+    expect(parseRetryAfterSeconds('120', NOW)).toBe(120);
+    expect(parseRetryAfterSeconds(' 86400 ', NOW)).toBe(86400);
+  });
+
+  it('reads an HTTP date in the future, rounded up to whole seconds', () => {
+    expect(parseRetryAfterSeconds('Sat, 21 Nov 2026 10:01:00 GMT', NOW)).toBe(60);
+    expect(parseRetryAfterSeconds('Sat, 21 Nov 2026 10:00:00 GMT', NOW - 500)).toBe(1);
+  });
+
+  it('is null when there is nothing usable to show', () => {
+    expect(parseRetryAfterSeconds(null, NOW)).toBeNull();
+    expect(parseRetryAfterSeconds(undefined, NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('0', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('-5', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('1.5', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('soon', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('Sat, 21 Nov 2026 09:59:00 GMT', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('99999999999999999999', NOW)).toBeNull();
+  });
+});
 
 describe('getApiErrorMessage', () => {
   it('should return error string from object with error property', () => {
