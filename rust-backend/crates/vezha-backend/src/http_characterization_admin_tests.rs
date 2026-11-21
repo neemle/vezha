@@ -188,7 +188,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "block_customer_ok / delete_customer_ok / create_license_ok / issue_license_ok / block_server_ok / update_user_role_promotes_a_user",
-        "none of the platform admin writes leaves an audit row (audit_log rows 3 -> 3 in each of the six that probe it): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers never write it, so blocking or deleting a customer, issuing a licence or changing a role is recorded in no audit table (VEZHA-82)",
+        "none of the platform admin writes leaves an audit row (audit_log rows 3 -> 3 in each of the six that probe it): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers never write it, so blocking or deleting a customer, issuing a licence or changing a role is recorded in no audit table (VEZHA-82); the one exception is clear-metrics, which writes a ServerMetricsClear row under the server's cluster since VEZHA-90",
     ),
     (
         "block_another_platform_admin_is_allowed / delete_another_platform_admin_is_allowed / block_customer_cannot_block_yourself / delete_customer_cannot_delete_yourself",
@@ -203,8 +203,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "PUT users/{id}/pause stores platformPaused and the HTTP request path never reads it: a paused user is not refused (their clusters answer 200); of the admin actions only blocking a customer is proven here to change what a request gets (that pausing a server does too is code reading only, no case in this suite shows it) (VEZHA-91)",
     ),
     (
-        "clear_metrics_accepts_any_text_as_a_server_id / clear_metrics_ok",
-        "POST servers/{id}/clear-metrics takes the id as free text (no uuid check, no check that the server exists) and always answers 204, even when nothing was deleted; it deletes a customer's metric history with no confirmation and no audit row, then spawns a VACUUM whose result nobody sees (VEZHA-90)",
+        "clear_metrics_ok / clear_metrics_of_a_server_without_samples",
+        "POST servers/{id}/clear-metrics deletes a customer's metric history with no confirmation, then spawns a plain VACUUM on the shared connection whose result nobody sees (VEZHA-83); since VEZHA-90 the id must be the UUID of an existing server (400 / 404 like the sibling routes, nothing is deleted otherwise) and a successful clear writes one ServerMetricsClear audit row (proved by dedicated tests, not by these snapshots)",
     ),
     (
         "vacuum_metrics_is_accepted",
@@ -224,8 +224,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "geo blocks have no validation beyond the level / type words: the code may be empty or any text (no ISO check), the same per-user block can be created twice, a deleted user can be given one; the global list shows a block of level City with an empty code (VEZHA-92)",
     ),
     (
-        "block_server_unknown_id_is_not_found vs clear_metrics_accepts_any_text_as_a_server_id vs server_license_assignments_of_an_unknown_server_are_empty vs customer_licenses_of_an_unknown_customer_are_empty vs create_geo_block_unknown_user_is_a_bad_request",
-        "an unknown id is answered differently by every route: 404 (server block, user updates, customer block / delete), 200 [] (assignments, customer licences, geo blocks of a user), 204 (clear-metrics), 400 (geo block creation), 500 (licence creation) (VEZHA-92)",
+        "block_server_unknown_id_is_not_found vs server_license_assignments_of_an_unknown_server_are_empty vs customer_licenses_of_an_unknown_customer_are_empty vs create_geo_block_unknown_user_is_a_bad_request",
+        "an unknown id is answered differently by every route: 404 (server block, user updates, customer block / delete; clear-metrics since VEZHA-90), 200 [] (assignments, customer licences, geo blocks of a user), 400 (geo block creation), 500 (licence creation) (VEZHA-92)",
     ),
     (
         "list_users_as_platform_admin / list_clusters_as_platform_admin / list_servers_as_platform_admin / list_customers_as_platform_admin",
@@ -2064,7 +2064,7 @@ fn metrics_cases() -> Vec<Case> {
         .own_db()
         .probes(&[samples_of_web]),
         case(
-            "clear_metrics_accepts_any_text_as_a_server_id",
+            "clear_metrics_invalid_uuid",
             "POST",
             "/api/platform-admin/servers/not-a-uuid/clear-metrics",
         )
@@ -3509,6 +3509,572 @@ async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token()
             ),
             "token present: {}",
             token.is_some()
+        );
+    }
+}
+
+// ---- VEZHA-90: clear-metrics answers like its sibling routes and leaves an audit row -------------
+//
+// Before: any text was a server id, the route always answered 204, the DELETE ran for ids that
+// name no server and nothing was audited. Now: 401 / 403 first (unchanged), then `invalid uuid`
+// (400, 0x00FF0006) and `server not found` (404, 0x0008003E; 0x0008003F without a database), both
+// before any DELETE; a successful clear writes one `ServerMetricsClear` row under the server's
+// cluster. The probes below prove "no DELETE" two ways: a sentinel row of the very id that was
+// asked for survives, and a statement trigger on `metric_samples` raises on ANY DELETE, so a
+// DELETE of zero rows would turn the 404 into a 500.
+
+const CLEAR_METRICS_AUDIT_ROWS: &str =
+    "SELECT count(*)::text FROM audit_log WHERE action = 'ServerMetricsClear'";
+
+async fn metrics_probe(built: &crate::characterization::Built) -> tokio_postgres::Client {
+    connect_postgres(
+        built.app.metrics_db.as_ref().expect("Env::Metrics").url(),
+        "vezha90-metrics-probe",
+    )
+    .await
+    .expect("connect the metrics stand-in")
+}
+
+async fn sample_count(metrics: &tokio_postgres::Client, server_id: Option<&str>) -> i64 {
+    let row = match server_id {
+        Some(id) => {
+            metrics
+                .query_one(
+                    "SELECT count(*) FROM metric_samples WHERE server_id = $1",
+                    &[&id],
+                )
+                .await
+        }
+        None => {
+            metrics
+                .query_one("SELECT count(*) FROM metric_samples", &[])
+                .await
+        }
+    };
+    row.expect("count samples").get(0)
+}
+
+async fn plant_sentinel(metrics: &tokio_postgres::Client, server_id: &str) {
+    metrics
+        .execute(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value) \
+             VALUES ($1, 'cpu.total', 1)",
+            &[&server_id],
+        )
+        .await
+        .expect("plant a sentinel sample");
+}
+
+/// Any DELETE on `metric_samples` (even one that matches no row) raises.
+async fn plant_delete_trap(metrics: &tokio_postgres::Client) {
+    metrics
+        .batch_execute(
+            "CREATE FUNCTION vezha90_no_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'no DELETE may reach metric_samples'; END $f$; \
+             CREATE TRIGGER vezha90_no_delete BEFORE DELETE ON metric_samples \
+             FOR EACH STATEMENT EXECUTE FUNCTION vezha90_no_delete();",
+        )
+        .await
+        .expect("plant the DELETE trap");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clear_metrics_of_a_malformed_id_is_a_400_and_deletes_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let metrics = metrics_probe(&built).await;
+    let malformed = [
+        "not-a-uuid",
+        "web-01",
+        "1234",
+        "0000000000000000000000000000000g",
+        "00000000-0000-0000-0000-00000000000",
+    ];
+    for id in malformed {
+        plant_sentinel(&metrics, id).await;
+    }
+    plant_delete_trap(&metrics).await;
+    let total_before = sample_count(&metrics, None).await;
+    for id in malformed {
+        let path = format!("/api/platform-admin/servers/{id}/clear-metrics");
+        let refused = call(&built, Some(Who::Admin), "POST", &path, None).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (StatusCode::BAD_REQUEST, Some("0x00FF0006")),
+            "{id}: {}",
+            refused.text()
+        );
+        assert_eq!(refused.json()["error"], "invalid uuid", "{id}");
+        assert_eq!(sample_count(&metrics, Some(id)).await, 1, "{id}: sentinel");
+    }
+    assert_eq!(sample_count(&metrics, None).await, total_before);
+    assert_eq!(
+        scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await,
+        "0",
+        "a refused id is not audited"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clear_metrics_of_an_unknown_server_is_a_404_and_issues_no_delete() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let metrics = metrics_probe(&built).await;
+    let unknown = Uuid::new_v4().to_string();
+    plant_sentinel(&metrics, &unknown).await;
+    plant_delete_trap(&metrics).await;
+    let total_before = sample_count(&metrics, None).await;
+    let path = format!("/api/platform-admin/servers/{unknown}/clear-metrics");
+    let refused = call(&built, Some(Who::Admin), "POST", &path, None).await;
+    assert_eq!(
+        (refused.status, code_of(&refused).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x0008003E")),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "server not found");
+    assert_eq!(
+        sample_count(&metrics, Some(&unknown)).await,
+        1,
+        "only an existing server's metrics are cleared: the sentinel of the unknown id survives"
+    );
+    assert_eq!(sample_count(&metrics, None).await, total_before);
+    assert_eq!(scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await, "0");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clearing_an_existing_server_returns_204_clears_only_it_and_writes_one_audit_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let web = fixture.id("server_id").to_string();
+    let other = fixture.id("db_server_id").to_string();
+    let admin = fixture.id("platform_admin_user_id").to_string();
+    let metrics = metrics_probe(&built).await;
+    plant_sentinel(&metrics, &other).await;
+    assert_eq!(sample_count(&metrics, Some(&web)).await, 2);
+    let audit_total_before = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+
+    let ip = next_client_ip();
+    let token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()));
+    let request = TestRequest::new(
+        "POST",
+        &format!("/api/platform-admin/servers/{web}/clear-metrics"),
+    )
+    .client_ip(&ip)
+    .bearer(&token);
+    let cleared = built.app.fetch(request).await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.text());
+    assert!(cleared.body.is_empty());
+    assert_eq!(sample_count(&metrics, Some(&web)).await, 0);
+    assert_eq!(
+        sample_count(&metrics, Some(&other)).await,
+        1,
+        "another server's samples are not touched"
+    );
+
+    assert_eq!(scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await, "1");
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        (audit_total_before.parse::<i64>().unwrap() + 1).to_string(),
+        "exactly one row was added"
+    );
+    let row = scalar(
+        &built,
+        "SELECT concat_ws('|', actor_id, actor_type, resource_type, resource_id, metadata::text, ip, \
+                (cluster_id = (SELECT cluster_id FROM servers WHERE id = '{server_id}'))::text) \
+         FROM audit_log WHERE action = 'ServerMetricsClear'",
+    )
+    .await;
+    assert_eq!(
+        row,
+        format!("{admin}|User|Server|{web}|{{}}|{ip}|true"),
+        "actor, target server, caller address and the server's cluster; no metrics data"
+    );
+
+    // The id is canonicalised: the upper-case spelling clears the same samples, and a second
+    // clear is still a 204 with its own row.
+    plant_sentinel(&metrics, &web).await;
+    let upper = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        &format!(
+            "/api/platform-admin/servers/{}/clear-metrics",
+            web.to_uppercase()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(upper.status, StatusCode::NO_CONTENT, "{}", upper.text());
+    assert_eq!(sample_count(&metrics, Some(&web)).await, 0);
+    assert_eq!(scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await, "2");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clear_metrics_authorisation_comes_before_the_id_check_and_answers_the_same_bytes() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let metrics = metrics_probe(&built).await;
+    plant_delete_trap(&metrics).await;
+    let total_before = sample_count(&metrics, None).await;
+    let unknown = Uuid::new_v4().to_string();
+    for who in [
+        None,
+        Some(Who::Owner),
+        Some(Who::Viewer),
+        Some(Who::Outsider),
+    ] {
+        let mut answers = Vec::new();
+        for id in ["{server_id}", "not-a-uuid", unknown.as_str()] {
+            let path = format!("/api/platform-admin/servers/{id}/clear-metrics");
+            let denied = call(&built, who, "POST", &path, None).await;
+            assert!(
+                matches!(
+                    denied.status,
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "{who:?} {id}: {} {}",
+                denied.status,
+                denied.text()
+            );
+            answers.push((denied.status, denied.body.clone()));
+        }
+        assert!(
+            answers.windows(2).all(|pair| pair[0] == pair[1]),
+            "{who:?}: the refusal is the same bytes whatever the id is"
+        );
+    }
+    assert_eq!(sample_count(&metrics, None).await, total_before);
+    assert_eq!(scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await, "0");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_write_does_not_fail_the_clear_and_is_counted() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let web = fixture.id("server_id").to_string();
+    let business = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha90-audit-fault")
+        .await
+        .expect("connect");
+    business
+        .batch_execute(
+            "CREATE FUNCTION vezha90_fail_audit() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted audit failure'; END $f$; \
+             CREATE TRIGGER vezha90_fail_audit BEFORE INSERT ON audit_log \
+             FOR EACH ROW EXECUTE FUNCTION vezha90_fail_audit();",
+        )
+        .await
+        .expect("plant the failing audit table");
+    let metrics = metrics_probe(&built).await;
+    let before = crate::metrics::audit_write_failures().get();
+    let cleared = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        "/api/platform-admin/servers/{server_id}/clear-metrics",
+        None,
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.text());
+    assert_eq!(
+        sample_count(&metrics, Some(&web)).await,
+        0,
+        "the clear is not undone by the failed row"
+    );
+    assert!(
+        crate::metrics::audit_write_failures().get() > before,
+        "the failed row is counted"
+    );
+    assert_eq!(scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await, "0");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clear_metrics_without_a_business_database_checks_the_id_and_the_store() {
+    assert_clean_environment();
+    let metrics_db = TestDb::create_empty()
+        .await
+        .expect("create the metrics stand-in database");
+    let probe = connect_postgres(metrics_db.url(), "vezha90-memory-metrics")
+        .await
+        .expect("connect the metrics stand-in");
+    probe
+        .batch_execute(
+            "CREATE TABLE metric_samples (
+                 server_id TEXT NOT NULL, metric_key TEXT NOT NULL,
+                 metric_value DOUBLE PRECISION NOT NULL,
+                 recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                 labels_json TEXT NOT NULL DEFAULT '')",
+        )
+        .await
+        .expect("create the stand-in table");
+    let unknown = Uuid::new_v4().to_string();
+    plant_sentinel(&probe, &unknown).await;
+    plant_sentinel(&probe, "not-a-uuid").await;
+    plant_delete_trap(&probe).await;
+    let app = TestApp::builder()
+        .metrics_database(metrics_db)
+        .build()
+        .await;
+    let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
+    for (id, status, code) in [
+        ("not-a-uuid", StatusCode::BAD_REQUEST, "0x00FF0006"),
+        (unknown.as_str(), StatusCode::NOT_FOUND, "0x0008003F"),
+    ] {
+        let response = app
+            .fetch(
+                TestRequest::new(
+                    "POST",
+                    &format!("/api/platform-admin/servers/{id}/clear-metrics"),
+                )
+                .bearer(&token)
+                .client_ip(&next_client_ip()),
+            )
+            .await;
+        assert_eq!(
+            (response.status, response.json()["code"].as_str()),
+            (status, Some(code)),
+            "{id}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(sample_count(&probe, None).await, 2, "nothing was deleted");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clear_metrics_takes_every_uuid_spelling_and_deletes_and_audits_the_canonical_id() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let web = fixture.id("server_id");
+    let canonical = web.to_string();
+    let metrics = metrics_probe(&built).await;
+    // `Uuid::parse_str` takes the simple, braced, urn and upper-case spellings; the samples are
+    // keyed by the lower-case hyphenated text, so the DELETE must bind the parsed id, not the text.
+    let spellings = [
+        web.simple().to_string(),
+        web.simple().to_string().to_uppercase(),
+        format!("%7B{canonical}%7D"),
+        format!("urn:uuid:{canonical}"),
+        canonical.to_uppercase(),
+    ];
+    for (number, spelling) in spellings.iter().enumerate() {
+        plant_sentinel(&metrics, &canonical).await;
+        assert!(
+            sample_count(&metrics, Some(&canonical)).await >= 1,
+            "{spelling}: planted"
+        );
+        let path = format!("/api/platform-admin/servers/{spelling}/clear-metrics");
+        let cleared = call(&built, Some(Who::Admin), "POST", &path, None).await;
+        assert_eq!(
+            cleared.status,
+            StatusCode::NO_CONTENT,
+            "{spelling}: {}",
+            cleared.text()
+        );
+        assert_eq!(
+            sample_count(&metrics, Some(&canonical)).await,
+            0,
+            "{spelling}: the canonical id's samples are gone"
+        );
+        assert_eq!(
+            scalar(&built, CLEAR_METRICS_AUDIT_ROWS).await,
+            (number + 1).to_string(),
+            "{spelling}: one audit row per clear"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = 'ServerMetricsClear' \
+                 AND resource_id = '{canonical}'"
+            ),
+        )
+        .await,
+        spellings.len().to_string(),
+        "every row names the canonical server id"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_clear_by_a_platform_admin_outside_the_cluster_shows_in_the_clusters_audit_list() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let web = fixture.id("server_id").to_string();
+    let cluster = fixture.id("cluster_id").to_string();
+    // The platform admin is neither the owner nor a member of the server's cluster (sibling
+    // routes let a platform admin act on any server): the clear still works and is recorded
+    // under the server's cluster, where that cluster's owner reads it.
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM clusters WHERE id = '{cluster_id}' \
+             AND owner_id = '{platform_admin_user_id}'"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM cluster_members WHERE cluster_id = '{cluster_id}' \
+             AND user_id = '{platform_admin_user_id}'"
+        )
+        .await,
+        "0"
+    );
+    let cleared = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        "/api/platform-admin/servers/{server_id}/clear-metrics",
+        None,
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.text());
+
+    let listed = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/audit",
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let body = listed.json();
+    let rows: Vec<&serde_json::Value> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|row| row["action"] == "ServerMetricsClear")
+        .collect();
+    assert_eq!(rows.len(), 1, "{}", listed.text());
+    let admin_email = scalar(
+        &built,
+        "SELECT email FROM app_users WHERE id = '{platform_admin_user_id}'",
+    )
+    .await;
+    let row = rows[0];
+    assert_eq!(
+        row["actorId"],
+        admin_email.as_str(),
+        "the actor is the admin"
+    );
+    assert_eq!(row["actorType"], "User");
+    assert_eq!(row["resourceType"], "Server");
+    assert_eq!(row["resourceId"], web.as_str());
+    assert_eq!(row["metadata"], serde_json::json!({}), "no metrics data");
+    assert_eq!(row["ip"].as_str().map(str::is_empty), Some(false));
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = 'ServerMetricsClear' \
+                 AND cluster_id = '{cluster}'"
+            ),
+        )
+        .await,
+        "1"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clear_metrics_without_a_business_database_clears_a_store_server_and_only_it() {
+    assert_clean_environment();
+    let metrics_db = TestDb::create_empty()
+        .await
+        .expect("create the metrics stand-in database");
+    let probe = connect_postgres(metrics_db.url(), "vezha90-memory-success")
+        .await
+        .expect("connect the metrics stand-in");
+    probe
+        .batch_execute(
+            "CREATE TABLE metric_samples (
+                 server_id TEXT NOT NULL, metric_key TEXT NOT NULL,
+                 metric_value DOUBLE PRECISION NOT NULL,
+                 recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                 labels_json TEXT NOT NULL DEFAULT '')",
+        )
+        .await
+        .expect("create the stand-in table");
+    let app = TestApp::builder()
+        .metrics_database(metrics_db)
+        .build()
+        .await;
+    let known = Uuid::new_v4();
+    let other = Uuid::new_v4().to_string();
+    {
+        let mut store = app.state.store.write().await;
+        store.servers.insert(
+            known,
+            crate::Server {
+                id: known,
+                cluster_id: Uuid::new_v4(),
+                name: "store-web".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: crate::datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+    }
+    let canonical = known.to_string();
+    plant_sentinel(&probe, &other).await;
+    let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
+    for spelling in [canonical.clone(), canonical.to_uppercase()] {
+        plant_sentinel(&probe, &canonical).await;
+        plant_sentinel(&probe, &canonical).await;
+        let cleared = app
+            .fetch(
+                TestRequest::new(
+                    "POST",
+                    &format!("/api/platform-admin/servers/{spelling}/clear-metrics"),
+                )
+                .bearer(&token)
+                .client_ip(&next_client_ip()),
+            )
+            .await;
+        assert_eq!(
+            cleared.status,
+            StatusCode::NO_CONTENT,
+            "{spelling}: {}",
+            cleared.text()
+        );
+        assert!(cleared.body.is_empty(), "{spelling}");
+        assert_eq!(
+            sample_count(&probe, Some(&canonical)).await,
+            0,
+            "{spelling}: the store server's samples are gone"
+        );
+        assert_eq!(
+            sample_count(&probe, Some(&other)).await,
+            1,
+            "{spelling}: another id's samples stay"
         );
     }
 }
