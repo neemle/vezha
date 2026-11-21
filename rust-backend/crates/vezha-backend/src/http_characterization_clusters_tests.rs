@@ -2099,7 +2099,7 @@ async fn an_empty_alias_clears_the_alias_and_the_other_fields_of_the_same_call_s
         Some(Who::ClusterAdmin),
         "PUT",
         DB,
-        Some(r#"{"alias":" ​\u0000ㅤ "}"#),
+        Some("{\"alias\":\" \\u200b\\u0000\\u3164 \"}"),
     )
     .await;
     assert_eq!(blank.status, StatusCode::OK, "{}", blank.text());

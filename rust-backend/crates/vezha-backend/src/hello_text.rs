@@ -28,7 +28,7 @@
 //!   black flag; a hostname is an ASCII DNS name in practice, so an agent's text does not mind;
 //! * the one exception, for a name an admin types (see [`sanitize_label_text`]): a zero width
 //!   joiner that sits between two emoji is kept, so the family and profession emoji
-//!   (`👨‍👩‍👧`, `👩‍💻`) survive; a joiner anywhere else (between letters, leading, trailing, or left
+//!   (man-woman-girl, woman technologist) survive; a joiner anywhere else (between letters, leading, trailing, or left
 //!   dangling by the cut) is dropped like the rest;
 //! * leading and trailing white space is trimmed;
 //! * the result is cut at `max_bytes` on a `char` boundary (never in the middle of a multi-byte
