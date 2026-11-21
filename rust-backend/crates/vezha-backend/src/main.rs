@@ -95,6 +95,9 @@ mod incident_visibility;
 mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
+mod integrity_input;
+#[cfg(test)]
+mod integrity_input_tests;
 mod licence_resolver;
 #[cfg(test)]
 mod licence_resolver_tests;
@@ -17469,7 +17472,7 @@ async fn integrity_diff_start(
 async fn integrity_diff_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+    AxumPath((_cluster_id, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -17479,6 +17482,9 @@ async fn integrity_diff_status(
     let auth = require_user(&headers, &state).await?;
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
+    // the watch id is not sent to the agent, but it is checked like on the other watch routes
+    // (VEZHA-128)
+    validate_report_id(&watch_id)?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id)]);
     run_agent_json_command(&state, server_id, 30, params).await
@@ -17487,7 +17493,7 @@ async fn integrity_diff_status(
 async fn integrity_diff_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+    AxumPath((_cluster_id, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -17500,6 +17506,7 @@ async fn integrity_diff_fetch(
     // higher (VEZHA-216).
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
+    validate_report_id(&watch_id)?; // not sent to the agent, checked like the other watch routes (VEZHA-128)
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
     let max_bytes = query
@@ -17517,7 +17524,7 @@ async fn integrity_diff_fetch(
 async fn integrity_diff_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+    AxumPath((_cluster_id, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -17527,6 +17534,8 @@ async fn integrity_diff_delete(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
+    // not sent to the agent, but checked like the other watch routes (VEZHA-128)
+    validate_report_id(&watch_id)?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
     run_agent_json_command_audited(
@@ -17539,8 +17548,8 @@ async fn integrity_diff_delete(
             cluster_id,
             auth: &auth,
             action: "IntegrityDiffDelete",
-            // the watch id of the path is never sent to the agent nor validated by this
-            // route, so it is not written either
+            // the watch id of the path is validated (VEZHA-128) but never sent to the agent,
+            // so it is not written either
             metadata: serde_json::json!({ "report_id": report_id }),
         },
     )
@@ -17557,9 +17566,31 @@ fn build_watch_set_params(
     body: &IntegrityWatchBody,
 ) -> Result<HashMap<String, String>, ApiError> {
     validate_watch_path(&body.path)?;
+    // the display name is stored and shown as one line (VEZHA-128 QA)
+    if body
+        .name
+        .as_deref()
+        .is_some_and(integrity_input::has_control_character)
+    {
+        return Err(ApiError::bad_request(
+            ERR_WATCH_NAME_CONTROL_CHARACTER,
+            "name contains a control character",
+        ));
+    }
+    // a pattern is ONE pattern (VEZHA-128): the agent splits what it receives at every newline,
+    // so a newline (or any other control character) inside one would make two
     for p in body.includes.iter().chain(body.excludes.iter()) {
-        if p.contains('\0') {
-            return Err(ApiError::bad_request(0x000D0046, "pattern contains NUL"));
+        match integrity_input::pattern(p) {
+            Ok(()) => {}
+            Err(integrity_input::PatternRefusal::Nul) => {
+                return Err(ApiError::bad_request(0x000D0046, "pattern contains NUL"));
+            }
+            Err(integrity_input::PatternRefusal::ControlCharacter) => {
+                return Err(ApiError::bad_request(
+                    ERR_PATTERN_CONTROL_CHARACTER,
+                    "pattern contains a control character",
+                ));
+            }
         }
     }
     let mut params: HashMap<String, String> = HashMap::new();
@@ -17583,7 +17614,9 @@ fn validate_watch_path(path: &str) -> Result<(), ApiError> {
     if path.len() > 4096 {
         return Err(ApiError::bad_request(0x000D0041, "path too long"));
     }
-    if path.contains('\0') || path.contains('\n') {
+    // NUL and newline always were refused; every other control character is too (VEZHA-128 QA):
+    // the agent writes the path to its log lines and its store
+    if integrity_input::has_control_character(path) {
         return Err(ApiError::bad_request(
             0x000D0042,
             "path contains illegal byte",
@@ -17592,32 +17625,40 @@ fn validate_watch_path(path: &str) -> Result<(), ApiError> {
     if !(path.starts_with('/') || (path.len() >= 3 && path.as_bytes()[1] == b':')) {
         return Err(ApiError::bad_request(0x000D0043, "path must be absolute"));
     }
+    // the whole filesystem is no watch root, however it is spelled (VEZHA-128)
+    if integrity_input::is_filesystem_root(path) {
+        return Err(ApiError::bad_request(
+            ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT,
+            "path must not be the filesystem root",
+        ));
+    }
     Ok(())
 }
 
+/// Code of the 400 for a watch path that is the filesystem root (VEZHA-128); the next free code
+/// of the 0x000D family after `ERR_LICENSE_LEVEL_UNAVAILABLE`.
+const ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT: u64 = 0x000D0048;
+/// Code of the 400 for a pattern holding a control character other than NUL (VEZHA-128).
+const ERR_PATTERN_CONTROL_CHARACTER: u64 = 0x000D0049;
+/// Code of the 400 for a watch display name holding a control character (VEZHA-128 QA).
+const ERR_WATCH_NAME_CONTROL_CHARACTER: u64 = 0x000D004A;
+
 /// Snapshot timestamps are either the literal `"baseline"` or an ISO-8601
-/// basic-UTC stamp like `20260422T040000Z`. Reject anything else before
+/// basic-UTC stamp like `20260422T040000Z`, exactly as the agent writes it
+/// (`integrity_input::snapshot_stamp`, VEZHA-128). Reject anything else before
 /// forwarding to the agent.
 fn validate_snapshot_ts(ts: &str) -> Result<(), ApiError> {
-    if ts == "baseline" {
-        return Ok(());
-    }
-    if ts.len() != 16 {
-        return Err(ApiError::bad_request(
+    match integrity_input::snapshot_stamp(ts) {
+        Ok(()) => Ok(()),
+        Err(integrity_input::StampRefusal::WrongLength) => Err(ApiError::bad_request(
             0x000D0044,
             "invalid snapshot timestamp",
-        ));
-    }
-    let valid = ts
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z');
-    if !valid {
-        return Err(ApiError::bad_request(
+        )),
+        Err(integrity_input::StampRefusal::NotCanonical) => Err(ApiError::bad_request(
             0x000D0045,
             "invalid snapshot timestamp",
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Guard against path-ish or otherwise malicious report IDs before we ship
