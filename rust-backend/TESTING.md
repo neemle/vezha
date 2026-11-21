@@ -767,7 +767,21 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   reads for every role (`every_incident_the_list_returns_is_readable_by_id_and_every_hidden_one_is_not`)
   and the hidden answer with the unknown-id answer byte for byte. The Manager's filter joins on
   the cluster, not on the server (VEZHA-122, not changed here): the by-id reads inherit that
-  behaviour with the list.
+  behaviour with the list. QA added: the list is compared page by page (sizes 1..100, page 0, one
+  past the end, the default window) with the three queries it replaced, kept verbatim in the suite
+  file, for every role over the fixture plus edge incidents (no server, a dangling server, a server
+  of another cluster, global ones, a deleted rule, a rule group, another cluster's global one) with
+  the Manager targeted by a rule of the cluster, by none, and by a rule of another cluster only
+  (`the_incident_list_is_what_the_three_queries_it_replaced_returned_for_every_role_and_page`);
+  the by-id reads follow the list on the same data. A holder of the legacy `cluster_access_grants`
+  table (access, no member role) is refused by the list (403 `0x00040002`) and now by the three
+  reads too (403 `0x00040007` / `0x0004000D` / `0x00040014`, the bytes of a caller without access,
+  for a global, a hidden and an unknown incident): they used to read the global incidents as a
+  Viewer. Without a database the list and the reads stay unfiltered alike (and the metrics read
+  needs a database). Not equalised: a hidden id costs about five queries and an unknown one a
+  single query (a timing difference); the 403 an outsider gets for an incident of a cluster it
+  cannot access, against the 404 of an unknown id, is the access check that runs first, a larger
+  existence signal than the timing one (owner decision).
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an

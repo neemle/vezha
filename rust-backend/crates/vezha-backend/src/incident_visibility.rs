@@ -20,9 +20,7 @@ use crate::{ApiError, AuthContext, Incident, db_error, get_member_role_db};
 pub(crate) enum IncidentVisibility {
     /// Every incident (Admin, Owner, platform admin, any role the list does not narrow).
     All,
-    /// Global incidents only (Viewer; a caller who holds access without a member role, an older
-    /// deployment's grant, is held to the narrowest view: the list refuses such a caller
-    /// altogether).
+    /// Global incidents only (Viewer).
     GlobalOnly,
     /// Global incidents and those of the servers the Manager is targeted on (the user id the
     /// condition binds).
@@ -30,13 +28,12 @@ pub(crate) enum IncidentVisibility {
 }
 
 impl IncidentVisibility {
-    /// The view of a caller whose member role in the incident's cluster is `role` (`None` =
-    /// access without a member role).
-    pub(crate) fn for_role(role: Option<&str>, user_id: Uuid) -> Self {
+    /// The view of a caller whose member role in the incident's cluster is `role`.
+    pub(crate) fn for_role(role: &str, user_id: Uuid) -> Self {
         match role {
-            Some("Viewer") | None => Self::GlobalOnly,
-            Some("Manager") => Self::ManagerScope(user_id),
-            Some(_) => Self::All,
+            "Viewer" => Self::GlobalOnly,
+            "Manager" => Self::ManagerScope(user_id),
+            _ => Self::All,
         }
     }
 
@@ -77,15 +74,24 @@ pub(crate) fn incident_not_found(code: u64) -> ApiError {
 /// A by-id read of `incident` by a caller who already has access to its cluster: `Ok` when the
 /// list would show it to them, otherwise `not_found_code` as for an unknown id. Runs after the
 /// 403 of the access check, so the order of the answers is unchanged.
+///
+/// A caller who has access without a member role (a row of the legacy `cluster_access_grants`
+/// table: no membership, not the owner, no platform admin) is refused by the list altogether (403,
+/// there is no role to filter by), so the by-id read refuses them the same way, with
+/// `forbidden_code` (the route's own 403 for a caller without access), whatever the incident
+/// (global, hidden or not): nothing about the incident is told to them.
 pub(crate) async fn ensure_incident_visible(
     client: &tokio_postgres::Client,
     incident: &Incident,
     cluster_owner_id: Uuid,
     auth: &AuthContext,
     not_found_code: u64,
+    forbidden_code: u64,
 ) -> Result<(), ApiError> {
-    let role = get_member_role_db(client, incident.cluster_id, cluster_owner_id, auth).await?;
-    let visibility = IncidentVisibility::for_role(role.as_deref(), auth.user_id);
+    let role = get_member_role_db(client, incident.cluster_id, cluster_owner_id, auth)
+        .await?
+        .ok_or_else(|| ApiError::forbidden(forbidden_code, "incident access denied"))?;
+    let visibility = IncidentVisibility::for_role(&role, auth.user_id);
     if visibility == IncidentVisibility::All {
         return Ok(());
     }
@@ -118,25 +124,20 @@ mod tests {
     fn the_ladder_is_the_lists_own() {
         let user = Uuid::new_v4();
         assert_eq!(
-            IncidentVisibility::for_role(Some("Viewer"), user),
+            IncidentVisibility::for_role("Viewer", user),
             IncidentVisibility::GlobalOnly
         );
         assert_eq!(
-            IncidentVisibility::for_role(Some("Manager"), user),
+            IncidentVisibility::for_role("Manager", user),
             IncidentVisibility::ManagerScope(user)
         );
         for role in ["Admin", "Owner", "something else"] {
             assert_eq!(
-                IncidentVisibility::for_role(Some(role), user),
+                IncidentVisibility::for_role(role, user),
                 IncidentVisibility::All,
                 "{role}"
             );
         }
-        // access without a member role is held to the narrowest view
-        assert_eq!(
-            IncidentVisibility::for_role(None, user),
-            IncidentVisibility::GlobalOnly
-        );
     }
 
     #[test]

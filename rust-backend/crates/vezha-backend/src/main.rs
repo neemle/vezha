@@ -7767,7 +7767,7 @@ async fn list_incidents_by_cluster(
         // Manager: global + incidents of the servers they are targeted on
         // Admin/Owner: all
         let visibility =
-            incident_visibility::IncidentVisibility::for_role(Some(role.as_str()), auth.user_id);
+            incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
         let filter = visibility.condition(2);
         let bound_user = visibility.bound_user();
         let mut filter_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&cluster_id];
@@ -7921,6 +7921,7 @@ async fn get_incident(
             cluster.owner_id,
             &auth,
             0x00040005,
+            0x00040007,
         )
         .await?;
 
@@ -8002,6 +8003,7 @@ async fn get_incident_events(
             cluster.owner_id,
             &auth,
             0x0004000B,
+            0x0004000D,
         )
         .await?;
 
@@ -8093,6 +8095,7 @@ async fn get_incident_metric_snapshots(
         cluster.owner_id,
         &auth,
         0x00040012,
+        0x00040014,
     )
     .await?;
 
