@@ -1123,8 +1123,60 @@ pub(crate) fn sample_telemetry(server_id: Uuid) -> grpc::TelemetrySample {
             offender_count: 1,
             worst_error_rate_pct: 40.0,
         }],
+        process_entries: sample_process_entries(),
         ..Default::default()
     }
+}
+
+/// The secret the sample's backup process carries on its command line (VEZHA-215). A test
+/// that must prove a caller never sees a command line searches the whole event for this.
+pub(crate) const COMMAND_LINE_SECRET: &str = "S3CR3T-CMDLINE-VALUE";
+
+/// The full command line of that process: arguments, one of them a credential.
+pub(crate) const SECRET_COMMAND_LINE: &str =
+    "/usr/local/bin/backup --password=S3CR3T-CMDLINE-VALUE --target s3://nightly";
+
+/// The process entries of the sample (VEZHA-215): a service with a plain command line, a
+/// backup job with a secret on its command line, and a kernel thread the agent could read no
+/// executable of (empty `exe` and `cmdline`: the redaction falls back to the name).
+fn sample_process_entries() -> Vec<grpc::ProcessEntry> {
+    let entry = |pid: u32, ppid: u32, name: &str, exe: &str, cmdline: &str, user: &str| {
+        grpc::ProcessEntry {
+            pid,
+            ppid,
+            name: name.to_string(),
+            exe: exe.to_string(),
+            cmdline: cmdline.to_string(),
+            status: "Run".to_string(),
+            user: user.to_string(),
+            cpu_pct: 3.5,
+            rss_mib: 128.0,
+            virt_mib: 512.0,
+            read_bytes_sec: 0.0,
+            write_bytes_sec: 1024.0,
+            start_time: 1_767_000_000,
+            iowait_ticks: 0,
+        }
+    };
+    vec![
+        entry(
+            812,
+            1,
+            "nginx",
+            "/usr/sbin/nginx",
+            "nginx: master process /usr/sbin/nginx -g daemon on;",
+            "root",
+        ),
+        entry(
+            4242,
+            812,
+            "backup",
+            "/usr/local/bin/backup",
+            SECRET_COMMAND_LINE,
+            "svc",
+        ),
+        entry(2, 0, "kthreadd", "", "", "root"),
+    ]
 }
 
 /// Connects a fake agent for `server_id` over a fresh [`Ingress`] and waits until
