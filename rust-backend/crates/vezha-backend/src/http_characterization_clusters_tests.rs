@@ -1940,12 +1940,18 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
     let sites: [(&str, &str); 8] = [
         (main, "\"db error looking up server\""),
         (main, "\"cluster membership lookup failed\""),
-        (main, "\"account status lookup failed; refusing the request\""),
+        (
+            main,
+            "\"account status lookup failed; refusing the request\"",
+        ),
         (main, "\"postgres connection task ended with error\""),
         (grpc, "\"persist identity secret\""),
         (grpc, "\"grpc database operation failed\""),
         (grpc, "\"ensure_ca_credentials failed\""),
-        (main, "fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {"),
+        (
+            main,
+            "fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {",
+        ),
     ];
     for (source, message) in sites {
         let at = source
@@ -1967,9 +1973,14 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
         );
     }
     let chain_start = main.find("fn error_chain(").expect("error_chain exists");
-    let chain_end = chain_start + main[chain_start..].find("\n}\n").expect("end of error_chain");
+    let chain_end = chain_start
+        + main[chain_start..]
+            .find("\n}\n")
+            .expect("end of error_chain");
     let chain = &main[chain_start..chain_end];
-    for field in [".detail(", ".hint(", ".where_(", ".column(", ".table(", ".schema("] {
+    for field in [
+        ".detail(", ".hint(", ".where_(", ".column(", ".table(", ".schema(",
+    ] {
         assert!(
             !chain.contains(field),
             "error_chain reads {field}: the detail of a database error is not for a log"
@@ -2476,7 +2487,11 @@ async fn a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(joi
         .filter(|line| line.contains(constraint))
         .map(str::to_string)
         .collect();
-    assert_eq!(mine.len(), 1, "one error line names the constraint: {mine:?}");
+    assert_eq!(
+        mine.len(),
+        1,
+        "one error line names the constraint: {mine:?}"
+    );
     let line = &mine[0];
     assert!(line.contains(fixed), "the message of the call site: {line}");
     assert!(
@@ -2493,7 +2508,10 @@ async fn a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(joi
         .map(<[u8]>::len)
         .max()
         .unwrap_or(0);
-    assert!(digits < 6, "a run of six digits (a code?) in the log: {line}");
+    assert!(
+        digits < 6,
+        "a run of six digits (a code?) in the log: {line}"
+    );
     assert!(
         world.lines().is_empty(),
         "nothing else names the subject: {:?}",
