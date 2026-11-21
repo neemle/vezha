@@ -3020,6 +3020,10 @@ async fn run_business_api() -> Result<()> {
     }
     let expose_swagger = should_expose_swagger_ui();
     let trusted_proxy_count = state.client_ip.trusted_proxy_count();
+    // PRODUCTION unset exposes the swagger UI, so `!expose_swagger` is "PRODUCTION is set".
+    if let Some(advice) = client_ip::startup_advice(!expose_swagger, trusted_proxy_count) {
+        warn!("{advice}");
+    }
 
     let app = build_router(state, expose_swagger);
 
@@ -12737,7 +12741,8 @@ fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(
             }
         }
     }
-    let key = (route, ip);
+    // IPv6 clients are keyed on their /64 (VEZHA-209); the audit log keeps the full address.
+    let key = (route, client_ip::throttle_key(&ip));
     if let Some(last) = map.get(&key) {
         if now.duration_since(*last) < AUTH_RATE_LIMIT_WINDOW {
             return Err(ApiError::too_many_requests(

@@ -22,6 +22,9 @@
 //!   stored in its canonical text form (at most 45 characters). Nothing else is ever stored:
 //!   when no address can be had the audit column is NULL and the throttle does not apply.
 //! * `X-Real-IP` is not read at all: a client can send it as easily as the other.
+//! * The login throttle keys an IPv6 address on its /64 prefix ([`throttle_key`]): one client
+//!   holds a whole /64, so a per-address key could be dodged by taking a new address for every
+//!   request. The audit log keeps the full address.
 //!
 //! The decision is made ONCE per request by [`stamp_client_ip`], a layer on the whole router
 //! that knows the peer (`ConnectInfo`, which the server setup provides) and the count. It
@@ -66,20 +69,52 @@ const FORWARDED_FOR: &str = "x-forwarded-for";
 /// At most one warning per this long about a header that is ignored.
 const IGNORED_HEADER_WARN_INTERVAL: Duration = Duration::from_secs(600);
 
+/// "Is a warning due now?" for one kind of warning: true at most once per `interval` (and for
+/// the first one at once).
+struct WarnGate {
+    last: Mutex<Option<Instant>>,
+}
+
+impl WarnGate {
+    fn new() -> Self {
+        Self {
+            last: Mutex::new(None),
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        let mut last = match self.last.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match *last {
+            Some(at) if now.saturating_duration_since(at) < IGNORED_HEADER_WARN_INTERVAL => false,
+            _ => {
+                *last = Some(now);
+                true
+            }
+        }
+    }
+}
+
 /// The trust decision of one running process: how many proxies stand in front of it, and the
-/// memory of the last warning that the setting looks missing.
+/// memory of the last warnings (the setting looks missing; a request has no peer).
 pub(crate) struct ClientIpPolicy {
     trusted_proxy_count: usize,
-    last_ignored_header_warning: Mutex<Option<Instant>>,
+    ignored_header_gate: WarnGate,
+    no_peer_gate: WarnGate,
     warnings_logged: AtomicUsize,
+    no_peer_warnings_logged: AtomicUsize,
 }
 
 impl ClientIpPolicy {
     pub(crate) fn new(trusted_proxy_count: usize) -> Self {
         Self {
             trusted_proxy_count,
-            last_ignored_header_warning: Mutex::new(None),
+            ignored_header_gate: WarnGate::new(),
+            no_peer_gate: WarnGate::new(),
             warnings_logged: AtomicUsize::new(0),
+            no_peer_warnings_logged: AtomicUsize::new(0),
         }
     }
 
@@ -100,17 +135,30 @@ impl ClientIpPolicy {
     /// Is a warning due now that a forwarded header was seen while no proxy is trusted?
     /// True at most once per [`IGNORED_HEADER_WARN_INTERVAL`] (and for the first one at once).
     pub(crate) fn warning_due(&self, now: Instant) -> bool {
-        let mut last = match self.last_ignored_header_warning.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match *last {
-            Some(at) if now.saturating_duration_since(at) < IGNORED_HEADER_WARN_INTERVAL => false,
-            _ => {
-                *last = Some(now);
-                true
-            }
+        self.ignored_header_gate.due(now)
+    }
+
+    /// Is a warning due now that a request reached the layer with no peer address?
+    /// Same interval, its own memory.
+    pub(crate) fn no_peer_warning_due(&self, now: Instant) -> bool {
+        self.no_peer_gate.due(now)
+    }
+
+    /// Logs (rate limited) that a request had no peer address. A served connection always has
+    /// one, so this means the server is not served with connect info (a regression of
+    /// `run_business_api`): every audit row would carry NULL and the login throttle would not
+    /// apply, which is the fail-open that this warning makes visible.
+    fn warn_if_no_peer(&self, now: Instant) {
+        if self.no_peer_warning_due(now) {
+            let occurrence = self.no_peer_warnings_logged.fetch_add(1, Ordering::Relaxed) + 1;
+            warn!(occurrence, "{NO_PEER_WARNING}");
         }
+    }
+
+    /// How many times the no-peer warning was logged by this policy.
+    #[cfg(test)]
+    pub(crate) fn no_peer_warnings_logged(&self) -> usize {
+        self.no_peer_warnings_logged.load(Ordering::Relaxed)
     }
 
     /// Logs (rate limited) that a forwarded header is being ignored because the count is 0.
@@ -137,6 +185,44 @@ pub(crate) const IGNORED_HEADER_WARNING: &str = "a request carries X-Forwarded-F
     behind a reverse proxy every client then shares the proxy's address in the audit log and in \
     the login rate limit: set TRUSTED_PROXY_COUNT to the number of proxy hops \
     (stack/DEPLOY.md). Logged at most once every 10 minutes";
+
+/// The text of the warning that a request had no peer address. Never carries the caller's text.
+pub(crate) const NO_PEER_WARNING: &str = "a request reached the client-address layer with no \
+    peer address (the server must be served with connect info): the audit address of such a \
+    request is NULL and the login rate limit does not apply to it. Logged at most once every \
+    10 minutes";
+
+/// The text logged at start when PRODUCTION is set and `TRUSTED_PROXY_COUNT` is 0.
+pub(crate) const PRODUCTION_WITHOUT_PROXY_COUNT_WARNING: &str = "PRODUCTION is set and \
+    TRUSTED_PROXY_COUNT is 0 (unset): the TCP peer is the client address. If a reverse proxy \
+    stands in front of this process, every client shares the proxy's address: ONE login, \
+    register or refresh per 5 seconds for all of them, and the proxy in every audit row. Set \
+    TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md); leave it 0 only when \
+    clients connect to this process directly";
+
+/// The advice to log at start, when the setting is probably missing: PRODUCTION is set and the
+/// count is 0. It cannot be known here whether a proxy is in front, so this is a warning and not
+/// a refusal to start: refusing would take down every existing deployment that does not set the
+/// count (the single-host compose file publishes the backend directly and is right with 0).
+pub(crate) fn startup_advice(production: bool, trusted_proxy_count: usize) -> Option<&'static str> {
+    (production && trusted_proxy_count == 0).then_some(PRODUCTION_WITHOUT_PROXY_COUNT_WARNING)
+}
+
+/// The key of the login, register and refresh throttle for a stamped address (the canonical
+/// text that [`extract_client_ip`] returns). An IPv4 address is its own key. An IPv6 client
+/// normally holds a whole /64 (or more), so it could take a new address for every request and
+/// never meet its own bucket: the key of an IPv6 address is its /64 prefix. The audit log keeps
+/// the full address; only the throttle is coarser.
+pub(crate) fn throttle_key(address: &str) -> String {
+    match address.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            format!("{}/64", std::net::Ipv6Addr::from(octets))
+        }
+        _ => address.to_string(),
+    }
+}
 
 /// The value of `TRUSTED_PROXY_COUNT`: unset or blank is 0; otherwise a whole number from 0 to
 /// [`MAX_TRUSTED_PROXY_COUNT`]. Anything else is an error: a typo that silently became 0 (or a
@@ -228,7 +314,11 @@ pub(crate) async fn stamp_client_ip(
         .map(|info| info.0.ip());
     let name = HeaderName::from_static(RESOLVED_HEADER);
     request.headers_mut().remove(&name);
-    policy.warn_if_header_ignored(request.headers(), Instant::now());
+    let now = Instant::now();
+    if peer.is_none() {
+        policy.warn_if_no_peer(now);
+    }
+    policy.warn_if_header_ignored(request.headers(), now);
     if let Some(ip) = policy.resolve(request.headers(), peer)
         && let Ok(value) = HeaderValue::from_str(&ip.to_string())
     {

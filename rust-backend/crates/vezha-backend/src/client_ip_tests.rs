@@ -39,6 +39,10 @@ use crate::{AppConfig, build_router};
 /// The independent QA of VEZHA-209: raw bytes over real sockets, the limits, the wire.
 mod qa;
 
+/// The tech lead review of VEZHA-209: the IPv6 /64 throttle key, the no-peer and the
+/// production-without-a-count warnings.
+mod tl;
+
 const EMPTY_LOGIN: &str = r#"{"email":"","password":""}"#;
 
 fn ip(text: &str) -> IpAddr {

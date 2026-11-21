@@ -114,7 +114,11 @@ Copy `stack.env` and edit it for your environment. Every value marked
 >   acknowledgement) records the proxy's address instead of the user's.
 >
 > The backend logs `a request carries X-Forwarded-For but TRUSTED_PROXY_COUNT is 0 ...` at WARN
-> (at most once every 10 minutes) while it runs like that.
+> (at most once every 10 minutes) while it runs like that, and with `PRODUCTION` set it logs
+> `PRODUCTION is set and TRUSTED_PROXY_COUNT is 0 (unset) ...` once at start. It does **not**
+> refuse to start: it cannot tell whether a proxy is in front, and a refusal would take down
+> every deployment that does not set the count (the single-host `docker-compose.yml` publishes
+> the backend directly and is right with `0`). Read the start log after a deploy.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -146,6 +150,10 @@ The count is a statement about the deployment: with `1` or more the backend take
 entry as written by the proxy, so the backend must be reachable **only through** the proxy (the
 services of this stack publish no host port; keep it that way). A client that reaches the backend
 directly could write that entry itself.
+
+The login / register / refresh limit keys an IPv6 client on its **/64 prefix** (one client holds a
+whole /64 and could otherwise take a new address for every request); IPv4 clients are keyed on the
+address. The audit log always stores the full address.
 
 The agents' gRPC services (`enrollment`, `ingress`) are not covered by this setting; they read
 the forwarded header on their own (geo-blocking of agents).
