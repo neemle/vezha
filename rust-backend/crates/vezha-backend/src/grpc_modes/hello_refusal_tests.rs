@@ -279,7 +279,7 @@ fn the_cap_on_the_identity_fields_leaves_every_real_agent_far_below_it() {
     assert_eq!(agent.identity_hmac_hex.len(), 64);
     assert!(agent.session_id.len() <= 36, "{}", agent.session_id);
     assert!(!identity_fields_too_long(&agent));
-    assert!(IDENTITY_FIELD_MAX_BYTES >= 4 * 64, "a wide margin");
+    const _: () = assert!(IDENTITY_FIELD_MAX_BYTES >= 4 * 64, "a wide margin");
 
     type Field = fn(&mut grpc::Hello) -> &mut String;
     let fields: [(&str, Field); 3] = [
