@@ -31,6 +31,11 @@ use crate::proto::v1 as grpc;
 use crate::telemetry_ingest::TelemetryIngestStats;
 use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
+mod agent_frames;
+#[cfg(test)]
+pub(crate) use agent_frames::AgentFrameStats;
+use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
+
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
 
 /// Per-server viewer counts for on-demand collection features.
@@ -782,6 +787,10 @@ pub struct AgentHub {
     tunnel_relay: TunnelRelayCounters,
     /// What the ingress validation of agent telemetry dropped (VEZHA-172), process-lifetime.
     telemetry_ingest: TelemetryIngestCounters,
+    /// The frames of the agent streams that nothing consumes, the `last_seen_at` refreshes and
+    /// the streams ended by an unreadable message (VEZHA-173), process-lifetime. An `Arc`: the
+    /// refresh of a stream is a detached task that counts its own outcome.
+    agent_frames: Arc<AgentFrameCounters>,
     /// Whether the consumer of `vezha.tunnel-out.*` refuses messages that name no owner (the
     /// subject of an older ingress node): see [`AgentHub::admit_tunnel_out`].
     tunnel_out_requires_owner: AtomicBool,
@@ -843,6 +852,7 @@ impl AgentHub {
             nats_sessions: RwLock::new(HashMap::new()),
             tunnel_relay: TunnelRelayCounters::default(),
             telemetry_ingest: TelemetryIngestCounters::default(),
+            agent_frames: Arc::new(AgentFrameCounters::default()),
             tunnel_out_requires_owner: AtomicBool::new(tunnel_out_requires_owner_from_env()),
             nats_relays: RwLock::new(HashMap::new()),
             license_days: RwLock::new(HashMap::new()),
@@ -2271,13 +2281,17 @@ impl AgentHub {
                 }
             }
             Some((expected, _)) => {
-                warn!(
-                    %command_id, %from_server_id, expected = %expected,
-                    "command_result from wrong server_id; dropping",
-                );
+                // counted, and one line a second (QA of VEZHA-173)
+                if let Some(suppressed) = self.agent_frames.note_wrong_server_command_result() {
+                    warn!(
+                        %command_id, %from_server_id, expected = %expected, suppressed,
+                        "command_result from wrong server_id; dropping",
+                    );
+                }
             }
             None => {
-                // Either timed out / cancelled, or never registered — silent drop.
+                // Either timed out / cancelled, or never registered: dropped, COUNTED (VEZHA-173)
+                self.agent_frames.note_unmatched_command_result();
             }
         }
     }
@@ -2325,13 +2339,20 @@ impl AgentHub {
                     Some(TunnelHandle::of(session_id, tunnel))
                 }
                 Some(tunnel) => {
-                    warn!(
-                        %session_id, %from_server_id, expected = %tunnel.server_id,
-                        "tunnel_data from wrong server_id; dropping",
-                    );
+                    // counted, and one line a second (QA of VEZHA-173)
+                    if let Some(suppressed) = self.agent_frames.note_wrong_server_tunnel_frame() {
+                        warn!(
+                            %session_id, %from_server_id, expected = %tunnel.server_id, suppressed,
+                            "tunnel_data from wrong server_id; dropping",
+                        );
+                    }
                     None
                 }
-                None => None,
+                None => {
+                    // no session of that id: dropped, COUNTED (VEZHA-173)
+                    self.agent_frames.note_unrouted_tunnel_frame();
+                    None
+                }
             }
         };
         let Some(target) = target else { return };
@@ -3416,6 +3437,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                     tx,
                     redis,
                     nats_for_loop,
+                    db_pool,
                 )
                 .await;
                 cancel.cancel();
@@ -3695,13 +3717,17 @@ async fn run_agent_loop(
     generation: StreamGeneration,
     evicted: tokio_util::sync::CancellationToken,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
-    _hold: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
+    to_agent: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     redis: Option<redis::aio::ConnectionManager>,
     nats: Option<async_nats::Client>,
+    pool: crate::PgPool,
 ) {
     // The validation state of THIS stream (VEZHA-172): a reconnect is a new stream and starts
     // with a full bucket and no sequence expectation.
     let mut ingest = StreamIngest::new(tokio::time::Instant::now());
+    // The presence refresh of THIS stream (VEZHA-173): `servers.last_seen_at` moves at most once
+    // per window while accepted telemetry or heartbeats arrive; never awaited here.
+    let mut last_seen = LastSeenRefresher::new(pool, server_id, hub.agent_frames.clone());
     loop {
         let message = tokio::select! {
             biased;
@@ -3721,6 +3747,16 @@ async fn run_agent_loop(
                 {
                     continue;
                 }
+                // an accepted sample or a heartbeat: the agent is alive (VEZHA-173)
+                if matches!(
+                    msg.payload,
+                    Some(
+                        grpc::agent_to_server::Payload::Telemetry(_)
+                            | grpc::agent_to_server::Payload::Heartbeat(_)
+                    )
+                ) {
+                    last_seen.alive();
+                }
                 tokio::select! {
                     biased;
                     _ = evicted.cancelled() => {
@@ -3732,7 +3768,22 @@ async fn run_agent_loop(
             }
             Ok(None) => break,
             Err(err) => {
-                warn!(?err, %server_id, "agent stream read failed");
+                // A message that cannot be read in the middle of the stream (not protobuf, cut
+                // off, over the size limit): the agent is told one fixed status instead of an
+                // end with no reason (VEZHA-173, the style of VEZHA-176). The cause goes to the
+                // log as the gRPC code only: the decoder's text carries values the peer chose.
+                // A connection that FAILED (a reset, a broken pipe) is not a message that cannot
+                // be read: it is counted apart and the stream ends as it always did, with no
+                // status. `try_send`: an agent that stopped reading (a full channel) is not
+                // waited for.
+                if hub
+                    .agent_frames
+                    .note_read_failure(server_id, generation, &err)
+                {
+                    let _ = to_agent.try_send(Err(Status::internal(
+                        "[0x000C0018] agent message could not be read",
+                    )));
+                }
                 break;
             }
         }
@@ -3778,7 +3829,13 @@ async fn handle_agent_message(
     redis: &Option<redis::aio::ConnectionManager>,
     nats: &Option<async_nats::Client>,
 ) {
-    let Some(payload) = msg.payload else { return };
+    // No catch-all arm below (VEZHA-173): a frame kind added to the proto must be decided here,
+    // and one nothing uses is COUNTED, never silently dropped.
+    let Some(payload) = msg.payload else {
+        hub.agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::Empty);
+        return;
+    };
     match payload {
         grpc::agent_to_server::Payload::Telemetry(mut sample) => {
             // The sample was screened by `screen_telemetry` in the read loop: whatever licence
@@ -3817,7 +3874,21 @@ async fn handle_agent_message(
             hub.deliver_tunnel_data(&vd.session_id, vd.data, server_id)
                 .await;
         }
-        _ => {}
+        // The heartbeat refreshed `last_seen_at` in the read loop (`LastSeenRefresher`); the
+        // product has no store or view for it, nor for the two event kinds (see `agent_frames`).
+        grpc::agent_to_server::Payload::Heartbeat(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::Heartbeat),
+        grpc::agent_to_server::Payload::UserSessionEvent(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::UserSession),
+        grpc::agent_to_server::Payload::RemovableStorageEvent(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::RemovableStorage),
+        // the stream's Hello was read before this loop: nothing a later one says is used
+        grpc::agent_to_server::Payload::Hello(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::RepeatedHello),
     }
 }
 
@@ -5654,6 +5725,9 @@ mod tunnel_out_ownership_tests;
 
 #[cfg(test)]
 pub(crate) mod tunnel_out_qa_tests;
+
+#[cfg(test)]
+mod agent_frames_tests;
 
 #[cfg(test)]
 mod hello_refusal_tests;
