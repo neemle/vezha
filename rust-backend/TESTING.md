@@ -484,7 +484,62 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name only; the `0x000C0007` entry was removed by VEZHA-176), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
+| `src/licence_resolver.rs`, `src/licence_resolver_tests.rs` | the pure resolver of the licence an agent is told at the handshake (VEZHA-162): paused, not-yet-active, expired and unknown-level assignments do not licence, the highest level wins (ties: latest expiry), the expiry is the winner's; the date is an argument (the database's `CURRENT_DATE`). 17 plain tests (state table, level order, ties, every date boundary, unknown levels, clock, input order); the handshake and policy-refresh tests through a real database are `the_handshake_tells_the_licence_the_resolver_decides` and `a_licence_paused_while_the_agent_is_connected_stops_it_at_the_next_policy_refresh` in `grpc_ingress_tests.rs` |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
+
+Licence level spellings and the HTTP copies of the licence rules (VEZHA-162, QA round). One level parser
+(`licence_resolver::parse_level_text`) serves the resolver and the HTTP validator `is_valid_license_level`:
+`360`/`Level360`, `720`/`Level720` and `Total` entitle (the two spellings of a level are the same level; the
+resolver tells `360`/`720`/`Total`, the bare form the UI compares), `Free` is known and entitles to nothing, any
+other text is unknown and licenses nothing. The set `create_license` and `update_user_license` accept is
+unchanged (`Total`, `Level360`, `Level720`, `Free`; the bare `360`/`720` are stored by the server-issue route,
+which validates nothing, and by the UI). The agent handshake, the 30 s refresh, the licence-days metrics
+(`compute_license_days`, the alert evaluator's `license.days_until_expiry`: nearest end among licences that
+licence the server) and the HTTP effective level (the level shown in the server list and detail and the Total
+gate `require_total_license`) all load the assignments with `grpc_modes::load_licence_of_server`. The admin
+server list subqueries and the licence labels (`license_is_active_today!`) are NOT swapped: owner decisions,
+see the ticket. Read-only SQL for the owner to count the licence rows per level spelling in production (run it
+on the business database yourself; nothing here runs it):
+
+```sql
+-- live licence rows per spelling, and how many of them are assigned to a server today
+SELECT l.level,
+       COUNT(*)                                                   AS live_licences,
+       COUNT(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM server_license_assignments sla
+           WHERE sla.license_id = l.id AND sla.deactivated_at IS NULL)) AS assigned_to_a_server,
+       COUNT(*) FILTER (WHERE l.paused_at IS NOT NULL)            AS paused
+FROM licenses l
+WHERE l.deleted_at IS NULL AND l.is_active AND l.end_date >= CURRENT_DATE
+GROUP BY l.level
+ORDER BY live_licences DESC;
+-- any level outside {360,720,Total,Level360,Level720,Free} licenses nothing:
+SELECT l.level, COUNT(*) FROM licenses l
+WHERE l.level NOT IN ('360','720','Total','Level360','Level720','Free') GROUP BY l.level;
+```
+
+Behaviour changes of the Total gate (VEZHA-162, TL review; security-relevant, answers flip both ways on the
+forensics and integrity routes behind `require_total_license`): a Total an admin PAUSED is now refused (403
+`0x000D0032`, was 200); a Total whose assignment activates in the future is refused (403, was 200); an OLD Total
+beside a NEWER 360 is admitted (200, was 403, because the newest row used to win whatever its level); a 360 alone
+is still refused. The level shown in the server list and detail follows the same loader (`Level720` is shown as
+`720`; a paused, not-yet-active or unknown-level licence shows no level). HTTP-level proof:
+`the_total_gate_of_the_forensics_routes_follows_the_licence_the_handshake_resolves` in
+`http_characterization_streaming_tests.rs`. The text of the 403 and the swagger are unchanged. The licence is
+resolved only for an owner who may run agents (VEZHA-163: `resolve_server_policy` skips it for an owner who is out).
+The licence-days metric (`compute_license_days`, `license.days_until_expiry`) still counts to the NEAREST end among
+licences that licence the server; VEZHA-172's removal of any agent-supplied `license.*` metric stays in front of the
+shared loader in `alert_eval::inject_license_metric`, and the stored value is the database's.
+
+Owner decisions left open by VEZHA-162 (nothing here decides them): (1) whether the licence-days metric should
+follow the WINNER's expiry, as the Welcome does, instead of the nearest end; (2) the admin server-list subqueries
+still ignore start/end dates on purpose (the admin UI marks days <= 0 as danger and lists expired licences with
+negative days) and were not swapped; (3) a `deactivated_at` set to a FUTURE date still deactivates at once (as
+before; the resolver keeps it, a test row pins it); (4) widening `create_license` and `update_user_license` to
+accept the bare `360`/`720` the server-issue route and the UI store is a contract change and was not made; (5)
+`server_license_assignments` has no index on `server_id`: the licence query scans it (the old query did too, so it
+is not worse); an index needs a migration and is out of scope here. The mode an unlicensed server gets is the
+existing Ignore with reason `LicenseExpired` (the agent reads only the ingest mode).
 
 ```powershell
 cd rust-backend
@@ -2548,6 +2603,50 @@ NATS, and its agent kept the shells of the tunnels the hub had closed. Now `Agen
   suite-5 tests of the reconnect scenarios were adapted: the cleanup of the old stream now runs by itself
   at the registration, so they read `AgentHub::stream_cleanups` before the newer stream connects.
   The snapshot `grpc/duplicate_connection.snap` is the only one that changed (4 lines replaced by 6).
+
+### Caller classes of the pool and its cooldown (VEZHA-251)
+
+`PgPool::get` is `get_as(CallerClass::Standard)`; the four unauthenticated gRPC entry points
+(`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the hello admission) and the enrolment retry's
+forced reconnect go through `GrpcRuntimeState::db()` and `force_reconnect_as` with
+`CallerClass::Unauthenticated`, which is the only place a class other than the standard one is
+asked for (a source pin in `grpc_modes/pool_cooldown_tests.rs` keeps it so; every HTTP handler,
+`/api/health` included, stays standard). The class decides how long a caller waits for a
+reconnect, its own or another caller's: the standard class has `POSTGRES_CONNECT_TIMEOUT`, the
+unauthenticated one the shorter `UNAUTHENTICATED_CONNECT_TIMEOUT`. After a failed reconnect
+`RECONNECT_BACKOFF` turns callers away at once, without queueing and without an attempt, and the
+first caller after it tries for everybody; the pool and `db()` each log one `ERROR` per window,
+the next one with `held_back=N`, never a connection string. The failure of an attempt that
+stopped at the SHORT bound is held against the unauthenticated class only (a database that needs
+longer than that is slow, not gone, and an unauthenticated flood must not be able to keep the
+window open against authenticated requests); a failure that does not depend on the bound (a
+refusal, a closed connection, the standard class's own timeout) holds every class off. A
+forced reconnect that finds the connection already replaced by the caller it waited for makes no
+attempt of its own. The test builds keep a zero window and a 300 s bound; the tests that need
+the bounds make a pool with `with_reconnect_limits` and a clock they move by hand, and the
+production values are pinned by source checks. The tests are in `grpc_modes/pool_cooldown_tests.rs`
+(the dev's cases and the QA's: class isolation, queued waiters, cancellation, many waiters) and
+`pool_backoff_tests.rs`; none needs a database.
+
+Two limits of this design are known and accepted (VEZHA-251 TL):
+
+* A database that needs longer than `UNAUTHENTICATED_CONNECT_TIMEOUT` (2 s) per connect, combined
+  with a pool connection that is closed, keeps the unauthenticated paths (agent hello, join,
+  reconnect, mint) unavailable until any standard caller reconnects the pool: their own attempts
+  stop at 2 s and are held against their class for `RECONNECT_BACKOFF`, while a standard caller
+  (the 60 s watchdog tick, any HTTP request, `alert_eval`) waits the whole 10 s, succeeds, and
+  replaces the connection for everybody.
+* The connect bounds say nothing once a connection exists. The database part of the three
+  unauthenticated enrolment calls is therefore bounded as a whole
+  (`GrpcRuntimeState::within_db_bound`, `ENROLMENT_DB_CALL_TIMEOUT`, 15 s; the hello admission has
+  its own deadline): a connection that is up, answered its startup and swallows every statement
+  ends such a call with the fixed `Internal` text and is not handed out again (`mark_stalled`).
+  A server-side `SET statement_timeout` was NOT used: the pool connection is the one shared by every
+  HTTP handler, audit export and report, so a number for them is a product decision, and a server
+  that has stopped answering never enforces it. The authenticated HTTP paths still have no
+  statement bound of their own (the session tick has one, VEZHA-218): left to the owner (a statement bound for the shared
+  connection, with the longest legitimate statement measured first).
+  The tests are the last four of `pool_cooldown_tests.rs`, over `FaultyPostgres::never_answering_a_query`.
 
 ### Outbound stubs (VEZHA-47)
 

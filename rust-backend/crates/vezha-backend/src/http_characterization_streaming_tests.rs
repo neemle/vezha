@@ -9614,6 +9614,120 @@ async fn a_manager_cannot_update_or_delete_a_watch_or_reset_a_baseline_but_keeps
     }
 }
 
+/// The Total gate of the forensics and integrity routes through HTTP (VEZHA-162): the licence is
+/// judged by the loader and resolver the agent handshake uses, so the answer flips in both
+/// directions against what the gate's own copy of the rules said before. A PAUSED Total, and a
+/// Total that activates in the future, no longer open the routes (200 became 403); an old Total
+/// beside a newer 360 does (403 became 200: the newest row no longer wins whatever its level); a
+/// 360 alone still does not. A refused call reaches no agent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_total_gate_of_the_forensics_routes_follows_the_licence_the_handshake_resolves() {
+    async fn gate(built: &Built, label: &str, passes: bool) {
+        let agent = built.agent.as_ref().unwrap();
+        for (method, path, body) in [
+            (
+                INTEGRITY_WRITES[2].method,
+                INTEGRITY_WRITES[2].path,
+                INTEGRITY_WRITES[2].body,
+            ),
+            ("GET", INTEGRITY_READS[0].path, None),
+        ] {
+            let mark = agent.mark();
+            let response = call(built, Some(Who::Owner), method, path, body).await;
+            let sent = sent_since(agent, mark);
+            if passes {
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{label}: {method} {path}: {}",
+                    response.text()
+                );
+                assert_eq!(sent.len(), 1, "{label}: {method} {path}: {sent:?}");
+            } else {
+                assert_eq!(
+                    (response.status, code_of(&response).as_deref()),
+                    (StatusCode::FORBIDDEN, Some("0x000D0032")),
+                    "{label}: {method} {path}: {}",
+                    response.text()
+                );
+                assert!(sent.is_empty(), "{label}: {method} {path}: {sent:?}");
+            }
+        }
+    }
+
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let server = fixture.id("server_id");
+    let total = fixture.id("license_id");
+    let spare_360 = fixture.id("spare_license_id");
+    let assignment = fixture.id("assignment_id");
+
+    gate(&built, "a valid Total", true).await;
+
+    // 200 -> 403: a Total an admin paused
+    run_sql(
+        &built,
+        "pause",
+        &format!("UPDATE licenses SET paused_at = NOW() WHERE id = '{total}'"),
+    )
+    .await;
+    gate(&built, "a paused Total", false).await;
+    run_sql(
+        &built,
+        "unpause",
+        &format!("UPDATE licenses SET paused_at = NULL WHERE id = '{total}'"),
+    )
+    .await;
+    gate(&built, "the Total unpaused", true).await;
+
+    // 200 -> 403: a Total whose assignment activates in the future
+    run_sql(
+        &built,
+        "activates later",
+        &format!(
+            "UPDATE server_license_assignments SET activates_at = CURRENT_DATE + 5 \
+             WHERE id = '{assignment}'"
+        ),
+    )
+    .await;
+    gate(&built, "a Total that activates in 5 days", false).await;
+    run_sql(
+        &built,
+        "activates again",
+        &format!(
+            "UPDATE server_license_assignments SET activates_at = DATE '2020-01-01' \
+             WHERE id = '{assignment}'"
+        ),
+    )
+    .await;
+    gate(&built, "the Total active again", true).await;
+
+    // 403 -> 200: the old Total beside a NEWER 360 (the newest row won before: 360)
+    run_sql(
+        &built,
+        "newer 360",
+        &format!(
+            "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+             VALUES (gen_random_uuid(), '{server}', '{spare_360}', DATE '2021-01-01')"
+        ),
+    )
+    .await;
+    gate(&built, "an old Total and a newer 360", true).await;
+
+    // and a 360 alone is still not Total
+    run_sql(
+        &built,
+        "total deactivated",
+        &format!(
+            "UPDATE server_license_assignments SET deactivated_at = NOW() \
+             WHERE id = '{assignment}'"
+        ),
+    )
+    .await;
+    gate(&built, "a 360 alone", false).await;
+}
+
 /// One READ route of the directory-integrity and web-forensic features (VEZHA-216) with the
 /// command and parameters the agent must receive. Every one needs the Manager role or higher.
 struct IntegrityRead {
