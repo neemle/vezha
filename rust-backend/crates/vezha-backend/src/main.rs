@@ -16356,7 +16356,7 @@ async fn run_terminal_session_with_audit(
     if online {
         run_terminal_local_with_audit(&hub, server_id, &mut socket, &mut audit).await;
     } else if let Some(nats) = nats {
-        run_terminal_nats_with_audit(&nats, server_id, &mut socket, &mut audit).await;
+        run_terminal_nats_with_audit(&hub, &nats, server_id, &mut socket, &mut audit).await;
     } else {
         // No live agent and no NATS fallback. The FE will see this as a
         // very-fast WS close. Log so we can correlate user reports of
@@ -16558,6 +16558,7 @@ async fn run_terminal_local_with_audit(
 }
 
 async fn run_terminal_nats_with_audit(
+    hub: &grpc_modes::AgentHub,
     nats: &async_nats::Client,
     server_id: Uuid,
     socket: &mut WebSocket,
@@ -16602,6 +16603,13 @@ async fn run_terminal_nats_with_audit(
             msg = sub.next() => {
                 match msg {
                     Some(msg) => {
+                        // VEZHA-174: only a frame the agent this session was opened for
+                        // sent; a refused one does not count as traffic for the watchdog
+                        if !hub.admit_tunnel_out(
+                            msg.subject.as_str(), &session_id, server_id, msg.payload.len(),
+                        ) {
+                            continue;
+                        }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
                         if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
@@ -16714,6 +16722,7 @@ async fn run_tunnel_session(
         let start_kind = nats_start_kind(start_cmd);
         let stop_kind = nats_stop_kind(stop_cmd);
         run_tunnel_via_nats(
+            &hub,
             &nats,
             server_id,
             &mut socket,
@@ -16943,7 +16952,9 @@ async fn handle_ws_text_to_local(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tunnel_via_nats(
+    hub: &grpc_modes::AgentHub,
     nats: &async_nats::Client,
     server_id: Uuid,
     socket: &mut WebSocket,
@@ -16970,8 +16981,17 @@ async fn run_tunnel_via_nats(
     }
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
     let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
-    let final_sub =
-        relay_nats_loop(nats, server_id, &session_id, kind, socket, sub, out_subject).await;
+    let final_sub = relay_nats_loop(
+        hub,
+        nats,
+        server_id,
+        &session_id,
+        kind,
+        socket,
+        sub,
+        out_subject,
+    )
+    .await;
     let _ = nats.publish(stop_subj, Vec::new().into()).await;
     stop_guard.disarm();
     if let Some(mut s) = final_sub {
@@ -16979,7 +16999,9 @@ async fn run_tunnel_via_nats(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_nats_loop(
+    hub: &grpc_modes::AgentHub,
     nats: &async_nats::Client,
     server_id: Uuid,
     session_id: &str,
@@ -17008,6 +17030,12 @@ async fn relay_nats_loop(
             msg = sub.next() => {
                 match msg {
                     Some(msg) => {
+                        // VEZHA-174: see run_terminal_nats_with_audit
+                        if !hub.admit_tunnel_out(
+                            msg.subject.as_str(), session_id, server_id, msg.payload.len(),
+                        ) {
+                            continue;
+                        }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
                         if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
@@ -17139,6 +17167,7 @@ async fn run_docker_exec_session(
         run_docker_exec_local(&hub, server_id, container_id, &mut socket).await;
     } else if let Some(nats) = nats {
         run_tunnel_via_nats(
+            &hub,
             &nats,
             server_id,
             &mut socket,
