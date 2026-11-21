@@ -258,8 +258,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "an Email channel created from `configJson` (no `email`) is stored as typed (`{\"email\":` is accepted; a stored config without an address fails send-otp with 'no email in channel config'); a Telegram channel takes any configJson and send-otp refuses it ('OTP verification only for Email channels'), so it stays unverified and never receives anything (that the bot's /link command is the only way to a verified one is CODE READING, exercised from the other side by the notify tests); the type is case-sensitive (`email` is refused); an address needs an '@' and a '.' (`ops@localhost` is refused). Proven by the snapshots (VEZHA-127)",
     ),
     (
-        "integrity_diff_start_accepts_a_malformed_stamp_made_of_the_allowed_letters / integrity_watch_create_accepts_the_filesystem_root / integrity_diff_fetch_does_not_validate_the_watch_id / integrity_watch_create_pattern_with_a_newline_splits_into_two / a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not (dedicated test) / integrity_watch_create_accepts_a_windows_path",
-        "validation of what is forwarded to the agent is shape-only: a snapshot stamp is any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`), the watch root `/` is accepted, the diff status / fetch / delete routes do not validate the watch id (only the report id), an include / exclude pattern containing a newline is silently split in two on the agent (patterns travel newline-joined), and the first path byte is the only absoluteness test (`C:` anything is a Windows path). Proven by the snapshots (VEZHA-128)",
+        "integrity_diff_start_refuses_a_malformed_stamp_made_of_the_allowed_letters / integrity_watch_create_refuses_the_filesystem_root / integrity_diff_fetch_refuses_an_invalid_watch_id / integrity_watch_create_pattern_with_a_newline_is_refused / a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not (dedicated test) / integrity_watch_create_accepts_a_windows_path",
+        "FIXED by VEZHA-128 (the first four cases were re-recorded as refusals: 200 with a relayed command -> 400 and no command): validation of what is forwarded to the agent was shape-only, and is now exact before anything is published. A snapshot stamp was any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`); it is now `baseline` or `YYYYMMDDTHHMMSSZ` of a date and time that exist (0x000D0045; wrong length stays 0x000D0044). The watch root `/` was accepted; `/` and what normalises to it (`//`, `/./`, `/a/..`) answer 400 0x000D0048, every other root is passed on as written. The diff status / fetch / delete routes did not validate the watch id (only the report id); they now answer 0x000D0035 / 0x000D0036 like the other watch routes. An include / exclude pattern containing a newline was silently split in two on the agent (patterns travel newline-joined); a newline, CR, tab or any other control character now answers 400 0x000D0049 (NUL keeps 0x000D0046). STILL OPEN, by design of this ticket: the first path byte is the only absoluteness test (`C:` anything is a Windows path, a drive root included), and the agent also splits a pattern at a comma. Proof: the snapshots and the tests `the_integrity_proxies_refuse_malformed_input_and_publish_nothing` / `the_integrity_input_checks_run_after_the_authentication_the_role_and_the_licence_gates` (VEZHA-128)",
     ),
     (
         "integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs / forensic_start_as_a_platform_admin_still_needs_the_total_licence",
@@ -2141,7 +2141,7 @@ fn proxy_cases() -> Vec<Case> {
             .json(r#"{"path":"C:\\inetpub"}"#)
             .env(json)
             .shared_db(),
-        case("integrity_watch_create_accepts_the_filesystem_root", "POST", WATCHES)
+        case("integrity_watch_create_refuses_the_filesystem_root", "POST", WATCHES)
             .bearer_of(Owner)
             .json(r#"{"path":"/"}"#)
             .env(json)
@@ -2166,7 +2166,7 @@ fn proxy_cases() -> Vec<Case> {
             .json(r#"{"path":"/etc","includes":["a\u0000b"]}"#)
             .env(json)
             .shared_db(),
-        case("integrity_watch_create_pattern_with_a_newline_splits_into_two", "POST", WATCHES)
+        case("integrity_watch_create_pattern_with_a_newline_is_refused", "POST", WATCHES)
             .bearer_of(Owner)
             .json(r#"{"path":"/etc","excludes":["a\nb"]}"#)
             .env(json)
@@ -2222,7 +2222,7 @@ fn proxy_cases() -> Vec<Case> {
             .json(r#"{"fromTs":"baseline","toTs":"baseline"}"#)
             .env(json)
             .shared_db(),
-        case("integrity_diff_start_accepts_a_malformed_stamp_made_of_the_allowed_letters", "POST", DIFF)
+        case("integrity_diff_start_refuses_a_malformed_stamp_made_of_the_allowed_letters", "POST", DIFF)
             .bearer_of(Owner)
             .json(r#"{"fromTs":"TTTTTTTTTTTTTTTT","toTs":"ZZZZZZZZZZZZZZZZ"}"#)
             .env(json)
@@ -2255,7 +2255,7 @@ fn proxy_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .env(json)
             .shared_db(),
-        case("integrity_diff_fetch_does_not_validate_the_watch_id", "GET",
+        case("integrity_diff_fetch_refuses_an_invalid_watch_id", "GET",
             "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b/diff/{report_id}/chunk")
             .bearer_of(Owner)
             .env(json)
@@ -5848,6 +5848,493 @@ async fn a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not() {
         1,
         "only the accepted path reached the agent"
     );
+}
+
+/// Commands published to the agent over NATS so far (VEZHA-128).
+fn agent_commands(built: &Built) -> Vec<serde_json::Value> {
+    built
+        .nats
+        .as_ref()
+        .expect("a NATS relay")
+        .published_on("vezha.cmd.")
+        .iter()
+        .map(|p| p.json())
+        .collect()
+}
+
+/// Audit rows of the integrity writes (VEZHA-128).
+async fn integrity_audit_rows(built: &Built) -> String {
+    scalar(
+        built,
+        "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Integrity%'",
+    )
+    .await
+}
+
+fn diff_stamps(from: &str, to: &str) -> String {
+    format!(r#"{{"fromTs":"{from}","toTs":"{to}"}}"#)
+}
+
+/// VEZHA-128: what the integrity proxies refuse BEFORE anything is published to the agent. Each
+/// refused request answers 400 with its code, publishes no command and writes no audit row; the
+/// neighbours that are valid still reach the agent, exactly as sent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_integrity_proxies_refuse_malformed_input_and_publish_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Nats(AgentReply::Json), &TestDirs::create()).await;
+    let watch_with = |path: &str, includes: &str, excludes: &str| -> String {
+        format!(r#"{{"path":"{path}","includes":{includes},"excludes":{excludes}}}"#)
+    };
+    let diff_of = |watch_id: &str, suffix: &str| -> String {
+        format!(
+            "/api/clusters/{{cluster_id}}/servers/{{server_id}}/integrity/watches/{watch_id}/diff{suffix}"
+        )
+    };
+    let report = "{report_id}";
+    // (what is tried, method, path, body, the code of the 400)
+    let mut refused: Vec<(String, &str, String, Option<String>, &str)> = Vec::new();
+    // (a) the stamp is exactly what the agent writes
+    for (label, from, to, code) in [
+        (
+            "letters only",
+            "TTTTTTTTTTTTTTTT",
+            "ZZZZZZZZZZZZZZZZ",
+            "0x000D0045",
+        ),
+        ("digits only", "2026042200000000", "baseline", "0x000D0045"),
+        (
+            "Z where the T goes",
+            "20260422Z040000T",
+            "baseline",
+            "0x000D0045",
+        ),
+        (
+            "lower-case t and z",
+            "baseline",
+            "20260422t040000z",
+            "0x000D0045",
+        ),
+        ("month 13", "20261301T040000Z", "baseline", "0x000D0045"),
+        ("month 00", "baseline", "20260001T040000Z", "0x000D0045"),
+        (
+            "day 31 of April",
+            "20260431T040000Z",
+            "baseline",
+            "0x000D0045",
+        ),
+        (
+            "29 February of a common year",
+            "20260229T040000Z",
+            "baseline",
+            "0x000D0045",
+        ),
+        ("hour 24", "20260422T240000Z", "baseline", "0x000D0045"),
+        ("minute 60", "baseline", "20260422T046000Z", "0x000D0045"),
+        ("second 60", "baseline", "20260422T040060Z", "0x000D0045"),
+        (
+            "a newline at the end",
+            "20260422T040000\\n",
+            "baseline",
+            "0x000D0045",
+        ),
+        ("a date only", "2026-04-22", "baseline", "0x000D0044"),
+        (
+            "one character too many",
+            "baseline",
+            "20260422T040000ZZ",
+            "0x000D0044",
+        ),
+    ] {
+        refused.push((
+            format!("stamp: {label}"),
+            "POST",
+            diff_of("{watch_id}", ""),
+            Some(diff_stamps(from, to)),
+            code,
+        ));
+    }
+    // (b) the filesystem root, however it is written, on create and on update
+    for root in [
+        "/",
+        "//",
+        "///",
+        "/./",
+        "/.",
+        "/..",
+        "/a/..",
+        "/etc/../..",
+        "//a//..//",
+    ] {
+        let body = watch_with(root, "[]", "[]");
+        refused.push((
+            format!("create root {root}"),
+            "POST",
+            WATCHES.to_string(),
+            Some(body.clone()),
+            "0x000D0048",
+        ));
+        refused.push((
+            format!("update root {root}"),
+            "PUT",
+            WATCH.to_string(),
+            Some(body),
+            "0x000D0048",
+        ));
+    }
+    // (c) the watch id of the diff routes
+    let too_long = "a".repeat(65);
+    for (label, watch_id, code) in [
+        ("a space", "a%20b", "0x000D0036"),
+        ("a dot", "a.b", "0x000D0036"),
+        ("an encoded slash", "..%2F..%2Fetc", "0x000D0036"),
+        ("an encoded NUL", "a%00b", "0x000D0036"),
+        ("an encoded newline", "a%0Ab", "0x000D0036"),
+        ("65 characters", too_long.as_str(), "0x000D0035"),
+    ] {
+        refused.push((
+            format!("diff start, watch id: {label}"),
+            "POST",
+            diff_of(watch_id, ""),
+            Some(DIFF_BODY.to_string()),
+            code,
+        ));
+        refused.push((
+            format!("diff status, watch id: {label}"),
+            "GET",
+            diff_of(watch_id, &format!("/{report}")),
+            None,
+            code,
+        ));
+        refused.push((
+            format!("diff fetch, watch id: {label}"),
+            "GET",
+            diff_of(watch_id, &format!("/{report}/chunk")),
+            None,
+            code,
+        ));
+        refused.push((
+            format!("diff delete, watch id: {label}"),
+            "DELETE",
+            diff_of(watch_id, &format!("/{report}")),
+            None,
+            code,
+        ));
+    }
+    // (d) a pattern is one pattern: no control character in it
+    for (label, includes, excludes, code) in [
+        ("newline in an exclude", "[]", r#"["a\nb"]"#, "0x000D0049"),
+        ("newline in an include", r#"["a\nb"]"#, "[]", "0x000D0049"),
+        (
+            "newline at the end",
+            r#"["**/*.conf\n"]"#,
+            "[]",
+            "0x000D0049",
+        ),
+        (
+            "newline at the start",
+            "[]",
+            r#"["\nsecret/**"]"#,
+            "0x000D0049",
+        ),
+        ("CR LF", r#"["a\r\nb"]"#, "[]", "0x000D0049"),
+        ("CR", "[]", r#"["a\rb"]"#, "0x000D0049"),
+        ("tab", r#"["a\tb"]"#, "[]", "0x000D0049"),
+        ("escape", "[]", r#"["a\u001bb"]"#, "0x000D0049"),
+        ("DEL", r#"["a\u007f"]"#, "[]", "0x000D0049"),
+        ("C1 control", "[]", r#"["a\u0085b"]"#, "0x000D0049"),
+        (
+            "the bad one after a good one",
+            r#"["**/*.conf","a\nb"]"#,
+            "[]",
+            "0x000D0049",
+        ),
+        (
+            "NUL (its own answer)",
+            r#"["a\u0000b"]"#,
+            "[]",
+            "0x000D0046",
+        ),
+    ] {
+        let body = watch_with("/etc", includes, excludes);
+        refused.push((
+            format!("create pattern: {label}"),
+            "POST",
+            WATCHES.to_string(),
+            Some(body.clone()),
+            code,
+        ));
+        refused.push((
+            format!("update pattern: {label}"),
+            "PUT",
+            WATCH.to_string(),
+            Some(body),
+            code,
+        ));
+    }
+    let audit_before = integrity_audit_rows(&built).await;
+    for (label, method, path, body, code) in &refused {
+        let response = call(&built, Some(Who::Owner), method, path, body.as_deref()).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::BAD_REQUEST, Some(*code)),
+            "{label}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(refused.len(), 80, "the table changed size");
+    assert!(
+        agent_commands(&built).is_empty(),
+        "a refused request reached the agent: {:?}",
+        agent_commands(&built)
+    );
+    assert_eq!(
+        integrity_audit_rows(&built).await,
+        audit_before,
+        "a refused request left an audit row"
+    );
+
+    // the neighbours that are valid are unchanged: relayed, as written, one command each
+    let valid_stamps = [
+        ("baseline", "baseline"),
+        ("20260422T040000Z", "20260422T235959Z"),
+        ("20240229T000000Z", "99991231T235959Z"),
+    ];
+    for (from, to) in valid_stamps {
+        let response = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            &diff_of("{watch_id}", ""),
+            Some(&diff_stamps(from, to)),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{from} {to}: {}",
+            response.text()
+        );
+        let sent = agent_commands(&built).pop().unwrap();
+        assert_eq!(sent["command_type"], 29);
+        assert_eq!(sent["params"]["from_ts"], from);
+        assert_eq!(sent["params"]["to_ts"], to);
+    }
+    for root in [
+        "/etc",
+        "/etc/",
+        "//etc",
+        "/./etc",
+        "/etc/../var",
+        "/a",
+        "/..a",
+        "/var/www/html",
+    ] {
+        let response = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            WATCHES,
+            Some(&watch_with(root, "[]", "[]")),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{root}: {}",
+            response.text()
+        );
+        let sent = agent_commands(&built).pop().unwrap();
+        assert_eq!(
+            sent["params"]["path"], root,
+            "the root is passed on as written"
+        );
+    }
+    let response = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        WATCHES,
+        Some(&watch_with(
+            "/etc",
+            r#"["**/*.conf","a b","{x,y}/*.js","日本語/*.txt","!keep"]"#,
+            r#"["*.bak","cache/**"]"#,
+        )),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let sent = agent_commands(&built).pop().unwrap();
+    assert_eq!(
+        sent["params"]["includes"],
+        "**/*.conf\na b\n{x,y}/*.js\n日本語/*.txt\n!keep"
+    );
+    assert_eq!(sent["params"]["excludes"], "*.bak\ncache/**");
+    for (method, suffix, command) in [
+        ("GET", format!("/{report}"), 30),
+        ("GET", format!("/{report}/chunk"), 31),
+        ("DELETE", format!("/{report}"), 32),
+    ] {
+        let response = call(
+            &built,
+            Some(Who::Owner),
+            method,
+            &diff_of("{watch_id}", &suffix),
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{method} {suffix}: {}",
+            response.text()
+        );
+        assert_eq!(
+            agent_commands(&built).pop().unwrap()["command_type"],
+            command
+        );
+    }
+    assert_eq!(
+        agent_commands(&built).len(),
+        valid_stamps.len() + 8 + 1 + 3,
+        "one command per accepted request, none for a refused one"
+    );
+}
+
+/// One row of the gate-order test (VEZHA-128): method, malformed path, malformed body, valid path,
+/// valid body, and the roles that are turned away.
+type OrderRow = (
+    &'static str,
+    String,
+    Option<&'static str>,
+    String,
+    Option<&'static str>,
+    Vec<Who>,
+);
+
+/// VEZHA-128: the order of the gates did not move. Whatever the input is, an anonymous caller
+/// gets the 401, a Viewer the 403 of the role gate, and a server without a Total licence the 403
+/// of the licence gate; the answer for a malformed request is the answer of the valid one, and
+/// nothing is published or audited.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_integrity_input_checks_run_after_the_authentication_the_role_and_the_licence_gates() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Nats(AgentReply::Json), &TestDirs::create()).await;
+    let bad_watch = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b";
+    // (method, malformed path, malformed body, valid path, valid body, who is turned away)
+    let rows: Vec<OrderRow> = vec![
+        (
+            "POST",
+            WATCHES.to_string(),
+            Some(r#"{"path":"/"}"#),
+            WATCHES.to_string(),
+            Some(WATCH_BODY),
+            vec![Who::Viewer],
+        ),
+        (
+            "POST",
+            WATCHES.to_string(),
+            Some(r#"{"path":"/etc","excludes":["a\nb"]}"#),
+            WATCHES.to_string(),
+            Some(WATCH_BODY),
+            vec![Who::Viewer],
+        ),
+        (
+            "PUT",
+            WATCH.to_string(),
+            Some(r#"{"path":"/a/.."}"#),
+            WATCH.to_string(),
+            Some(WATCH_BODY),
+            vec![Who::Viewer, Who::Manager],
+        ),
+        (
+            "POST",
+            DIFF.to_string(),
+            Some(r#"{"fromTs":"TTTTTTTTTTTTTTTT","toTs":"baseline"}"#),
+            DIFF.to_string(),
+            Some(DIFF_BODY),
+            vec![Who::Viewer],
+        ),
+        (
+            "GET",
+            format!("{bad_watch}/diff/{{report_id}}"),
+            None,
+            DIFF_REPORT.to_string(),
+            None,
+            vec![Who::Viewer],
+        ),
+        (
+            "GET",
+            format!("{bad_watch}/diff/{{report_id}}/chunk"),
+            None,
+            DIFF_CHUNK.to_string(),
+            None,
+            vec![Who::Viewer],
+        ),
+        (
+            "DELETE",
+            format!("{bad_watch}/diff/{{report_id}}"),
+            None,
+            DIFF_REPORT.to_string(),
+            None,
+            vec![Who::Viewer],
+        ),
+    ];
+    let audit_before = integrity_audit_rows(&built).await;
+    for (method, bad_path, bad_body, good_path, good_body, turned_away) in &rows {
+        let outcome = |response: &HttpResponse| (response.status, code_of(response));
+        // anonymous: 401 whatever the input
+        let bad = call(&built, None, method, bad_path, *bad_body).await;
+        let good = call(&built, None, method, good_path, *good_body).await;
+        assert_eq!(
+            outcome(&bad),
+            outcome(&good),
+            "anonymous {method} {bad_path}"
+        );
+        assert_eq!(bad.status, StatusCode::UNAUTHORIZED, "{}", bad.text());
+        // the roles that are turned away: the role gate answers, not the validation
+        for who in turned_away {
+            let bad = call(&built, Some(*who), method, bad_path, *bad_body).await;
+            let good = call(&built, Some(*who), method, good_path, *good_body).await;
+            assert_eq!(outcome(&bad), outcome(&good), "{who:?} {method} {bad_path}");
+            assert_eq!(bad.status, StatusCode::FORBIDDEN, "{who:?}: {}", bad.text());
+        }
+        // a server without a Total licence: the licence gate answers, not the validation
+        let on_db_server = |path: &str| path.replace("{server_id}", "{db_server_id}");
+        let bad = call(
+            &built,
+            Some(Who::Owner),
+            method,
+            &on_db_server(bad_path),
+            *bad_body,
+        )
+        .await;
+        let good = call(
+            &built,
+            Some(Who::Owner),
+            method,
+            &on_db_server(good_path),
+            *good_body,
+        )
+        .await;
+        assert_eq!(
+            outcome(&bad),
+            outcome(&good),
+            "no licence {method} {bad_path}"
+        );
+        assert_eq!(
+            (bad.status, code_of(&bad).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000D0032")),
+            "{}",
+            bad.text()
+        );
+    }
+    assert!(
+        agent_commands(&built).is_empty(),
+        "a refused request reached the agent: {:?}",
+        agent_commands(&built)
+    );
+    assert_eq!(integrity_audit_rows(&built).await, audit_before);
 }
 
 /// VEZHA-215: a favourite stored before the fix may hold a FULL command line (the page used to

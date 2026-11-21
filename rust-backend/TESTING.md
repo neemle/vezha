@@ -739,6 +739,28 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   JSON, failure, non-JSON output, empty output); the snapshot lists the command
   type and parameters each route relayed, and matrix rows show
   `agent commands relayed: N` (a denied caller relays 0).
+- **Input of the integrity proxies is exact before it is published (VEZHA-128).** The
+  checks are the pure helpers of `src/integrity_input.rs` (unit tests in
+  `src/integrity_input_tests.rs`), called by the handlers after the sign-in, role and
+  licence gates and before the agent command is built, so a refused request relays 0
+  commands and writes no audit row. A snapshot stamp (diff start) is `baseline` or exactly
+  what the agent writes, `YYYYMMDDTHHMMSSZ` of a month, day, hour, minute and second that
+  exist (400 `0x000D0045`; a wrong length keeps `0x000D0044`). The watched directory (create
+  and update) is not the filesystem root however it is spelled (`/`, `//`, `/./`, `/..`,
+  `/a/..`: 400 `0x000D0048`, the next free code of the family); any other directory is passed on
+  exactly as written (`/etc/../var` included). The diff status, fetch and delete routes check
+  the watch id of their path like every other watch route (`0x000D0035` / `0x000D0036`; it is
+  still not sent to the agent). A pattern is one pattern: a newline, a carriage return, a tab
+  or any other control character is refused (400 `0x000D0049`; NUL keeps `0x000D0046`),
+  because the agent splits what it receives at every newline. Four snapshots were re-recorded
+  as refusals (`integrity_diff_start_refuses_a_malformed_stamp_made_of_the_allowed_letters`,
+  `integrity_watch_create_refuses_the_filesystem_root`,
+  `integrity_diff_fetch_refuses_an_invalid_watch_id`,
+  `integrity_watch_create_pattern_with_a_newline_is_refused`); the database tests are
+  `the_integrity_proxies_refuse_malformed_input_and_publish_nothing` and
+  `the_integrity_input_checks_run_after_the_authentication_the_role_and_the_licence_gates`.
+  Not covered: a Windows drive root (`C:\`) is still accepted, and the agent also splits a
+  pattern at a comma.
 - **Mail.** `Env::Mail(mode)` configures `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` /
   `SMTP_PASS` / `SMTP_FROM` (the production configuration) for the SMTP stub in
   `Accept`, `RefuseRecipient`, `RefuseMessage`, `RefuseLogin` or `Drop` mode; the
