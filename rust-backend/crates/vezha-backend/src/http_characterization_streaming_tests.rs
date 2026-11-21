@@ -8630,6 +8630,7 @@ async fn integrity_writes_the_agent_reports_as_no_ops_leave_no_row() {
         assert_eq!(response.status, StatusCode::OK, "{}", route.path);
         let expected = match route.command_type {
             26 => serde_json::json!({"ok": true, "note": "watch did not exist"}),
+            23 => serde_json::json!({"ok": true, "note": "report not found"}),
             33 => serde_json::json!({"ok": true, "started": false, "busy": true}),
             _ => serde_json::json!({"ok": true}),
         };
@@ -8643,7 +8644,7 @@ async fn integrity_writes_the_agent_reports_as_no_ops_leave_no_row() {
             ),
         )
         .await;
-        let is_no_op = matches!(route.command_type, 26 | 33);
+        let is_no_op = matches!(route.command_type, 23 | 26 | 33);
         assert_eq!(
             rows,
             if is_no_op { "0" } else { "1" },
@@ -8654,8 +8655,352 @@ async fn integrity_writes_the_agent_reports_as_no_ops_leave_no_row() {
     }
     assert_eq!(
         scalar(&built, all_rows).await,
-        (seeded + INTEGRITY_WRITES.len() - 2).to_string()
+        (seeded + INTEGRITY_WRITES.len() - 3).to_string()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-211 QA: the writes under role changes, roles of other clusters, credentials that are no
+// identity, a Manager's reach, and an agent that goes away mid-command.
+// ---------------------------------------------------------------------------------------------
+
+/// Commands that have left the backend for the agent of `built` (local stream or relay).
+fn integrity_commands_out(built: &Built) -> usize {
+    match (built.agent.as_ref(), built.nats.as_ref()) {
+        (Some(agent), _) => sent_since(agent, 0).len(),
+        (None, Some(nats)) => nats.published_on("vezha.cmd.").len(),
+        _ => panic!("an app with an agent or a relay"),
+    }
+}
+
+/// Status and code of each of the nine writes as `who`.
+async fn integrity_write_outcomes(built: &Built, who: Who) -> Vec<(u16, Option<String>)> {
+    let mut out = Vec::new();
+    for route in &INTEGRITY_WRITES {
+        let response = call(built, Some(who), route.method, route.path, route.body).await;
+        out.push((response.status.as_u16(), code_of(&response)));
+    }
+    out
+}
+
+/// What the nine writes must answer to a caller of the cluster role `role` (`Viewer`, a string no
+/// role is, `Manager`, `Admin`) or to somebody who is no member (`Outsider`), and how many
+/// commands that sends to the agent.
+fn integrity_expected(role: &str) -> (Vec<(u16, Option<String>)>, usize) {
+    let outcomes: Vec<(u16, Option<String>)> = INTEGRITY_WRITES
+        .iter()
+        .map(|route| match role {
+            "Admin" => (200, None),
+            "Manager" if !route.admin_only => (200, None),
+            "Outsider" => (403, Some("0x00030022".to_string())),
+            _ => (403, Some(integrity_role_code(route).to_string())),
+        })
+        .collect();
+    let sent = outcomes.iter().filter(|(status, _)| *status == 200).count();
+    (outcomes, sent)
+}
+
+/// The role of the caller is read on EVERY request: a change in `cluster_members` takes effect on
+/// the next call in both directions, an Admin demoted to Manager loses the three blinding writes
+/// at once and keeps the other six, an odd role string never passes, and a removed member is an
+/// outsider. Nothing is sent for a refused call (local stream and relay alike).
+async fn integrity_writes_follow_role_changes(built: Built) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let set_role = |role: &str| {
+        fixture.resolve(&format!(
+            "UPDATE cluster_members SET role = '{role}' WHERE user_id = '{{user_id}}' AND cluster_id = '{{cluster_id}}'"
+        ))
+    };
+    for (step, role, expect) in [
+        ("as a Viewer", "Viewer", "Viewer"),
+        ("promoted to Manager", "Manager", "Manager"),
+        ("promoted to Admin", "Admin", "Admin"),
+        ("demoted to Manager", "Manager", "Manager"),
+        ("demoted to Viewer", "Viewer", "Viewer"),
+        ("an unknown role", "Superuser", "Viewer"),
+        ("a lower-case role", "admin", "Viewer"),
+        ("Admin again", "Admin", "Admin"),
+    ] {
+        run_sql(&built, step, &set_role(role)).await;
+        let before = integrity_commands_out(&built);
+        let (expected, sent) = integrity_expected(expect);
+        assert_eq!(
+            integrity_write_outcomes(&built, Who::Viewer).await,
+            expected,
+            "{step}"
+        );
+        assert_eq!(
+            integrity_commands_out(&built) - before,
+            sent,
+            "{step}: commands that reached the agent"
+        );
+    }
+    // removed from the cluster: an outsider at once
+    run_sql(
+        &built,
+        "remove",
+        &fixture.resolve(
+            "DELETE FROM cluster_members WHERE user_id = '{user_id}' AND cluster_id = '{cluster_id}'",
+        ),
+    )
+    .await;
+    let before = integrity_commands_out(&built);
+    let (expected, sent) = integrity_expected("Outsider");
+    assert_eq!(
+        integrity_write_outcomes(&built, Who::Viewer).await,
+        expected,
+        "removed from the cluster"
+    );
+    assert_eq!(integrity_commands_out(&built) - before, sent);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_follow_a_role_change_on_the_next_request() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    integrity_writes_follow_role_changes(built).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_follow_a_role_change_on_the_next_request_over_the_relay() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    integrity_writes_follow_role_changes(built).await;
+}
+
+/// A role in ANOTHER cluster is worth nothing on the nine writes: the gate takes the cluster from
+/// the server, not from the path. A Manager of cluster-a who is Admin of cluster-b is still
+/// refused the three blinding writes on web-01 (whatever cluster the path names); a Viewer of
+/// cluster-a who is Admin of cluster-b stays a Viewer; the Admin of cluster-a is an outsider on
+/// the server of cluster-b; an Admin of cluster-b alone is an outsider on web-01. Nothing is sent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_give_a_role_in_another_cluster_no_weight() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "admins of cluster-b",
+        &fixture.resolve(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES \
+             ('{other_cluster_id}', '{outsider_user_id}', 'Admin'), \
+             ('{other_cluster_id}', '{manager_user_id}', 'Admin'), \
+             ('{other_cluster_id}', '{user_id}', 'Admin')",
+        ),
+    )
+    .await;
+    let before = integrity_commands_out(&built);
+    for route in &INTEGRITY_WRITES {
+        for path in [
+            route.path.to_string(),
+            route.path.replace("{cluster_id}", "{other_cluster_id}"),
+        ] {
+            let mut cases = vec![
+                (Who::Outsider, "0x00030022"),
+                (Who::Viewer, integrity_role_code(route)),
+            ];
+            if route.admin_only {
+                cases.push((Who::Manager, "0x000B000E"));
+            }
+            for (who, code) in cases {
+                let response = call(&built, Some(who), route.method, &path, route.body).await;
+                assert_eq!(
+                    (response.status, code_of(&response).as_deref()),
+                    (StatusCode::FORBIDDEN, Some(code)),
+                    "{who:?} (Admin of cluster-b) {} {path}: {}",
+                    route.method,
+                    response.text()
+                );
+            }
+        }
+        // the Admin of cluster-a on the server of cluster-b
+        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let response = call(
+            &built,
+            Some(Who::ClusterAdmin),
+            route.method,
+            &other,
+            route.body,
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x00030022")),
+            "Admin of cluster-a on the server of cluster-b {other}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(
+        integrity_commands_out(&built),
+        before,
+        "a refused call reached the agent"
+    );
+}
+
+/// Credentials that are no identity on the nine writes: a garbage token, a static scrape-style
+/// string, an expired Manager token, the Basic scheme and no credential at all are 401 and decide
+/// nothing; nothing reaches the agent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_refuse_every_credential_that_is_no_identity() {
+    use super::http_harness::TestRequest;
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let expired = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Owner, Some(fixture)).expired());
+    let before = integrity_commands_out(&built);
+    for route in &INTEGRITY_WRITES {
+        let path = fixture.resolve(route.path);
+        let with_body = |request: TestRequest| match route.body {
+            Some(body) => request.json_body(&fixture.resolve(body)),
+            None => request,
+        };
+        let requests = [
+            (
+                "garbage bearer",
+                with_body(TestRequest::new(route.method, &path).bearer("not-a-jwt")),
+            ),
+            (
+                "static scrape-style bearer",
+                with_body(TestRequest::new(route.method, &path).bearer("static-scrape-token-for-qa")),
+            ),
+            (
+                "expired Owner bearer",
+                with_body(TestRequest::new(route.method, &path).bearer(&expired)),
+            ),
+            (
+                "Basic scheme",
+                with_body(
+                    TestRequest::new(route.method, &path).header("authorization", "Basic dTpw"),
+                ),
+            ),
+            ("no credential", with_body(TestRequest::new(route.method, &path))),
+        ];
+        for (label, request) in requests {
+            let response = built.app.fetch(request).await;
+            assert_eq!(
+                response.status,
+                StatusCode::UNAUTHORIZED,
+                "{label} {} {path}: {}",
+                route.method,
+                response.text()
+            );
+        }
+    }
+    assert_eq!(
+        integrity_commands_out(&built),
+        before,
+        "a refused call reached the agent"
+    );
+}
+
+/// What a Manager can put on the wire through the nine writes is the six non-blinding commands,
+/// and the watch CREATE cannot be turned into an update: whatever the body says (a watch id in
+/// any spelling, a path that is already watched), the parameters of command 25 carry no
+/// `watch_id`, which is what makes the agent create a NEW watch with a new id instead of
+/// replacing the includes / excludes of an existing one (the blinding that the Admin gate on the
+/// update exists to stop).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_manager_reaches_only_the_non_blinding_commands_and_a_create_never_names_a_watch() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    for route in INTEGRITY_WRITES.iter().filter(|r| !r.admin_only) {
+        let response = call(
+            &built,
+            Some(Who::Manager),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", route.path);
+    }
+    // the create again, with every field that could name an existing watch
+    let smuggled = r#"{"path":"/etc/nginx","name":"dup","includes":[],"excludes":["**"],
+        "watch_id":"11111111-1111-1111-1111-111111111111","watchId":"11111111-1111-1111-1111-111111111111",
+        "id":"11111111-1111-1111-1111-111111111111"}"#;
+    let response = call(
+        &built,
+        Some(Who::Manager),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+        Some(smuggled),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let mut types: Vec<i32> = Vec::new();
+    for sent in sent_since(agent, mark) {
+        let Received::Command {
+            command_type,
+            params,
+            ..
+        } = sent
+        else {
+            continue;
+        };
+        types.push(command_type);
+        if command_type == 25 {
+            assert!(
+                !params.contains_key("watch_id"),
+                "a watch create named a watch: {params:?}"
+            );
+        }
+    }
+    let mut kept: Vec<i32> = INTEGRITY_WRITES
+        .iter()
+        .filter(|r| !r.admin_only)
+        .map(|r| r.command_type)
+        .collect();
+    kept.push(25);
+    types.sort_unstable();
+    kept.sort_unstable();
+    assert_eq!(types, kept);
+    for blinding in [26, 27] {
+        assert!(!types.contains(&blinding), "a Manager sent command {blinding}");
+    }
+}
+
+/// An agent that goes away while a command is out does NOT make the hub drop the waiter (it
+/// stays registered until the 30 s timer ends it): the call ends in the 504 `0x000D0013` and
+/// leaves the `timeout` row. The 500 `0x000D0008` "Command waiter dropped" is only produced when
+/// the hub itself is dropped.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_agent_that_disconnects_mid_command_leaves_a_timeout_row() {
+    let (mut built, _dirs) = agent_app(AgentScript::Silent).await;
+    let mut agent = built.agent.take().expect("the fake agent");
+    let route = INTEGRITY_WRITES
+        .iter()
+        .find(|r| r.action == "IntegrityWatchUpdate")
+        .unwrap();
+    let mark = agent.mark();
+    let response = call_through_the_command_timeout(&built, route, async {
+        agent
+            .wait_for("the command at the silent agent", mark, STEP, |r| {
+                matches!(r, Received::Command { command_type, .. } if *command_type == route.command_type)
+                    .then_some(())
+            })
+            .await;
+        agent.disconnect();
+    })
+    .await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0013")),
+        "{}",
+        response.text()
+    );
+    assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
 }
 
 #[tokio::test]

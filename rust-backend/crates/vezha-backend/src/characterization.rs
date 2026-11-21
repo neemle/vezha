@@ -450,8 +450,8 @@ pub(crate) enum AgentReply {
     BadEnvelope,
     /// (VEZHA-211) `success` with the replies of the real agent that say nothing changed: the
     /// watch delete (command 26) `{"ok":true,"note":"watch did not exist"}`, the snapshot run
-    /// (33) `{"ok":true,"started":false,"busy":true}`, and plain `{"ok":true}` for every other
-    /// command.
+    /// (33) `{"ok":true,"started":false,"busy":true}`, the forensic delete (23)
+    /// `{"ok":true,"note":"report not found"}`, and plain `{"ok":true}` for every other command.
     NoOp,
 }
 
@@ -970,6 +970,7 @@ async fn start_stubs(env: Env) -> Stubs {
                         true,
                         match command_type.as_i64() {
                             Some(26) => serde_json::json!({"ok": true, "note": "watch did not exist"}),
+                            Some(23) => serde_json::json!({"ok": true, "note": "report not found"}),
                             Some(33) => {
                                 serde_json::json!({"ok": true, "started": false, "busy": true})
                             }

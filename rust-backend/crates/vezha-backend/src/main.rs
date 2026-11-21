@@ -18067,13 +18067,20 @@ async fn audit_server_write(
 /// Whether the agent ANSWERED that the command changed nothing (VEZHA-211): the delete of a
 /// watch that was already gone (`{"ok": true, "note": "watch did not exist"}`) and a snapshot
 /// run that did not start because another cycle was running (`{"ok": true, "started": false,
-/// "busy": true}`; `agent/src/integrity.rs`). Both are accepted replies (`agent_reply_accepted`)
-/// but no action happened on the host, which is what an audit row records, so they leave no
-/// row: the same rule as for a refusal and for an agent failure (VEZHA-142), and what the
-/// caller wanted to know (the watch is gone, a cycle is running) is in the reply it gets.
+/// "busy": true}`; `agent/src/integrity.rs`) and the delete of a forensic report that was
+/// already gone (`{"ok": true, "note": "report not found"}`; `agent/src/metrics/webstats.rs`,
+/// added by the VEZHA-211 QA: the same kind of reply as the watch). All are accepted replies
+/// (`agent_reply_accepted`) but no action happened on the host, which is what an audit row
+/// records, so they leave no row: the same rule as for a refusal and for an agent failure
+/// (VEZHA-142), and what the caller wanted to know (the watch is gone, a cycle is running) is in
+/// the reply it gets. The diff delete cannot be told: the agent answers a plain `{"ok": true}`
+/// whether the report existed or not.
 fn agent_reply_changed_nothing(reply: &serde_json::Value) -> bool {
     reply.get("started").and_then(serde_json::Value::as_bool) == Some(false)
-        || reply.get("note").and_then(serde_json::Value::as_str) == Some("watch did not exist")
+        || matches!(
+            reply.get("note").and_then(serde_json::Value::as_str),
+            Some("watch did not exist" | "report not found")
+        )
 }
 
 /// Why the outcome of an agent command that WAS sent is unknown (VEZHA-211), from the error
@@ -18082,7 +18089,11 @@ fn agent_reply_changed_nothing(reply: &serde_json::Value) -> bool {
 /// - the 30 s wait ended with no answer (504, `0x000D0013` on the local stream, `0x000D0015` on
 ///   the NATS relay: the hub and the relay only time out after the command was sent),
 /// - the agent answered with an output that is not JSON (`0x000D0034`), or the NATS reply
-///   envelope was not (`0x00FF000D`).
+///   envelope was not (`0x00FF000D`),
+/// - the way back was lost after the command was sent (`reply_lost`): the hub dropped the waiter
+///   (500 `0x000D0008`, whose text is `COMMAND_WAITER_DROPPED`; the same code and a different
+///   text, `Send to agent failed`, mean the command never left and are NOT recorded), or the
+///   relay's reply subscription closed after the publish (502 `0x000D0014`).
 ///
 /// Errors that happen BEFORE the command leaves (no agent, a failed publish) and the agent's own
 /// `success: false` (`0x000D0033`) mean it did not run, and stay unaudited.
@@ -18090,6 +18101,8 @@ fn unknown_outcome_reason(error: &ApiError) -> Option<&'static str> {
     match error.code {
         0x000D0013 | 0x000D0015 => Some("timeout"),
         0x000D0034 | 0x00FF000D => Some("unparsable_reply"),
+        0x000D0014 => Some("reply_lost"),
+        0x000D0008 if error.message == grpc_modes::COMMAND_WAITER_DROPPED => Some("reply_lost"),
         _ => None,
     }
 }

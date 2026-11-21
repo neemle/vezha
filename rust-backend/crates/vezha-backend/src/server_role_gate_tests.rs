@@ -664,6 +664,8 @@ fn the_agent_replies_that_changed_nothing_are_the_two_the_agent_sends() {
     for reply in [
         json!({"ok": true, "note": "watch did not exist"}),
         json!({"ok": true, "started": false, "busy": true}),
+        // the forensic delete of a report that is gone (agent/src/metrics/webstats.rs)
+        json!({"ok": true, "note": "report not found"}),
     ] {
         assert!(agent_reply_accepted(&reply), "{reply} is an accepted reply");
         assert!(
@@ -710,13 +712,37 @@ fn only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome() {
         );
     }
     // the command never left (no agent, a failed subscribe, flush or publish), the agent said
-    // `success: false`, the hub failed to send or lost the waiter: not recorded
+    // `success: false`, the hub failed to send: not recorded
     for code in [
-        0x000D0011, 0x000D0012, 0x000D0014, 0x000D0008, 0x000D0009, 0x000D000A, 0x000D000B,
-        0x000D0033, 0x000B000E, 0x00030022,
+        0x000D0011, 0x000D0012, 0x000D0009, 0x000D000A, 0x000D000B, 0x000D0033, 0x000B000E,
+        0x00030022,
     ] {
         assert_eq!(unknown_outcome_reason(&error(code)), None, "{code:#x}");
     }
+    // 0x000D0008 is shared: the hub lost the waiter AFTER sending (unknown), or failed to send
+    // (the command never left): told apart by the hub's text, which is not changed
+    let hub_error = |message: &str| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: 0x000D0008,
+        message: message.into(),
+    };
+    assert_eq!(
+        unknown_outcome_reason(&hub_error(crate::grpc_modes::COMMAND_WAITER_DROPPED)),
+        Some("reply_lost")
+    );
+    assert_eq!(
+        unknown_outcome_reason(&hub_error("Command waiter dropped")),
+        Some("reply_lost"),
+        "the client-visible text is part of the contract with the audit"
+    );
+    for message in ["Send to agent failed", "irrelevant", ""] {
+        assert_eq!(unknown_outcome_reason(&hub_error(message)), None, "{message}");
+    }
+    // the relay's reply subscription closed after the publish
+    assert_eq!(
+        unknown_outcome_reason(&error(0x000D0014)),
+        Some("reply_lost")
+    );
 }
 
 /// `with_grants_table`: `cluster_access_grants` is a table of older deployments that the business
