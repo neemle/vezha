@@ -7,7 +7,9 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError, Subject } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
+import en from '../../../../public/assets/i18n/en.json';
+import uk from '../../../../public/assets/i18n/uk.json';
 import { ServerListComponent } from './server-list.component';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
@@ -655,6 +657,124 @@ describe('ServerListComponent', () => {
       fixture.destroy();
       expect(role.observed).toBe(false);
       expect(list.observed).toBe(false);
+    });
+  });
+
+  // VEZHA-232: a locked, a wrong and an expired code are answered alike by the server (a
+  // distinct answer would be an oracle), so the dialog gives ONE guidance text for the join and
+  // the reconnect code: it lives 10 minutes, and when the agent says "Invalid or expired code",
+  // ask an Admin for a new one. It must not name a lock state or promise how a lock ends.
+  describe('OTP guidance (VEZHA-232)', () => {
+    const HELP = '[data-testid="otp-help"]';
+
+    async function render(): Promise<void> {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+    }
+
+    function help(): string | null {
+      const el: HTMLElement | null = fixture.nativeElement.querySelector(HELP);
+      return el ? (el.textContent ?? '').trim() : null;
+    }
+
+    it('shows nothing while no code is displayed', async () => {
+      await render();
+      expect(help()).toBeNull();
+    });
+
+    it('shows the guidance with a join code', async () => {
+      serverServiceSpy.generateJoinOtp.mockReturnValue(of(mockOtp));
+      await render();
+      component.generateJoinOtp();
+      await render();
+      expect(fixture.nativeElement.textContent).toContain('123456');
+      expect(help()).toBe('servers.otpHelp');
+    });
+
+    it('shows the same guidance with a reconnect code', async () => {
+      serverServiceSpy.generateReconnectOtp.mockReturnValue(
+        of({ ...mockOtp, serverId: 'server-1' }),
+      );
+      await render();
+      component.generateReconnectOtp('server-1');
+      await render();
+      expect(fixture.nativeElement.textContent).toContain('vezha-agent reconnect');
+      expect(help()).toBe('servers.otpHelp');
+    });
+
+    function cardTitle(): string {
+      const el: HTMLElement | null = fixture.nativeElement.querySelector('.otp-card .ant-card-head-title');
+      return (el?.textContent ?? '').trim();
+    }
+
+    it('titles a join code "Join OTP" and a reconnect code "Reconnect OTP" (QA)', async () => {
+      serverServiceSpy.generateJoinOtp.mockReturnValue(of(mockOtp));
+      serverServiceSpy.generateReconnectOtp.mockReturnValue(
+        of({ ...mockOtp, serverId: 'server-1' }),
+      );
+      await render();
+      component.generateJoinOtp();
+      await render();
+      expect(cardTitle()).toBe('servers.joinOtp');
+      component.generateReconnectOtp('server-1');
+      await render();
+      expect(cardTitle()).toBe('servers.reconnectOtp');
+      // the help text is the same under both titles
+      expect(help()).toBe('servers.otpHelp');
+    });
+
+    it('both card titles exist in English and Ukrainian (QA)', () => {
+      for (const lang of [en, uk]) {
+        expect(lang.servers.joinOtp).toBeTruthy();
+        expect(lang.servers.reconnectOtp).toBeTruthy();
+        expect(lang.servers.reconnectOtp).not.toBe(lang.servers.joinOtp);
+      }
+    });
+
+    it('renders the English text, and the Ukrainian one, in the dialog', async () => {
+      const translate = TestBed.inject(TranslateService);
+      translate.setFallbackLang('en');
+      translate.setTranslation('en', en);
+      translate.setTranslation('uk', uk);
+      serverServiceSpy.generateJoinOtp.mockReturnValue(of(mockOtp));
+      await render();
+      component.generateJoinOtp();
+      translate.use('en');
+      await render();
+      expect(help()).toBe(en.servers.otpHelp);
+      translate.use('uk');
+      await render();
+      expect(help()).toBe(uk.servers.otpHelp);
+    });
+
+    it('falls back to English for a language without the key', async () => {
+      const translate = TestBed.inject(TranslateService);
+      translate.setFallbackLang('en');
+      translate.setTranslation('en', en);
+      translate.setTranslation('fr', { servers: { title: 'Serveurs' } });
+      serverServiceSpy.generateJoinOtp.mockReturnValue(of(mockOtp));
+      await render();
+      component.generateJoinOtp();
+      translate.use('fr');
+      await render();
+      expect(help()).toBe(en.servers.otpHelp);
+    });
+
+    it('the texts say: 10 minutes, ask an Admin, same for every bad code; no lock state, no promise', () => {
+      const enText = en.servers.otpHelp;
+      expect(enText).toContain('10 minutes');
+      expect(enText).toContain('ask an Admin for a new one');
+      expect(enText).toContain('Invalid or expired code');
+      expect(enText).toMatch(/wrong, expired or locked/);
+      const ukText = uk.servers.otpHelp;
+      expect(ukText).toContain('10 хвилин');
+      expect(ukText).toContain('Адміністратора');
+      expect(ukText).toContain('Invalid or expired code');
+      for (const text of [enText, ukText]) {
+        // no statement about how or when a lock ends, and no retry advice
+        expect(text).not.toMatch(/unlock|until|after|wait|again|retry|remain|розблок|доки|через|зачекай|ще раз|повтор/i);
+      }
     });
   });
 });
