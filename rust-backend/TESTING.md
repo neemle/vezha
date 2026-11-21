@@ -944,7 +944,10 @@ an agent that is really connected to the hub.
   **Who the peer is** is `ClientIpPolicy` of VEZHA-209 (`TRUSTED_PROXY_COUNT`, now also read by
   `MODE=enrollment`; the stack passes it only if `stack.yml` is edited, see DEPLOY.md). With N >= 1 it
   is the Nth entry from the right of `X-Forwarded-For` (gRPC metadata), never what the client wrote to
-  the left. With 0 it is the TCP peer, but behind a proxy that is the PROXY and every caller shares it:
+  the left; when that entry cannot be found (no header, fewer entries than N, not an address: a count
+  above the real number of hops, or a call that never passed the proxy) there is no key and no
+  per-peer limit for that request (rate limited warning), never the proxy's address as a key (QA of
+  VEZHA-230). With 0 it is the TCP peer, but behind a proxy that is the PROXY and every caller shares it:
   a shared bucket would let ONE attacker use up the allowance of everybody, which is worse than no
   limit. So with `TRUSTED_PROXY_COUNT` unset a request that carries `X-Forwarded-For` (a proxy is
   evidently in front) is not limited per peer at all and nothing is tracked for it (rate limited

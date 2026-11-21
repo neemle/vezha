@@ -1,8 +1,9 @@
 //! A live run of the real `MODE=enrollment` binary against a throwaway Postgres (VEZHA-230 QA).
 //!
-//! Not part of any tier: it needs `VEZHA_QA_BINARY` (the built `vezha-backend` of the build to
-//! look at) and `VEZHA_QA_MODE` (`old` = the tip before the ticket, `new` = this ticket), and is
-//! `#[ignore]`d. It prints a timeline (run it with `--nocapture`). A short cooldown (8 s) and a
+//! It needs `VEZHA_QA_BINARY` (the built `vezha-backend` of the build to look at) and
+//! `VEZHA_QA_MODE` (`old` = the tip before the ticket, `new` = this ticket); without
+//! `VEZHA_QA_BINARY` it does nothing, so the DB tier (which runs every `#[ignore]`d test) passes
+//! it by. It prints a timeline (run it with `--nocapture`). A short cooldown (8 s) and a
 //! per-peer limit of 3 are set through the environment of the binary, which sits "behind one
 //! proxy" (`TRUSTED_PROXY_COUNT=1`; the client writes `X-Forwarded-For` as Traefik would).
 
@@ -32,7 +33,11 @@ async fn wait_listening(addr: std::net::SocketAddr) {
 #[tokio::test]
 #[ignore = "a live run: needs VEZHA_QA_BINARY, VEZHA_QA_MODE and VEZHA_TEST_DATABASE_URL"]
 async fn qa_live_run_of_the_real_enrollment_binary() {
-    let binary = std::env::var("VEZHA_QA_BINARY").expect("VEZHA_QA_BINARY");
+    // In the DB tier (every ignored test runs there) there is no binary to look at: a no-op.
+    let Ok(binary) = std::env::var("VEZHA_QA_BINARY") else {
+        eprintln!("qa_live_run: VEZHA_QA_BINARY is not set, nothing to run");
+        return;
+    };
     let new = match std::env::var("VEZHA_QA_MODE").as_deref() {
         Ok("new") => true,
         Ok("old") => false,
