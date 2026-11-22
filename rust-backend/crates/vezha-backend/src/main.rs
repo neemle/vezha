@@ -6363,6 +6363,8 @@ async fn delete_cluster(
             .execute("DELETE FROM clusters WHERE id = $1", &[&cluster_id])
             .await
             .map_err(|err| db_error("failed to delete cluster", err))?;
+        // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
         let mut store = state.store.write().await;
         store.clusters.remove(&cluster_id);
@@ -7695,7 +7697,7 @@ async fn create_alert_rule(
             .await
             .map_err(|err| db_error("failed to create alert rule", err))?;
         // the evaluator of this node sees the new rule at once (VEZHA-114)
-        alert_eval::invalidate_cached_rules(rule.cluster_id);
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule.cluster_id).await;
 
         let mut store = state.store.write().await;
         store.alert_rules.insert(rule.id, rule.clone());
@@ -7890,7 +7892,11 @@ async fn update_alert_rule(
                 .map_err(|err| db_error("failed to update alert rule", err))?;
             // an edit, a disable or an enable is seen by the evaluator of this node at once
             // (VEZHA-114); the cluster is the one the STORED rule belongs to
-            alert_eval::invalidate_cached_rules(existing_rule.cluster_id);
+            alert_eval::announce_rules_changed(
+                state.nats_client.as_ref(),
+                existing_rule.cluster_id,
+            )
+            .await;
         }
 
         let updated_row = client
@@ -8003,7 +8009,7 @@ async fn delete_alert_rule(
             .await
             .map_err(|err| db_error("failed to delete alert rule", err))?;
         // the evaluator of this node stops using the rule at once (VEZHA-114)
-        alert_eval::invalidate_cached_rules(rule_cluster_id);
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule_cluster_id).await;
 
         let mut store = state.store.write().await;
         store.alert_rules.remove(&rule_id);
@@ -13530,7 +13536,7 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to create group", e))?;
-    alert_eval::invalidate_cached_rules(cluster_id);
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
     let row = client
         .query_one(
@@ -13614,7 +13620,11 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
-    alert_eval::invalidate_cached_rules(row.get::<_, Uuid>("cluster_id"));
+    alert_eval::announce_rules_changed(
+        state.nats_client.as_ref(),
+        row.get::<_, Uuid>("cluster_id"),
+    )
+    .await;
     // the answer nests the group's rules exactly as GET does (VEZHA-118), for a caller GET lets read them
     let rules = if may_read_rules {
         load_alert_rule_group_rules(client, group_id).await?
@@ -13672,12 +13682,12 @@ async fn delete_alert_rule_group(
         )
         .await;
     // the detached rules changed even when the delete below fails (VEZHA-114)
-    alert_eval::invalidate_cached_rules(group_cluster_id);
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster_id).await;
     detached.map_err(|e| db_error("failed to detach rules from group", e))?;
     let deleted = client
         .execute("DELETE FROM alert_rule_groups WHERE id = $1", &[&group_id])
         .await;
-    alert_eval::invalidate_cached_rules(group_cluster_id);
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster_id).await;
     deleted.map_err(|e| db_error("failed to delete group", e))?;
     Ok(StatusCode::NO_CONTENT)
 }

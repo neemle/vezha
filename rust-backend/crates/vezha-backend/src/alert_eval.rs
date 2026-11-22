@@ -389,6 +389,10 @@ pub async fn run(
 ) {
     info!("AlertEvaluator worker starting");
 
+    // Another process (the API) announces its rule/group writes on NATS: drop that cluster's
+    // cached rules at once (VEZHA-114). Ends with this function.
+    let _rule_changes = watch_rule_changes(nats.clone(), rule_cache::invalidate_cluster);
+
     // Retention is handled by TimescaleDB's native chunk-drop policy
     // configured in METRICS_SCHEMA_SQL (`add_retention_policy`). A
     // previous row-by-row DELETE here failed every hour with
@@ -680,6 +684,77 @@ async fn load_rules_cached_in(
 /// groups call it after the write; other nodes keep their entry until the TTL.
 pub(crate) fn invalidate_cached_rules(cluster_id: Uuid) {
     rule_cache::invalidate_cluster(cluster_id);
+}
+
+/// The NATS subject on which a node that wrote an alert rule or group announces it (VEZHA-114).
+/// The payload is the cluster id as text. The evaluator subscribes and drops the cached rules of
+/// that cluster, so an evaluator that runs as its own process (`MODE=alert-evaluator`) sees the
+/// write at once too. Best effort: without NATS nothing is published, and the TTL stays the bound.
+pub(crate) const RULES_CHANGED_SUBJECT: &str = "vezha.alert_rules.changed";
+
+/// What the write handlers call after the write: drops the cache entry of this process
+/// ([`invalidate_cached_rules`]) and tells the other processes through NATS. A failed publish is
+/// logged and never fails the write (the TTL covers it); `None` (in-memory runs, no `NATS_URL`)
+/// is a no-op beyond the local invalidation.
+pub(crate) async fn announce_rules_changed(nats: Option<&async_nats::Client>, cluster_id: Uuid) {
+    invalidate_cached_rules(cluster_id);
+    if let Some(nats) = nats {
+        // bounded: publish waits for room in the client's queue while NATS is down, and a
+        // handler must not hang on that (the TTL covers a lost announcement)
+        let publish = nats.publish(RULES_CHANGED_SUBJECT, cluster_id.to_string().into());
+        match tokio::time::timeout(std::time::Duration::from_secs(2), publish).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(%e, "alert_eval: could not announce the rule change over NATS"),
+            Err(_) => warn!("alert_eval: announcing the rule change over NATS timed out"),
+        }
+    }
+}
+
+/// Aborts its task when dropped, so the watcher ends with the evaluator.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `on_change` with the cluster id of every [`RULES_CHANGED_SUBJECT`] message (a payload that
+/// is not a cluster id is ignored). async-nats resubscribes on reconnect; a stream that ends is
+/// subscribed again, and when every attempt fails the watcher ends (the TTL is the bound).
+fn watch_rule_changes(
+    nats: async_nats::Client,
+    on_change: impl Fn(Uuid) + Send + 'static,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let mut subscribed = None;
+            for backoff_secs in [1_u64, 2, 5, 10, 30] {
+                match nats.subscribe(RULES_CHANGED_SUBJECT).await {
+                    Ok(s) => {
+                        subscribed = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(%e, backoff_secs, "alert_eval: rule-change subscribe failed, retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    }
+                }
+            }
+            let Some(mut sub) = subscribed else {
+                warn!("alert_eval: rule-change subscribe exhausted retries, the TTL is the bound");
+                return;
+            };
+            while let Some(msg) = sub.next().await {
+                if let Some(cluster) = std::str::from_utf8(&msg.payload)
+                    .ok()
+                    .and_then(|text| Uuid::parse_str(text.trim()).ok())
+                {
+                    on_change(cluster);
+                }
+            }
+        }
+    }))
 }
 
 async fn load_rules(

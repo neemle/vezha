@@ -3614,3 +3614,5 @@ mod qa133_lifecycle;
 mod dev115;
 // VEZHA-114: the rule cache (bounded per-cluster map, invalidation by the writers)
 mod dev114;
+// VEZHA-114 QA: the cross-process invalidation (NATS announcement, evaluator-side watcher)
+mod qa114;

@@ -137,6 +137,33 @@ async fn an_entry_stamped_in_the_future_is_not_served() {
 }
 
 #[tokio::test]
+async fn after_the_clock_stepped_back_the_cluster_is_cached_again_by_the_next_load() {
+    // VEZHA-114 QA: the entry stamped in the future is not served, and it must not block the
+    // install of the load that replaces it (before: every read reloaded until the clock caught up)
+    let cache = RuleCache::new();
+    let p = Probe::new();
+    let a = Uuid::new_v4();
+    p.set_rules(a, &["cpu.total"]);
+    p.at(100_000);
+    p.get(&cache, a).await;
+    p.at(10_000);
+    p.get(&cache, a).await;
+    assert_eq!(p.loads(), 2, "the future-stamped entry is not served");
+    p.at(10_500);
+    p.get(&cache, a).await;
+    p.at(39_999);
+    p.get(&cache, a).await;
+    assert_eq!(
+        p.loads(),
+        2,
+        "the reload was installed: served from the cache again"
+    );
+    p.at(40_000);
+    p.get(&cache, a).await;
+    assert_eq!(p.loads(), 3, "and it expires 30 s after its own fetch");
+}
+
+#[tokio::test]
 async fn invalidating_a_cluster_reloads_it_at_once_and_leaves_the_others_cached() {
     let cache = RuleCache::new();
     let p = Probe::new();

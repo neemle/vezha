@@ -10,7 +10,9 @@
 //! * a bound: at most [`RULE_CACHE_MAX_CLUSTERS`] clusters (256). When a cluster that is not in the
 //!   map arrives at the bound, the entries past their TTL go first; if the map is still full,
 //!   the entry with the OLDEST fetch time goes (ties: the smaller cluster id, so the choice is
-//!   deterministic). Memory is therefore bounded by 256 rule lists;
+//!   deterministic). Memory is therefore bounded by 256 rule lists; the size of one list is not
+//!   bounded here (it is every rule of the cluster, as `load_rules` returns them, and it is cloned
+//!   on each hit), so a cluster with very many rules costs that many rules once per cached cluster;
 //! * the TTL ([`RULE_CACHE_TTL_MS`], 30 s, unchanged) as the upper bound of staleness;
 //! * [`invalidate`](RuleCache::invalidate): the write handlers of alert rules and groups drop the
 //!   entry of THEIR cluster at once (through [`invalidate_cluster`]).
@@ -151,10 +153,13 @@ impl RuleCache {
         if !valid {
             return false;
         }
+        // an entry that is not fresh any more (including one stamped in the future after the clock
+        // stepped back) never blocks an install: it could not be served, and refusing here would
+        // leave the cluster uncached until the clock caught up (VEZHA-114 QA)
         if inner
             .entries
             .get(&cluster)
-            .is_some_and(|held| held.fetched_at > started)
+            .is_some_and(|held| held.fetched_at > started && is_fresh(held, now))
         {
             return false;
         }

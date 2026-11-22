@@ -4744,17 +4744,43 @@ the database.
   another cluster does not touch it. (A first version used one counter for all clusters; under
   parallel tests the writes of other clusters kept starving the install of a load.)
 
-**Multi-node limitation (OWNER NOTE).** The invalidation reaches the cache of THIS process only.
-(1) Another node keeps serving a cluster's entry for up to 30 s after a write; the TTL is the
-bound there. (2) In the shipped topology (`stack/stack.yml`) the evaluator is its OWN service
-(`MODE=alert-evaluator`) and the API is `MODE=business-api`: the handlers of the API process
-invalidate the cache of the API process, which holds no entry, so in that topology the
-evaluator still sees an edit after up to 30 s. The hook takes effect at once only where the
-evaluator and the handlers share a process (a combined deployment, the tests). Closing (2) needs a
-signal between the processes (a NATS subject the evaluator subscribes to, or a revision column
-read cheaply per message): a design decision and, for a column, a migration; not done here.
-Not hooked either: rows removed by a cascade (a deleted cluster or user) and SQL run outside the
-API; the TTL covers them.
+**Across processes (QA, VEZHA-114).** The local invalidation reaches the cache of THIS process
+only, and in the shipped topology (`stack/stack.yml`) the evaluator is its OWN service
+(`MODE=alert-evaluator`) while the API is `MODE=business-api`: the API's cache holds no entry, so
+the dev version left the evaluator seeing an edit after up to 30 s. QA closed that gap with the
+infrastructure already in the tree (no new dependency, no migration, no `stack/` change):
+
+* the handlers call `alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster)`
+  instead of the bare `invalidate_cached_rules`: it invalidates this process (the primary path,
+  unchanged) and then publishes the cluster id as text on the NATS subject
+  `vezha.alert_rules.changed` (`RULES_CHANGED_SUBJECT`, the style of `vezha.incident.started`).
+  The publish is best effort (bounded to 2 s): a failure or timeout is logged without the payload and never fails the write;
+  with no NATS client (in-memory runs, no `NATS_URL`) nothing is published and the local
+  invalidation is all there is;
+* `alert_eval::run` starts a watcher (`watch_rule_changes`) that subscribes to the subject (the
+  retry/backoff of the telemetry subscription; it subscribes again when the stream ends; async-nats
+  replays the subscription on reconnect) and drops the announced cluster's entry from the cache of
+  the evaluator process. A payload that is not a cluster id is ignored; the watcher is aborted
+  when `run` ends; the invalidation voids the loads of that cluster in flight, as a local one does;
+* env: `business-api` and `alert-evaluator` both already get `NATS_URL` in `stack/stack.yml`;
+  nothing is needed beyond it (the owner decides about `stack/`: no change is required);
+* the announcement is published AFTER the write has committed (autocommit statements, no
+  transaction in these handlers), so a reload that follows the message reads the new rows.
+  Core NATS is at-most-once: a message lost while the evaluator is disconnected leaves the old
+  entry for up to the 30 s TTL, which stays the upper bound. The cluster delete handler announces
+  too (its rules and groups go by `ON DELETE CASCADE`).
+
+Not hooked: SQL run outside the API (a user removed by SQL, whose rules cascade); the TTL covers
+it. A second API node that does not run the evaluator holds no entry; one that does is told by
+the same message.
+
+QA also fixed a defect of the dev version: an entry stamped in the future (the clock stepped back)
+was not served, but it also blocked the install of the load that replaced it (the install refused
+any held entry that had been fetched "later"), so the cluster stayed uncached until the clock
+caught up. A held entry that is not fresh never blocks an install now
+(`after_the_clock_stepped_back_the_cluster_is_cached_again_by_the_next_load`). The cache does not
+bound the size of ONE rule list (256 clusters x every rule of the cluster); no route caps the
+number of rules of a cluster, so that product is bounded by the data, not by the cache.
 
 Tests: `alert_eval::rule_cache::tests` (no database, in every `cargo test`: injected clock and a
 counting loader; alternation costs one load per cluster; the TTL edge 29.999 s / 30 s; the bound and
@@ -4765,7 +4791,10 @@ the real routes for create / edit / disable / enable / delete of a rule and crea
 delete of a group each seen at once through the cache of the process, invalidation of one
 cluster leaving the other, and the evaluator opening an incident with an edited threshold at
 once after the hook and not before), `alert_eval::tests::rules_are_cached_per_cluster_and_a_write_that_was_not_announced_waits_for_the_ttl`
-(the old single-slot pin, rewritten).
+(the old single-slot pin, rewritten), and `alert_eval::tests::qa114` (no database: the
+announcement publishes the cluster id once on the subject; without NATS it is the local
+invalidation only; a watcher on a second client of the NATS stub drops exactly the announced
+cluster and ignores a payload that is not an id; dropping the watcher ends its task).
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
