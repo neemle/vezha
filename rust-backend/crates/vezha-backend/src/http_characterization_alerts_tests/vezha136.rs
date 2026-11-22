@@ -23,6 +23,13 @@ use super::{
 async fn the_telegram_link_response_expires_in_fifteen_minutes() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // The route computes `expiresAt` as its own `now + 15 minutes` (full precision) after the
+    // request arrived and before the answer left, so the answer's value lies between
+    // `before + 15 min` and `after + 15 min`, `before` and `after` read around the call by the
+    // same clock. That window is exact and does not depend on how long the call takes (a bound
+    // of "within 10 s of now" would trip when the machine stalls over 10 s); it lies inside the
+    // ticket's [now + 14m50s, now + 15m].
+    let before = crate::datetime::now();
     let link = call(
         &built,
         Some(Who::Viewer),
@@ -37,12 +44,12 @@ async fn the_telegram_link_response_expires_in_fifteen_minutes() {
     let expires_at = body["expiresAt"].as_str().expect("an expiresAt");
     let expires = crate::datetime::parse_rfc3339(expires_at)
         .unwrap_or_else(|| panic!("expiresAt is RFC 3339: {expires_at}"));
-    // [now + 14m50s, now + 15m], with `now` read after the answer arrived (a call that takes
-    // more than ten seconds fails the lower bound, as the database check of the poller test)
-    let remaining_ms = crate::datetime::millis_between(expires, after);
+    let since_before_ms = crate::datetime::millis_between(expires, before);
+    let since_after_ms = crate::datetime::millis_between(expires, after);
     assert!(
-        (890_000..=900_000).contains(&remaining_ms),
-        "expiresAt {expires_at} is {remaining_ms} ms after the answer, wanted 890000..=900000"
+        since_before_ms >= 900_000 && since_after_ms <= 900_000,
+        "expiresAt {expires_at} is {since_before_ms} ms after the call started and \
+         {since_after_ms} ms after it ended: wanted at least 900000 and at most 900000"
     );
 }
 

@@ -138,6 +138,63 @@ mod tests {
         );
     }
 
+    /// VEZHA-136 QA: the five stubs share this module's abort-on-drop, so a stub that is dropped
+    /// frees its port for good (a stub that forgot to hold its `StubTask` would keep serving).
+    #[tokio::test]
+    async fn every_stub_stops_listening_when_it_is_dropped() {
+        use crate::mail_stub::SmtpStub;
+        use crate::nats_stub::NatsStub;
+        use crate::oidc_stub::OidcStub;
+        use crate::redis_stub::RedisStub;
+        use crate::telegram_stub::{TelegramStub, base_for};
+
+        fn port_of(url: &str) -> u16 {
+            url.trim_end_matches('/')
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.split('/').next())
+                .and_then(|p| p.parse().ok())
+                .unwrap_or_else(|| panic!("no port in {url}"))
+        }
+        async fn listens(port: u16) -> bool {
+            TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+        }
+
+        let smtp = SmtpStub::start().await;
+        let nats = NatsStub::start().await;
+        let redis = RedisStub::start().await;
+        let telegram = TelegramStub::start().await;
+        let oidc = OidcStub::start().await;
+        let ports = [
+            ("SMTP", smtp.port()),
+            ("NATS", port_of(&nats.url())),
+            ("Redis", port_of(&redis.url())),
+            ("Telegram", port_of(&base_for(&telegram.token))),
+            (
+                "OIDC",
+                port_of(oidc.issuer().split("/realms/").next().unwrap()),
+            ),
+        ];
+        for (name, port) in ports {
+            assert!(
+                listens(port).await,
+                "the {name} stub listens while it lives"
+            );
+        }
+        drop((smtp, nats, redis, telegram, oidc));
+        for (name, port) in ports {
+            let mut refused = false;
+            for _ in 0..200 {
+                if !listens(port).await {
+                    refused = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(refused, "the {name} stub must stop listening once dropped");
+        }
+    }
+
     #[tokio::test]
     async fn a_dropping_http_listener_closes_new_connections_at_once() {
         let (listener, addr) = bind_loopback("test").await;
