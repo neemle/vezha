@@ -1053,12 +1053,20 @@ impl FakeAgent {
             .send(hello_message(hello))
             .await
             .expect("queue the hello");
-        within("the gRPC client to be ready", STEP, grpc_client.ready())
-            .await
-            .expect("the gRPC client is ready");
+        // Not a fixed 10 s: opening the stream and reading the welcome is database and network work
+        // that scales with the load of the host (VEZHA-142 TL: `service_control_leaves_one_metadata_only_audit_row_each`
+        // timed out once at 10 s inside a 358 s suite run although the server was healthy), so
+        // these are hang detectors (`LOADED_STEP`), not speed assertions.
+        within(
+            "the gRPC client to be ready",
+            LOADED_STEP,
+            grpc_client.ready(),
+        )
+        .await
+        .expect("the gRPC client is ready");
         let response = within(
             "the agent stream to open",
-            STEP,
+            LOADED_STEP,
             grpc_client.streaming(
                 tonic::Request::new(ReceiverStream::new(outbound)),
                 axum::http::uri::PathAndQuery::from_static("/vezha.v1.AgentControl/AgentStream"),
@@ -1068,7 +1076,7 @@ impl FakeAgent {
         .await
         .expect("open the agent stream");
         let mut inbound = response.into_inner();
-        let first = within("the welcome", STEP, inbound.message())
+        let first = within("the welcome", LOADED_STEP, inbound.message())
             .await
             .expect("read the welcome")
             .expect("the stream ended before the welcome");
@@ -1463,11 +1471,15 @@ pub(crate) async fn connect_with_telemetry(
     let ingress = Ingress::start(state).await;
     let agent = FakeAgent::connect(&ingress, server_id, script).await;
     agent.send_telemetry(sample_telemetry(server_id)).await;
-    within("the hub to hold the first telemetry sample", STEP, async {
-        while state.agent_hub.latest_telemetry(server_id).await.is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    within(
+        "the hub to hold the first telemetry sample",
+        LOADED_STEP,
+        async {
+            while state.agent_hub.latest_telemetry(server_id).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
     .await;
     (ingress, agent)
 }
@@ -1697,7 +1709,7 @@ mod tests {
             .await
             .unwrap();
         let mut inbound = response.into_inner();
-        let first = within("the welcome", STEP, inbound.message())
+        let first = within("the welcome", LOADED_STEP, inbound.message())
             .await
             .unwrap()
             .unwrap();
