@@ -3594,6 +3594,30 @@ other subjects and an unknown type survive, the refused calls write nothing) and
 statement and on a cascade table in turn: the 500 and every table byte for byte as before; without the
 triggers the calls work).
 
+QA of VEZHA-68 (`a_delete_that_meets_a_running_delete_of_the_same_row_waits_and_then_deletes_nothing`,
+`two_deletes_of_one_server_or_one_cluster_at_once_never_end_in_a_500`): a server or a cluster that is gone
+between the guard and the statement (or taken by a delete that is still running) makes the statement delete 0 rows
+and no error (the second statement waits for the row lock of the first, then finds nothing), so the handler answers
+the 204 it always answered; two deletes at once end as one 204 and one 204 or 404, never a 500. Known and left alone
+(as before VEZHA-68): `incidents.server_id` has no foreign key, so an incident row inserted for the server by another
+task after the statement's snapshot stays behind (the old handler's separate statements had the same window).
+
+OWNER NOTE (VEZHA-68, check production before the next release): the legacy tables `enrollment_otps` and
+`server_certificates` do not exist in this repository's schema script (`BUSINESS_SCHEMA_SQL`), the agent or the
+`stack/` files, but the retired .NET codebase (`src/Vezha.Infrastructure/Data/Migrations/20240101000000_InitialCreate.cs`,
+removed by commit 51b9617a, and the Rust schema script of the same time used `CREATE TABLE IF NOT EXISTS` and
+`ADD COLUMN IF NOT EXISTS`) created them, which is why the old handler deleted from them with the errors ignored. A
+database that was created by those migrations and never rebuilt would still hold them. `server_certificates.server_id`
+has `ON DELETE CASCADE`, so it is harmless. `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON
+DELETE action) and `enrollment_otps.cluster_id` cascades: on such a database a server that still has an
+`enrollment_otps` row whose `server_id` is set would now FAIL its delete (a 500, nothing deleted; the old handler
+removed the row first). The Rust code never wrote to either table (its only use was that delete), so a database built
+only by the Rust code is not affected. Probe on production (read only): `SELECT to_regclass('public.enrollment_otps'),
+to_regclass('public.server_certificates');` and, if the first is not NULL, `SELECT count(*) FROM enrollment_otps
+WHERE server_id IS NOT NULL;`. Both NULL, or a count of 0: nothing to do. Otherwise remove the rows (or drop the
+legacy tables) in a migration before deploying the VEZHA-68 build, or add a guarded `dead_legacy` step to
+`DELETE_SERVER_SQL` chosen by the same `to_regclass` probe.
+
 ### Join redeem: one statement spends the code and makes the server (VEZHA-166)
 
 `JoinWithOtp` used to check the code, insert the server, delete the code and issue the trial licence as

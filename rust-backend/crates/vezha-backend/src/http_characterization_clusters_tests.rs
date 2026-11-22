@@ -4379,3 +4379,143 @@ async fn a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted() {
         "0"
     );
 }
+
+// ---- QA of VEZHA-68: a delete that meets another delete of the same row ----
+
+/// Two deletes of the same row (a delete the guards let through after the row was already taken
+/// by another, which is what a lost race looks like to the statement): the second WAITS for the
+/// row lock of the first and, once the first commits, deletes nothing (0 rows, no error), so the
+/// handler answers the 204 it always answered. The statements are the production constants run on
+/// two probe connections, the first one inside an open transaction so that the overlap is certain.
+/// A statement for an id nobody has is the same 0 rows and writes nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_delete_that_meets_a_running_delete_of_the_same_row_waits_and_then_deletes_nothing() {
+    use std::sync::Arc;
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let first = probe_client(&built, "vezha68-qa-first").await;
+    let second = Arc::new(probe_client(&built, "vezha68-qa-second").await);
+    plant_unrelated_otps(&first, &built).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (web, cluster_c) = (fixture.id("server_id"), fixture.id("empty_cluster_id"));
+
+    // an id nobody has: 0 rows, no error, nothing written (the server that is gone between the
+    // guard and the statement)
+    let nobody = uuid::Uuid::parse_str("00000000-0000-4000-8000-00000000dead").unwrap();
+    let before = whole_database(&first).await;
+    assert_eq!(
+        first
+            .execute(crate::DELETE_SERVER_SQL, &[&nobody])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        first
+            .execute(crate::DELETE_CLUSTER_SQL, &[&nobody])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        whole_database(&first).await,
+        before,
+        "an unknown id writes nothing"
+    );
+
+    let codes: i64 = scalar(&built, "SELECT count(*)::text FROM otps")
+        .await
+        .parse()
+        .unwrap();
+    // the incidents that are neither the server's nor the cluster's own survive both deletes
+    let surviving_incidents = scalar(
+        &built,
+        "SELECT count(*)::text FROM incidents WHERE server_id IS DISTINCT FROM '{server_id}' AND cluster_id <> '{empty_cluster_id}'",
+    )
+    .await;
+    for (sql, row, what) in [
+        (crate::DELETE_SERVER_SQL, web, "server"),
+        (crate::DELETE_CLUSTER_SQL, cluster_c, "cluster"),
+    ] {
+        first.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(
+            first.execute(sql, &[&row]).await.unwrap(),
+            1,
+            "{what}: the first"
+        );
+        let waiting = {
+            let second = second.clone();
+            tokio::spawn(async move { second.execute(sql, &[&row]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(
+            !waiting.is_finished(),
+            "{what}: the second waits for the first"
+        );
+        first.batch_execute("COMMIT").await.unwrap();
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(20), waiting)
+            .await
+            .expect("the second finishes once the first committed")
+            .unwrap()
+            .expect("the second is not an error (no deadlock, no foreign-key failure)");
+        assert_eq!(rows, 0, "{what}: the second finds nothing to delete");
+    }
+    // the end state is that of ONE delete of each: both rows and their codes gone, nothing else
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT ((SELECT count(*) FROM servers WHERE id = '{server_id}') + (SELECT count(*) FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}') + (SELECT count(*) FROM incidents WHERE server_id = '{server_id}') + (SELECT count(*) FROM clusters WHERE id = '{empty_cluster_id}') + (SELECT count(*) FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}'))::text"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT ((SELECT count(*) FROM servers) || '/' || (SELECT count(*) FROM clusters) || '/' || (SELECT count(*) FROM incidents))"
+        )
+        .await,
+        format!("2/2/{surviving_incidents}"),
+        "the other servers, clusters and incidents"
+    );
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM otps").await,
+        (codes - 2).to_string(),
+        "exactly the two codes went"
+    );
+}
+
+/// The same through the real routes: two deletes of one server (and of one cluster) sent at once
+/// end as one 204 and one 204 or 404, never a 500, and the codes are gone.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_deletes_of_one_server_or_one_cluster_at_once_never_end_in_a_500() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-qa-parallel").await;
+    plant_unrelated_otps(&client, &built).await;
+    let cluster_c = "/api/clusters/{empty_cluster_id}";
+    for path in [SERVER, cluster_c] {
+        let (a, b) = tokio::join!(
+            call(&built, Some(Who::Owner), "DELETE", path, None),
+            call(&built, Some(Who::Owner), "DELETE", path, None)
+        );
+        let mut statuses = [a.status.as_u16(), b.status.as_u16()];
+        statuses.sort_unstable();
+        assert!(
+            statuses == [204, 204] || statuses == [204, 404],
+            "{path}: {statuses:?} ({} / {})",
+            a.text(),
+            b.text()
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE (otp_type = 'server_reconnect' AND subject_id = '{server_id}') OR (otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}')"
+        )
+        .await,
+        "0"
+    );
+}
