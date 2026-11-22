@@ -1701,12 +1701,16 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   `targetUserId` on a group refused instead, it is one more check in `update_alert_rule_group`
   and in create (a new code is then the owner's call).
 
-  **Owner notes.** (1) The web form cannot use this yet: `alert-rule-list.component.ts` sends
-  `groupId: this.formState.groupId || undefined` and `channelsJson: ... : undefined` on an edit,
-  so an emptied group or a deselected channel list is an ABSENT field and keeps the old value;
-  it must send `null` (the DTOs `UpdateAlertRuleDto` / `UpdateAlertRuleGroupDto` type the fields
-  `string | undefined`, not `| null`), and it never sends `targetUserId` on an edit. Frontend was
-  only read here. (2) A cleared `channelsJson` is "no selection", which the dispatch reads as
+  **Owner notes.** (1) The web form used to send `groupId: this.formState.groupId || undefined`
+  and `channelsJson: ... : undefined` on an edit, so an emptied group or a deselected channel list
+  was an ABSENT field and kept the old value. The QA of this ticket changed the edit (and only
+  the edit) in `alert-rule-list.component.ts` to send `null` for an emptied group and an emptied
+  channel selection (the DTO fields `UpdateAlertRuleDto.groupId` / `channelsJson` and
+  `UpdateAlertRuleGroupDto.channelsJson` are typed `string | null`; the create DTO and the
+  create call are unchanged); the form never sends `targetUserId` on an edit, and the group form
+  has no channel field. A side effect to know: a rule whose stored `channelsJson` the form cannot
+  read (not a JSON list) shows no selection, so saving it from the form now clears it (before, it
+  was kept). (2) A cleared `channelsJson` is "no selection", which the dispatch reads as
   EVERY verified channel of the recipient (`parse_channel_selection`: NULL, blank, `[]` and
   `null` are all `All`), not "no channel": there is still no way to say "notify nobody". (3)
   A `targetUserId` that is a member today is stored; a target who later leaves the cluster
@@ -1741,6 +1745,17 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   `alert_rule_reference_tests.rs` the loop that expected `{"groupId":null,"targetUserId":null}`
   to keep the references no longer lists it (that body clears now). Planted failure (the helper
   reading `null` as absent again): 8 of the 12 new tests fail, among them the plain ones.
+  QA added two database tests to the same file:
+  `database_put_wrong_types_and_repeated_keys_apply_nothing_and_required_nulls_keep`
+  (a field of another type or a repeated key is refused as a whole and applies nothing, for the
+  rule and the group; a `null` of `metricKey`, `comparator`, `cooldownSeconds`, `warnEnabled`,
+  `critEnabled` or `dimensionFilterJson` keeps the stored row byte for byte) and
+  `database_put_group_a_refused_caller_or_unknown_group_clears_nothing` (a Manager who neither
+  created the group nor owns the cluster gets 403 `0x0005001B`, an unknown group 404, and the
+  stored group is the same row). Frontend: four specs in
+  `alert-rule-list.component.spec.ts` (an emptied group and channel selection are sent as `null`
+  on an edit, a kept one is sent as the value, `targetUserId` is never sent on an edit, the
+  create DTO still leaves the empty ones out).
 
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3

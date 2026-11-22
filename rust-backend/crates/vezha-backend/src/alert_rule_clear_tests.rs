@@ -940,3 +940,106 @@ async fn in_memory_put_rule_absent_keeps_null_clears_channels_and_target() {
     );
     let _ = GROUP_REFUSAL;
 }
+
+// ---------------------------------------------------------------------------------------------
+// QA (VEZHA-119): bodies that are not a clear, a refused caller, the NOT NULL fields
+// ---------------------------------------------------------------------------------------------
+
+/// A body the reader cannot take (a field of another type, a repeated key) is refused as a whole
+/// and applies nothing, and a `null` in a field that has no empty state (`metricKey`,
+/// `comparator`, `cooldownSeconds`, `warnEnabled`) keeps the stored value as an absent field does.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_put_wrong_types_and_repeated_keys_apply_nothing_and_required_nulls_keep() {
+    let w = DbWorld::new().await;
+    let rule = w.full_rule().await;
+    let before = w.row_text(&rule).await;
+
+    for body in [
+        r#"{"groupId":5}"#,
+        r#"{"groupId":false,"channelsJson":null}"#,
+        r#"{"channelsJson":["a"]}"#,
+        r#"{"channelsJson":{"a":1},"groupId":null}"#,
+        r#"{"targetUserId":true,"groupId":null}"#,
+        r#"{"groupId":null,"groupId":"not-read"}"#,
+        r#"{"channelsJson":null,"channelsJson":null}"#,
+        r#"{"targetUserId":null,"targetUserId":null}"#,
+    ] {
+        let response = w.put_rule(&rule, body).await;
+        assert!(
+            response.status.is_client_error(),
+            "{body}: {} {}",
+            response.status,
+            response.text()
+        );
+        assert_eq!(
+            w.row_text(&rule).await,
+            before,
+            "{body}: a refused body applied nothing"
+        );
+    }
+
+    // a whole-body refusal is the same for the group
+    let group_before = w.group_row_text(&w.group_a).await;
+    for body in [
+        r#"{"channelsJson":5}"#,
+        r#"{"channelsJson":null,"channelsJson":null}"#,
+        r#"{"channelsJson":null,"name":5}"#,
+    ] {
+        let response = w.put_group(&w.group_a, body).await;
+        assert!(
+            response.status.is_client_error(),
+            "{body}: {} {}",
+            response.status,
+            response.text()
+        );
+        assert_eq!(w.group_row_text(&w.group_a).await, group_before, "{body}");
+    }
+
+    let nulls = w
+        .put_rule(
+            &rule,
+            r#"{"metricKey":null,"comparator":null,"cooldownSeconds":null,"warnEnabled":null,"critEnabled":null,"dimensionFilterJson":null}"#,
+        )
+        .await;
+    assert_ok(&nulls, "null of the required fields");
+    assert_eq!(
+        w.row_text(&rule).await,
+        before,
+        "a null there keeps the stored value"
+    );
+}
+
+/// A caller the gates refuse clears nothing: a Manager who is neither the creator of the group
+/// nor the owner of the cluster gets the group's 403 for a clearing body, an unknown group is a
+/// 404, and the stored group is the same row after both.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_put_group_a_refused_caller_or_unknown_group_clears_nothing() {
+    let w = DbWorld::new().await;
+    let before = w.group_row_text(&w.group_a).await;
+
+    let denied = call_raw(
+        &w.app,
+        &w.manager_token,
+        "PUT",
+        &w.group_path(&w.group_a),
+        r#"{"channelsJson":null,"name":"taken over"}"#,
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert_eq!(w.group_row_text(&w.group_a).await, before);
+
+    let unknown = w
+        .put_group(&Uuid::new_v4().to_string(), r#"{"channelsJson":null}"#)
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
+    assert_eq!(w.group_row_text(&w.group_a).await, before);
+
+    // the owner's own clear still works afterwards
+    assert_ok(
+        &w.put_group(&w.group_a, r#"{"channelsJson":null}"#).await,
+        "the owner clears",
+    );
+    assert_eq!(w.stored_group_channels(&w.group_a).await, None);
+}
