@@ -5604,6 +5604,20 @@ the code stays `0x0008003A` (nothing new was allocated). The `PINNED_QUESTIONABL
 recorded the panic, so nothing was re-recorded. Planted failure: the `as u32` cast restored in place of the
 range check is caught by the new test (and by VEZHA-130's own).
 
+QA of VEZHA-79 probed the other input of the end-date arithmetic, the start date, and found one defect
+the duration range does not cover: a `startDate` earlier than the first date Postgres can store (24
+November 4714 BC; the facade accepts years down to -262143) passed the checks and the `INSERT` failed
+with SQLSTATE 22008, a **500** `0x00FF0002` "failed to create license". It is now the 400
+`0x0008002C` "invalid start_date" of any other start date that is not valid (`license_insert_error`
+maps 22008; nothing is written). The test `every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500`
+covers the start date forms (absent, `null`, the far past, 4714 BC and the day before it, the first and
+last supported years, text that is not a date, a non-string), every level (`Total`, `Level360`,
+`Level720`, `Free`) with 0 and 1200 months, the last supported start (`+262142-12-31`: 0 months fits,
+1 month is `0x0008003B`), and the default start (read back from the answer, so no clock dependence); it
+also pins that the extractor's 422 comes before authentication. The sibling route
+`POST /api/platform-admin/servers/{server_id}/issue-license` (VEZHA-85) parses its dates with the same reader and inserts them the
+same way; it was not probed here (owner note).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

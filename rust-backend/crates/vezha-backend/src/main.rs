@@ -15742,6 +15742,13 @@ fn license_insert_error(err: tokio_postgres::Error) -> ApiError {
     if is_foreign_key_violation(&err) && violated_constraint(&err) == Some(LICENSES_CUSTOMER_FK) {
         return ApiError::bad_request(0x00080092, "customer for license was not found");
     }
+    // a start date before the first date Postgres can store (4713 BC; the supported range of the
+    // dates is wider): the 400 of any other start date that is not valid, one fixed text, not a
+    // 500 (VEZHA-79 QA). The end date is never earlier than the start date, so it cannot be the
+    // cause.
+    if err.code() == Some(&SqlState::DATETIME_FIELD_OVERFLOW) {
+        return ApiError::bad_request(0x0008002C, "invalid start_date");
+    }
     db_error("failed to create license", err)
 }
 
