@@ -1,4 +1,5 @@
 pub mod client;
+pub mod reconnect;
 pub mod stream;
 
 pub mod proto {

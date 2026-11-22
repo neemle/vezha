@@ -2624,9 +2624,10 @@ terminal through the paths of B and C and asserted the rows landed in A) is repl
 `tunnel_*_follows_the_cluster_of_the_server...` tests: the audit half of its claim is kept on the
 right path. Counts in this file are NOT updated here (owner task at the gate).
 
-Owner notes (further family members, NOT changed here): the alert rule, alert group, incident,
-process-favourite and agent-facing routes under `/api/clusters/{cluster_id}/...` still ignore the
-path cluster (about 35 handlers; VEZHA-121, a separate ticket). The platform-admin routes
+Owner notes (further family members, NOT changed here; the alert rule, alert group, incident and
+process-favourite routes were fixed by VEZHA-121, see the section after this one): the
+agent-facing routes under `/api/clusters/{cluster_id}/...` still ignore the
+path cluster (VEZHA-121 was a separate ticket). The platform-admin routes
 (`/api/platform-admin/servers/{server_id}/...`) and `/api/prometheus/server/{server_id}` have no
 cluster in the path and are not part of the family. `GET /api/clusters/{cluster_id}/servers` and
 `.../servers/generate-otp` use the path cluster as the subject already.
@@ -2672,6 +2673,103 @@ directly by `role_refusal_log_tests`). (4) Servers never change cluster in produ
 tests move one with SQL), so the lookup and the later role lookup cannot disagree. (5) The path
 cluster is parsed and then compared, so the other spellings `Uuid::parse_str` accepts (upper case,
 no hyphens, braces, `urn:uuid:`) name the owner too.
+
+### Alert, incident, favourite and rule-group routes and the cluster of the path (VEZHA-121)
+
+Found by the snapshots of VEZHA-47; STEP 0 of this ticket proved it on the tip (`0e3b9b3`) with real-route
+database cases (member of A only, then member of both, object in B, through the path of A): every id-addressed
+route below looked the object up by its own id and ignored `{cluster_id}`. Evidence (the three new database
+tests failed on the tip with 121, 113 and 10 wrong rows; the matrix is 10 routes x 6 callers):
+a member of both clusters read the incident, its events and its metrics, read, renamed and deleted the group,
+changed and deleted the rule and deleted the favourite of B through the path of A (200 / 204, and the
+objects changed); a platform admin did the same; a member of A only was answered 403 for B's incident,
+rule, group or favourite (and an unknown id 404), which tells whether the object exists (an oracle); the
+creator of a rule, group or favourite who has no access to the cluster could still change and delete
+it (the second defect of the ticket, proven with the Viewer of A as the creator of B's objects). Only
+`POST .../incidents/{id}/acknowledge` was already bound (the id is looked up with `AND cluster_id = $2`):
+it gets regression cases only (no wrong row on the tip), and `members/{user_id}` and
+`invitations/{invitation_id}` already carry the cluster in their SQL.
+
+**What changed.** ONE helper, `require_object_in_path_cluster(path_cluster, object_cluster, unknown)`, the
+comparison of VEZHA-145 generalised (`path_cluster_owns`; `path_cluster_owns_server` is now a one-line call
+of it, so there is one comparison): an object whose cluster is not the path's answers with `unknown()`, the
+route's OWN not-found answer, so the status, code and text are those of an unknown id, for every caller
+and before membership is looked at. It runs right after the object is loaded on `PUT` and `DELETE`
+alert-rules (database and in-memory store), `GET` incident, events and metrics (database; `GET` incident and
+events also in memory), `GET`, `PUT` and `DELETE` alert-rule-groups and `DELETE` process-favorites. A path id
+that is no UUID is refused the same way (it used to be ignored). For the write routes that gate on the
+creator (rule, group, favourite) the gate now also needs the caller to have access to the object's
+cluster (`require_cluster_access_db` for the rules, `has_cluster_access_db` where the cluster owner is
+already loaded: groups, favourites), with the route's own existing 403 (`0x00050006`, `0x0005000A`,
+`0x00050008`, `0x0005000C`, `0x0005001B`, `0x0005001E`, `0x000F0009`); the platform admin and the cluster owner
+pass as before. No error code is new, none changed meaning. No migration, no swagger change (no documented
+response changed: `swagger_spec` unchanged and passing).
+
+**Decisions (owner notes).** (1) The platform admin has no override through a wrong path: a path that is
+not the object's cluster answers 404 for an admin too ("every role"); an admin acts on the object through its
+own cluster's path, as everywhere else. (2) The creator who left the cluster: `PUT` of a group by such a
+creator used to be allowed and answered `rules: []` (VEZHA-118 QA, which left "should that PUT be allowed
+at all" to the owner); it is now refused 403 `0x0005001B` before anything is written, like the other four
+routes, and the VEZHA-118 `rules: []` guard (`may_read_rules`) is gone because nobody reaches the write
+without access. Reverting the choice is the removal of the five access checks (three `has_cluster_access_db`
+lines and `require_cluster_access_db`), nothing else. (3) A caller with no access to the PATH cluster who asks
+for an object that IS in it is still told the route's own 403 (as before); the 404 is only for an object of
+another cluster, which is the only thing that cannot be an oracle by construction. (4) The body
+`clusterId` of the create routes is still ignored (`create_alert_rule_ignores_the_cluster_id_of_the_body`,
+unchanged): the create routes take the cluster from the path and were not part of this ticket.
+(5) `GET .../incidents/{id}/metrics` has no in-memory path (500 `0x00040011` without a database), as before.
+
+**Pins (snapshots of the alerts suite; every diff line reviewed; exactly these nine files changed, all
+renamed because the old names said "accepted" / "denied"; nothing else moved).**
+
+| Row (old name -> new name) | Before | After | Why |
+|---|---|---|---|
+| `update_alert_rule_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_rule` | 200, rule changed | 404 `0x00050005` "alert rule not found" | the rule is not B's |
+| `delete_alert_rule_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_rule` | 204, alert rules 5 -> 4 | 404 `0x00050009`, 5 -> 5 | same |
+| `delete_favorite_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_favorite` | 204, favourites 4 -> 3 | 404 `0x000F0008`, 4 -> 4 | same |
+| `get_group_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_group` | 200 with the group and its rules | 404 `0x00050014` "group not found" | same |
+| `get_incident_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_incident` | 200 with the incident | 404 `0x00040005` "incident not found" | same |
+| `get_group_of_another_cluster_is_denied` -> `get_group_of_another_cluster_is_refused_like_an_unknown_group` | 403 `0x00050015` "cluster access denied" | 404 `0x00050014` | the oracle: B's group told apart from an unknown id |
+| `get_incident_of_another_cluster_is_denied` -> `..._is_refused_like_an_unknown_incident` | 403 `0x00040007` | 404 `0x00040005` | same |
+| `get_incident_events_of_another_cluster_is_denied` -> `..._is_refused_like_an_unknown_incident` | 403 `0x0004000D` | 404 `0x0004000B` | same |
+| `get_incident_metrics_of_another_cluster_is_denied` -> `..._is_refused_like_an_unknown_incident` | 403 `0x00040014` | 404 `0x00040012` | same |
+
+The two "not covered / pinned" entries of the suite that described this (the path ignored; the user who left the
+cluster) now say FIXED. Other tests that exercised the old behaviour: `a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules`
+(VEZHA-118) became `a_put_by_the_creator_of_a_group_who_left_the_cluster_is_denied_and_writes_nothing` (403
+`0x0005001B`, no write, the owner still reads the group with both rules), and three tests of VEZHA-108 in
+`alert_rule_reference_tests` used the path of another cluster to prove that references are checked against
+the STORED rule's cluster (`database_an_update_is_checked_against_the_cluster_of_the_stored_rule`,
+`database_an_update_checks_the_target_against_the_stored_rules_cluster`,
+`database_a_platform_admin_updating_someone_elses_rule_is_checked_like_anyone`): they now run the reference
+checks on the rule's own path and assert the other path is the 404 `0x00050005`.
+
+**Tests** (`src/http_characterization_alerts_tests/vezha121.rs`, a child module of the alerts suite):
+database tier (`#[ignore]`d), +3: `an_object_of_another_cluster_answers_like_an_unknown_id_on_every_route_for_every_role`
+(10 routes x 6 callers: owner, cluster Admin, Manager, Viewer, outsider, platform admin; the answer for B's
+object is byte for byte the answer for an unknown id, nothing is written, 404 for everybody who has a seat
+in A), `a_member_of_both_clusters_is_refused_the_object_of_b_through_the_path_of_a` (the same matrix with the
+callers also members of B and the creators of B's objects, then the same callers through B's own path:
+unchanged, 200 / 204) and `the_creator_of_an_object_who_has_no_access_to_its_cluster_is_refused_by_the_route`
+(five routes, the route's own 403, nothing written, the platform admin still succeeds). Plain tier, +2 (+1 more from QA, below):
+`the_path_cluster_is_compared_as_a_uuid_and_anything_else_is_not_the_cluster` (upper case equals, nil id,
+garbage, empty and padded spellings do not; `path_cluster_owns_server` is the same comparison) and
+`in_memory_a_rule_of_another_cluster_is_not_found_through_this_path` (the in-memory store: PUT and DELETE
+through B's path equal the unknown id, `0x00050007` / `0x0005000B`, nothing changed; the in-memory
+`GET` incident and events carry the same one-line check; the in-memory store has no way to create an
+incident through the API, so the QA test `in_memory_an_incident_of_another_cluster_is_not_found_through_this_path`
+puts one into the store directly and proves both: through B's path the incident and its events answer
+the unknown id's status, code, text and headers, through A's path 200). QA (VEZHA-121) also made the matrix
+compare the response HEADERS of B's object and of the unknown id (the dev's matrix compared status and
+body only), through the helper `stable_headers` (the clock and a request id left out). Counts in this file
+and in the baselines are NOT updated here (owner task at the gate). Checks on the final tree: the alerts
+snapshot case alone in normal mode, the related database tests (alerts file, incident visibility, rule
+references, rule validation, role refusals, clusters suite, route inventory, swagger), the plain tier
+of the same filters, `cargo fmt --check`, the clippy gate (156 findings in 24 groups, as on the tip, below
+the baseline 171 / 26). Planted failures (copy of the tree, never the real binary): the comparison always
+true fails 6 of the 8 tests that name this ticket or were edited for it (the matrix, the dual-member
+matrix, the in-memory test, the unit test and the two edited reference tests); the five access checks
+removed fail the creator test and the VEZHA-118 follow-up.
 
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
@@ -4628,8 +4726,8 @@ clear (`Verdicts`, built by `evaluate` from the same average that decides the tr
 An incident of a rule with a `dim_hash` in its metadata (VEZHA-110) is resolved when ITS dimension
 is clear: another label set of the rule breaching does not keep it open, and another being clear
 does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
-What does not change: the delay (the incident must be older than the rule's raw cooldown, VEZHA-113
-untouched), what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
+What does not change: the delay (the incident must be older than the rule's cooldown; since VEZHA-113 that is the effective cooldown, see its section below),
+what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
 that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
 metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
 
@@ -4847,6 +4945,88 @@ Tests: `alert_eval::tests` (`window_continues`, the Redis stub cases, the hash f
 `alert_eval::tests::dev115` (database), `alert_rule_validation_tests::threshold_order` (in memory
 in every `cargo test`, the database copies under `--ignored`). `swagger.json` documents the new
 400 on both routes; the `swagger_spec` digest snapshot is re-recorded for that one change.
+
+### Alert evaluator: one effective cooldown, one lifetime for an incident with no rule (VEZHA-113)
+
+`alert_eval.rs` had two definitions of "the cooldown". Firing (`fire_incident`, `fire_group_incident`)
+clamped the configured value to at least 60 s, auto-resolve (`resolve_stale_incidents`) compared the
+incident's age with the RAW `cooldown_seconds` of the rule: a rule with a 10 s cooldown closed its
+incident after 10 s although it could fire again only after 60 s. The incident of a rule that had been
+deleted closed after a literal 300 in two places of the resolve query. Both are one rule now:
+
+| Name | What | Value |
+| --- | --- | --- |
+| `effective_cooldown_secs(configured)` | THE window of a rule or group: the configured cooldown, at least `MIN_COOLDOWN_SECS`. Used by firing, by the window of the copied metric snapshots (`copy_metric_snapshots`) and by auto-resolve | `max(configured, 60)` |
+| `MIN_COOLDOWN_SECS` | the one minimum (it was `.max(60)` in three places) | 60 s |
+| `resolve_window_secs(rule_cooldown)` / `is_past_resolve_window(age, rule_cooldown)` | how old an open incident must be before auto-resolve may close it (strictly past, as before): `effective_cooldown_secs` of its rule, `ORPHAN_GRACE_SECS` when there is no rule | |
+| `ORPHAN_GRACE_SECS` | the lifetime of an incident that has no rule to ask | 300 s |
+
+**Decision on the orphan lifetime: keep 300 s, as the named constant `ORPHAN_GRACE_SECS`** (not "close at the
+next evaluation"). "No rule" in the resolve query (`LEFT JOIN alert_rules` on the `rule_id` of the metadata)
+is not only a deleted rule: it is also every GROUP incident (VEZHA-111: its metadata carries only the
+`group_id`, so the join finds no rule; the pin `a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers`
+stays) and an incident whose metadata is missing or unreadable. Closing those at the next evaluation would
+shorten the life of every group incident from 300 s to one message, which is a change of valid traffic and
+of group incidents (VEZHA-111's area), and telling a deleted rule from a group incident would mean reading
+the group metadata. The grace is never shorter than the minimum window of a rule (a compile-time
+assertion next to the constant: `ORPHAN_GRACE_SECS >= MIN_COOLDOWN_SECS`). The reason on the event stays the one fixed
+`AutoResolved` message, `Metric returned to normal range`. Owner note: a deleted rule's incident, and a
+group incident, still closes 300 s after it started whatever the metric does; changing that is a product
+decision for the group incidents (it needs the group's own cooldown to be read in the resolve query).
+
+What changed for traffic: only a rule with a stored cooldown BELOW 60 s (the API accepts 1 .. 86400 s,
+VEZHA-107): its incident now stays open for 60 s instead of its raw value. A cooldown of 60 s or more with
+a rule present closes at exactly the same age as before (the strict comparison is kept; the age is now taken
+from the database clock in the same statement, `EXTRACT(EPOCH FROM NOW() - started_at)`, and compared in Rust
+instead of in the `WHERE`). `ORPHAN_GRACE_SECS` is the old literal. The firing window and the snapshot window
+are unchanged.
+
+Tests (no test sleeps; the age of an incident is set on the database clock and the edges are placed 20 s
+either side of the window): `alert_eval::tests::dev113`. Plain (4): `the_effective_cooldown_is_what_is_configured_and_at_least_sixty_seconds`,
+`auto_resolve_uses_the_effective_cooldown_of_the_rule_for_10_60_and_600_seconds`,
+`an_incident_with_no_rule_follows_the_orphan_grace_of_300_seconds`,
+`firing_and_auto_resolve_ask_the_same_function_for_the_window_of_a_rule`. Database (2):
+`firing_and_auto_resolve_hold_the_same_window_for_cooldowns_of_10_60_and_600_seconds` (fires, resolves and
+fires again through `fire_incident` and `resolve_stale_incidents` for the three cooldowns),
+`an_incident_with_no_rule_closes_after_the_orphan_grace_whatever_the_metric_does` (deleted rule, group
+incident, no metadata: 280 s open, 320 s closed). On the tip, before the fix, the first database test failed
+at cooldown 10 (the 40 s old incident was closed while firing was still held back) and the second passed (it
+pins the 300 s). Two tests changed in place: `stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering`
+(the 40 s old incident of a 30 s rule now stays open, a 70 s old one closes) and the lifecycle test of suite 4
+`an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path` (a 1 s rule: it slept 1.3 s and
+now sets the incident's age to 70 s instead, since a 1 s cooldown is a 60 s window). The `PINNED_QUESTIONABLE`
+entry of suite 4 that pinned the defect now says FIXED and states the decision; no snapshot recorded it, so none
+was re-recorded. Planted failure: with the raw cooldown restored in `resolve_window_secs`, five tests fail (the
+three pure tests that compare the windows, the database test, and the stale-incidents test).
+
+QA of VEZHA-113 (`alert_eval::tests::qa113`, 6 more tests, 3 plain and 3 database, no sleeps). Both defects were
+reproduced on an export of the tip before the fix (a 40 s old incident of a 10 s rule was closed while firing was still
+held back; a deleted rule's incident stayed open at 280 s and closed at 320 s). The tests: a differential against the
+window the resolve query used to compute (every cooldown of 60 s or more, 60 .. `i32::MAX`, and the orphan: the same
+window and the same strict edge; the only windows that moved are the stored cooldowns below 60 s, to 60 s);
+ages that cannot be trusted (NaN, negative: clock skew) never close an incident; the old predicate
+(`started_at < NOW() - make_interval(..)`) and the new one (`EXTRACT(EPOCH FROM NOW() - started_at) > window`) agree
+in ONE statement at 1 s inside, exactly on and 1 s past the window up to `i32::MAX`; an incident with a NULL
+`started_at` or one in the future stays open, for a rule and for the orphan path; a stored cooldown of 0, a negative
+one or `i32::MAX` resolves on the clamped window (the column has no CHECK); and a scan of `alert_eval.rs` (comments
+excluded) that allows no raw `.max(60)`, no second `60`, only the three known `300` (the orphan grace and the two
+`unwrap_or(300)` that mirror the column DEFAULT 300 of an unreadable row) and that makes `fire_incident`,
+`fire_group_incident`, `copy_metric_snapshots` and `resolve_window_secs` name `effective_cooldown_secs`. Planted
+failures, each in a separate source copy and target directory: the raw cooldown restored in `resolve_window_secs` fails
+7 tests (4 plain, 3 database); the orphan treated as the minimum window (60 s) fails 3; the strict comparison flipped
+to `>=` at the edge fails 3 plain tests (the database tests keep a 20 s margin on purpose, the edge is the pure
+tests'); the group clamp written back as a raw `.max(60)` fails the scan. Owner notes: (1) a group incident still
+closes 300 s after it started whatever the group's own cooldown is (a group with a cooldown of 600 s is closed at
+300 s while firing stays held back for 600 s): the same inconsistency as the fixed one, left for groups because the
+resolve query does not read `alert_rule_groups`; (2) an incident whose `metadata_json` is not valid JSON makes the
+`::JSONB` cast of the resolve query fail, so no incident of that server is auto-resolved until it is fixed; the join
+expression is the one of before this ticket, so this is not a regression; (3) the resolve query now returns every
+open MetricAlert incident of the server on each message instead of only the stale ones (the index
+`idx_incidents_cooldown_window` covers `(cluster_id, server_id, type)`, the rows scanned are the same as before).
+Measured on a disposable Postgres with ONE server holding N young open incidents (the old and the new statement
+timed one after the other): N = 100: 9.7 ms old (0 rows), 5.9 ms new (100 rows); N = 1 000: 11.9 / 13.9 ms;
+N = 10 000: 61 / 87 ms; N = 50 000: 424 / 741 ms. One incident per rule and dimension per server is what the
+evaluator opens, so tens to a few hundreds in practice: the extra cost is a few milliseconds per message.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 

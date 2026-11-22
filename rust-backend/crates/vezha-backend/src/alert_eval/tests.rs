@@ -2540,7 +2540,10 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
     let no_metadata = insert(web, "MetricAlert", 3600, None).await;
     let other_server = insert(w.id("db_server_id"), "MetricAlert", 3600, None).await;
     let other_type = insert(web, "Maintenance", 3600, None).await;
+    // VEZHA-113: a raw cooldown of 30 s is a 60 s window for resolving as it is for firing
     let short_cooldown = insert(web, "MetricAlert", 40, Some(metadata(quick.id, "load.1m"))).await;
+    let short_cooldown_past =
+        insert(web, "MetricAlert", 70, Some(metadata(quick.id, "load.1m"))).await;
 
     let telemetry = w.telemetry("server_id", 1, &[]);
     // `busy` breaches on this message, the other two rules are evaluated and clear
@@ -2558,16 +2561,23 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
         .iter()
         .map(|r| r.get("id"))
         .collect();
-    let mut expected = vec![old_clear, rule_deleted, no_metadata, short_cooldown];
+    let mut expected = vec![old_clear, rule_deleted, no_metadata, short_cooldown_past];
     expected.sort();
     let mut ended_sorted = ended.clone();
     ended_sorted.sort();
     assert_eq!(
         ended_sorted, expected,
         "closed: old and clear, rule deleted (300 s default), no metadata (300 s default), and a \
-         40 s old incident of a rule whose raw cooldown is 30 s (firing clamps to 60 s, resolving does not)"
+         70 s old incident of a rule whose raw cooldown is 30 s (the window is 60 s for firing and \
+         for resolving, VEZHA-113)"
     );
-    for untouched in [young, still_triggering, other_server, other_type] {
+    for untouched in [
+        young,
+        still_triggering,
+        other_server,
+        other_type,
+        short_cooldown,
+    ] {
         assert!(!ended.contains(&untouched), "{untouched} must stay open");
     }
 
@@ -3631,3 +3641,9 @@ mod qa133;
 mod qa133_lifecycle;
 // VEZHA-115: sequence 0 restarts the window; a restart is indeterminate
 mod dev115;
+
+// VEZHA-113: one effective cooldown for firing and auto-resolve, one orphan lifetime
+mod dev113;
+
+// VEZHA-113 QA: the edges of the window and the proof that valid traffic is untouched
+mod qa113;
