@@ -3806,6 +3806,72 @@ join, reconnect, hello, mint and the live stream, nothing consumed or created on
 closed, byte-identical refusals, a join race, source pins); four snapshots of suite 6 (`enrollment_join_matrix`,
 `enrollment_reconnect_matrix`, `handshake_matrix`, `enrollment_mint_matrix`) were re-recorded.
 
+### The hub enforces the ingest mode (VEZHA-160)
+
+The ingest mode (Active / Ignore, with the reasons licence expired, platform paused, geo blocked) used to be
+only TOLD to the agent, in the Welcome and in every 30 s PolicyUpdate; the hub stored and published whatever
+the stream sent. Now the hub records, per stream (`ingest_gate.rs`, bound to the stream's generation in the
+hub), the same value it tells: the Welcome's at the hello and each PolicyUpdate's at the refresh
+(`run_policy_loop` records it just before it sends the update). While the mode is not Active the telemetry of
+that stream is dropped in `handle_agent_message`, before `store_telemetry` and before any Redis / NATS publish
+(so it never reaches the alert evaluator or the metrics database either), and
+`vezha_telemetry_ingest_mode_dropped_total{reason}` counts it (`reason` is `license_expired`, `platform_paused`,
+`geo_blocked`, or `ignore_mode` for the server's own Ignore setting; the first reason the policy lists names
+it). Heartbeats, events and command results of the stream are not touched. The stream stays open and is stored
+again at the first refresh that says Active, with no reconnect. An Active stream is unchanged, and the metric
+has no series until the first drop. A sample the ingress rules of VEZHA-172 already refuse is counted there,
+not here.
+
+Spec BR-013 / BR-014 already say the telemetry of an ignored server is dropped, so this needed no owner
+decision. **Consequence to know: the telemetry of a server whose licence expired, that is paused, geo-blocked
+or set to Ignore is no longer stored server-side** (the hub, Redis, NATS and the metrics database), where
+before only a cooperating agent stopped sending it; the last sample the hub held before the mode changed stays
+as the server's latest until the stream ends. Enforcement follows the 30 s refresh (the hello's value counts
+until the first one).
+
+Out of scope, recorded and left to the owner's policy decision: `IP_MISMATCH_REJECTED` is still never produced
+(the owner's IP mismatch policy Reject / Ignore, and the server's pinned IP, are only told to the agent), and
+`ip_stick_mode` is still never read; `IgnoreReason IP_MISMATCH` stays unused. Admission and commands are not
+gated by the ingest mode. Tests: `src/grpc_ingress_tests/ingest_mode_tests.rs` (database tier: an Ignore stream
+stores and publishes nothing and counts, the control Active stream moves no counter, one stream dropped under
+two reasons and stored again after the refresh that says Active), `src/ingest_gate.rs` (plain: the mode and
+reason mapping), `handshake_policy_refresh` (re-recorded: the paused stream's telemetry is dropped and stored
+again after the resume).
+
+QA of VEZHA-160 (owner notes and what was added). What the hub drops is exactly what it already tells:
+`resolve_server_policy` says Ignore for a server with NO licence in force (reason licence expired, which
+covers "never licensed", "ends yesterday", "assignment not begun" and "assignment deactivated"), so such a
+server's telemetry is no longer stored either; a joined server is not in that state, because
+`JoinWithOtp` issues the 30-day Total trial in the same statement as the server (proved end to end by
+`a_freshly_joined_server_is_stored_from_its_first_sample`). **Owner decision, not changed here:** the
+user route that assigns a licence to a server (`assign_license_to_server`) deactivates the server's current
+assignments with `deactivated_at = CURRENT_DATE` and activates the new one on `CURRENT_DATE + 1` (the
+server-issue route does the same release with the start date of its request, so a future start leaves the same
+gap); a server that is re-licensed that way is told Ignore (licence reason) until the new assignment begins,
+and since VEZHA-160 the hub holds the agent to it instead of trusting it (the agent already stopped on it).
+The last sample the hub held before the mode changed stays as the server's latest until the stream ends (a
+refresh that says Ignore does not clear it). QA added: the gate of a stream is
+never replaced by the gate of an OLDER generation (`register_relaying` awaits after it hands the generation
+out, so the task of an older stream could bind its gate after the newer stream had bound its own, leaving
+the newer stream with no gate, read as Active whatever its policy said); `ingest_gate_binding_tests.rs`
+(plain: bind order, superseded stream, removal, no leak) and, in `ingest_mode_tests.rs` (database tier), the
+no-licence server that is stored after a licence is assigned, the freshly joined server, and the reconnect
+that starts from the mode of its own Welcome.
+
+On deploy (TL review of VEZHA-160). No owner switch (feature flag) was added, on purpose: the agent of this
+repository already stops sending telemetry when it is told Ignore (`agent/src/grpc/stream.rs`), so for a
+current agent the hub now only holds it to what it already does; the change bites an agent that does not
+comply (an old build, a modified or hostile one), which is what the slice is for. **What an owner will see on
+the first deploy: every server whose licence is not in force that day (never licensed, which is typically a
+server enrolled before the join issued a trial; ended; not begun; deactivated; owner not allowed to run
+agents) has its telemetry no longer stored, from the first frame of a stream that starts after the new hub is
+up (the Welcome's value) and, on a stream that stays connected, from its next 30 s refresh.** It no longer
+reaches the hub's latest sample, Redis, NATS, the alert evaluator or the metrics database; heartbeats and
+events still arrive, so the server still shows as connected. The last sample before the change stays as its
+latest until the stream ends. Before deploying, list the servers that have no licence in force and are
+expected to be monitored (the licence resolver's date test, `licence_resolver.rs`) and licence them; to undo
+the enforcement the previous hub has to be redeployed.
+
 ### Hello refusals: one fixed text, one uniform answer (VEZHA-176)
 
 Two things an unauthenticated peer used to be told by the AgentControl handshake.

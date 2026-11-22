@@ -24,6 +24,6 @@ a sample whose second metric is NaN: the value is dropped, the hub holds the sam
 
 300 samples sent back to back: the burst of 30 plus at most the 5 a second the test took reach NATS (admitted count within 30 ..= 30 + 5 * seconds the test took: true); the others are dropped and counted (true); every admitted sample's rate row is written (true); the stream is still open: true
 
-a platform-paused server (Welcome says ingest=Ignore) that sends telemetry anyway: held by the hub, published, and 2 metric rows written (enforcement is the agent's)
+a platform-paused server (Welcome says ingest=Ignore) that sends telemetry anyway: dropped by the hub (1 counted under the pause), not held, not published (0 NATS message(s) for it), 0 metric rows written (the hub enforces the mode it tells, VEZHA-160)
 
 what NATS carries of a sample: server_id, session_id, seq and the metrics only; the hub's copy also holds the 2 services, 1 container and 1 web-stats entry of the sample
