@@ -4979,8 +4979,9 @@ is clear: another label set of the rule breaching does not keep it open, and ano
 does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
 What does not change: the delay (the incident must be older than the rule's cooldown; since VEZHA-113 that is the effective cooldown, see its section below),
 what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
-that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
-metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
+that have no rule to evaluate (a deleted rule's, a group incident stored before VEZHA-111, one
+with unreadable metadata): they are closed as before (VEZHA-113). A group incident written since
+VEZHA-111 is decided by its group's condition instead, see the VEZHA-111 section below.
 
 Consequences, by design: an incident whose series is never evaluated again (a mount that no
 longer reports, a rule whose metric or filter was edited) stays open until the series reports
@@ -5367,6 +5368,140 @@ Measured on a disposable Postgres with ONE server holding N young open incidents
 timed one after the other): N = 100: 9.7 ms old (0 rows), 5.9 ms new (100 rows); N = 1 000: 11.9 / 13.9 ms;
 N = 10 000: 61 / 87 ms; N = 50 000: 424 / 741 ms. One incident per rule and dimension per server is what the
 evaluator opens, so tens to a few hundreds in practice: the extra cost is a few milliseconds per message.
+
+### Alert evaluator: the incident of an alert-rule group (VEZHA-111)
+
+A group incident (`fire_group_incident`) was the poor relation of a rule incident. Proven on the base (VEZHA-113's
+branch) by tests of the real evaluator path before anything was changed (`alert_eval::tests::dev111`, the same tests
+that pass now, with the one line that names the signature of `evaluate_groups` adjusted; and the production-path test
+of the alerts suite):
+
+| | Defect | On the base | Now |
+| --- | --- | --- | --- |
+| A | the auto-resolve join finds no rule, so the group incident closes after the orphan grace (300 s) whatever the GROUP's cooldown is and although every rule still breaches | present: a 600 s group's incident, both rules breaching, was closed at 301 s (and a 300 s and a 60 s group's too); a 10 s group (window 60 s) was not closed at 80 s with a rule clear | open while the group still triggers at any age; closes on the group's own `effective_cooldown_secs` once a rule of it is evaluated and clear |
+| B | no `vezha.incident.started` | present: 1 publish for a rule incident, none for the group's | one, same subject and keys |
+| C | the notification names the server by id | present: `Server <uuid>: all conditions ...` | by alias, else name (`server_display_name`, the canonical name of the incident DTO, VEZHA-120) |
+| D | the metrics route answers `[]` (the ticket had it from reading the code) | CONFIRMED by the real-route test of the alerts suite on the base: the incident carries no metric key and no sample was ever copied, so `GET .../incidents/{id}/metrics` answers `[]` (the test waits 10 s for samples and reports the answer) | the evaluator copies the samples of the group's metrics, the route answers them |
+
+What the ticket said about "no metadata" is only half true: the base stored `{"group_id": ...}` (VEZHA-110). What it
+lacked was everything the resolve join, the condition and the snapshots need.
+
+**The change** (`alert_eval.rs`; no route, SQL of the incident list, DTO, rule cache, dimension hash, group CRUD or
+notify worker is touched; no migration; swagger unchanged because no response changed):
+
+* The metadata of a group incident is `{"group_id", "rule_ids", "metric_keys"}`: the group (the cooldown key and the
+  join to `alert_rule_groups`), the rules whose breach opened it (its condition) and their distinct metrics (sorted).
+  `GroupIncidentRef::parse` reads it back; the presence of `rule_ids` is what marks an incident as written by VEZHA-111.
+* One publisher and one name function, shared with the rule path: `publish_incident_started` (the subject and the
+  eight keys `incident_id, cluster_id, server_id, user_id, metric_key, severity, avg_value, threshold`, byte for byte
+  what `fire_incident` published; for a group `user_id` is the group's creator and `metric_key`, `avg_value` and
+  `threshold` are those of the WORST breaching rule, `is_worse_breach`), `server_display_name` (also used by the
+  resolved notice, so the third inline copy of the alias/name SQL is gone), `threshold_of`, `copy_metric_snapshots`
+  (through `copy_group_snapshots`, one call per metric of the group, at firing and, as for a rule, after the
+  resolution). The insert of a group incident that fails now returns, as the rule path does (it used to go on and
+  notify about an incident that was not stored).
+* Auto-resolve: the resolve query also joins `alert_rule_groups` on `metadata_json.group_id` (same cluster). For an
+  incident written by VEZHA-111 the window is `resolve_window_secs(group cooldown)`, i.e. `effective_cooldown_secs`, the
+  ONE function of VEZHA-113 (minimum 60 s); and it closes only when its AND-condition is positively false
+  (`group_condition_is_clear`): at least one of its `rule_ids` that still belongs to the group is evaluated on the
+  message and clear (`Verdicts::group_is_clear`, the VEZHA-133 rule: no verdict, or every rule breaching, keeps it
+  open). When no rule of the incident is left (rules deleted or detached, the group deleted) there is no condition to
+  be indeterminate about and it closes once past its window (the group's, or `ORPHAN_GRACE_SECS` when the group row is
+  gone too). `ORPHAN_GRACE_SECS` (300 s) is unchanged for the incident of a deleted rule, one without readable
+  metadata and one stored before this ticket.
+
+**Decisions.** (1) Older stored group incidents keep the orphan behaviour (300 s, verdicts ignored): they carry the
+group id alone, and without `rule_ids` they are not read as VEZHA-111 incidents, so nothing about them changes and
+nothing is backfilled (no direct database mutation outside a migration). That behaviour is a pin now, made on a
+fixture row (`a_group_incident_stored_before_vezha_111_...`, `..._keeps_the_orphan_grace_whatever_its_group_cooldown`).
+(2) The condition is the rules that opened the incident, not the current members of the group: a rule added to the
+group later does not decide it, a rule that left it no longer counts. (3) `incident.started` for a group carries
+the worst rule's metric, average and threshold so that the payload has the same shape and a consumer of it needs no
+change; there is no consumer in this repository (the notify worker reads `vezha.notification.request`, which is
+unchanged in subject and shape; only the text of the group notice changed, the server name instead of its id). (4)
+Not done: a "Resolved" notice for a group incident (a rule incident sends one; the group never did): a product
+decision, outside the ticket. (5) The metrics route is not changed: its metrics-database path needs a single
+`metric_key`, which a group has not; it answers the copied snapshots, the path a rule incident's route also falls back
+to.
+
+**Pins that recorded the defect, re-recorded deliberately** (nothing else moved; no HTTP snapshot records an incident
+the evaluator wrote, so no snapshot file and no swagger digest changed):
+
+| Pin | Before | After | Why |
+| --- | --- | --- | --- |
+| `a_group_incident_stores_only_its_group_id` (plain), now `a_group_incident_stores_its_group_its_rules_and_their_metrics` | `{"group_id":"g"}` | `{"group_id":"g","rule_ids":[..],"metric_keys":[..]}` | the metadata the resolve condition, the snapshots and the marker need |
+| `a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity` (metadata, notice, publish) | group id alone; `Server <uuid>:`; no `incident.started` | the three fields; `Server <name>:`; one `incident.started` | defects A (metadata), C and B |
+| `a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers`, now `a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_300_seconds_even_while_it_still_triggers` | every group incident closed at 301 s while it still triggered | only a row stored before VEZHA-111 (fixture: its metadata set to the group id alone) does | decision 1; the behaviour for new incidents is `dev111` |
+| `a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_group` (stored metadata) | the group id alone | group id, rule ids, metrics | defect A (metadata); the cooldown behaviour it tests is unchanged |
+| `qa112::a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_label_sets` (metadata, publish) | `{"group_id"}` alone; no `incident.started` | the three fields; one `incident.started` at the level of the incident | defects A and B |
+| `dev133::group_incidents_and_incidents_of_a_deleted_rule_are_closed_as_before`, now `a_group_incident_waits_for_a_message_that_evaluates_its_group_and_a_deleted_rules_is_closed_as_before` | two closed on a message that evaluated nothing (the first of a new session) | one closed (the deleted rule's); the group incident stays open | a group incident now needs its condition evaluated |
+| `PINNED_QUESTIONABLE` entry of the alerts suite (data of `http_characterization_alerts_tests.rs`) | the defect, with "its metrics route answers [] is code reading" | FIXED text, with what stays and the tests that prove it | entry stays in the table as the history of the fix |
+
+Signature only (no assertion changed): the calls of `evaluate_groups` (it takes the metrics database now) and
+`fire_group_incident` (it takes the triggers of the rules and the metrics database) in the evaluator tests.
+
+**Tests.** `alert_eval::tests::dev111` (5 database tests, the STEP 0 tests: stays open while the rules breach at any
+age and for a 600 / 300 / 60 s group; closes on the group's own window (10 s is raised to 60, 60, 600) once a rule is
+clear and not before; an unevaluated message closes nothing; one `incident.started` in the shape of a rule incident,
+none more inside the cooldown; the server named like the DTO's `serverName`, alias and name) and
+`alert_eval::tests::dev111_parts` (4 plain: the metadata read back and what is not a VEZHA-111 group incident, `group_is_clear`,
+a source scan that makes `fire_incident` and `fire_group_incident` both go through the one publisher, the one name
+function, the notice sender and the cooldown function and allows the subject and the alias SQL once each; 4 database: the
+orphan grace of an old row whatever its group's cooldown, rules or group gone, the samples copied at firing and after the
+resolution, a failed insert publishes and notifies nothing), plus
+`an_alert_rule_group_incident_is_published_named_resolved_and_shown_on_the_production_code_path` in the alerts suite
+(a 600 s group and two rules through the API, the real evaluator: the incident, its `serverName`, its metrics route (D),
+its metadata, one `started`, 301 s with both rules breaching: still open and no second incident, closed by the
+group's 600 s once the load is clear). The suite-4 characterization counts and the baselines are not edited here.
+
+**Owner notes.** (1) Incidents stored before this change are not backfilled (decision 1): an old group incident that is
+still open keeps the orphan behaviour until it closes; the open ones are at most as old as the last message of their
+server (resolve runs on the telemetry of the incident's server). Read-only SQL that lists them:
+`SELECT id, cluster_id, server_id, started_at FROM incidents WHERE ended_at IS NULL AND type = 'MetricAlert' AND
+metadata_json LIKE '%"group_id"%' AND metadata_json NOT LIKE '%"rule_ids"%';`. (2) The "a group closes at 300 s whatever
+its cooldown" owner note of VEZHA-113 is closed by this ticket for new incidents. (3) A group incident has no
+"Resolved" notice (decision 4).
+
+**QA (VEZHA-111).** `alert_eval::tests::qa111` (7 database tests) adds the edges of the condition: a rule that left
+the group (moved to another group, or detached) no longer decides the incident (the rule that stayed does); the group's
+cooldown edited while the incident is open is the window from then on (lowered: closes, raised: stays); a group id of
+another cluster or a value that is not a uuid in the metadata lends no cooldown (orphan grace); NULL, a JSON scalar,
+an array and `{}` are orphans; a flapping rule opens no second incident inside the window, and one after it while the
+first is still open (PINNED, as for a rule incident: the cooldown is a repeat interval, the old incident closes on the
+next clear message); an empty breach list opens nothing; a server name with a newline, markdown and braces is carried
+as plain text in the notice and a NaN average is published as `null` without a panic. Owner notes from QA: (4) a group
+that keeps breaching after its window opens a new incident every window while the older ones stay open, until a rule
+is clear (one message then closes them all that are past their window); the same repeat as for a rule incident. (5)
+Pre-existing (a defect of VEZHA-110, pinned by its QA as `qa110::pinned_one_incident_with_unreadable_metadata_...`):
+metadata that is not JSON (an incident made through the API can carry any text) made the resolve query fail on the bare
+`::JSONB` cast, so nothing of that server auto-resolved, group incidents included. FIXED by the TL of this ticket, see
+the next paragraph.
+
+**TL (VEZHA-111): the unreadable-metadata defect, fixed in scope.** It directly defeated the goal of this ticket (a
+group incident closing by its own cooldown: one incident with text that is not JSON stopped the auto-resolve of the whole
+server). The resolve query now reads the metadata once through a lateral `CASE WHEN pg_input_is_valid(i.metadata_json,
+'jsonb') THEN i.metadata_json::JSONB END` (the guard `incident_visibility` already uses; PostgreSQL 16 or later, the
+production and test databases are 18), and both joins (`alert_rules` on `rule_id`, `alert_rule_groups` on `group_id`)
+read that value. A row that is not JSON joins nothing: it is an ORPHAN (`ORPHAN_GRACE_SECS`, 300 s, whatever any verdict
+says), the same rule as for metadata that is JSON but holds no rule or group; the other incidents of the server are
+resolved as if it were not there. Valid traffic is unchanged (the same join, the same columns). Pin flipped deliberately:
+
+| Pin | Before | After | Why |
+| --- | --- | --- | --- |
+| `qa110::pinned_one_incident_with_unreadable_metadata_stops_the_auto_resolve_of_its_server`, now `qa110::one_incident_with_unreadable_metadata_no_longer_stops_the_auto_resolve_of_its_server` | the query failed on the unreadable row: 0 incidents closed, the readable stale one stayed open too | 2 closed: the readable one by its rule, the unreadable one as an orphan (an hour old) | the defect, fixed; the bad row follows the orphan rule |
+
+Tests (`alert_eval::tests::tl111`): 2 database (six kinds of non-JSON text, a group incident past its 600 s window, a rule
+incident and the bad rows: all close together; and the bad row 20 s inside / past the orphan grace stays / closes while
+a group still breaching stays open and a group incident is not given the bad row's 300 s) and 1 plain (the source of the
+resolve query keeps the guard and has no bare `i.metadata_json::JSONB ->>`). Planted: the bare cast restored in a separate
+source copy and target directory is caught by the database tests and the flipped pin. Not covered: JSON nested so deep that
+PostgreSQL's own stack limit, not the syntax, rejects it (a hard error that `pg_input_is_valid` does not soften); the API
+bounds the size of the text.
+One more edge, left as it is (an owner note): the membership read of a group incident
+(`group_condition_is_clear`, `alert_rules WHERE group_id AND id = ANY(rule_ids)`) is not scoped to the incident's
+cluster, so an incident made through the API with the id of a group of ANOTHER cluster and real rule ids of it would
+never be found clear and stays open until closed by hand (it can only keep ITS OWN incident open: the verdicts of this
+server never hold a foreign rule, so it cannot close anything wrongly). Scoping the read is a one-clause change.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
