@@ -739,6 +739,60 @@ describe('AlertRuleListComponent', () => {
     expect(component.formState.channelIds).toEqual(['ch-1', 'ch-2']);
   });
 
+  // VEZHA-119: on an update an absent field keeps the stored value, only null clears it.
+  it('should send null groupId and channelsJson on update when both were emptied', () => {
+    alertRuleServiceSpy['update'].mockReturnValue(of(mockRules[0]));
+    component.onEdit({ ...mockRules[0], groupId: 'group-1', channelsJson: '["ch-1"]' });
+    component.formState.groupId = '';
+    component.formState.channelIds = [];
+    component.onSubmit();
+    const dto = alertRuleServiceSpy['update'].mock.calls[0][2];
+    expect(dto.groupId).toBeNull();
+    expect(dto.channelsJson).toBeNull();
+    expect('groupId' in dto && 'channelsJson' in dto).toBe(true);
+  });
+
+  it('should send the group and the channels on update when they are still selected', () => {
+    alertRuleServiceSpy['update'].mockReturnValue(of(mockRules[0]));
+    component.onEdit({ ...mockRules[0], groupId: 'group-1', channelsJson: '["ch-1","ch-2"]' });
+    component.onSubmit();
+    expect(alertRuleServiceSpy['update']).toHaveBeenCalledWith(
+      'cluster-1',
+      'rule-1',
+      expect.objectContaining({ groupId: 'group-1', channelsJson: '["ch-1","ch-2"]' }),
+    );
+  });
+
+  it('should not send targetUserId on update', () => {
+    alertRuleServiceSpy['update'].mockReturnValue(of(mockRules[0]));
+    component.onEdit({ ...mockRules[0], targetUserId: 'target-user' });
+    component.onSubmit();
+    const dto = alertRuleServiceSpy['update'].mock.calls[0][2];
+    expect('targetUserId' in dto).toBe(false);
+  });
+
+  it('should still leave groupId and channelsJson out of the create DTO when empty', () => {
+    alertRuleServiceSpy['create'].mockReturnValue(of(mockRules[0]));
+    component.formState = {
+      clusterId: 'cluster-1',
+      metricKey: 'cpu.total_pct',
+      dimensionFilterJson: '',
+      comparator: 'Above',
+      warnEnabled: true,
+      warnThreshold: 80,
+      critEnabled: false,
+      critThreshold: null,
+      cooldownSeconds: 300,
+      groupId: '',
+      targetUserId: '',
+      channelIds: [],
+    };
+    component.onCreate();
+    const dto = alertRuleServiceSpy['create'].mock.calls[0][1];
+    expect(dto.groupId).toBeUndefined();
+    expect(dto.channelsJson).toBeUndefined();
+  });
+
   it('should set empty channelIds when editing rule without channelsJson', () => {
     component.onEdit(mockRules[0]);
     expect(component.formState.channelIds).toEqual([]);
