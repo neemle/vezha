@@ -7,7 +7,7 @@ PUT /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
 content-type: application/json
 
 {
-  "channelsJson": "[\"email\"]",
+  "channelsJson": null,
   "clusterId": "<cluster-a>",
   "cooldownSeconds": 600,
   "createdAt": "<ts>",
