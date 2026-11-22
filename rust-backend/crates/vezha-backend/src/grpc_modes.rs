@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::datetime::{self, Day, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
+use crate::fixed_status::fixed;
 use crate::hello_text::{
     AGENT_VERSION_MAX_BYTES, HOSTNAME_MAX_BYTES, OTHER_TEXT_MAX_BYTES, sanitize_hello_text,
     stored_hello_text,
@@ -3153,7 +3154,7 @@ async fn within_db_bound_on<T>(
                     "grpc: bounded database step out of time (connection already condemned or none handed out)"
                 );
             }
-            Err(Status::internal("[0x000C0001] database unavailable"))
+            Err(fixed(Code::Internal, "[0x000C0001] database unavailable"))
         }
     }
 }
@@ -3242,7 +3243,7 @@ impl GrpcRuntimeState {
                     .map(Arc::new)
                     .map_err(|e| {
                         error!(?e, "ensure_ca_credentials failed");
-                        Status::internal("[0x000C0010] CA initialisation failed")
+                        fixed(Code::Internal, "[0x000C0010] CA initialisation failed")
                     })
             })
             .await
@@ -3268,7 +3269,7 @@ impl GrpcRuntimeState {
                     }
                     None => {}
                 }
-                Status::internal("[0x000C0001] database unavailable")
+                fixed(Code::Internal, "[0x000C0001] database unavailable")
             })
     }
 
@@ -3600,7 +3601,7 @@ impl EnrollmentGrpcService {
         payload: &grpc::JoinWithOtpRequest,
         peer: Option<&str>,
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
-        let cluster_id = parse_uuid(&payload.cluster_id, "cluster_id")?;
+        let cluster_id = parse_uuid(&payload.cluster_id, "[0x000C000C] invalid cluster_id")?;
         // A peer that has used up its failures is refused here, BEFORE any code is touched
         // (VEZHA-230): its guesses take no attempt from the stored code, so a flood from one
         // address cannot lock the code of a cluster whose id it knows. The answer is the one of
@@ -3608,7 +3609,7 @@ impl EnrollmentGrpcService {
         let guard = &self.state.enrolment_guard;
         let (now, now_instant) = guard.now();
         if guard.peer_throttled(peer, now_instant) {
-            return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
+            return Err(fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP"));
         }
         // The code check is the ONLY step that is run again after a closed connection (VEZHA-231):
         // it is one statement that takes the attempt, so a statement that never ran took none.
@@ -3630,7 +3631,7 @@ impl EnrollmentGrpcService {
         if !valid {
             // counted once per request (the retry above is inside the check, not around this)
             guard.record_peer_failure(peer, now_instant);
-            return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
+            return Err(fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP"));
         }
 
         let db = self.state.db().await?;
@@ -3664,7 +3665,7 @@ impl EnrollmentGrpcService {
         .await?;
         if !redeemed {
             guard.record_peer_failure(peer, now_instant);
-            return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
+            return Err(fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP"));
         }
 
         drop(db);
@@ -3683,12 +3684,12 @@ impl EnrollmentGrpcService {
         payload: &grpc::ReconnectWithOtpRequest,
         peer: Option<&str>,
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
-        let server_id = parse_uuid(&payload.server_id, "server_id")?;
+        let server_id = parse_uuid(&payload.server_id, "[0x000C000C] invalid server_id")?;
         // As in `do_join_with_otp`: a throttled peer is refused before any code is touched.
         let guard = &self.state.enrolment_guard;
         let (now, now_instant) = guard.now();
         if guard.peer_throttled(peer, now_instant) {
-            return Err(Status::not_found("[0x000C0003] Invalid or expired OTP"));
+            return Err(fixed(Code::NotFound, "[0x000C0003] Invalid or expired OTP"));
         }
         // As in `do_join_with_otp`: only the code check is run again after a closed connection.
         let this = self;
@@ -3709,7 +3710,7 @@ impl EnrollmentGrpcService {
         .await?;
         if !valid {
             guard.record_peer_failure(peer, now_instant);
-            return Err(Status::not_found("[0x000C0003] Invalid or expired OTP"));
+            return Err(fixed(Code::NotFound, "[0x000C0003] Invalid or expired OTP"));
         }
 
         let db = self.state.db().await?;
@@ -3763,7 +3764,8 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // used, leaves it spent. A call that is dropped before it answers (its caller went) gives
         // it back only while no identity secret could have been stored (`TakenToken`).
         let Some(session) = self.state.consume_bootstrap_token(token).await else {
-            return Err(Status::unauthenticated(
+            return Err(fixed(
+                Code::Unauthenticated,
                 "[0x000C0004] Invalid bootstrap token",
             ));
         };
@@ -3791,7 +3793,8 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                     // token is spent either way), never the owner's state; a failing lookup
                     // fails closed (and gives the token back: VEZHA-252).
                     if !server_owner_may_run_agents(&db, server_id).await? {
-                        return Ok(Some(Status::unauthenticated(
+                        return Ok(Some(fixed(
+                            Code::Unauthenticated,
                             "[0x000C0004] Invalid bootstrap token",
                         )));
                     }
@@ -3820,7 +3823,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
                 error!(%server_id, ?e, "agent cert mint failed");
                 (
-                    Status::internal("[0x000C0011] cert minting failed"),
+                    fixed(Code::Internal, "[0x000C0011] cert minting failed"),
                     TokenFate::Spent,
                 )
             })?;
@@ -3846,7 +3849,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                     .map(|_| ())
                     .map_err(|err| {
                         error!(%server_id, ?err, "persist identity secret");
-                        Status::internal("[0x000C0012] persist identity secret")
+                        fixed(Code::Internal, "[0x000C0012] persist identity secret")
                     })
                 })
                 .await
@@ -3958,7 +3961,8 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             Ok(first) => first?,
             Err(_) => {
                 ingress.note_hello_timeout(peer_key.as_deref());
-                return Err(Status::deadline_exceeded(
+                return Err(fixed(
+                    Code::DeadlineExceeded,
                     "[0x000C0013] no hello received in time",
                 ));
             }
@@ -3988,7 +3992,8 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             Ok(admission) => admission?,
             Err(_) => {
                 ingress.note_hello_timeout(peer_key.as_deref());
-                return Err(Status::deadline_exceeded(
+                return Err(fixed(
+                    Code::DeadlineExceeded,
                     "[0x000C0013] hello not admitted in time",
                 ));
             }
@@ -4078,7 +4083,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             // commands then find a routable server)
             registered_rx
                 .await
-                .map_err(|_| Status::internal("agent registration did not complete"))?;
+                .map_err(|_| fixed(Code::Internal, "agent registration did not complete"))?;
         } else {
             // a rejected hello: the reason is already queued; the stream is closed after the
             // bounded linger, not held open (VEZHA-170)
@@ -4120,11 +4125,12 @@ fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
 
 fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
     let Some(payload) = message.payload else {
-        return Err(Status::invalid_argument("[0x000C0005] missing payload"));
+        return Err(fixed(Code::InvalidArgument, "[0x000C0005] missing payload"));
     };
     match payload {
         grpc::agent_to_server::Payload::Hello(hello) => Ok(hello),
-        _ => Err(Status::invalid_argument(
+        _ => Err(fixed(
+            Code::InvalidArgument,
             "[0x000C0006] first message must be hello payload",
         )),
     }
@@ -4142,7 +4148,7 @@ async fn read_first_message(
             grpc_code = ?cause.code(),
             "agent stream: the first message could not be read (undecodable, over the size limit or cut off)"
         );
-        Status::internal("[0x000C0007] failed to read first message")
+        fixed(Code::Internal, "[0x000C0007] failed to read first message")
     })
 }
 
@@ -4317,7 +4323,7 @@ async fn send_welcome(
     };
     tx.send(Ok(msg))
         .await
-        .map_err(|_| Status::internal("[0x000C0008] send failed"))
+        .map_err(|_| fixed(Code::Internal, "[0x000C0008] send failed"))
 }
 
 fn wrap_stream(
@@ -4433,7 +4439,8 @@ async fn run_agent_loop(
                     .agent_frames
                     .note_read_failure(server_id, generation, &err)
                 {
-                    let _ = to_agent.try_send(Err(Status::internal(
+                    let _ = to_agent.try_send(Err(fixed(
+                        Code::Internal,
                         "[0x000C0018] agent message could not be read",
                     )));
                 }
@@ -5020,7 +5027,7 @@ async fn resolve_server_policy(
         )
         .await
         .map_err(db_status)?
-        .ok_or_else(|| Status::not_found("[0x000C0009] Server not found"))?;
+        .ok_or_else(|| fixed(Code::NotFound, "[0x000C0009] Server not found"))?;
     let owner = crate::owner_standing::standing_of(&row);
 
     let owner_id: Uuid = row.get("owner_id");
@@ -5350,7 +5357,7 @@ async fn run_policy_loop(
                 Ok(g) => g,
                 Err(e) => {
                     warn!(%server_id, ?e, "policy loop: db unavailable");
-                    return Err(Status::internal("[0x000C0001] database unavailable"));
+                    return Err(fixed(Code::Internal, "[0x000C0001] database unavailable"));
                 }
             };
             // (the policy statement also reads the owner's standing: no second query per stream)
@@ -5696,7 +5703,7 @@ async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String
         .await
         .map_err(db_status)?;
     let Some(record) = row else {
-        return Err(Status::not_found("[0x000C000A] Cluster not found"));
+        return Err(fixed(Code::NotFound, "[0x000C000A] Cluster not found"));
     };
     Ok((record.get("name"), record.get("owner_id")))
 }
@@ -5848,7 +5855,7 @@ async fn consume_reconnect_otp(client: &Client, server_id: Uuid) -> Result<(), S
 
 async fn ensure_server_exists(client: &Client, server_id: Uuid) -> Result<(), Status> {
     if !server_exists(client, server_id).await? {
-        return Err(Status::not_found("[0x000C000B] Server not found"));
+        return Err(fixed(Code::NotFound, "[0x000C000B] Server not found"));
     }
     Ok(())
 }
@@ -6149,9 +6156,11 @@ fn identity_refusal() -> grpc::Welcome {
 /// logs to the operator's side.
 const IDENTITY_REFUSAL_TEXT: &str = "[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
 
-fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(value)
-        .map_err(|_| Status::invalid_argument(format!("[0x000C000C] invalid {field_name}")))
+/// `refusal` is the whole answer text (`[0x000C000C] invalid <field>`): it names the request FIELD,
+/// a constant of the call site, never the value (VEZHA-253: the text is a `&'static str`, so a
+/// value cannot be interpolated into it).
+fn parse_uuid(value: &str, refusal: &'static str) -> Result<Uuid, Status> {
+    Uuid::parse_str(value).map_err(|_| fixed(Code::InvalidArgument, refusal))
 }
 
 fn to_prost_timestamp(timestamp: Timestamp) -> prost_types::Timestamp {
@@ -6179,7 +6188,7 @@ fn parse_env_i32(key: &str, default_value: i32) -> i32 {
 
 fn db_status(err: tokio_postgres::Error) -> Status {
     error!(error = %crate::error_chain(&err), "grpc database operation failed");
-    let mut status = Status::internal("[0x000C000D] database operation failed");
+    let mut status = fixed(Code::Internal, "[0x000C000D] database operation failed");
     // The class is decided HERE, where the driver's error is still typed (VEZHA-231). The text
     // is one fixed text for every database failure (VEZHA-182) and says nothing about the class;
     // the marker travels in the status's in-process `source`, which tonic never puts on the wire.

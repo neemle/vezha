@@ -626,7 +626,7 @@ async fn a_healthy_database_is_served_as_before() {
                 pool.get()
                     .await
                     .map(|_| ())
-                    .map_err(|_| Status::internal("pool"))
+                    .map_err(|_| fixed(Code::Internal, "pool"))
             }
         }
     })
@@ -968,7 +968,7 @@ async fn many_waiters_on_one_successful_reconnect_make_one_attempt() {
             pool.get_as(class)
                 .await
                 .map(|_| ())
-                .map_err(|_| Status::internal("pool"))
+                .map_err(|_| fixed(Code::Internal, "pool"))
         }
     })
     .await;
@@ -1086,7 +1086,7 @@ async fn enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_re
             };
             tokio::time::timeout(outside, call)
                 .await
-                .unwrap_or_else(|_| Err(Status::deadline_exceeded("still waiting: no bound")))
+                .unwrap_or_else(|_| Err(fixed(Code::DeadlineExceeded, "still waiting: no bound")))
         }
     })
     .await;
@@ -1186,7 +1186,7 @@ async fn a_step_inside_the_call_bound_is_answered_as_before() {
     assert_eq!(answer.unwrap(), 7);
     let refused = service
         .state
-        .within_db_bound(async { Err::<(), _>(Status::not_found("kept as it was")) })
+        .within_db_bound(async { Err::<(), _>(fixed(Code::NotFound, "kept as it was")) })
         .await
         .expect_err("the step's own error");
     assert_eq!(
