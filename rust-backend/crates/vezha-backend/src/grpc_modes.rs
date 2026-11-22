@@ -1788,8 +1788,8 @@ impl AgentHub {
         self.count_live_sessions(None).await
     }
 
-    /// [`AgentHub::live_session_counts`] of one server.
-    #[cfg(test)]
+    /// [`AgentHub::live_session_counts`] of one server (the platform-admin server list reads it,
+    /// VEZHA-93; it was compiled for tests only before).
     pub(crate) async fn live_session_counts_of(&self, server_id: Uuid) -> LiveSessionCounts {
         self.count_live_sessions(Some(server_id)).await
     }

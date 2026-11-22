@@ -1009,7 +1009,7 @@ the 2099, the past-and-future, the boundary and the plain activation tests (see 
 Owner notes (found while reading the siblings; NOT changed here, VEZHA-86 / VEZHA-76 and the dashboard tickets own them):
 - `GET /api/platform-admin/clusters` counts `activeLicenseCount` as the owner's licences with `is_active` and no
   `deleted_at`: a paused, not yet started or expired licence still counts (the same family as VEZHA-86). Its
-  `servers[].activeLicenseLevel` / `activeLicenseId` are always null (VEZHA-93).
+  `servers[].activeLicenseLevel` / `activeLicenseId` were always null; VEZHA-93 shows the same licence as this list.
 - The admin dashboard's `serversByLicense` reads `app_users.license_level` (the legacy per-user column), not the
   assignments: it is not the flaw above but it does not follow the entitlement check either (VEZHA-149 area).
 - The list ranks by newest activation and shows `Free` / unknown levels while the handshake ranks by level and licenses
@@ -1039,6 +1039,106 @@ assignment, the licence start and the licence end) and requires the same yes or 
 the new day when fewer than two minutes remain to the database's midnight (a run that crossed midnight saw every
 relative date one day older: days remaining 39 for 40, a licence "ending today" expired), with a plain test of the
 wait rule.
+
+### Platform-admin read models: what they carry (VEZHA-93)
+
+The ticket (found by VEZHA-46) said the admin read models carry fields that never hold data and asked to "populate or
+remove". The slice's decision: POPULATE a field where exactly one authoritative source already exists on the tip, leave a
+field whose semantics nobody defined and record an owner decision; no field was removed (the frontend model declares them
+all). Step 0 re-read each field on the tip with the recorded real-route snapshots (the DB tier of suite 2: the
+fixture's rows are known) before changing anything:
+
+| Route | Field | Value on the tip | Source used now | Result |
+|---|---|---|---|---|
+| `GET /platform-admin/users` | `blockedAt` | absent | the user row's `blocked_at`, the instant the user-update answers (`admin_user_to_response`) and the customer list carry (same `to_rfc3339`) | ADDED (additive): the blocked fixture user shows its 2025-01-01 instant, the others `null` |
+| same | `deletedAt` | absent | none: a deleted user is not listed (`deleted_at IS NULL`, unchanged) | not added (it could only be `null`); `PUT` answers keep theirs |
+| same | `isInGracePeriod` | always `false` | none live (see owner decision 1) | left |
+| same | `effectiveLicenseLevel` | always equals `licenseLevel` | none live (see owner decision 1) | left |
+| `GET /platform-admin/clusters` `servers[]` | `activeLicenseLevel`, `activeLicenseId` | always `null` | `listed_licences_of_servers` (VEZHA-100: `first_in_force`, the entitlement check's predicate, the level as stored, one statement for all listed servers) | POPULATED: web-01 shows `Total` and its licence id; db-01, b-01, app-01 stay `null` |
+| same | `lastSeenAt` | already mapped since VEZHA-173 (web-01 shows `<ts>`, the never-heard servers `null`) | `servers.last_seen_at` | regression only (the old note in `PINNED_QUESTIONABLE` that the snapshots show null was stale) |
+| `GET /platform-admin/servers` | `activeSshSession`, `activeVncSession` | constants `false` | `AgentHub::live_session_counts_of(server)` (VEZHA-149): `terminals > 0`, `vnc > 0`, this node only, in both the database and the in-memory path | POPULATED |
+| `GET /platform-admin/customers` | `activeSshSessions`, `activeVncSessions` | constant `0` (`0::BIGINT` in the statement) | would be the sum of the hub's per-node counts over the customer's servers | left, not named by the acceptance (see "left" below) |
+
+Pin rows re-recorded (every diff line reviewed; nothing else of any snapshot moved):
+
+| Snapshot | Row | Before | After | Why |
+|---|---|---|---|---|
+| `platform_admin/list_users_as_platform_admin` | every user row | no `blockedAt` | `"blockedAt": null` | the field is carried |
+| same | `blocked` | no `blockedAt` | `"blockedAt": "<ts>"` | the fixture's blocked user |
+| `platform_admin/list_users_in_memory_lists_the_caller_only` | the caller's row | no `blockedAt` | `"blockedAt": null` | same |
+| `platform_admin/list_clusters_as_platform_admin` | web-01 | `activeLicenseId` / `activeLicenseLevel` `null` | `<license-total>` / `Total` | the active licence is shown |
+| `platform_admin/list_clusters_filtered_by_an_owner_with_inactive_licences` (the owner of web-01) | web-01 | same | same | same |
+
+`list_clusters_filtered_by_owner` (another owner whose only server has a deactivated assignment), `list_clusters_in_memory`,
+every other row of the two cluster snapshots above and the server-list snapshots (no case there has a session) are
+byte-identical.
+
+Owner decisions (recorded, nothing decided here):
+
+1. `GET /platform-admin/users`' `isInGracePeriod` and `effectiveLicenseLevel` (each is declared in the frontend model,
+   read by no component). The only definition in the project is SDD-001 of the design archive (spec 10.1): a customer is
+   in a 30-day grace period after `created_at` and its effective level is `Total` during it, the stored level after.
+   The live backend never implemented it: entitlement is decided per SERVER by `licence_resolver` (VEZHA-162), every
+   gate and the agent handshake use that, and SDD-033 gave each enrolled server its own 30-day `Total` licence, which is
+   what replaced the customer grace; there is no customer-level resolver to reuse. Populating the fields from SDD-001
+   would show the admin a level that gates nothing (a second definition next to the per-server one). Options: (a) keep
+   the two fields as they are (constant `false` / the stored level) and document them as legacy; (b) derive
+   `effectiveLicenseLevel` as the highest level among the customer's servers' active licences (a new definition) and drop
+   `isInGracePeriod`; (c) implement SDD-001 literally (30 days from `created_at`) and make the gates agree, a behaviour
+   change for every new customer; (d) remove both fields from the DTO and the frontend model (a contract change). Until
+   decided: (a), unchanged.
+2. The customer list's `activeSshSessions` / `activeVncSessions` (constant `0`). The hub counts live sessions per server
+   on this node only; a customer's count would be the sum over the customer's servers on this node, which is a per-node
+   figure like the dashboard's. Whether to show it, and whether a multi-node deployment needs a shared count, is not
+   decided.
+3. `activeSshSession` / `activeVncSession` of the server list are per node (a session whose browser socket is on
+   another backend node of a multi-node deployment shows on that node's answer only, as the dashboard counters do);
+   a docker-exec session is in neither flag.
+
+New tests (database tier unless marked): `http_characterization_admin_tests`:
+`the_user_list_shows_blocked_at_like_the_customer_list_and_the_user_updates` (blocked user shows the instant of the
+customer list and of a user-update answer, unblocked users `null`, a deleted user not listed, a block shows at once and
+an unblock takes it off), `the_cluster_list_shows_each_servers_active_licence_the_server_list_shows_and_its_last_seen_at`
+(the cluster list and the server list agree for every server; a paused, an expired and a not-yet-started licence is not
+shown although assigned; an active `Level360` shows in its stored spelling; `lastSeenAt` is the stored instant, `null`
+when never heard); `http_characterization_streaming_tests`:
+`the_platform_admin_server_list_shows_the_live_terminal_and_vnc_sessions_of_a_server` (a registered fake agent with a
+terminal tunnel shows `activeSshSession` only, a VNC session `activeVncSession`, a close takes the flag off, no other
+server shows one); plain tier, `live_session_count_tests`:
+`the_server_list_flags_follow_the_live_sessions_of_each_server` (terminal, VNC, docker-exec, a NATS-relayed session,
+all closed). The existing plain test `the_admin_server_summary_carries_last_seen_at_when_the_server_has_one` stays.
+
+QA of VEZHA-93 (independent): one test added, `http_characterization_admin_tests`:
+`the_cluster_list_shows_the_newest_licence_in_force_when_a_server_holds_two` (database tier). The dev's world held at most
+one licence in force per server, so a cluster list that picked the HIGHEST level instead of the first in force (the newest
+activation, the server list's rule) was not caught: a planted failure of exactly that passed the dev's cluster test and
+fails this one. Findings left to the owner (nothing here changes behaviour):
+
+* The two lists show the licence the server list has shown since VEZHA-100, the newest activation in force. The level the
+  agent is told (`try_effective_license_level`, `resolve_effective_licence`) is the HIGHEST in force. When a server holds
+  two licences in force at once, "active licence" of the admin lists and the effective level can differ.
+* `activeSshSession` / `activeVncSession` count the sessions whose browser socket is on the node that answers (the hub's
+  `tunnel_senders` plus the NATS-relayed `remote_sessions` of that node); a session whose browser socket is on another node
+  shows there only, so behind a load balancer the flag can be a false `false`, never a stale `true`. The admin servers page
+  loads once (no refresh) and renders a bare check mark for `true`, so it is a snapshot of the moment the page loaded.
+* `AgentHub::live_session_counts_of` takes the registry read lock and the relay mutex once PER ROW and scans every tunnel
+  each time (cost rows x tunnels): negligible at today's sizes; a per-server map from one scan would make a page of
+  thousands of rows linear. Not redesigned.
+* Swagger: `GET /platform-admin/servers` (the list that carries the session flags) has no path entry at all, and
+  `AdminUserResponse` (used for `GET /platform-admin/users`) omits `email`, `licenseExpiresAt`, `isInGracePeriod`,
+  `effectiveLicenseLevel` and, on the PUT answers, `deletedAt`; both were so before VEZHA-93.
+* `getUsers()` of the frontend platform-admin service is not called by any component, so no screen renders the user list's
+  `blockedAt` (the customer list screen reads its own `blockedAt`).
+* SDD-001 (spec 10.1, archived design) DOES define the grace period and the effective level (30 days from `created_at` is
+  `Total`; admin DTO carries `IsInGracePeriod` and `EffectiveLicenseLevel`). It is a definition nobody implemented and the
+  live entitlement moved to the per-server resolver, so the dev's "no live definition" is right and "no definition anywhere"
+  would not be: the owner decision above stands (options a to d).
+
+`grpc_modes::AgentHub::live_session_counts_of` was compiled for tests only (`#[cfg(test)]`); the one line is removed so
+the server list can call it (its body and semantics are untouched): a deliberate, minimal touch of `grpc_modes.rs`,
+kept in its own commit. `swagger.json` documents `blockedAt` on `AdminUserResponse` and the meaning of the three
+nullable fields of `AdminServerSummaryResponse`; the `swagger_spec` pin is re-recorded in one line (length and SHA-256
+of the CR-stripped file); other branches in flight re-record the same line, the TL reconciles.
 
 ### The metrics vacuum: one at a time, bounded, not back to back (VEZHA-83)
 

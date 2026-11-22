@@ -445,3 +445,75 @@ fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() 
         "a NATS relay (terminal, or VNC and exec) does not record its session"
     );
 }
+
+/// A row of the platform-admin server list for `server`, both flags off.
+fn admin_row(server: Uuid) -> crate::AdminServerRow {
+    crate::AdminServerRow {
+        id: server.to_string(),
+        name: "web-01".to_string(),
+        alias: None,
+        hostname: None,
+        os: None,
+        cluster_id: Uuid::nil().to_string(),
+        cluster_name: "c".to_string(),
+        owner_id: Uuid::nil().to_string(),
+        owner_email: "o@example.test".to_string(),
+        platform_paused: false,
+        ip_stick_mode: true,
+        ingest_mode: "Active".to_string(),
+        active_license_level: None,
+        active_license_id: None,
+        license_days_remaining: None,
+        active_ssh_session: false,
+        active_vnc_session: false,
+        created_at: "2025-01-01T00:00:00+00:00".to_string(),
+    }
+}
+
+/// VEZHA-93: the platform-admin server list's `activeSshSession` / `activeVncSession` (constants
+/// `false` before) come from the hub's live sessions of each server: a terminal is SSH only, a
+/// VNC session VNC only, a docker-exec tunnel neither, a session relayed over NATS counts like a
+/// local one, and a closed session takes its flag off.
+#[tokio::test]
+async fn the_server_list_flags_follow_the_live_sessions_of_each_server() {
+    let hub = AgentHub::new();
+    let (terminal_server, vnc_server, exec_server, quiet_server) = (
+        online_server(&hub).await,
+        online_server(&hub).await,
+        online_server(&hub).await,
+        online_server(&hub).await,
+    );
+    let flags = |rows: &[crate::AdminServerRow]| -> Vec<(bool, bool)> {
+        rows.iter()
+            .map(|row| (row.active_ssh_session, row.active_vnc_session))
+            .collect()
+    };
+    let mut rows: Vec<_> = [terminal_server, vnc_server, exec_server, quiet_server]
+        .into_iter()
+        .map(admin_row)
+        .collect();
+    crate::mark_live_sessions(&hub, &mut rows).await;
+    assert_eq!(flags(&rows), vec![(false, false); 4], "nothing is open");
+
+    let terminal = open(&hub, terminal_server, TERMINAL).await;
+    let vnc = open(&hub, vnc_server, VNC).await;
+    let _exec = open(&hub, exec_server, EXEC).await;
+    crate::mark_live_sessions(&hub, &mut rows).await;
+    assert_eq!(
+        flags(&rows),
+        vec![(true, false), (false, true), (false, false), (false, false)]
+    );
+
+    // a session whose browser socket is here and whose agent stream is on another node
+    let relayed = hub.track_remote_session(quiet_server, TunnelKind::Terminal);
+    crate::mark_live_sessions(&hub, &mut rows).await;
+    assert!(rows[3].active_ssh_session, "a relayed session counts");
+
+    drop((terminal, vnc, relayed));
+    crate::mark_live_sessions(&hub, &mut rows).await;
+    assert_eq!(
+        flags(&rows),
+        vec![(false, false); 4],
+        "closed sessions take their flags off (the flags are recomputed, never kept)"
+    );
+}

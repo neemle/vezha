@@ -1719,8 +1719,16 @@ struct UserLicenseResponse {
     platform_paused: bool,
     ip_mismatch_policy: String,
     created_at: String,
+    /// Always `false`: the live platform has no definition of a customer grace period (owner
+    /// decision, VEZHA-93, TESTING.md). Kept for the contract; nothing in the UI reads it.
     is_in_grace_period: bool,
+    /// Always the stored `licenseLevel`: no customer-level effective-level resolver exists (the
+    /// resolver is per server). Owner decision, VEZHA-93, TESTING.md.
     effective_license_level: String,
+    /// When a platform admin blocked the account (the value `PUT .../users/{id}/...` answers
+    /// carry as `blockedAt`, one mapper of the instant: VEZHA-93); `null` when not blocked. A
+    /// deleted account is not listed at all, so there is no `deletedAt` here.
+    blocked_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -10215,12 +10223,27 @@ async fn list_admin_clusters_db(
         .await
         .map_err(|e| db_error("failed to list admin cluster servers", e))?;
 
+    // The active licence of each listed server is the one the admin server list shows
+    // (VEZHA-100: `listed_licences_of_servers`, the entitlement check's predicate), in the same
+    // spelling; a server that holds none stays `null` (VEZHA-93).
+    let listed_server_ids: Vec<Uuid> = server_rows
+        .iter()
+        .filter(|row| indices.contains_key(&row.get::<_, Uuid>("cluster_id")))
+        .map(|row| row.get::<_, Uuid>("id"))
+        .collect();
+    let mut licences = listed_licences_of_servers(client, &listed_server_ids)
+        .await
+        .map_err(|e| db_error("failed to list admin cluster servers", e))?;
+
     for row in &server_rows {
         let server = server_from_row(row);
         if let Some(index) = indices.get(&server.cluster_id) {
-            clusters[*index]
-                .servers
-                .push(admin_server_summary_to_response(&server));
+            let mut summary = admin_server_summary_to_response(&server);
+            if let Some(licence) = licences.remove(&server.id) {
+                summary.active_license_level = Some(licence.level);
+                summary.active_license_id = Some(licence.license_id.to_string());
+            }
+            clusters[*index].servers.push(summary);
         }
     }
 
@@ -10364,13 +10387,34 @@ async fn list_admin_servers(
     let owner_id = query.owner_id.as_deref();
     let cluster_id = query.cluster_id.as_deref();
 
-    if let Some(ref pool) = state.business_db {
+    let Json(mut rows) = if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        return list_admin_servers_db(client, owner_id, cluster_id).await;
-    }
+        list_admin_servers_db(client, owner_id, cluster_id).await?
+    } else {
+        list_admin_servers_in_memory(state.clone(), owner_id, cluster_id).await?
+    };
 
-    list_admin_servers_in_memory(state, owner_id, cluster_id).await
+    // The live sessions come from the hub of THIS node, whatever the store (VEZHA-93).
+    mark_live_sessions(&state.agent_hub, &mut rows).await;
+    Ok(Json(rows))
+}
+
+/// Sets `activeSshSession` / `activeVncSession` of each row from the hub's live sessions of that
+/// server on this node ([`grpc_modes::AgentHub::live_session_counts_of`], VEZHA-149: the terminal
+/// and VNC tunnels of the registry plus the sessions relayed over NATS whose browser socket is
+/// here): true when at least one is open. A session whose browser socket is on another node of a
+/// multi-node deployment is that node's to show, so this is a per-node view (as the dashboard's
+/// counters are). Docker-exec tunnels are in neither field (as on the dashboard).
+async fn mark_live_sessions(hub: &grpc_modes::AgentHub, rows: &mut [AdminServerRow]) {
+    for row in rows {
+        let Ok(server_id) = Uuid::parse_str(&row.id) else {
+            continue;
+        };
+        let live = hub.live_session_counts_of(server_id).await;
+        row.active_ssh_session = live.terminals > 0;
+        row.active_vnc_session = live.vnc > 0;
+    }
 }
 
 async fn list_admin_servers_db(
@@ -16783,6 +16827,7 @@ fn user_license_to_response(user: &User) -> UserLicenseResponse {
         created_at: to_rfc3339(user.created_at),
         is_in_grace_period: false,
         effective_license_level: user.license_level.clone(),
+        blocked_at: user.blocked_at.map(to_rfc3339),
     }
 }
 
