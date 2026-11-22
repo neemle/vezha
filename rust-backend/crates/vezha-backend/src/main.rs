@@ -8101,7 +8101,7 @@ async fn list_incidents_by_cluster(
             .map_err(|err| db_error("count incidents", err))?;
         let total = t.get::<_, i64>("total");
         let list_sql = format!(
-            "SELECT * FROM incidents WHERE cluster_id = $1 AND {filter} \
+            "{INCIDENT_WITH_SERVER_NAME_SQL} WHERE cluster_id = $1 AND {filter} \
              ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
             filter_params.len() + 1,
             filter_params.len() + 2
@@ -8114,42 +8114,9 @@ async fn list_incidents_by_cluster(
             .await
             .map_err(|err| db_error("list incidents", err))?;
 
-        let mut items: Vec<IncidentResponse> = rows
-            .iter()
-            .map(incident_from_row)
-            .map(|incident| incident_to_response(&incident))
-            .collect();
-
-        // Resolve server display names
-        let server_ids: Vec<Uuid> = items
-            .iter()
-            .filter_map(|i| i.server_id.as_ref())
-            .filter_map(|s| Uuid::parse_str(s).ok())
-            .collect();
-        if !server_ids.is_empty() {
-            let name_rows = client
-                .query(
-                    "SELECT id, COALESCE(alias, hostname, name) AS display_name \
-                     FROM servers WHERE id = ANY($1)",
-                    &[&server_ids],
-                )
-                .await
-                .unwrap_or_default();
-            let name_map: HashMap<String, String> = name_rows
-                .iter()
-                .map(|r| {
-                    (
-                        r.get::<_, Uuid>("id").to_string(),
-                        r.get::<_, String>("display_name"),
-                    )
-                })
-                .collect();
-            for item in &mut items {
-                if let Some(ref sid) = item.server_id {
-                    item.server_name = name_map.get(sid).cloned();
-                }
-            }
-        }
+        // VEZHA-120: the server name comes with the row (`INCIDENT_WITH_SERVER_NAME_SQL`), as on
+        // the by-id read and the acknowledge answer
+        let items: Vec<IncidentResponse> = rows.iter().map(incident_response_from_row).collect();
 
         return Ok(Json(IncidentListResponse {
             total,
@@ -8203,7 +8170,10 @@ async fn get_incident(
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         let incident_row = client
-            .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+            .query_opt(
+                format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
+                &[&incident_id],
+            )
             .await
             .map_err(|err| db_error("failed to load incident", err))?;
         let Some(incident_row) = incident_row else {
@@ -8242,17 +8212,7 @@ async fn get_incident(
         )
         .await?;
 
-        let mut resp = incident_to_response(&incident);
-        // Resolve server alias/name
-        if let Some(sid) = incident.server_id {
-            if let Ok(Some(srow)) = client.query_opt(
-                "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name FROM servers WHERE id = $1",
-                &[&sid],
-            ).await {
-                resp.server_name = Some(srow.get::<_, String>("display_name"));
-            }
-        }
-        return Ok(Json(resp));
+        return Ok(Json(incident_response_from_row(&incident_row)));
     }
 
     let store = state.store.read().await;
@@ -8659,12 +8619,15 @@ async fn acknowledge_incident(
     // Re-read the incident (the statement does not see its own writes; a call that lost a race
     // reads the winner's acknowledgement)
     let updated_row = client
-        .query_one("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+        .query_one(
+            format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
+            &[&incident_id],
+        )
         .await
         .map_err(|err| db_error("failed to reload incident", err))?;
-    let updated = incident_from_row(&updated_row);
 
-    Ok(Json(incident_to_response(&updated)))
+    // VEZHA-120: the same server name as the list and the by-id read (one select)
+    Ok(Json(incident_response_from_row(&updated_row)))
 }
 
 async fn get_cluster_stats(
@@ -16534,6 +16497,26 @@ fn alert_rule_to_response(rule: &AlertRule) -> AlertRuleResponse {
         group_id: rule.group_id.map(|id| id.to_string()),
         created_at: to_rfc3339(rule.created_at),
     }
+}
+
+/// VEZHA-120: THE select of every route that answers the incident object (the list, the by-id
+/// read and the acknowledge answer; each appends its own `WHERE`). The `server_name` column is
+/// the one name of the incident's server: its alias unless that is empty, else its name, and NULL
+/// only when the server row does not exist. It used to be resolved three ways (the list: alias,
+/// else hostname, else name, an empty alias kept as ""; the by-id read: alias unless empty, else
+/// name; the acknowledge answer: never, `null`). `alert_eval.rs` names the server in its
+/// notifications by the same rule. Read it with [`incident_response_from_row`], nothing else.
+const INCIDENT_WITH_SERVER_NAME_SQL: &str = "SELECT incidents.*, \
+     (SELECT COALESCE(NULLIF(s.alias, ''), s.name) FROM servers s \
+      WHERE s.id = incidents.server_id) AS server_name \
+     FROM incidents";
+
+/// The incident object of a row of [`INCIDENT_WITH_SERVER_NAME_SQL`]: the one mapping of the
+/// server field (`serverId` from the row, `serverName` from its `server_name` column).
+fn incident_response_from_row(row: &tokio_postgres::Row) -> IncidentResponse {
+    let mut response = incident_to_response(&incident_from_row(row));
+    response.server_name = row.get("server_name");
+    response
 }
 
 fn incident_to_response(incident: &Incident) -> IncidentResponse {

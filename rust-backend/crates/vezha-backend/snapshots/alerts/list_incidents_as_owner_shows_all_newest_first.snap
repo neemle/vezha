@@ -17,7 +17,7 @@ content-type: application/json
       "isGlobal": false,
       "metadataJson": "{\"rule_id\":\"<rule-owner>\",\"metric_key\":\"cpu.total\",\"avg_value\":97.5,\"threshold\":95}",
       "serverId": "<server-web>",
-      "serverName": "web-01.example.test",
+      "serverName": "web-01",
       "severity": "Critical",
       "startedAt": "<ts>",
       "type": "MetricAlert"
@@ -32,7 +32,7 @@ content-type: application/json
       "isGlobal": false,
       "metadataJson": null,
       "serverId": "<server-web>",
-      "serverName": "web-01.example.test",
+      "serverName": "web-01",
       "severity": "Warning",
       "startedAt": "<ts>",
       "type": "MetricAlert"
@@ -62,7 +62,7 @@ content-type: application/json
       "isGlobal": false,
       "metadataJson": null,
       "serverId": "<server-web>",
-      "serverName": "web-01.example.test",
+      "serverName": "web-01",
       "severity": "Warning",
       "startedAt": "<ts>",
       "type": "MetricAlert"
