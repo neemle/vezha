@@ -485,8 +485,9 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/channel_config.rs`, `src/channel_config_tests.rs`, `src/channel_config_route_tests.rs`, `src/channel_config_qa_tests.rs` | (VEZHA-127) what a notification channel may be created with: the pure validation (type in any case, Email address, Telegram `chat_id`, the 8 KiB cap), its unit tests, and the route tests (plain tier and database tier, a mixed-case channel through send-otp); see "Notification channel validation" |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name only; the `0x000C0007` entry was removed by VEZHA-176), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
+| `src/admin_server_licence_tests.rs` | (VEZHA-100) the licence `GET /api/platform-admin/servers` shows as a server's active one, 10 database-tier tests (one of them asks the list and the agent handshake loader about the same rows) and one plain test of the wait that keeps them clear of the database midnight, with dates relative to the database's `CURRENT_DATE`: a future (2099) assignment, a licence not yet started, an expired, paused, cancelled, deleted or deactivated one is not shown; a started one is shown with its level text, id and days remaining; the start-day boundary; past plus future assignment; see "Platform-admin server list: the active licence" |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
-| `src/licence_resolver.rs`, `src/licence_resolver_tests.rs` | the pure resolver of the licence an agent is told at the handshake (VEZHA-162): paused, not-yet-active, expired and unknown-level assignments do not licence, the highest level wins (ties: latest expiry), the expiry is the winner's; the date is an argument (the database's `CURRENT_DATE`). 17 plain tests (state table, level order, ties, every date boundary, unknown levels, clock, input order); the handshake and policy-refresh tests through a real database are `the_handshake_tells_the_licence_the_resolver_decides` and `a_licence_paused_while_the_agent_is_connected_stops_it_at_the_next_policy_refresh` in `grpc_ingress_tests.rs` |
+| `src/licence_resolver.rs`, `src/licence_resolver_tests.rs` | the pure resolver of the licence an agent is told at the handshake (VEZHA-162): paused, not-yet-active, expired and unknown-level assignments do not licence, the highest level wins (ties: latest expiry), the expiry is the winner's; the date is an argument (the database's `CURRENT_DATE`). 27 plain tests (state table, level order, ties, every date boundary, unknown levels, clock, input order, and since VEZHA-100 the agreement of the server list with the check); the handshake and policy-refresh tests through a real database are `the_handshake_tells_the_licence_the_resolver_decides` and `a_licence_paused_while_the_agent_is_connected_stops_it_at_the_next_policy_refresh` in `grpc_ingress_tests.rs` |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
 Licence level spellings and the HTTP copies of the licence rules (VEZHA-162, QA round). One level parser
@@ -499,8 +500,10 @@ which validates nothing, and by the UI). The agent handshake, the 30 s refresh, 
 (`compute_license_days`, the alert evaluator's `license.days_until_expiry`: nearest end among licences that
 licence the server) and the HTTP effective level (the level shown in the server list and detail and the Total
 gate `require_total_license`) all load the assignments with `grpc_modes::load_licence_of_server`. The admin
-server list subqueries and the licence labels (`license_is_active_today!`) are NOT swapped: owner decisions,
-see the ticket. Read-only SQL for the owner to count the licence rows per level spelling in production (run it
+server list's licence subqueries were NOT swapped by that ticket (owner decision); VEZHA-100 has since made the
+list judge the active licence by the entitlement check's predicate (see "Platform-admin server list: the active
+licence", below), without ranking levels. The licence labels (`license_is_active_today!`) are still not swapped.
+Read-only SQL for the owner to count the licence rows per level spelling in production (run it
 on the business database yourself; nothing here runs it):
 
 ```sql
@@ -948,6 +951,94 @@ How the runner behaves (details in the `characterization.rs` header):
   group left in `DEFERRED_GROUPS` is the prometheus scrape endpoints.
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
+
+### Platform-admin server list: the active licence (VEZHA-100)
+
+Defect (found by the dev round of VEZHA-46, pinned by its snapshot, re-proved on the tip of the train before
+the fix): `GET /api/platform-admin/servers` took a server's active licence from three subqueries that picked the
+newest assignment that was not deactivated, whose licence was `is_active` and not deleted, WITHOUT looking at the
+assignment's `activates_at`, the licence's own `start_date` / `end_date` or its `paused_at`. A licence assigned
+from 2099 was listed as the active one with its level, id and days remaining (app-01 in the fixture showed
+`Level360`), and so were an expired and a paused licence.
+
+Fix: the three subqueries are gone; the list loads the assignments of the listed servers in ONE statement (newest
+activation first, with the database's own `CURRENT_DATE`, the day the agent handshake judges by, VEZHA-180) and the
+active one is the first that `licence_resolver::first_in_force` accepts. That function is a one-liner over
+`licence_resolver::in_force`, the predicate of the entitlement check (`resolve_effective_licence`, the handshake and the
+30 s refresh): licence not paused / deleted / cancelled, assignment not deactivated, `activates_at <= today`, licence
+`start_date <= today <= end_date`. There is ONE definition, not a second SQL; the plain tests prove the list and the
+check agree on every way of not being in force. Response shape, field names and the swagger document are unchanged
+(no new field: a server with only a future assignment shows `activeLicenseLevel`, `activeLicenseId` and
+`licenseDaysRemaining` as null, like one with no assignment). No migration.
+
+Not changed on purpose, so that a server that holds a currently valid licence is listed byte for byte as before: the
+level is shown as stored (`Level360`, not the canonical `360`), of several licences in force the NEWEST activation is
+shown (the entitlement check ranks levels, the highest wins) and an in-force licence of level `Free` or of an unknown text
+is still shown (the check licenses nothing for them). Pinned by tests, owner notes below.
+
+Pin (VEZHA-46), reviewed line by line: TWO snapshots changed and nothing else (the dev round re-recorded only the
+first by hand and wrote "the filtered variants are unchanged"; the QA run of `database_cases_match_their_snapshots`
+found that `list_servers_filtered_by_owner` also lists app-01 and failed on the same three lines: 1 of 236 cases,
+the other 235 matched; the second file was edited by hand with the same three lines and the case re-run).
+
+| snapshot / case | field | before | after | why |
+|---|---|---|---|---|
+| `platform_admin/list_servers_as_platform_admin` (app-01, assignment from 2099-01-01) | `activeLicenseId` | `<license-360>` | `null` | the assignment has not started |
+| same | `activeLicenseLevel` | `Level360` | `null` | same |
+| same | `licenseDaysRemaining` | `<days>` | `null` | same |
+| `platform_admin/list_servers_filtered_by_owner` (QA: the same app-01 row) | the same three fields | `<license-360>`, `Level360`, `<days>` | `null`, `null`, `null` | same |
+
+web-01 (valid Total plus a newer assignment of a deleted licence: still Total), db-01 (cancelled licence), b-01
+(deactivated assignment) and every other row, and the other filtered variants, are byte-identical. The matching
+`PINNED_QUESTIONABLE` entry is gone and the fixture comment says app-01 shows none.
+
+New tests. Plain tier (`licence_resolver_tests.rs`, 4, and the midnight wait rule in `admin_server_licence_tests.rs`, 1): the list and the check agree on each of eight ways of not
+being in force (assignment from tomorrow, from 2099, licence not started, ended yesterday, paused, deleted,
+cancelled, deactivated); `first_in_force` takes the first in force in the given order (future skipped; of two in force
+the newest, not the higher level); the start-day boundary (the day before no, the day itself yes) equals the check's;
+a `Free` / unknown level in force is listed although the check licenses nothing. Database tier
+(`admin_server_licence_tests.rs`, 10 (the nine of the dev round, then the agreement test of QA below), every date relative to the database's `CURRENT_DATE`, so the clock is the
+database's and the boundary is exact): assignment from 2099 not active; a started assignment shows its level text, its
+licence id and `end_date - today` days; expired not active and a licence that ends today still active (0 days); one past
+and one future assignment shows the past one although the future one is the newest; an assignment that activates today
+is shown and one that activates tomorrow is not; a licence whose own `start_date` is in the future is not shown; a
+paused, cancelled, deleted and deactivated one is not shown; of two in force the newest is shown, a `Free` one is shown;
+no assignment and an empty list are unchanged. Planted failure: removing `a.activates_at <= now` from `in_force` fails
+the 2099, the past-and-future, the boundary and the plain activation tests (see the ticket report).
+
+Owner notes (found while reading the siblings; NOT changed here, VEZHA-86 / VEZHA-76 and the dashboard tickets own them):
+- `GET /api/platform-admin/clusters` counts `activeLicenseCount` as the owner's licences with `is_active` and no
+  `deleted_at`: a paused, not yet started or expired licence still counts (the same family as VEZHA-86). Its
+  `servers[].activeLicenseLevel` / `activeLicenseId` are always null (VEZHA-93).
+- The admin dashboard's `serversByLicense` reads `app_users.license_level` (the legacy per-user column), not the
+  assignments: it is not the flaw above but it does not follow the entitlement check either (VEZHA-149 area).
+- The list ranks by newest activation and shows `Free` / unknown levels while the handshake ranks by level and licenses
+  nothing for them; aligning the list with the handshake's winner (and the canonical spelling) would change the payload
+  of servers that hold a valid licence today and is an owner decision.
+- `grpc_modes::load_licence_of_server` and the list's loader select the same assignment columns twice (the
+  list needs the licence id, which `LicenceOfServer` does not carry); one loader returning the rows is a refactor for
+  when `grpc_modes.rs` is free.
+- The customer-facing readers (`effective_license_level` in the cluster server list and detail, the Total gate) already
+  use the entitlement check: no flaw found. The licence list's `isActive` and the assignment list's `isPending` labels
+  already judge by the database's date.
+
+QA of VEZHA-100. One clock: the list's loader, the handshake's `load_licence_of_server` and the old subqueries all
+judge by the database's own `CURRENT_DATE` read in the statement that loads the assignments (`activates_at`,
+`deactivated_at`, `start_date` and `end_date` are all `DATE` columns, so there is no date-to-timestamp comparison at
+the boundary); no code of the list or the check reads the application clock. The two statements of the list (servers,
+then the assignments of the listed servers) are not one snapshot: a licence change between them shows the server with
+the newer licence state, harmless. Ties on the same `activates_at` are ordered by `created_at DESC, id` like the
+handshake's loader (the old subqueries left a tie to the planner). Differential against the tip on one world (18
+servers: valid 360 / Total / bare 720, none, two in force, Free, unknown level, cancelled, deleted, deactivated,
+assignment today, ends today: byte-identical; changed: 2099, assignment from tomorrow, licence not started, and also
+the expired licence (days remaining -1) and the paused one, which the shared predicate rightly stops listing) and a
+list of 1000 servers with three assignments each: about 0.1 s against about 1.2 s for the three subqueries on a loaded
+host. QA tests: `the_list_and_the_agent_handshake_agree_on_the_same_database_rows` asks the list and
+`load_licence_of_server` about the same database rows (thirteen kinds, boundaries today and tomorrow for the
+assignment, the licence start and the licence end) and requires the same yes or no; the database tests now wait for
+the new day when fewer than two minutes remain to the database's midnight (a run that crossed midnight saw every
+relative date one day older: days remaining 39 for 40, a licence "ending today" expired), with a plain test of the
+wait rule.
 
 ### The metrics vacuum: one at a time, bounded, not back to back (VEZHA-83)
 
