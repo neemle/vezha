@@ -140,6 +140,9 @@ const PUBLISH_PAUSE_MAX_FACTOR: u32 = 4;
 /// never left), to 500 `0x000D0008`; the audit of the integrity writes (VEZHA-211 QA) tells the
 /// two apart by this text, so both sides use the constant.
 pub(crate) const COMMAND_WAITER_DROPPED: &str = "Command waiter dropped";
+/// One in-flight command: the server it was sent to, the generation of the stream it went to
+/// (VEZHA-248) and the sender its result is delivered through.
+type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
@@ -851,13 +854,24 @@ pub struct AgentHub {
     /// `connections` write lock is held, so generations follow registration order.
     next_generation: AtomicU64,
     latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,
-    /// command_id → (server_id_the_command_was_sent_to, oneshot::Sender)
-    /// (TASK-039-B). The server_id is captured at send time and verified
+    /// command_id → (server_id_the_command_was_sent_to, generation_of_the_stream_it_went_to,
+    /// oneshot::Sender) (TASK-039-B). The server_id is captured at send time and verified
     /// when a CommandResult comes back: deliver only if the inbound
     /// agent's authenticated server_id matches. Without scope-keying,
     /// any agent that observed or guessed another server's
     /// (random-UUIDv4) command_id could poison its result.
-    command_waiters: RwLock<HashMap<String, (Uuid, oneshot::Sender<grpc::CommandResult>)>>,
+    ///
+    /// The generation (VEZHA-248) is what ends the wait with the stream: a command can only be
+    /// answered by the stream it was sent to, so the end of that stream, its eviction and its
+    /// replacement ([`AgentHub::deregister_relaying`], [`AgentHub::register_relaying`]) drop the
+    /// senders of ITS generation and the caller is told [`COMMAND_WAITER_DROPPED`] at once
+    /// instead of waiting for its 30 s. A waiter of a newer generation of the same server is
+    /// never touched (generation compare, not server id). The entry is inserted under the
+    /// `connections` READ lock that the generation is read from (`connections` ->
+    /// `command_waiters`; nothing takes them the other way round), so a registration that
+    /// replaces the stream either finds the entry in its sweep, which runs after `connections`
+    /// is released, or is seen by the sender as the newer generation.
+    command_waiters: RwLock<HashMap<String, CommandWaiter>>,
     /// session_id → [`TunnelEntry`] (the server the session was opened for, the generation
     /// of the stream that owns it, the sender). Same scope-key rationale as
     /// `command_waiters`. Wrapped in `Arc` so a `TunnelGuard` can clear the entry on Drop
@@ -877,6 +891,9 @@ pub struct AgentHub {
     /// insert, so a registration replacing the stream cannot slip between the generation check
     /// and the write). The sweep of a generation's tunnels runs AFTER `connections` is released,
     /// never inside it (that would be `connections` -> `tunnel_senders`, the inverted order).
+    /// `command_waiters` comes after `connections` ([`AgentHub::send_command`] inserts its waiter
+    /// under the `connections` read lock) and is dropped from only after `connections` is
+    /// released ([`AgentHub::fail_command_waiters`]); it is never held with `tunnel_senders`.
     /// The flap breaker (`eviction_log`) is a plain `std::sync::Mutex`, a LEAF: nothing is
     /// awaited and no other lock is taken while it is held. NO lock is held while a message is
     /// sent to a replaced stream (`AgentHub::notify_replaced_stream`: `try_send`, and a spawned
@@ -1367,6 +1384,11 @@ impl AgentHub {
             );
             (generation, replaced)
         };
+        // The commands in flight on the stream just replaced can no longer be answered the way
+        // the caller expects (VEZHA-248): fail them now (a newer generation's are not touched).
+        if let Some(old) = &replaced {
+            self.fail_command_waiters(server_id, old.generation).await;
+        }
         // `connections` is released: the flap breaker is a leaf `std` mutex (nothing awaited or
         // locked inside), and the sweep takes `tunnel_senders` (lock order). The stream this
         // registration replaced is superseded: the agent opened a newer one, so it stopped the
@@ -1525,8 +1547,9 @@ impl AgentHub {
     /// already stopped the sessions.
     ///
     /// Everything else the hub keeps per server (license days, cluster collectors,
-    /// remote on-demand config, viewer counts, the NATS relay and the command waiters)
-    /// is not removed at stream end, with or without this check.
+    /// remote on-demand config, viewer counts and the NATS relay) is not removed at stream end,
+    /// with or without this check. The command waiters of THIS generation are: each caller is
+    /// told [`COMMAND_WAITER_DROPPED`] at once (VEZHA-248).
     ///
     /// (Without a NATS client: tests only; the stream task of the service calls
     /// [`AgentHub::deregister_relaying`] with the node's client, VEZHA-240.)
@@ -1564,6 +1587,9 @@ impl AgentHub {
                 false
             }
         };
+        // The commands in flight on THIS stream end with it, whether or not it still owned the
+        // registration (VEZHA-248): its callers are told at once, not after 30 s.
+        self.fail_command_waiters(server_id, generation).await;
         // `connections` is released here: the sweep takes `tunnel_senders` (lock order). No stop
         // is sent for the sessions of these tunnels: the stream that ran them has ended (and a
         // replaced stream's were stopped by the registration that replaced it).
@@ -2000,17 +2026,26 @@ impl AgentHub {
         let (tx, rx) = oneshot::channel();
         // Scope-key: bind the waiter to the server_id we're sending the
         // command to. `deliver_command_result` rejects results whose
-        // inbound agent doesn't match.
-        self.command_waiters
-            .write()
-            .await
-            .insert(command_id.clone(), (server_id, tx));
+        // inbound agent doesn't match. It is also bound to the generation of the stream the
+        // command goes to (VEZHA-248), read under the same `connections` lock as the sender,
+        // so the end of that stream drops it (`fail_command_waiters`).
+        let agent_tx = {
+            let conns = self.connections.read().await;
+            let registration = conns
+                .get(&server_id)
+                .ok_or_else(|| "Agent not connected".to_string())?;
+            self.command_waiters
+                .write()
+                .await
+                .insert(command_id.clone(), (server_id, registration.generation, tx));
+            registration.tx.clone()
+        };
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: command_id.clone(),
             command_type: cmd_type,
             params,
         });
-        if let Err(e) = self.send_payload(server_id, payload).await {
+        if let Err(e) = Self::send_to_agent(&agent_tx, payload).await {
             self.command_waiters.write().await.remove(&command_id);
             return Err(e);
         }
@@ -2513,13 +2548,35 @@ impl AgentHub {
             .sender_of(server_id)
             .await
             .ok_or_else(|| "Agent not connected".to_string())?;
+        Self::send_to_agent(&tx, payload).await
+    }
+
+    /// Sends `payload` on the channel of an agent stream. The `connections` lock is not held
+    /// here: a full channel makes this wait.
+    async fn send_to_agent(
+        tx: &AgentTx,
+        payload: grpc::server_to_agent::Payload,
+    ) -> Result<(), String> {
         let msg = grpc::ServerToAgent {
             payload: Some(payload),
         };
-        // the `connections` lock is not held here: a full channel makes this wait
         tx.send(Ok(msg))
             .await
             .map_err(|_| "Send to agent failed".to_string())
+    }
+
+    /// Drops the senders of the command waiters that were registered for stream `generation` of
+    /// `server_id` (VEZHA-248): each caller gets [`COMMAND_WAITER_DROPPED`] from
+    /// [`AgentHub::await_result`] at once. Called when that stream ended, was evicted or was
+    /// replaced, after `connections` is released. Only that generation: the waiters of a newer
+    /// stream of the same server, and of other servers, stay. A result that arrives later finds
+    /// no entry and is counted as one nobody waits for. Returns how many were dropped.
+    async fn fail_command_waiters(&self, server_id: Uuid, generation: StreamGeneration) -> usize {
+        let mut waiters = self.command_waiters.write().await;
+        let before = waiters.len();
+        waiters
+            .retain(|_, (server, recorded, _)| !(*server == server_id && *recorded == generation));
+        before - waiters.len()
     }
 
     /// The outbound sender of the stream `server_id` is registered with, cloned out so that
@@ -2566,12 +2623,12 @@ impl AgentHub {
     ) {
         let mut waiters = self.command_waiters.write().await;
         match waiters.get(command_id) {
-            Some((expected, _)) if *expected == from_server_id => {
-                if let Some((_, tx)) = waiters.remove(command_id) {
+            Some((expected, _, _)) if *expected == from_server_id => {
+                if let Some((_, _, tx)) = waiters.remove(command_id) {
                     let _ = tx.send(result);
                 }
             }
-            Some((expected, _)) => {
+            Some((expected, _, _)) => {
                 // counted, and one line a second (QA of VEZHA-173)
                 if let Some(suppressed) = self.agent_frames.note_wrong_server_command_result() {
                     warn!(
@@ -6264,3 +6321,6 @@ mod policy_loop_bound_tests;
 
 #[cfg(test)]
 mod message_limits_tests;
+
+#[cfg(test)]
+mod command_waiter_tests;
