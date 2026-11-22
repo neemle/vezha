@@ -3567,6 +3567,23 @@ the cache row keeps them). The frontend replaces its server state with the PUT a
 (`server-detail.component.ts`, alias save) and ignores the pause answer (reloads the list), so
 the change only restores what that state lost. No swagger text changed.
 
+VEZHA-71 QA (text only, no counts): two more database tests (their helper
+`assert_writes_equal_get_vezha71` compares the whole answer of six writes by three callers with
+a GET made after each): the answers follow the GET for every state of the
+licence the resolver judges (expired, paused, deleted, switched off, assignment deactivated,
+unknown level, the `Level720` spelling told as `720`) and when the licence lookup fails (the
+answers say null, not an error, as the GET does); and for the web-discovery flags of the latest
+telemetry sample (no sample: absent, not `false`; a sample without discovery: absent; a sample
+with it: the GET's four flags). The flags are the one thing PUT and pause answer beyond the three
+named fields; they are additive and the frontend ignores unknown keys, so that is harmless.
+`server_response_db` is called before the store write lock is taken and holds no lock of its own
+across an await (the telemetry read takes the hub's `latest_telemetry` lock and, without a
+sample, Redis), so there is no lock-ordering risk. Owner notes, not fixed here: `swagger.json`
+(`Server`) already listed `lastIp` and `effectiveLicenseLevel` and still does not list `hasGui`
+or the four web-discovery flags for any of GET, PUT and pause (a documentation gap that predates
+this change); the in-memory (no database) twins of GET, PUT and pause are unchanged and still
+answer neither the licence level nor the discovery flags.
+
 QA additions (text only, no counts): `update_server` runs ONE statement per call, chosen by the
 body, never two in a row: the set-null statement (`$1..$3`) when the alias is to be cleared, the
 `COALESCE($4, alias)` statement otherwise, so there is no half-applied update to worry about (a
