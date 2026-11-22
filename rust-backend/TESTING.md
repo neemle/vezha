@@ -3738,6 +3738,90 @@ Owner notes (decided at the TL review, none is changed in this slice):
 The pure resolution is `parse_channel_selection` and `resolve_recipient_channels` (unit-tested with
 no database); the database tier tests fire real incidents and read what reached the NATS stub.
 
+### Alert evaluator: auto-resolve and indeterminate evaluations (VEZHA-133)
+
+The failure (found by the QA of VEZHA-47 from the code, reproduced as one scenario by VEZHA-133,
+`alert_eval/tests/dev133.rs::an_agent_reconnect_does_not_close_an_incident_that_still_breaches`):
+
+1. A rule `cpu.total Above 80`, cooldown 300 s, and a metric that keeps breaching (99). Its
+   incident has been open for more than 300 s.
+2. The agent reconnects: a new session. The sliding window (`update_window_and_get_avg`) starts
+   over and reports no average for the first two samples of the new session (it needs three; a
+   gap in the sequence restarts it the same way).
+3. On those two messages no rule triggers, although the metric is still at 99. The auto-resolve
+   (`resolve_stale_incidents`) used to ask only "is this rule among the triggers of the CURRENT
+   message?", so it closed the incident on the first message of the new session: an `AutoResolved`
+   event, `vezha.incident.resolved`, and a "Resolved: cpu.total" notice to every channel of the
+   recipient.
+4. On the third message the window is warm, the rule breaches, the old incident is past its
+   cooldown, and another incident opens with a new alert. Open, close, open again: the flapping
+   the operator saw, with a notice each time. A message that simply carries no sample of the
+   metric did the same.
+
+The rule now: an incident is auto-resolved only when this message POSITIVELY found its condition
+clear (`Verdicts`, built by `evaluate` from the same average that decides the triggers). A series
+(rule, dimension) is
+
+* clear: the window reported an average, the rule's metric and dimension filter matched, and the
+  average is under every enabled threshold;
+* breaching: evaluated and at or past a threshold;
+* indeterminate: everything else (no average yet: the first two samples of a session, or after a
+  gap; no sample of the metric or of the dimension in the message, which is also what a sample
+  dropped by ingest screening looks like; the filter does not match). Indeterminate resolves
+  nothing.
+
+An incident of a rule with a `dim_hash` in its metadata (VEZHA-110) is resolved when ITS dimension
+is clear: another label set of the rule breaching does not keep it open, and another being clear
+does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
+What does not change: the delay (the incident must be older than the rule's raw cooldown, VEZHA-113
+untouched), what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
+that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
+metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
+
+Consequences, by design: an incident whose series is never evaluated again (a mount that no
+longer reports, a rule whose metric or filter was edited) stays open until the series reports
+clear; and an open incident older than its cooldown still lets the next warm message open another
+one while the metric breaches (the steady-state behaviour, unchanged).
+
+QA of VEZHA-133 (`alert_eval/tests/qa133.rs`): the branches of the verdict in `evaluate`, each pinned:
+window `None` (first two samples of a session, after a gap) and no sample of the metric or the
+dimension: no entry; the rule's metric differs, the dimension filter selects nothing or does not
+parse (VEZHA-109): no entry (the rule is skipped before the verdict is recorded); an average
+at or past a threshold (at-or-past, so exactly the threshold breaches), for `Above` and `Below`:
+breaching; an average clear of every enabled threshold, or a rule with no enabled threshold: clear
+(it cannot breach, so its incident closes); a sample ingest drops (a non-finite value) never reaches
+the evaluator, so it is the same as no sample. One message's verdicts only resolve the incidents of
+that message's server. A multi-dimension recovery sends one "Resolved" notice per incident and
+channel and one `vezha.incident.resolved` per incident, none twice, none missing.
+
+OWNER NOTE, stuck open (decided not to bound it here): an incident whose series is never evaluated
+again (a mount that no longer reports, a rule edited to another metric or filter, an unparseable
+dimension filter) stays open until the series reports clear or somebody closes it by hand. Before
+VEZHA-133 every such incident was closed by the first message after its cooldown, whether or not
+the metric had recovered. A bound needs a "last evaluated" fact per incident, and there is none:
+the age of the incident cannot be it (an incident older than the bound would be closed by the first
+two samples after a reconnect, the very flapping this ticket removes), and a new column or table is
+out of scope. The only state that exists is the Redis window of the series (`win:...`, EXPIRE
+600 s): an incident with no verdict, past its cooldown, whose window key is gone has not been
+sampled for ten minutes. A bound built on it (distinct event text, a decision whether the closing
+sends a notice) is a design decision for the owner, with one Redis lookup per unresolved incident
+and message. Also: an incident from before VEZHA-110 (no `dim_hash`) is closed when the rule was
+evaluated on at least one label set and none breaches, even if its own label set was not reported.
+
+TL decisions of VEZHA-133 (text only, no code): (1) the legacy rule above stays as it is: the
+incidents it concerns pre-date VEZHA-110 and die out, and "the whole rule is clear" is the
+conservative reading of a missing dimension (a breaching label set of the rule keeps them open).
+(2) The one theoretical way an indeterminate evaluation is recorded as clear is a rule whose stored
+comparator does not parse (`Comparator::parse` is `None`, `evaluate_threshold` answers "no breach",
+so the verdict is clear and the incident closes). The API validates the comparator (create and update), so no
+rule is given one now, and a rule stored with one before that check never fired, so it has no
+incident to close; treating it as indeterminate would only leave an incident open for ever, so the
+code is left as it is. (3) A stale "clear" cannot undo a newer breach: a message's verdicts and
+its triggers come from the same average, and the incident is closed by the message that found it
+clear; two messages of one server evaluated at the same time are as exposed as before this ticket
+(the close is `UPDATE incidents SET ended_at = NOW() WHERE id = $1`, with no `ended_at IS NULL`
+guard: unchanged, and not made worse by the verdicts).
+
 ### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
 
 A rule over a dimensioned metric (per mount, per interface) is evaluated once per label set. The
