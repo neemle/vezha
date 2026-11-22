@@ -158,8 +158,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY NONE now (the defect, SEVERITY MEDIUM, is FIXED by VEZHA-143, also VEZHA-99: `GET /api/platform-admin/dashboard` accepted the access token as `?token=` although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it; the most privileged socket was the one that still took it). The dashboard now reads the credential with `extract_bearer_token`, the function the tunnels use (the Authorization header or the `auth_token` cookie, which is what the frontend sends: its WebSocket URLs carry no token), and does not read the query at all: a request whose token is only in the query is the request with no credential (401, `0x0008000A`, the dashboard's own answer, nothing upgraded), a valid platform admin is let in by the header or the cookie, a non-admin is 403 and an invalid or expired token 401, and a platform admin's token in the query rescues no other credential. What stays: the answer text of a missing credential is the route's own (`missing bearer token`, code `0x0008000A`; the tunnels' is `missing token` with their own codes), and no code of the process logs a request line (no trace layer; the only `request.uri().path()` is in `csrf_guard` and logs nothing), so the query reaches no log line of this process (a reverse proxy in front would record it). Proof: tests (VEZHA-143, also VEZHA-99)",
     ),
     (
-        "terminal_accepts_a_foreign_origin",
-        "SEVERITY LOW. No WebSocket handshake checks the Origin header: a handshake with `Origin: https://evil.example` and a valid bearer token opens a terminal. The auth cookie is SameSite=Strict, which keeps a browser from attaching it cross-site, so this is defence in depth that is missing, not an open hole. Proof: snapshot (VEZHA-144)",
+        "terminal_refuses_a_foreign_origin",
+        "SEVERITY NONE now (the defect, SEVERITY LOW, is FIXED by VEZHA-144; this snapshot was `terminal_accepts_a_foreign_origin` and recorded the 101: no WebSocket handshake checked the Origin header, so a handshake with `Origin: https://evil.example` and a valid bearer token opened a terminal; the auth cookie is SameSite=Strict, which keeps a browser from attaching it cross-site, so it was defence in depth that was missing, not an open hole). All four upgrade routes (dashboard, terminal, VNC, docker exec) now call ONE check before the credential is read: a request WITH an Origin header must be the origin of PUBLIC_BASE_URL (without it: the host of the request's own Host header), plus the frontend dev origins with INSECURE_DEV_COOKIES; anything else, `null` and several Origin headers are a 403 `0x000B0004`, `WebSocket origin is not allowed` (the text never echoes the Origin), nothing audited or registered. A request with NO Origin header (an agent, curl, a test; browsers always send one) is let through as before. Proof: this snapshot and the tests of `ws_origin_tests.rs` (VEZHA-144)",
     ),
     (
         "tunnel_terminal_follows_the_cluster_of_the_server_not_the_one_of_the_path / tunnel_vnc_follows_the_cluster_of_the_server_not_the_one_of_the_path / tunnel_docker_exec_follows_the_cluster_of_the_server_not_the_one_of_the_path / live_telemetry_through_another_clusters_path_is_refused_like_an_unknown_server / historical_stream_through_another_clusters_path_is_refused_like_an_unknown_server / services_through_another_clusters_path_are_refused_like_an_unknown_server",
@@ -999,12 +999,12 @@ fn tunnel_cases() -> Vec<Case> {
             .env(OBLIGING)
             .own_db()
             .websocket_until_stop(0, 9),
-        case("terminal_accepts_a_foreign_origin", "GET", TERMINAL)
+        case("terminal_refuses_a_foreign_origin", "GET", TERMINAL)
             .bearer_of(Who::Owner)
             .header("origin", "https://evil.example")
             .env(OBLIGING)
-            .own_db()
-            .websocket_until_stop(0, 9),
+            .shared_db()
+            .websocket(0),
         // ---- vnc ----
         case("vnc_as_owner_starts_and_stops_a_session", "GET", VNC)
             .bearer_of(Who::Owner)

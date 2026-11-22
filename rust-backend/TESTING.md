@@ -4017,6 +4017,128 @@ token since TASK-039-D and the browser sends the `auth_token` cookie on the same
   `?token=` URL (`WebSocketService.buildUrl`, the `EventSource` calls) and nothing in `scripts/`, `tests/`, `ci/`,
   `stack/`, `docker/` or `agent/` uses `?token=` against the backend.
 
+### WebSocket handshakes check the Origin (VEZHA-144)
+
+Found by VEZHA-48 (snapshot `terminal_accepts_a_foreign_origin`, 101 for `Origin: https://evil.example` with a valid
+bearer token): no upgrade handler looked at `Origin`, the header a browser puts on every WebSocket handshake and
+the only thing that tells a page of another site (cross-site WebSocket hijacking) from the application's own page.
+
+**Census of the upgrade routes** (every `WebSocketUpgrade` of `main.rs`: four; the SSE streams are plain GETs and
+not in scope; the agent's gRPC stream is HTTP/2, no browser):
+
+| route | handler | credential it reads | surface real? | an arbitrary Origin with valid credentials, before the fix |
+|---|---|---|---|---|
+| `GET /api/platform-admin/dashboard` | `stream_admin_dashboard` | `Authorization: Bearer` header, else the `auth_token` cookie (VEZHA-143; no query) | only through the cookie | 101 (proved below) |
+| `GET /api/clusters/{id}/servers/{id}/terminal` | `ws_terminal` | header, else the cookie (`extract_streaming_token`, the query token is ignored since TASK-039-D) | only through the cookie | 101 (the VEZHA-48 snapshot) |
+| `GET .../servers/{id}/vnc` | `ws_vnc` | same | only through the cookie | 101 |
+| `GET .../docker/containers/{id}/exec` | `ws_docker_exec` | same | only through the cookie | 101 |
+
+A header carrier (`Authorization`) cannot be set by a page of another site on a WebSocket (the browser API takes no
+headers), so the surface exists only where the credential is the cookie, and the frontend sends the cookie. The
+cookie mode (`set_auth_cookies`): `auth_token` is `HttpOnly; SameSite=Strict; Path=/`, with `Secure` unless
+`INSECURE_DEV_COOKIES=1` (which drops `Secure` only; `SameSite` stays Strict in both modes). A browser does not send a
+`SameSite=Strict` cookie on a request started from another site, WebSocket handshakes included, so in a modern browser
+the surface was NOT an open hole: it was the defence in depth that was missing (same-SITE pages, such as a sibling
+subdomain, and browsers that predate SameSite are the cases the Origin check adds). Severity LOW, as filed.
+
+**The fix.** One helper, `require_allowed_ws_origin` (rule: `ws_origin_allowed`), is the FIRST statement of the four
+handlers: before the credential is read, so nothing from another site learns anything about a token, and before any
+audit row, hub entry or start command. A request WITH an `Origin` header must be, whole and normalised, one of:
+
+* the origin of `PUBLIC_BASE_URL` (`AppState::public_base_url`, already validated and normalised by
+  `parse_public_base_url`, which is also what normalises the header, so there is no second parser: lower-case host,
+  default port dropped, scheme `http` or `https`, nothing but scheme, host and port);
+* when `PUBLIC_BASE_URL` is NOT set (it is optional, and `stack/stack.yml` ships it commented out): `http(s)://` + the
+  request's own `Host` header, i.e. same origin (a browser of another site cannot forge `Host`);
+* only with `INSECURE_DEV_COOKIES` (and not under `PRODUCTION`, as `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`): the origins
+  of the frontend dev server, `http://localhost:4200` and `http://127.0.0.1:4200` (`ng serve`, port 4200, proxying
+  `/api` with `ws: true`, which keeps the browser's `Origin`).
+
+A mismatch is `403`, code `0x000B0004` (grepped over the tree and over `git log --all --branches='vezha*' -G`: unused;
+module `0x000B`, next to the three `missing token` codes), body `{"code":"0x000B0004","error":"WebSocket origin is not
+allowed"}`: a fixed text that never echoes the `Origin`. Refused: `Origin: null`, an empty value, several `Origin`
+headers (even equal ones), a value that is not visible ASCII, and anything that is not exactly `scheme://host[:port]`
+(a path, a trailing slash, user info, a query or fragment, white space, `https:/host`, `https:///host`). NO `Origin`
+header is allowed, as before: browsers always send one on a WebSocket handshake, so such a request is an agent, curl or
+a test, not a page of another site. Valid traffic (right origin or none) is byte-identical: the rows below changed
+nothing for it. Not touched: auth carriers (VEZHA-143), tunnel and session logic (VEZHA-147 / 148), cookies, CORS (the
+backend has none: plain HTTP routes are unchanged), and the migrations.
+
+**Owner notes** (nothing in `stack/` was edited):
+
+* A deployment that sets `PUBLIC_BASE_URL` (`VEZHA_PUBLIC_BASE_URL`, `stack/DEPLOY.md`, "Agent upgrades") decides the
+  allowed origin by it. One that does not is checked against the `Host` header of the handshake: that works behind
+  Traefik, which forwards `Host` unchanged, and behind the frontend's nginx for a site on the default port
+  (`proxy_set_header Host $host`, which drops the port). A site on a NON-default port behind that nginx, or any proxy
+  that rewrites `Host`, must set `PUBLIC_BASE_URL` (for example `https://app.vezha.io:8443`), or its browsers get
+  `0x000B0004` on the dashboard and the tunnels. The first thing to check on a `0x000B0004` from a real browser is
+  that the setting and the address bar agree (scheme, host, port).
+* `INSECURE_DEV_COOKIES=1` is a development flag: in production it must stay unset, as before.
+
+**Pins** (the one snapshot that recorded the defect moved):
+
+| pin | before | after |
+|---|---|---|
+| `snapshots/streaming/terminal_accepts_a_foreign_origin.snap` (VEZHA-48), renamed `terminal_refuses_a_foreign_origin` | 101, the session ran (own database, open and close rows) | 403 `0x000B0004`, nothing started (shared database, no agent message) |
+| `PINNED_QUESTIONABLE` entry of the same case | SEVERITY LOW, open | SEVERITY NONE, FIXED by VEZHA-144 |
+| `swagger_spec` digest (`snapshots/health_auth/swagger_spec.snap`) | 97296 bytes, `8a00b154...0157` | 98086 bytes, `50019738...3d4d`: the 403 of the dashboard and the three tunnels name `0x000B0004` |
+
+The digest was re-recorded once, deliberately, from the real file: `tr -d '\r' < src/swagger.json | wc -c` and
+`| sha256sum` (the length and hash after CR removal, which is what the snapshot normalisation records), and the file
+was edited by hand in the same commit. No other snapshot moved: no other case sends an `Origin`.
+
+**Tests** (`src/ws_origin_tests.rs`; the matrix is every upgrade route against: no Origin, the right origin, a
+foreign one, `null`, an empty one, suffix and prefix lookalikes, an upper-case host, the default port spelled out,
+another port, http for https, a trailing slash, user info, the dev origins, two `Origin` headers in three orders, a
+non-ASCII value):
+
+* `rule_*` (pure, no database): the rule for a configured base, without a base (the `Host` fallback) and in dev mode.
+* `config_*`: `INSECURE_DEV_COOKIES` sets the dev origins and `PRODUCTION` clears them; the base is the normalised
+  `PUBLIC_BASE_URL`.
+* `routes_*` (real socket, in-memory app, no credential): all four routes, exact status, code and body; the Origin is
+  read BEFORE the credential (a foreign origin with a bad token is the 403 of the origin; the same token from the
+  right origin is the route's own 401); the dev origins are refused whatever else is configured when the dev flag is
+  off or `PRODUCTION` is set.
+* `db_*` (`#[ignore]`, real socket, the cluster fixture, a fake agent connected): VALID credentials (a platform admin
+  for the dashboard, the Owner for the tunnels) in the header and in the cookie: every refusal is the same 403 and the
+  audit-row count and the hub's tunnel registry are unchanged afterwards; the rows that pass open the socket (101).
+
+The requests are written by hand over TCP (the tungstenite client of `socket_harness` cannot send two `Origin`
+headers, a non-ASCII value or a chosen `Host`).
+
+**QA of VEZHA-144.**
+
+* *The `Host` fallback (no `PUBLIC_BASE_URL`) is kept, with this residual risk.* The check compares the `Origin` with
+  the request's own `Host`; it never decides that the `Host` is the right one. DNS rebinding (an attacker domain that
+  resolves to the server) therefore passes it: the page at `attacker.example` sends `Origin: http://attacker.example`
+  and `Host: attacker.example`, which match. What stops that attack is not this check: the auth cookies are host-only
+  (no `Domain` attribute, `set_auth_cookies`), so the browser does not send the `auth_token` of the real host to the
+  rebound name, and the page has no bearer token; the handshake reaches the route's own 401. What the check does add
+  over `SameSite=Strict`: a page of the same SITE but another ORIGIN (a sibling subdomain, another port of the same
+  host) is refused, because its `Origin` differs from the `Host` it is sent to. Removing the fallback would 403 every
+  browser of the default stack (`stack/stack.yml` ships `PUBLIC_BASE_URL` commented out; the frontend opens a same-origin
+  `ws(s)://window.location.host` socket), so it stays. **Owner note:** a production deployment should set
+  `PUBLIC_BASE_URL`; the allowed origin is then fixed by configuration and no longer depends on the `Host` header that
+  the proxy forwards (Traefik forwards it unchanged, the frontend nginx forwards `$host`, which has no port, as
+  `frontend/nginx.conf` shows). The fallback tries both schemes: behind a TLS-terminating proxy the browser's `https`
+  origin matches a plain-http hop, and `X-Forwarded-Host` / `X-Forwarded-Proto` / `Forwarded` are not read.
+* *Canonical spelling.* The URL parser accepts spellings a browser never sends and reads them as the configured origin
+  (`https://app%2eexample.com`, `https://host:`, `https://host:0443`, `http://127.1:4200`, `http://2130706433:4200`, an
+  IPv6 address written long). The rule now also requires the header to BE the normalised origin (any case; the default
+  port may be spelled out): no browser is affected, and "exact on the normalised origin" is no longer lenient. The
+  tests `rule_qa_*` pin the spellings; `routes_qa_*` pin the wire: the case of the header name, duplicates in any case,
+  NUL / bare CR / bare LF / DEL in the value (hyper answers 400 or the rule 403, never an upgrade), a 60 KB value,
+  a request that is not an upgrade (the extractor answers first, the same bytes with or without an `Origin`), a plain
+  HTTP route (ignores `Origin`), and the proxy headers.
+* Not an oracle: the `Origin` is read before the credential only after the route's extractors (the path, the query and
+  the `WebSocketUpgrade` itself), which answer a malformed path or a request that is no upgrade first; none of them
+  has a side effect.
+* A `PUBLIC_BASE_URL` written with a Unicode host is stored as punycode, which is what a browser sends; a trailing dot
+  is another host (`https://app.example.com.` is refused unless the request itself was sent to the dotted name).
+* Not proven: HTTP/2 (extended CONNECT) handshakes, which carry the authority in `:authority` and no `Host` header
+  (without `PUBLIC_BASE_URL` the fallback would refuse them: fail closed; the frontend nginx speaks HTTP/1.1 to the
+  backend), and a real browser.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
