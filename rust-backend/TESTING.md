@@ -750,12 +750,22 @@ How the runner behaves (details in the `characterization.rs` header):
 - The four user PUTs (VEZHA-87): `PUT users/{id}/license|pause|ip-policy|role` are each ONE
   statement, `UPDATE app_users SET ... WHERE id = $1 AND deleted_at IS NULL RETURNING <the whole row
   with blocked_at and deleted_at>`; the answer is built from the returned row and the in-memory user
-  entry from a fresh read of the row under the store write lock (`cache_committed_user`: the cache
-  write comes after the commit, so a blind insert of the returned row could bring back an account a
-  customer delete had just evicted, or put an older row over a newer one; the QA tests
-  `a_user_put_does_not_cache_an_account_deleted_after_its_update_committed` and
-  `a_user_put_caches_the_row_as_committed_last_not_the_one_its_update_returned` stall a PUT between
-  its commit and its cache write to prove both, and `the_legacy_mirror_follows_an_active_account...`
+  entry by a blind insert of that returned row (OWNER NOTE, two cache races left open on purpose:
+  the cache write comes AFTER the UPDATE's commit, so (a) a PUT that committed just before a
+  customer delete can insert its row after the delete evicted the entry and bring the tombstone back
+  into the in-memory cache, and (b) two concurrent PUTs can write the cache in the reverse of their
+  commit order and leave the older row cached. The database is right in both cases; the cache is
+  corrected by the next write to that user or a restart, and a deleted account is still refused by
+  the in-memory handlers and filtered out of the lists. The VEZHA-87 QA closed both with a helper that
+  re-read the row while holding the STORE WRITE LOCK across one database round trip; the TL review
+  dropped it: the pool is ONE shared connection with no statement timeout, so a statement queued
+  behind a stalled one (a network that drops packets) would hold the lock of the whole in-memory
+  store, which every authenticated request takes, for as long as the stall lasts, a freeze the
+  blind insert cannot cause. A safe fix needs a version of the row (a column or a generation
+  counter in the store) so the check can be made without the lock held across I/O: a ticket of
+  its own. Measured: the admin snapshot case took the same time with and without the helper
+  within load noise, so it was no hang, only a slow case on a busy host). The test
+  `the_legacy_mirror_follows_an_active_account...`
   shows `ensure_legacy_user_row`, which re-reads the user without the `deleted_at` filter, is never
   reached for an account that was already deleted: the guarded UPDATE answers 404 first; one deleted
   in the few statements between is mirrored with the data it had, and the legacy tables have no
