@@ -3141,6 +3141,19 @@ ALTER TABLE server_reconnect_otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT 
 -- VEZHA-230: as cluster_join_otps.last_attempt_at.
 ALTER TABLE server_reconnect_otps ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ NULL;
 
+-- VEZHA-168: the bootstrap tokens of the enrolment (JoinWithOtp / ReconnectWithOtp issue one,
+-- MintCert takes it). ONLY the SHA-256 of the token is stored, never the token. One row is taken
+-- by one `DELETE ... WHERE token_hash = $1 AND server_id = $2 AND expires_at > now() RETURNING`
+-- (single use, the database clock), so a token issued by one process is valid on any other and
+-- across a restart. The server's deletion removes its tokens (the cascade).
+CREATE TABLE IF NOT EXISTS bootstrap_tokens (
+    token_hash BYTEA PRIMARY KEY,
+    server_id UUID NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS bootstrap_tokens_server_id_idx ON bootstrap_tokens (server_id);
+
 CREATE TABLE IF NOT EXISTS alert_rules (
     id UUID PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,

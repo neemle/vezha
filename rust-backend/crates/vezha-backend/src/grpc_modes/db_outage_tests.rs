@@ -139,12 +139,10 @@ async fn every_enrollment_method_answers_the_fixed_text_when_the_database_is_dow
         .expect_err("ReconnectWithOtp needs the database");
     assert_fixed(&status, "ReconnectWithOtp");
 
-    // MintCert checks the bootstrap token before it touches the database, so it needs a token
-    // that is valid: one this process issued (the server of the test shares the runtime).
-    let token = enrollment
-        .runtime()
-        .issue_bootstrap_token(Uuid::new_v4())
-        .await;
+    // MintCert takes the bootstrap token with its first statement (VEZHA-168), so it needs a token
+    // of the form the issue makes; the database is down, so none can be issued, and the take is
+    // the first thing that fails.
+    let token = unissued_bootstrap_token();
     let status = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: token,

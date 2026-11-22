@@ -12,4 +12,4 @@ MintCert: Unauthenticated [0x000C0004] Invalid bootstrap token
 ReconnectWithOtp: NotFound [0x000C0003] Invalid or expired OTP
     <- wrong OTP, unknown server, OTP of another server, expired OTP
 
-MintCert after a VALID token only: a deleted server is `NotFound [0x000C000B]` (see the mint matrix).
+MintCert after a VALID token only: a deleted server's tokens went with it (VEZHA-168), so the token is refused like any other (see the mint matrix).

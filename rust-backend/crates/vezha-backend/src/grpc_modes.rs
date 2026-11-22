@@ -3210,7 +3210,6 @@ impl Drop for TunnelGuard {
 #[derive(Clone)]
 pub struct GrpcRuntimeState {
     business_db: crate::PgPool,
-    bootstrap_tokens: Arc<RwLock<HashMap<String, BootstrapSession>>>,
     pub agent_hub: Arc<AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     redis_conn: Option<redis::aio::ConnectionManager>,
@@ -3304,7 +3303,6 @@ impl GrpcRuntimeState {
         let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(redis_conn.clone()));
         Self {
             business_db,
-            bootstrap_tokens: Arc::new(RwLock::new(HashMap::new())),
             agent_hub,
             geoip_reader,
             redis_conn,
@@ -3401,63 +3399,139 @@ impl GrpcRuntimeState {
             })
     }
 
-    async fn issue_bootstrap_token(&self, server_id: Uuid) -> String {
+    /// Issues a bootstrap token for `server_id` and stores ONLY its SHA-256 (VEZHA-168): one
+    /// statement that inserts the row (`expires_at` is the DATABASE's `now()` plus
+    /// `BOOTSTRAP_TOKEN_TTL_MINUTES`) and deletes the server's expired rows. The token itself is
+    /// returned to the caller and is nowhere else (not in the table, not in a log). A failing
+    /// statement is the fixed database failure; the callers are the bounded enrolment calls
+    /// (`within_db_bound`), which already own the time limit.
+    async fn issue_bootstrap_token(&self, server_id: Uuid) -> Result<String, Status> {
         let token = format!("{}:{}", server_id, Uuid::new_v4().as_simple());
-        let session = BootstrapSession {
-            server_id,
-            expires_at: datetime::plus_minutes(datetime::now(), 30),
-        };
-
-        self.bootstrap_tokens
-            .write()
-            .await
-            .insert(token.clone(), session);
-        token
+        let hash = bootstrap_token_hash(&token);
+        let db = self.db().await?;
+        db.execute(
+            "WITH cleanup AS ( \
+               DELETE FROM bootstrap_tokens WHERE server_id = $2 AND expires_at <= now() \
+               RETURNING 1 \
+             ) \
+             INSERT INTO bootstrap_tokens (token_hash, server_id, expires_at) \
+             VALUES ($1, $2, now() + make_interval(mins => $3))",
+            &[&hash, &server_id, &BOOTSTRAP_TOKEN_TTL_MINUTES],
+        )
+        .await
+        .map_err(db_status)?;
+        Ok(token)
     }
 
-    /// TEST ONLY (VEZHA-49): moves every outstanding bootstrap token `by` closer
-    /// to its expiry, because the token lifetime is read from the wall clock and
-    /// not from the tokio clock. Compiled only for tests; no production caller.
+    /// TEST ONLY (VEZHA-49): moves every outstanding bootstrap token `by` closer to its expiry,
+    /// because the lifetime is read from the database clock (VEZHA-168: the rows are rewritten).
+    /// Compiled only for tests; no production caller.
     #[cfg(test)]
     pub(crate) async fn age_bootstrap_tokens(&self, by: StdDuration) {
-        for session in self.bootstrap_tokens.write().await.values_mut() {
-            session.expires_at = datetime::test_support::minus_duration(session.expires_at, by);
-        }
+        let db = self.db().await.expect("a connection to age the tokens");
+        db.execute(
+            "UPDATE bootstrap_tokens SET expires_at = expires_at - make_interval(secs => $1)",
+            &[&(by.as_secs_f64())],
+        )
+        .await
+        .expect("age the bootstrap tokens");
     }
 
-    /// TAKES the token: it is removed from the store under the write lock, so of any number of
-    /// calls that present it at once exactly one gets the session (VEZHA-252: that call, and only
-    /// it, may [`restore_bootstrap_token`] it when the database
-    /// work it guards fails). An unknown or expired token is `None` and stays gone; it was never
-    /// valid, so nothing can restore it.
-    async fn consume_bootstrap_token(&self, token: &str) -> Option<BootstrapSession> {
-        let mut tokens = self.bootstrap_tokens.write().await;
-        let session = tokens.remove(token)?;
-        if session.expires_at <= datetime::now() {
-            return None;
-        }
+    /// TAKES the token: ONE statement, `DELETE ... WHERE token_hash AND server_id AND expires_at >
+    /// now() RETURNING`, so of any number of calls (on this process or any other replica) that
+    /// present it at once exactly one gets the session, and the expiry is the database's clock
+    /// (VEZHA-168). That call, and only it, may [`GrpcRuntimeState::restore_bootstrap_token`] it
+    /// when the database work it guards fails (VEZHA-252). An unknown, mistyped, other server's or
+    /// expired token is `None` (an expired row is left to the next issue for its server and to the
+    /// cascade of the server's deletion). A token that is not even of the form the issue makes
+    /// (`<server id>:<secret>`) is refused without touching the database. A database failure is
+    /// the fixed status: the statement either ran (the token is spent, as when its answer is lost)
+    /// or did not (the token is untouched).
+    async fn consume_bootstrap_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<BootstrapSession>, Status> {
+        let Some(server_id) = bootstrap_token_server(token) else {
+            return Ok(None);
+        };
+        let hash = bootstrap_token_hash(token);
+        self.within_db_bound(async {
+            let db = self.db().await?;
+            let row = db
+                .query_opt(
+                    "DELETE FROM bootstrap_tokens \
+                     WHERE token_hash = $1 AND server_id = $2 AND expires_at > now() \
+                     RETURNING server_id, expires_at",
+                    &[&hash, &server_id],
+                )
+                .await
+                .map_err(db_status)?;
+            Ok(row.map(|row| BootstrapSession {
+                server_id: row.get("server_id"),
+                expires_at: row.get("expires_at"),
+            }))
+        })
+        .await
+    }
 
-        Some(session)
+    /// Puts back a token that [`GrpcRuntimeState::consume_bootstrap_token`] took and whose use
+    /// failed on the database (VEZHA-252: an outage must not cost the agent its token). ONE
+    /// statement, compare-and-restore: the row comes back with its ORIGINAL `expires_at` (the
+    /// lifetime is not extended), only while that is still in the future by the database's clock
+    /// (an expired token is not resurrected), and a row that is present is never overwritten
+    /// (`ON CONFLICT DO NOTHING`; the taker is the only one that can hold this token). Best
+    /// effort, as it always was: when the database is still down the token stays spent, and the
+    /// agent enrols again. Run by the failure path of `MintCert` and, on a task, by the drop guard
+    /// ([`TakenToken`]).
+    async fn restore_bootstrap_token(&self, token: &str, session: &BootstrapSession) {
+        let hash = bootstrap_token_hash(token);
+        let restored = self
+            .within_db_bound(async {
+                let db = self.db().await?;
+                db.execute(
+                    "INSERT INTO bootstrap_tokens (token_hash, server_id, expires_at) \
+                     SELECT $1, $2, $3::timestamptz WHERE $3::timestamptz > now() \
+                     ON CONFLICT (token_hash) DO NOTHING",
+                    &[&hash, &session.server_id, &session.expires_at],
+                )
+                .await
+                .map_err(db_status)
+            })
+            .await;
+        if let Err(err) = restored {
+            warn!(
+                server_id = %session.server_id,
+                code = ?err.code(),
+                "grpc: a bootstrap token could not be given back (database failure); it stays spent",
+            );
+        }
     }
 }
 
-type BootstrapTokens = Arc<RwLock<HashMap<String, BootstrapSession>>>;
+/// The lifetime of a bootstrap token, in minutes (unchanged by VEZHA-168; counted on the database
+/// clock now).
+const BOOTSTRAP_TOKEN_TTL_MINUTES: i32 = 30;
 
-/// Puts back a token that [`GrpcRuntimeState::consume_bootstrap_token`] took and whose use failed
-/// on the database (VEZHA-252: an outage must not cost the agent its token). Compare-and-restore
-/// under the write lock: only when the key is vacant (the taker is the only one that can hold this
-/// token, so a present entry is never overwritten) and the session has not expired meanwhile; the
-/// session comes back unchanged, so the token's lifetime is not extended. On the store itself so
-/// that the drop guard of a `MintCert` ([`TakenToken`]) can run it too.
-async fn restore_bootstrap_token(tokens: &BootstrapTokens, token: &str, session: BootstrapSession) {
-    if session.expires_at <= datetime::now() {
-        return;
-    }
-    if let std::collections::hash_map::Entry::Vacant(slot) =
-        tokens.write().await.entry(token.to_string())
-    {
-        slot.insert(session);
-    }
+/// TEST ONLY: a token of the form the issue makes that was never issued (no row), for the tests of
+/// a database that is down: the take is the first thing that fails there.
+#[cfg(test)]
+pub(crate) fn unissued_bootstrap_token() -> String {
+    format!("{}:{}", Uuid::new_v4(), Uuid::new_v4().as_simple())
+}
+
+/// What the table stores of a bootstrap token: its SHA-256 (VEZHA-168). The token is 128 random
+/// bits behind the server id, so a plain hash needs no salt; a read of the table (a backup, a
+/// replica, an operator) yields nothing that can be presented to `MintCert`.
+fn bootstrap_token_hash(token: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+/// The server id a token names (`<server id>:<secret>`, the form `issue_bootstrap_token` makes):
+/// the take is keyed by it, so a token that does not carry one cannot be valid.
+fn bootstrap_token_server(token: &str) -> Option<Uuid> {
+    let (server, _secret) = token.split_once(':')?;
+    Uuid::parse_str(server).ok()
 }
 
 /// The bootstrap token a `MintCert` took (VEZHA-252). While `on_drop` is set, a call that is
@@ -3465,10 +3539,10 @@ async fn restore_bootstrap_token(tokens: &BootstrapTokens, token: &str, session:
 /// reached the statement that stores the identity secret, so nothing was handed out and nothing
 /// stored. The call clears it before that statement (`secret_may_be_stored`): from then on a drop
 /// leaves the token spent, because whether the secret was stored is not known. The put-back is
-/// the same compare-and-restore as for a failed call (vacant slot, original expiry), on a task
-/// (a drop cannot wait for the lock).
+/// the same compare-and-restore as for a failed call (absent row, original expiry), on a task
+/// (a drop cannot wait for the database).
 struct TakenToken {
-    tokens: BootstrapTokens,
+    state: GrpcRuntimeState,
     token: String,
     session: Option<BootstrapSession>,
     on_drop: bool,
@@ -3486,9 +3560,10 @@ impl TakenToken {
 
     /// The call failed on the database: the token goes back now, and only once.
     async fn give_back(&mut self) {
-        if let Some(session) = self.session.clone() {
-            restore_bootstrap_token(&self.tokens, &self.token, session).await;
-            self.session = None;
+        if let Some(session) = self.session.take() {
+            self.state
+                .restore_bootstrap_token(&self.token, &session)
+                .await;
         }
     }
 }
@@ -3498,9 +3573,9 @@ impl Drop for TakenToken {
         let Some(session) = self.session.take().filter(|_| self.on_drop) else {
             return;
         };
-        let (tokens, token) = (self.tokens.clone(), std::mem::take(&mut self.token));
+        let (state, token) = (self.state.clone(), std::mem::take(&mut self.token));
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { restore_bootstrap_token(&tokens, &token, session).await });
+            runtime.spawn(async move { state.restore_bootstrap_token(&token, &session).await });
         }
     }
 }
@@ -3797,7 +3872,7 @@ impl EnrollmentGrpcService {
         }
 
         drop(db);
-        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await;
+        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await?;
         let response = grpc::JoinWithOtpResponse {
             server_id: server_id.to_string(),
             bootstrap_token,
@@ -3846,7 +3921,7 @@ impl EnrollmentGrpcService {
         consume_reconnect_otp(&db, server_id).await?;
 
         drop(db);
-        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await;
+        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await?;
         Ok(Response::new(grpc::ReconnectWithOtpResponse {
             bootstrap_token,
         }))
@@ -3891,7 +3966,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // `[0x000C0004]`. A successful mint, and every answer that says the token cannot be
         // used, leaves it spent. A call that is dropped before it answers (its caller went) gives
         // it back only while no identity secret could have been stored (`TakenToken`).
-        let Some(session) = self.state.consume_bootstrap_token(token).await else {
+        let Some(session) = self.state.consume_bootstrap_token(token).await? else {
             return Err(fixed(
                 Code::Unauthenticated,
                 "[0x000C0004] Invalid bootstrap token",
@@ -3899,7 +3974,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         };
         let server_id = session.server_id;
         let mut taken = TakenToken {
-            tokens: self.state.bootstrap_tokens.clone(),
+            state: (*self.state).clone(),
             token: token.to_string(),
             session: Some(session),
             on_drop: true,
