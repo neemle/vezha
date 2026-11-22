@@ -1052,3 +1052,6 @@ async fn the_dead_letter_table_is_created_by_the_idempotent_schema_script() {
         "no column for a message, an address, a chat id or an error text"
     );
 }
+
+#[cfg(test)]
+mod qa;

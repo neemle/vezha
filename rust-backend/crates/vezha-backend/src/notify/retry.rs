@@ -232,8 +232,14 @@ pub(crate) struct DeadLetter {
 
 /// The incident id of a request: the `Incident ID: <uuid>` line of every message the evaluator
 /// writes (the Telegram formatter reads the same line).
+///
+/// The LAST such line counts. The evaluator writes its own line after every piece of text a user
+/// controls (the server name and the group name come before it; after it only the link, built
+/// from ids, follows), so a name that carries a line break and `Incident ID: <another id>` cannot
+/// put another incident into the dead letter (QA, VEZHA-116).
 pub(crate) fn incident_id_of(body: &str) -> Option<Uuid> {
     body.lines()
+        .rev()
         .find_map(|line| line.trim().strip_prefix("Incident ID:"))
         .and_then(|id| id.trim().parse().ok())
 }
