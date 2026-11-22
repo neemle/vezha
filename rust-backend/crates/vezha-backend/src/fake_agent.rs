@@ -1437,11 +1437,13 @@ mod tests {
         let user = owner.id;
         let cluster = Uuid::new_v4();
         let server = Uuid::new_v4();
+        // seen before (a legacy server in service): since VEZHA-158 a bare-id hello for a server
+        // with no secret that was never seen is refused
         client
             .batch_execute(&format!(
                 "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{cluster}', '{user}', 'c', 300);
-                 INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode)
-                   VALUES ('{server}', '{cluster}', 's', 's.test', 'linux', '', false, 'Active', true);"
+                 INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode, last_seen_at)
+                   VALUES ('{server}', '{cluster}', 's', 's.test', 'linux', '', false, 'Active', true, TIMESTAMPTZ '2000-01-01');"
             ))
             .await
             .expect("seed");
