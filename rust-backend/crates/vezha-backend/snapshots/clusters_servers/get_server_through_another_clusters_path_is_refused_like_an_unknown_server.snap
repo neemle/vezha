@@ -1,0 +1,11 @@
+GET /api/clusters/{other_cluster_id}/servers/{server_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00030005",
+  "error": "server not found"
+}
