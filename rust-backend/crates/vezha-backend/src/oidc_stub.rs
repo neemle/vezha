@@ -1220,14 +1220,13 @@ mod stub_tests {
             assert_eq!(user.status().as_u16(), 204);
             assert!(!parked.is_finished(), "still parked");
 
-            let kept;
-            if release_by_drop {
+            let kept = if release_by_drop {
                 drop(hold);
-                kept = None;
+                None
             } else {
                 hold.release();
-                kept = Some(hold);
-            }
+                Some(hold)
+            };
             let status = tokio::time::timeout(bound, parked)
                 .await
                 .expect("the parked call is answered once the hold is gone")
