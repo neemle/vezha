@@ -130,6 +130,19 @@ impl IngressNode {
         }
     }
 
+    /// Any frame of `from`, as the stream handler receives it (VEZHA-147: an exited frame).
+    pub(crate) async fn message(&self, from: &Agent, message: grpc::AgentToServer) {
+        handle_agent_message(
+            &self.hub,
+            from.id,
+            from.generation,
+            message,
+            &None,
+            &Some(self.nats.clone()),
+        )
+        .await;
+    }
+
     /// One TerminalData (or VncData) frame of `from`, as the stream handler receives it.
     pub(crate) async fn frame(&self, from: &Agent, session: &str, vnc: bool, data: &[u8]) {
         let message = if vnc {

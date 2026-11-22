@@ -6003,6 +6003,9 @@ mod tunnel_consumer_tests;
 mod tunnel_closed_tests;
 
 #[cfg(test)]
+mod tunnel_end_tests;
+
+#[cfg(test)]
 mod tunnel_out_ownership_tests;
 
 #[cfg(test)]
