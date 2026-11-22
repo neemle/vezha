@@ -7,13 +7,37 @@
     <div class="page-header">
       <h1>{{ 'historical.title' | translate }} {{ server()!.name || server()!.hostname }}</h1>
       <div class="controls">
-        <nz-select [(ngModel)]="selectedTimeRange" style="width: 140px">
+        <nz-select [(ngModel)]="selectedTimeRange" style="width: 160px">
           @for (opt of timeRangeOptions; track opt.hours) {
             <nz-option
               [nzValue]="opt.hours"
+              [nzDisabled]="presetDisabled(opt.hours)"
               [nzLabel]="opt.labelKey | translate" />
           }
+          @if (span()) {
+            <nz-option
+              [nzValue]="customRange"
+              [nzLabel]="'historical.rangeCustom' | translate" />
+          }
         </nz-select>
+        @if (selectedTimeRange() === customRange && span()) {
+          <input
+            type="date"
+            class="range-date range-from"
+            [attr.aria-label]="'historical.rangeFrom' | translate"
+            [min]="customMin()"
+            [max]="customMax()"
+            [value]="customFrom()"
+            (change)="onCustomFrom($event)" />
+          <input
+            type="date"
+            class="range-date range-to"
+            [attr.aria-label]="'historical.rangeTo' | translate"
+            [min]="customMin()"
+            [max]="customMax()"
+            [value]="customTo()"
+            (change)="onCustomTo($event)" />
+        }
         <nz-select [(ngModel)]="selectedInterval" style="width: 140px">
           @for (opt of intervalOptions; track opt.value) {
             <nz-option
@@ -23,7 +47,7 @@
         </nz-select>
         <button nz-button nzType="primary"
                 (click)="loadData()"
-                [disabled]="fetching()">
+                [disabled]="fetching() || noRange() || customInvalid()">
           <span nz-icon nzType="search"></span> {{ 'historical.load' | translate }}
         </button>
       </div>
@@ -36,6 +60,12 @@
           nzStatus="active"
           [nzShowInfo]="true" />
       </div>
+    } @else if (noRange()) {
+      <app-empty-state
+        class="no-range"
+        icon="bar-chart"
+        [title]="'historical.noData' | translate"
+        [message]="'historical.noRangeHint' | translate" />
     } @else if (noData()) {
       <app-empty-state
         icon="bar-chart"
