@@ -8700,7 +8700,7 @@ enum ChannelInsert {
 /// types are not counted).
 ///
 /// The column set follows the table the database really has (a `config_json` or a `config` column,
-/// with or without `created_at` and `verified`), as before VEZHA-201.
+/// with or without `created_at`, `verified` and (VEZHA-117) `display_name`), as before VEZHA-201.
 ///
 /// Check and insert are ONE statement (`INSERT ... SELECT ... WHERE count < N`): within one backend
 /// process, whose requests share one database connection, the statements run one after the other
@@ -8715,6 +8715,7 @@ async fn insert_notification_channel(
 ) -> Result<ChannelInsert, ApiError> {
     let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
     let has_verified = column_exists(client, "notification_channels", "verified").await?;
+    let has_display_name = column_exists(client, "notification_channels", "display_name").await?;
     let (config_column, config_value) =
         if column_exists(client, "notification_channels", "config_json").await? {
             ("config_json", "$4::text")
@@ -8751,6 +8752,13 @@ async fn insert_notification_channel(
         columns.push("created_at");
         params.push(&channel.created_at);
         values.push(format!("${}::timestamptz", params.len()));
+    }
+    // VEZHA-117: the display name given at create is stored by this same INSERT (it used to be
+    // echoed in the answer and dropped; only PUT display-name stored one). NULL when none was sent.
+    if has_display_name {
+        columns.push("display_name");
+        params.push(&channel.display_name);
+        values.push(format!("${}::text", params.len()));
     }
     params.push(&cap);
     // A table without a `verified` column (a shape the start-up script never leaves behind, but
