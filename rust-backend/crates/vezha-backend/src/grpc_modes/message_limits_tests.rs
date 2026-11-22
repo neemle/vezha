@@ -182,14 +182,7 @@ async fn a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing() {
             agent.try_recv().is_err(),
             "{kind}: a frame over the cap was queued for the agent"
         );
-        dispatch_tunnel_action(
-            &hub,
-            id,
-            &session,
-            kind,
-            vec![9u8; TUNNEL_FRAME_MAX_BYTES],
-        )
-        .await;
+        dispatch_tunnel_action(&hub, id, &session, kind, vec![9u8; TUNNEL_FRAME_MAX_BYTES]).await;
         let Ok(Ok(grpc::ServerToAgent {
             payload: Some(sent),
         })) = agent.try_recv()
