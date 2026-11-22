@@ -104,7 +104,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "DELETE .../servers/{id}: legacy `enrollment_otps` and `server_certificates` cleanup",
-        "the statements run with their errors ignored and neither table is in BUSINESS_SCHEMA_SQL; only the effect on the tables that exist is pinned",
+        "neither table is in BUSINESS_SCHEMA_SQL (or anywhere in this repository); the handler's old best-effort deletes of them (errors ignored) cannot be part of the one `WITH ... DELETE` statement of VEZHA-68 (a missing table would fail it) and were dropped",
     ),
     (
         "GET .../servers/{id}/license-log with rows",
@@ -163,7 +163,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
-        "server delete runs several statements without a transaction (cluster delete is one check plus a single DELETE, the rest goes by foreign-key cascade); both leave the unified `otps` rows behind (VEZHA-68;otp_type server_reconnect / cluster_join keep pointing at a deleted subject; the legacy per-table OTP rows go by foreign-key cascade)",
+        "FIXED by VEZHA-68 (it was: server delete ran several statements without a transaction and both deletes left the unified `otps` rows behind, `server_reconnect` / `cluster_join` pointing at a deleted subject). Now `delete_server` is ONE `WITH ... DELETE` statement (incident events, incidents, the server's `server_reconnect` code, the server's row) and `delete_cluster` removes the cluster's `cluster_join` code in the same single statement as its row (no BEGIN on the shared connection); the unified `otps` rows count 1 -> 0 in both snapshots, the guards and responses are unchanged. Proof: these snapshots and the tests `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row`, `a_cluster_delete_removes_its_join_code_and_leaves_every_other_row` and `a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted`",
     ),
     (
         "update_server_as_owner / pause_server_as_owner",
@@ -3972,4 +3972,410 @@ async fn a_refused_otp_call_writes_nothing_to_any_table() {
             assert_eq!(before, after);
         }
     }
+}
+
+// ---- server delete and cluster delete are one statement and leave no otps row (VEZHA-68) ----
+
+/// The unified `otps` rows of the whole database as one text (type / subject / code) without the
+/// one row the delete under test must remove: "nothing else was touched" is byte for byte.
+const OTPS_EXCEPT_SERVER_RECONNECT_OF_WEB: &str = "SELECT coalesce(string_agg(otp_type || '/' || subject_id || '/' || otp, ',' ORDER BY otp_type, subject_id), '') FROM otps WHERE NOT (otp_type = 'server_reconnect' AND subject_id = '{server_id}')";
+const OTPS_EXCEPT_CLUSTER_JOIN_OF_C: &str = "SELECT coalesce(string_agg(otp_type || '/' || subject_id || '/' || otp, ',' ORDER BY otp_type, subject_id), '') FROM otps WHERE NOT (otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}')";
+
+/// The body of the first `async fn <name>(` of main.rs, up to its closing brace.
+fn handler_source(name: &str) -> &'static str {
+    let source = include_str!("main.rs");
+    let start = source.find(&format!("async fn {name}(")).unwrap();
+    let body = &source[start..];
+    &body[..body.find("\n}\n").unwrap()]
+}
+
+/// The plain tier, no database: each delete is ONE `WITH ... DELETE` statement (no `BEGIN`, no
+/// second statement) whose main statement is the row itself, and each handler runs it once and
+/// has no other write on the database path.
+#[test]
+fn server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write() {
+    for (sql, row) in [
+        (
+            crate::DELETE_SERVER_SQL,
+            "DELETE FROM servers WHERE id = $1",
+        ),
+        (
+            crate::DELETE_CLUSTER_SQL,
+            "DELETE FROM clusters WHERE id = $1",
+        ),
+    ] {
+        assert!(sql.starts_with("WITH "), "{sql}");
+        assert!(!sql.contains(';'), "one statement only: {sql}");
+        assert!(!sql.to_uppercase().contains("BEGIN"), "{sql}");
+        assert!(sql.ends_with(row), "the row is the main statement: {sql}");
+        assert_eq!(sql.matches("DELETE FROM otps").count(), 1, "{sql}");
+    }
+    let server = crate::DELETE_SERVER_SQL;
+    assert!(server.contains("otp_type = 'server_reconnect' AND subject_id = $1"));
+    assert!(server.contains("DELETE FROM incident_events"));
+    assert!(server.contains("DELETE FROM incidents WHERE server_id = $1"));
+    let position = |text: &str| server.find(text).unwrap();
+    assert!(
+        position("DELETE FROM incident_events") < position("DELETE FROM incidents")
+            && position("DELETE FROM incidents") < position("DELETE FROM otps")
+            && position("DELETE FROM otps") < position("DELETE FROM servers"),
+        "events, incidents, otps, the server: the order the handler always used"
+    );
+    assert!(crate::DELETE_CLUSTER_SQL.contains("otp_type = 'cluster_join' AND subject_id = $1"));
+
+    for (name, constant, guards) in [
+        (
+            "delete_server",
+            "DELETE_SERVER_SQL",
+            &[
+                "require_server_cluster_admin_db",
+                "0x0003001C",
+                "0x0003001E",
+            ][..],
+        ),
+        (
+            "delete_cluster",
+            "DELETE_CLUSTER_SQL",
+            &["0x0002000B", "0x0002000C", "0x0002000D"][..],
+        ),
+    ] {
+        let body = handler_source(name);
+        assert_eq!(
+            body.matches(&format!(".execute({constant}")).count(),
+            1,
+            "{name}: the handler runs its statement once"
+        );
+        assert_eq!(
+            body.matches(".execute(").count(),
+            1,
+            "{name}: no second write"
+        );
+        assert_eq!(body.matches("DELETE FROM").count(), 0, "{name}");
+        assert!(
+            !body.contains("BEGIN") && !body.contains("transaction"),
+            "{name}"
+        );
+        assert!(!body.contains("enrollment_otps"), "{name}");
+        for guard in guards {
+            assert!(body.contains(guard), "{name}: the guard {guard} is gone");
+        }
+    }
+}
+
+/// Extra `otps` rows that must survive a delete: the same subject under another type, other
+/// subjects under the same type, and a type this code does not know.
+async fn plant_unrelated_otps(client: &tokio_postgres::Client, built: &Built) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (web, db, other_server, cluster_a, cluster_c) = (
+        fixture.id("server_id"),
+        fixture.id("db_server_id"),
+        fixture.id("other_server_id"),
+        fixture.id("cluster_id"),
+        fixture.id("empty_cluster_id"),
+    );
+    client
+        .batch_execute(&format!(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES \
+             ('cluster_join', '{web}', '710001', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{cluster_c}', '710002', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{db}', '710003', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{other_server}', '710004', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{cluster_a}', '710005', NOW() + interval '10 minutes'), \
+             ('other_kind', '{web}', '710006', NOW() + interval '10 minutes'), \
+             ('other_kind', '{cluster_c}', '710007', NOW() + interval '10 minutes'), \
+             ('cluster_join', '{other_server}', '710008', NOW() + interval '10 minutes'), \
+             ('cluster_join', '{db}', '710009', NOW() + interval '10 minutes')",
+            db = db,
+        ))
+        .await
+        .expect("plant the unrelated otps rows");
+}
+
+async fn probe_client(built: &Built, name: &str) -> tokio_postgres::Client {
+    crate::connect_postgres(built.app.db.as_ref().expect("a database").url(), name)
+        .await
+        .expect("connect the probe")
+}
+
+/// After a server delete no `server_reconnect` row of that subject is left in `otps`; the same
+/// subject under another type, other subjects, other types and every other table are exactly as
+/// they were, and the refused calls change nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-server").await;
+    plant_unrelated_otps(&client, &built).await;
+    let web_code = "SELECT count(*)::text FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'";
+    assert_eq!(scalar(&built, web_code).await, "1");
+    let survivors = scalar(&built, OTPS_EXCEPT_SERVER_RECONNECT_OF_WEB).await;
+    assert_eq!(survivors.matches(',').count(), 9 + 2 - 1, "{survivors}");
+
+    // the refusals come first and write nothing
+    let before = whole_database(&client).await;
+    for (who, path, status, code) in [
+        (Who::Manager, SERVER, StatusCode::FORBIDDEN, "0x00FF0005"),
+        (
+            Who::Owner,
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead",
+            StatusCode::NOT_FOUND,
+            "0x00FF0003",
+        ),
+        (
+            Who::Owner,
+            "/api/clusters/{other_cluster_id}/servers/{server_id}",
+            StatusCode::NOT_FOUND,
+            "0x00FF0003",
+        ),
+    ] {
+        let refused = call(&built, Some(who), "DELETE", path, None).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (status, Some(code)),
+            "{path} as {who:?}: {}",
+            refused.text()
+        );
+        assert_eq!(
+            whole_database(&client).await,
+            before,
+            "{path}: nothing written"
+        );
+    }
+
+    let deleted = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(deleted.text(), "");
+    assert_eq!(scalar(&built, web_code).await, "0");
+    assert_eq!(
+        scalar(&built, OTPS_EXCEPT_SERVER_RECONNECT_OF_WEB).await,
+        survivors,
+        "every other otps row is untouched"
+    );
+    for (what, sql, expected) in [
+        (
+            "the server",
+            "SELECT count(*)::text FROM servers WHERE id = '{server_id}'",
+            "0",
+        ),
+        (
+            "the other servers",
+            "SELECT count(*)::text FROM servers",
+            "2",
+        ),
+        (
+            "its incident and the events of it",
+            "SELECT ((SELECT count(*) FROM incidents WHERE server_id = '{server_id}') + (SELECT count(*) FROM incident_events WHERE incident_id = '{incident_id}'))::text",
+            "0",
+        ),
+        (
+            "the incidents of other servers and of the cluster",
+            "SELECT count(*)::text FROM incidents",
+            "2",
+        ),
+        (
+            "its per-table reconnect code and its assignments (foreign-key cascade, as before)",
+            "SELECT ((SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{server_id}') + (SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'))::text",
+            "0",
+        ),
+    ] {
+        assert_eq!(scalar(&built, sql).await, expected, "{what}");
+    }
+    // the same call again is the unknown server it now is
+    let again = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text());
+
+    // a server with no incident and no unified code of its own kind is deleted all the same,
+    // and the same subject under another type stays
+    let bare = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "DELETE",
+        "/api/clusters/{cluster_id}/servers/{db_server_id}",
+        None,
+    )
+    .await;
+    assert_eq!(bare.status, StatusCode::NO_CONTENT, "{}", bare.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT string_agg(otp_type, ',' ORDER BY otp_type) FROM otps WHERE subject_id = '{db_server_id}'"
+        )
+        .await,
+        "cluster_join",
+        "the server_reconnect row of the db server went, its cluster_join row stays"
+    );
+}
+
+/// After a cluster delete no `cluster_join` row of that cluster is left in `otps`; the same
+/// subject under another type, other clusters' codes and every other table are as they were.
+/// The refusals (a cluster that still has servers, a platform admin, a cluster Admin, an unknown
+/// id) write nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cluster_delete_removes_its_join_code_and_leaves_every_other_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-cluster").await;
+    plant_unrelated_otps(&client, &built).await;
+    let join_c = "SELECT count(*)::text FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}'";
+    assert_eq!(scalar(&built, join_c).await, "1");
+    let survivors = scalar(&built, OTPS_EXCEPT_CLUSTER_JOIN_OF_C).await;
+
+    let before = whole_database(&client).await;
+    for (who, path, status, code) in [
+        // cluster A still has servers: the 409, and its join code stays
+        (Who::Owner, CLUSTER, StatusCode::CONFLICT, "0x0002000D"),
+        (
+            Who::Admin,
+            "/api/clusters/{empty_cluster_id}",
+            StatusCode::FORBIDDEN,
+            "0x0002000C",
+        ),
+        (
+            Who::ClusterAdmin,
+            "/api/clusters/{empty_cluster_id}",
+            StatusCode::FORBIDDEN,
+            "0x0002000C",
+        ),
+        (
+            Who::Owner,
+            "/api/clusters/00000000-0000-4000-8000-00000000dead",
+            StatusCode::NOT_FOUND,
+            "0x0002000B",
+        ),
+    ] {
+        let refused = call(&built, Some(who), "DELETE", path, None).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (status, Some(code)),
+            "{path} as {who:?}: {}",
+            refused.text()
+        );
+        assert_eq!(
+            whole_database(&client).await,
+            before,
+            "{path}: nothing written"
+        );
+    }
+
+    let cluster_c = "/api/clusters/{empty_cluster_id}";
+    let deleted = call(&built, Some(Who::Owner), "DELETE", cluster_c, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(deleted.text(), "");
+    assert_eq!(scalar(&built, join_c).await, "0");
+    assert_eq!(
+        scalar(&built, OTPS_EXCEPT_CLUSTER_JOIN_OF_C).await,
+        survivors,
+        "every other otps row is untouched"
+    );
+    for (what, sql, expected) in [
+        (
+            "the cluster",
+            "SELECT count(*)::text FROM clusters WHERE id = '{empty_cluster_id}'",
+            "0",
+        ),
+        (
+            "the other clusters",
+            "SELECT count(*)::text FROM clusters",
+            "2",
+        ),
+        (
+            "its per-table join code, members and invitations (foreign-key cascade, as before)",
+            "SELECT ((SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{empty_cluster_id}') + (SELECT count(*) FROM cluster_members WHERE cluster_id = '{empty_cluster_id}') + (SELECT count(*) FROM cluster_invitations WHERE cluster_id = '{empty_cluster_id}'))::text",
+            "0",
+        ),
+        (
+            "the join code of cluster A",
+            "SELECT count(*)::text FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster_id}'",
+            "1",
+        ),
+    ] {
+        assert_eq!(scalar(&built, sql).await, expected, "{what}");
+    }
+    let again = call(&built, Some(Who::Owner), "DELETE", cluster_c, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text());
+}
+
+/// Failure injection (the models are the VEZHA-85 and VEZHA-67 tests): a trigger raising on the
+/// delete of one table, in turn, for every step of the statement (the incident events, the
+/// incidents, the otps, the server or cluster row) and for a cascade step (the licence
+/// assignments of a server, the members of a cluster). Whichever step fails, the answer is the
+/// 500 and NOTHING is deleted, not the dependents that come before the failing step either:
+/// every table is byte for byte as it was. With the triggers gone the same calls work, so the
+/// triggers were the only cause.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-fault").await;
+    plant_unrelated_otps(&client, &built).await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION vezha68_fail() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted failure'; END $f$;",
+        )
+        .await
+        .expect("create the failing function");
+    let before = whole_database(&client).await;
+    let cluster_c = "/api/clusters/{empty_cluster_id}";
+    for (path, tables) in [
+        (
+            SERVER,
+            &[
+                "incident_events",
+                "incidents",
+                "otps",
+                "servers",
+                "server_license_assignments",
+            ][..],
+        ),
+        (cluster_c, &["otps", "clusters", "cluster_members"][..]),
+    ] {
+        for table in tables {
+            client
+                .batch_execute(&format!(
+                    "CREATE TRIGGER vezha68_fail BEFORE DELETE ON {table} \
+                     FOR EACH ROW EXECUTE FUNCTION vezha68_fail()"
+                ))
+                .await
+                .expect("plant the failure");
+            let failed = call(&built, Some(Who::Owner), "DELETE", path, None).await;
+            assert_eq!(
+                (failed.status, code_of(&failed).as_deref()),
+                (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF0002")),
+                "{path}, a failing {table}: {}",
+                failed.text()
+            );
+            assert!(
+                !failed.text().contains("planted"),
+                "the database's text is not shown: {}",
+                failed.text()
+            );
+            assert_eq!(
+                whole_database(&client).await,
+                before,
+                "{path}, a failing {table}: nothing is left of the attempt"
+            );
+            client
+                .batch_execute(&format!("DROP TRIGGER vezha68_fail ON {table}"))
+                .await
+                .expect("remove the failure");
+        }
+    }
+    // the triggers are gone: both calls work and take their codes with them
+    let server = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(server.status, StatusCode::NO_CONTENT, "{}", server.text());
+    let cluster = call(&built, Some(Who::Owner), "DELETE", cluster_c, None).await;
+    assert_eq!(cluster.status, StatusCode::NO_CONTENT, "{}", cluster.text());
+    assert_ne!(whole_database(&client).await, before);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE (otp_type = 'server_reconnect' AND subject_id = '{server_id}') OR (otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}')"
+        )
+        .await,
+        "0"
+    );
 }

@@ -3568,6 +3568,32 @@ table to the in-memory branch for the owner, a member Admin and a platform admin
 Manager and an outsider are refused. Known and left alone: a `name` that is only whitespace or
 invisible text is stored as `""` (VEZHA-169 open point; the ticket is about the alias).
 
+### Server delete and cluster delete: one statement, no otps row left behind (VEZHA-68)
+
+`delete_server` used to run six separate statements (the ids of the server's incidents, their events, the
+incidents, two best-effort deletes of legacy tables, the server) and `delete_cluster` a check and one
+`DELETE`; neither removed the server's `server_reconnect` or the cluster's `cluster_join` row of the unified
+`otps` table (`otps` is polymorphic, `(otp_type, subject_id)`, so no foreign key can point at it), and a
+failure halfway left the server half deleted. Each is now ONE statement, a `WITH ... DELETE` in the manner of
+`ISSUE_LICENSE_SQL` (no `BEGIN`: the pool's one connection is shared by every task and a transaction would
+capture the statements of others). `DELETE_SERVER_SQL` removes the events of the server's incidents, the
+incidents, the server's `server_reconnect` code and the server's row, in the order the handler always used;
+`DELETE_CLUSTER_SQL` removes the cluster's `cluster_join` code and the cluster's row. An error at any step, a
+cascade step included, undoes the others: nothing is deleted. The guards, the 404 / 403 answers, the 409 of a
+cluster that still has servers, the 204 and the cleanup of the in-process store are unchanged; the swagger
+file is unchanged. The two best-effort deletes of `enrollment_otps` and `server_certificates` are gone: the
+tables exist nowhere in this repository's schema and a missing table would fail the one statement. The
+snapshots `clusters_servers/delete_server_as_owner_cascades_to_its_dependents` and
+`delete_cluster_as_owner_cascades_to_its_dependents` flipped on purpose (the unified `otps` probe went
+`1 -> 1` to `1 -> 0`, nothing else changed) and their `PINNED_QUESTIONABLE` entry is now the record of the fix.
+Tests: the plain test `server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write`;
+the database tests `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row` and
+`a_cluster_delete_removes_its_join_code_and_leaves_every_other_row` (the same subject under another type,
+other subjects and an unknown type survive, the refused calls write nothing) and
+`a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted` (a trigger raising on each table of the
+statement and on a cascade table in turn: the 500 and every table byte for byte as before; without the
+triggers the calls work).
+
 ### Join redeem: one statement spends the code and makes the server (VEZHA-166)
 
 `JoinWithOtp` used to check the code, insert the server, delete the code and issue the trial licence as
