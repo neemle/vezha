@@ -899,6 +899,9 @@ How the runner behaves (details in the `characterization.rs` header):
   100751 bytes (CR-stripped, LF-normalised), sha256
   `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`, equal to the figures
   computed independently from the merged `swagger.json` with `tr -d '\r' | wc -c` and `sha256sum`.
+  The later merge of VEZHA-86 (`ccb84bcb`, licence delete / pause / cancel in other functions of
+  `main.rs`, swagger untouched) left the pin unchanged; the licence tests of 86 and 194 were run
+  together on the merged tree.
 
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
