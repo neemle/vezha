@@ -748,6 +748,45 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- The four user PUTs (VEZHA-87): `PUT users/{id}/license|pause|ip-policy|role` are each ONE
+  statement, `UPDATE app_users SET ... WHERE id = $1 AND deleted_at IS NULL RETURNING <the whole row
+  with blocked_at and deleted_at>`; the answer is built from the returned row and the in-memory user
+  entry by a blind insert of that returned row (OWNER NOTE, two cache races left open on purpose:
+  the cache write comes AFTER the UPDATE's commit, so (a) a PUT that committed just before a
+  customer delete can insert its row after the delete evicted the entry and bring the tombstone back
+  into the in-memory cache, and (b) two concurrent PUTs can write the cache in the reverse of their
+  commit order and leave the older row cached. The database is right in both cases; the cache is
+  corrected by the next write to that user or a restart, and a deleted account is still refused by
+  the in-memory handlers and filtered out of the lists. The VEZHA-87 QA closed both with a helper that
+  re-read the row while holding the STORE WRITE LOCK across one database round trip; the TL review
+  dropped it: the pool is ONE shared connection with no statement timeout, so a statement queued
+  behind a stalled one (a network that drops packets) would hold the lock of the whole in-memory
+  store, which every authenticated request takes, for as long as the stall lasts, a freeze the
+  blind insert cannot cause. A safe fix needs a version of the row (a column or a generation
+  counter in the store) so the check can be made without the lock held across I/O: a ticket of
+  its own. Measured: the admin snapshot case took the same time with and without the helper
+  within load noise, so it was no hang, only a slow case on a busy host). The test
+  `the_legacy_mirror_follows_an_active_account...`
+  shows `ensure_legacy_user_row`, which re-reads the user without the `deleted_at` filter, is never
+  reached for an account that was already deleted: the guarded UPDATE answers 404 first; one deleted
+  in the few statements between is mirrored with the data it had, and the legacy tables have no
+  tombstone column to resurrect). A blocked account's answer shows its real `blockedAt` (the instant the customer
+  list shows), a deleted account is not modified and gets the route's own "user not found" 404
+  (0x00080016 / 0x00080018 / 0x0008001B / 0x0008001E; without a database 0x00080017 / 0x00080019 /
+  0x0008001C / 0x0008001F), the same as an id that never existed, and no cache entry is written for
+  it. Two VEZHA-46 snapshots changed on purpose and nothing else: the case
+  `update_user_license_of_a_deleted_user_still_works` (200, the tombstone edited) is now
+  `update_user_license_of_a_deleted_user_is_not_found` (404), and `update_user_role_promotes_a_blocked_user`
+  shows the blocked user's `blockedAt` instead of null; the matching `PINNED_QUESTIONABLE` entry is gone.
+  Dedicated tests at the end of `http_characterization_admin_tests.rs` prove the rest for all four
+  routes: a blocked account's answer and cache entry carry the stored `blockedAt`; a deleted account
+  answers the unknown-user 404, keeps its row and gets no cache entry; an active account is updated
+  and its cache entry is the answer; a PUT held at the row lock (waiting in `pg_stat_activity`, as in
+  VEZHA-89's block test) answers and caches the block another session committed while it waited, and
+  one that waited for a rival that deleted the account answers 404 and writes neither the row nor the
+  cache; and, without a database, a blocked user in the store shows its `blockedAt` and a deleted one
+  is the 404 (plain tier). Left alone, each a ticket of its own: the role PUT's lack of lasting effect
+  (VEZHA-84), `platformPaused` never being read (VEZHA-91), VEZHA-88.
 - The pool connection of the customer block / unblock / delete handlers (VEZHA-97). What
   `_pool_guard` was: not a semaphore permit and not a checkout. `PgPool` owns ONE shared
   connection (`Arc<tokio_postgres::Client>` behind an `RwLock`; there is no connection count and
@@ -1714,6 +1753,39 @@ an agent that is really connected to the hub.
   the cap of `tail` before a Docker path is built, the id and a `--` before `docker exec`): its tests
   are in `agent/src/process/docker_input.rs` and `agent/src/process/docker_tests.rs` (a fake Docker
   socket that records every request; `cargo test` in `agent/`, not part of the backend floors).
+  **What the agent does with each command (VEZHA-140, read from `agent/src/grpc/stream.rs`,
+  `process/docker.rs`, `process/docker_input.rs` and `terminal/`; no shell string is built from any
+  of these values).** Service restart / start / stop (commands 1 / 10 / 11): the agent's `match` on the
+  command type has NO arm for them, they fall to `_ => {}`: nothing runs and no `CommandResult` is
+  sent, so the backend's call times out (pinned; VEZHA-198). The agent calls `systemctl` and `launchctl`
+  to LIST services (`process/services.rs`), to read the boot target (`systemctl get-default`) and, with
+  the fixed name of its OWN unit, to install or remove itself (`service/`), never with a name the backend
+  sent; the service-name rule therefore protects no execution today and guards the day an arm is added, which must pass the
+  name as ONE argv element after `--` and never through a shell. Container start / stop / restart
+  (12 / 13 / 14): `docker_action(id, action)` checks the id and the action again, then sends
+  `POST /containers/{id}/{action}` over the Docker socket (no CLI, no shell). Container logs (15):
+  `docker_logs(id, tail)` checks the id again and refuses a `tail` above 10000, then sends
+  `GET /containers/{id}/logs?stdout=true&stderr=true&tail=N`; a `tail` the agent cannot parse as a
+  number becomes 1000. Docker exec start (16): the id is checked, then the argument list
+  `exec -it -- <id> /bin/sh` is handed to a PTY, after the program `docker` (`podman` when that is
+  installed), as separate arguments (no shell string; an id that starts with `-` can never be an
+  option); the privileged / host-namespace refusal of the agent (`container_runs_with_dangerous_privs`,
+  which runs `docker inspect` on the already checked id) comes after that check. Docker exec stop (17): closes the
+  session by the session id the backend generated (a UUID, never a caller value). Image prune (18):
+  takes no parameter and sends `POST /images/prune`. The exec COMMAND TEXT typed in the session is not
+  validated anywhere, on purpose: exec is a feature of the Admin and Owner roles (the terminal does the
+  same); only the container id is checked.
+  **Decisions of the VEZHA-140 review (text only, no code change).** The container id / name limit
+  is 128 characters, looser than the 64 the ticket first suggested: it is accepted on purpose,
+  because the agent applies the same limit (`docker_input.rs`), the audit row caps the id at the
+  same 128 (above) and a 129th character is refused with `0x00030027`; a real Docker id is 64
+  hex characters and a name is shorter, so the margin lets nothing through that Docker would take
+  differently. NOT proven: a LONE byte 0x80..0xFF (percent-encoded, not valid UTF-8 on its own) is
+  only shown to be a 4xx with nothing sent (the router or the validator refuses it; the HTTP byte
+  sweep `every_byte_value_inside_an_id_and_a_service_name_is_judged_over_http` asserts no more
+  than that); which of the two refuses it, and with which code, is not pinned. The same
+  characters as a valid pair (U+0080..U+00FF) are judged by the unit test
+  `the_length_edges_the_latin1_range_and_every_tail_up_to_the_cap_are_judged`.
 - **Join and reconnect OTPs (VEZHA-197).** `POST .../servers/generate-otp` (enrol a new server)
   and `POST .../servers/{id}/reconnect-otp` (take a server record over and rotate its identity secret)
   need the cluster Admin or Owner role (`OTP_MINT_MIN_ROLE`, the ONE constant of both routes and both
@@ -3633,6 +3705,90 @@ Owner notes (decided at the TL review, none is changed in this slice):
 
 The pure resolution is `parse_channel_selection` and `resolve_recipient_channels` (unit-tested with
 no database); the database tier tests fire real incidents and read what reached the NATS stub.
+
+### Alert evaluator: auto-resolve and indeterminate evaluations (VEZHA-133)
+
+The failure (found by the QA of VEZHA-47 from the code, reproduced as one scenario by VEZHA-133,
+`alert_eval/tests/dev133.rs::an_agent_reconnect_does_not_close_an_incident_that_still_breaches`):
+
+1. A rule `cpu.total Above 80`, cooldown 300 s, and a metric that keeps breaching (99). Its
+   incident has been open for more than 300 s.
+2. The agent reconnects: a new session. The sliding window (`update_window_and_get_avg`) starts
+   over and reports no average for the first two samples of the new session (it needs three; a
+   gap in the sequence restarts it the same way).
+3. On those two messages no rule triggers, although the metric is still at 99. The auto-resolve
+   (`resolve_stale_incidents`) used to ask only "is this rule among the triggers of the CURRENT
+   message?", so it closed the incident on the first message of the new session: an `AutoResolved`
+   event, `vezha.incident.resolved`, and a "Resolved: cpu.total" notice to every channel of the
+   recipient.
+4. On the third message the window is warm, the rule breaches, the old incident is past its
+   cooldown, and another incident opens with a new alert. Open, close, open again: the flapping
+   the operator saw, with a notice each time. A message that simply carries no sample of the
+   metric did the same.
+
+The rule now: an incident is auto-resolved only when this message POSITIVELY found its condition
+clear (`Verdicts`, built by `evaluate` from the same average that decides the triggers). A series
+(rule, dimension) is
+
+* clear: the window reported an average, the rule's metric and dimension filter matched, and the
+  average is under every enabled threshold;
+* breaching: evaluated and at or past a threshold;
+* indeterminate: everything else (no average yet: the first two samples of a session, or after a
+  gap; no sample of the metric or of the dimension in the message, which is also what a sample
+  dropped by ingest screening looks like; the filter does not match). Indeterminate resolves
+  nothing.
+
+An incident of a rule with a `dim_hash` in its metadata (VEZHA-110) is resolved when ITS dimension
+is clear: another label set of the rule breaching does not keep it open, and another being clear
+does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
+What does not change: the delay (the incident must be older than the rule's raw cooldown, VEZHA-113
+untouched), what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
+that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
+metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
+
+Consequences, by design: an incident whose series is never evaluated again (a mount that no
+longer reports, a rule whose metric or filter was edited) stays open until the series reports
+clear; and an open incident older than its cooldown still lets the next warm message open another
+one while the metric breaches (the steady-state behaviour, unchanged).
+
+QA of VEZHA-133 (`alert_eval/tests/qa133.rs`): the branches of the verdict in `evaluate`, each pinned:
+window `None` (first two samples of a session, after a gap) and no sample of the metric or the
+dimension: no entry; the rule's metric differs, the dimension filter selects nothing or does not
+parse (VEZHA-109): no entry (the rule is skipped before the verdict is recorded); an average
+at or past a threshold (at-or-past, so exactly the threshold breaches), for `Above` and `Below`:
+breaching; an average clear of every enabled threshold, or a rule with no enabled threshold: clear
+(it cannot breach, so its incident closes); a sample ingest drops (a non-finite value) never reaches
+the evaluator, so it is the same as no sample. One message's verdicts only resolve the incidents of
+that message's server. A multi-dimension recovery sends one "Resolved" notice per incident and
+channel and one `vezha.incident.resolved` per incident, none twice, none missing.
+
+OWNER NOTE, stuck open (decided not to bound it here): an incident whose series is never evaluated
+again (a mount that no longer reports, a rule edited to another metric or filter, an unparseable
+dimension filter) stays open until the series reports clear or somebody closes it by hand. Before
+VEZHA-133 every such incident was closed by the first message after its cooldown, whether or not
+the metric had recovered. A bound needs a "last evaluated" fact per incident, and there is none:
+the age of the incident cannot be it (an incident older than the bound would be closed by the first
+two samples after a reconnect, the very flapping this ticket removes), and a new column or table is
+out of scope. The only state that exists is the Redis window of the series (`win:...`, EXPIRE
+600 s): an incident with no verdict, past its cooldown, whose window key is gone has not been
+sampled for ten minutes. A bound built on it (distinct event text, a decision whether the closing
+sends a notice) is a design decision for the owner, with one Redis lookup per unresolved incident
+and message. Also: an incident from before VEZHA-110 (no `dim_hash`) is closed when the rule was
+evaluated on at least one label set and none breaches, even if its own label set was not reported.
+
+TL decisions of VEZHA-133 (text only, no code): (1) the legacy rule above stays as it is: the
+incidents it concerns pre-date VEZHA-110 and die out, and "the whole rule is clear" is the
+conservative reading of a missing dimension (a breaching label set of the rule keeps them open).
+(2) The one theoretical way an indeterminate evaluation is recorded as clear is a rule whose stored
+comparator does not parse (`Comparator::parse` is `None`, `evaluate_threshold` answers "no breach",
+so the verdict is clear and the incident closes). The API validates the comparator (create and update), so no
+rule is given one now, and a rule stored with one before that check never fired, so it has no
+incident to close; treating it as indeterminate would only leave an incident open for ever, so the
+code is left as it is. (3) A stale "clear" cannot undo a newer breach: a message's verdicts and
+its triggers come from the same average, and the incident is closed by the message that found it
+clear; two messages of one server evaluated at the same time are as exposed as before this ticket
+(the close is `UPDATE incidents SET ended_at = NOW() WHERE id = $1`, with no `ended_at IS NULL`
+guard: unchanged, and not made worse by the verdicts).
 
 ### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
 

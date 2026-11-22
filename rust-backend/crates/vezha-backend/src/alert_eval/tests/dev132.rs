@@ -918,7 +918,8 @@ async fn the_resolved_notice_follows_the_rules_recipient_and_selection() {
         .unwrap();
 
     let telemetry = w.telemetry("server_id", 1, &[]);
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &HashMap::new()).await;
+    let clear = all_rules_clear(&w).await;
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &clear).await;
 
     assert_eq!(
         sent(&w).await,
