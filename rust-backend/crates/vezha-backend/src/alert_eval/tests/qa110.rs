@@ -516,13 +516,13 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     triggers.insert(member.id, trigger(&member, Severity::Warn, 90.0));
     let all = [member.clone(), alone.clone(), other.clone()];
     let telemetry = w.telemetry("server_id", 1, &[]);
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         4,
         "the legacy group incident (no group id) does not hold the group: one extra, by design"
     );
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         4,

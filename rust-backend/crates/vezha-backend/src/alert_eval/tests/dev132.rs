@@ -704,13 +704,18 @@ async fn a_group_incident_follows_the_same_selection() {
         let w = &w;
         let group = group.clone();
         async move {
+            // the one breaching rule of the group (VEZHA-111: the incident is written from the
+            // triggers of its rules; a warning, as the severity passed before)
+            let rule = rule_with("Above", Some(1), None);
+            let breach = trigger(&rule, Severity::Warn, 2.0);
             fire_group_incident(
                 &w.biz,
+                &w.met,
                 &w.client,
                 &group,
+                &[&breach],
                 w.id("server_id"),
                 w.id("cluster_id"),
-                Severity::Warn,
             )
             .await
         }

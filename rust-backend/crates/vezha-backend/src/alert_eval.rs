@@ -220,14 +220,25 @@ impl Verdicts {
             .is_some_and(|v| v.breaching.is_empty() && !v.clear.is_empty())
     }
 
+    /// The AND-group condition of a group incident is false on this message: at least one of its
+    /// `rules` (still members of the group) was evaluated and does not breach. A group whose rules
+    /// all breach is still triggering; one with a rule this message could not evaluate and no
+    /// rule found clear is indeterminate: either way it stays open (VEZHA-111, as VEZHA-133 for a
+    /// rule). An empty `rules` is decided by the caller (`group_condition_is_clear`).
+    fn group_is_clear(&self, rules: &[Uuid]) -> bool {
+        rules.iter().any(|rule_id| self.rule_is_clear(*rule_id))
+    }
+
     /// May the incident described by `metadata_json` (of the rule `rule_id`, when the rule still
     /// exists) be auto-resolved on this message?
     ///
     /// * a rule incident: when its dimension (the `dim_hash` of its metadata) is clear; an
     ///   incident from before VEZHA-110 has no dimension and needs the whole rule clear;
     /// * an incident with no rule to evaluate (a deleted rule, VEZHA-113; no readable metadata;
-    ///   a group incident, which carries no rule id, VEZHA-111): there is no condition to be
-    ///   indeterminate about, so it is resolved once it is past `ORPHAN_GRACE_SECS`.
+    ///   a group incident stored before VEZHA-111, which carries no rule id): there is no
+    ///   condition to be indeterminate about, so it is resolved once it is past
+    ///   `ORPHAN_GRACE_SECS`. (A group incident of VEZHA-111 or later is decided by
+    ///   `group_is_clear` instead, in `resolve_stale_incidents`.)
     fn may_resolve(&self, rule_id: Option<Uuid>, metadata_json: Option<&str>) -> bool {
         let Some(rule_id) = rule_id else {
             return true;
@@ -256,12 +267,68 @@ struct IncidentMetadata {
     dim_hash: String,
 }
 
-/// Stored on a group incident (VEZHA-110): the group id is the cooldown key of a group, whose
-/// incident has no single rule id. Nothing else is stored, so a group incident still has no
-/// `rule_id` (auto-resolve) and no `metric_key` (snapshots).
+/// Stored on a group incident: the counterpart of [`IncidentMetadata`] for an AND-group, whose
+/// incident has no single rule and no single metric.
+///
+/// * `group_id` (VEZHA-110): the cooldown key, and what auto-resolve joins `alert_rule_groups`
+///   on to read the group's own cooldown (VEZHA-111);
+/// * `rule_ids` (VEZHA-111): the rules whose breach opened the incident, its condition. A group
+///   incident is resolved only when one of them is positively clear (`Verdicts::group_is_clear`),
+///   as a rule incident is resolved only when its rule is. Their presence is also what marks an
+///   incident as written by VEZHA-111 or later: an incident stored before it carries the group id
+///   alone, and keeps the orphan grace (`ORPHAN_GRACE_SECS`) it always had (`GroupIncidentRef`);
+/// * `metric_keys` (VEZHA-111): the distinct metrics of those rules, the series whose samples are
+///   copied for the incident (`copy_group_snapshots`), so its metrics route is not empty.
 #[derive(Serialize)]
 struct GroupIncidentMetadata {
     group_id: String,
+    rule_ids: Vec<String>,
+    metric_keys: Vec<String>,
+}
+
+/// What auto-resolve reads of the metadata of a group incident written by VEZHA-111 or later.
+#[derive(Debug, PartialEq)]
+struct GroupIncidentRef {
+    group_id: Uuid,
+    rule_ids: Vec<Uuid>,
+    metric_keys: Vec<String>,
+}
+
+impl GroupIncidentRef {
+    /// `None` for anything that is not a VEZHA-111 group incident: no metadata, metadata that is
+    /// not JSON, a rule incident (it has a `rule_id`; whatever else it carries), an incident that
+    /// stores the group id alone (stored before VEZHA-111: no backfill, it keeps the orphan
+    /// grace), or a group id or rule id that is not a UUID.
+    fn parse(metadata_json: Option<&str>) -> Option<Self> {
+        let meta = serde_json::from_str::<serde_json::Value>(metadata_json?).ok()?;
+        if meta.get("rule_id").is_some() {
+            return None;
+        }
+        let group_id = meta.get("group_id")?.as_str()?.parse().ok()?;
+        let rule_ids = meta
+            .get("rule_ids")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str()?.parse().ok())
+            .collect::<Option<Vec<Uuid>>>()?;
+        if rule_ids.is_empty() {
+            return None;
+        }
+        let metric_keys = meta
+            .get("metric_keys")
+            .and_then(|v| v.as_array())
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|k| k.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            group_id,
+            rule_ids,
+            metric_keys,
+        })
+    }
 }
 
 /// What an incident's cooldown is kept per (VEZHA-110). Always within one (cluster, server).
@@ -917,7 +984,7 @@ async fn evaluate(
     }
 
     // AND-group logic
-    evaluate_groups(db, nats, rules, &triggers, telemetry).await;
+    evaluate_groups(db, metrics_db, nats, rules, &triggers, telemetry).await;
 
     // Auto-resolve incidents past cooldown whose condition this message found clear (VEZHA-133:
     // an indeterminate evaluation resolves nothing)
@@ -1114,6 +1181,58 @@ fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
     }
 }
 
+/// The `vezha.incident.started` event of an incident, rule or group alike (VEZHA-111: one
+/// publisher, so a group incident cannot drift from a rule incident). For a group incident
+/// `metric_key`, `avg_value` and `threshold` are those of its worst breaching rule.
+struct IncidentStarted<'a> {
+    incident_id: Uuid,
+    cluster_id: Uuid,
+    server_id: Uuid,
+    user_id: Uuid,
+    metric_key: &'a str,
+    severity: &'a str,
+    avg_value: f64,
+    threshold: i32,
+}
+
+/// Publish the event to NATS for notification dispatch (a failed publish is not retried, as
+/// before).
+async fn publish_incident_started(nats: &async_nats::Client, started: &IncidentStarted<'_>) {
+    let event = serde_json::json!({
+        "incident_id": started.incident_id,
+        "cluster_id": started.cluster_id,
+        "server_id": started.server_id,
+        "user_id": started.user_id,
+        "metric_key": started.metric_key,
+        "severity": started.severity,
+        "avg_value": started.avg_value,
+        "threshold": started.threshold,
+    });
+    let _ = nats
+        .publish(
+            "vezha.incident.started",
+            serde_json::to_vec(&event).unwrap_or_default().into(),
+        )
+        .await;
+}
+
+/// How the evaluator names a server in what it sends: the alias, else the name, else (the server
+/// row is gone) the id. The same canonical name as the incident DTO's `serverName`
+/// (`INCIDENT_WITH_SERVER_NAME_SQL`, VEZHA-120). One function for the alert, the group alert and
+/// the resolved notice (VEZHA-111: the group alert named the server by id).
+async fn server_display_name(db: &PgClient, server_id: Uuid) -> String {
+    db.query_opt(
+        "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
+         FROM servers WHERE id = $1",
+        &[&server_id],
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|r| r.get::<_, String>("display_name"))
+    .unwrap_or_else(|| server_id.to_string())
+}
+
 async fn fire_incident(
     db: &PgClient,
     metrics_db: &PgClient,
@@ -1144,11 +1263,7 @@ async fn fire_incident(
     }
 
     let incident_id = Uuid::new_v4();
-    let threshold = if severity == Severity::Crit {
-        rule.crit_threshold
-    } else {
-        rule.warn_threshold
-    };
+    let threshold = threshold_of(rule, severity);
 
     let metadata = serde_json::to_string(&IncidentMetadata {
         rule_id: rule.id.to_string(),
@@ -1205,36 +1320,22 @@ async fn fire_incident(
         "incident created"
     );
 
-    // Publish to NATS for notification dispatch
-    let event = serde_json::json!({
-        "incident_id": incident_id,
-        "cluster_id": cluster_id,
-        "server_id": server_id,
-        "user_id": rule.user_id,
-        "metric_key": rule.metric_key,
-        "severity": severity_str,
-        "avg_value": avg_value,
-        "threshold": threshold,
-    });
-    let _ = nats
-        .publish(
-            "vezha.incident.started",
-            serde_json::to_vec(&event).unwrap_or_default().into(),
-        )
-        .await;
+    publish_incident_started(
+        nats,
+        &IncidentStarted {
+            incident_id,
+            cluster_id,
+            server_id,
+            user_id: rule.user_id,
+            metric_key: &rule.metric_key,
+            severity: &severity_str,
+            avg_value,
+            threshold,
+        },
+    )
+    .await;
 
-    // Resolve server display name
-    let server_display = db
-        .query_opt(
-            "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
-             FROM servers WHERE id = $1",
-            &[&server_id],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.get::<_, String>("display_name"))
-        .unwrap_or_else(|| server_id.to_string());
+    let server_display = server_display_name(db, server_id).await;
 
     // Request notifications for the rule's recipient and channel selection (VEZHA-132)
     let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
@@ -1318,6 +1419,7 @@ async fn copy_metric_snapshots(
 
 async fn evaluate_groups(
     db: &PgClient,
+    metrics_db: &PgClient,
     nats: &async_nats::Client,
     all_rules: &[AlertRule],
     triggers: &HashMap<Uuid, RuleTrigger>,
@@ -1344,18 +1446,22 @@ async fn evaluate_groups(
             None => continue,
         };
 
-        let worst = rules_in_group
+        let breaching: Vec<&RuleTrigger> = rules_in_group
             .iter()
             .filter_map(|r| triggers.get(&r.id))
-            .map(|t| t.severity)
-            .max_by_key(|s| match s {
-                Severity::Warn => 0,
-                Severity::Crit => 1,
-            })
-            .unwrap_or(Severity::Warn);
+            .collect();
 
         let cid = telemetry.cluster_id.unwrap_or_default();
-        fire_group_incident(db, nats, &group, telemetry.server_id, cid, worst).await;
+        fire_group_incident(
+            db,
+            metrics_db,
+            nats,
+            &group,
+            &breaching,
+            telemetry.server_id,
+            cid,
+        )
+        .await;
     }
 }
 
@@ -1377,14 +1483,62 @@ async fn load_rule_group(db: &PgClient, group_id: Uuid) -> Option<AlertRuleGroup
     })
 }
 
+/// The threshold a rule's breach of `severity` was measured against (the one the incident records).
+fn threshold_of(rule: &AlertRule, severity: Severity) -> i32 {
+    if severity == Severity::Crit {
+        rule.crit_threshold
+    } else {
+        rule.warn_threshold
+    }
+}
+
+/// Copy the samples of the metrics of a group incident to the business database, one metric after
+/// the other, through the same function as a rule incident (`copy_metric_snapshots`, VEZHA-111:
+/// the metrics route reads them; before, a group incident had none and the route answered `[]`).
+async fn copy_group_snapshots(
+    biz_db: &PgClient,
+    metrics_db: &PgClient,
+    incident_id: Uuid,
+    server_id: Uuid,
+    metric_keys: &[String],
+    cooldown_seconds: i32,
+) {
+    for metric_key in metric_keys {
+        copy_metric_snapshots(
+            biz_db,
+            metrics_db,
+            incident_id,
+            server_id,
+            metric_key,
+            cooldown_seconds,
+        )
+        .await;
+    }
+}
+
+/// Fire the incident of an AND-group whose rules all breach (`breaching`: their triggers on this
+/// message). It is written like a rule incident (`fire_incident`): the same insert, event,
+/// `vezha.incident.started`, server name and metric snapshots; the severity, and the metric,
+/// average and threshold of the event, are those of the worst breach (`is_worse_breach`).
 async fn fire_group_incident(
     db: &PgClient,
+    metrics_db: &PgClient,
     nats: &async_nats::Client,
     group: &AlertRuleGroup,
+    breaching: &[&RuleTrigger],
     server_id: Uuid,
     cluster_id: Uuid,
-    severity: Severity,
 ) {
+    let Some(worst) = breaching.iter().copied().reduce(|held, candidate| {
+        if is_worse_breach(candidate, held) {
+            candidate
+        } else {
+            held
+        }
+    }) else {
+        return;
+    };
+    let severity = worst.severity;
     // Cooldown check per (server, group) (VEZHA-110); the window is the group's cooldown, at
     // least 60 s (`effective_cooldown_secs`).
     let cooldown_secs = effective_cooldown_secs(group.cooldown_seconds);
@@ -1401,12 +1555,22 @@ async fn fire_group_incident(
     let incident_id = Uuid::new_v4();
     let severity_str = severity.to_string();
     let title = format!("Alert group '{}' triggered", group.name);
+    let mut rule_ids: Vec<String> = breaching.iter().map(|t| t.rule.id.to_string()).collect();
+    rule_ids.sort();
+    let mut metric_keys: Vec<String> = breaching
+        .iter()
+        .map(|t| t.rule.metric_key.clone())
+        .collect();
+    metric_keys.sort();
+    metric_keys.dedup();
     let metadata = serde_json::to_string(&GroupIncidentMetadata {
         group_id: group.id.to_string(),
+        rule_ids,
+        metric_keys: metric_keys.clone(),
     })
     .unwrap_or_default();
 
-    let _ = db
+    let result = db
         .execute(
             "INSERT INTO incidents \
              (id, cluster_id, server_id, title, type, severity, \
@@ -1426,6 +1590,13 @@ async fn fire_group_incident(
         unlock_cooldown(db, &lock_name).await;
     }
 
+    // As a rule incident: no event, notice or `incident.started` for an incident that was not
+    // stored (VEZHA-111; the group path used to go on).
+    if let Err(e) = result {
+        error!(%e, "[0x00050002] failed to create incident");
+        return;
+    }
+
     let event_id = Uuid::new_v4();
     let _ = db
         .execute(
@@ -1437,6 +1608,23 @@ async fn fire_group_incident(
 
     info!(%incident_id, group = %group.name, "group incident created");
 
+    publish_incident_started(
+        nats,
+        &IncidentStarted {
+            incident_id,
+            cluster_id,
+            server_id,
+            user_id: group.user_id,
+            metric_key: &worst.rule.metric_key,
+            severity: &severity_str,
+            avg_value: worst.avg_value,
+            threshold: threshold_of(&worst.rule, severity),
+        },
+    )
+    .await;
+
+    let server_display = server_display_name(db, server_id).await;
+
     let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
     send_notification_requests(
         db,
@@ -1445,10 +1633,54 @@ async fn fire_group_incident(
         &format!("Alert Group: {}", group.name),
         &format!(
             "Server {}: all conditions in '{}' met ({})\nIncident ID: {}\n\nView incident: {}",
-            server_id, group.name, severity_str, incident_id, incident_url
+            server_display, group.name, severity_str, incident_id, incident_url
         ),
     )
     .await;
+
+    copy_group_snapshots(
+        db,
+        metrics_db,
+        incident_id,
+        server_id,
+        &metric_keys,
+        group.cooldown_seconds,
+    )
+    .await;
+}
+
+/// Is the AND-condition of a group incident (VEZHA-111) known to be false on this message, so it
+/// may close? The condition is its `rule_ids` that still belong to its group:
+///
+/// * none left (the rules were deleted or taken out of the group, or the group itself was
+///   deleted, which detaches its rules): there is no condition to be indeterminate about, and
+///   the incident closes once past its window, as an incident whose rule was deleted does;
+/// * otherwise: when one of them is positively clear on this message (`Verdicts::group_is_clear`).
+///   All of them breaching (the group still triggers) or no verdict (indeterminate) keeps it open.
+///
+/// A failed query keeps it open.
+async fn group_condition_is_clear(
+    db: &PgClient,
+    group: &GroupIncidentRef,
+    verdicts: &Verdicts,
+) -> bool {
+    let members = db
+        .query(
+            "SELECT id FROM alert_rules WHERE group_id = $1 AND id = ANY($2)",
+            &[&group.group_id, &group.rule_ids],
+        )
+        .await;
+    match members {
+        Ok(rows) if rows.is_empty() => true,
+        Ok(rows) => {
+            let rules: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
+            verdicts.group_is_clear(&rules)
+        }
+        Err(e) => {
+            warn!(%e, "failed to read the rules of a group incident for auto-resolve");
+            false
+        }
+    }
 }
 
 async fn resolve_stale_incidents(
@@ -1467,11 +1699,15 @@ async fn resolve_stale_incidents(
         .query(
             "SELECT i.id, i.metadata_json, i.started_at, \
                     ar.cooldown_seconds AS rule_cooldown_seconds, \
+                    ag.cooldown_seconds AS group_cooldown_seconds, \
                     EXTRACT(EPOCH FROM (NOW() - i.started_at))::DOUBLE PRECISION AS age_secs, \
                     ar.id AS rule_id \
              FROM incidents i \
              LEFT JOIN alert_rules ar \
                ON ar.id::TEXT = (i.metadata_json::JSONB ->> 'rule_id') \
+             LEFT JOIN alert_rule_groups ag \
+               ON ag.id::TEXT = (i.metadata_json::JSONB ->> 'group_id') \
+              AND ag.cluster_id = i.cluster_id \
              WHERE i.cluster_id = $1 AND i.server_id = $2 \
              AND i.ended_at IS NULL \
              AND i.type = 'MetricAlert'",
@@ -1491,18 +1727,30 @@ async fn resolve_stale_incidents(
         let incident_id: Uuid = row.get("id");
         let rule_id: Option<Uuid> = row.try_get("rule_id").ok().flatten();
 
-        // Not before the window of the incident's rule (`resolve_window_secs`: the same effective
-        // cooldown as firing; the orphan grace when there is no rule), VEZHA-113.
+        // A group incident written by VEZHA-111 or later (rule ids in its metadata); an older one,
+        // a rule incident and anything without readable metadata is `None` and keeps its road.
+        let metadata_json: Option<String> = row.try_get("metadata_json").ok().flatten();
+        let group = GroupIncidentRef::parse(metadata_json.as_deref());
+
+        // Not before the window of the incident's rule or group (`resolve_window_secs`: the same
+        // effective cooldown as firing; the orphan grace when there is neither, or when the group
+        // row is gone), VEZHA-113, VEZHA-111.
         let rule_cooldown: Option<i32> = row.try_get("rule_cooldown_seconds").ok().flatten();
+        let group_cooldown: Option<i32> = group
+            .as_ref()
+            .and_then(|_| row.try_get("group_cooldown_seconds").ok().flatten());
         let age_secs: f64 = row.try_get("age_secs").unwrap_or(0.0);
-        if !is_past_resolve_window(age_secs, rule_cooldown) {
+        if !is_past_resolve_window(age_secs, rule_cooldown.or(group_cooldown)) {
             continue;
         }
 
         // Only a series this message found clear is resolved (VEZHA-133); a breaching or an
-        // indeterminate one stays open.
-        let metadata_json: Option<String> = row.try_get("metadata_json").ok().flatten();
-        if !verdicts.may_resolve(rule_id, metadata_json.as_deref()) {
+        // indeterminate one stays open. A group incident: only when its AND-condition is false.
+        let resolvable = match &group {
+            Some(group) => group_condition_is_clear(db, group, verdicts).await,
+            None => verdicts.may_resolve(rule_id, metadata_json.as_deref()),
+        };
+        if !resolvable {
             continue;
         }
 
@@ -1525,6 +1773,19 @@ async fn resolve_stale_incidents(
             .await;
 
         info!(%incident_id, "incident auto-resolved");
+
+        // A group incident: the same post-incident samples, of each metric of its rules
+        if let Some(group) = &group {
+            copy_group_snapshots(
+                db,
+                metrics_db,
+                incident_id,
+                telemetry.server_id,
+                &group.metric_keys,
+                group_cooldown.unwrap_or(ORPHAN_GRACE_SECS),
+            )
+            .await;
+        }
 
         // Copy post-incident metric snapshots (COOLDOWN/2 after resolution)
         if let Some(rule_id) = rule_id {
@@ -1570,17 +1831,7 @@ async fn resolve_stale_incidents(
                     rule_row.try_get("channels_json").ok().flatten();
                 let target_user_id: Option<Uuid> =
                     rule_row.try_get("target_user_id").ok().flatten();
-                let server_display = db
-                    .query_opt(
-                        "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
-                         FROM servers WHERE id = $1",
-                        &[&telemetry.server_id],
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get::<_, String>("display_name"))
-                    .unwrap_or_else(|| telemetry.server_id.to_string());
+                let server_display = server_display_name(db, telemetry.server_id).await;
 
                 let incident_url =
                     crate::notify::incident_link::incident_url(cluster_id, incident_id);
