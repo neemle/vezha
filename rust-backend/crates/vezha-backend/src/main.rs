@@ -143,6 +143,8 @@ mod platform_admin_constraint_tests;
 #[cfg(test)]
 mod platform_admin_error_mapping_tests;
 #[cfg(test)]
+mod platform_admin_race_qa_tests;
+#[cfg(test)]
 mod pool_backoff_tests;
 mod proto;
 #[cfg(test)]

@@ -4396,6 +4396,21 @@ added (`create_geo_block_invalid_code`, `create_global_geo_block_invalid_code`,
 `create_global_geo_block_total_type_and_a_city`), and the `swagger_spec` pin re-recorded from the new
 `swagger.json` (two documented routes gained their 4xx entries).
 
+**QA addendum (VEZHA-92).** The foreign-key race the dev reported as not reproduced is now pinned end to
+end (`src/platform_admin_race_qa_tests.rs`, database tier): a second session holds the user's `app_users`
+row `FOR UPDATE`, the handler's INSERT queues behind the foreign key check (the test waits until the
+statement is queued in `pg_stat_activity`), the second session deletes the user and commits, and the held
+INSERT fails with 23503 on the real driver path. `POST geo-blocks/by-user` then answers the 400 `0x0008000D`
+"user for geo block was not found" (the answer of its own check), and `POST licenses` the 400 `0x00080092`;
+nothing is written by either. Notes for the owner, none changed here: (1) the licence mapping reads the
+constraint NAME `licenses_customer_id_fkey` that PostgreSQL gave the inline `REFERENCES`; a database whose
+`licenses` table carries that constraint under another name would answer the 500 again (the safe direction;
+`a_licence_insert_maps_only_the_customer_foreign_key` fails if the schema script ever renames it), and the
+name was not compared with a production database; (2) `swagger.json` documents no `global-geo-blocks`
+route at all, so the new 400/409 of `POST global-geo-blocks` have no documented entry to join; (3)
+`geo_blocks.customer_id` is NOT NULL and the global blocks live in their own table with their own raw
+`UNIQUE (level, code, block_type)`, so the NULL-customer case of the per-user index does not exist.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
