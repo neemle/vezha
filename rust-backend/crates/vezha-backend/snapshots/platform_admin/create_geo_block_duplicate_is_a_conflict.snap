@@ -1,18 +1,15 @@
-POST /api/platform-admin/global-geo-blocks
+POST /api/platform-admin/geo-blocks/by-user
 > auth: bearer token of a valid platform admin
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
-> body: {"blockType":"Total","code":"","level":"City"}
+> body: {"code":"DE","level":"Country","userId":"{owner_user_id}"}
 
-201 Created
+409 Conflict
 content-type: application/json
 
 {
-  "blockType": "Total",
-  "code": "",
-  "createdAt": "<ts>",
-  "id": "<uuid-1>",
-  "level": "City"
+  "code": "0x00080093",
+  "error": "geo block already exists"
 }
 
 database rows, before -> after the call:
-  global_geo_blocks rows: 2 -> 3
+  geo_blocks rows: 3 -> 3
