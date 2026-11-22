@@ -3,12 +3,12 @@ POST /api/platform-admin/global-geo-blocks
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > body: {"blockType":"Ingress","code":"RU","level":"Country"}
 
-500 Internal Server Error
+409 Conflict
 content-type: application/json
 
 {
-  "code": "0x00FF0002",
-  "error": "failed to create global geo block"
+  "code": "0x00080093",
+  "error": "geo block already exists"
 }
 
 database rows, before -> after the call:

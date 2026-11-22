@@ -139,6 +139,12 @@ mod pagination_tests;
 #[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
+mod platform_admin_constraint_tests;
+#[cfg(test)]
+mod platform_admin_error_mapping_tests;
+#[cfg(test)]
+mod platform_admin_race_qa_tests;
+#[cfg(test)]
 mod pool_backoff_tests;
 mod proto;
 #[cfg(test)]
@@ -3077,6 +3083,25 @@ CREATE TABLE IF NOT EXISTS geo_blocks (
     code TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- VEZHA-92: one geo block per customer, level and code (byte for byte), exactly the shape of
+-- VEZHA-135 above: POST geo-blocks/by-user inserts with ON CONFLICT DO NOTHING and answers 409, so
+-- the insert is the check for concurrent requests (the route's SELECT answers the sequential
+-- duplicate). Additive and idempotent; it NEVER fails the start-up and never deletes anything:
+-- when a database already holds a block twice, the index is skipped with a WARNING and an
+-- operator removes the surplus rows by hand (the SQL is in rust-backend/TESTING.md). The index
+-- is on the MD5 of the code, not on the code (a btree entry cannot exceed about 2.7 kB and the
+-- column has no length limit; rows saved before the code was validated may be long).
+DO $vezha92$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_geo_blocks_customer_level_code
+        ON geo_blocks (customer_id, level, md5(code));
+EXCEPTION WHEN unique_violation THEN
+    RAISE WARNING 'VEZHA-92: idx_geo_blocks_customer_level_code was NOT created: geo_blocks holds % customer/level/code triple(s) more than once, or another start-up is creating it right now; no row was changed; remove the duplicates (SQL in rust-backend/TESTING.md) and restart, until then concurrent creates of one geo block can still duplicate',
+        (SELECT count(*) FROM (SELECT 1 FROM geo_blocks
+                               GROUP BY customer_id, level, code HAVING count(*) > 1) AS d);
+END
+$vezha92$;
 
 CREATE TABLE IF NOT EXISTS global_geo_blocks (
     id UUID PRIMARY KEY,
@@ -11375,6 +11400,7 @@ async fn create_geo_block_by_user(
     if !is_valid_geo_level(&payload.level) {
         return Err(ApiError::bad_request(0x0008000C, "invalid geo block level"));
     }
+    validate_geo_code(&payload.level, &payload.code)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -11399,10 +11425,28 @@ async fn create_geo_block_by_user(
             created_at: datetime::now(),
         };
 
-        client
+        // VEZHA-92 (the VEZHA-135 shape): the SELECT answers the sequential duplicate, also in a
+        // database whose unique index could not be created (LIMIT 1: such a database may hold the
+        // pair several times); the insert is the check for the concurrent one: a request that
+        // lost the race inserts nothing (no conflict target: it works with or without the
+        // index) and is refused with the same 409. The user vanishing between the check above
+        // and the insert (foreign key, 23503) is the same 400 as the check.
+        let existing = client
+            .query_opt(
+                "SELECT id FROM geo_blocks \
+                 WHERE customer_id = $1 AND level = $2 AND code = $3 LIMIT 1",
+                &[&block.customer_id, &block.level, &block.code],
+            )
+            .await
+            .map_err(|err| db_error("failed to check duplicate geo block", err))?;
+        if existing.is_some() {
+            return Err(geo_block_exists());
+        }
+        let inserted = client
             .execute(
                 "INSERT INTO geo_blocks (id, customer_id, level, code, created_at) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT DO NOTHING",
                 &[
                     &block.id,
                     &block.customer_id,
@@ -11412,7 +11456,15 @@ async fn create_geo_block_by_user(
                 ],
             )
             .await
-            .map_err(|err| db_error("failed to create geo block", err))?;
+            .map_err(|err| {
+                if is_foreign_key_violation(&err) {
+                    return ApiError::bad_request(0x0008000D, "user for geo block was not found");
+                }
+                db_error("failed to create geo block", err)
+            })?;
+        if inserted == 0 {
+            return Err(geo_block_exists());
+        }
 
         let mut store = state.store.write().await;
         store.geo_blocks.insert(block.id, block.clone());
@@ -11524,6 +11576,7 @@ async fn create_global_geo_block(
     if !is_valid_global_block_type(&payload.block_type) {
         return Err(ApiError::bad_request(0x00080012, "invalid block type"));
     }
+    validate_geo_code(&payload.level, &payload.code)?;
 
     let block = GlobalGeoBlock {
         id: Uuid::new_v4(),
@@ -11550,7 +11603,7 @@ async fn create_global_geo_block(
                 ],
             )
             .await
-            .map_err(|e| db_error("failed to create global geo block", e))?;
+            .map_err(|e| geo_block_insert_error("failed to create global geo block", e))?;
 
         let mut store = state.store.write().await;
         store.global_geo_blocks.insert(block.id, block.clone());
@@ -13859,7 +13912,7 @@ async fn create_license(
             ],
         )
         .await
-        .map_err(|e| db_error("failed to create license", e))?;
+        .map_err(license_insert_error)?;
 
     let row = client
         .query_one(
@@ -15397,6 +15450,50 @@ fn is_unique_violation(err: &tokio_postgres::Error) -> bool {
     err.code() == Some(&SqlState::UNIQUE_VIOLATION)
 }
 
+/// SQLSTATE 23503. Like [`is_unique_violation`] it reads the SQLSTATE only; no other database
+/// error is ever read as a refusal of the caller (they all stay the 500 of [`db_error`]).
+fn is_foreign_key_violation(err: &tokio_postgres::Error) -> bool {
+    err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION)
+}
+
+/// The name of the constraint a failed statement violated, when the server named one.
+fn violated_constraint(err: &tokio_postgres::Error) -> Option<&str> {
+    err.as_db_error().and_then(|e| e.constraint())
+}
+
+/// The foreign key of `licenses.customer_id` (the name PostgreSQL gives the inline
+/// `REFERENCES app_users(id)` of `BUSINESS_SCHEMA_SQL`). The table has a second foreign key
+/// (`created_by_user_id`, the calling admin); only a violation of THIS one means the customer is
+/// unknown, a violation of the other is the server's own inconsistency and stays a 500.
+const LICENSES_CUSTOMER_FK: &str = "licenses_customer_id_fkey";
+
+/// VEZHA-92: `POST licenses` for a customer that does not exist (SQLSTATE 23503 on
+/// [`LICENSES_CUSTOMER_FK`]) is the 400 the sibling `POST geo-blocks/by-user` already gives an
+/// unknown user in the body (an id in the body, not in the path: the path routes answer 404),
+/// with a fixed text that echoes neither the id nor the constraint. Every other database error
+/// is the 500 of [`db_error`], untouched.
+fn license_insert_error(err: tokio_postgres::Error) -> ApiError {
+    if is_foreign_key_violation(&err) && violated_constraint(&err) == Some(LICENSES_CUSTOMER_FK) {
+        return ApiError::bad_request(0x00080092, "customer for license was not found");
+    }
+    db_error("failed to create license", err)
+}
+
+/// VEZHA-92: a geo block that already exists (SQLSTATE 23505: the unique index of
+/// `global_geo_blocks`, or the per-user one) is a 409 with one fixed text for both routes; the
+/// INSERT of the per-user route answers the same through `ON CONFLICT DO NOTHING`
+/// ([`geo_block_exists`]). Every other database error is the 500 of [`db_error`], untouched.
+fn geo_block_insert_error(message: &str, err: tokio_postgres::Error) -> ApiError {
+    if is_unique_violation(&err) {
+        return geo_block_exists();
+    }
+    db_error(message, err)
+}
+
+fn geo_block_exists() -> ApiError {
+    ApiError::conflict(0x00080093, "geo block already exists")
+}
+
 fn is_undefined_table(err: &tokio_postgres::Error) -> bool {
     err.code() == Some(&SqlState::UNDEFINED_TABLE)
 }
@@ -16063,6 +16160,44 @@ fn deserialize_selected_charts(raw_json: Option<&str>) -> Option<Vec<String>> {
 
 fn is_valid_geo_level(level: &str) -> bool {
     matches!(level, "Continent" | "Country" | "Region" | "City")
+}
+
+/// The seven continent codes of the GeoIP database (`continent.code`) and of the admin UI.
+const GEO_CONTINENT_CODES: [&str; 7] = ["AF", "AN", "AS", "EU", "NA", "OC", "SA"];
+/// Longest city name accepted (characters). A city is matched by its exact English name.
+const GEO_CITY_MAX_CHARS: usize = 128;
+
+/// Whether `code` can ever match what the ingress reads from the GeoIP database
+/// (`grpc_modes::matches_geo`, an EXACT, case-sensitive string comparison, so a code is refused
+/// rather than normalised: a lower-case `de` is not stored as `DE` behind the caller's back).
+/// By level: a continent is one of the seven two-letter codes; a country is two upper-case ASCII
+/// letters (ISO 3166-1 alpha-2); a region is the subdivision code of ISO 3166-2, one to three
+/// upper-case ASCII letters or digits; a city is its English name: 1 to
+/// [`GEO_CITY_MAX_CHARS`] characters, no control character, no space at either end. The level is
+/// checked by the caller first.
+fn is_valid_geo_code(level: &str, code: &str) -> bool {
+    let upper_alnum = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+    match level {
+        "Continent" => GEO_CONTINENT_CODES.contains(&code),
+        "Country" => code.len() == 2 && code.chars().all(|c| c.is_ascii_uppercase()),
+        "Region" => (1..=3).contains(&code.len()) && code.chars().all(upper_alnum),
+        "City" => {
+            !code.is_empty()
+                && code.chars().count() <= GEO_CITY_MAX_CHARS
+                && !code.chars().any(char::is_control)
+                && code.trim() == code
+        }
+        _ => false,
+    }
+}
+
+/// VEZHA-92: the 400 `0x00080094` for a geo code [`is_valid_geo_code`] refuses; a fixed text
+/// that does not echo the code.
+fn validate_geo_code(level: &str, code: &str) -> Result<(), ApiError> {
+    if is_valid_geo_code(level, code) {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(0x00080094, "invalid geo block code"))
 }
 
 /// The levels the admin API accepts (`create_license`, `update_user_license`): decided by the
