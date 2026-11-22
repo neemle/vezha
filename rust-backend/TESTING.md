@@ -4525,7 +4525,7 @@ Decisions for the owner:
 The tests are `grpc_modes/mint_token_tests.rs`: plain (a dead endpoint, an endpoint that fails
 every statement, one that holds every statement) for the survival of the token, the refusal of a
 parallel call while one holds the token, never restoring an unknown or expired token, and the
-compare-and-restore store half plus a source pin; and four database tests (`#[ignore]`, through
+compare-and-restore store half plus a source pin; and the database tests (`#[ignore]`, through
 `FaultyPostgres::forwarding` and column renames as planted faults) for the reported case end to
 end, sixteen parallel calls with one token (one winner, the stored secret is the winner's), a
 failing persist / owner lookup giving the token back, and a refused token staying spent. QA added
