@@ -5702,6 +5702,111 @@ the same as being equal (a deliberately crafted MD5 collision of two patterns in
 refused as a duplicate, no data at risk); the check stays case-sensitive as the snapshot pins it; the
 duplicate SELECT of the route has no index (a sequential scan of the favourites, as before).
 
+### Audit rows for the writes of alert rules, rule groups and process favorites (VEZHA-106)
+
+Before: `audit_log` stayed N -> N on every create, update and delete of an alert rule, a rule group
+and a process favorite (only the acknowledge wrote a row; the fixture's `CreateAlertRule` action was
+never written). Now each **successful** write leaves **exactly one** row, written by the **same
+single statement** as the write (a data-modifying CTE whose `audit_log` insert reads `FROM` the
+write's `RETURNING`, the shape of `ACKNOWLEDGE_INCIDENT_SQL`, VEZHA-124): the row exists if and only
+if the write changed a row. Nothing is written for a refusal (401/403), an unknown id or cluster
+(404), an id of another cluster, a validation failure (400), a duplicate favorite (409, the
+`ON CONFLICT DO NOTHING` inserts nothing), a lost race or an update that changes nothing (a PUT of a
+rule with no field runs no statement; a PUT of a group with no name, cooldown or channels key writes
+no row).
+
+| route | action | resource type | detail (`metadata`) |
+|---|---|---|---|
+| POST alert-rules | `CreateAlertRule` (the existing one) | `AlertRule` | `{"metric": <metricKey, 64 chars>}` |
+| PUT alert-rules/{id} | `UpdateAlertRule` | `AlertRule` | the same |
+| DELETE alert-rules/{id} | `DeleteAlertRule` | `AlertRule` | the same |
+| POST / PUT / DELETE alert-rule-groups | `CreateAlertRuleGroup` / `UpdateAlertRuleGroup` / `DeleteAlertRuleGroup` | `AlertRuleGroup` | `{"name": <name, 64 chars>}` |
+| POST / DELETE process-favorites | `CreateProcessFavorite` / `DeleteProcessFavorite` | `ProcessFavorite` | `{"name": <displayName, 64 chars>}` |
+
+The row carries the cluster **stored on the written row** (never the path's), the actor (the
+caller), the object as `resource_id` and the client address (`extract_client_ip`, as the
+acknowledge). The detail is fixed and bounded: no channel config, threshold, dimension filter,
+command-line pattern (it can hold a secret, VEZHA-215) or any other body field.
+
+**The action is free text.** `audit_log.action` is a `TEXT` column with no CHECK constraint, no enum
+exists in the backend, the audit list route returns it verbatim and has no action filter, and the
+swagger `AuditResponse.items` is an untyped object, so the new values needed **no migration and no
+swagger change** (`swagger_spec` was not re-recorded). Old rows stay readable. The only place that
+listed actions is the frontend audit list (`actionColor` and the detail cell), updated with the
+new values.
+
+**Failure policy (the acknowledge's, and why).** The write and its row are one statement because the
+pool shares one connection and runs no transactions: a second statement could not give "exactly one
+row" atomically (a crash between the two, or a failing audit insert after the write, would leave a
+write without a row). Consequence, the same as for the acknowledge: a failing audit insert fails the
+statement, the caller gets the 500 of the write (`0x00FF0002`) and **nothing is written** (a retry is
+safe); it is not counted in `audit_write_failures` (that counter belongs to the helper-based rows).
+The group delete detaches its rules in a first statement (not audited, as before) and audits the
+DELETE.
+
+**Channels are NOT audited (owner note, decision).** `audit_log.cluster_id` is `NOT NULL` with a
+foreign key to `clusters`, and a notification channel belongs to a **user** (VEZHA-126/127), not to a
+cluster; the code has no pattern for a cluster-less audit row (every writer passes a cluster) and a
+cluster id must never be invented. Options for the owner: (1) leave channels unaudited (now); (2) add
+a user-level audit table (migration through `BUSINESS_SCHEMA_SQL`, a new list route and UI); (3)
+make `audit_log.cluster_id` nullable and write `NULL` for user-level rows (migration; the list route
+filters by cluster, so such rows would need a user-scoped list, and the platform-admin audit
+queries would have to treat them); (4) write a row in every cluster the user belongs to (noisy, and
+wrong for a user in none).
+
+**Pins.** The three cases that recorded the defect are re-recorded by hand-editing the one probe line
+each (the harness prints the line, every other byte is unchanged):
+
+| snapshot | before | after | why |
+|---|---|---|---|
+| `alerts/create_alert_rule_ok` | `audit_log rows: 3 -> 3` | `3 -> 4` | a created rule leaves a `CreateAlertRule` row |
+| `alerts/create_group_ok` | `audit_log rows: 3 -> 3` | `3 -> 4` | a created group leaves a `CreateAlertRuleGroup` row |
+| `alerts/create_favorite_ok` | `audit_log rows: 3 -> 3` | `3 -> 4` | a created favorite leaves a `CreateProcessFavorite` row |
+| `an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path` (assertion, not a snapshot) | total `audit_log` rows `4` ("no row for the rule") | `5`, and `CreateAlertRule` rows `2` (the fixture's and this test's rule) | the test creates its rule through the real route, which now audits; the incident and its resolution are still not audited |
+
+`create_alert_rule_malformed_dimension_filter_is_rejected` stays `3 -> 3` (a refused write). The
+PINNED entry "none of the writes ... leaves an audit row" is split: channels and link tokens stay
+pinned as unaudited (above), rules, groups and favorites carry the FIXED text. The update and delete
+cases record no audit probe, so their snapshots did not move.
+
+Tests: `http_characterization_alerts_tests::vezha106` (database tier: the eight writes with action,
+cluster, actor, target and detail; the object of another cluster written by a platform admin; a
+bounded detail; 25 refused, unknown, invalid or foreign calls and a duplicate leave the footprint
+unchanged; an empty update; a failing audit insert and a failing write leave nothing; parallel deletes
+leave one row; the audit list shows the new actions next to the old rows) and a plain source guard
+that each of the eight statements is one `WITH` statement whose audit row reads from the write.
+
+**QA (VEZHA-106).** The branch was merged with the integration tip (`aabe0c46`: VEZHA-114, 116, 119,
+121, 248, 250, 252 ...). One real conflict, the end of `delete_alert_rule_group`: the tip's
+announce-after-each-statement shape (announce after the detach, even when it failed, announce after
+the delete) was kept and the audited `DELETE_ALERT_RULE_GROUP_SQL` put in the place of the plain
+DELETE. The other seven handlers merged without a conflict and were re-read: each keeps VEZHA-121's
+cluster binding and access checks BEFORE the audited statement (a refusal never reaches it) and
+VEZHA-114's `announce_rules_changed` AFTER it. The VEZHA-114 census guard
+(`every_function_of_main_that_writes_rules_groups_or_a_cluster_announces_the_change`) scans the
+text of each function of `main.rs` for the writer SQL; since the statements are top-level constants
+the handlers no longer hold that text, so the guard also knows the names of the statement constants
+(`CREATE_ALERT_RULE_SQL`, `alert_rule_update_sql(`, ...), no longer counts the text of a `const`
+into the function above it, and skips the builder of the update statement; the census stays 7.
+Added `http_characterization_alerts_tests::vezha106_qa`: multibyte (two-byte, four-byte) and hostile
+(quote, backslash, line break, markup, SQL) names are cut by characters in the row (`left()` counts
+characters, no panic, no split character) and come back as the same text, as valid JSON, through the
+audit list; a NUL fails the write whole; a creator who has left the cluster is refused on
+update and delete and leaves no row; a group update whose keys are all `null` writes no row; the
+group delete audits once, and when its audit insert fails the first statement's detach stays
+(the group and the row do not exist, a retry completes the delete with one row); eight parallel
+creates of one favourite leave one row. Owner notes: (1) the group delete is two statements
+(unaudited detach, audited delete): a failure between them leaves the rules detached and no row, a
+retry is safe; the delete's row stands for the detach, the detached rules get none. (2) The row is
+written when the UPDATE changes a row, also when the new value equals the old one (a PUT that
+re-sends the stored values writes a row; a PUT with no field does not). (3) The detail of a
+favourite is its display name (up to 64 characters), free text that the Admin and Owner of the
+cluster see in the audit list; the command-line pattern is never in a row. (4) A cluster delete
+cascades to its rules, groups, favourites and to its own audit rows (`audit_log.cluster_id` is
+`ON DELETE CASCADE`), so a row for those cascaded deletes could not survive and none is written; the
+in-memory (no database) store has no audit trail at all, its rule writes are unaudited by design,
+as is the acknowledge.
+
 ### Platform-admin constraint violations, geo codes and unknown ids (VEZHA-92)
 
 Found by VEZHA-46. Step 0 re-verified every item on the integration tip (`e97382d`) with a real-route

@@ -7675,6 +7675,164 @@ fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiErro
     }
 }
 
+// The audit rows of the writes of alert rules, rule groups and process favourites (VEZHA-106).
+//
+// Every successful write is ONE statement that also writes its audit row, the shape of
+// `ACKNOWLEDGE_INCIDENT_SQL` (VEZHA-124): the write is a data-modifying CTE and the
+// `audit_log` row reads FROM its `RETURNING`, so the row exists if and only if the write
+// changed a row (nothing for a refusal, a 404, a lost race, an `ON CONFLICT DO NOTHING`
+// duplicate). The pool shares one connection and runs no transactions, so a second statement
+// could not give "exactly one row" atomically. Policy on audit failure, as for acknowledge: a
+// failing audit insert fails the statement, so the caller gets the 500 of the write and
+// nothing was written (a retry is safe); it is not counted in `audit_write_failures`.
+//
+// The row carries the cluster STORED on the written row (never the path's), the actor, the
+// target id as `resource_id`, the client address (`extract_client_ip`, as acknowledge) and a
+// fixed detail of at most 64 characters (`left(.., 64)`): the metric key of a rule, the name
+// of a group or the display name of a favourite; never a channel config, a threshold, a
+// filter, a command line pattern or the body. The action is free text in the column (no CHECK,
+// no enum anywhere: the list route returns it verbatim, old rows are untouched), so the
+// values are additive: `CreateAlertRule` (the fixture's), `UpdateAlertRule`,
+// `DeleteAlertRule`, `CreateAlertRuleGroup`, `UpdateAlertRuleGroup`, `DeleteAlertRuleGroup`,
+// `CreateProcessFavorite`, `DeleteProcessFavorite`.
+
+/// `$1`..`$15` as the former INSERT, `$16` the client address (or NULL). Returns the number of
+/// rows written (`1`).
+const CREATE_ALERT_RULE_SQL: &str = "\
+WITH ins AS ( \
+  INSERT INTO alert_rules \
+  (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, \
+   warn_enabled, warn_threshold, crit_enabled, crit_threshold, \
+   cooldown_seconds, channels_json, target_user_id, group_id, created_at) \
+  VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::TEXT)::NUMERIC, $9, \
+          ($10::TEXT)::NUMERIC, $11, $12, $13, $14, $15) \
+  RETURNING id, user_id, cluster_id, metric_key \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), ins.cluster_id, ins.user_id, 'CreateAlertRule', 'AlertRule', ins.id, \
+         jsonb_build_object('metric', left(ins.metric_key, 64)), $16::text \
+  FROM ins \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// The update of a rule: `$1` the rule, the SET list of the route's own parameters, then the
+/// actor (`$actor_param`) and the client address (`$ip_param`). Written once the SET list is
+/// not empty (an empty one writes nothing, so no row).
+fn alert_rule_update_sql(set_clauses: &str, actor_param: u32, ip_param: u32) -> String {
+    format!(
+        "WITH upd AS ( \
+           UPDATE alert_rules SET {set_clauses} WHERE id = $1 \
+           RETURNING id, cluster_id, metric_key \
+         ), audit AS ( \
+           INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+           SELECT gen_random_uuid(), upd.cluster_id, ${actor_param}::uuid, 'UpdateAlertRule', 'AlertRule', upd.id, \
+                  jsonb_build_object('metric', left(upd.metric_key, 64)), ${ip_param}::text \
+           FROM upd \
+           RETURNING id \
+         ) \
+         SELECT count(*)::bigint AS written FROM audit"
+    )
+}
+
+/// `$1` the rule, `$2` the actor, `$3` the client address.
+const DELETE_ALERT_RULE_SQL: &str = "\
+WITH del AS ( \
+  DELETE FROM alert_rules WHERE id = $1::uuid \
+  RETURNING id, cluster_id, metric_key \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), del.cluster_id, $2::uuid, 'DeleteAlertRule', 'AlertRule', del.id, \
+         jsonb_build_object('metric', left(del.metric_key, 64)), $3::text \
+  FROM del \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// `$1`..`$6` the group (id, user, cluster, name, cooldown, channels), `$7` the client address.
+const CREATE_ALERT_RULE_GROUP_SQL: &str = "\
+WITH ins AS ( \
+  INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds, channels_json) \
+  VALUES ($1, $2, $3, $4, $5, $6) \
+  RETURNING id, user_id, cluster_id, name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), ins.cluster_id, ins.user_id, 'CreateAlertRuleGroup', 'AlertRuleGroup', ins.id, \
+         jsonb_build_object('name', left(ins.name, 64)), $7::text \
+  FROM ins \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// `$1` the group, `$2` name, `$3` cooldown, `$4` set channels, `$5` channels, `$6` the actor,
+/// `$7` the client address. Returns the updated group row (the audit row is written from it).
+/// A body that changes nothing (no name, no cooldown, no channels key: the UPDATE then only
+/// rewrites the row with its own values) is a no-op and writes no audit row, as an empty update
+/// of a rule writes no statement at all.
+const UPDATE_ALERT_RULE_GROUP_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE alert_rule_groups SET \
+      name = COALESCE($2, name), \
+      cooldown_seconds = COALESCE($3, cooldown_seconds), \
+      channels_json = CASE WHEN $4::BOOLEAN THEN $5::TEXT ELSE channels_json END \
+  WHERE id = $1 \
+  RETURNING id, user_id, cluster_id, name, cooldown_seconds, channels_json, created_at \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $6::uuid, 'UpdateAlertRuleGroup', 'AlertRuleGroup', upd.id, \
+         jsonb_build_object('name', left(upd.name, 64)), $7::text \
+  FROM upd \
+  WHERE $2::text IS NOT NULL OR $3::int IS NOT NULL OR $4::boolean \
+  RETURNING id \
+) \
+SELECT id, user_id, cluster_id, name, cooldown_seconds, channels_json, created_at FROM upd";
+
+/// `$1` the group, `$2` the actor, `$3` the client address.
+const DELETE_ALERT_RULE_GROUP_SQL: &str = "\
+WITH del AS ( \
+  DELETE FROM alert_rule_groups WHERE id = $1::uuid \
+  RETURNING id, cluster_id, name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), del.cluster_id, $2::uuid, 'DeleteAlertRuleGroup', 'AlertRuleGroup', del.id, \
+         jsonb_build_object('name', left(del.name, 64)), $3::text \
+  FROM del \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// `$1`..`$5` the favourite (id, user, cluster, pattern, display name), `$6` the client
+/// address. `ON CONFLICT DO NOTHING` inserts nothing for a duplicate and then writes no audit
+/// row; the number of rows written (`0` or `1`) is the route's "was it inserted".
+const CREATE_PROCESS_FAVORITE_SQL: &str = "\
+WITH ins AS ( \
+  INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name) \
+  VALUES ($1, $2, $3, $4, $5) \
+  ON CONFLICT DO NOTHING \
+  RETURNING id, user_id, cluster_id, display_name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), ins.cluster_id, ins.user_id, 'CreateProcessFavorite', 'ProcessFavorite', ins.id, \
+         jsonb_build_object('name', left(ins.display_name, 64)), $6::text \
+  FROM ins \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM ins";
+
+/// `$1` the favourite, `$2` the actor, `$3` the client address.
+const DELETE_PROCESS_FAVORITE_SQL: &str = "\
+WITH del AS ( \
+  DELETE FROM process_favorites WHERE id = $1::uuid \
+  RETURNING id, cluster_id, display_name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), del.cluster_id, $2::uuid, 'DeleteProcessFavorite', 'ProcessFavorite', del.id, \
+         jsonb_build_object('name', left(del.display_name, 64)), $3::text \
+  FROM del \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
 async fn create_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -7737,14 +7895,10 @@ async fn create_alert_rule(
         let warn_threshold_text = rule.warn_threshold.to_string();
         let crit_threshold_text = rule.crit_threshold.to_string();
 
+        let client_ip = extract_client_ip(&headers);
         client
             .execute(
-                "INSERT INTO alert_rules \
-                 (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, \
-                  warn_enabled, warn_threshold, crit_enabled, crit_threshold, \
-                  cooldown_seconds, channels_json, target_user_id, group_id, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::TEXT)::NUMERIC, $9, \
-                         ($10::TEXT)::NUMERIC, $11, $12, $13, $14, $15)",
+                CREATE_ALERT_RULE_SQL,
                 &[
                     &rule.id,
                     &rule.user_id,
@@ -7761,6 +7915,7 @@ async fn create_alert_rule(
                     &rule.target_user_id,
                     &rule.group_id,
                     &rule.created_at,
+                    &client_ip,
                 ],
             )
             .await
@@ -7980,13 +8135,11 @@ async fn update_alert_rule(
             Some(None) => set_clauses.push("target_user_id = NULL".to_string()),
             None => {}
         }
-        let _ = idx;
-
         if !set_clauses.is_empty() {
-            let sql = format!(
-                "UPDATE alert_rules SET {} WHERE id = $1",
-                set_clauses.join(", ")
-            );
+            // VEZHA-106: the update and its audit row are one statement (`alert_rule_update_sql`)
+            params.push(Box::new(auth.user_id));
+            params.push(Box::new(extract_client_ip(&headers)));
+            let sql = alert_rule_update_sql(&set_clauses.join(", "), idx, idx + 1);
             let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
                 params.iter().map(|p| p.as_ref() as _).collect();
             client
@@ -8132,8 +8285,12 @@ async fn delete_alert_rule(
         })
         .await?;
 
+        // VEZHA-106: the delete and its audit row are one statement
         client
-            .execute("DELETE FROM alert_rules WHERE id = $1", &[&rule_id])
+            .execute(
+                DELETE_ALERT_RULE_SQL,
+                &[&rule_id, &auth.user_id, &extract_client_ip(&headers)],
+            )
             .await
             .map_err(|err| db_error("failed to delete alert rule", err))?;
         // the evaluator of this node stops using the rule at once (VEZHA-114)
@@ -13683,11 +13840,10 @@ async fn create_alert_rule_group(
     }
 
     let id = Uuid::new_v4();
+    // VEZHA-106: the insert and its audit row are one statement
     client
         .execute(
-            "INSERT INTO alert_rule_groups \
-             (id, user_id, cluster_id, name, cooldown_seconds, channels_json) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            CREATE_ALERT_RULE_GROUP_SQL,
             &[
                 &id,
                 &auth.user_id,
@@ -13695,6 +13851,7 @@ async fn create_alert_rule_group(
                 &payload.name,
                 &cooldown,
                 &payload.channels_json,
+                &extract_client_ip(&headers),
             ],
         )
         .await
@@ -13775,21 +13932,18 @@ async fn update_alert_rule_group(
         Some(value) => (true, value),
         None => (false, None),
     };
+    // VEZHA-106: the update and its audit row are one statement
     let row = client
         .query_one(
-            "UPDATE alert_rule_groups SET \
-                 name = COALESCE($2, name), \
-                 cooldown_seconds = COALESCE($3, cooldown_seconds), \
-                 channels_json = CASE WHEN $4::BOOLEAN THEN $5::TEXT ELSE channels_json END \
-             WHERE id = $1 \
-             RETURNING id, user_id, cluster_id, name, cooldown_seconds, \
-                       channels_json, created_at",
+            UPDATE_ALERT_RULE_GROUP_SQL,
             &[
                 &group_id,
                 &payload.name,
                 &payload.cooldown_seconds,
                 &set_channels,
                 &channels_json,
+                &auth.user_id,
+                &extract_client_ip(&headers),
             ],
         )
         .await
@@ -13861,8 +14015,12 @@ async fn delete_alert_rule_group(
     // the detached rules changed even when the delete below fails (VEZHA-114)
     alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
     detached.map_err(|e| db_error("failed to detach rules from group", e))?;
+    // VEZHA-106: the delete and its audit row are one statement
     let deleted = client
-        .execute("DELETE FROM alert_rule_groups WHERE id = $1", &[&group_id])
+        .execute(
+            DELETE_ALERT_RULE_GROUP_SQL,
+            &[&group_id, &auth.user_id, &extract_client_ip(&headers)],
+        )
         .await;
     alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
     deleted.map_err(|e| db_error("failed to delete group", e))?;
@@ -14023,22 +14181,23 @@ async fn create_process_favorite(
     // concurrent one: a request that lost the race inserts nothing (no conflict target: it
     // works with or without the index) and is refused with the same answer.
     let id = Uuid::new_v4();
-    let inserted = client
-        .execute(
-            "INSERT INTO process_favorites \
-             (id, user_id, cluster_id, cmdline_pattern, display_name) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT DO NOTHING",
+    // VEZHA-106: the insert and its audit row are one statement; `written` is 1 only when the
+    // row was inserted (a duplicate inserts nothing and writes no audit row).
+    let inserted: i64 = client
+        .query_one(
+            CREATE_PROCESS_FAVORITE_SQL,
             &[
                 &id,
                 &auth.user_id,
                 &cluster_id,
                 &payload.cmdline_pattern,
                 &payload.display_name,
+                &extract_client_ip(&headers),
             ],
         )
         .await
-        .map_err(|e| db_error("failed to create favorite", e))?;
+        .map_err(|e| db_error("failed to create favorite", e))?
+        .get("written");
     if inserted == 0 {
         return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
     }
@@ -14106,10 +14265,11 @@ async fn delete_process_favorite(
         return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
     }
 
+    // VEZHA-106: the delete and its audit row are one statement
     client
         .execute(
-            "DELETE FROM process_favorites WHERE id = $1",
-            &[&favorite_id],
+            DELETE_PROCESS_FAVORITE_SQL,
+            &[&favorite_id, &auth.user_id, &extract_client_ip(&headers)],
         )
         .await
         .map_err(|e| db_error("failed to delete favorite", e))?;

@@ -84,6 +84,8 @@ use super::mail_stub::MailMode;
 use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
+mod vezha106;
+mod vezha106_qa;
 mod vezha121;
 
 const SUITE_NAME: &str = "alerts";
@@ -177,8 +179,12 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "creating alert rules, rule groups and process favorites needs cluster access only: the Viewer role (read-only everywhere else in the product: a Viewer cannot acknowledge an incident) can create all three, and favorites and groups are shared by the whole cluster. Only outsiders, blocked and deleted accounts are refused. Proven by the snapshots (VEZHA-105)",
     ),
     (
-        "create_alert_rule_ok / create_group_ok / create_favorite_ok / create_channel_email_builds_the_config_from_the_address / telegram_link_ok_stores_a_token_for_the_caller",
-        "none of the writes of this suite except the incident acknowledgement and (since VEZHA-104) the nine integrity and forensic writes leaves an audit row (audit_log rows 3 -> 3 in each): the fixture's audit table contains a 'CreateAlertRule' action, but no handler writes it; rules, groups, favorites, channels and link tokens are unaudited. Proven by the probes (VEZHA-106)",
+        "create_channel_email_builds_the_config_from_the_address / telegram_link_ok_stores_a_token_for_the_caller",
+        "channels and link tokens are NOT audited (audit_log rows 3 -> 3 in each): audit_log.cluster_id is NOT NULL and a notification channel belongs to a USER, not to a cluster, so a row would need a cluster id the write does not have (VEZHA-106 decided not to invent one; the options are in TESTING.md as an owner note). Rules, groups and favorites ARE audited since VEZHA-106: see the next entry",
+    ),
+    (
+        "create_alert_rule_ok / create_group_ok / create_favorite_ok",
+        "FIXED by VEZHA-106 (these three cases used to pin `audit_log rows 3 -> 3`: the fixture's audit table contains a 'CreateAlertRule' action that no handler wrote; only the acknowledge wrote a row): every successful create, update and delete of an alert rule, a rule group and a process favorite now writes exactly one audit row in the same statement as the write (CreateAlertRule / UpdateAlertRule / DeleteAlertRule, the same three for the group, CreateProcessFavorite / DeleteProcessFavorite), carrying the object's stored cluster, the actor, the target id and a detail cut to 64 characters; refused, unknown, invalid, duplicate and failed writes leave none. The three snapshots record `3 -> 4`. Proof: http_characterization_alerts_tests::vezha106 (the whole matrix, the failure policy, the audit list)",
     ),
     // ---- silently dead or wrong alerts -------------------------------------
     (
@@ -8476,7 +8482,8 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         .unwrap()
         .get(0);
     assert_eq!(license_samples, 10);
-    // the audit log recorded the acknowledgement only; starting and resolving are not audited
+    // the audit log recorded the acknowledgement and (VEZHA-106) the creation of the rule;
+    // starting and resolving the incident are not audited
     assert_eq!(
         scalar(
             &built,
@@ -8486,10 +8493,21 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         "2",
         "the fixture's own row and this acknowledgement"
     );
+    // VEZHA-106: the rule this test created through the route is audited now (this assertion
+    // used to pin "4: no row for the rule"); the incident and its resolution still are not
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'CreateAlertRule'"
+        )
+        .await,
+        "2",
+        "the fixture's own row and the rule this test created"
+    );
     assert_eq!(
         scalar(&built, "SELECT count(*)::text FROM audit_log").await,
-        "4",
-        "3 fixture rows + the acknowledgement: no row for the rule, the incident or its resolution"
+        "5",
+        "3 fixture rows + the acknowledgement + the created rule: none for the incident or its resolution"
     );
     drop(pipeline);
 }
