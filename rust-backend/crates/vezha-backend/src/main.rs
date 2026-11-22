@@ -52,6 +52,8 @@ mod browser_socket;
 mod ca;
 mod channel_config;
 #[cfg(test)]
+mod channel_config_qa_tests;
+#[cfg(test)]
 mod channel_config_route_tests;
 #[cfg(test)]
 mod channel_config_tests;
