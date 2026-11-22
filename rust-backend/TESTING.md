@@ -6419,6 +6419,33 @@ storable day still issued). The response shape is unchanged and the swagger text
 its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
 VEZHA-94 family).
 
+### Log filter and the Audit button: payloads out of the log, the button for those who may read (VEZHA-207)
+
+`RUST_LOG=debug` made `tokio_postgres` log every statement with its bound parameters (an `INSERT` of an
+audit row, a session or a password hash) and `RUST_LOG=trace` made `tungstenite` log every WebSocket
+message and frame (the terminal bytes of a browser session travel in them). `src/log_filter.rs` now
+builds the filter of `init_tracing`: `RUST_LOG` as before (unset or invalid: `info`), with
+`tokio_postgres=info` and `tungstenite=info` ALWAYS added. **Precedence: ours wins.** A directive of
+`RUST_LOG` for either target or for a module below it (`tokio_postgres::query=debug`, which `EnvFilter`
+would rank above ours) is dropped from the user's text first, so reading a payload takes a code change,
+not an environment variable. The other crates that log at `debug` and `trace` were read and carry no
+payload (`tokio_tungstenite`, `h2`, `hyper`, `tonic`, `async_nats` core, `postgres_protocol`); a new
+dependency that does goes into `PAYLOAD_LOG_TARGETS`. The cases are in `src/log_filter_tests.rs` (plain
+tier): the subscriber `init_tracing` builds is run over events of the two libraries' targets and
+the log is read for the secret (`RUST_LOG=debug`, `trace`, unset, a user directive for the same target,
+a more specific one, an invalid value), plus the directive list and the parser. No route, swagger or
+snapshot changed.
+
+In the frontend the Audit buttons of the cluster page and of the dashboard cards are shown only to a caller
+the backend lets read the audit (`get_audit_by_cluster`: Owner and Admin, a platform admin, a legacy grant
+holder; `AUDIT_READ_ROLES` in `core/utils/server-roles.ts`, `my-role` as for the OTP buttons of VEZHA-227),
+and the audit list shows the server's own 403 text ("Admin or Owner role required to read the audit log")
+instead of an empty status text.
+
+Still open, not part of this change: NATS has no authentication and no TLS in `stack/stack.yml`, so the
+terminal bytes (`vezha.tunnel.<server>.to-agent.<session>.terminal-data`) cross it in plaintext (an owner
+decision), and the claim about an S3 audit export in the README and DEPLOY is not corrected yet.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

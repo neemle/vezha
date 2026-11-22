@@ -123,6 +123,9 @@ mod license_duration;
 mod license_duration_tests;
 #[cfg(test)]
 mod live_session_count_tests;
+mod log_filter;
+#[cfg(test)]
+mod log_filter_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
@@ -2006,8 +2009,9 @@ async fn main() -> Result<()> {
 }
 
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // VEZHA-207: RUST_LOG on top of a pin that keeps the targets that log payloads (statement
+    // parameters, WebSocket frames) at `info`: `log_filter`
+    let filter = log_filter::env_filter(env::var("RUST_LOG").ok().as_deref());
 
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
