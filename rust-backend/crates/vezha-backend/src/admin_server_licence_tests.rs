@@ -34,6 +34,7 @@ impl World {
         let client = connect_postgres(db.url(), "admin-server-licence")
             .await
             .expect("connect to the test database");
+        keep_clear_of_midnight(&client).await;
         World {
             _db: db,
             client,
@@ -117,6 +118,53 @@ impl World {
             row.license_days_remaining,
         )
     }
+}
+
+/// How long a test may need from its first seed to its last read of the list. The tests seed with
+/// `CURRENT_DATE + n` and read the list (which judges by the CURRENT_DATE of its own statement)
+/// moments later, so a run that crossed the database's midnight in between would see every
+/// relative date one day older (days remaining 39 for 40, a licence that "ends today" expired).
+const MIDNIGHT_MARGIN_SECS: f64 = 120.0;
+
+/// `Some(wait)` when fewer than [`MIDNIGHT_MARGIN_SECS`] remain before the database's midnight:
+/// the test waits until the new day has begun, so that it runs wholly inside one day.
+fn wait_for_the_new_day(secs_to_midnight: f64) -> Option<std::time::Duration> {
+    (secs_to_midnight < MIDNIGHT_MARGIN_SECS)
+        .then(|| std::time::Duration::from_secs_f64(secs_to_midnight.max(0.0) + 1.0))
+}
+
+/// The database's own seconds to its next midnight (the zone of the session that judges the
+/// list, `CURRENT_DATE`), waited out when it is too close for a test to finish before it.
+async fn keep_clear_of_midnight(client: &tokio_postgres::Client) {
+    let secs: f64 = client
+        .query_one(
+            "SELECT EXTRACT(EPOCH FROM ((CURRENT_DATE + 1)::timestamp - LOCALTIMESTAMP))::float8",
+            &[],
+        )
+        .await
+        .expect("seconds to the database's midnight")
+        .get(0);
+    assert!(
+        (0.0..=90_000.0).contains(&secs),
+        "seconds to midnight is a day or less (a DST change adds an hour): {secs}"
+    );
+    if let Some(wait) = wait_for_the_new_day(secs) {
+        tokio::time::sleep(wait).await;
+    }
+}
+
+#[test]
+fn a_test_that_would_cross_the_database_midnight_waits_for_the_new_day() {
+    assert_eq!(wait_for_the_new_day(86_000.0), None);
+    assert_eq!(wait_for_the_new_day(MIDNIGHT_MARGIN_SECS), None);
+    assert_eq!(
+        wait_for_the_new_day(30.0),
+        Some(std::time::Duration::from_secs(31))
+    );
+    assert_eq!(
+        wait_for_the_new_day(0.0),
+        Some(std::time::Duration::from_secs(1))
+    );
 }
 
 fn none() -> Shown {
@@ -339,4 +387,169 @@ async fn a_server_without_any_assignment_and_the_empty_list_are_unchanged() {
     assert!(empty.is_empty());
     let bare = w.server("bare").await;
     assert!(is_none(&w.shown(bare).await));
+}
+
+/// One kind of assignment for the agreement test: the licence's start and end (SQL date
+/// expressions), the SET list of the licence row, the assignment's activation, whether it is
+/// deactivated, and whether it is in force today.
+struct Kind {
+    label: &'static str,
+    start: &'static str,
+    end: &'static str,
+    extra: &'static str,
+    activates: &'static str,
+    deactivated: bool,
+    in_force: bool,
+}
+
+const fn kind(
+    label: &'static str,
+    start: &'static str,
+    end: &'static str,
+    extra: &'static str,
+    activates: &'static str,
+    deactivated: bool,
+    in_force: bool,
+) -> Kind {
+    Kind {
+        label,
+        start,
+        end,
+        extra,
+        activates,
+        deactivated,
+        in_force,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_list_and_the_agent_handshake_agree_on_the_same_database_rows() {
+    // QA of VEZHA-100: the list and the entitlement check the agent handshake runs
+    // (`grpc_modes::load_licence_of_server`, on the same session, hence the same CURRENT_DATE)
+    // are asked about the SAME rows, every kind of assignment the schema can hold, and must
+    // give the same yes or no. (The level is Total throughout so that the level rules of the
+    // check, which the list never had, are not what is being compared.)
+    let w = World::new().await;
+    let (past, future) = ("CURRENT_DATE - 9", "CURRENT_DATE + 9");
+    let kinds = [
+        kind("valid", past, future, "", past, false, true),
+        kind(
+            "assignment starts tomorrow",
+            past,
+            future,
+            "",
+            "CURRENT_DATE + 1",
+            false,
+            false,
+        ),
+        kind(
+            "assignment starts today",
+            past,
+            future,
+            "",
+            "CURRENT_DATE",
+            false,
+            true,
+        ),
+        kind(
+            "assignment starts in 2099",
+            past,
+            future,
+            "",
+            "DATE '2099-01-01'",
+            false,
+            false,
+        ),
+        kind(
+            "licence starts tomorrow",
+            "CURRENT_DATE + 1",
+            future,
+            "",
+            past,
+            false,
+            false,
+        ),
+        kind(
+            "licence starts today",
+            "CURRENT_DATE",
+            future,
+            "",
+            past,
+            false,
+            true,
+        ),
+        kind(
+            "licence ended yesterday",
+            past,
+            "CURRENT_DATE - 1",
+            "",
+            past,
+            false,
+            false,
+        ),
+        kind(
+            "licence ends today",
+            past,
+            "CURRENT_DATE",
+            "",
+            past,
+            false,
+            true,
+        ),
+        kind(
+            "paused",
+            past,
+            future,
+            "paused_at = NOW()",
+            past,
+            false,
+            false,
+        ),
+        kind(
+            "cancelled",
+            past,
+            future,
+            "is_active = FALSE, cancelled_at = NOW()",
+            past,
+            false,
+            false,
+        ),
+        kind(
+            "deleted",
+            past,
+            future,
+            "deleted_at = NOW()",
+            past,
+            false,
+            false,
+        ),
+        kind("deactivated", past, future, "", past, true, false),
+        kind(
+            "licence starts after it ends",
+            "CURRENT_DATE + 5",
+            "CURRENT_DATE - 5",
+            "",
+            past,
+            false,
+            false,
+        ),
+    ];
+    for k in kinds {
+        let server = w.server(k.label).await;
+        let licence = w.licence("Total", k.start, k.end, k.extra).await;
+        w.assign(server, licence, k.activates, k.deactivated).await;
+        let listed = !is_none(&w.shown(server).await);
+        let checked = crate::grpc_modes::load_licence_of_server(&w.client, server)
+            .await
+            .expect("the entitlement check loads")
+            .licence
+            .is_some();
+        assert_eq!(
+            listed, checked,
+            "{}: the list and the check disagree",
+            k.label
+        );
+        assert_eq!(listed, k.in_force, "{}", k.label);
+    }
 }
