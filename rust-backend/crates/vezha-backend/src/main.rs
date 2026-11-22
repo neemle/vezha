@@ -14732,8 +14732,9 @@ async fn list_server_license_assignments(
 }
 
 /// The statement of `assign_license_to_server` (VEZHA-67). Parameters: `$1` server, `$2` licence
-/// id, `$3` the new assignment's id, `$4` the PLATFORM ADMIN who attaches (NULL for an owner or an
-/// Admin of the cluster), `$5` the client address of the audit row (or NULL).
+/// id, `$3` the new assignment's id, `$4` the CALLER who attaches (an owner, an Admin of the
+/// cluster or a platform admin: always bound, the actor of the audit row), `$5` the client address
+/// of the audit row (or NULL).
 ///
 /// ONE statement, so closing the current assignment and creating the new one are one atomic unit
 /// without a transaction (the pool's single connection is shared by every task, a `BEGIN` on it
@@ -14747,11 +14748,12 @@ async fn list_server_license_assignments(
 ///   only when `new_assignment` produced its row. It does not see the row inserted above (a
 ///   statement has one snapshot). An error anywhere, a failing insert included, undoes the
 ///   other step: the current assignment stays active.
-/// * `audit` (VEZHA-82) is the one `LicenseAssign` row of an attach by a platform admin, written
-///   FROM `new_assignment` (so only when the assignment was inserted) and only when `$4` names
-///   the admin: the attach of an owner or a cluster Admin never wrote an audit row and still
-///   does not. Under the server's cluster (read from the server's row), the admin as the actor,
-///   the server as the target, metadata of the licence's id and the assignment's id.
+/// * `audit` (VEZHA-82, extended by VEZHA-194) is the one `LicenseAssign` row of EVERY successful
+///   attach (owner, cluster Admin and platform admin alike), written FROM `new_assignment` (so
+///   only when the assignment was inserted; a refusal or an unknown licence writes none). Under
+///   the server's cluster (read from the server's row), the caller as the actor, the server as
+///   the target, metadata of the licence's id and the assignment's id. A failing audit insert
+///   fails the whole statement: the attach answers 500 and nothing changed.
 ///
 /// The one row returned is the assignment as the response shows it; no row means the licence
 /// does not exist (and nothing was changed).
@@ -14773,7 +14775,6 @@ const ASSIGN_LICENSE_SQL: &str = concat!(
                                  'assignment_id', new_assignment.id), \
               $5::text \
        FROM new_assignment JOIN servers s ON s.id = new_assignment.server_id \
-       WHERE $4::uuid IS NOT NULL \
        RETURNING id \
      ) \
      SELECT sla.id, sla.server_id, sla.license_id, sla.activates_at, sla.deactivated_at, ",
@@ -14809,14 +14810,13 @@ async fn assign_license_to_server(
     // the current ones stand or fall together. No row at all means the licence does not exist
     // and nothing was written (the answer owners and Admins already get from the check above).
     let assignment_id = Uuid::new_v4();
-    // VEZHA-82: only a platform admin's attach leaves a row (the audit of owners and Admins is
-    // unchanged: none).
-    let audited_admin = auth.is_admin.then_some(auth.user_id);
+    // VEZHA-194: every successful attach leaves one audit row, the caller (owner, cluster Admin
+    // or platform admin) as the actor.
     let ip = extract_client_ip(&headers);
     let row = client
         .query_opt(
             ASSIGN_LICENSE_SQL,
-            &[&server_id, &license_id, &assignment_id, &audited_admin, &ip],
+            &[&server_id, &license_id, &assignment_id, &auth.user_id, &ip],
         )
         .await
         .map_err(|e| db_error("failed to create license assignment", e))?

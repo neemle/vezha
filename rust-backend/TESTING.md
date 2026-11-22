@@ -747,8 +747,9 @@ How the runner behaves (details in the `characterization.rs` header):
   `PUT servers/{id}/unblock` `ServerUnblock` (`{}`); `PUT servers/{id}/ip-stick-mode`
   `ServerIpStickModeSet` (`{"enabled": <bool>}`); `POST servers/{id}/issue-license` `LicenseIssue`
   (`license_id`, `level`, `assignment_id`); `POST /api/clusters/{c}/servers/{id}/license-assignments`
-  `LicenseAssign` (`license_id`, `assignment_id`; written only when the caller is a platform admin,
-  the attach of a cluster owner or Admin writes no row, as before); `POST servers/{id}/clear-metrics`
+  `LicenseAssign` (`license_id`, `assignment_id`; written by the attach of EVERY caller since
+  VEZHA-194: see the VEZHA-194 paragraph below, VEZHA-82 wrote it only for a platform admin);
+  `POST servers/{id}/clear-metrics`
   `ServerMetricsClear` (VEZHA-90, a best-effort row of `audit_server_write`, unchanged). A repeated
   block of a blocked server is a successful write and writes a row each time. The actions are
   free text in the column and the list route returns them verbatim: no enum, whitelist or filter
@@ -759,7 +760,8 @@ How the runner behaves (details in the `characterization.rs` header):
   (`block_and_unblock_write_one_row_each_under_the_servers_cluster`,
   `the_ip_stick_mode_write_leaves_one_row_with_the_new_value_only`,
   `the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment`,
-  `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`,
+  `every_successful_attach_leaves_one_row` (VEZHA-194, was
+  `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`),
   `refused_unknown_invalid_and_failed_calls_leave_no_row`,
   `a_failing_audit_insert_fails_the_write_and_nothing_is_written`, and the plain
   `each_server_write_is_one_statement_with_its_audit_row_in_it`).
@@ -770,8 +772,9 @@ How the runner behaves (details in the `characterization.rs` header):
   change. `audit_log.cluster_id` is NOT NULL, so recording them needs an owner design choice: a
   separate platform audit table, or a nullable `cluster_id` (a migration, and the cluster audit
   list would then have to exclude those rows). Of VEZHA-194 item 2 the `LicenseAssign` row of a
-  platform admin's attach is done here; the audit row for the attach of a cluster owner or Admin
-  and one for a REFUSED attach (a refusal is a log line, VEZHA-226) are not.
+  platform admin's attach was done here; the row for the attach of a cluster owner or Admin was
+  added by VEZHA-194 (below), and a row for a REFUSED attach is settled as none (a refusal is a
+  log line, VEZHA-226).
 
   VEZHA-82 QA notes (owner notes, no change made). (1) A platform admin also passes the gates of
   the cluster-scoped server routes (`PUT .../servers/{id}`, `.../pause`, `DELETE .../servers/{id}`,
@@ -797,8 +800,8 @@ How the runner behaves (details in the `characterization.rs` header):
   successful write, metadata unchanged). Recording the previous value in the statement would need
   the old row read under a row lock (`FOR UPDATE`) to be right under concurrent writers; that is
   not cheap or safe enough for a pinned audit shape, and the row is truthful about the admin's
-  action. (b) The attach of an owner or Admin stays unaudited (the slice covers platform-admin
-  writes; the rest of VEZHA-194 item 2). (c) A failing audit insert fails the write with the 500
+  action. (b) The attach of an owner or Admin stayed unaudited in this slice (it covered platform-admin
+  writes); VEZHA-194 later audited it (see the VEZHA-194 paragraph). (c) A failing audit insert fails the write with the 500
   and writes nothing: kept (the convention of VEZHA-106, atomic; the best-effort
   `audit_server_write` of the agent-command rows is the other convention and stays for those). The
   insert cannot realistically violate a constraint here (the actor has no foreign key, the cluster
@@ -810,6 +813,54 @@ How the runner behaves (details in the `characterization.rs` header):
   reconnect-code rows), so the new rows reveal nothing the list does not already show. Masking
   platform-admin actors as a generic 'Platform administrator' would change the list route for
   every such row: a product decision for the owner (with slice B), not made here.
+
+  VEZHA-194 (follow-ups of the licence attach, VEZHA-73): EVERY successful `POST
+  /api/clusters/{c}/servers/{id}/license-assignments` (cluster owner, cluster Admin and platform
+  admin alike) writes exactly one `LicenseAssign` audit row, in the same ONE statement as the
+  attach (`ASSIGN_LICENSE_SQL`: the `audit` CTE of VEZHA-82 lost its platform-admin-only gate
+  `WHERE $4::uuid IS NOT NULL`, and the handler always binds the caller as the actor, `$4`). The row
+  is under the server's cluster, `resource_type` `Server`, `resource_id` the server, the caller as
+  the actor, metadata of the licence id and the assignment id only. REFUSALS WRITE NO ROW, settled:
+  a refused attach (403 role, 404 unknown or foreign licence, 404 unknown server, 400 malformed
+  id, 401) is a log line (`log_role_refusal`, VEZHA-226), never a row, and nothing was written for
+  it either. A failing audit insert fails the attach with the 500 and changes nothing (the
+  current assignment stays active, no new assignment), for an owner and an Admin as for a platform
+  admin. The VEZHA-67 tests (parallel attaches, the failure triggers, the one-statement pin) and the
+  other VEZHA-82 tests are unchanged and green; the one VEZHA-82 test that pinned the owner / Admin
+  attach as unaudited was renamed and flipped DELIBERATELY: `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`
+  became `every_successful_attach_leaves_one_row` (owner, Admin and platform admin: one row each,
+  the actor is the caller). New tests in `http_characterization_admin_tests/vezha82.rs`:
+  `refused_unknown_invalid_and_failed_calls_leave_no_row` now also covers an unknown server (404),
+  a malformed licence id and a malformed server id (400) for an owner, an Admin and a platform
+  admin; `a_failing_audit_insert_fails_the_write_and_nothing_is_written` now also fails the owner's
+  and the Admin's attach with the 500 and nothing written; the plain tests
+  `the_attach_statement_audits_every_caller_not_only_a_platform_admin` and
+  `swagger_documents_the_routed_license_assignments_path_and_its_answers`. No characterization
+  snapshot recorded an audit count for an attach (the assign cases record the assignment counts
+  only), so none changed for the audit. SWAGGER: the only license-assignments entry was
+  `/api/servers/{server_id}/license-assignments`, a path nothing routes; it is now
+  `/api/clusters/{cluster_id}/servers/{server_id}/license-assignments` (GET and POST, with the
+  `clusterId` parameter) and the POST documents the 201 and the answers of the route: 400
+  (`0x00FF0006` malformed id, `0x00080037` no database, malformed JSON), 401, 403 (`0x00FF0005`
+  member below Admin, `0x00FF0004` no access), 404 (`0x00080039` licence not found, the same answer
+  for an unknown and a foreign licence; `0x00FF0003` unknown server or a server of another
+  cluster), 422 (a body without `licenseId`, no code) and 500, and the audit row. The
+  `swagger_spec` digest was re-recorded DELIBERATELY, once, from the real file: 98086 bytes,
+  `50019738...3d4d` became 100566 bytes (CR-stripped, LF-normalised), sha256
+  `531cf66c6796879742f04b98d6752e5b9759da9dc0652c3e51e99ac54b909be6`
+  (`tr -d '\r' < src/swagger.json | wc -c` / `sha256sum`). There is no general
+  route-versus-swagger inventory test (most of swagger.json lists other paths than the router
+  serves, a wider cleanup nobody owns); the plain test above pins this one entry against
+  `route_inventory.snap` and the handler.
+
+  VEZHA-194 item 1, OWNER DECISION, NOT CHANGED: a platform admin still passes the licence-ownership
+  check of VEZHA-73 (`if auth.is_admin { return Ok(()) }` in `require_license_of_cluster_owner_db`)
+  and may attach any customer's licence to any server. `issue-license` always issues to the
+  cluster's owner and no UI uses the cross-attach path, so the owner decides: remove the exemption
+  (the platform-admin 201 snapshots would flip to 404) or keep it, now with the mandatory audit row
+  above and still without a stated reason. Until then the exemption is kept and every use of it is
+  audited.
+
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give
