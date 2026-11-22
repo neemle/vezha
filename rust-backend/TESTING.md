@@ -4616,8 +4616,12 @@ has a marker for the LAST extra tick: the Owner's terminal on db-01, opened befo
 before the fourth, must end (a watchdog that stopped after its first tick used to keep every keeper open and the test
 green).
 
-Not done here, recorded: the 14 900-line streaming test file is not split, and the accept loop of `SocketServer`
-is not folded into the stub helper of VEZHA-136; the `Ingress::start` port race (bind, release, rebind) fails loudly
+Not done here, recorded: the 14 900-line streaming test file is not split; `SocketServer` is not folded into the
+stub helper of VEZHA-136 (`src/stub_net.rs`), on purpose, now that VEZHA-136 has landed: it has no accept loop of its
+own (it is `axum::serve(browser_listener(listener), router.into_make_service_with_connect_info())`, the way
+`run_business_api` serves, with the `TCP_NOTSENT_LOWAT` tap of VEZHA-241 and the peer address of VEZHA-209), while
+`stub_net::serve_http` serves a bare router with neither, so folding it would change what the characterization suites
+run against; the `Ingress::start` port race (bind, release, rebind) fails loudly
 and is not fixed (it needs a signature change in production or a `cfg(test)` copy of the server builder); the fake
 agent has no low-level function that opens a stream with an arbitrary `Hello` and returns the raw inbound stream
 (`an_unknown_server_is_not_admitted` still builds it by hand); the two unpinned observations (a `TerminalOpen`
