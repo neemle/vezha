@@ -7304,9 +7304,8 @@ impl<'a> AlertRuleInput<'a> {
 ///   default to 0, so "warning on, no threshold" meant "fire as soon as the average reaches 0".
 ///   An explicit 0 is still a threshold.
 ///
-/// The order of the thresholds (warning on the inner side of critical) is NOT checked: the
-/// evaluator tests critical first and does not assume an order (misordered thresholds are
-/// VEZHA-115). Rules stored before this check are not re-validated; the evaluator is unchanged.
+/// The order of the thresholds is the next check, [`validate_alert_rule_threshold_order`]
+/// (VEZHA-115). Rules stored before these checks are not re-validated; the evaluator is unchanged.
 fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError> {
     if let Some(comparator) = input.comparator
         && alert_eval::Comparator::parse(comparator).is_none()
@@ -7344,21 +7343,110 @@ fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError>
     Ok(())
 }
 
+/// The thresholds of a rule as the evaluator reads them (`alert_eval::evaluate_threshold`): the
+/// direction, and the threshold of each level that is switched on (`None`: the level is off, its
+/// stored threshold is not looked at).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AlertThresholds {
+    /// `None` for a text the evaluator does not know (a rule stored before VEZHA-107: it never
+    /// fires, so there is no order to keep).
+    comparator: Option<alert_eval::Comparator>,
+    warn: Option<i32>,
+    crit: Option<i32>,
+}
+
+impl AlertThresholds {
+    fn of_create(payload: &CreateAlertRuleRequest) -> Self {
+        Self {
+            comparator: alert_eval::Comparator::parse(&payload.comparator),
+            // a level that is on has a threshold here (0x00050022 refused it before otherwise)
+            warn: payload
+                .warn_enabled
+                .then(|| payload.warn_threshold.unwrap_or(0)),
+            crit: payload
+                .crit_enabled
+                .then(|| payload.crit_threshold.unwrap_or(0)),
+        }
+    }
+
+    fn of_rule(rule: &AlertRule) -> Self {
+        Self {
+            comparator: alert_eval::Comparator::parse(&rule.comparator),
+            warn: rule.warn_enabled.then_some(rule.warn_threshold),
+            crit: rule.crit_enabled.then_some(rule.crit_threshold),
+        }
+    }
+
+    /// What the rule will be once the update is applied: a field the request leaves out keeps
+    /// its stored value.
+    fn after_update(payload: &UpdateAlertRuleRequest, stored: &AlertRule) -> Self {
+        let comparator = payload.comparator.as_deref().unwrap_or(&stored.comparator);
+        let warn_enabled = payload.warn_enabled.unwrap_or(stored.warn_enabled);
+        let crit_enabled = payload.crit_enabled.unwrap_or(stored.crit_enabled);
+        Self {
+            comparator: alert_eval::Comparator::parse(comparator),
+            warn: warn_enabled.then(|| payload.warn_threshold.unwrap_or(stored.warn_threshold)),
+            crit: crit_enabled.then(|| payload.crit_threshold.unwrap_or(stored.crit_threshold)),
+        }
+    }
+
+    /// Both levels are on and the warning level is not strictly on the inner side of the
+    /// critical one, so the evaluator could never report it. It tests critical first and both
+    /// comparisons include the threshold (`>=` for Above, `<=` for Below): with warning at or
+    /// above critical (Above), or at or below it (Below), every average that reaches the warning
+    /// threshold has already reached the critical one. EQUAL thresholds are therefore refused
+    /// too: the warning level would be unreachable exactly as when it is misordered.
+    fn warning_is_unreachable(self) -> bool {
+        match (self.comparator, self.warn, self.crit) {
+            (Some(alert_eval::Comparator::Above), Some(warn), Some(crit)) => warn >= crit,
+            (Some(alert_eval::Comparator::Below), Some(warn), Some(crit)) => warn <= crit,
+            _ => false,
+        }
+    }
+}
+
+/// `0x00050025` (VEZHA-115): both levels of the rule are on and the warning threshold is not
+/// strictly below the critical one for an `Above` rule (strictly above it for a `Below` rule),
+/// equal values included ([`AlertThresholds::warning_is_unreachable`]). The text is fixed: it
+/// names the fields and repeats nothing the caller sent. A level that is off is not looked at.
+///
+/// `stored` is the rule being updated (`None` on create): a request that leaves the thresholds,
+/// the comparator and the switches as the stored rule has them is not refused, so a rule that
+/// was stored misordered before this check stays editable in its other fields (the edit form
+/// sends every field back, as it does for the group of VEZHA-108), and it is never rewritten.
+fn validate_alert_rule_threshold_order(
+    after: AlertThresholds,
+    stored: Option<AlertThresholds>,
+) -> Result<(), ApiError> {
+    if after.warning_is_unreachable() && stored != Some(after) {
+        return Err(ApiError::bad_request(
+            0x00050025,
+            "warnThreshold must be below critThreshold for an Above rule and above critThreshold \
+             for a Below rule when both levels are enabled",
+        ));
+    }
+    Ok(())
+}
+
 /// Every body check of an alert-rule UPDATE, in one place so the two storage paths can not
-/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107).
+/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107), then
+/// the order of the thresholds of the rule as it will be stored (VEZHA-115).
 /// Called only after the 404 and 403 gates, so a caller who may not touch the rule is never told
-/// what is wrong with the body. `stored_*_enabled` are the flags of the stored rule.
+/// what is wrong with the body. `stored` is the rule as it is stored now.
 fn validate_alert_rule_update(
     payload: &UpdateAlertRuleRequest,
-    stored_warn_enabled: bool,
-    stored_crit_enabled: bool,
+    stored: &AlertRule,
 ) -> Result<(), ApiError> {
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
     validate_alert_rule_input(&AlertRuleInput::for_update(
         payload,
-        stored_warn_enabled,
-        stored_crit_enabled,
-    ))
+        stored.warn_enabled,
+        stored.crit_enabled,
+    ))?;
+    validate_alert_rule_threshold_order(
+        AlertThresholds::after_update(payload, stored),
+        Some(AlertThresholds::of_rule(stored)),
+    )
 }
 
 /// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
@@ -7480,6 +7568,7 @@ async fn create_alert_rule(
     // Before any lookup, so the in-memory and the database stores answer alike (VEZHA-107, VEZHA-109).
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
     validate_alert_rule_input(&AlertRuleInput::for_create(&payload))?;
+    validate_alert_rule_threshold_order(AlertThresholds::of_create(&payload), None)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -7671,11 +7760,7 @@ async fn update_alert_rule(
         }
         // After the access check, on the request merged with the stored flags; nothing is
         // written before it passes (VEZHA-107).
-        validate_alert_rule_update(
-            &payload,
-            existing_rule.warn_enabled,
-            existing_rule.crit_enabled,
-        )?;
+        validate_alert_rule_update(&payload, &existing_rule)?;
         // The references of the request, against the cluster the STORED rule belongs to
         // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
         // already stores is not looked at: the edit form re-sends it, and a rule stored before
@@ -7784,7 +7869,7 @@ async fn update_alert_rule(
         return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
     // Same checks as the database path, before the first field is applied (VEZHA-107).
-    validate_alert_rule_update(&payload, rule.warn_enabled, rule.crit_enabled)?;
+    validate_alert_rule_update(&payload, rule)?;
     // A group id that is no uuid is refused here too, not after the fields above it were
     // applied (the database path parses it before it writes).
     let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
