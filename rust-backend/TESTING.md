@@ -748,6 +748,45 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- The four user PUTs (VEZHA-87): `PUT users/{id}/license|pause|ip-policy|role` are each ONE
+  statement, `UPDATE app_users SET ... WHERE id = $1 AND deleted_at IS NULL RETURNING <the whole row
+  with blocked_at and deleted_at>`; the answer is built from the returned row and the in-memory user
+  entry by a blind insert of that returned row (OWNER NOTE, two cache races left open on purpose:
+  the cache write comes AFTER the UPDATE's commit, so (a) a PUT that committed just before a
+  customer delete can insert its row after the delete evicted the entry and bring the tombstone back
+  into the in-memory cache, and (b) two concurrent PUTs can write the cache in the reverse of their
+  commit order and leave the older row cached. The database is right in both cases; the cache is
+  corrected by the next write to that user or a restart, and a deleted account is still refused by
+  the in-memory handlers and filtered out of the lists. The VEZHA-87 QA closed both with a helper that
+  re-read the row while holding the STORE WRITE LOCK across one database round trip; the TL review
+  dropped it: the pool is ONE shared connection with no statement timeout, so a statement queued
+  behind a stalled one (a network that drops packets) would hold the lock of the whole in-memory
+  store, which every authenticated request takes, for as long as the stall lasts, a freeze the
+  blind insert cannot cause. A safe fix needs a version of the row (a column or a generation
+  counter in the store) so the check can be made without the lock held across I/O: a ticket of
+  its own. Measured: the admin snapshot case took the same time with and without the helper
+  within load noise, so it was no hang, only a slow case on a busy host). The test
+  `the_legacy_mirror_follows_an_active_account...`
+  shows `ensure_legacy_user_row`, which re-reads the user without the `deleted_at` filter, is never
+  reached for an account that was already deleted: the guarded UPDATE answers 404 first; one deleted
+  in the few statements between is mirrored with the data it had, and the legacy tables have no
+  tombstone column to resurrect). A blocked account's answer shows its real `blockedAt` (the instant the customer
+  list shows), a deleted account is not modified and gets the route's own "user not found" 404
+  (0x00080016 / 0x00080018 / 0x0008001B / 0x0008001E; without a database 0x00080017 / 0x00080019 /
+  0x0008001C / 0x0008001F), the same as an id that never existed, and no cache entry is written for
+  it. Two VEZHA-46 snapshots changed on purpose and nothing else: the case
+  `update_user_license_of_a_deleted_user_still_works` (200, the tombstone edited) is now
+  `update_user_license_of_a_deleted_user_is_not_found` (404), and `update_user_role_promotes_a_blocked_user`
+  shows the blocked user's `blockedAt` instead of null; the matching `PINNED_QUESTIONABLE` entry is gone.
+  Dedicated tests at the end of `http_characterization_admin_tests.rs` prove the rest for all four
+  routes: a blocked account's answer and cache entry carry the stored `blockedAt`; a deleted account
+  answers the unknown-user 404, keeps its row and gets no cache entry; an active account is updated
+  and its cache entry is the answer; a PUT held at the row lock (waiting in `pg_stat_activity`, as in
+  VEZHA-89's block test) answers and caches the block another session committed while it waited, and
+  one that waited for a rival that deleted the account answers 404 and writes neither the row nor the
+  cache; and, without a database, a blocked user in the store shows its `blockedAt` and a deleted one
+  is the 404 (plain tier). Left alone, each a ticket of its own: the role PUT's lack of lasting effect
+  (VEZHA-84), `platformPaused` never being read (VEZHA-91), VEZHA-88.
 - The pool connection of the customer block / unblock / delete handlers (VEZHA-97). What
   `_pool_guard` was: not a semaphore permit and not a checkout. `PgPool` owns ONE shared
   connection (`Arc<tokio_postgres::Client>` behind an `RwLock`; there is no connection count and
@@ -1213,6 +1252,55 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   copies under `--ignored`). Rules stored before the checks are not re-validated. Not checked:
   the order of the warning and critical thresholds (VEZHA-115) and the `cooldownSeconds` of an
   alert rule GROUP (any integer is stored, the evaluator clamps it to 60 s).
+- **Rule references (VEZHA-108).** POST and PUT of an alert rule answer 400 `0x00050023` for a
+  `groupId` that is not a group of the rule's cluster (the group is looked up in
+  `alert_rule_groups` by id AND cluster: a group of another cluster and one that does not exist
+  get the same code and the same bytes, so the answer never tells whether a group id exists in a
+  cluster that is not the caller's) and `0x00050024` for a `targetUserId` who is not a member of
+  that cluster: the dispatch's own check (`alert_eval::target_may_be_notified`, shared, not
+  copied: owner, `cluster_members` row, holder of a `cluster_access_grants` row, platform admin).
+  PUT checks against the cluster of the STORED rule (the cluster in the path is ignored, as
+  before) and checks `targetUserId` although it still does not store it (VEZHA-119). The group is
+  checked before the target. Order: the 401 / 404 / 403 gates and the older body checks
+  (`0x0005001F`, `0x00050020` to `0x00050022`) come first, then the uuid parse (`0x00FF0006`, an
+  empty string is no uuid, as before), then these checks, then the write. Absent and `null`
+  references are not looked at. The in-memory store has no groups, so every group id is
+  unknown there. Tests: `alert_rule_reference_tests.rs` (in memory in every `cargo test`, the
+  database copies under `--ignored`) and the four re-recorded cases of the alerts suite.
+  **Rules stored before the check are not touched and are not re-validated.** A rule whose
+  `group_id` names a group row that does not exist still NEVER FIRES (the evaluator skips every
+  rule that has a group id on its standalone path and the group evaluation drops a group it
+  cannot load), and nothing reports it; a rule with a group of ANOTHER cluster is still
+  evaluated as a member of that group (the group's name, cooldown and channels, in the rule's
+  cluster); a rule whose target is no longer or never was a member still raises its incident
+  but notifies nobody (VEZHA-132). An operator finds them with these read-only queries:
+  ```sql
+  -- rules whose group row is missing (never fire) or belongs to another cluster
+  SELECT r.id AS rule_id, r.cluster_id, r.group_id,
+         CASE WHEN g.id IS NULL THEN 'group row missing: never fires'
+              ELSE 'group of another cluster' END AS problem
+    FROM alert_rules r LEFT JOIN alert_rule_groups g ON g.id = r.group_id
+   WHERE r.group_id IS NOT NULL AND (g.id IS NULL OR g.cluster_id <> r.cluster_id);
+
+  -- rules whose target is not (or no longer) of the cluster: nobody is notified
+  -- (add the last NOT EXISTS only where the optional table cluster_access_grants exists)
+  SELECT r.id AS rule_id, r.cluster_id, r.target_user_id
+    FROM alert_rules r
+   WHERE r.target_user_id IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM clusters c WHERE c.id = r.cluster_id AND c.owner_id = r.target_user_id)
+     AND NOT EXISTS (SELECT 1 FROM cluster_members m WHERE m.cluster_id = r.cluster_id AND m.user_id = r.target_user_id)
+     AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = r.target_user_id AND u.is_admin)
+     AND NOT EXISTS (SELECT 1 FROM cluster_access_grants a WHERE a.cluster_id = r.cluster_id AND a.user_id = r.target_user_id);
+  ```
+  Repair is the owner's: edit the rule (a PUT that names a good group), or delete it. A PUT
+  whose `groupId` EQUALS the one the rule already stores is not checked (decided at TL review of
+  VEZHA-108: the edit form re-sends the stored group on every save and VEZHA-119 stops it from
+  clearing one, so a rule stored with a foreign or dangling group would otherwise never be
+  editable from the UI); any other group is checked as on create, and an unchanged group does
+  not excuse a bad `targetUserId`. Test:
+  `database_an_unchanged_stored_group_is_not_checked_again_on_update`. Frontend, not changed
+  here: the group dropdown lists the groups of all the user's clusters, not of the chosen one, so
+  picking another cluster's group now answers 400 `0x00050023`.
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
@@ -1697,6 +1785,39 @@ an agent that is really connected to the hub.
   the cap of `tail` before a Docker path is built, the id and a `--` before `docker exec`): its tests
   are in `agent/src/process/docker_input.rs` and `agent/src/process/docker_tests.rs` (a fake Docker
   socket that records every request; `cargo test` in `agent/`, not part of the backend floors).
+  **What the agent does with each command (VEZHA-140, read from `agent/src/grpc/stream.rs`,
+  `process/docker.rs`, `process/docker_input.rs` and `terminal/`; no shell string is built from any
+  of these values).** Service restart / start / stop (commands 1 / 10 / 11): the agent's `match` on the
+  command type has NO arm for them, they fall to `_ => {}`: nothing runs and no `CommandResult` is
+  sent, so the backend's call times out (pinned; VEZHA-198). The agent calls `systemctl` and `launchctl`
+  to LIST services (`process/services.rs`), to read the boot target (`systemctl get-default`) and, with
+  the fixed name of its OWN unit, to install or remove itself (`service/`), never with a name the backend
+  sent; the service-name rule therefore protects no execution today and guards the day an arm is added, which must pass the
+  name as ONE argv element after `--` and never through a shell. Container start / stop / restart
+  (12 / 13 / 14): `docker_action(id, action)` checks the id and the action again, then sends
+  `POST /containers/{id}/{action}` over the Docker socket (no CLI, no shell). Container logs (15):
+  `docker_logs(id, tail)` checks the id again and refuses a `tail` above 10000, then sends
+  `GET /containers/{id}/logs?stdout=true&stderr=true&tail=N`; a `tail` the agent cannot parse as a
+  number becomes 1000. Docker exec start (16): the id is checked, then the argument list
+  `exec -it -- <id> /bin/sh` is handed to a PTY, after the program `docker` (`podman` when that is
+  installed), as separate arguments (no shell string; an id that starts with `-` can never be an
+  option); the privileged / host-namespace refusal of the agent (`container_runs_with_dangerous_privs`,
+  which runs `docker inspect` on the already checked id) comes after that check. Docker exec stop (17): closes the
+  session by the session id the backend generated (a UUID, never a caller value). Image prune (18):
+  takes no parameter and sends `POST /images/prune`. The exec COMMAND TEXT typed in the session is not
+  validated anywhere, on purpose: exec is a feature of the Admin and Owner roles (the terminal does the
+  same); only the container id is checked.
+  **Decisions of the VEZHA-140 review (text only, no code change).** The container id / name limit
+  is 128 characters, looser than the 64 the ticket first suggested: it is accepted on purpose,
+  because the agent applies the same limit (`docker_input.rs`), the audit row caps the id at the
+  same 128 (above) and a 129th character is refused with `0x00030027`; a real Docker id is 64
+  hex characters and a name is shorter, so the margin lets nothing through that Docker would take
+  differently. NOT proven: a LONE byte 0x80..0xFF (percent-encoded, not valid UTF-8 on its own) is
+  only shown to be a 4xx with nothing sent (the router or the validator refuses it; the HTTP byte
+  sweep `every_byte_value_inside_an_id_and_a_service_name_is_judged_over_http` asserts no more
+  than that); which of the two refuses it, and with which code, is not pinned. The same
+  characters as a valid pair (U+0080..U+00FF) are judged by the unit test
+  `the_length_edges_the_latin1_range_and_every_tail_up_to_the_cap_are_judged`.
 - **Join and reconnect OTPs (VEZHA-197).** `POST .../servers/generate-otp` (enrol a new server)
   and `POST .../servers/{id}/reconnect-otp` (take a server record over and rotate its identity secret)
   need the cluster Admin or Owner role (`OTP_MINT_MIN_ROLE`, the ONE constant of both routes and both
@@ -3520,7 +3641,7 @@ routes store `channelsJson` as free text with NO validation (the swagger says on
 the frontend rule form writes `JSON.stringify(channelIds)`, a JSON array of NOTIFICATION CHANNEL IDS
 (uuid strings) picked from the CREATOR's own channels (`GET /api/notifications/channels` lists only
 the caller's); it omits the field when nothing is picked. `targetUserId` is the cluster member the
-rule is FOR (offered to cluster Admins at creation; validation of it is VEZHA-108, not done here).
+rule is FOR (offered to cluster Admins at creation; since VEZHA-108 the routes refuse a target who is not a member of the cluster, see the rule references bullet of section 2).
 A group (`alert_rule_groups`) has a `channels_json` of the same shape and no target.
 `notification_channels` holds `id`, `user_id` (the owner), `type`, `config_json` (the address) and
 `verified`.
@@ -3566,8 +3687,8 @@ QA of VEZHA-132 added and decided the following (tests in `alert_eval/tests/qa13
 
 8. An EXPLICIT target must still be of the cluster (its owner, a `cluster_members` row, a holder of
    a `cluster_access_grants` row (that table is optional, an absent table is no grant) or a platform
-   admin: the people `has_cluster_access_db` lets in). The routes do not check this at creation
-   (VEZHA-108) and a member can be removed afterwards; a removed member's channels would otherwise
+   admin: the people `has_cluster_access_db` lets in). The routes check this at creation since
+   VEZHA-108, but a member can be removed afterwards (and rules stored earlier were never checked); a removed member's channels would otherwise
    keep receiving the cluster's incidents. A target outside the cluster gets NOTHING: no channel is
    read, nobody else is notified in its place (not the creator), the incident is still raised, and
    the dispatch is counted (`DISPATCH_SKIPS.non_member`) and logged (`the rule's target is not a
