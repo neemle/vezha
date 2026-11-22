@@ -1080,3 +1080,216 @@ async fn the_ticket_text_is_stale_every_server_route_through_the_wrong_path_is_a
         );
     }
 }
+
+// ---- 2b. a member of two clusters, and a holder of an access grant (VEZHA-77 QA) ---------------
+
+/// The role of `user` in `cluster` (a template id name), `none` when not a member.
+async fn role_in(built: &Built, cluster: &str, user: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT coalesce((SELECT role FROM cluster_members \
+             WHERE cluster_id = '{cluster}' AND user_id = '{user}'), 'none')"
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_member_of_two_clusters_is_changed_in_the_path_cluster_only_and_a_grant_is_an_owner_of_that_cluster_alone()
+ {
+    // VEZHA-77 QA: the member tests above use a user of cluster A ALONE, so a path-cluster filter
+    // missing from a write would only show as a wrong 404. Here the target is a member of A AND
+    // of C: a role change or a removal through C's path touches C's row and never A's, a refusal
+    // through B's path touches neither, and an add of an EXISTING user (the member branch of
+    // `add_member`, not the invitation branch) lands in the path's cluster only. The holder of an
+    // access grant on B is an owner-equivalent of B alone.
+    let (built, a_only) = world().await;
+    let shared = SeedUser::new("shared@vezha.test");
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha77-seed-shared",
+    )
+    .await
+    .expect("connect the probe");
+    shared.insert(&client).await;
+    let shared = shared.id.to_string();
+    sql(
+        &built,
+        &format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES \
+             ('{{cluster_id}}', '{shared}', 'Viewer'), ('{{empty_cluster_id}}', '{shared}', 'Viewer')"
+        ),
+    )
+    .await;
+    assert_eq!(role_in(&built, "{cluster_id}", &shared).await, "Viewer");
+    assert_eq!(
+        role_in(&built, "{empty_cluster_id}", &shared).await,
+        "Viewer"
+    );
+
+    // no standing in B: refused, nothing moves
+    for method in ["PUT", "DELETE"] {
+        let cell = run_cell(
+            &built,
+            Who::ClusterAdmin,
+            method,
+            &format!("/api/clusters/{{other_cluster_id}}/members/{shared}"),
+            (method == "PUT").then_some(r#"{"role":"Manager"}"#),
+            method,
+        )
+        .await;
+        assert_eq!(cell.status, NOT_FOUND, "{method}: {}", cell.text);
+    }
+    assert_eq!(role_in(&built, "{cluster_id}", &shared).await, "Viewer");
+    assert_eq!(
+        role_in(&built, "{empty_cluster_id}", &shared).await,
+        "Viewer"
+    );
+
+    // the owner (of C too) changes the role through C's path: C's row only
+    let changed = call(
+        &built,
+        Some(Who::Owner),
+        "PUT",
+        &format!("/api/clusters/{{empty_cluster_id}}/members/{shared}"),
+        Some(r#"{"role":"Manager"}"#),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
+    assert_eq!(
+        role_in(&built, "{empty_cluster_id}", &shared).await,
+        "Manager"
+    );
+    assert_eq!(role_in(&built, "{cluster_id}", &shared).await, "Viewer");
+
+    // ... and removes the member through C's path: C's row only
+    let removed = call(
+        &built,
+        Some(Who::Owner),
+        "DELETE",
+        &format!("/api/clusters/{{empty_cluster_id}}/members/{shared}"),
+        None,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text());
+    assert_eq!(role_in(&built, "{empty_cluster_id}", &shared).await, "none");
+    assert_eq!(role_in(&built, "{cluster_id}", &shared).await, "Viewer");
+
+    // the add of an EXISTING user: a member of the path's cluster, no invitation, no other cluster
+    let added = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        "/api/clusters/{empty_cluster_id}/members",
+        Some(r#"{"email":"shared@vezha.test","role":"Viewer"}"#),
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.text());
+    assert_eq!(
+        role_in(&built, "{empty_cluster_id}", &shared).await,
+        "Viewer"
+    );
+    assert_eq!(role_in(&built, "{cluster_id}", &shared).await, "Viewer");
+    assert_eq!(role_in(&built, "{other_cluster_id}", &shared).await, "none");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM cluster_invitations WHERE email = 'shared@vezha.test'"
+        )
+        .await,
+        "0"
+    );
+    // the platform admin adds the member of A alone to B (an Owner-equivalent of every cluster):
+    // B gets a row, A's row is as it was
+    let added = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        "/api/clusters/{other_cluster_id}/members",
+        Some(r#"{"email":"a-only@vezha.test","role":"Viewer"}"#),
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.text());
+    assert_eq!(
+        role_in(&built, "{other_cluster_id}", &a_only).await,
+        "Viewer"
+    );
+    assert_eq!(role_in(&built, "{cluster_id}", &a_only).await, "Viewer");
+    assert_eq!(role_in(&built, "{empty_cluster_id}", &a_only).await, "none");
+
+    // a grant on B makes the outsider an owner-equivalent of B and of nothing else
+    sql(
+        &built,
+        "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+         INSERT INTO cluster_access_grants (cluster_id, user_id) \
+         VALUES ('{other_cluster_id}', '{outsider_user_id}')",
+    )
+    .await;
+    let before = scalar(&built, FOOTPRINT).await;
+    // through B: the list works, and a user who is no member of B is "member not found" (as for
+    // the owner of a cluster)
+    let listed = call(
+        &built,
+        Some(Who::Outsider),
+        "GET",
+        "/api/clusters/{other_cluster_id}/members",
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let not_a_member = call(
+        &built,
+        Some(Who::Outsider),
+        "DELETE",
+        &format!("/api/clusters/{{other_cluster_id}}/members/{shared}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (not_a_member.status, code_of(&not_a_member).as_deref()),
+        (NOT_FOUND, Some("0x0002001F")),
+        "{}",
+        not_a_member.text()
+    );
+    // through C and through A the grant means nothing: no standing
+    for cluster in ["{empty_cluster_id}", "{cluster_id}"] {
+        let listed = call(
+            &built,
+            Some(Who::Outsider),
+            "GET",
+            &format!("/api/clusters/{cluster}/members"),
+            None,
+        )
+        .await;
+        assert_eq!(listed.status, FORBIDDEN, "{cluster}: {}", listed.text());
+        let refused = call(
+            &built,
+            Some(Who::Outsider),
+            "DELETE",
+            &format!("/api/clusters/{cluster}/members/{shared}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (NOT_FOUND, Some("0x0002001C")),
+            "{cluster}: {}",
+            refused.text()
+        );
+    }
+    assert_eq!(scalar(&built, FOOTPRINT).await, before);
+    // through B the grant removes B's row of the member of A alone, and A's row stays
+    let removed = call(
+        &built,
+        Some(Who::Outsider),
+        "DELETE",
+        &format!("/api/clusters/{{other_cluster_id}}/members/{a_only}"),
+        None,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.text());
+    assert_eq!(role_in(&built, "{other_cluster_id}", &a_only).await, "none");
+    assert_eq!(role_in(&built, "{cluster_id}", &a_only).await, "Viewer");
+}
