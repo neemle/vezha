@@ -15,15 +15,15 @@ content-type: application/json
   "critEnabled": false,
   "critThreshold": 0,
   "dimensionFilterJson": null,
-  "groupId": "<group-manager>",
+  "groupId": null,
   "id": "<rule-manager>",
   "metricKey": "mem.used_pct",
-  "targetUserId": "<manager>",
+  "targetUserId": null,
   "userId": "<manager>",
   "warnEnabled": true,
   "warnThreshold": 20
 }
 
 database rows, before -> after the call:
-  rules attached to a group: 3 -> 3
-  rules targeting the manager: 1 -> 1
+  rules attached to a group: 3 -> 2
+  rules targeting the manager: 1 -> 0
