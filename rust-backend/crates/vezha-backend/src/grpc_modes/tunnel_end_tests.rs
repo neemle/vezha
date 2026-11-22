@@ -671,7 +671,7 @@ async fn a_relayed_exited_frame_without_payload_publishes_no_empty_message_and_c
         let out = rig.out_of(&session);
         assert_eq!(
             out.iter()
-                .filter(|(token, payload)| token != "closed" && payload.is_empty())
+                .filter(|(token, payload)| token != "ended" && payload.is_empty())
                 .count(),
             0,
             "{kind:?}: an empty message was published: {out:?}"
@@ -791,7 +791,7 @@ async fn a_storm_of_exited_frames_releases_every_session_once_and_touches_no_oth
 /// nothing: the browser's socket closes once, ONE `closed` message is published, the late frame
 /// is not published, and the agent's node and the browser's node hold nothing.
 #[tokio::test]
-async fn a_repeated_exited_frame_of_a_relayed_session_publishes_one_closed_message_and_leaves_nothing()
+async fn a_repeated_exited_frame_of_a_relayed_session_publishes_one_ended_message_and_leaves_nothing()
  {
     for kind in KINDS {
         let mut rig = relayed().await;
@@ -804,7 +804,7 @@ async fn a_repeated_exited_frame_of_a_relayed_session_publishes_one_closed_messa
         assert_session_ended_close(&end, &format!("{kind:?}"));
         rig.relays_ended(1).await;
         rig.assert_released(&format!("{kind:?}")).await;
-        // the closed message goes out from a task of the hub: let the batches finish
+        // the ended message goes out from a task of the hub: let the batches finish
         within("the closed batches to finish", STEP, async {
             while rig.ingress.hub.closed_batches_in_flight() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -813,13 +813,108 @@ async fn a_repeated_exited_frame_of_a_relayed_session_publishes_one_closed_messa
         .await;
         let out = rig.out_of(&session);
         assert_eq!(
-            out.iter().filter(|(token, _)| token == "closed").count(),
+            out.iter().filter(|(token, _)| token == "ended").count(),
             1,
-            "{kind:?}: one closed message: {out:?}"
+            "{kind:?}: one ended message: {out:?}"
+        );
+        assert_eq!(
+            out.iter().filter(|(token, _)| token == "closed").count(),
+            0,
+            "{kind:?}: a session the agent ended is not a closed stream: {out:?}"
         );
         assert!(
             out.iter().all(|(_, payload)| payload != b"late"),
             "{kind:?}: a frame after the end was published: {out:?}"
         );
     }
+}
+
+// ---- TL decision (VEZHA-147): the two ends carry distinct reasons --------------------------------
+
+/// A session that ends (the shell exited) and a stream that ends (the agent restarted) tell the
+/// browser DIFFERENT fixed reasons, on both paths, for the same kind of tunnel: the frontend
+/// reconnects after the second and not after the first. (The paths themselves are pinned above;
+/// this is the pair side by side, and the wire text the frontend matches.)
+#[tokio::test]
+async fn a_session_end_and_a_stream_end_close_with_distinct_reasons_on_the_local_and_the_nats_path() {
+    assert_ne!(SESSION_END_REASON, STREAM_END_REASON);
+    assert_eq!(SESSION_ENDED_CLOSE_REASON, SESSION_END_REASON);
+    for kind in KINDS {
+        // local: the same tunnel kind, once ended by the agent's exit, once by its stream
+        let mut rig = local().await;
+        let (mut by_exit, session) = rig.open(kind).await;
+        rig.agent_sends(kind.frame(&session, b"", EXITED)).await;
+        let (_, exit_end) = read_until_closed(&mut by_exit, &format!("{kind:?} local exit")).await;
+        let (mut by_stream, _) = rig.open(kind).await;
+        assert!(
+            rig.hub
+                .deregister_if_current(rig.server, rig.generation)
+                .await
+        );
+        let (_, stream_end) =
+            read_until_closed(&mut by_stream, &format!("{kind:?} local stream")).await;
+        assert_session_ended_close(&exit_end, &format!("{kind:?} local exit"));
+        assert_normal_close(&stream_end, &format!("{kind:?} local stream"));
+
+        // relayed: the node of the agent publishes `ended` for the exit and `closed` for the stream
+        let mut rig = relayed().await;
+        let (mut by_exit, session_a) = rig.open(kind).await;
+        let (mut by_stream, session_b) = rig.open(kind).await;
+        rig.agent_sends(kind.frame(&session_a, b"", EXITED)).await;
+        let (_, exit_end) =
+            read_until_closed(&mut by_exit, &format!("{kind:?} relayed exit")).await;
+        rig.ingress.end_agent(&rig.agent).await;
+        let (_, stream_end) =
+            read_until_closed(&mut by_stream, &format!("{kind:?} relayed stream")).await;
+        assert_session_ended_close(&exit_end, &format!("{kind:?} relayed exit"));
+        assert_normal_close(&stream_end, &format!("{kind:?} relayed stream"));
+        within("the end messages to be published", STEP, async {
+            while rig.ingress.hub.closed_batches_in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let tokens = |session: &str| -> Vec<String> {
+            rig.out_of(session)
+                .into_iter()
+                .map(|(token, _)| token)
+                .collect()
+        };
+        assert_eq!(tokens(&session_a), vec!["ended".to_string()], "{kind:?}");
+        assert_eq!(tokens(&session_b), vec!["closed".to_string()], "{kind:?}");
+    }
+}
+
+/// The browser node honours an `ended` message like a `closed` one: only with the owner token of
+/// the session's server. Without an owner, or with another server's, it closes nothing; a node of
+/// the previous version has no such kind and treats it as an (empty) payload frame, which this
+/// node's verdict for an unknown kind (`Payload`) shows is how it is told apart.
+#[test]
+fn an_ended_message_needs_the_sessions_owner_like_a_closed_one() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let session = "s-147";
+    let classify = |subject: String| hub.classify_tunnel_out(&subject, session, server, 0);
+    assert_eq!(
+        classify(format!("vezha.tunnel-out.{session}.ended.{server}")),
+        TunnelOutVerdict::Ended
+    );
+    assert_eq!(
+        classify(format!("vezha.tunnel-out.{session}.closed.{server}")),
+        TunnelOutVerdict::Closed
+    );
+    assert_eq!(
+        classify(format!("vezha.tunnel-out.{session}.ended")),
+        TunnelOutVerdict::Refused,
+        "no owner: ignored"
+    );
+    assert_eq!(
+        classify(format!("vezha.tunnel-out.{session}.ended.{}", Uuid::new_v4())),
+        TunnelOutVerdict::Refused,
+        "another server's"
+    );
+    assert_eq!(
+        classify(format!("vezha.tunnel-out.{session}.terminal.{server}")),
+        TunnelOutVerdict::Payload
+    );
 }

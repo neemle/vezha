@@ -1629,7 +1629,7 @@ async fn tunnel_terminal_an_exited_notification_relays_its_payload_and_closes_th
         .await;
     assert_eq!(
         end,
-        WsEvent::Close(Some((1000, "the agent's connection ended".to_string())))
+        WsEvent::Close(Some((1000, "the session ended".to_string())))
     );
     // the audit trail of the session is exactly what a close writes today
     wait_for_count(
