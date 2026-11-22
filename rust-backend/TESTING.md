@@ -4487,8 +4487,8 @@ clear (`Verdicts`, built by `evaluate` from the same average that decides the tr
 An incident of a rule with a `dim_hash` in its metadata (VEZHA-110) is resolved when ITS dimension
 is clear: another label set of the rule breaching does not keep it open, and another being clear
 does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
-What does not change: the delay (the incident must be older than the rule's raw cooldown, VEZHA-113
-untouched), what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
+What does not change: the delay (the incident must be older than the rule's cooldown; since VEZHA-113 that is the effective cooldown, see its section below),
+what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
 that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
 metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
 
@@ -4759,6 +4759,31 @@ now sets the incident's age to 70 s instead, since a 1 s cooldown is a 60 s wind
 entry of suite 4 that pinned the defect now says FIXED and states the decision; no snapshot recorded it, so none
 was re-recorded. Planted failure: with the raw cooldown restored in `resolve_window_secs`, five tests fail (the
 three pure tests that compare the windows, the database test, and the stale-incidents test).
+
+QA of VEZHA-113 (`alert_eval::tests::qa113`, 6 more tests, 3 plain and 3 database, no sleeps). Both defects were
+reproduced on an export of the tip before the fix (a 40 s old incident of a 10 s rule was closed while firing was still
+held back; a deleted rule's incident stayed open at 280 s and closed at 320 s). The tests: a differential against the
+window the resolve query used to compute (every cooldown of 60 s or more, 60 .. `i32::MAX`, and the orphan: the same
+window and the same strict edge; the only windows that moved are the stored cooldowns below 60 s, to 60 s);
+ages that cannot be trusted (NaN, negative: clock skew) never close an incident; the old predicate
+(`started_at < NOW() - make_interval(..)`) and the new one (`EXTRACT(EPOCH FROM NOW() - started_at) > window`) agree
+in ONE statement at 1 s inside, exactly on and 1 s past the window up to `i32::MAX`; an incident with a NULL
+`started_at` or one in the future stays open, for a rule and for the orphan path; a stored cooldown of 0, a negative
+one or `i32::MAX` resolves on the clamped window (the column has no CHECK); and a scan of `alert_eval.rs` (comments
+excluded) that allows no raw `.max(60)`, no second `60`, only the three known `300` (the orphan grace and the two
+`unwrap_or(300)` that mirror the column DEFAULT 300 of an unreadable row) and that makes `fire_incident`,
+`fire_group_incident`, `copy_metric_snapshots` and `resolve_window_secs` name `effective_cooldown_secs`. Planted
+failures, each in a separate source copy and target directory: the raw cooldown restored in `resolve_window_secs` fails
+7 tests (4 plain, 3 database); the orphan treated as the minimum window (60 s) fails 3; the strict comparison flipped
+to `>=` at the edge fails 3 plain tests (the database tests keep a 20 s margin on purpose, the edge is the pure
+tests'); the group clamp written back as a raw `.max(60)` fails the scan. Owner notes: (1) a group incident still
+closes 300 s after it started whatever the group's own cooldown is (a group with a cooldown of 600 s is closed at
+300 s while firing stays held back for 600 s): the same inconsistency as the fixed one, left for groups because the
+resolve query does not read `alert_rule_groups`; (2) an incident whose `metadata_json` is not valid JSON makes the
+`::JSONB` cast of the resolve query fail, so no incident of that server is auto-resolved until it is fixed; the join
+expression is the one of before this ticket, so this is not a regression; (3) the resolve query now returns every
+open MetricAlert incident of the server on each message instead of only the stale ones (the index
+`idx_incidents_cooldown_window` covers `(cluster_id, server_id, type)`, the rows scanned are the same as before).
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 

@@ -3644,3 +3644,6 @@ mod dev115;
 
 // VEZHA-113: one effective cooldown for firing and auto-resolve, one orphan lifetime
 mod dev113;
+
+// VEZHA-113 QA: the edges of the window and the proof that valid traffic is untouched
+mod qa113;
