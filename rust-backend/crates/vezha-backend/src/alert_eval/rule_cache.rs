@@ -115,10 +115,12 @@ impl RuleCache {
 
     fn lookup(&self, cluster: Uuid, now: Timestamp) -> Lookup<'_> {
         let mut inner = self.lock();
-        if let Some(entry) = inner.entries.get(&cluster) {
-            if is_fresh(entry, now) {
-                return Lookup::Hit(entry.rules.clone());
-            }
+        if let Some(entry) = inner
+            .entries
+            .get(&cluster)
+            .filter(|entry| is_fresh(entry, now))
+        {
+            return Lookup::Hit(entry.rules.clone());
         }
         let id = inner.next_ticket;
         inner.next_ticket = inner.next_ticket.wrapping_add(1);
