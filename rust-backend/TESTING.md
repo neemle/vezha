@@ -6012,6 +6012,38 @@ cluster, so an incident made through the API with the id of a group of ANOTHER c
 never be found clear and stays open until closed by hand (it can only keep ITS OWN incident open: the verdicts of this
 server never hold a foreign rule, so it cannot close anything wrongly). Scoping the read is a one-clause change.
 
+### Retry-After of the per-address and per-user verification-mail caps (VEZHA-234)
+
+The 429 `0x00060019` (per address: 3 an hour, 10 a day) and the 429 `0x0006001C` (per user: 30 a day) of
+`send-otp` carry a `Retry-After` header: the seconds until the OLDEST send the tripped window counts leaves
+it, rounded up, at least 1; when both windows are full, the larger wait (`send_log_retry_after_secs`). The
+number comes from the same statement as the decision: `reserve_in_send_log` reads, in a CTE of the upsert (the
+log as it stood when the statement began), the count and the oldest send of each window, so there is no second
+query; the upsert's own `WHERE` still decides. The body and the codes are unchanged, no other answer gets the
+header, and `ApiError` carries the wait as an optional field (`with_retry_after`; its `Debug` text is unchanged
+without one). The frontend already shows a retry time for these codes when the header is present
+(`channel-list.component.ts`: "Try again after ..."); VEZHA-234 added specs for the two codes. Tests: the plain
+`a_send_cap_refusal_carries_the_wait_it_was_given` and
+`the_wait_of_a_refused_send_is_the_rounded_up_seconds_to_the_oldest_send_leaving_its_window`; database tier:
+`a_refused_address_send_reports_the_exact_wait_of_the_window_that_tripped` and
+`a_refused_user_send_reports_the_exact_wait_of_the_window_that_tripped` (the statement takes `now`, so the
+waits are exact), and, through the route with a seeded log (the route reads the system clock, so the answer is
+checked against the seeded wait to within 2 s, never above it),
+`the_address_cap_answers_with_retry_after_for_the_hour_the_day_and_both`,
+`the_user_cap_answers_with_retry_after_for_the_day_and_for_both_windows` and
+`the_other_answers_of_the_verification_routes_carry_no_retry_after`. The 429 of `send-otp` in `swagger.json` says so, so the pin of `snapshots/health_auth/swagger_spec.snap` moved
+deliberately (`VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec`) from 98086 bytes, `50019738...3d4d`, to 98271
+bytes, `8b627daf...cc58`; no other snapshot records these answers. A wait can be off only where a concurrent send
+won between the statement's snapshot and its upsert (then the shorter of the windows' oldest sends is
+reported, never more than the truth).
+
+Not done here (the owner decides, ticket VEZHA-234): options 1, 2 and 4 of the ticket stay open. Option 1
+(auto-verify, or exempt from the caps, the Email channel equal to the account's own login e-mail when the identity
+provider asserts `email_verified`) and the handling of `email_verified` generally, and option 4 (a per-(user,
+address) sub-cap) are policy decisions. Option 2 (an audited platform-admin reset of an address's row in
+`email_verification_sends`) depends on the audit helper of VEZHA-82 and is not built; until it is, an address whose
+allowance a third party used up is open to its owner again only when the window ends, which the header now says.
+
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
 VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts

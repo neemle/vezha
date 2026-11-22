@@ -704,6 +704,7 @@ fn only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome() {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         code,
         message: "irrelevant".into(),
+        retry_after: None,
     };
     for (code, reason) in [
         (0x000D0013, "timeout"),
@@ -731,6 +732,7 @@ fn only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome() {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         code: 0x000D0008,
         message: message.into(),
+        retry_after: None,
     };
     assert_eq!(
         unknown_outcome_reason(&hub_error(crate::grpc_modes::COMMAND_WAITER_DROPPED)),
