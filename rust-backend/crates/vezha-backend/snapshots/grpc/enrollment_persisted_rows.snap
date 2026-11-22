@@ -17,4 +17,4 @@ OTP rows
 
 counts for the cluster (join + mint)
   servers 20 -> 21 | licences of the owner 21 -> 22 | licence assignments 20 -> 21 | audit rows 0 -> 3
-  audit_log rows written by the enrollment: 2 (AgentEnrolled by Agent, AgentCertMinted by Agent)
+  audit_log rows written by the enrollment: 2 (AgentEnroll by Agent, AgentCertMint by Agent)

@@ -3673,7 +3673,7 @@ The web routes write a join or reconnect code to its legacy table AND to the uni
 redemption used to delete only the legacy row, so a spent code stayed in `otps`. Now the same single statement
 deletes the unified row too (`otp_type = 'cluster_join'` and the cluster, or `'server_reconnect'` and the server;
 no other row is matched, no transaction is opened), and each successful `JoinWithOtp`, `ReconnectWithOtp` and
-`MintCert` writes ONE `audit_log` row in that statement (`AgentEnrolled`, `AgentReconnected`, `AgentCertMinted`):
+`MintCert` writes ONE `audit_log` row in that statement (`AgentEnroll`, `AgentReconnect`, `AgentCertMint`):
 actor type `Agent` with the server as the actor (`actor_id` is NOT NULL), the server's cluster, resource `Server`,
 and a metadata of exactly `{serverId, clusterId}`, never a code, a token or a secret. The row is read FROM the
 claim, the assignment or the updated server row, so it exists if and only if the redemption (or the store of the
@@ -3684,6 +3684,29 @@ by default, so no label map changed). Tests: `grpc_ingress_tests/enrolment_audit
 unrelated codes that survive, refusals that write nothing, a planted fault on `audit_log` for each call, a mint whose
 secret cannot be stored) and the re-recorded `enrollment_persisted_rows`, `enrollment_join_matrix` and
 `enrollment_reconnect_matrix` snapshots.
+
+QA (VEZHA-167). Three findings were settled on the branch. (1) The action names are `AgentEnroll`,
+`AgentReconnect` and `AgentCertMint` (the first version had them in the past tense): every action that was
+already written is an imperative or a bare noun (`TerminalOpen`, `JoinOtpGenerate`, `ReconnectOtpGenerate`,
+`ServerMetricsClear`, `CreateAlertRule`, `AcknowledgeIncident`), none is a past tense, and the names of rows
+that exist cannot be changed cheaply later. (2) The audit row's foreign key needs the cluster's row, which a
+cluster deletion locks first before it cascades to the servers and the codes; the reconnect and the mint took
+the code's (or the server's) row first and the cluster's second, so a deletion of the cluster that met one of
+them waited for a lock cycle that Postgres ended after 1 s by aborting one of the two (found by
+`a_reconnect_that_meets_a_cluster_deletion_takes_the_cluster_lock_first_and_no_cycle_forms` and its mint pair;
+the join's claim already locked the cluster first). The reconnect's two deletes and the mint's update now lock
+the cluster's row first (`FOR KEY SHARE` in an uncorrelated sub-select, the trick of the join's claim). (3) An
+audit table that rejects the row (a trigger, a CHECK constraint, a NOT NULL column the insert does not fill)
+answers the one generic database failure and nothing is spent or stored
+(`an_audit_table_that_rejects_the_row_by_constraint_answers_the_uniform_failure`,
+`a_mint_audit_failure_by_constraint_gives_the_token_back_and_stores_no_secret`). The unified delete is tied to
+the claim (`a_join_that_lost_its_code_to_a_new_mint_deletes_no_unified_row_and_writes_no_row`) and eight
+parallel joins with one code make one server and one row. Owner notes: the reconnect redemption is NOT
+claim-gated, and it was not before this ticket (the check only compares; the legacy row was deleted by an
+unconditional `DELETE` afterwards), so parallel reconnects with one code can all succeed, each with its own
+bootstrap token and its own `AgentReconnect` row (the rows are the successes:
+`parallel_reconnects_with_one_code_write_one_row_per_success`); making the reconnect claim-gated like the join
+is a separate change. The agent's hello writes no row.
 
 ### Owner standing: the agent side refuses an owner who is out (VEZHA-163)
 

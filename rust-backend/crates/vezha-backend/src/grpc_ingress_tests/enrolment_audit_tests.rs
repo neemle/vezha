@@ -2,7 +2,7 @@
 //! successful JoinWithOtp, ReconnectWithOtp and MintCert each write ONE `audit_log` row
 //! (database tier, over the real Enrollment and AgentControl servers).
 //!
-//! * `AgentEnrolled` (JoinWithOtp), `AgentReconnected` (ReconnectWithOtp) and `AgentCertMinted`
+//! * `AgentEnroll` (JoinWithOtp), `AgentReconnect` (ReconnectWithOtp) and `AgentCertMint`
 //!   (MintCert): actor type `Agent`, the SERVER as the actor (`audit_log.actor_id` is NOT NULL),
 //!   the server's cluster, resource `Server` with the server's id, and a metadata of exactly
 //!   the two ids. The text of the row is checked for the OTP code, the bootstrap token and the
@@ -19,7 +19,7 @@
 use super::*;
 
 /// The three actions of this change (the web route's `JoinOtpGenerate` row is not one of them).
-const ENROLMENT_ACTIONS: &str = "('AgentEnrolled', 'AgentReconnected', 'AgentCertMinted')";
+const ENROLMENT_ACTIONS: &str = "('AgentEnroll', 'AgentReconnect', 'AgentCertMint')";
 
 /// One `audit_log` row of the three actions, as stored.
 #[derive(Debug)]
@@ -150,7 +150,7 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
     let before = probe(&world, main, owner).await;
     assert_eq!(before.join_otps, 1);
 
-    // --- JoinWithOtp: both rows gone, one `AgentEnrolled` row ------------------------------
+    // --- JoinWithOtp: both rows gone, one `AgentEnroll` row ------------------------------
     let join = client
         .join_with_otp(join_request(main, &otp))
         .await
@@ -162,16 +162,16 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
     assert_eq!(after_join.join_otps, 0, "the legacy row is spent");
     assert_eq!(after_join.unified_otps, 0, "the unified row is spent too");
     let rows = enrolment_rows(&world).await;
-    assert_eq!(actions(&rows), ["AgentEnrolled"], "{rows:?}");
+    assert_eq!(actions(&rows), ["AgentEnroll"], "{rows:?}");
     assert_row(
         &rows[0],
-        "AgentEnrolled",
+        "AgentEnroll",
         server,
         main,
         &[&otp, &token, &token_secret_part],
     );
 
-    // --- MintCert: one `AgentCertMinted` row, no secret in it ------------------------------
+    // --- MintCert: one `AgentCertMint` row, no secret in it ------------------------------
     let mint = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: token.clone(),
@@ -180,19 +180,15 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
         .expect("mint the certificate");
     let secret = mint.identity_secret_hex.clone();
     let rows = enrolment_rows(&world).await;
-    assert_eq!(
-        actions(&rows),
-        ["AgentEnrolled", "AgentCertMinted"],
-        "{rows:?}"
-    );
+    assert_eq!(actions(&rows), ["AgentEnroll", "AgentCertMint"], "{rows:?}");
     let leaks = [
         otp.as_str(),
         token.as_str(),
         token_secret_part.as_str(),
         secret.as_str(),
     ];
-    assert_row(&rows[0], "AgentEnrolled", server, main, &leaks);
-    assert_row(&rows[1], "AgentCertMinted", server, main, &leaks);
+    assert_row(&rows[0], "AgentEnroll", server, main, &leaks);
+    assert_row(&rows[1], "AgentCertMint", server, main, &leaks);
 
     // --- the agent's hello: admitted, and it writes no row of the three ---------------------
     let signed = sign_hello(
@@ -218,7 +214,7 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
         (0, 0, 0)
     );
 
-    // --- ReconnectWithOtp: both rows gone, one `AgentReconnected` row ------------------------
+    // --- ReconnectWithOtp: both rows gone, one `AgentReconnect` row ------------------------
     let reconnect_otp = world.http_reconnect_otp("c_main", server).await;
     assert_eq!(unified(&world, "server_reconnect", server).await, 1);
     let reconnect = client
@@ -231,12 +227,12 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
     let rows = enrolment_rows(&world).await;
     assert_eq!(
         actions(&rows),
-        ["AgentEnrolled", "AgentCertMinted", "AgentReconnected"],
+        ["AgentEnroll", "AgentCertMint", "AgentReconnect"],
         "{rows:?}"
     );
     assert_row(
         &rows[2],
-        "AgentReconnected",
+        "AgentReconnect",
         server,
         main,
         &[&reconnect_otp, &reconnect.bootstrap_token],
@@ -253,10 +249,10 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
     assert_eq!(
         actions(&rows),
         [
-            "AgentEnrolled",
-            "AgentCertMinted",
-            "AgentReconnected",
-            "AgentCertMinted"
+            "AgentEnroll",
+            "AgentCertMint",
+            "AgentReconnect",
+            "AgentCertMint"
         ],
         "{rows:?}"
     );
@@ -474,7 +470,7 @@ async fn a_refused_attempt_writes_no_audit_row_and_leaves_the_unified_row() {
     assert_eq!(refused.code(), tonic::Code::NotFound, "{refused:?}");
     assert_eq!(
         actions(&enrolment_rows(&world).await),
-        ["AgentEnrolled"],
+        ["AgentEnroll"],
         "the join's row only: no row for the refused mint"
     );
     assert_eq!(
@@ -524,7 +520,7 @@ async fn a_call_whose_audit_row_cannot_be_written_changes_nothing() {
         .await
         .expect("the unspent code joins");
     let server: Uuid = join.server_id.parse().unwrap();
-    assert_eq!(actions(&enrolment_rows(&world).await), ["AgentEnrolled"]);
+    assert_eq!(actions(&enrolment_rows(&world).await), ["AgentEnroll"]);
 
     // --- mint: the secret is not stored, the token comes back ---------------------------------
     plant_fault(&world, "audit_log", "INSERT", STATEMENT_ERROR).await;
@@ -544,7 +540,7 @@ async fn a_call_whose_audit_row_cannot_be_written_changes_nothing() {
         0,
         "the secret was not stored"
     );
-    assert_eq!(actions(&enrolment_rows(&world).await), ["AgentEnrolled"]);
+    assert_eq!(actions(&enrolment_rows(&world).await), ["AgentEnroll"]);
     remove_fault(&world, "audit_log").await;
     world.exec("DROP SEQUENCE IF EXISTS fault_fired").await;
     client
@@ -555,7 +551,7 @@ async fn a_call_whose_audit_row_cannot_be_written_changes_nothing() {
         .expect("the token that came back mints");
     assert_eq!(
         actions(&enrolment_rows(&world).await),
-        ["AgentEnrolled", "AgentCertMinted"]
+        ["AgentEnroll", "AgentCertMint"]
     );
 
     // --- reconnect ------------------------------------------------------------------------------
@@ -585,7 +581,7 @@ async fn a_call_whose_audit_row_cannot_be_written_changes_nothing() {
     assert_eq!(unified(&world, "server_reconnect", total).await, 0);
     assert_eq!(
         actions(&enrolment_rows(&world).await),
-        ["AgentEnrolled", "AgentCertMinted", "AgentReconnected"]
+        ["AgentEnroll", "AgentCertMint", "AgentReconnect"]
     );
 }
 
@@ -614,7 +610,473 @@ async fn a_mint_whose_secret_cannot_be_stored_writes_no_audit_row() {
     assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
     assert_eq!(
         actions(&enrolment_rows(&world).await),
-        ["AgentEnrolled"],
+        ["AgentEnroll"],
         "the join's row only: no row for the mint"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-167 QA
+// ---------------------------------------------------------------------------
+
+/// Every `audit_log` row of the whole table as text (all columns, so an address, a user agent or
+/// any other column would show), for the search of a secret.
+async fn whole_audit_log(world: &World) -> String {
+    world
+        .text("SELECT COALESCE(string_agg(a::text, E'\\n'), '') FROM audit_log a")
+        .await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_join_that_lost_its_code_to_a_new_mint_deletes_no_unified_row_and_writes_no_row() {
+    // The unified delete is conditioned on the CLAIM of the code, not on the cluster: a join
+    // that compared the old code and then found the stored code replaced (the web route minted a
+    // new one: both rows) claims nothing, so the NEW unified row stays and no audit row is
+    // written. (A data-modifying CTE runs whether or not it is referenced: this proves that the
+    // `claimed` subquery is what keeps it from running.)
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, owner).await;
+    let locker = connect_postgres(&url, "qa167-code-row-locker")
+        .await
+        .expect("a lock connection");
+    locker
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM cluster_join_otps WHERE cluster_id = '{main}' FOR KEY SHARE;"
+        ))
+        .await
+        .expect("lock the code's row");
+    let join = {
+        let client = client.clone();
+        tokio::spawn(async move { client.join_with_otp(join_request(main, "222222")).await })
+    };
+    wait_for_the_redeem_to_wait(&world).await;
+    locker
+        .batch_execute(&format!(
+            "UPDATE cluster_join_otps SET otp = '333333' WHERE cluster_id = '{main}'; \
+             UPDATE otps SET otp = '333333' WHERE otp_type = 'cluster_join' AND subject_id = '{main}'; \
+             COMMIT"
+        ))
+        .await
+        .expect("a new code is minted while the join waits");
+    let refused = within("the held join", LOADED_STEP, join)
+        .await
+        .expect("task")
+        .expect_err("the stored code is not the one that was compared");
+    assert_eq!(status_text(&refused), JOIN_REFUSAL);
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers, before.servers, "no server");
+    assert_eq!(
+        (after.join_otps, after.unified_otps),
+        (1, 1),
+        "both rows kept"
+    );
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM otps WHERE otp_type = 'cluster_join' \
+                 AND subject_id = '{main}' AND otp = '333333'"
+            ))
+            .await,
+        1,
+        "the new code's unified row is the one that stays"
+    );
+    assert!(enrolment_rows(&world).await.is_empty(), "no audit row");
+    // the new code works, once, and takes both rows with it
+    let joined = client
+        .join_with_otp(join_request(main, "333333"))
+        .await
+        .expect("the new code joins");
+    let server: Uuid = joined.server_id.parse().unwrap();
+    let end = probe(&world, main, owner).await;
+    assert_eq!((end.join_otps, end.unified_otps), (0, 0));
+    let rows = enrolment_rows(&world).await;
+    assert_eq!(actions(&rows), ["AgentEnroll"], "{rows:?}");
+    assert_row(&rows[0], "AgentEnroll", server, main, &["222222", "333333"]);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_joins_with_one_code_make_one_server_and_one_audit_row() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, owner).await;
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move { client.join_with_otp(join_request(main, "222222")).await })
+        })
+        .collect();
+    let mut won = Vec::new();
+    for call in calls {
+        match within("a parallel join", LOADED_STEP, call)
+            .await
+            .expect("task")
+        {
+            Ok(response) => won.push(response),
+            Err(status) => assert_eq!(status_text(&status), JOIN_REFUSAL),
+        }
+    }
+    assert_eq!(won.len(), 1, "exactly one join wins the code");
+    let server: Uuid = won[0].server_id.parse().unwrap();
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers - before.servers, 1, "one server");
+    assert_eq!((after.join_otps, after.unified_otps), (0, 0));
+    let rows = enrolment_rows(&world).await;
+    assert_eq!(actions(&rows), ["AgentEnroll"], "one audit row: {rows:?}");
+    assert_row(&rows[0], "AgentEnroll", server, main, &["222222"]);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_reconnects_with_one_code_write_one_row_per_success() {
+    // The reconnect redemption is not claim-gated (before VEZHA-167 too: the legacy row was
+    // deleted by an unconditional DELETE after a check that only compared), so several parallel
+    // reconnects with one code can ALL succeed, each with its own bootstrap token. What this
+    // pins: the audit rows are the successes (one each, never more, never fewer), both code rows
+    // are gone, and no row appears for a refusal.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "135790", FUTURE).await;
+    let calls: Vec<_> = (0..6)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .reconnect_with_otp(reconnect_request(total, "135790"))
+                    .await
+            })
+        })
+        .collect();
+    let mut tokens = Vec::new();
+    for call in calls {
+        match within("a parallel reconnect", LOADED_STEP, call)
+            .await
+            .expect("task")
+        {
+            Ok(response) => tokens.push(response.bootstrap_token),
+            Err(status) => assert_eq!(status_text(&status), RECONNECT_REFUSAL),
+        }
+    }
+    assert!(!tokens.is_empty(), "at least one reconnect succeeds");
+    let rows = enrolment_rows(&world).await;
+    assert_eq!(rows.len(), tokens.len(), "one row per success: {rows:?}");
+    for row in &rows {
+        assert_row(row, "AgentReconnect", total, main, &["135790"]);
+    }
+    let end = probe(&world, main, owner).await;
+    assert_eq!(
+        (
+            end.reconnect_otps,
+            unified(&world, "server_reconnect", total).await
+        ),
+        (0, 0)
+    );
+    let log = whole_audit_log(&world).await;
+    for token in &tokens {
+        assert!(!log.contains(token.as_str()), "a token is in audit_log");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_audit_table_that_rejects_the_row_by_constraint_answers_the_uniform_failure() {
+    // Not only a planted trigger: a CHECK constraint and a NOT NULL column that the insert does
+    // not fill (what a later schema change could do) fail the redemption with the ONE database
+    // failure text of every other failing statement: nothing in the answer names the audit log,
+    // the constraint or the column, so it is no new oracle; and nothing is spent or stored.
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    let total = world.id("s_total");
+    for (add, drop) in [
+        (
+            "ALTER TABLE audit_log ADD CONSTRAINT qa167_never CHECK (actor_type <> 'Agent') NOT VALID",
+            "ALTER TABLE audit_log DROP CONSTRAINT qa167_never",
+        ),
+        (
+            "ALTER TABLE audit_log ADD COLUMN qa167_required TEXT NOT NULL DEFAULT 'x'; \
+             ALTER TABLE audit_log ALTER COLUMN qa167_required DROP DEFAULT",
+            "ALTER TABLE audit_log DROP COLUMN qa167_required",
+        ),
+    ] {
+        world.seed_join_otp("c_main", "222222", FUTURE).await;
+        world.seed_reconnect_otp("s_total", "999999", FUTURE).await;
+        let before = probe(&world, main, owner).await;
+        world.exec(add).await;
+        let join = client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .expect_err("the row is rejected");
+        assert_eq!(status_text(&join), DB_FAILURE, "{add}");
+        let reconnect = client
+            .reconnect_with_otp(reconnect_request(total, "999999"))
+            .await
+            .expect_err("the row is rejected");
+        assert_eq!(status_text(&reconnect), DB_FAILURE, "{add}");
+        for text in [status_text(&join), status_text(&reconnect)] {
+            let text = text.to_lowercase();
+            assert!(
+                !["audit", "constraint", "violat", "qa167", "null"]
+                    .iter()
+                    .any(|word| text.contains(word)),
+                "{text}"
+            );
+        }
+        let after = probe(&world, main, owner).await;
+        assert_eq!(after.servers, before.servers, "no server");
+        assert_eq!(
+            (
+                after.join_otps,
+                unified(&world, "cluster_join", main).await,
+                after.reconnect_otps
+            ),
+            (1, 1, 1),
+            "no code is spent"
+        );
+        assert_eq!(
+            unified(&world, "server_reconnect", total).await,
+            1,
+            "the unified reconnect row stays"
+        );
+        world.exec(drop).await;
+        assert!(enrolment_rows(&world).await.is_empty());
+        // the same codes work once the table accepts the rows again
+        client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .expect("the unspent join code works");
+        client
+            .reconnect_with_otp(reconnect_request(total, "999999"))
+            .await
+            .expect("the unspent reconnect code works");
+        assert_eq!(enrolment_rows(&world).await.len(), 2);
+        world
+            .exec("DELETE FROM audit_log WHERE action IN ('AgentEnroll', 'AgentReconnect')")
+            .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mint_audit_failure_by_constraint_gives_the_token_back_and_stores_no_secret() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    world.seed_join_otp("c_main", "246810", FUTURE).await;
+    let join = client
+        .join_with_otp(join_request(world.id("c_main"), "246810"))
+        .await
+        .expect("a join, for its token");
+    let server: Uuid = join.server_id.parse().unwrap();
+    world
+        .exec("ALTER TABLE audit_log ADD CONSTRAINT qa167_never CHECK (actor_type <> 'Agent') NOT VALID")
+        .await;
+    let status = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: join.bootstrap_token.clone(),
+        })
+        .await
+        .expect_err("the row is rejected");
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(status.message(), "[0x000C0012] persist identity secret");
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM servers WHERE id = '{server}' AND identity_secret IS NOT NULL"
+            ))
+            .await,
+        0,
+        "no secret stored"
+    );
+    world
+        .exec("ALTER TABLE audit_log DROP CONSTRAINT qa167_never")
+        .await;
+    // the token came back (VEZHA-252): the same token mints once the table accepts the row
+    let minted = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: join.bootstrap_token.clone(),
+        })
+        .await
+        .expect("the returned token mints");
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM servers WHERE id = '{server}' AND identity_secret IS NOT NULL"
+            ))
+            .await,
+        1
+    );
+    let rows = enrolment_rows(&world).await;
+    assert_eq!(actions(&rows), ["AgentEnroll", "AgentCertMint"], "{rows:?}");
+    assert!(
+        !whole_audit_log(&world)
+            .await
+            .contains(&minted.identity_secret_hex)
+    );
+}
+
+/// One statement of the backend whose text starts with `prefix` waits for a lock (the pair of
+/// `wait_for_the_redeem_to_wait`, for the reconnect and the mint statements).
+async fn wait_for_a_statement_to_wait(world: &World, prefix: &str) {
+    until_progress(
+        "the statement to wait for a lock",
+        NO_PROGRESS,
+        PROGRESS_CAP,
+        || async move {
+            let waiting = world
+                .count(&format!(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event_type = 'Lock' AND query LIKE '{prefix}%'"
+                ))
+                .await;
+            if waiting == 1 {
+                Observed::Done(())
+            } else {
+                Observed::Pending(format!("{waiting} statement(s) waiting for a lock"))
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reconnect_that_meets_a_cluster_deletion_takes_the_cluster_lock_first_and_no_cycle_forms()
+{
+    // The audit row of the reconnect has a foreign key to the cluster, so the statement needs the
+    // cluster's row; a deletion of the cluster holds it (FOR UPDATE) and then cascades to the
+    // server and its reconnect code. If the statement took the code's row first and the cluster's
+    // second, the two would wait for each other and Postgres would end the cycle after 1 s by
+    // aborting one of them (the join's redeem had this, VEZHA-166 TL). The statement locks the
+    // cluster FIRST, like the deletion does.
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "999999", FUTURE).await;
+    let deleter = connect_postgres(&url, "qa167-cluster-deleter")
+        .await
+        .expect("connection");
+    deleter
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM clusters WHERE id = '{main}' FOR UPDATE;"
+        ))
+        .await
+        .expect("the deletion holds the cluster row");
+    let reconnect = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .reconnect_with_otp(reconnect_request(total, "999999"))
+                .await
+        })
+    };
+    wait_for_a_statement_to_wait(&world, "WITH consumed AS").await;
+    let started = std::time::Instant::now();
+    within(
+        "the cascade of the deletion",
+        STEP,
+        deleter.batch_execute(&format!(
+            "DELETE FROM server_reconnect_otps WHERE server_id = '{total}'"
+        )),
+    )
+    .await
+    .expect("the cascade is not a deadlock victim");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "the cascade did not wait for a lock cycle to be broken ({:?})",
+        started.elapsed()
+    );
+    deleter
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("end of the deletion");
+    within("the reconnect", LOADED_STEP, reconnect)
+        .await
+        .expect("task")
+        .expect("the reconnect succeeds once the deletion ended");
+    assert_eq!(enrolment_rows(&world).await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mint_that_meets_a_cluster_deletion_takes_the_cluster_lock_first_and_no_cycle_forms() {
+    // The same for the store of the identity secret: its audit row needs the cluster's row, the
+    // deletion's cascade needs the server's row.
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "246810", FUTURE).await;
+    let join = client
+        .join_with_otp(join_request(main, "246810"))
+        .await
+        .expect("a join, for its token");
+    let server: Uuid = join.server_id.parse().unwrap();
+    let deleter = connect_postgres(&url, "qa167-cluster-deleter")
+        .await
+        .expect("connection");
+    deleter
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM clusters WHERE id = '{main}' FOR UPDATE;"
+        ))
+        .await
+        .expect("the deletion holds the cluster row");
+    let mint = {
+        let client = client.clone();
+        let token = join.bootstrap_token.clone();
+        tokio::spawn(async move {
+            client
+                .mint_cert(grpc::MintCertRequest {
+                    bootstrap_token: token,
+                })
+                .await
+        })
+    };
+    wait_for_a_statement_to_wait(&world, "WITH upd AS").await;
+    let started = std::time::Instant::now();
+    within(
+        "the cascade of the deletion",
+        STEP,
+        deleter.batch_execute(&format!("DELETE FROM servers WHERE id = '{server}'")),
+    )
+    .await
+    .expect("the cascade is not a deadlock victim");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "the cascade did not wait for a lock cycle to be broken ({:?})",
+        started.elapsed()
+    );
+    deleter
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("end of the deletion");
+    within("the mint", LOADED_STEP, mint)
+        .await
+        .expect("task")
+        .expect("the mint succeeds once the deletion ended");
+    assert_eq!(
+        actions(&enrolment_rows(&world).await),
+        ["AgentEnroll", "AgentCertMint"]
     );
 }
