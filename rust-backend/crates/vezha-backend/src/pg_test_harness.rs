@@ -161,7 +161,14 @@ pub(crate) fn loopback_problem(admin_url: &str, allow_remote: bool) -> Option<St
     }
     // Both readers must agree: the textbook reading (authority, userinfo cut at the last `@`) AND
     // the client's own reading (`client_reaches_loopback_only`); the stricter one wins.
-    let loopback = client_reaches_loopback_only(admin_url)
+    // And the string must start with one of the two URL prefixes: `connect_postgres` hands exactly
+    // those to the client unchanged, and reads any other string as a `;`-separated .NET-style
+    // connection string (`normalize_pg_connection_string`), a THIRD reading in which a later
+    // `host=` wins: `host=localhost application_name=x;host=evil.example;dbname=a;user=b;x=://localhost/`
+    // looks loopback to both readers above and connects to evil.example (VEZHA-101 TL).
+    let url_prefix = admin_url.starts_with("postgres://") || admin_url.starts_with("postgresql://");
+    let loopback = url_prefix
+        && client_reaches_loopback_only(admin_url)
         && !url_query_overrides_host(admin_url)
         && url_host(admin_url).is_some_and(|host| {
             host == "localhost"
@@ -191,11 +198,17 @@ pub(crate) fn admin_url_from_env() -> Result<String> {
              (start one with scripts/test-db.ps1 or scripts/test-db.sh start; see rust-backend/TESTING.md)"
         )
     })?;
-    let allow_remote = std::env::var(ALLOW_REMOTE_ENV).is_ok_and(|v| v == "1");
-    if let Some(problem) = loopback_problem(&url, allow_remote) {
-        bail!("{problem}");
-    }
+    refuse_non_loopback(&url)?;
     Ok(url)
+}
+
+/// The loopback guard with the override read from the environment (only the exact value `1`).
+fn refuse_non_loopback(admin_url: &str) -> Result<()> {
+    let allow_remote = std::env::var(ALLOW_REMOTE_ENV).is_ok_and(|v| v == "1");
+    match loopback_problem(admin_url, allow_remote) {
+        Some(problem) => bail!("{problem}"),
+        None => Ok(()),
+    }
 }
 
 /// Same server and credentials as `admin_url`, different database: swaps the
@@ -576,6 +589,9 @@ impl TestDb {
         template: &str,
         schema_sql: &str,
     ) -> Result<TestDb> {
+        // This creator takes the URL as an argument, so the guard cannot rely on `admin_url_from_env`
+        // (VEZHA-101 TL): the same check, before anything is connected to or created.
+        refuse_non_loopback(admin_url)?;
         Self::create_from_template_checked(
             admin_url,
             template,
@@ -1041,6 +1057,12 @@ mod tests {
             "postgres://localhost/postgres?%68ostaddr=10.0.0.9",
             "postgres://localhost/postgres?hostaddr=10.0.0.9",
             "postgres://127.0.0.1:5432/postgres?host=localhost,evil.example",
+            // not a URL: `connect_postgres` reads such a string as a `;`-separated .NET-style
+            // connection string, where the later `host=` wins (VEZHA-101 TL)
+            "host=localhost application_name=x;host=evil.example;dbname=a;user=b;x=://localhost/",
+            " postgres://localhost/postgres",
+            "POSTGRES://localhost/postgres",
+            "Host=localhost;Database=a;Username=b;x=://localhost/",
         ] {
             let problem = loopback_problem(bad, false).unwrap_or_else(|| panic!("allowed: {bad}"));
             assert!(!problem.contains("evil") && !problem.contains("10.0.0.9"));
@@ -1104,6 +1126,21 @@ mod tests {
                 Ok(_) => println!("GUARD_ALLOWED"),
                 Err(err) => {
                     let text = format!("{err:#}");
+                    assert!(text.contains(ALLOW_REMOTE_ENV), "{text}");
+                    assert!(!text.contains("hunter2") && !text.contains("evil.example"));
+                    // the creator that takes the URL as an argument is guarded too (VEZHA-101 TL):
+                    // it refuses at once, before it connects to anything
+                    let url = "postgres://postgres:hunter2@evil.example:5432/postgres";
+                    let created = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(TestDb::create_from_template(
+                            url,
+                            "vezha_tpl_guard",
+                            "SELECT 1",
+                        ));
+                    let text = format!("{:#}", created.err().expect("the creator must refuse"));
                     assert!(text.contains(ALLOW_REMOTE_ENV), "{text}");
                     assert!(!text.contains("hunter2") && !text.contains("evil.example"));
                     println!("GUARD_REFUSED");

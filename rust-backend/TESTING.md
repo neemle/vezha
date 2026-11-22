@@ -109,9 +109,13 @@ the last `@`) AND the way the Postgres client (`tokio_postgres::Config`) really 
 which cuts the userinfo at the FIRST `@` of the whole string, accepts a comma-separated
 host list and percent-decodes parameter names; so `127.0.0.1#@evil.com`,
 `localhost/db?x=a@evil.com`, `localhost:5432,evil.com:5432` and `?%68ost=evil.com` are
-refused (a password containing a raw `@` must be percent-encoded as `%40`). The guard
-sits in `admin_url_from_env`, which every database creator calls first; a new creator
-that takes an admin URL from somewhere else must call `loopback_problem` itself. A
+refused (a password containing a raw `@` must be percent-encoded as `%40`). The string
+must also start with `postgres://` or `postgresql://` (lower case): the connect path
+reads any other string as a `;`-separated .NET-style connection string, a third reading
+in which a later `host=` wins, so the guard refuses everything else. The guard
+sits in `admin_url_from_env`, which `TestDb::create` and `create_empty` call first, and
+in `TestDb::create_from_template`, which takes the URL as an argument; a new creator
+that takes an admin URL from somewhere else must call `refuse_non_loopback` itself. A
 disposable server that is legitimately NOT on loopback (a container name or bridge IP on
 a Docker network, a CI service host) needs the explicit override
 `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` next to `VEZHA_TEST_DATABASE_URL`; any other value
