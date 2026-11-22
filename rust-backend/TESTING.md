@@ -5409,10 +5409,36 @@ next clear message); an empty breach list opens nothing; a server name with a ne
 as plain text in the notice and a NaN average is published as `null` without a panic. Owner notes from QA: (4) a group
 that keeps breaching after its window opens a new incident every window while the older ones stay open, until a rule
 is clear (one message then closes them all that are past their window); the same repeat as for a rule incident. (5)
-Pre-existing and pinned by VEZHA-110 QA (`qa110::pinned_one_incident_with_unreadable_metadata_...`): metadata that is not
-JSON (an incident made through the API can carry any text) makes the resolve query fail on the bare `::JSONB` cast, so
-nothing of that server auto-resolves, group incidents included; `incident_visibility` already guards the same cast with
-`pg_input_is_valid`. Not fixed here (outside this ticket, a pin of another ticket records it).
+Pre-existing (a defect of VEZHA-110, pinned by its QA as `qa110::pinned_one_incident_with_unreadable_metadata_...`):
+metadata that is not JSON (an incident made through the API can carry any text) made the resolve query fail on the bare
+`::JSONB` cast, so nothing of that server auto-resolved, group incidents included. FIXED by the TL of this ticket, see
+the next paragraph.
+
+**TL (VEZHA-111): the unreadable-metadata defect, fixed in scope.** It directly defeated the goal of this ticket (a
+group incident closing by its own cooldown: one incident with text that is not JSON stopped the auto-resolve of the whole
+server). The resolve query now reads the metadata once through a lateral `CASE WHEN pg_input_is_valid(i.metadata_json,
+'jsonb') THEN i.metadata_json::JSONB END` (the guard `incident_visibility` already uses; PostgreSQL 16 or later, the
+production and test databases are 18), and both joins (`alert_rules` on `rule_id`, `alert_rule_groups` on `group_id`)
+read that value. A row that is not JSON joins nothing: it is an ORPHAN (`ORPHAN_GRACE_SECS`, 300 s, whatever any verdict
+says), the same rule as for metadata that is JSON but holds no rule or group; the other incidents of the server are
+resolved as if it were not there. Valid traffic is unchanged (the same join, the same columns). Pin flipped deliberately:
+
+| Pin | Before | After | Why |
+| --- | --- | --- | --- |
+| `qa110::pinned_one_incident_with_unreadable_metadata_stops_the_auto_resolve_of_its_server`, now `qa110::one_incident_with_unreadable_metadata_no_longer_stops_the_auto_resolve_of_its_server` | the query failed on the unreadable row: 0 incidents closed, the readable stale one stayed open too | 2 closed: the readable one by its rule, the unreadable one as an orphan (an hour old) | the defect, fixed; the bad row follows the orphan rule |
+
+Tests (`alert_eval::tests::tl111`): 2 database (six kinds of non-JSON text, a group incident past its 600 s window, a rule
+incident and the bad rows: all close together; and the bad row 20 s inside / past the orphan grace stays / closes while
+a group still breaching stays open and a group incident is not given the bad row's 300 s) and 1 plain (the source of the
+resolve query keeps the guard and has no bare `i.metadata_json::JSONB ->>`). Planted: the bare cast restored in a separate
+source copy and target directory is caught by the database tests and the flipped pin. Not covered: JSON nested so deep that
+PostgreSQL's own stack limit, not the syntax, rejects it (a hard error that `pg_input_is_valid` does not soften); the API
+bounds the size of the text.
+One more edge, left as it is (an owner note): the membership read of a group incident
+(`group_condition_is_clear`, `alert_rules WHERE group_id AND id = ANY(rule_ids)`) is not scoped to the incident's
+cluster, so an incident made through the API with the id of a group of ANOTHER cluster and real rule ids of it would
+never be found clear and stays open until closed by hand (it can only keep ITS OWN incident open: the verdicts of this
+server never hold a foreign rule, so it cannot close anything wrongly). Scoping the read is a one-clause change.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
