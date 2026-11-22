@@ -3239,15 +3239,95 @@ impl GrpcRuntimeState {
         }
     }
 
-    async fn consume_bootstrap_token(&self, token: &str) -> Option<Uuid> {
+    /// TAKES the token: it is removed from the store under the write lock, so of any number of
+    /// calls that present it at once exactly one gets the session (VEZHA-252: that call, and only
+    /// it, may [`restore_bootstrap_token`] it when the database
+    /// work it guards fails). An unknown or expired token is `None` and stays gone; it was never
+    /// valid, so nothing can restore it.
+    async fn consume_bootstrap_token(&self, token: &str) -> Option<BootstrapSession> {
         let mut tokens = self.bootstrap_tokens.write().await;
         let session = tokens.remove(token)?;
         if session.expires_at <= datetime::now() {
             return None;
         }
 
-        Some(session.server_id)
+        Some(session)
     }
+}
+
+type BootstrapTokens = Arc<RwLock<HashMap<String, BootstrapSession>>>;
+
+/// Puts back a token that [`GrpcRuntimeState::consume_bootstrap_token`] took and whose use failed
+/// on the database (VEZHA-252: an outage must not cost the agent its token). Compare-and-restore
+/// under the write lock: only when the key is vacant (the taker is the only one that can hold this
+/// token, so a present entry is never overwritten) and the session has not expired meanwhile; the
+/// session comes back unchanged, so the token's lifetime is not extended. On the store itself so
+/// that the drop guard of a `MintCert` ([`TakenToken`]) can run it too.
+async fn restore_bootstrap_token(tokens: &BootstrapTokens, token: &str, session: BootstrapSession) {
+    if session.expires_at <= datetime::now() {
+        return;
+    }
+    if let std::collections::hash_map::Entry::Vacant(slot) =
+        tokens.write().await.entry(token.to_string())
+    {
+        slot.insert(session);
+    }
+}
+
+/// The bootstrap token a `MintCert` took (VEZHA-252). While `on_drop` is set, a call that is
+/// DROPPED (its caller went away, the connection was lost) puts the token back: it has not
+/// reached the statement that stores the identity secret, so nothing was handed out and nothing
+/// stored. The call clears it before that statement (`secret_may_be_stored`): from then on a drop
+/// leaves the token spent, because whether the secret was stored is not known. The put-back is
+/// the same compare-and-restore as for a failed call (vacant slot, original expiry), on a task
+/// (a drop cannot wait for the lock).
+struct TakenToken {
+    tokens: BootstrapTokens,
+    token: String,
+    session: Option<BootstrapSession>,
+    on_drop: bool,
+}
+
+impl TakenToken {
+    fn secret_may_be_stored(&mut self) {
+        self.on_drop = false;
+    }
+
+    /// The token stays spent (a mint, or an answer that says it cannot be used).
+    fn spent(&mut self) {
+        self.session = None;
+    }
+
+    /// The call failed on the database: the token goes back now, and only once.
+    async fn give_back(&mut self) {
+        if let Some(session) = self.session.clone() {
+            restore_bootstrap_token(&self.tokens, &self.token, session).await;
+            self.session = None;
+        }
+    }
+}
+
+impl Drop for TakenToken {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take().filter(|_| self.on_drop) else {
+            return;
+        };
+        let (tokens, token) = (self.tokens.clone(), std::mem::take(&mut self.token));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { restore_bootstrap_token(&tokens, &token, session).await });
+        }
+    }
+}
+
+/// What becomes of the bootstrap token of a `MintCert` that failed after it took the token
+/// (VEZHA-252).
+enum TokenFate {
+    /// The failure is the database's (or the CA's seeding in it): the token goes back, the
+    /// agent retries with it.
+    Restored,
+    /// The answer says the token cannot be used (its owner is out, its server is gone) or the
+    /// certificate could not be signed: the token stays spent, as it always did.
+    Spent,
 }
 
 /// The largest message the `AgentControl` service DECODES from an agent, in bytes of one gRPC
@@ -3618,91 +3698,139 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         request: Request<grpc::MintCertRequest>,
     ) -> Result<Response<grpc::MintCertResponse>, Status> {
         let payload = request.into_inner();
-        let Some(server_id) = self
-            .state
-            .consume_bootstrap_token(payload.bootstrap_token.as_str())
-            .await
-        else {
+        let token = payload.bootstrap_token.as_str();
+        // The token is TAKEN here (single use under concurrency: one taker, whatever the number
+        // of parallel calls) and goes back only when the database work below fails
+        // (VEZHA-252): an outage used to cost the agent its token, and the retry answered
+        // `[0x000C0004]`. A successful mint, and every answer that says the token cannot be
+        // used, leaves it spent. A call that is dropped before it answers (its caller went) gives
+        // it back only while no identity secret could have been stored (`TakenToken`).
+        let Some(session) = self.state.consume_bootstrap_token(token).await else {
             return Err(Status::unauthenticated(
                 "[0x000C0004] Invalid bootstrap token",
             ));
         };
-
-        // Confirm the server still exists (the bootstrap window may
-        // outlive an admin-side delete). Holding the DB guard across
-        // the CA path is fine — `ensure_ca_credentials` uses its own
-        // connection.
-        // (each database step of this call is bounded, `within_db_bound`: VEZHA-251 QA)
-        self.state
-            .within_db_bound(async {
-                let db = self.state.db().await?;
-                // the owner gate (VEZHA-163): a token issued while the owner was in good standing
-                // (it lives 30 minutes) mints nothing once the owner is out. The caller is told
-                // what it is told for any token that cannot be used (the token is spent either
-                // way), never the owner's state; a failing lookup fails closed.
-                if !server_owner_may_run_agents(&db, server_id).await? {
-                    return Err(Status::unauthenticated(
-                        "[0x000C0004] Invalid bootstrap token",
-                    ));
-                }
-                ensure_server_exists(&db, server_id).await
-            })
-            .await?;
-
-        // TASK-039-A — sign with the internal CA stored in DB,
-        // replacing the previous DEV constants. `ca()` is cached
-        // process-wide; first call seeds the row.
-        let ca = self.state.within_db_bound(self.state.ca()).await?;
-        let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
-            error!(%server_id, ?e, "agent cert mint failed");
-            Status::internal("[0x000C0011] cert minting failed")
-        })?;
-
-        // TASK-039-A residual — generate and persist a fresh 32-byte
-        // HMAC secret. Returned to the agent in the response so it
-        // can sign every Hello with it. Rotated on every mint_cert.
-        let identity_secret: [u8; 32] = {
-            use rand::RngCore;
-            let mut buf = [0u8; 32];
-            rand::rng().fill_bytes(&mut buf);
-            buf
+        let server_id = session.server_id;
+        let mut taken = TakenToken {
+            tokens: self.state.bootstrap_tokens.clone(),
+            token: token.to_string(),
+            session: Some(session),
+            on_drop: true,
         };
-        self.state
-            .within_db_bound(async {
-                let db = self.state.db().await?;
-                db.execute(
-                    "UPDATE servers SET identity_secret = $2 WHERE id = $1",
-                    &[&server_id, &(&identity_secret[..])],
-                )
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    error!(%server_id, ?err, "persist identity secret");
-                    Status::internal("[0x000C0012] persist identity secret")
+
+        let minted = async {
+            // Confirm the server still exists (the bootstrap window may
+            // outlive an admin-side delete). Holding the DB guard across
+            // the CA path is fine — `ensure_ca_credentials` uses its own
+            // connection.
+            // (each database step of this call is bounded, `within_db_bound`: VEZHA-251 QA)
+            let refusal = self
+                .state
+                .within_db_bound(async {
+                    let db = self.state.db().await?;
+                    // the owner gate (VEZHA-163): a token issued while the owner was in good
+                    // standing (it lives 30 minutes) mints nothing once the owner is out. The
+                    // caller is told what it is told for any token that cannot be used (the
+                    // token is spent either way), never the owner's state; a failing lookup
+                    // fails closed (and gives the token back: VEZHA-252).
+                    if !server_owner_may_run_agents(&db, server_id).await? {
+                        return Ok(Some(Status::unauthenticated(
+                            "[0x000C0004] Invalid bootstrap token",
+                        )));
+                    }
+                    match ensure_server_exists(&db, server_id).await {
+                        Ok(()) => Ok(None),
+                        // the server is gone: the token cannot be used (a failing lookup is
+                        // `Internal`, never `NotFound`)
+                        Err(gone) if gone.code() == Code::NotFound => Ok(Some(gone)),
+                        Err(err) => Err(err),
+                    }
                 })
-            })
-            .await?;
-        let identity_secret_hex = identity_secret
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+                .await
+                .map_err(|err| (err, TokenFate::Restored))?;
+            if let Some(refusal) = refusal {
+                return Err((refusal, TokenFate::Spent));
+            }
 
-        let response = grpc::MintCertResponse {
-            client_cert_pem: minted.cert_pem.into_bytes(),
-            client_key_pem: minted.key_pem.into_bytes(),
-            ca_chain_pem: ca.cert_pem.clone().into_bytes(),
-            not_before: Some(prost_types::Timestamp {
-                seconds: minted.not_before.unix_timestamp(),
-                nanos: minted.not_before.nanosecond() as i32,
-            }),
-            not_after: Some(prost_types::Timestamp {
-                seconds: minted.not_after.unix_timestamp(),
-                nanos: minted.not_after.nanosecond() as i32,
-            }),
-            serial: minted.serial_hex,
-            identity_secret_hex,
-        };
-        Ok(Response::new(response))
+            // TASK-039-A — sign with the internal CA stored in DB,
+            // replacing the previous DEV constants. `ca()` is cached
+            // process-wide; first call seeds the row.
+            let ca = self
+                .state
+                .within_db_bound(self.state.ca())
+                .await
+                .map_err(|err| (err, TokenFate::Restored))?;
+            let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
+                error!(%server_id, ?e, "agent cert mint failed");
+                (
+                    Status::internal("[0x000C0011] cert minting failed"),
+                    TokenFate::Spent,
+                )
+            })?;
+
+            // TASK-039-A residual — generate and persist a fresh 32-byte
+            // HMAC secret. Returned to the agent in the response so it
+            // can sign every Hello with it. Rotated on every mint_cert.
+            let identity_secret: [u8; 32] = {
+                use rand::RngCore;
+                let mut buf = [0u8; 32];
+                rand::rng().fill_bytes(&mut buf);
+                buf
+            };
+            taken.secret_may_be_stored();
+            self.state
+                .within_db_bound(async {
+                    let db = self.state.db().await?;
+                    db.execute(
+                        "UPDATE servers SET identity_secret = $2 WHERE id = $1",
+                        &[&server_id, &(&identity_secret[..])],
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| {
+                        error!(%server_id, ?err, "persist identity secret");
+                        Status::internal("[0x000C0012] persist identity secret")
+                    })
+                })
+                .await
+                .map_err(|err| (err, TokenFate::Restored))?;
+            let identity_secret_hex = identity_secret
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+
+            Ok::<_, (Status, TokenFate)>(grpc::MintCertResponse {
+                client_cert_pem: minted.cert_pem.into_bytes(),
+                client_key_pem: minted.key_pem.into_bytes(),
+                ca_chain_pem: ca.cert_pem.clone().into_bytes(),
+                not_before: Some(prost_types::Timestamp {
+                    seconds: minted.not_before.unix_timestamp(),
+                    nanos: minted.not_before.nanosecond() as i32,
+                }),
+                not_after: Some(prost_types::Timestamp {
+                    seconds: minted.not_after.unix_timestamp(),
+                    nanos: minted.not_after.nanosecond() as i32,
+                }),
+                serial: minted.serial_hex,
+                identity_secret_hex,
+            })
+        }
+        .await;
+
+        match minted {
+            Ok(response) => {
+                taken.spent();
+                Ok(Response::new(response))
+            }
+            Err((status, TokenFate::Spent)) => {
+                taken.spent();
+                Err(status)
+            }
+            Err((status, TokenFate::Restored)) => {
+                taken.give_back().await;
+                Err(status)
+            }
+        }
     }
 }
 
@@ -6264,3 +6392,6 @@ mod policy_loop_bound_tests;
 
 #[cfg(test)]
 mod message_limits_tests;
+
+#[cfg(test)]
+mod mint_token_tests;
