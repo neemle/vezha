@@ -1603,9 +1603,10 @@ an agent that is really connected to the hub.
   (VEZHA-219, `current_authority`: no extra query, and a token that gave no verdict, `Unknown` or
   `NoClaim`, never lowered that flag, so it cannot lower this path either). The fake agent's
   sample now carries three processes (`fake_agent::sample_process_entries`: nginx, a backup job with
-  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so every live-telemetry
-  snapshot shows `processEntries`: `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
-  are the five roles side by side. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
+  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so the live-telemetry
+  snapshots of a stream that asks for the processes show `processEntries` (since VEZHA-152 only
+  such a stream does, see the next entry): `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
+  are the five roles side by side, on `?includeProcesses=true`. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
   builder, the shared sample, every section combination, the DTO keys, the level),
   `live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only` (real tables),
   `live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone`,
@@ -1636,6 +1637,37 @@ an agent that is really connected to the hub.
   Tests: `a_favourite_pattern_with_arguments_is_shown_below_admin_as_its_executable` (plain table),
   `a_favourite_stored_with_a_command_line_is_shown_whole_to_admins_and_as_its_executable_to_the_rest`
   (the route against the real tables, five callers).
+- **Process sections of the live-telemetry stream follow `includeProcesses` (VEZHA-152).**
+  `GET .../servers/{id}/live-telemetry` always put `processGroups` and `processEntries` in every
+  event, with the process data of the sample, whatever `includeProcesses` said (the flag only
+  registered the viewer so the agent's process collector was switched on; the VEZHA-48 snapshots
+  showed the keys, and since VEZHA-215 the fake agent's three processes showed the data too).
+  `build_telemetry_dto` now gates both on the flag (`TelemetrySections.processes`) exactly as it
+  gates services and containers. *Shape decision: the keys are ABSENT, not empty arrays,* when the
+  stream did not ask: the DTO fields are `Option` with `skip_serializing_if` like every other
+  optional section, so the whole family behaves one way, and an empty array would still tell a
+  client "the server has no processes" when it was never asked. The only consumer, the Processes
+  page (`process-list.component.ts`), opens `?includeProcesses=true` and already guards
+  `if (data.processEntries)`; the live view, the containers page and the historical view read other
+  fields, so no frontend change was needed. When the stream DID ask, the two keys are always there
+  (an empty array for a sample without processes: the key answers the flag, not the data) and the
+  event is byte for byte what it was (same names, order, values; the VEZHA-215 redaction is
+  unchanged). The flags are fixed when the stream opens (the SSE route has no subscribe message),
+  so a stream cannot be toggled; two streams of one server each follow their own flag. Nothing else
+  in the event changed (the freshness rules and the per-node counters are other code). Snapshots
+  re-recorded because they pinned the defect (the body lost the two keys, the request is as
+  before): `live_telemetry_viewer_first_two_events`,
+  `live_telemetry_default_flags_omit_services_and_containers`,
+  `live_telemetry_authenticated_by_the_auth_cookie`, `live_telemetry_ignores_the_cluster_of_the_path`;
+  the five `live_telemetry_command_lines_as_*` cases now ask `?includeProcesses=true` (the body is
+  the one recorded before, the request line changed), so they still pin the redaction. Tests:
+  `telemetry_redaction_tests.rs` (plain: no key and no datum for any combination of the other flags
+  and either level, the rest of the event unchanged and in the same order; the byte-exact event of
+  a stream that asked; empty arrays for an empty sample),
+  `live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role`
+  and `live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag` (real
+  tables, a sample with a process group and three entries). A change that puts the sections back
+  into every event fails all of them.
 - **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
   (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
   logs route are checked AFTER the role and membership check of each route and before anything goes
