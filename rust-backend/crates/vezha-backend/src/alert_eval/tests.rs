@@ -1047,7 +1047,14 @@ async fn feed_window(
 
 /// (what, stored session, stored seq, session, seq, continues): a named type, so the table below
 /// does not add a `clippy::type_complexity` finding to the baseline (VEZHA-115 QA).
-type WindowCase = (&'static str, &'static str, Option<u64>, &'static str, u64, bool);
+type WindowCase = (
+    &'static str,
+    &'static str,
+    Option<u64>,
+    &'static str,
+    u64,
+    bool,
+);
 
 #[test]
 fn window_continues_only_for_the_direct_successor_of_the_stored_sample_in_the_same_session() {
