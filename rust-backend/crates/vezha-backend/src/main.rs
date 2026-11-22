@@ -6391,6 +6391,17 @@ async fn update_cluster(
     Ok(Json(cluster_to_response(cluster)))
 }
 
+/// The one statement of `delete_cluster` (VEZHA-68). `otps` is polymorphic (`otp_type`,
+/// `subject_id`: no foreign key can point at two tables), so the cluster's `cluster_join` code
+/// is removed explicitly, in the same statement as the cluster's row: an error in either step
+/// undoes the other. Everything else of the cluster goes by foreign-key cascade, as before. No
+/// `BEGIN`: the pool's one connection is shared by every task (the precedent is
+/// `ISSUE_LICENSE_SQL`).
+const DELETE_CLUSTER_SQL: &str = "WITH dead_otps AS ( \
+       DELETE FROM otps WHERE otp_type = 'cluster_join' AND subject_id = $1 RETURNING 1 \
+     ) \
+     DELETE FROM clusters WHERE id = $1";
+
 async fn delete_cluster(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6438,8 +6449,10 @@ async fn delete_cluster(
             ));
         }
 
+        // ONE statement: the cluster's join code of the unified `otps` table goes with its row
+        // (VEZHA-68), all or nothing (see `DELETE_CLUSTER_SQL`)
         client
-            .execute("DELETE FROM clusters WHERE id = $1", &[&cluster_id])
+            .execute(DELETE_CLUSTER_SQL, &[&cluster_id])
             .await
             .map_err(|err| db_error("failed to delete cluster", err))?;
         // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
@@ -13522,6 +13535,57 @@ async fn pause_server(
     Ok(Json(server_to_response(server)))
 }
 
+/// The one statement of `delete_server` (VEZHA-68), the dependents in the order the handler
+/// always used: the events of the server's incidents, the incidents, the server's
+/// `server_reconnect` code of the unified `otps` table (polymorphic, no foreign key can reach
+/// it), then the server's row. An error in any step undoes the others, so a failure leaves
+/// nothing deleted. No `BEGIN`: the pool's one connection is shared by every task (the
+/// precedent is `ISSUE_LICENSE_SQL`). The rest of the server (its licence assignments, its
+/// per-table reconnect code, the incident snapshots) goes by foreign-key cascade, as before.
+const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
+       DELETE FROM incident_events \
+       WHERE incident_id IN (SELECT id FROM incidents WHERE server_id = $1) RETURNING 1 \
+     ), dead_incidents AS ( \
+       DELETE FROM incidents WHERE server_id = $1 RETURNING 1 \
+     ), dead_otps AS ( \
+       DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1 RETURNING 1 \
+     ) \
+     DELETE FROM servers WHERE id = $1";
+
+/// Is the legacy `enrollment_otps` table there? Only a database created by the retired .NET
+/// migrations (`InitialCreate`) has it: this repository's schema script never creates it. The
+/// probe keeps the statement below from ever naming a table that is missing (VEZHA-68 TL).
+const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str = "SELECT to_regclass('enrollment_otps') IS NOT NULL";
+/// `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON DELETE action), so a
+/// leftover row would fail the server's delete: the row goes first, as in the handler before
+/// VEZHA-68. (`server_certificates.server_id` cascades; `enrollment_otps.cluster_id` cascades.)
+const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHERE server_id = $1";
+
+/// Best effort and OUTSIDE the one statement of `DELETE_SERVER_SQL` (a missing table cannot be
+/// part of it): on a database without the legacy table nothing runs but the probe; an error of
+/// either query is logged and ignored, like the old handler's ignored deletes.
+async fn delete_legacy_enrollment_otps(client: &tokio_postgres::Client, server_id: Uuid) {
+    let present = match client
+        .query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[])
+        .await
+    {
+        Ok(row) => row.get::<_, bool>(0),
+        Err(err) => {
+            warn!(error = %err, "legacy enrollment_otps probe failed; skipping its cleanup");
+            return;
+        }
+    };
+    if !present {
+        return;
+    }
+    if let Err(err) = client
+        .execute(LEGACY_ENROLLMENT_OTPS_DELETE_SQL, &[&server_id])
+        .await
+    {
+        warn!(error = %err, %server_id, "legacy enrollment_otps cleanup failed");
+    }
+}
+
 async fn delete_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13535,47 +13599,13 @@ async fn delete_server(
         let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
-        // Cascade: delete dependent rows before server
-        let incident_ids: Vec<Uuid> = client
-            .query(
-                "SELECT id FROM incidents WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to list incidents for cascade", e))?
-            .iter()
-            .map(|r| r.get("id"))
-            .collect();
-        if !incident_ids.is_empty() {
-            client
-                .execute(
-                    "DELETE FROM incident_events \
-                     WHERE incident_id = ANY($1)",
-                    &[&incident_ids],
-                )
-                .await
-                .map_err(|e| db_error("failed to cascade delete incident events", e))?;
-            client
-                .execute("DELETE FROM incidents WHERE server_id = $1", &[&server_id])
-                .await
-                .map_err(|e| db_error("failed to cascade delete incidents", e))?;
-        }
-        // Ignore errors for optional tables (may not exist)
-        let _ = client
-            .execute(
-                "DELETE FROM enrollment_otps WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await;
-        let _ = client
-            .execute(
-                "DELETE FROM server_certificates WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await;
+        // a database built by the retired .NET migrations may still hold the legacy table that
+        // blocks the server's row (best effort, before the one statement, as it always was)
+        delete_legacy_enrollment_otps(client, server_id).await;
 
+        // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
         client
-            .execute("DELETE FROM servers WHERE id = $1", &[&server_id])
+            .execute(DELETE_SERVER_SQL, &[&server_id])
             .await
             .map_err(|e| db_error("failed to delete server", e))?;
 

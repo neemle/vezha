@@ -3643,6 +3643,64 @@ table to the in-memory branch for the owner, a member Admin and a platform admin
 Manager and an outsider are refused. Known and left alone: a `name` that is only whitespace or
 invisible text is stored as `""` (VEZHA-169 open point; the ticket is about the alias).
 
+### Server delete and cluster delete: one statement, no otps row left behind (VEZHA-68)
+
+`delete_server` used to run six separate statements (the ids of the server's incidents, their events, the
+incidents, two best-effort deletes of legacy tables, the server) and `delete_cluster` a check and one
+`DELETE`; neither removed the server's `server_reconnect` or the cluster's `cluster_join` row of the unified
+`otps` table (`otps` is polymorphic, `(otp_type, subject_id)`, so no foreign key can point at it), and a
+failure halfway left the server half deleted. Each is now ONE statement, a `WITH ... DELETE` in the manner of
+`ISSUE_LICENSE_SQL` (no `BEGIN`: the pool's one connection is shared by every task and a transaction would
+capture the statements of others). `DELETE_SERVER_SQL` removes the events of the server's incidents, the
+incidents, the server's `server_reconnect` code and the server's row, in the order the handler always used;
+`DELETE_CLUSTER_SQL` removes the cluster's `cluster_join` code and the cluster's row. An error at any step, a
+cascade step included, undoes the others: nothing is deleted. The guards, the 404 / 403 answers, the 409 of a
+cluster that still has servers, the 204 and the cleanup of the in-process store are unchanged; the swagger
+file is unchanged. The two best-effort deletes of `enrollment_otps` and `server_certificates` are not part of it: the
+tables exist nowhere in this repository's schema and a missing table would fail the one statement (the guarded
+best-effort delete that remains for databases built by the old .NET migrations is described under LEGACY TABLE
+below). The
+snapshots `clusters_servers/delete_server_as_owner_cascades_to_its_dependents` and
+`delete_cluster_as_owner_cascades_to_its_dependents` flipped on purpose (the unified `otps` probe went
+`1 -> 1` to `1 -> 0`, nothing else changed) and their `PINNED_QUESTIONABLE` entry is now the record of the fix.
+Tests: the plain test `server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write`;
+the database tests `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row` and
+`a_cluster_delete_removes_its_join_code_and_leaves_every_other_row` (the same subject under another type,
+other subjects and an unknown type survive, the refused calls write nothing) and
+`a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted` (a trigger raising on each table of the
+statement and on a cascade table in turn: the 500 and every table byte for byte as before; without the
+triggers the calls work).
+
+QA of VEZHA-68 (`a_delete_that_meets_a_running_delete_of_the_same_row_waits_and_then_deletes_nothing`,
+`two_deletes_of_one_server_or_one_cluster_at_once_never_end_in_a_500`): a server or a cluster that is gone
+between the guard and the statement (or taken by a delete that is still running) makes the statement delete 0 rows
+and no error (the second statement waits for the row lock of the first, then finds nothing), so the handler answers
+the 204 it always answered; two deletes at once end as one 204 and one 204 or 404, never a 500. Known and left alone
+(as before VEZHA-68): `incidents.server_id` has no foreign key, so an incident row inserted for the server by another
+task after the statement's snapshot stays behind (the old handler's separate statements had the same window).
+
+LEGACY TABLE (VEZHA-68; QA found the risk, TL closed it): the legacy tables `enrollment_otps` and
+`server_certificates` do not exist in this repository's schema script (`BUSINESS_SCHEMA_SQL`), the agent or the
+`stack/` files, but the retired .NET codebase (`src/Vezha.Infrastructure/Data/Migrations/20240101000000_InitialCreate.cs`,
+removed by commit 51b9617a, and the Rust schema script of the same time used `CREATE TABLE IF NOT EXISTS` and
+`ADD COLUMN IF NOT EXISTS`) created them, which is why the old handler deleted from them with the errors ignored. A
+database that was created by those migrations and never rebuilt still holds them (the code still carries fallbacks
+for other tables of that schema: `cluster_access_grants`, `customers`, `users`; whether production was ever built
+that way cannot be read from the repository, so the safe course was taken). `server_certificates.server_id` has
+`ON DELETE CASCADE`, so it is harmless. `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON
+DELETE action) and `enrollment_otps.cluster_id` cascades: on such a database a server that still has an
+`enrollment_otps` row whose `server_id` is set would FAIL the one statement (a 500, nothing deleted). So
+`delete_server` calls `delete_legacy_enrollment_otps` before the statement: a probe
+(`to_regclass('enrollment_otps') IS NOT NULL`) and, only when the table is there,
+`DELETE FROM enrollment_otps WHERE server_id = $1`, best effort (an error is logged and ignored, as the old handler
+ignored it) and OUTSIDE the one statement (a missing table cannot be part of it). The all-or-nothing guarantee
+therefore covers every table this repository's schema owns; the legacy table is the one documented exception (the
+Rust code never reads it, so losing one of its rows when the statement then fails changes nothing). On a Rust-only
+database the cost is one probe. The test `a_server_delete_on_a_database_with_the_legacy_enrollment_otps_table_still_works`
+creates both legacy tables in the old shape, proves that the one statement alone is refused by the foreign key, then
+that the route deletes the server and only that server's legacy rows. Optional read-only check of production:
+`SELECT to_regclass('public.enrollment_otps'), to_regclass('public.server_certificates');`.
+
 ### Join redeem: one statement spends the code and makes the server (VEZHA-166)
 
 `JoinWithOtp` used to check the code, insert the server, delete the code and issue the trial licence as
