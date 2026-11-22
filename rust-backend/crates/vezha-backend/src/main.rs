@@ -114,6 +114,8 @@ mod license_duration;
 #[cfg(test)]
 mod license_duration_tests;
 #[cfg(test)]
+mod live_session_count_tests;
+#[cfg(test)]
 mod mail_stub;
 mod metrics;
 #[cfg(test)]
@@ -10968,6 +10970,10 @@ async fn build_admin_dashboard_snapshot(
         *entry += 1;
     }
 
+    // the same registry the database snapshot counts (VEZHA-149): the in-memory store keeps no
+    // audit rows, but the tunnels are the hub's in every mode
+    let live = state.agent_hub.live_session_counts().await;
+
     Ok(AdminDashboardSnapshotResponse {
         total_users,
         total_admins,
@@ -10976,8 +10982,8 @@ async fn build_admin_dashboard_snapshot(
         total_servers,
         online_servers: 0,
         servers_by_license,
-        active_terminal_sessions: 0,
-        active_vnc_sessions: 0,
+        active_terminal_sessions: live.terminals,
+        active_vnc_sessions: live.vnc,
     })
 }
 
@@ -11035,26 +11041,11 @@ async fn build_admin_dashboard_snapshot_db(
         0
     };
 
-    // Count active terminal/VNC sessions from audit log (open but not closed)
-    let active_terminal_sessions = client
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS cnt FROM audit_log \
-             WHERE action = 'TerminalOpen' \
-             AND created_at > NOW() - INTERVAL '24 hours' \
-             AND id NOT IN ( \
-                SELECT o.id FROM audit_log o \
-                JOIN audit_log c ON c.action = 'TerminalClose' \
-                  AND c.actor_id = o.actor_id \
-                  AND c.resource_id = o.resource_id \
-                  AND c.created_at > o.created_at \
-                WHERE o.action = 'TerminalOpen' \
-                  AND o.created_at > NOW() - INTERVAL '24 hours' \
-             )",
-            &[],
-        )
-        .await
-        .map(|r| r.get::<_, i64>("cnt"))
-        .unwrap_or(0);
+    // The live terminal / VNC sessions are counted from the hub's tunnel registry, one entry per
+    // session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
+    // concurrent sessions of one user and server apart, VNC writes no audit row, and a session
+    // that died with its process never got a close row.
+    let live = state.agent_hub.live_session_counts().await;
 
     Ok(AdminDashboardSnapshotResponse {
         total_users,
@@ -11064,8 +11055,8 @@ async fn build_admin_dashboard_snapshot_db(
         total_servers,
         online_servers,
         servers_by_license,
-        active_terminal_sessions,
-        active_vnc_sessions: 0,
+        active_terminal_sessions: live.terminals,
+        active_vnc_sessions: live.vnc,
     })
 }
 
@@ -19036,6 +19027,8 @@ async fn run_terminal_nats_with_audit(
     }
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal");
     let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
+    // counted by the dashboard until this function returns, however it ends (VEZHA-149)
+    let _live_session = hub.track_remote_session(server_id, grpc_modes::TunnelKind::Terminal);
     // Relay loop with command capture. 10 s keeps us under the 60 s
     // idle-timeout used by typical L7 ingresses.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -19464,6 +19457,11 @@ async fn run_tunnel_via_nats(
     }
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
     let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
+    // counted by the dashboard until this function returns, however it ends (VEZHA-149)
+    let _live_session = hub.track_remote_session(
+        server_id,
+        grpc_modes::TunnelKind::from_nats_stop_kind(stop_kind),
+    );
     let final_sub = relay_nats_loop(
         hub,
         nats,

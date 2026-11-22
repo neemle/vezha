@@ -1394,7 +1394,8 @@ an agent that is really connected to the hub.
   grant holder across many ticks, a demoted member's SSE stream, an outage), for all three
   tunnels, over NATS and for the SSE stream, see "Session watchdog" above (VEZHA-139);
   revocation between two ticks; the terminal audit (typed secrets and who may read them, the cluster of the
-  path); the `?token=` query on every stream; the dashboard cadence and its counts;
+  path); the `?token=` query on every stream; the dashboard cadence and its counts (the live terminal and
+  VNC counts come from the hub's tunnel registry since VEZHA-149, see "Dashboard session counts");
   SSE: first event after 1 s, a new sample 1 s later, the on-demand collector
   config updates the hub pushes (and the 5 s debounce), the historical stream's
   chunks / done / end, the error event of a failed chunk (VEZHA-150) and the 15 s keep-alive; the hub
@@ -1408,7 +1409,9 @@ an agent that is really connected to the hub.
   in typing order and before the `TerminalClose` row, also when the watchdog ends the session; every
   queued row is counted when it cannot be written, and the drain at the end of a session is bounded,
   see `fail_silent_tests`) and the whole open / close audit
-  row, the dashboard's 24 h window (rows 2 h and 30 h old), the 1 s first event and
+  row, the dashboard's session counts (the 24 h window of audit rows, rows 2 h and 30 h old, was the
+  pin of the defect found here and is gone since VEZHA-149: `the_dashboard_ignores_terminal_audit_rows`
+  now says an open row with no tunnel counts for nothing), the 1 s first event and
   the 5 s collector-stop debounce (a lower bound of 4.5 s plus the step cap), the web-stats viewer flags,
   the NATS relay of the service / container / logs / prune commands and of the
   terminal's typed-line audit, and a server whose first metric sample is 30 s into a
@@ -3198,6 +3201,54 @@ a loaded machine (its burst bound scales with the elapsed windows); it is short 
 owner, not implemented: the membership refusals and `require_admin` (about 40 sites) can use `log_role_refusal` with
 the same sweep classification.
 
+### Dashboard session counts (VEZHA-149)
+
+`activeTerminalSessions` and `activeVncSessions` of the platform-admin dashboard WebSocket (the payload,
+its field names and the 3 s cadence are unchanged) are the number of live sessions of that kind in the
+hub's tunnel registry (`AgentHub::live_session_counts`: one `tunnel_senders` entry per session, the kind
+read from the stop command it registered with, 9 terminal, 4 VNC, 17 docker exec) plus the sessions
+relayed over NATS whose browser socket is on this node (`AgentHub::track_remote_session`, a guard held by
+`run_terminal_nats_with_audit` and `run_tunnel_via_nats` until the relay ends, however it ends). A docker-exec
+session is counted by neither field (it never was). Found by VEZHA-48 and fixed here: `activeVncSessions`
+was the constant 0, and the terminal count paired a `TerminalClose` audit row with EVERY earlier `TerminalOpen`
+row of the same user and server, so closing one of two concurrent terminals made both stop counting; a
+session that died without a close row counted for 24 h. Reproduced on the tip first: the VEZHA-48 test over
+the dashboard WebSocket passed on the unfixed code BECAUSE it asserted the defect (VNC open, count 0; two
+terminals, one closed, count 0 with one still open).
+
+- No database, in every `cargo test`, `src/live_session_count_tests.rs`: two terminals of one server close
+  one (2, 1, 0); a VNC session counted while open and not as a terminal; docker-exec and unclassified tunnels
+  in the registry and in neither field; the counts per server and in total; an ended stream and a replaced
+  stream (the generation sweep) take their sessions off the count, a late drop of the old guards subtracts
+  nothing, and the sessions of the new stream and of other servers stay; a tunnel opened with no stream
+  registered is not counted; every one of the 24 orders of closing 3 terminals and a VNC session shows exactly
+  the open ones after each close; a storm of 12 tasks opening and closing three kinds on three servers
+  (the counts equal the registry at the points where every task stands still, 0 and 0 at the end); the
+  NATS-relayed guard counts until it is dropped, also when its task panics or is aborted; the kind table; a
+  source pin (both snapshot builders read the hub, none reads `audit_log` or has a constant field, both NATS
+  relays record their session).
+- Database tier (`--ignored`), `http_characterization_streaming_tests.rs`: over the real dashboard
+  WebSocket, two terminals and a VNC session read (2, 1), closing one terminal reads (1, 1), the VNC session
+  (1, 0), the last terminal (0, 0), and no snapshot in between shows any other pair
+  (`the_dashboard_counts_live_sessions_from_the_tunnel_registry`); the agent's stream ending with a terminal
+  and a VNC session open reads (0, 0) (`the_dashboard_drops_the_sessions_of_an_ended_agent_stream`);
+  audit rows of a terminal that was never closed count for nothing (`the_dashboard_ignores_terminal_audit_rows`,
+  re-recorded, and renamed from `the_dashboard_counts_terminal_opens_of_the_last_24_hours_only`).
+- Planted failures (each caught): a close that resets the count of its server and kind, and a kind that is
+  not counted (VNC), both fail the plain tests above and the database tier.
+- What stays: the counts are per backend node (a second business-api replica counts its own browser sockets
+  only; before, the audit log made them cluster-wide but wrong). A session is counted by the node its
+  browser socket is on (a registry entry when the agent's stream is on that node too, the NATS guard when it
+  is on another), never by the node that only holds the agent's stream for it (`nats_sessions` is not counted),
+  so no session is counted twice, but a dashboard WebSocket served by one replica of a multi-node deployment
+  shows only that replica's browser sessions: an owner who runs several replicas behind one balancer sees a
+  per-replica number, and a cluster-wide total would need a shared store or a NATS count request (not built).
+  A count can also trail a close by a moment: the entry is removed when the relay function returns (after the
+  bounded audit drain), and by a spawned task when the registry lock is contended. The per-server `activeSshSession` /
+  `activeVncSession` flags of the platform-admin server rows and the per-customer `activeSshSessions` /
+  `activeVncSessions` of the customer list are still the constants `false` and 0 (those handlers are not part
+  of this slice; the hub has the per-server count, `live_session_counts_of`).
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
@@ -3732,6 +3783,90 @@ Owner notes (decided at the TL review, none is changed in this slice):
 
 The pure resolution is `parse_channel_selection` and `resolve_recipient_channels` (unit-tested with
 no database); the database tier tests fire real incidents and read what reached the NATS stub.
+
+### Alert evaluator: auto-resolve and indeterminate evaluations (VEZHA-133)
+
+The failure (found by the QA of VEZHA-47 from the code, reproduced as one scenario by VEZHA-133,
+`alert_eval/tests/dev133.rs::an_agent_reconnect_does_not_close_an_incident_that_still_breaches`):
+
+1. A rule `cpu.total Above 80`, cooldown 300 s, and a metric that keeps breaching (99). Its
+   incident has been open for more than 300 s.
+2. The agent reconnects: a new session. The sliding window (`update_window_and_get_avg`) starts
+   over and reports no average for the first two samples of the new session (it needs three; a
+   gap in the sequence restarts it the same way).
+3. On those two messages no rule triggers, although the metric is still at 99. The auto-resolve
+   (`resolve_stale_incidents`) used to ask only "is this rule among the triggers of the CURRENT
+   message?", so it closed the incident on the first message of the new session: an `AutoResolved`
+   event, `vezha.incident.resolved`, and a "Resolved: cpu.total" notice to every channel of the
+   recipient.
+4. On the third message the window is warm, the rule breaches, the old incident is past its
+   cooldown, and another incident opens with a new alert. Open, close, open again: the flapping
+   the operator saw, with a notice each time. A message that simply carries no sample of the
+   metric did the same.
+
+The rule now: an incident is auto-resolved only when this message POSITIVELY found its condition
+clear (`Verdicts`, built by `evaluate` from the same average that decides the triggers). A series
+(rule, dimension) is
+
+* clear: the window reported an average, the rule's metric and dimension filter matched, and the
+  average is under every enabled threshold;
+* breaching: evaluated and at or past a threshold;
+* indeterminate: everything else (no average yet: the first two samples of a session, or after a
+  gap; no sample of the metric or of the dimension in the message, which is also what a sample
+  dropped by ingest screening looks like; the filter does not match). Indeterminate resolves
+  nothing.
+
+An incident of a rule with a `dim_hash` in its metadata (VEZHA-110) is resolved when ITS dimension
+is clear: another label set of the rule breaching does not keep it open, and another being clear
+does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
+What does not change: the delay (the incident must be older than the rule's raw cooldown, VEZHA-113
+untouched), what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
+that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
+metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
+
+Consequences, by design: an incident whose series is never evaluated again (a mount that no
+longer reports, a rule whose metric or filter was edited) stays open until the series reports
+clear; and an open incident older than its cooldown still lets the next warm message open another
+one while the metric breaches (the steady-state behaviour, unchanged).
+
+QA of VEZHA-133 (`alert_eval/tests/qa133.rs`): the branches of the verdict in `evaluate`, each pinned:
+window `None` (first two samples of a session, after a gap) and no sample of the metric or the
+dimension: no entry; the rule's metric differs, the dimension filter selects nothing or does not
+parse (VEZHA-109): no entry (the rule is skipped before the verdict is recorded); an average
+at or past a threshold (at-or-past, so exactly the threshold breaches), for `Above` and `Below`:
+breaching; an average clear of every enabled threshold, or a rule with no enabled threshold: clear
+(it cannot breach, so its incident closes); a sample ingest drops (a non-finite value) never reaches
+the evaluator, so it is the same as no sample. One message's verdicts only resolve the incidents of
+that message's server. A multi-dimension recovery sends one "Resolved" notice per incident and
+channel and one `vezha.incident.resolved` per incident, none twice, none missing.
+
+OWNER NOTE, stuck open (decided not to bound it here): an incident whose series is never evaluated
+again (a mount that no longer reports, a rule edited to another metric or filter, an unparseable
+dimension filter) stays open until the series reports clear or somebody closes it by hand. Before
+VEZHA-133 every such incident was closed by the first message after its cooldown, whether or not
+the metric had recovered. A bound needs a "last evaluated" fact per incident, and there is none:
+the age of the incident cannot be it (an incident older than the bound would be closed by the first
+two samples after a reconnect, the very flapping this ticket removes), and a new column or table is
+out of scope. The only state that exists is the Redis window of the series (`win:...`, EXPIRE
+600 s): an incident with no verdict, past its cooldown, whose window key is gone has not been
+sampled for ten minutes. A bound built on it (distinct event text, a decision whether the closing
+sends a notice) is a design decision for the owner, with one Redis lookup per unresolved incident
+and message. Also: an incident from before VEZHA-110 (no `dim_hash`) is closed when the rule was
+evaluated on at least one label set and none breaches, even if its own label set was not reported.
+
+TL decisions of VEZHA-133 (text only, no code): (1) the legacy rule above stays as it is: the
+incidents it concerns pre-date VEZHA-110 and die out, and "the whole rule is clear" is the
+conservative reading of a missing dimension (a breaching label set of the rule keeps them open).
+(2) The one theoretical way an indeterminate evaluation is recorded as clear is a rule whose stored
+comparator does not parse (`Comparator::parse` is `None`, `evaluate_threshold` answers "no breach",
+so the verdict is clear and the incident closes). The API validates the comparator (create and update), so no
+rule is given one now, and a rule stored with one before that check never fired, so it has no
+incident to close; treating it as indeterminate would only leave an incident open for ever, so the
+code is left as it is. (3) A stale "clear" cannot undo a newer breach: a message's verdicts and
+its triggers come from the same average, and the incident is closed by the message that found it
+clear; two messages of one server evaluated at the same time are as exposed as before this ticket
+(the close is `UPDATE incidents SET ended_at = NOW() WHERE id = $1`, with no `ended_at IS NULL`
+guard: unchanged, and not made worse by the verdicts).
 
 ### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
 
