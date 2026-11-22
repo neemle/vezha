@@ -6884,6 +6884,285 @@ async fn without_a_database_a_channel_of_someone_else_answers_like_an_unknown_id
     );
 }
 
+/// (VEZHA-126 QA) Two things the matrices of the ticket do not show, both on the merged tree
+/// (the ownership answer sits before VEZHA-103's slot and VEZHA-201 / 235's caps in `send_channel_otp`):
+///
+/// 1. A BODY that is wrong does not tell a foreign channel from an unknown id either: the two are
+///    answered byte for byte alike for every non-owner, whatever the body (the extractor of the two
+///    routes that take one refuses a malformed body before authentication, for both ids alike; a
+///    well-formed body gets the 404 of the route for both).
+/// 2. A foreign send-otp takes nothing: not the channel's send slot (a slot held by the owner's own
+///    request in flight does not turn the answer into the guard's 400 `0x0006000F`, which would be
+///    an oracle), not the user's daily allowance, the address's, the platform's ceiling or the
+///    per-source / per-domain budgets (35 refused sends are more than every cap), and mails nobody.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_foreign_channel_is_no_oracle_through_a_bad_body_and_a_foreign_send_takes_no_slot_and_no_cap()
+{
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let before = channel_state(&built).await;
+
+    // 1. bodies
+    let bodies = [
+        r#"{"otp":5}"#,
+        r#"{"displayName":5}"#,
+        r#"{"otp""#,
+        "[]",
+        "null",
+        r#""x""#,
+        "",
+        r#"{"otp":""}"#,
+        r#"{"displayName":""}"#,
+    ];
+    for (route, method, path, _, not_found) in CHANNEL_ID_ROUTES {
+        if route != "display-name" && route != "verify-otp" {
+            continue;
+        }
+        for (who, label) in NON_OWNERS {
+            for body in bodies {
+                let foreign = call(
+                    &built,
+                    who,
+                    method,
+                    &path.replace("{id}", OWNERS_CHANNEL),
+                    Some(body),
+                )
+                .await;
+                let unknown = call(
+                    &built,
+                    who,
+                    method,
+                    &path.replace("{id}", NO_SUCH_CHANNEL),
+                    Some(body),
+                )
+                .await;
+                assert_eq!(
+                    full_answer(&foreign),
+                    full_answer(&unknown),
+                    "{route} as {label} with body {body:?}: a foreign channel and an unknown id differ"
+                );
+                assert!(
+                    foreign.status.is_client_error(),
+                    "{route} as {label} with body {body:?}: {}",
+                    foreign.text()
+                );
+                // a body the extractor accepts is answered by the route: the route's own 404
+                let accepted = (route == "verify-otp" && body == r#"{"otp":""}"#)
+                    || (route == "display-name" && body == r#"{"displayName":""}"#);
+                if accepted && who.is_some() {
+                    assert_eq!(
+                        (foreign.status, code_of(&foreign).as_deref()),
+                        (StatusCode::NOT_FOUND, Some(not_found)),
+                        "{route} as {label} with body {body:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. a foreign send takes no cap
+    let guard = mail_guard(&built);
+    let tracked_before = guard.tracked();
+    let channel = fid(&built, "owner_unverified_channel_id");
+    for n in 1..=35 {
+        for who in [Who::Viewer, Who::Outsider, Who::Admin, Who::ClusterAdmin] {
+            if n > 9 && who != Who::Viewer {
+                continue;
+            }
+            let foreign = send_to(&built, who, "{owner_unverified_channel_id}").await;
+            assert_eq!(
+                (foreign.status, code_of(&foreign).as_deref()),
+                (StatusCode::NOT_FOUND, Some("0x0006000B")),
+                "send {n} as {who:?}: {}",
+                foreign.text()
+            );
+        }
+    }
+    for user in ["owner_user_id", "user_id", "admin_user_id", "manager_user_id"] {
+        assert_eq!(per_user_sends(&built, user).await, "0", "{user}");
+    }
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "0");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(guard.tracked(), tracked_before, "a source or a domain was counted");
+    for refusal in [Refusal::PerSource, Refusal::PerDomain, Refusal::Ceiling] {
+        assert_eq!(guard.refused_count(refusal), 0, "{refusal:?}");
+    }
+    assert_eq!(mails(&built), 0, "a foreign send mailed somebody");
+    assert_eq!(channel_state(&built).await, before);
+
+    // 3. the slot: the owner's own request is in flight on the channel
+    built
+        .app
+        .state
+        .otp_sends_in_flight
+        .lock()
+        .unwrap()
+        .insert(channel);
+    let owner = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(
+        (owner.status, code_of(&owner).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
+        "the premise: the slot is held and tells the owner so: {}",
+        owner.text()
+    );
+    for who in [Who::Viewer, Who::Outsider, Who::Admin, Who::ClusterAdmin] {
+        let foreign = send_to(&built, who, "{owner_unverified_channel_id}").await;
+        let unknown = send_to(&built, who, NO_SUCH_CHANNEL).await;
+        assert_eq!(
+            full_answer(&foreign),
+            full_answer(&unknown),
+            "{who:?}: a held slot shows through the foreign answer"
+        );
+        assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{who:?}");
+    }
+    assert!(
+        built
+            .app
+            .state
+            .otp_sends_in_flight
+            .lock()
+            .unwrap()
+            .contains(&channel),
+        "a foreign request gave the owner's slot back"
+    );
+    built
+        .app
+        .state
+        .otp_sends_in_flight
+        .lock()
+        .unwrap()
+        .remove(&channel);
+    assert_eq!(mails(&built), 0);
+    // nothing of it cost the owner, or the viewer, a mail
+    let owner = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(owner.status, StatusCode::OK, "{}", owner.text());
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+    let viewer = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert_eq!(viewer.status, StatusCode::OK, "{}", viewer.text());
+    assert_eq!(mails(&built), 2);
+    assert_eq!(per_user_sends(&built, "owner_user_id").await, "1");
+    assert_eq!(per_user_sends(&built, "user_id").await, "1");
+}
+
+/// (VEZHA-126 QA) The census the ticket's tests walk: the routes of the inventory that take a
+/// notification channel id are exactly the four of `CHANNEL_ID_ROUTES` (a fifth one added later
+/// fails here until it is added there, with its foreign-channel answer). Plain tier, no database.
+#[test]
+fn the_routes_that_take_a_channel_id_are_exactly_the_four_the_ownership_tests_walk() {
+    let mut inventory: Vec<String> = super::characterization::inventory_routes()
+        .into_iter()
+        .filter(|(_, path)| path.contains("channel") && path.contains("/{"))
+        .filter(|(_, path)| path.starts_with("/api/notifications/channels/{"))
+        .map(|(method, path)| format!("{method} {}", path_shape_of(&path)))
+        .collect();
+    inventory.sort();
+    let mut walked: Vec<String> = CHANNEL_ID_ROUTES
+        .iter()
+        .map(|(_, method, path, _, _)| format!("{method} {}", path_shape_of(path)))
+        .collect();
+    walked.sort();
+    assert_eq!(inventory, walked);
+    // and no other route names a channel in its path
+    let others: Vec<String> = super::characterization::inventory_routes()
+        .into_iter()
+        .filter(|(_, path)| path.contains("channel") && !path.starts_with("/api/notifications/channels"))
+        .map(|(method, path)| format!("{method} {path}"))
+        .collect();
+    assert!(others.is_empty(), "another route names a channel: {others:?}");
+}
+
+fn path_shape_of(path: &str) -> String {
+    super::characterization::path_shape(path)
+}
+
+/// (VEZHA-126 QA) What the platform admin's delete of someone else's channel does besides removing
+/// the row: it removes the stored verification code of that channel too (as the owner's delete does,
+/// VEZHA-201), mails nobody, and writes no audit row (the delete has none for anybody, so there is
+/// none to hide); and the refusal of a Viewer's delete of the same channel changes none of it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_platform_admins_delete_of_a_foreign_channel_removes_its_stored_code_and_nothing_else() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    const CODE_ROWS: &str = "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' \
+                             AND subject_id = '{owner_unverified_channel_id}'";
+    let sent = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(scalar(&built, CODE_ROWS).await, "1");
+    let audit = "SELECT count(*)::text FROM audit_log";
+    let audit_before = scalar(&built, audit).await;
+    let other_codes = scalar(
+        &built,
+        "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' \
+         AND subject_id <> '{owner_unverified_channel_id}'",
+    )
+    .await;
+
+    let refused = call(
+        &built,
+        Some(Who::Viewer),
+        "DELETE",
+        "/api/notifications/channels/{owner_unverified_channel_id}",
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text());
+    assert_eq!(scalar(&built, CODE_ROWS).await, "1", "a refusal removed the code");
+
+    let deleted = call(
+        &built,
+        Some(Who::Admin),
+        "DELETE",
+        "/api/notifications/channels/{owner_unverified_channel_id}",
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM notification_channels \
+             WHERE id = '{owner_unverified_channel_id}'"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(scalar(&built, CODE_ROWS).await, "0", "the foreign code stayed");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' \
+             AND subject_id <> '{owner_unverified_channel_id}'"
+        )
+        .await,
+        other_codes,
+        "another channel's code went too"
+    );
+    assert_eq!(scalar(&built, audit).await, audit_before, "the delete wrote an audit row");
+    assert_eq!(mails(&built), 1, "the delete mailed somebody");
+    // the answer for the same id now is the unknown-id answer, for the admin too
+    let again = call(
+        &built,
+        Some(Who::Admin),
+        "DELETE",
+        "/api/notifications/channels/{owner_unverified_channel_id}",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (again.status, code_of(&again).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x00060005"))
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not() {
