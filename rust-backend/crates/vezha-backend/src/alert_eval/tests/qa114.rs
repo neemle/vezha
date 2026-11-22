@@ -141,7 +141,9 @@ const WRITERS: [&str; 7] = [
 /// (and the rule update's SET list is built by `alert_rule_update_sql`), so a handler no longer
 /// holds the writer text itself: it holds the name of its statement. A function that uses one of
 /// these names writes as surely as one that holds the SQL.
-const WRITER_STATEMENTS: [&str; 6] = [
+const WRITER_STATEMENTS: [&str; 7] = [
+    // the cluster delete (VEZHA-68: one statement with the cluster's join code)
+    "DELETE_CLUSTER_SQL",
     "CREATE_ALERT_RULE_SQL",
     "alert_rule_update_sql(",
     "DELETE_ALERT_RULE_SQL",

@@ -3,16 +3,22 @@ gRPC AgentControl: the policy refresh the ingress runs every 30 s per stream
 a ConfigUpdate (collectors from the cluster, `bogus` dropped) and then a PolicyUpdate,
 re-reads licence and pause from the database (the geo recheck is NOT exercised here:
 this ingress has no GeoIP reader), and caches the licence days that
-the ingress adds to the telemetry. A policy that stops the agent is TOLD, never enforced.
+the ingress adds to the telemetry. Since VEZHA-160 a policy that stops the agent is TOLD
+and ENFORCED: the hub drops the telemetry of a stream whose mode is not Active, and
+stores it again on the same stream once a refresh says Active.
 
 at the hello: ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip="" | config: topn=50 process_limit=200 collectors=[]
 after 25 s: nothing sent
 database: server paused, cluster collectors = cpu, memory (and an unknown name)
 after 35 s, first message: ConfigUpdate collectors=[Cpu, Memory] process_entry_limit=0
 after 35 s, second message: PolicyUpdate ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d ip_policy=Allow
-telemetry stored after the first refresh carries license.days_until_expiry = [30.0] (30 days left)
+telemetry sent after the first refresh (server paused): not stored (1 dropped by the hub)
 database: the licence ended yesterday
 after 65 s, first message: ConfigUpdate collectors=[Cpu, Memory] process_entry_limit=0
 after 65 s, second message: PolicyUpdate ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow
-telemetry after the licence ended: license.days_until_expiry = [-1.0]
+telemetry after the licence ended (the server still paused): not stored (1 dropped by the hub under the licence reason)
+database: the server resumed and the licence runs for 30 more days
+after 95 s, first message: ConfigUpdate collectors=[Cpu, Memory] process_entry_limit=0
+after 95 s, second message: PolicyUpdate ingest=Active ignore=[] licence=Total expires=+30d ip_policy=Allow
+telemetry stored again on the same stream carries license.days_until_expiry = [30.0] (30 days left)
 stream still open, agent still in the hub: true

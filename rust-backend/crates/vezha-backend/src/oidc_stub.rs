@@ -84,6 +84,7 @@
 //! token can be signed with to represent "a key that is not in the JWKS".
 
 use super::pg_test_harness::TestDb;
+use super::stub_net::{StubTask, bind_loopback, serve_http};
 use super::*;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -341,7 +342,7 @@ struct StubState {
     addr: std::net::SocketAddr,
     /// (VEZHA-45) When set, the listener accepts a connection and closes it
     /// at once, without reading a request. See [`OidcStub::drop_connections`].
-    dropping: std::sync::atomic::AtomicBool,
+    dropping: Arc<std::sync::atomic::AtomicBool>,
     /// Published JWKS entries: `(kid, key)`.
     published: Mutex<Vec<(String, &'static TestKey)>>,
     userinfo_mode: Mutex<UserinfoMode>,
@@ -367,40 +368,9 @@ type JwksHook =
 /// stub is dropped.
 pub(crate) struct OidcStub {
     state: Arc<StubState>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for OidcStub {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// The stub's listener: a plain `TcpListener` that can be told to accept
-/// connections and drop them immediately (`StubState::dropping`).
-struct StubListener {
-    inner: TcpListener,
-    state: Arc<StubState>,
-}
-
-impl axum::serve::Listener for StubListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = std::net::SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
-            if self.state.dropping.load(Ordering::SeqCst) {
-                drop(io);
-                continue;
-            }
-            return (io, addr);
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
-    }
+    // Aborts the server task when the stub is dropped. The listener closes new
+    // connections while `StubState::dropping` is set (see `stub_net::serve_http`).
+    task: StubTask,
 }
 
 /// (VEZHA-46) In [`AdminMode::Unreachable`] every response closes its
@@ -612,10 +582,7 @@ impl OidcStub {
     /// Starts the stub on `127.0.0.1:0`, publishing `PRIMARY` as
     /// [`PRIMARY_KID`], in `Strict` userinfo mode.
     pub(crate) async fn start() -> OidcStub {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the OIDC stub on a loopback port");
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = bind_loopback("OIDC").await;
         let port = addr.port();
         let issuer = format!("http://127.0.0.1:{port}/realms/{REALM}");
         let state = Arc::new(StubState {
@@ -624,7 +591,7 @@ impl OidcStub {
             admin_hold: Mutex::new(None),
             admin_calls: Mutex::new(Vec::new()),
             addr,
-            dropping: std::sync::atomic::AtomicBool::new(false),
+            dropping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             published: Mutex::new(vec![(PRIMARY_KID.to_string(), &PRIMARY)]),
             userinfo_mode: Mutex::new(UserinfoMode::Strict),
             jwks_mode: Mutex::new(JwksMode::Serve),
@@ -670,13 +637,7 @@ impl OidcStub {
                 close_connections_when_unreachable,
             ))
             .with_state(state.clone());
-        let listener = StubListener {
-            inner: listener,
-            state: state.clone(),
-        };
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
+        let task = serve_http(listener, state.dropping.clone(), router);
         OidcStub { state, task }
     }
 

@@ -13,7 +13,7 @@ database rows, before -> after the call:
   incident events: 1 -> 0
   incident metric snapshots: 1 -> 0
   reconnect OTPs: 1 -> 0
-  reconnect OTPs (unified otps table): 1 -> 1
+  reconnect OTPs (unified otps table): 1 -> 0
   license assignments: 1 -> 0
   licenses of the owner: 2 -> 2
   audit rows of cluster A: 2 -> 2

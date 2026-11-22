@@ -97,6 +97,42 @@ reaches the raw stderr of a passing test (a child run of the test binary), and t
 such as `postgres`; the role needs `CREATEDB`). It is used only to find the server
 and to create/drop databases; tests never run against that database itself.
 
+**Loopback guard (VEZHA-101).** The harness creates and drops databases, so before it
+creates anything it refuses a `VEZHA_TEST_DATABASE_URL` whose host is not loopback
+(`127.0.0.1` / any `127.x.x.x`, `localhost` in any case, `::1` / `[::1]`), or that cannot
+be parsed, or that carries a `host=` / `hostaddr=` query parameter (it would override the
+host). The refusal is one message that names the variable and the override and does NOT
+show the URL (it can carry a password), not even its host. `localhost.evil.com` and
+`127.0.0.1.evil.com` are refused: the check is on the parsed host, not a prefix. The URL
+is read twice and must pass both readings: as a textbook URL (authority, userinfo cut at
+the last `@`) AND the way the Postgres client (`tokio_postgres::Config`) really reads it,
+which cuts the userinfo at the FIRST `@` of the whole string, accepts a comma-separated
+host list and percent-decodes parameter names; so `127.0.0.1#@evil.com`,
+`localhost/db?x=a@evil.com`, `localhost:5432,evil.com:5432` and `?%68ost=evil.com` are
+refused (a password containing a raw `@` must be percent-encoded as `%40`). The string
+must also start with `postgres://` or `postgresql://` (lower case): the connect path
+reads any other string as a `;`-separated .NET-style connection string, a third reading
+in which a later `host=` wins, so the guard refuses everything else. The guard
+sits in `admin_url_from_env`, which `TestDb::create` and `create_empty` call first, and
+in `TestDb::create_from_template`, which takes the URL as an argument; a new creator
+that takes an admin URL from somewhere else must call `refuse_non_loopback` itself. A
+disposable server that is legitimately NOT on loopback (a container name or bridge IP on
+a Docker network, a CI service host) needs the explicit override
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` next to `VEZHA_TEST_DATABASE_URL`; any other value
+keeps the guard on. Never set it for a server that holds data you want to keep. The
+guard is the pure function `pg_test_harness::loopback_problem`, unit-tested in the plain
+tier without a database.
+
+**Create-licence start date (VEZHA-101).** A licence created without `startDate` (the
+field absent or `null`) starts on the day after the database's today; the case
+`a_licence_without_a_start_date_starts_tomorrow_in_utc` (DB tier, database in UTC) pins
+that to tomorrow in UTC and accepts either side of a UTC midnight. It has no snapshot.
+The fixed `2030-01-01` of the admin suite's `LICENSE_BODY` stays: the body and the label
+`users on Level360 until 2030` are recorded in four existing snapshots, so a relative
+date would change them. The ticket's old item about a negative or absurd licence duration
+panicking the handler is obsolete: VEZHA-130 and VEZHA-79 fixed it (the duration is
+validated before any arithmetic, and the tests there pin the answers).
+
 Use a superuser (the scripts' `postgres`) on a shared server: the template is owned
 by whichever role built it, and a role that is only `CREATEDB` can clone it but then
 gets `permission denied` on the cloned tables.
@@ -696,6 +732,84 @@ How the runner behaves (details in the `characterization.rs` header):
   cluster owner although the platform admin is no member of that cluster; and without a business
   database a server of the in-memory store is cleared (204, no audit row) and only it. Orphaned
   samples of a deleted server can no longer be cleared through this route (404).
+
+  VEZHA-82 (slice A), THE AUDIT OF THE SERVER-SCOPED PLATFORM-ADMIN WRITES. Every successful write
+  of a platform admin that changes ONE server's state writes exactly one `audit_log` row under the
+  server's own cluster (the cluster stored on the server's row; `resource_type` `Server`,
+  `resource_id` the server, the admin as the actor, the caller's address, metadata of ids and fixed
+  values only), in the same ONE statement as the write (a data-modifying CTE, the shape of the alert
+  writes of VEZHA-106: no `BEGIN` on the shared connection, the row exists if and only if the write
+  changed a row, and a failing audit insert fails the write with the 500 and nothing written).
+  Nothing is written for a refused, unknown, invalid or failed call (refusals are logged by
+  `log_role_refusal`, VEZHA-226, never as rows). The routes and their actions (enumerated from the
+  platform-admin handlers; the other `require_admin` handlers change a customer, a user, a licence
+  by id or the platform, not one server): `PUT servers/{id}/block` `ServerBlock` (metadata `{}`);
+  `PUT servers/{id}/unblock` `ServerUnblock` (`{}`); `PUT servers/{id}/ip-stick-mode`
+  `ServerIpStickModeSet` (`{"enabled": <bool>}`); `POST servers/{id}/issue-license` `LicenseIssue`
+  (`license_id`, `level`, `assignment_id`); `POST /api/clusters/{c}/servers/{id}/license-assignments`
+  `LicenseAssign` (`license_id`, `assignment_id`; written only when the caller is a platform admin,
+  the attach of a cluster owner or Admin writes no row, as before); `POST servers/{id}/clear-metrics`
+  `ServerMetricsClear` (VEZHA-90, a best-effort row of `audit_server_write`, unchanged). A repeated
+  block of a blocked server is a successful write and writes a row each time. The actions are
+  free text in the column and the list route returns them verbatim: no enum, whitelist or filter
+  needed a change, the swagger file documents no action enum (digest unchanged), and the frontend's
+  audit list keeps its colour map with a default for any other action. Snapshots: `issue_license_ok`
+  and `block_server_ok` record `audit_log rows 3 -> 4` (deliberately re-recorded, only that line);
+  the tests are in `http_characterization_admin_tests/vezha82.rs`
+  (`block_and_unblock_write_one_row_each_under_the_servers_cluster`,
+  `the_ip_stick_mode_write_leaves_one_row_with_the_new_value_only`,
+  `the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment`,
+  `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`,
+  `refused_unknown_invalid_and_failed_calls_leave_no_row`,
+  `a_failing_audit_insert_fails_the_write_and_nothing_is_written`, and the plain
+  `each_server_write_is_one_statement_with_its_audit_row_in_it`).
+
+  OWNER NOTE (VEZHA-82 slice B and VEZHA-194 item 2): the platform-level admin writes that have no
+  cluster stay unaudited: customer block / unblock / delete, create licence (and pause / unpause /
+  cancel / delete of a licence by id, user licence / pause / ip-policy, geo blocks) and the role
+  change. `audit_log.cluster_id` is NOT NULL, so recording them needs an owner design choice: a
+  separate platform audit table, or a nullable `cluster_id` (a migration, and the cluster audit
+  list would then have to exclude those rows). Of VEZHA-194 item 2 the `LicenseAssign` row of a
+  platform admin's attach is done here; the audit row for the attach of a cluster owner or Admin
+  and one for a REFUSED attach (a refusal is a log line, VEZHA-226) are not.
+
+  VEZHA-82 QA notes (owner notes, no change made). (1) A platform admin also passes the gates of
+  the cluster-scoped server routes (`PUT .../servers/{id}`, `.../pause`, `DELETE .../servers/{id}`,
+  `.../upgrade`, `.../services/{name}/{action}`): those writes are unaudited for EVERY caller (owner,
+  Admin and platform admin alike; `the_cluster_pause_route_writes_no_row_for_anyone` pins the
+  pause), a general audit-coverage gap that is not specific to platform admins and was left alone
+  (the terminal, VNC, exec, container, integrity and reconnect-code writes are audited for a
+  platform admin through their existing rows, the admin as the actor). (2) The platform-level
+  licence writes by id (pause / unpause / cancel / delete) change what the servers a licence is
+  attached to may do, yet have no cluster of their own; slice B should decide whether they also
+  leave one row per affected server's cluster. (3) The audit list shows a cluster's owner and Admins
+  the platform admin's e-mail and address as the actor and `ip` of these rows (the list returns
+  them for every row); that is the point of the audit, but it is a disclosure to customers to have
+  decided. (4) A block of an already blocked server (and an unblock of one that is not) is a
+  successful write and leaves a row, the metadata does not say whether the state changed: truthful
+  about the admin's action, noisy by one row per retry; recording the previous value in the
+  metadata would settle it. (5) `servers.cluster_id` is NOT NULL (pinned by
+  `a_server_always_has_a_cluster_so_the_audit_row_never_meets_a_null`), so the audit CTEs never
+  meet a NULL; the audit list has no `action` filter (`?action=` is ignored, pinned by
+  `the_audit_list_returns_the_new_actions_and_ignores_an_action_filter`).
+
+  VEZHA-82 TL decisions on the QA notes. (a) Repeated block / unblock: kept as is (a row per
+  successful write, metadata unchanged). Recording the previous value in the statement would need
+  the old row read under a row lock (`FOR UPDATE`) to be right under concurrent writers; that is
+  not cheap or safe enough for a pinned audit shape, and the row is truthful about the admin's
+  action. (b) The attach of an owner or Admin stays unaudited (the slice covers platform-admin
+  writes; the rest of VEZHA-194 item 2). (c) A failing audit insert fails the write with the 500
+  and writes nothing: kept (the convention of VEZHA-106, atomic; the best-effort
+  `audit_server_write` of the agent-command rows is the other convention and stays for those). The
+  insert cannot realistically violate a constraint here (the actor has no foreign key, the cluster
+  is the server's own, NOT NULL and the target of the cluster foreign key, the address is a parsed
+  `IpAddr` or NULL). (d) Disclosure: accepted, consistent
+  with the existing list. The audit list already returns the actor's e-mail and the address of
+  every row of a cluster to its owners and Admins, including the rows whose actor is a platform
+  admin (`ServerMetricsClear` since VEZHA-90; the terminal, VNC, exec, container, integrity and
+  reconnect-code rows), so the new rows reveal nothing the list does not already show. Masking
+  platform-admin actors as a generic 'Platform administrator' would change the list route for
+  every such row: a product decision for the owner (with slice B), not made here.
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give
@@ -910,8 +1024,8 @@ How the runner behaves (details in the `characterization.rs` header):
   ("durationMonths must be between 0 and 1200") does not apply as worded, and `0x0008003B` ("end
   date is out of range") is about start + duration: dates more than 1200 months apart (up to
   `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
-  wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
-  (no audit row, no other server, licence or assignment touched).
+  wording. `the_issue_writes_one_audit_row_and_touches_no_other_server_or_licence` pins the rest
+  (one audit row since VEZHA-82, no other server, licence or assignment touched).
 - `POST .../license-assignments` (VEZHA-67, `assign_license_to_server`). The route used to
   deactivate the server's current assignments and then insert the new one in two statements: a
   platform admin, who is exempt from the licence-ownership rule of VEZHA-73, could post an unknown
@@ -3643,6 +3757,64 @@ table to the in-memory branch for the owner, a member Admin and a platform admin
 Manager and an outsider are refused. Known and left alone: a `name` that is only whitespace or
 invisible text is stored as `""` (VEZHA-169 open point; the ticket is about the alias).
 
+### Server delete and cluster delete: one statement, no otps row left behind (VEZHA-68)
+
+`delete_server` used to run six separate statements (the ids of the server's incidents, their events, the
+incidents, two best-effort deletes of legacy tables, the server) and `delete_cluster` a check and one
+`DELETE`; neither removed the server's `server_reconnect` or the cluster's `cluster_join` row of the unified
+`otps` table (`otps` is polymorphic, `(otp_type, subject_id)`, so no foreign key can point at it), and a
+failure halfway left the server half deleted. Each is now ONE statement, a `WITH ... DELETE` in the manner of
+`ISSUE_LICENSE_SQL` (no `BEGIN`: the pool's one connection is shared by every task and a transaction would
+capture the statements of others). `DELETE_SERVER_SQL` removes the events of the server's incidents, the
+incidents, the server's `server_reconnect` code and the server's row, in the order the handler always used;
+`DELETE_CLUSTER_SQL` removes the cluster's `cluster_join` code and the cluster's row. An error at any step, a
+cascade step included, undoes the others: nothing is deleted. The guards, the 404 / 403 answers, the 409 of a
+cluster that still has servers, the 204 and the cleanup of the in-process store are unchanged; the swagger
+file is unchanged. The two best-effort deletes of `enrollment_otps` and `server_certificates` are not part of it: the
+tables exist nowhere in this repository's schema and a missing table would fail the one statement (the guarded
+best-effort delete that remains for databases built by the old .NET migrations is described under LEGACY TABLE
+below). The
+snapshots `clusters_servers/delete_server_as_owner_cascades_to_its_dependents` and
+`delete_cluster_as_owner_cascades_to_its_dependents` flipped on purpose (the unified `otps` probe went
+`1 -> 1` to `1 -> 0`, nothing else changed) and their `PINNED_QUESTIONABLE` entry is now the record of the fix.
+Tests: the plain test `server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write`;
+the database tests `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row` and
+`a_cluster_delete_removes_its_join_code_and_leaves_every_other_row` (the same subject under another type,
+other subjects and an unknown type survive, the refused calls write nothing) and
+`a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted` (a trigger raising on each table of the
+statement and on a cascade table in turn: the 500 and every table byte for byte as before; without the
+triggers the calls work).
+
+QA of VEZHA-68 (`a_delete_that_meets_a_running_delete_of_the_same_row_waits_and_then_deletes_nothing`,
+`two_deletes_of_one_server_or_one_cluster_at_once_never_end_in_a_500`): a server or a cluster that is gone
+between the guard and the statement (or taken by a delete that is still running) makes the statement delete 0 rows
+and no error (the second statement waits for the row lock of the first, then finds nothing), so the handler answers
+the 204 it always answered; two deletes at once end as one 204 and one 204 or 404, never a 500. Known and left alone
+(as before VEZHA-68): `incidents.server_id` has no foreign key, so an incident row inserted for the server by another
+task after the statement's snapshot stays behind (the old handler's separate statements had the same window).
+
+LEGACY TABLE (VEZHA-68; QA found the risk, TL closed it): the legacy tables `enrollment_otps` and
+`server_certificates` do not exist in this repository's schema script (`BUSINESS_SCHEMA_SQL`), the agent or the
+`stack/` files, but the retired .NET codebase (`src/Vezha.Infrastructure/Data/Migrations/20240101000000_InitialCreate.cs`,
+removed by commit 51b9617a, and the Rust schema script of the same time used `CREATE TABLE IF NOT EXISTS` and
+`ADD COLUMN IF NOT EXISTS`) created them, which is why the old handler deleted from them with the errors ignored. A
+database that was created by those migrations and never rebuilt still holds them (the code still carries fallbacks
+for other tables of that schema: `cluster_access_grants`, `customers`, `users`; whether production was ever built
+that way cannot be read from the repository, so the safe course was taken). `server_certificates.server_id` has
+`ON DELETE CASCADE`, so it is harmless. `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON
+DELETE action) and `enrollment_otps.cluster_id` cascades: on such a database a server that still has an
+`enrollment_otps` row whose `server_id` is set would FAIL the one statement (a 500, nothing deleted). So
+`delete_server` calls `delete_legacy_enrollment_otps` before the statement: a probe
+(`to_regclass('enrollment_otps') IS NOT NULL`) and, only when the table is there,
+`DELETE FROM enrollment_otps WHERE server_id = $1`, best effort (an error is logged and ignored, as the old handler
+ignored it) and OUTSIDE the one statement (a missing table cannot be part of it). The all-or-nothing guarantee
+therefore covers every table this repository's schema owns; the legacy table is the one documented exception (the
+Rust code never reads it, so losing one of its rows when the statement then fails changes nothing). On a Rust-only
+database the cost is one probe. The test `a_server_delete_on_a_database_with_the_legacy_enrollment_otps_table_still_works`
+creates both legacy tables in the old shape, proves that the one statement alone is refused by the foreign key, then
+that the route deletes the server and only that server's legacy rows. Optional read-only check of production:
+`SELECT to_regclass('public.enrollment_otps'), to_regclass('public.server_certificates');`.
+
 ### Join redeem: one statement spends the code and makes the server (VEZHA-166)
 
 `JoinWithOtp` used to check the code, insert the server, delete the code and issue the trial licence as
@@ -3752,6 +3924,72 @@ frames can still arrive after a block. (4) A fielded agent whose owner is out re
 join, reconnect, hello, mint and the live stream, nothing consumed or created on refusal, restored owner, fail
 closed, byte-identical refusals, a join race, source pins); four snapshots of suite 6 (`enrollment_join_matrix`,
 `enrollment_reconnect_matrix`, `handshake_matrix`, `enrollment_mint_matrix`) were re-recorded.
+
+### The hub enforces the ingest mode (VEZHA-160)
+
+The ingest mode (Active / Ignore, with the reasons licence expired, platform paused, geo blocked) used to be
+only TOLD to the agent, in the Welcome and in every 30 s PolicyUpdate; the hub stored and published whatever
+the stream sent. Now the hub records, per stream (`ingest_gate.rs`, bound to the stream's generation in the
+hub), the same value it tells: the Welcome's at the hello and each PolicyUpdate's at the refresh
+(`run_policy_loop` records it just before it sends the update). While the mode is not Active the telemetry of
+that stream is dropped in `handle_agent_message`, before `store_telemetry` and before any Redis / NATS publish
+(so it never reaches the alert evaluator or the metrics database either), and
+`vezha_telemetry_ingest_mode_dropped_total{reason}` counts it (`reason` is `license_expired`, `platform_paused`,
+`geo_blocked`, or `ignore_mode` for the server's own Ignore setting; the first reason the policy lists names
+it). Heartbeats, events and command results of the stream are not touched. The stream stays open and is stored
+again at the first refresh that says Active, with no reconnect. An Active stream is unchanged, and the metric
+has no series until the first drop. A sample the ingress rules of VEZHA-172 already refuse is counted there,
+not here.
+
+Spec BR-013 / BR-014 already say the telemetry of an ignored server is dropped, so this needed no owner
+decision. **Consequence to know: the telemetry of a server whose licence expired, that is paused, geo-blocked
+or set to Ignore is no longer stored server-side** (the hub, Redis, NATS and the metrics database), where
+before only a cooperating agent stopped sending it; the last sample the hub held before the mode changed stays
+as the server's latest until the stream ends. Enforcement follows the 30 s refresh (the hello's value counts
+until the first one).
+
+Out of scope, recorded and left to the owner's policy decision: `IP_MISMATCH_REJECTED` is still never produced
+(the owner's IP mismatch policy Reject / Ignore, and the server's pinned IP, are only told to the agent), and
+`ip_stick_mode` is still never read; `IgnoreReason IP_MISMATCH` stays unused. Admission and commands are not
+gated by the ingest mode. Tests: `src/grpc_ingress_tests/ingest_mode_tests.rs` (database tier: an Ignore stream
+stores and publishes nothing and counts, the control Active stream moves no counter, one stream dropped under
+two reasons and stored again after the refresh that says Active), `src/ingest_gate.rs` (plain: the mode and
+reason mapping), `handshake_policy_refresh` (re-recorded: the paused stream's telemetry is dropped and stored
+again after the resume).
+
+QA of VEZHA-160 (owner notes and what was added). What the hub drops is exactly what it already tells:
+`resolve_server_policy` says Ignore for a server with NO licence in force (reason licence expired, which
+covers "never licensed", "ends yesterday", "assignment not begun" and "assignment deactivated"), so such a
+server's telemetry is no longer stored either; a joined server is not in that state, because
+`JoinWithOtp` issues the 30-day Total trial in the same statement as the server (proved end to end by
+`a_freshly_joined_server_is_stored_from_its_first_sample`). **Owner decision, not changed here:** the
+user route that assigns a licence to a server (`assign_license_to_server`) deactivates the server's current
+assignments with `deactivated_at = CURRENT_DATE` and activates the new one on `CURRENT_DATE + 1` (the
+server-issue route does the same release with the start date of its request, so a future start leaves the same
+gap); a server that is re-licensed that way is told Ignore (licence reason) until the new assignment begins,
+and since VEZHA-160 the hub holds the agent to it instead of trusting it (the agent already stopped on it).
+The last sample the hub held before the mode changed stays as the server's latest until the stream ends (a
+refresh that says Ignore does not clear it). QA added: the gate of a stream is
+never replaced by the gate of an OLDER generation (`register_relaying` awaits after it hands the generation
+out, so the task of an older stream could bind its gate after the newer stream had bound its own, leaving
+the newer stream with no gate, read as Active whatever its policy said); `ingest_gate_binding_tests.rs`
+(plain: bind order, superseded stream, removal, no leak) and, in `ingest_mode_tests.rs` (database tier), the
+no-licence server that is stored after a licence is assigned, the freshly joined server, and the reconnect
+that starts from the mode of its own Welcome.
+
+On deploy (TL review of VEZHA-160). No owner switch (feature flag) was added, on purpose: the agent of this
+repository already stops sending telemetry when it is told Ignore (`agent/src/grpc/stream.rs`), so for a
+current agent the hub now only holds it to what it already does; the change bites an agent that does not
+comply (an old build, a modified or hostile one), which is what the slice is for. **What an owner will see on
+the first deploy: every server whose licence is not in force that day (never licensed, which is typically a
+server enrolled before the join issued a trial; ended; not begun; deactivated; owner not allowed to run
+agents) has its telemetry no longer stored, from the first frame of a stream that starts after the new hub is
+up (the Welcome's value) and, on a stream that stays connected, from its next 30 s refresh.** It no longer
+reaches the hub's latest sample, Redis, NATS, the alert evaluator or the metrics database; heartbeats and
+events still arrive, so the server still shows as connected. The last sample before the change stays as its
+latest until the stream ends. Before deploying, list the servers that have no licence in force and are
+expected to be monitored (the licence resolver's date test, `licence_resolver.rs`) and licence them; to undo
+the enforcement the previous hub has to be redeployed.
 
 ### Hello refusals: one fixed text, one uniform answer (VEZHA-176)
 
@@ -5028,6 +5266,28 @@ request out (the backend waits 30 s), so a test must register a responder for a
 request it provokes. `flush` on a NATS client only empties the client's buffer;
 tests that read what the evaluator published publish a marker and wait for it.
 
+(VEZHA-136) The five stubs (SMTP, NATS, Redis, Telegram and the OIDC stub) share ONE
+listener implementation, `src/stub_net.rs`: `bind_loopback` (an ephemeral `127.0.0.1`
+port), `accept_loop` (the raw protocol stubs), `serve_http` (an axum router that closes a
+new connection at once while the stub's `dropping` flag is set; used by the Telegram and
+OIDC stubs) and `StubTask` (aborts the server task when the stub is dropped). The NATS
+stub's `dropping` flag was never set, so it and its read were removed; a test that needs
+a NATS server that refuses connections would add a `dropping` check to `accept_loop`
+(the pattern of `serve_http`). The suite-4 assertions the VEZHA-47 TL review found too loose are in
+`http_characterization_alerts_tests/vezha136.rs` (the Telegram link response `expiresAt`
+within [now + 14m50s, now + 15m]; the acknowledge audit row read back; the two-character
+drive path `C:`, which the route refuses with `0x000D0043` as it always did).
+
+(VEZHA-136 TL, owner note; no production change in that slice) `validate_watch_path`
+(`main.rs`) accepts a path that starts with `/`, or whose second byte is `:` and whose
+length is at least 3. So `C:` (a drive with no path) is refused with `0x000D0043`, which is
+the intended behaviour and is pinned, but `C:x` (a drive-relative path with a name, equally
+not absolute on Windows, and not a root for `integrity_input::is_filesystem_root`) is
+ACCEPTED, as is any `<byte>:<anything>`, for example `1:x`. The two are not consistent:
+both name a place relative to the current directory of drive C. The owner decides whether
+the route should also refuse a drive letter that is not followed by `/` or `\`; until then
+the VEZHA-136 test stays at the two-character forms and nothing pins `C:x` either way.
+
 ### Notification delivery bounds (VEZHA-134)
 
 The notification worker (`src/notify.rs`) delivers concurrently and every delivery is
@@ -6300,6 +6560,34 @@ storable day still issued). The response shape is unchanged and the swagger text
 its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
 VEZHA-94 family).
 
+### Prometheus exposition escaping (VEZHA-72)
+
+Both scrape routes (`GET /api/prometheus/user/{id}` and `/server/{id}`) write their text through the
+helpers of `src/prom_text.rs`: a label value escapes backslash, double quote and line feed; `# HELP` text
+escapes backslash and line feed (so a metric key never reaches a HELP line raw); label names and metric
+names are sanitised to the format's grammar (`[a-zA-Z_][a-zA-Z0-9_]*` and `[a-zA-Z_:][a-zA-Z0-9_:]*`, a
+character outside it becomes `_`, a leading digit gets a `_` in front). `src/prom_text_tests.rs` pins the
+helpers in the plain tier and, with a database, both routes with a metric key, label keys, label values
+and a server alias that hold a backslash, a quote and a line feed, checked with a small line grammar
+instead of a snapshot (every non-comment line is `name{label="value",...} number integer`, no line
+feed inside a quoted value, the escaped values decode back to what was stored, no label name repeated
+or starting with `__`). The labels an agent sends go through `agent_label_pairs`: a label whose
+sanitised name is `server_id`, `server` or `cluster` (the route's own labels), repeats an earlier
+one (`a-b` and `a.b`: the first in key order wins) or starts with `__` (reserved by Prometheus, for
+instance `__name__`) is left out, because a sample with a repeated label name makes Prometheus fail
+the whole scrape, so one tenant's label would hide every other metric of the user's scrape. Not done:
+two different metric keys that sanitise to the same exposed name (`a.b` and `a-b`, as before) are
+written as one family with one `# HELP` (the first key); with the same labels their samples are
+duplicates and Prometheus keeps one of them. The user route also still orders its samples by server
+before metric key, so one family is not contiguous when a user has several servers (parsers accept
+it).
+
+Owner note (VEZHA-72 item 1, no code change): `grpc_modes.rs` decodes the lookup with
+`maxminddb::geoip2::City`, while the database the image ships (`docker/geoip/GeoLite2-Country.mmdb`) is a
+Country database, so for a shipped database the subdivision and city rules of a geo block cannot match
+(continent and country rules do). Which one is meant (ship GeoLite2-City, or decode `geoip2::Country` and
+drop the subdivision and city levels) is the owner's choice and is open; nothing here depends on it.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
@@ -6772,6 +7060,33 @@ reports the invalid-character position 0-based, which changes the recorded text 
 
 Re-verified for VEZHA-52 phase 3 (chrono replaced by `time` behind `datetime.rs`; the same container
 setup): plain tier 233 passed, DB tier 162 passed (109 s of test time), snapshots byte-identical.
+
+VEZHA-74 (agent upgrade route, text only, no counts): the Ed25519 signature sidecar is read with
+`tokio::fs` from `AppState::agent_binary_dir` (the directory the binary and its checksum come from),
+no longer from the literal `/app/downloads`; an unreadable sidecar is logged and sent as an empty
+signature as before. A missing agent binary answers 503 with the new code `0x000D0017` (it was a 500
+`0x000D0006`), without `Retry-After` (listed in `NOT_TRANSIENT_503_CODES`, like `0x000D0016`), and
+the unsupported-OS message names the stored os and arch in plain text (`os=freebsd arch=unknown`, no
+`Some("..")` / `None`). Both flips are deliberate: `clusters_servers/upgrade_agent_binary_not_installed`
+and `clusters_servers/upgrade_agent_unsupported_os` were re-recorded (nothing else changed), their
+`PINNED_QUESTIONABLE` entry and the sidecar `UNCOVERED_BEHAVIOURS` entry are gone. New database tests
+in `http_characterization_clusters_tests.rs`: the sidecar of a non-default directory is sent (and
+trimmed) with the binary of the same directory, an unreadable sidecar is sent as an empty signature,
+a missing binary is the 503 with its own code and nothing is sent to the agent, the unsupported-OS
+text has no debug syntax; the plain-tier test of the 503 hints covers the new code. Not changed:
+the unauthenticated download route still serves from the fixed directory (VEZHA-64 item 8), and an
+agent still accepts an unsigned update (VEZHA-61). No swagger text changed.
+
+VEZHA-74 QA (text only): two plain tests in `agent_download_tests.rs` pin what the DB tests cannot
+reach. The os and arch of a server are strings the agent reported, and the only path the upgrade
+builds from them is the fixed name `agent_binary_filename_for` returns (one of
+`AGENT_BINARY_FILENAMES`, joined to the one agent binary directory, for the binary, its checksum and
+its `.sig` alike), so a hostile spelling (`../..`, slashes, NUL, very long, unicode) names no
+binary and cannot leave the directory; a source pin keeps the handler on `tokio::fs`, on
+`state.agent_binary_dir`, and free of `{:?}`. Owner notes, not changed here: the sidecar is read
+whole with no size limit (an operator-owned file next to the binary, as before), and the
+unsupported-OS message echoes the stored os/arch verbatim, however long (only a cluster admin sees
+it).
 
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit
