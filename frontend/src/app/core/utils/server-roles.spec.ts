@@ -1,5 +1,6 @@
 import { HttpErrorResponse } from '@angular/common/http';
 import {
+  AUDIT_READ_ROLES,
   isGrantHolderAnswer,
   OTP_MINT_ROLES,
   REMOTE_CONTROL_ROLES,
@@ -39,6 +40,16 @@ describe('grant holder rule and the shared lists (VEZHA-217 unification with VEZ
     expect([...OTP_MINT_ROLES]).toEqual(['Owner', 'Admin']);
     expect([...REMOTE_CONTROL_ROLES]).toEqual(['Owner', 'Admin']);
     expect([...SERVER_MANAGER_ROLES]).toEqual(['Owner', 'Admin', 'Manager']);
+  });
+
+  it('keeps the audit-read gate (VEZHA-207) as Owner and Admin', () => {
+    expect([...AUDIT_READ_ROLES]).toEqual(['Owner', 'Admin']);
+    const me = (role: string | null, isPlatformAdmin = false) => ({ role, isPlatformAdmin });
+    expect(roleAllows(me('Owner'), AUDIT_READ_ROLES)).toBe(true);
+    expect(roleAllows(me('Admin'), AUDIT_READ_ROLES)).toBe(true);
+    expect(roleAllows(me('Manager'), AUDIT_READ_ROLES)).toBe(false);
+    expect(roleAllows(me('Viewer'), AUDIT_READ_ROLES)).toBe(false);
+    expect(roleAllows(me(null, true), AUDIT_READ_ROLES)).toBe(true);
   });
 });
 

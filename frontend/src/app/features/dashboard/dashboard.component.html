@@ -68,10 +68,13 @@
                     (click)="navigateToIncidents(cluster.id, $event)">
               <span nz-icon nzType="warning"></span> {{ 'dashboard.incidents' | translate }}
             </button>
-            <button nz-button nzType="text" nzSize="small"
-                    (click)="navigateToAudit(cluster.id, $event)">
-              <span nz-icon nzType="clock-circle"></span> {{ 'dashboard.audit' | translate }}
-            </button>
+            @if (canReadAudit(cluster.id)) {
+              <button nz-button nzType="text" nzSize="small"
+                      data-testid="dashboard-audit-button"
+                      (click)="navigateToAudit(cluster.id, $event)">
+                <span nz-icon nzType="clock-circle"></span> {{ 'dashboard.audit' | translate }}
+              </button>
+            }
           </div>
         </nz-card>
       }
