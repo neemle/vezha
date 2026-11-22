@@ -531,7 +531,10 @@ async fn a_stopped_server_closes_its_listener_at_once_and_lets_the_open_call_fin
         }
     }
     let tcp = tcp.expect("the server listens");
-    let (send, connection) = h2::client::handshake(tcp).await.expect("an h2 handshake");
+    let (send, mut connection) = h2::client::handshake(tcp).await.expect("an h2 handshake");
+    let mut ping = connection
+        .ping_pong()
+        .expect("the ping handle of a fresh connection");
     let connection = tokio::spawn(connection);
     let request = axum::http::Request::builder()
         .method("POST")
@@ -547,6 +550,22 @@ async fn a_stopped_server_closes_its_listener_at_once_and_lets_the_open_call_fin
         .expect("a ready connection")
         .send_request(request, false)
         .expect("a request");
+    // VEZHA-192 FIX: the call must be PROVEN open on the server before the signal is sent.
+    // `send_request` only queues the HEADERS for the connection task; a signal sent right after
+    // it could reach the server first, and under load it did: the server announced its GOAWAY
+    // below the id of this call, refused it, and the later `send_data` failed with
+    // `InactiveStreamId`. A server reads the frames of one connection in order, so a PING
+    // that is answered proves that every frame written before it was read. One round trip is
+    // not enough (the client may buffer the PING ahead of the HEADERS of the same wake-up);
+    // the second PING is sent only after the first answer, so the HEADERS have been written by
+    // then and the second answer proves the server has seen the call (its id counts for the
+    // GOAWAY). No sleep and no clock decides the order.
+    for round in 1..=2 {
+        tokio::time::timeout(Duration::from_secs(8), ping.ping(h2::Ping::opaque()))
+            .await
+            .unwrap_or_else(|_| panic!("the server answers PING {round} in time"))
+            .unwrap_or_else(|e| panic!("PING {round} of a live connection: {e}"));
+    }
     stop.send(())
         .expect("the server still waits for its signal");
 
