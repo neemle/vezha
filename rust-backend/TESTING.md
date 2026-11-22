@@ -6594,6 +6594,17 @@ text has no debug syntax; the plain-tier test of the 503 hints covers the new co
 the unauthenticated download route still serves from the fixed directory (VEZHA-64 item 8), and an
 agent still accepts an unsigned update (VEZHA-61). No swagger text changed.
 
+VEZHA-74 QA (text only): two plain tests in `agent_download_tests.rs` pin what the DB tests cannot
+reach. The os and arch of a server are strings the agent reported, and the only path the upgrade
+builds from them is the fixed name `agent_binary_filename_for` returns (one of
+`AGENT_BINARY_FILENAMES`, joined to the one agent binary directory, for the binary, its checksum and
+its `.sig` alike), so a hostile spelling (`../..`, slashes, NUL, very long, unicode) names no
+binary and cannot leave the directory; a source pin keeps the handler on `tokio::fs`, on
+`state.agent_binary_dir`, and free of `{:?}`. Owner notes, not changed here: the sidecar is read
+whole with no size limit (an operator-owned file next to the binary, as before), and the
+unsupported-OS message echoes the stored os/arch verbatim, however long (only a cluster admin sees
+it).
+
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit
 are compared with committed baselines (`ci/README.md` explains how to refresh them).
