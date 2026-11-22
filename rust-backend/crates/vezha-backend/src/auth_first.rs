@@ -66,9 +66,6 @@ const UPGRADE_REFUSALS: [&str; 6] = [
     "WebSocket request couldn't be upgraded since no upgrade state was present",
 ];
 
-/// More than the longest of them; a longer body is no upgrade refusal.
-const UPGRADE_REFUSAL_LIMIT: usize = 256;
-
 /// How a route reads its credential, i.e. which unauthenticated answer it gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gate {
@@ -225,13 +222,17 @@ pub(crate) async fn authenticate_before_extractor_errors(
     // `Path` extractor refuses before the upgrade one, with a different text.
     let response = if gate.origin_first() {
         let (parts, body) = response.into_parts();
-        let bytes = to_bytes(body, UPGRADE_REFUSAL_LIMIT)
-            .await
-            .unwrap_or_default();
-        if UPGRADE_REFUSALS.iter().any(|text| bytes == text.as_bytes()) {
-            return Response::from_parts(parts, Body::from(bytes));
+        // (VEZHA-94 QA) The whole text is read and put back: an extractor text longer than any
+        // upgrade refusal (the `Path` refusal repeats the offending segment) was read with a
+        // limit, the read failed, and the answer of a valid caller went out with an EMPTY body.
+        // The body is an in-memory text of the rejection, as long as the request line at most.
+        let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+        let upgrade_refusal = UPGRADE_REFUSALS.iter().any(|text| bytes == text.as_bytes());
+        let response = Response::from_parts(parts, Body::from(bytes));
+        if upgrade_refusal {
+            return response;
         }
-        Response::from_parts(parts, Body::from(bytes))
+        response
     } else {
         response
     };

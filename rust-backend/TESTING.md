@@ -7290,6 +7290,50 @@ change (no route and no documented answer changed: 100751 bytes, sha256 77007a05
    `list_customers_page_size_is_clamped_to_200` and left as it is: a 400 for each would be a visible
    contract change owned by the list's ticket, not by this one.
 
+**QA of VEZHA-94 (`src/auth_first_qa_tests.rs`, 10 plain tests + 2 `db_*`).** One defect found and fixed: on the four
+upgrade routes the layer read the refusal body with a 256-byte limit and, when the read failed (the `Path`
+refusal repeats the offending segment, so `GET .../servers/<300 characters>/terminal` is longer), put an EMPTY
+body back; a caller with a VALID token got a 400 with no text. The body is now read whole and put back
+(`to_bytes(body, usize::MAX)`; it is the in-memory text of a rejection). The developer's matrix skipped the
+upgrade routes for valid tokens, so it did not see it; `a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token`
+fails on the old code. Also driven, all green, none found a bypass: sixteen presentations of the credential
+(`Bearer` with nothing, `Bearer ` with an empty token, lower-case `bearer`, `Basic`, two `Authorization` headers
+in both orders, the `auth_token` cookie valid / garbage / empty, a token only in the query or in another header)
+against the answer of the SAME request with a well-formed body (the layer must say what the handler says);
+`?token=a&token=b`, which is the only way to make the QUERY extractor of the four streaming routes refuse (the
+matrix's bad queries carry no `token` key and unknown keys are ignored); 8 methods (HEAD, OPTIONS, TRACE, PATCH ...)
+x 2 ids x 8 inputs on every authenticated path (no anonymous plain-text refusal except the fixed upgrade ones);
+odd paths (trailing and double slash, upper case, percent-encoding, dot segments); a 3 MiB body with four content
+types, sized and chunked (413 with a valid token, 401 anonymous); the identity provider failing (userinfo 500 / 502 /
+503: the same 401 as the handler gives a good request; an unusable key set: the extractor's text stays); the
+foreign / `null` / repeated Origin; and the count of questions to the identity provider (below).
+DB tier: a blocked or deleted account keeps the extractor's text (and its own 403 for a good request), and a
+refused token provisions nobody.
+Planted failures of QA, each caught: wrong code in the Terminal gate (the anonymous matrix), 422 dropped from the
+statuses (5 tests), an always-replacing layer (the authenticated matrix), "any refusal status replaces" instead of
+"only a 401" (the DB test of a blocked account), the old 256-byte read (the long-text test).
+
+**QA owner notes (VEZHA-94):**
+1. Cost. The credential check is a call to the identity provider's userinfo endpoint (plus our database), not a
+   header read. A request with no credential at all never reaches it (0 calls; pinned). A request with ANY bearer
+   token or `auth_token` cookie that also fits no extractor now makes exactly ONE call, as a well-formed one always
+   did; before VEZHA-94 a malformed request with a garbage token made none. So an anonymous flood of malformed
+   requests with a random token costs the same as one of well-formed requests (nothing new is reachable), but the
+   cheap class is gone. A per-client limit on failed credentials would be a separate ticket (the login routes have
+   one, the authenticated routes none). A request an extractor does not refuse makes ONE call, not two (pinned).
+2. Side effect. Authenticating a valid token of a user the store has not seen creates its `app_users` row, so a
+   first request that is malformed now provisions the user (before: nothing). Same as a well-formed first request;
+   pinned by `db_a_valid_token_of_a_new_user_is_provisioned_by_a_malformed_request_too`.
+3. During an identity-provider outage a caller with a good token and a malformed body gets the 401 of the userinfo
+   family (`0x0001001D` / `0x0001001F`), not its 4xx; that is what its well-formed request gets, so it is consistent,
+   but it is a change for that caller. A database outage keeps the extractor's text (the layer only answers a 401).
+4. The five re-recorded snapshot cases and several tests keep the name `..._is_rejected_before_authentication`, which
+   is now the opposite of what they pin. Renaming changes the snapshot file names; left to the owner.
+5. `Request method must be `GET`` (405, `MethodNotGet`) is in the layer's list of upgrade texts but 405 is not in its
+   status list, so that entry is never consulted; harmless (a 405 is left alone either way).
+6. An anonymous caller can still make the server buffer up to 2 MiB of a well-formed JSON body before the 401 (the
+   `Json` extractor runs first); not part of this ticket.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

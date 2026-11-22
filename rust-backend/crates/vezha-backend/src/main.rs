@@ -54,6 +54,8 @@ mod auth_admin_sync_tests;
 mod auth_db_outage_tests;
 mod auth_first;
 #[cfg(test)]
+mod auth_first_qa_tests;
+#[cfg(test)]
 mod auth_first_tests;
 #[cfg(test)]
 mod auth_tests;
