@@ -11271,10 +11271,10 @@ async fn cache_committed_user(
     user_id: Uuid,
 ) -> Result<(), ApiError> {
     let mut store = state.store.write().await;
-    if let Some(current) = load_user_by_id(client, user_id).await? {
-        if current.deleted_at.is_none() {
-            store.users.insert(current.id, current);
-        }
+    if let Some(current) = load_user_by_id(client, user_id).await?
+        && current.deleted_at.is_none()
+    {
+        store.users.insert(current.id, current);
     }
     Ok(())
 }
