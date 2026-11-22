@@ -1817,6 +1817,851 @@ async fn a_reconnect_otp_replaces_the_stored_code_in_both_tables() {
     );
 }
 
+// --- the unified `otps` row of a join / reconnect mint (VEZHA-229) -----------------------------
+//
+// Enrolment reads the legacy tables (`cluster_join_otps`, `server_reconnect_otps`); the unified
+// `otps` row the two mint routes also write is read only by the start-up hydration of the
+// in-memory map, which nothing consults for these two types. The write was `let _ =`: when it
+// failed, the legacy row was fresh, the unified one stale and nothing said so. The routes keep the
+// write (the hydration reads it, and the characterization snapshots pin the rows) and log a failure.
+
+const MAIN_SOURCE: &str = include_str!("main.rs");
+
+/// The production part of `main.rs` (what lies before its inline test module).
+fn main_production_source() -> &'static str {
+    let end = MAIN_SOURCE
+        .find("\nmod tests {")
+        .expect("main.rs ends with its inline test module");
+    &MAIN_SOURCE[..end]
+}
+
+/// The source of the async fn `name` up to the next fn `next` of `main.rs`.
+fn handler_source_until(name: &str, next: &str) -> &'static str {
+    let source = main_production_source();
+    let start = source
+        .find(&format!("async fn {name}("))
+        .unwrap_or_else(|| panic!("{name} exists"));
+    let end = source[start..]
+        .find(&format!("async fn {next}("))
+        .unwrap_or_else(|| panic!("{next} follows {name}"))
+        + start;
+    &source[start..end]
+}
+
+/// The two mint routes do not drop the result of the unified `otps` statement: it is consumed by an
+/// `if let Err(e)` that logs the error (the whole chain: `%e`) and the subject, and nothing
+/// that is a code. A statement that is `let _ =`-ed away is the defect of VEZHA-229.
+#[test]
+fn the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_never_swallowed() {
+    for (name, next, subject) in [
+        ("generate_join_otp", "generate_reconnect_otp", "cluster_id"),
+        ("generate_reconnect_otp", "create_alert_rule", "server_id"),
+    ] {
+        let source = handler_source_until(name, next);
+        assert!(
+            !source.contains("let _ ="),
+            "{name} drops a result with `let _ =`"
+        );
+        assert_eq!(
+            source.matches("INTO otps").count(),
+            1,
+            "{name} writes the unified row once"
+        );
+        let at = source.find("INTO otps").unwrap();
+        let guard = source[..at]
+            .rfind("if let Err(")
+            .unwrap_or_else(|| panic!("{name}: the unified write is not inside an `if let Err(`"));
+        assert!(
+            !source[guard..at].contains(';'),
+            "{name}: something else lies between the `if let Err(` and the unified statement"
+        );
+        let tail = &source[at..];
+        let warn_at = tail
+            .find("warn!(")
+            .unwrap_or_else(|| panic!("{name}: the failure is not logged at warn"));
+        let warn = &tail[warn_at..warn_at + tail[warn_at..].find(");").expect("end of the warn")];
+        let (open, close) = (warn.find('"').unwrap(), warn.rfind('"').unwrap());
+        let arguments = format!("{}{}", &warn[..open], &warn[close + 1..]);
+        assert!(
+            arguments.contains("%error_chain(&e)"),
+            "{name}: the whole error chain is logged (a bare `%e` is only `db error`): {warn}"
+        );
+        assert!(
+            arguments.contains(&format!("%{subject}")),
+            "{name}: the subject is logged: {warn}"
+        );
+        assert!(
+            !arguments.contains("otp"),
+            "{name}: the warning names a code field: {warn}"
+        );
+        assert!(
+            !arguments.contains("expires_at"),
+            "{name}: the warning names the expiry: {warn}"
+        );
+    }
+}
+
+/// The text a warning gets for a database error: every cause of the chain in order, so the server's
+/// message reaches the log (the `Display` of the driver's error alone is `db error`).
+#[test]
+fn the_error_chain_of_a_warning_names_every_cause_in_order() {
+    #[derive(Debug)]
+    struct Link(&'static str, Option<Box<Link>>);
+    impl std::fmt::Display for Link {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Link {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|cause| cause as _)
+        }
+    }
+    let chain = Link(
+        "db error",
+        Some(Box::new(Link(
+            "ERROR: refused",
+            Some(Box::new(Link("deepest", None))),
+        ))),
+    );
+    assert_eq!(
+        crate::error_chain(&chain),
+        "db error: ERROR: refused: deepest"
+    );
+    assert_eq!(crate::error_chain(&Link("alone", None)), "alone");
+    // one line whatever a cause says: a line break would split (or forge) a log line (VEZHA-229 TL)
+    let broken = Link(
+        "db error",
+        Some(Box::new(Link("first\nWARN forged line\r\nsecond", None))),
+    );
+    assert_eq!(
+        crate::error_chain(&broken),
+        "db error: first WARN forged line  second"
+    );
+}
+
+const GRPC_MODES_SOURCE: &str = include_str!("grpc_modes.rs");
+
+/// The log sites of a `tokio_postgres` error (VEZHA-229 TL): none prints the error's `Debug` form
+/// (`?err`), which carries the DETAIL of a constraint failure (the failing row, a one-time code
+/// included); each goes through `error_chain`, and `error_chain` itself never reads the detail, the
+/// hint or the context. A new log site of a database error belongs in this list.
+#[test]
+fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() {
+    let main = main_production_source();
+    // the whole file: `grpc_modes.rs` has `#[cfg(test)]` items before its production log sites, and
+    // each site is found by its message, the first occurrence of which is the production one
+    let grpc = GRPC_MODES_SOURCE;
+    let sites: [(&str, &str); 8] = [
+        (main, "\"db error looking up server\""),
+        (main, "\"cluster membership lookup failed\""),
+        (
+            main,
+            "\"account status lookup failed; refusing the request\"",
+        ),
+        (main, "\"postgres connection task ended with error\""),
+        (grpc, "\"persist identity secret\""),
+        (grpc, "\"grpc database operation failed\""),
+        (grpc, "\"ensure_ca_credentials failed\""),
+        (
+            main,
+            "fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {",
+        ),
+    ];
+    for (source, message) in sites {
+        let at = source
+            .find(message)
+            .unwrap_or_else(|| panic!("the log site {message} is gone"));
+        // a log call: from its `error!(`/`warn!(` to its message; `db_error`: its whole body
+        let call = if message.starts_with("fn ") {
+            &source[at..at + source[at..].find("\n}\n").expect("end of the function")]
+        } else {
+            &source[source[..at].rfind("!(").expect("a macro call")..at]
+        };
+        assert!(
+            call.contains("error_chain("),
+            "{message} does not log through error_chain: {call}"
+        );
+        assert!(
+            !call.contains("?err") && !call.contains("?e,"),
+            "{message} logs the Debug form of a database error: {call}"
+        );
+    }
+    let chain_start = main.find("fn error_chain(").expect("error_chain exists");
+    let chain_end = chain_start
+        + main[chain_start..]
+            .find("\n}\n")
+            .expect("end of error_chain");
+    let chain = &main[chain_start..chain_end];
+    for field in [
+        ".detail(", ".hint(", ".where_(", ".column(", ".table(", ".schema(",
+    ] {
+        assert!(
+            !chain.contains(field),
+            "error_chain reads {field}: the detail of a database error is not for a log"
+        );
+    }
+}
+
+/// No `INSERT INTO otps` of the production code has its result dropped, and a new writer of the
+/// table has to be looked at here (today: the join mint, the reconnect mint, the channel
+/// verification mail).
+#[test]
+fn every_insert_into_otps_in_production_code_has_its_result_handled() {
+    let source = main_production_source();
+    let writers: Vec<usize> = source
+        .match_indices("INTO otps")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        writers.len(),
+        3,
+        "the writers of `otps` changed: the join mint, the reconnect mint, the channel code"
+    );
+    for at in writers {
+        let before = &source[at.saturating_sub(100)..at];
+        assert!(
+            !before.contains("let _ ="),
+            "an `INSERT INTO otps` has its result dropped: ...{before}"
+        );
+    }
+}
+
+/// The warnings logged so far that name `subject`.
+fn warnings_naming(subject: &str) -> Vec<String> {
+    crate::enrolment_otp_tests::capture_warnings()
+        .text()
+        .lines()
+        .filter(|line| line.contains(subject))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A trigger that refuses every insert and update of a join or reconnect row of `otps`: the
+/// legacy tables (what enrolment reads) are not touched, so only the unified statement fails.
+const REFUSE_UNIFIED_OTP_ROWS: &str = "\
+    CREATE FUNCTION refuse_unified_otp() RETURNS trigger LANGUAGE plpgsql AS $$ \
+    BEGIN RAISE EXCEPTION 'unified otps row refused by the test'; END $$; \
+    CREATE TRIGGER refuse_unified_otp BEFORE INSERT OR UPDATE ON otps FOR EACH ROW \
+    WHEN (NEW.otp_type IN ('cluster_join', 'server_reconnect')) EXECUTE FUNCTION refuse_unified_otp()";
+
+/// One mint route whose unified `otps` statement fails: the mint still answers 200 with the code the
+/// legacy row holds and enrolment accepts, the failure is ONE warning that names the subject and the
+/// database's own message and never a code, and once the table works again nothing more is logged.
+async fn a_failing_unified_row_is_logged_and_the_mint_goes_on(join: bool) {
+    assert_clean_environment();
+    crate::enrolment_otp_tests::capture_warnings();
+    let (path, legacy, unified, subject_sql) = if join {
+        (
+            GENERATE_OTP,
+            "SELECT otp FROM cluster_join_otps WHERE cluster_id = '{cluster_id}'",
+            "SELECT otp FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster_id}'",
+            "SELECT '{cluster_id}'::text",
+        )
+    } else {
+        (
+            RECONNECT_OTP,
+            "SELECT otp FROM server_reconnect_otps WHERE server_id = '{server_id}'",
+            "SELECT otp FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'",
+            "SELECT '{server_id}'::text",
+        )
+    };
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let subject = scalar(&built, subject_sql).await;
+    let subject_id: uuid::Uuid = subject.parse().expect("the subject is a UUID");
+    let probe = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "unified-otp-probe",
+    )
+    .await
+    .expect("connect the probe");
+    let mint = || async {
+        let response = call(&built, Some(Who::Owner), "POST", path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        let body = response.json();
+        assert!(body["expiresAt"].is_string(), "{body}");
+        body["otp"].as_str().expect("otp").to_string()
+    };
+
+    // a healthy mint writes both rows and logs nothing
+    let first = mint().await;
+    assert_eq!(scalar(&built, legacy).await, first);
+    assert_eq!(scalar(&built, unified).await, first);
+    assert_eq!(warnings_naming(&subject), Vec::<String>::new());
+
+    // the unified statement fails: the mint still works, and says so once
+    probe
+        .batch_execute(REFUSE_UNIFIED_OTP_ROWS)
+        .await
+        .expect("install the refusing trigger");
+    let second = mint().await;
+    assert_ne!(second, first);
+    assert_eq!(
+        scalar(&built, legacy).await,
+        second,
+        "the legacy row, which enrolment reads, holds the new code"
+    );
+    assert_eq!(
+        scalar(&built, unified).await,
+        first,
+        "the unified row is the stale one: that is what the warning is about"
+    );
+    let lines = warnings_naming(&subject);
+    assert_eq!(lines.len(), 1, "exactly one warning: {lines:?}");
+    let line = &lines[0];
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains("unified otps row refused by the test"),
+        "the database's own message is in the warning: {line}"
+    );
+    let without_subject = line.replace(&subject, "<subject>");
+    for code in [first.as_str(), second.as_str()] {
+        assert!(
+            !without_subject.contains(code),
+            "the code {code} was logged: {line}"
+        );
+    }
+
+    // enrolment reads the legacy row: the new code works, the replaced one does not
+    let check = |code: String| {
+        let probe = &probe;
+        async move {
+            if join {
+                crate::grpc_modes::validate_join_otp(
+                    probe,
+                    subject_id,
+                    &code,
+                    crate::datetime::now(),
+                    60,
+                )
+                .await
+            } else {
+                crate::grpc_modes::validate_reconnect_otp(
+                    probe,
+                    subject_id,
+                    &code,
+                    crate::datetime::now(),
+                    60,
+                )
+                .await
+            }
+        }
+    };
+    assert!(!check(first.clone()).await.expect("check the old code"));
+    assert!(check(second.clone()).await.expect("check the new code"));
+
+    // the table works again: both rows agree again and nothing more is logged
+    probe
+        .batch_execute("DROP TRIGGER refuse_unified_otp ON otps")
+        .await
+        .expect("remove the refusing trigger");
+    let third = mint().await;
+    assert_eq!(scalar(&built, legacy).await, third);
+    assert_eq!(scalar(&built, unified).await, third);
+    assert_eq!(warnings_naming(&subject), lines, "nothing more is logged");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_join_otp_whose_unified_row_fails_is_still_minted_and_the_failure_is_logged_without_the_code()
+ {
+    a_failing_unified_row_is_logged_and_the_mint_goes_on(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reconnect_otp_whose_unified_row_fails_is_still_minted_and_the_failure_is_logged_without_the_code()
+ {
+    a_failing_unified_row_is_logged_and_the_mint_goes_on(false).await;
+}
+
+// --- QA of VEZHA-229: constraint detail, the legacy row, a lost connection, a burst -------------
+
+/// A mint route with its database: the world the QA tests below share.
+struct UnifiedOtpWorld {
+    built: Built,
+    probe: tokio_postgres::Client,
+    join: bool,
+    path: &'static str,
+    subject: String,
+    subject_id: uuid::Uuid,
+    legacy_sql: &'static str,
+    unified_sql: &'static str,
+    legacy_table: &'static str,
+}
+
+impl UnifiedOtpWorld {
+    async fn create(join: bool) -> Self {
+        assert_clean_environment();
+        crate::enrolment_otp_tests::capture_warnings();
+        let (path, legacy_sql, unified_sql, subject_sql, legacy_table) = if join {
+            (
+                GENERATE_OTP,
+                "SELECT otp FROM cluster_join_otps WHERE cluster_id = '{cluster_id}'",
+                "SELECT otp FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster_id}'",
+                "SELECT '{cluster_id}'::text",
+                "cluster_join_otps",
+            )
+        } else {
+            (
+                RECONNECT_OTP,
+                "SELECT otp FROM server_reconnect_otps WHERE server_id = '{server_id}'",
+                "SELECT otp FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'",
+                "SELECT '{server_id}'::text",
+                "server_reconnect_otps",
+            )
+        };
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let subject = scalar(&built, subject_sql).await;
+        let subject_id: uuid::Uuid = subject.parse().expect("the subject is a UUID");
+        let probe = crate::connect_postgres(
+            built.app.db.as_ref().expect("a database").url(),
+            "unified-otp-qa-probe",
+        )
+        .await
+        .expect("connect the probe");
+        UnifiedOtpWorld {
+            built,
+            probe,
+            join,
+            path,
+            subject,
+            subject_id,
+            legacy_sql,
+            unified_sql,
+            legacy_table,
+        }
+    }
+
+    async fn mint_response(&self) -> super::http_harness::HttpResponse {
+        call(&self.built, Some(Who::Owner), "POST", self.path, None).await
+    }
+
+    async fn mint(&self) -> String {
+        let response = self.mint_response().await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        response.json()["otp"].as_str().expect("otp").to_string()
+    }
+
+    async fn legacy(&self) -> String {
+        scalar(&self.built, self.legacy_sql).await
+    }
+
+    async fn unified(&self) -> String {
+        scalar(&self.built, self.unified_sql).await
+    }
+
+    /// The warnings and errors logged so far that name this world's subject, with the subject masked
+    /// so that a code can be searched for in them.
+    fn lines(&self) -> Vec<String> {
+        warnings_naming(&self.subject)
+    }
+
+    fn masked(&self, line: &str) -> String {
+        line.replace(&self.subject, "<subject>")
+    }
+
+    async fn enrolment_accepts(&self, code: &str) -> bool {
+        if self.join {
+            crate::grpc_modes::validate_join_otp(
+                &self.probe,
+                self.subject_id,
+                code,
+                crate::datetime::now(),
+                60,
+            )
+            .await
+        } else {
+            crate::grpc_modes::validate_reconnect_otp(
+                &self.probe,
+                self.subject_id,
+                code,
+                crate::datetime::now(),
+                60,
+            )
+            .await
+        }
+        .expect("check the code")
+    }
+}
+
+/// The premise of the detail-leak check, on a real driver error: the database puts the failing key
+/// into the DETAIL of a unique violation, and `error_chain` (the `Display` chain the two warnings
+/// print) never carries it, while the `Debug` of the same error (what `db_error` logs for the legacy
+/// statements) does. If a driver update ever started printing the detail in `Display`, this fails.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_error_chain_of_a_real_unique_violation_never_prints_the_key_in_its_detail() {
+    let world = UnifiedOtpWorld::create(true).await;
+    world
+        .probe
+        .batch_execute("CREATE TEMP TABLE qa229_codes (otp TEXT PRIMARY KEY)")
+        .await
+        .expect("create the scratch table");
+    world
+        .probe
+        .execute("INSERT INTO qa229_codes (otp) VALUES ($1)", &[&"424242"])
+        .await
+        .expect("first insert");
+    let err = world
+        .probe
+        .execute("INSERT INTO qa229_codes (otp) VALUES ($1)", &[&"424242"])
+        .await
+        .expect_err("the second insert violates the primary key");
+    let detail = err
+        .as_db_error()
+        .and_then(|db| db.detail())
+        .expect("a unique violation carries a detail");
+    assert!(
+        detail.contains("424242"),
+        "premise: the database's detail names the key: {detail}"
+    );
+    assert!(
+        format!("{err:?}").contains("424242"),
+        "premise: the Debug form of the error carries the detail"
+    );
+    let chain = crate::error_chain(&err);
+    assert!(
+        chain.contains("duplicate key value violates unique constraint"),
+        "the server's message is in the chain: {chain}"
+    );
+    // the diagnostic value that is safe is kept (VEZHA-229 TL): the SQLSTATE and the constraint name
+    assert!(
+        chain.contains("SQLSTATE 23505") && chain.contains("constraint qa229_codes_pkey"),
+        "the SQLSTATE and the constraint name are in the chain: {chain}"
+    );
+    assert!(!chain.contains('\n'), "one line: {chain}");
+    assert!(
+        !chain.contains("424242") && !chain.contains("already exists"),
+        "the chain must not carry the detail: {chain}"
+    );
+}
+
+/// A REAL constraint failure on the column that holds the code: a CHECK constraint the unified row of
+/// a join or reconnect code violates. The database's DETAIL of that failure is `Failing row contains
+/// (<type>, <subject>, <the code>, ...)`; the warning must name the constraint and the subject and
+/// still not the code.
+async fn a_check_constraint_failure_of_the_unified_row_never_logs_the_code(join: bool) {
+    let world = UnifiedOtpWorld::create(join).await;
+    let first = world.mint().await;
+    assert_eq!(world.unified().await, first);
+    world
+        .probe
+        .batch_execute(
+            "ALTER TABLE otps ADD CONSTRAINT qa229_no_codes \
+             CHECK (otp_type NOT IN ('cluster_join', 'server_reconnect') OR otp = 'never') NOT VALID",
+        )
+        .await
+        .expect("add the constraint");
+    // the premise: the same failure, hand-made with a known value, carries the value in its detail
+    let err = world
+        .probe
+        .execute(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+             VALUES ('cluster_join', $1, '987654', now())",
+            &[&uuid::Uuid::new_v4()],
+        )
+        .await
+        .expect_err("the constraint refuses a code");
+    assert!(
+        err.as_db_error()
+            .and_then(|db| db.detail())
+            .is_some_and(|detail| detail.contains("987654")),
+        "premise: the detail of the failure carries the failing row: {err:?}"
+    );
+    let second = world.mint().await;
+    assert_ne!(second, first);
+    assert_eq!(world.legacy().await, second);
+    assert_eq!(world.unified().await, first, "the unified row stayed stale");
+    let lines = world.lines();
+    assert_eq!(lines.len(), 1, "exactly one warning: {lines:?}");
+    let line = world.masked(&lines[0]);
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains("qa229_no_codes"),
+        "the constraint is named: {line}"
+    );
+    assert!(
+        !line.contains("Failing row"),
+        "the detail is logged: {line}"
+    );
+    for code in [first.as_str(), second.as_str()] {
+        assert!(!line.contains(code), "the code {code} was logged: {line}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_check_constraint_failure_of_the_unified_row_of_a_join_otp_never_logs_the_code() {
+    a_check_constraint_failure_of_the_unified_row_never_logs_the_code(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_check_constraint_failure_of_the_unified_row_of_a_reconnect_otp_never_logs_the_code() {
+    a_check_constraint_failure_of_the_unified_row_never_logs_the_code(false).await;
+}
+
+/// The LEGACY row is the real mint: when its statement fails the mint is refused (500, a body that
+/// names no code and no database message), the unified statement is never tried (the unified row
+/// stays what it was), the previous code still enrols, and no warning about the unified row is logged.
+async fn a_failing_legacy_row_refuses_the_mint_and_leaves_the_unified_row_alone(join: bool) {
+    let world = UnifiedOtpWorld::create(join).await;
+    let first = world.mint().await;
+    world
+        .probe
+        .batch_execute(&format!(
+            "CREATE FUNCTION refuse_legacy_otp() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'legacy otp row refused by the test'; END $$; \
+             CREATE TRIGGER refuse_legacy_otp BEFORE INSERT OR UPDATE ON {} \
+             FOR EACH ROW EXECUTE FUNCTION refuse_legacy_otp()",
+            world.legacy_table
+        ))
+        .await
+        .expect("install the refusing trigger");
+    let response = world.mint_response().await;
+    assert_eq!(
+        response.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        response.text()
+    );
+    assert!(
+        !response.text().contains("refused by the test") && !response.text().contains(&first),
+        "the body leaks: {}",
+        response.text()
+    );
+    assert_eq!(world.legacy().await, first, "the legacy row is untouched");
+    assert_eq!(world.unified().await, first, "the unified row is untouched");
+    assert!(
+        world
+            .lines()
+            .iter()
+            .all(|line| !line.contains("unified otps row")),
+        "no unified-row warning for a failed legacy mint: {:?}",
+        world.lines()
+    );
+    world
+        .probe
+        .batch_execute(&format!(
+            "DROP TRIGGER refuse_legacy_otp ON {}",
+            world.legacy_table
+        ))
+        .await
+        .expect("remove the trigger");
+    assert!(
+        world.enrolment_accepts(&first).await,
+        "the code of the last successful mint still enrols"
+    );
+    let third = world.mint().await;
+    assert_eq!(world.legacy().await, third);
+    assert_eq!(world.unified().await, third);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_legacy_row_of_a_join_otp_refuses_the_mint_and_leaves_the_unified_row_alone() {
+    a_failing_legacy_row_refuses_the_mint_and_leaves_the_unified_row_alone(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_legacy_row_of_a_reconnect_otp_refuses_the_mint_and_leaves_the_unified_row_alone()
+{
+    a_failing_legacy_row_refuses_the_mint_and_leaves_the_unified_row_alone(false).await;
+}
+
+/// QA's defect 2, fixed by the TL (VEZHA-229): the failing LEGACY statement is the real mint and goes
+/// through `db_error`, which used to log the `Debug` form of the database error. A CHECK constraint
+/// on the legacy table fails the update of the existing row with `DETAIL: Failing row contains
+/// (<subject>, <the new code>, ...)`. The answer is the fixed 500 of VEZHA-182 (no constraint name,
+/// no database text, no code) and the log line names the message, the SQLSTATE and the constraint
+/// and carries neither the failing row (which holds the subject, hence none here) nor a code.
+async fn a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(join: bool) {
+    let world = UnifiedOtpWorld::create(join).await;
+    let first = world.mint().await;
+    let (constraint, fixed) = if join {
+        ("tl229_legacy_join", "failed to persist cluster join OTP")
+    } else {
+        ("tl229_legacy_reconnect", "failed to persist reconnect OTP")
+    };
+    world
+        .probe
+        .batch_execute(&format!(
+            "ALTER TABLE {} ADD CONSTRAINT {constraint} CHECK (otp = 'never') NOT VALID",
+            world.legacy_table
+        ))
+        .await
+        .expect("add the constraint");
+    // the premise: the same failure carries the failing row, with the subject, in its detail
+    let premise = world
+        .probe
+        .batch_execute(&format!(
+            "UPDATE {} SET otp = '987654' WHERE {} = '{}'",
+            world.legacy_table,
+            if join { "cluster_id" } else { "server_id" },
+            world.subject
+        ))
+        .await
+        .expect_err("the constraint refuses an update");
+    assert!(
+        premise
+            .as_db_error()
+            .and_then(|db| db.detail())
+            .is_some_and(|detail| detail.contains(&world.subject) && detail.contains("987654")),
+        "premise: the detail of the failure carries the failing row: {premise:?}"
+    );
+    let response = world.mint_response().await;
+    assert_eq!(
+        response.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        response.text()
+    );
+    let body = response.text();
+    assert!(body.contains(fixed), "the fixed text of the answer: {body}");
+    for hidden in [constraint, "violates", "Failing row", first.as_str()] {
+        assert!(!body.contains(hidden), "the body leaks `{hidden}`: {body}");
+    }
+    assert_eq!(world.legacy().await, first, "the legacy row is untouched");
+    let mine: Vec<String> = crate::enrolment_otp_tests::capture_warnings()
+        .text()
+        .lines()
+        .filter(|line| line.contains(constraint))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        mine.len(),
+        1,
+        "one error line names the constraint: {mine:?}"
+    );
+    let line = &mine[0];
+    assert!(line.contains(fixed), "the message of the call site: {line}");
+    assert!(
+        line.contains("SQLSTATE 23514") && line.contains("violates check constraint"),
+        "the diagnostic value is kept: {line}"
+    );
+    for leaked in [world.subject.as_str(), "Failing row", "DETAIL", "detail:"] {
+        assert!(!line.contains(leaked), "`{leaked}` reached the log: {line}");
+    }
+    // no code: a code is six digits and nothing else of the line is a run of six digits
+    let digits = line
+        .as_bytes()
+        .split(|byte| !byte.is_ascii_digit())
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        digits < 6,
+        "a run of six digits (a code?) in the log: {line}"
+    );
+    assert!(
+        world.lines().is_empty(),
+        "nothing else names the subject: {:?}",
+        world.lines()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_check_failure_of_the_legacy_row_of_a_join_otp_is_logged_without_the_failing_row() {
+    a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_check_failure_of_the_legacy_row_of_a_reconnect_otp_is_logged_without_the_failing_row() {
+    a_check_failure_of_the_legacy_row_is_logged_without_the_failing_row(false).await;
+}
+
+/// The connection of the business database is really lost while the unified statement runs: a
+/// trigger on `otps` terminates the backend of its own session and waits (the statement never
+/// commits). The legacy row was committed before, so the mint answers 200 with the code enrolment
+/// accepts, ONE warning names the subject and no code, and the next mint reconnects and works.
+async fn a_connection_lost_during_the_unified_row_is_logged_and_the_mint_goes_on(join: bool) {
+    let world = UnifiedOtpWorld::create(join).await;
+    let first = world.mint().await;
+    world
+        .probe
+        .batch_execute(
+            "CREATE FUNCTION kill_unified_otp_session() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(5); RETURN NEW; END $$; \
+             CREATE TRIGGER kill_unified_otp_session BEFORE INSERT OR UPDATE ON otps \
+             FOR EACH ROW WHEN (NEW.otp_type IN ('cluster_join', 'server_reconnect')) \
+             EXECUTE FUNCTION kill_unified_otp_session()",
+        )
+        .await
+        .expect("install the trigger that kills the session");
+    let second = world.mint().await;
+    assert_ne!(second, first);
+    assert_eq!(world.legacy().await, second);
+    assert_eq!(world.unified().await, first, "the unified row never landed");
+    let lines = world.lines();
+    assert_eq!(lines.len(), 1, "exactly one warning: {lines:?}");
+    let line = world.masked(&lines[0]);
+    assert!(line.contains("WARN"), "{line}");
+    for code in [first.as_str(), second.as_str()] {
+        assert!(!line.contains(code), "the code {code} was logged: {line}");
+    }
+    assert!(world.enrolment_accepts(&second).await);
+    world
+        .probe
+        .batch_execute("DROP TRIGGER kill_unified_otp_session ON otps")
+        .await
+        .expect("remove the trigger");
+    // the next mint gets a fresh connection and writes both rows again
+    let third = world.mint().await;
+    assert_eq!(world.legacy().await, third);
+    assert_eq!(world.unified().await, third);
+    assert_eq!(world.lines(), lines, "nothing more is logged");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_connection_lost_during_the_unified_row_of_a_join_otp_is_logged_and_the_mint_goes_on() {
+    a_connection_lost_during_the_unified_row_is_logged_and_the_mint_goes_on(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_connection_lost_during_the_unified_row_of_a_reconnect_otp_is_logged_and_the_mint_goes_on()
+ {
+    a_connection_lost_during_the_unified_row_is_logged_and_the_mint_goes_on(false).await;
+}
+
+/// A burst of mints of one subject: with a healthy table not one line is logged, with a failing
+/// unified table every call answers 200 and logs exactly one warning (no call's warning is lost or
+/// doubled), and no code of the burst is in any of them.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_burst_of_join_mints_logs_nothing_when_healthy_and_one_warning_per_call_when_failing() {
+    const BURST: usize = 12;
+    let world = UnifiedOtpWorld::create(true).await;
+    let healthy: Vec<String> =
+        futures_util::future::join_all((0..BURST).map(|_| world.mint())).await;
+    assert_eq!(world.lines(), Vec::<String>::new(), "a healthy burst logs");
+    assert!(healthy.contains(&world.legacy().await));
+    world
+        .probe
+        .batch_execute(REFUSE_UNIFIED_OTP_ROWS)
+        .await
+        .expect("install the refusing trigger");
+    let failing: Vec<String> =
+        futures_util::future::join_all((0..BURST).map(|_| world.mint())).await;
+    assert!(
+        failing.contains(&world.legacy().await),
+        "the legacy row holds one of the codes of the burst"
+    );
+    let lines = world.lines();
+    assert_eq!(lines.len(), BURST, "one warning per call: {lines:?}");
+    for line in lines {
+        let line = world.masked(&line);
+        for code in healthy.iter().chain(failing.iter()) {
+            assert!(!line.contains(code), "the code {code} was logged: {line}");
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn upgrade_hands_the_connected_agent_command_19_with_the_checksum_of_the_installed_binary() {

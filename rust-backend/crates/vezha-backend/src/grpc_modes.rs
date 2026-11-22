@@ -3675,7 +3675,7 @@ impl GrpcRuntimeState {
                     .await
                     .map(Arc::new)
                     .map_err(|e| {
-                        error!(?e, "ensure_ca_credentials failed");
+                        error!(error = %crate::error_chain(e.as_ref()), "ensure_ca_credentials failed");
                         fixed(Code::Internal, "[0x000C0010] CA initialisation failed")
                     })
             })
@@ -4385,7 +4385,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                     .await
                     .map(|_| ())
                     .map_err(|err| {
-                        error!(%server_id, ?err, "persist identity secret");
+                        error!(%server_id, error = %crate::error_chain(&err), "persist identity secret");
                         fixed(Code::Internal, "[0x000C0012] persist identity secret")
                     })
                 })

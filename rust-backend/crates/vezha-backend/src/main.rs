@@ -2934,7 +2934,7 @@ pub(crate) async fn connect_postgres_within(
 
     tokio::spawn(async move {
         if let Err(err) = task.await {
-            error!(?err, "postgres connection task ended with error");
+            error!(error = %error_chain(&err), "postgres connection task ended with error");
         }
     });
 
@@ -5525,7 +5525,7 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
         .map_err(|err| {
             warn!(
                 %user_id,
-                ?err,
+                error = %error_chain(&err),
                 "account status lookup failed; refusing the request"
             );
             account_status_unavailable()
@@ -7208,8 +7208,11 @@ async fn generate_join_otp(
             .await
             .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
         // Write to unified otps table (enrolment reads only the legacy table; the count is
-        // reset here too so the two rows never disagree)
-        let _ = client
+        // reset here too so the two rows never disagree). VEZHA-229: the row is only read back
+        // by the start-up hydration, so a failure does not fail the mint (the legacy row, which
+        // enrolment reads, is stored), but it is no longer swallowed: the warning names the
+        // cluster and the database's error, never the code.
+        if let Err(e) = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('cluster_join', $1, $2, $3) \
@@ -7217,7 +7220,10 @@ async fn generate_join_otp(
                  SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&cluster_id, &otp, &expires_at],
             )
-            .await;
+            .await
+        {
+            warn!(error = %error_chain(&e), %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
+        }
 
         // VEZHA-226: a SUCCESSFUL mint of a code that enrols a server is a sensitive allowed
         // action like the exec / VNC / container / integrity rows (VEZHA-211, VEZHA-217): one
@@ -7354,8 +7360,8 @@ async fn generate_reconnect_otp(
             )
             .await
             .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
-        // Write to unified otps table (see the join route)
-        let _ = client
+        // Write to unified otps table (see the join route, VEZHA-229: logged, never swallowed)
+        if let Err(e) = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('server_reconnect', $1, $2, $3) \
@@ -7363,7 +7369,10 @@ async fn generate_reconnect_otp(
                  SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&server_id, &otp, &expires_at],
             )
-            .await;
+            .await
+        {
+            warn!(error = %error_chain(&e), %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
+        }
 
         // VEZHA-226: see `generate_join_otp`; the row is under the cluster of the SERVER.
         write_audit_log(
@@ -16280,7 +16289,8 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
                     // one line: a message of a RAISE in a trigger may hold a line break
                     text.replace(['\r', '\n'], " ")
                 }
-                None => cause.to_string(),
+                // one line as well: no cause of a chain may split a log line in two
+                None => cause.to_string().replace(['\r', '\n'], " "),
             },
         );
         current = cause.source();
@@ -22575,7 +22585,7 @@ async fn lookup_server_cluster(
             )
             .await
             .map_err(|e| {
-                error!(?e, "db error looking up server");
+                error!(error = %error_chain(&e), "db error looking up server");
                 ApiError::internal(0x00030023, "database error")
             })?;
         let Some(record) = row else {
@@ -22625,7 +22635,7 @@ impl LookupFailure {
 
     fn query_failed(self, err: &tokio_postgres::Error) -> Result<(), ApiError> {
         if self == LookupFailure::Surface {
-            warn!(?err, "cluster membership lookup failed");
+            warn!(error = %error_chain(err), "cluster membership lookup failed");
         }
         self.fold(ApiError::internal(
             ERR_MEMBERSHIP_LOOKUP_FAILED,

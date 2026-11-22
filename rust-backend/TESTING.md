@@ -2597,6 +2597,70 @@ an agent that is really connected to the hub.
   `server_role_gate_tests.rs` (the constant, the ladder, the refusal text). Whether Manager should keep the
   right is the owner's call (`PINNED_QUESTIONABLE`): it is a change of the constant and of the Manager
   rows and dedicated tests above.
+- **The unified `otps` row of a join / reconnect mint (VEZHA-229, part 2) and the open owner decision about
+  pre-VEZHA-197 codes (part 1).** Both mint routes write the code twice: to the legacy table that enrolment
+  reads (`cluster_join_otps`, `server_reconnect_otps`; `grpc_modes.rs` `take_attempt_sql`) and to the unified
+  `otps` row. That second statement was `let _ =`: a failure left the legacy row fresh, the unified row stale
+  and no trace. Readers of `otps` for these two types, found by grep over `rust-backend/`, `stack/`, `agent/`,
+  `frontend/`: only the start-up hydration in `main.rs` (`SELECT ... FROM otps` into `store.otps`; nothing
+  in production code consults that map for these types, the other `store.otps` uses are `remove`s and the
+  `email_verify` type), plus the fixture, the characterization snapshots and tests. Because a reader exists the
+  write is KEPT (no snapshot changes) and its failure is logged: one `warn` per failed mint with the subject
+  (`cluster_id` / `server_id`) and the database error (`error_chain`, every cause of the chain: the `Display` of the driver error alone is only `db error`, and the `Display` of a `DbError` appends its `DETAIL` and `HINT` lines, which carry the failing row or key of a constraint failure: `error_chain` therefore writes a `DbError` as severity, message, SQLSTATE and the constraint NAME (when there is one) on one line and never its detail, hint, context or column: found by the QA of VEZHA-229 with a real unique violation, the SQLSTATE and constraint name kept by the TL), never the code or its
+  expiry; the mint still answers 200, since the code enrolment reads is stored. Tests, in
+  `http_characterization_clusters_tests.rs`: DB tier
+  `a_join_otp_whose_unified_row_fails_is_still_minted_and_the_failure_is_logged_without_the_code` and
+  `a_reconnect_otp_whose_unified_row_fails_is_still_minted_and_the_failure_is_logged_without_the_code` (a
+  trigger refuses the unified row: 200, the legacy row holds the new code and enrolment accepts it while the old
+  one is refused, exactly one warning that names the subject and the trigger's message and no code, nothing more
+  once the trigger is dropped; they use the process-wide warning capture of `enrolment_otp_tests`), plain tier
+  `the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_never_swallowed` and
+  `every_insert_into_otps_in_production_code_has_its_result_handled` (source pins), `the_error_chain_of_a_warning_names_every_cause_in_order` (the helper). Not rate limited: a mint is
+  an authenticated Admin or Owner call, one warning per call (as the neighbouring housekeeping warning of the
+  channel delete); the start-up hydration still ignores a failed read of `otps` (`if let Ok`), out of scope. Found by the QA with a real CHECK constraint on `cluster_join_otps` and FIXED by the TL in this item (the user's rule: what review finds is fixed in the ticket's scope): a failed LEGACY statement (the real mint, answered 500) goes through `db_error`, which logged the driver error with `{:?}`, and the Debug form carries the DETAIL (`Failing row contains (<cluster>, <code>, ...)`). `db_error` (about 190 statements) and the other log sites of a `tokio_postgres` error that printed the Debug form (`db_status` of the gRPC paths, the identity-secret write, the CA initialisation (its anyhow chain holds the driver error), the server lookup of the socket paths, the membership lookup, the account-status lookup, the connection task) now log `error_chain` (severity, message, SQLSTATE, constraint name; never the detail), and the client-visible answers did not change (the fixed texts of VEZHA-182; no snapshot changed). Pinned by `a_failed_statement_is_logged_without_the_detail_of_the_database_error` (plain, a fake server that sends a detail, a hint and a context), `the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form` (plain, source pin) and, with a real CHECK on each legacy table, `a_check_failure_of_the_legacy_row_of_a_join_otp_is_logged_without_the_failing_row` and its reconnect twin (DB). Still logged with the plain `%e` (only `db error`, no detail; the diagnostic value is lost, not a leak) at many `warn!(%e, ...)` sites of `main.rs`, `alert_eval.rs` and `notify.rs`: a candidate to route through `error_chain` one day. A SQL message itself can carry a value in rare cases (`invalid input syntax for type uuid: "<value>"` of a text cast inside a statement); the helper keeps messages.
+
+  **Open owner decision (part 1, NOT done, no code or migration ships for it).** A join or reconnect code that a
+  Viewer or Manager minted before the VEZHA-197 deploy stays valid for up to 10 minutes after it was minted (the
+  enrolment checks `expires_at > now` on the legacy tables), so the window closes by itself 10 minutes after the
+  last replica of the old build stopped serving. If the owner wants it closed at once, the proposal is ONE run,
+  not a startup statement (the schema SQL of `main.rs` runs on EVERY start and replica: a `DELETE` there would
+  destroy valid codes at every restart; the project has no versioned migration runner, so the one-off must be
+  applied as a reviewed migration step by whoever holds the database superuser role):
+  ```sql
+  BEGIN;
+  DELETE FROM cluster_join_otps;
+  DELETE FROM server_reconnect_otps;
+  DELETE FROM otps WHERE otp_type IN ('cluster_join', 'server_reconnect');
+  COMMIT;
+  ```
+  When: after EVERY `business-api` replica (the only mode that serves the mint routes; `enrollment` only checks codes) is on the VEZHA-197 build, because an old replica
+  keeps minting codes for any member; the order is: finish the update, run the statements, done (the in-memory
+  copy of these codes in a running replica is never consulted by enrolment, so no restart is needed). Cost:
+  nothing records who minted a code, so every code that is still valid is deleted, an Admin's or Owner's
+  included: any code minted in the last 10 minutes must be re-minted (rows older than that are expired and their
+  loss changes nothing; `... WHERE expires_at > now()` would delete only the live ones with the same effect).
+  Check before and after with `SELECT count(*) FROM cluster_join_otps WHERE expires_at > now()` (and the same on
+  `server_reconnect_otps`). This is the owner's decision and the text is the whole of it: the item changed
+  nothing under `stack/`, so the operator guide `stack/DEPLOY.md` does not carry it; if the owner decides to run it, the
+  same statements, the same preconditions (every `business-api` replica on the new image first) and the
+  warning not to put it in a start-up script or an init container (it would delete the live codes at every
+  restart) belong in the update steps of that guide, as a separate change.
+
+  **After the merge into the VEZHA-239 tip (TL review, second pass).** `error_chain` exists ONCE (the one
+  documented before `db_error`, introduced by VEZHA-239 from this item's first TL branch; the byte-identical
+  copy of this branch was dropped in the merge) and `db_error`, `db_status` and the other database-error log
+  sites (`connect_postgres_within`, `read_account_standing`, `get_server_cluster_id`, the membership lookup,
+  `ensure_ca_credentials`, the identity-secret persist) all log through it (the log sites of a statement's database error that this item and VEZHA-239 touch use no
+  `Debug` form; pinned by `the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form`, and the
+  chain is one line whatever a cause says). The QA's Low finding (a failed LEGACY insert went through `db_error`, which logged
+  the `Debug` form with the `DETAIL`) is therefore fixed on the merged tree, and is pinned by the QA's real
+  unique/check-violation tests and by `a_failed_statement_is_logged_without_the_detail_of_the_database_error`.
+  Remaining `Debug` log sites (not touched, outside this item): the pool-checkout failures (`grpc: business
+  database unavailable`, `policy loop: db unavailable`, `alert_eval`, `notify`), which hold a connection error
+  and not a statement's `DbError`, and the `Status` of `policy refresh failed` (the fixed-text status of
+  `db_status`). Residual to know: the MESSAGE of a database error (which `error_chain` does log) can quote a
+  rejected literal for a parse failure such as 22P02; the unified `otps` statement binds typed parameters, so
+  that cannot arise on it.
 - **Email verification abuse caps (VEZHA-201).** VEZHA-102 limits the guesses at ONE emailed code (five);
   nothing limited the codes, channels or addresses one member could use, so the platform could be made to
   mail a third party's address again and again (every channel every two minutes) and the 6-digit codes
