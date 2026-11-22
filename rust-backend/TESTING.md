@@ -7706,7 +7706,12 @@ both versions (the scrub of Enrollment covers decode errors and the size limit o
   (plain tier) holds the 0.14 behaviour; planted: the Enrollment server given a signal that never fires fails it
   ("still accepts new connections"). An agent that loses its stream reconnects either way (the agent's
   `reconnect_loop`; the refusal case itself was not exercised with a real agent); a rolling restart now sees a refusal
-  instead of a hang.
+  instead of a hang. VEZHA-192 FIX (flake): the test used to send the stop signal right after `send_request`, which
+  only queues the HEADERS; under load the server answered with a GOAWAY below the id of the call, refused it, and the
+  later `send_data` failed with `InactiveStreamId` (14 of 30 runs on a 4-CPU cpuset, 9 of 30 with six CPU burners
+  added). The test now sends two PINGs (the second after the first answer) before the signal: the server reads the
+  frames of a connection in order, so the second answer proves it has seen the call. After the change: 0 failures in
+  60 runs under the same load; the planted never-stopping Enrollment server still fails it.
 * *Unscrubbed tonic texts (QA's note), decision: not scrubbed here.* The texts are constants of the library
   (`Content is compressed with <encoding> which isn't supported` echoes the caller's own header value back to the
   caller; the others hold no value at all), name no message type, field, size or code path of ours, and are the
