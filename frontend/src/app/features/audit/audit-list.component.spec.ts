@@ -99,6 +99,52 @@ describe('AuditListComponent', { timeout: CASE_TIMEOUT_MS }, () => {
     expect(component.loading()).toBe(false);
   });
 
+  // VEZHA-207: a Viewer or Manager is refused with a 403 and its own text; the page showed only
+  // the (over HTTP/2 empty) statusText: "Failed to load audit log: ".
+  it('should show the server message of a 403 refusal', () => {
+    const httpError = new HttpErrorResponse({
+      status: 403,
+      statusText: '',
+      error: { error: 'Admin or Owner role required to read the audit log', code: '0x00070005' },
+    });
+    auditServiceSpy.getByCluster.mockReturnValue(throwError(() => httpError));
+
+    component.ngOnInit();
+
+    expect(component.errorMessage()).toBe(
+      'Failed to load audit log: Admin or Owner role required to read the audit log',
+    );
+  });
+
+  it('should render the server message of a 403 refusal on the page', () => {
+    auditServiceSpy.getByCluster.mockReturnValue(
+      throwError(
+        () =>
+          new HttpErrorResponse({
+            status: 403,
+            statusText: 'Forbidden',
+            error: { error: 'Admin or Owner role required to read the audit log' },
+          }),
+      ),
+    );
+
+    component.ngOnInit();
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.textContent).toContain(
+      'Admin or Owner role required to read the audit log',
+    );
+  });
+
+  it('should fall back to the status text when the body carries no message', () => {
+    const httpError = new HttpErrorResponse({ status: 403, statusText: 'Forbidden', error: null });
+    auditServiceSpy.getByCluster.mockReturnValue(throwError(() => httpError));
+
+    component.ngOnInit();
+
+    expect(component.errorMessage()).toBe('Failed to load audit log: Forbidden');
+  });
+
   it('should handle loading error with generic error', () => {
     auditServiceSpy.getByCluster.mockReturnValue(throwError(() => new Error('fail')));
 
