@@ -103,7 +103,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "`Enrollment/MintCert`: the `ca_credentials` first-use race between two replicas",
-        "needs two processes racing on an empty `ca_credentials` table; by code reading (`ensure_ca_credentials`, `ON CONFLICT DO NOTHING` and a re-select). The 30-minute token expiry IS tested: the lifetime is wall-clock, so `a_bootstrap_token_expires_thirty_minutes_after_it_was_issued` moves it with a cfg(test)-only seam (`GrpcRuntimeState::age_bootstrap_tokens`)",
+        "needs two processes racing on an empty `ca_credentials` table; by code reading (`ensure_ca_credentials`, `ON CONFLICT DO NOTHING` and a re-select). The 30-minute token expiry IS tested: the lifetime is counted on the DATABASE clock (VEZHA-168), so `a_bootstrap_token_expires_thirty_minutes_after_it_was_issued` moves it with a cfg(test)-only seam that rewrites the stored `expires_at` (`GrpcRuntimeState::age_bootstrap_tokens`)",
     ),
     (
         "the exact edge of the identity proof's +-120 s window (a boundary of one second)",
@@ -184,10 +184,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "enrollment_persisted_rows",
         "SEVERITY LOW (was LOW: VEZHA-167 fixed the rest; what is left is listed here). A successful JoinWithOtp, ReconnectWithOtp and MintCert each write ONE audit_log row (`AgentEnroll`, `AgentReconnect`, `AgentCertMint`: actor type Agent, the server as the actor, its cluster, ids only) in the same statement as the redemption or the store of the secret, and the redemptions also delete the unified `otps` row, so a spent code is gone from both tables (`enrollment_persisted_rows`, tests of `enrolment_audit_tests`). What is left: (a) the agent's CONNECTION (the hello of AgentStream) still writes no row, so a connect and a takeover by a held code are only visible through the `AgentReconnect` row of the reconnect itself; (b) the audit insert is part of the redemption's statement, so an audit table that cannot be written fails the enrolment, the reconnect or the mint (the code is not spent, the secret not stored, the token comes back: the policy of the audit CTEs of the web writes, VEZHA-106), instead of enrolling without a trail. Proof: snapshot (VEZHA-167)",
-    ),
-    (
-        "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
-        "SEVERITY MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test (VEZHA-168)",
     ),
     (
         "a_stalled_tunnel_consumer_freezes_only_its_own_agent",
@@ -2075,7 +2071,7 @@ async fn enrollment_mint_matrix() {
         mint_row(
             &world,
             &client,
-            "the same token after that (consumed even though the mint failed)",
+            "the same token after that (it went with the server)",
             None,
             &join2.bootstrap_token,
         )
@@ -2083,7 +2079,7 @@ async fn enrollment_mint_matrix() {
         .0,
     );
 
-    // two mints of ONE token at the same time: the token map is behind one lock
+    // two mints of ONE token at the same time: the take is one DELETE ... RETURNING
     let otp = world.http_join_otp("c_main").await;
     let join3 = client
         .join_with_otp(join_request(world.id("c_main"), &otp))
@@ -2587,7 +2583,7 @@ async fn the_enrollment_error_messages_tell_an_attacker_nothing_about_which_chec
          of another subject, so the three methods do not leak which part was wrong. A\n\
          malformed UUID is the one difference (InvalidArgument 0x000C000C), and it tells\n\
          only that the string is not a UUID.\n\n{}\n\n\
-         MintCert after a VALID token only: a deleted server is `NotFound [0x000C000B]` (see the mint matrix).",
+         MintCert after a VALID token only: a deleted server's tokens went with it (VEZHA-168), so the token is refused like any other (see the mint matrix).",
         lines.join("\n")
     );
     record("enrollment_error_oracle", &world.norm().text(&text));
@@ -4338,11 +4334,11 @@ async fn the_legacy_column_variant_of_the_redeem_is_atomic_and_one_code_makes_on
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_bootstrap_token_is_valid_only_in_the_process_that_issued_it() {
-    // JoinWithOtp consumes the OTP and creates the server, THEN returns a token that
-    // lives in this process's memory: if the mint reaches another replica (or the
-    // process restarted), the OTP is spent, the server exists, and the token is
-    // refused
+async fn a_bootstrap_token_is_valid_across_replicas_and_restarts() {
+    // VEZHA-168 flipped this pin DELIBERATELY (it was `..._valid_only_in_the_process_that_issued_it`):
+    // JoinWithOtp consumes the OTP and creates the server, THEN hands out a token. The token is a
+    // row of `bootstrap_tokens` (its SHA-256 only), so a MintCert that reaches another replica, or a
+    // process that restarted in between, honours it, exactly once.
     let world = World::create().await;
     let url = world.app.db.as_ref().unwrap().url().to_string();
     let first = Enrollment::start(&world.app.state).await;
@@ -4358,24 +4354,32 @@ async fn a_bootstrap_token_is_valid_only_in_the_process_that_issued_it() {
         .join_with_otp(join_request(main, "222222"))
         .await
         .expect("join on replica 1");
-    let status = client_2
+    let after = probe(&world, main, world.id("owner")).await;
+    assert_eq!(after.servers - before.servers, 1, "the server exists");
+    assert_eq!(after.join_otps, 0, "the OTP is spent");
+    // replica 2 honours the token replica 1 issued ...
+    client_2
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: joined.bootstrap_token.clone(),
         })
         .await
-        .expect_err("replica 2 does not know the token");
-    assert_eq!(status.code(), tonic::Code::Unauthenticated);
-    let after = probe(&world, main, world.id("owner")).await;
-    assert_eq!(after.servers - before.servers, 1, "the server exists");
-    assert_eq!(after.join_otps, 0, "the OTP is spent");
-    // the refusal did not burn the token on replica 1
-    client_1
-        .mint_cert(grpc::MintCertRequest {
-            bootstrap_token: joined.bootstrap_token,
-        })
-        .await
-        .expect("replica 1 still honours its own token");
-    // a restarted process forgets every token it issued
+        .expect("replica 2 honours the token of replica 1");
+    // ... once: it is spent on every replica
+    for (name, client) in [("replica 1", &client_1), ("replica 2", &client_2)] {
+        let status = client
+            .mint_cert(grpc::MintCertRequest {
+                bootstrap_token: joined.bootstrap_token.clone(),
+            })
+            .await
+            .expect_err("a token is single use");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated, "{name}");
+        assert_eq!(
+            status.message(),
+            "[0x000C0004] Invalid bootstrap token",
+            "{name}"
+        );
+    }
+    // a restarted process still honours a token issued before the restart
     world.seed_join_otp("c_main", "222222", FUTURE).await;
     let joined = client_1
         .join_with_otp(join_request(main, "222222"))
@@ -4383,15 +4387,14 @@ async fn a_bootstrap_token_is_valid_only_in_the_process_that_issued_it() {
         .expect("join");
     drop(first);
     let restarted = Enrollment::start(&world.app.state).await;
-    let status = restarted
+    restarted
         .client()
         .await
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: joined.bootstrap_token,
         })
         .await
-        .expect_err("a new process has no tokens");
-    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        .expect("a new process honours the token issued before the restart");
 }
 
 #[tokio::test]
@@ -12420,8 +12423,8 @@ async fn a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_a
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_bootstrap_token_expires_thirty_minutes_after_it_was_issued() {
-    // the lifetime is wall-clock; `age_bootstrap_tokens` is a cfg(test) seam in
-    // `grpc_modes` that moves a token's expiry nearer
+    // the lifetime is the database clock; `age_bootstrap_tokens` is a cfg(test) seam in
+    // `grpc_modes` that moves the stored expiry nearer
     let world = World::create().await;
     let enrollment = Enrollment::start(&world.app.state).await;
     let client = enrollment.client().await;
@@ -13753,7 +13756,7 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
         &[
             "enrollment_mint_matrix",
             "the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_are_persisted",
-            "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
+            "a_bootstrap_token_is_valid_across_replicas_and_restarts",
         ],
     ),
     (

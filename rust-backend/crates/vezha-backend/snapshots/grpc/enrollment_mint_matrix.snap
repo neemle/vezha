@@ -31,10 +31,10 @@ token from ReconnectWithOtp, the server already has an identity secret
   db: identity_secret rotated
 
 valid token, the server was deleted meanwhile
-  -> NotFound [0x000C000B] Server not found
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
   db: no server to look at
 
-the same token after that (consumed even though the mint failed)
+the same token after that (it went with the server)
   -> Unauthenticated [0x000C0004] Invalid bootstrap token
   db: no server to look at
 
