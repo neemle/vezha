@@ -154,8 +154,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s while the database answers (plus the tick's queries), between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage: the revocation latency is up to 60 s while the database answers, and during a database outage until the next tick that can read the status; since VEZHA-214 a NON-administrator's session ends after SESSION_UNANSWERED_TICK_LIMIT (default 5) consecutive unanswered ticks, an administrator's session (a tunnel, the dashboard socket, a platform admin's or full-command-line stream) is exempt (the repair terminals of the outage); (3) the platform-admin claim lives in the identity provider and is read at the upgrade; since VEZHA-219 the tick reads the STORED flag, so a platform admin demoted through the route, or whose next request carries a verified token without the role, loses the dashboard socket and the tunnels and streams that only the flag gave them (a cluster Owner or member keeps what the cluster gives) at the next tick, but one whose role is withdrawn only at the identity provider and who makes no further request keeps them until the flag is written (the bound), and the route has no lasting effect while the user's token still carries the role (see the pinned `PUT users/{id}/role` entry); (4) the dashboard socket is re-checked for the account status and that stored flag only; (5) was the historical-metrics SSE stream, authorised once and not re-checked: FIXED by VEZHA-220, it is cut by the same watchdog with the Admin gate it is let in by (`sse_historical_stream_ends_at_the_next_tick_when_*`). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
     ),
     (
-        "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
-        "SEVERITY MEDIUM. `GET /api/platform-admin/dashboard` accepts the access token as `?token=` (and a blank one counts as missing), although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it. The most privileged socket is the one that still takes it. Proof: test (VEZHA-143, also VEZHA-99)",
+        "the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard / the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides",
+        "SEVERITY NONE now (the defect, SEVERITY MEDIUM, is FIXED by VEZHA-143, also VEZHA-99: `GET /api/platform-admin/dashboard` accepted the access token as `?token=` although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it; the most privileged socket was the one that still took it). The dashboard now reads the credential with `extract_bearer_token`, the function the tunnels use (the Authorization header or the `auth_token` cookie, which is what the frontend sends: its WebSocket URLs carry no token), and does not read the query at all: a request whose token is only in the query is the request with no credential (401, `0x0008000A`, the dashboard's own answer, nothing upgraded), a valid platform admin is let in by the header or the cookie, a non-admin is 403 and an invalid or expired token 401, and a platform admin's token in the query rescues no other credential. What stays: the answer text of a missing credential is the route's own (`missing bearer token`, code `0x0008000A`; the tunnels' is `missing token` with their own codes), and no code of the process logs a request line (no trace layer; the only `request.uri().path()` is in `csrf_guard` and logs nothing), so the query reaches no log line of this process (a reverse proxy in front would record it). Proof: tests (VEZHA-143, also VEZHA-99)",
     ),
     (
         "terminal_accepts_a_foreign_origin",
@@ -182,8 +182,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-240: the node that holds the agent's stream publishes an empty `vezha.tunnel-out.<session>.closed.<server id>` for each relayed session it recorded when that stream ends or is replaced, and both relay loops end on it with a normal close frame; proof: `a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends` and its neighbours; what stays open: the message is best effort, so a lost one leaves the 209 s behaviour described below, and an older browser node forwards it as one empty frame and keeps that behaviour). The defect as found: a tunnel relayed over NATS (the browser on one node, the agent's stream on another) was NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the session watchdog ends it (only on a revoked session), or when its relay gives up after 6 re-subscriptions to a silent subject: measured 209 s after the stream ended (VEZHA-199 QA; a LIVE idle agent sends a heartbeat frame about every 6 s, so a live idle terminal is not closed by this), whichever comes first: a user who types in the meantime gets nothing back. No existing message can carry the end: the relay loops of the browser node forward every message on `vezha.tunnel-out.{session}.>` to the socket as a binary frame and read nothing from the subject, so an empty or EOF frame would only reach the user's terminal. Follow-up (VEZHA-199 TL): the node that holds the stream records the relayed sessions it starts (the `start-*` messages of `vezha.tunnel.{server}.to-agent.{session}.start-*`) with the registration's generation and, when that generation ends or is replaced, publishes a message on a new subject of the same family, `vezha.tunnel-out.{session}.closed`; the browser node's relay loops, already subscribed to `vezha.tunnel-out.{session}.>`, end on a message whose subject ends in `.closed` (an older browser node forwards it as one empty frame). Proof: code reading, and the live measurement of the QA (VEZHA-199)",
     ),
     (
-        "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
-        "SEVERITY LOW. `activeVncSessions` is the constant 0 (an open VNC session is not counted), and `activeTerminalSessions` pairs a TerminalClose with EVERY earlier TerminalOpen of the same user and server, so closing one of two concurrent terminals makes both stop counting; sessions that die without a close row (a backend restart) count as active for 24 h. Proof: test (VEZHA-149)",
+        "the_dashboard_counts_live_sessions_from_the_tunnel_registry / the_dashboard_drops_the_sessions_of_an_ended_agent_stream / the_dashboard_ignores_terminal_audit_rows",
+        "SEVERITY LOW now (the defects are FIXED by VEZHA-149: `activeVncSessions` was the constant 0, and `activeTerminalSessions` paired a TerminalClose with EVERY earlier TerminalOpen audit row of the same user and server, so closing one of two concurrent terminals made both stop counting, and a session that died without a close row (a backend restart) counted as active for 24 h). Both fields are now the number of live tunnels of that kind in the hub's registry, one entry per session, plus the sessions relayed over NATS whose browser socket is on this node; a close takes one session off, the end or replacement of an agent stream takes off the tunnels it closes, and the audit log is not read. What stays: the counts are per backend node (a second business-api replica counts its own browser sockets only), and a docker-exec session is counted by neither field. Proof: tests (VEZHA-149)",
     ),
     (
         "historical_stream_viewer_is_denied / historical_stream_manager_is_denied vs matrix_live_telemetry",
@@ -198,8 +198,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. Proof: snapshots (VEZHA-151)",
     ),
     (
-        "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events",
-        "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process entries whatever the flag says, with the command line redacted below Admin since VEZHA-215; the fake agent's sample carries three processes, so the snapshots show the entries); the services and containers sections obey their flags. Proof: snapshots (VEZHA-152, VEZHA-215)",
+        "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events / live_telemetry_default_flags_omit_services_and_containers / live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role / live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag",
+        "SEVERITY NONE now (the defect, SEVERITY LOW, is FIXED by VEZHA-152: the `processGroups` and `processEntries` keys were in every telemetry event whatever `includeProcesses` said, and with them the process data of the sample, the entries (command lines redacted below Admin since VEZHA-215) of the fake agent's three processes in every snapshot of a stream that never asked for them; the flag only registered the viewer so the collector was switched on, `build_telemetry_dto` copied the sample's process sections whatever the flag said). The two sections now obey the flag like services and containers: a stream without `includeProcesses=true` gets NEITHER key (absent, not an empty array: the key answers the flag, a client that asked for processes and has none still gets two empty arrays) and no process data; a stream with it gets the event it always got, byte for byte. The flags are fixed when the stream opens (the SSE route has no subscribe message), so there is no toggle within one stream: two streams of one server follow their own flag. Proof: snapshots and tests (VEZHA-152, VEZHA-215)",
     ),
     (
         "historical_stream_first_sample_mid_minute_keeps_that_minutes_bucket / historical_stream_server_with_one_sample_streams_that_one_point",
@@ -429,6 +429,10 @@ fn seed(db: &TestDb) -> LocalBoxFuture<'_, Fixture> {
 // ---------------------------------------------------------------------------
 
 const LIVE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry";
+/// The live stream of a caller that asks for the process sections (VEZHA-152: without the flag
+/// the event carries neither `processGroups` nor `processEntries`).
+const LIVE_PROCESSES: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true";
 const HISTORY: &str = "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream";
 const SERVICES: &str = "/api/clusters/{cluster_id}/servers/{server_id}/services";
 const SERVICE_RESTART: &str =
@@ -540,32 +544,36 @@ fn telemetry_cases() -> Vec<Case> {
             .shared_db()
             .sse(2),
         // VEZHA-215: the fake agent's sample carries three processes, one with a secret on its
-        // command line; the same first event as each role sees it
-        case("live_telemetry_command_lines_as_viewer", "GET", LIVE)
+        // command line; the same first event as each role sees it. VEZHA-152: the stream asks
+        // for the process sections (`includeProcesses=true`), which is what makes the event
+        // carry them; the bodies are the ones recorded before, only the request line changed.
+        case("live_telemetry_command_lines_as_viewer", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_manager", "GET", LIVE)
+        case("live_telemetry_command_lines_as_manager", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_cluster_admin", "GET", LIVE)
+        case("live_telemetry_command_lines_as_cluster_admin", "GET", LIVE_PROCESSES)
             .bearer_of(Who::ClusterAdmin)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_owner", "GET", LIVE)
+        case("live_telemetry_command_lines_as_owner", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_platform_admin", "GET", LIVE)
+        case("live_telemetry_command_lines_as_platform_admin", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
+        // VEZHA-152: no flag at all is no process sections either (before, the event carried
+        // all three processes of the sample here)
         case("live_telemetry_default_flags_omit_services_and_containers", "GET", LIVE)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
@@ -2918,15 +2926,16 @@ fn assert_command_lines(who: &str, raw: &[String], full: bool) {
 }
 
 /// The roles against the real tables: a Viewer and a Manager get the executable path in place
-/// of the command line, a cluster Admin, the Owner and a platform admin the full line, on the
-/// default stream and on one that asks for the process collector.
+/// of the command line, a cluster Admin, the Owner and a platform admin the full line, on a
+/// stream that asks for the process sections (VEZHA-152: the default stream carries none, see
+/// `live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role`).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     for path in [
-        LIVE,
-        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true",
+        LIVE_PROCESSES,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true&includeServices=true",
     ] {
         for (who, name, full) in [
             (Who::Viewer, "Viewer", false),
@@ -2942,6 +2951,163 @@ async fn live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_onl
     }
 }
 
+/// The process keys of one event of a stream (`raw`: the lines of its SSE frame): neither of them
+/// is there, and no process datum is anywhere in the frame (no entry, no group, no command line,
+/// no secret), only what the stream asked for.
+fn assert_no_process_data(who: &str, raw: &[String]) {
+    let event = data_json(raw);
+    let frame = raw.join("\n");
+    let object = event.as_object().expect("the event is an object");
+    assert!(
+        !object.contains_key("processGroups") && !object.contains_key("processEntries"),
+        "{who}: a process key is in the event: {frame}"
+    );
+    for leak in [
+        "processGroups",
+        "processEntries",
+        "groupmark",
+        "kthreadd",
+        "/usr/local/bin/backup",
+        fake_agent::COMMAND_LINE_SECRET,
+        "--password",
+    ] {
+        assert!(
+            !frame.contains(leak),
+            "{who}: process data ({leak}) is in the frame: {frame}"
+        );
+    }
+    assert!(event["seq"].is_u64(), "{who}: the seq stayed");
+    assert!(event["metrics"].is_array(), "{who}: the metrics stayed");
+}
+
+/// VEZHA-152: a stream that did not ask for the processes gets no process section, from every
+/// kind of caller (the redaction level of the caller never mattered: there is nothing to redact),
+/// with a sample that holds three process entries AND a process group, also next to the
+/// other optional sections, and a stream that asked for them gets the same event as before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let mut with_group = fake_agent::sample_telemetry(server);
+    // a newer sample than the fixture's seq 7: the hub ignores one that is not newer
+    with_group.seq = 8;
+    with_group.process_groups = vec![crate::proto::v1::ProcessGroupSample {
+        group_kind: 1,
+        group_id: "exe:/opt/groupmark/worker".to_string(),
+        ..Default::default()
+    }];
+    agent.send_telemetry(with_group.clone()).await;
+    let hub = built.app.state.agent_hub.clone();
+    let held = within(
+        "the hub to hold the sample",
+        Duration::from_secs(8),
+        async {
+            loop {
+                match hub.latest_telemetry(server).await {
+                    Some(sample) if !sample.process_groups.is_empty() => return sample,
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(held, with_group, "the hub holds the sample as sent");
+    assert_eq!(held.process_groups.len(), 1, "the sample has a group");
+    assert_eq!(held.process_entries.len(), 3, "the sample has entries");
+    for path in [
+        LIVE,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=false",
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeServices=true&includeContainers=true&includeWebStats=true&includeStreamWeb=true",
+    ] {
+        for (who, name) in [
+            (Who::Viewer, "Viewer"),
+            (Who::Manager, "Manager"),
+            (Who::ClusterAdmin, "Admin"),
+            (Who::Owner, "Owner"),
+            (Who::Admin, "platform admin"),
+        ] {
+            let mut stream = open_sse(&built, who, path).await;
+            for round in 1..=2 {
+                let event = stream.expect_event("an event", STEP).await;
+                assert_no_process_data(&format!("{name} on {path}, event {round}"), &event);
+            }
+        }
+    }
+    // the same sample on a stream that asks: both sections, the group and the three entries
+    let mut asked = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let event = data_json(&asked.expect_event("an event", STEP).await);
+    assert_eq!(event["processEntries"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        event["processGroups"][0]["groupId"],
+        "exe:/opt/groupmark/worker"
+    );
+    // and the hub's sample was not changed by any of them
+    assert_eq!(
+        built.app.state.agent_hub.latest_telemetry(server).await,
+        Some(with_group)
+    );
+}
+
+/// The flags are fixed when a stream opens (the route has no subscribe message, so the process
+/// sections cannot be toggled within one stream): two streams of one server, read in turn for
+/// several events and across a new sample, each keep following their OWN `includeProcesses`,
+/// whichever opened first, and a stream that did not ask never picks up the sections of the
+/// one that did.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let mut without = open_sse(&built, Who::Owner, LIVE).await;
+    let mut with = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let mut without_later = open_sse(&built, Who::Owner, LIVE).await;
+    for round in 1..=3 {
+        assert_no_process_data(
+            &format!("without, round {round}"),
+            &without.expect_event("an event", STEP).await,
+        );
+        assert_command_lines(
+            &format!("with, round {round}"),
+            &with.expect_event("an event", STEP).await,
+            true,
+        );
+        assert_no_process_data(
+            &format!("without (opened last), round {round}"),
+            &without_later.expect_event("an event", STEP).await,
+        );
+    }
+    // a new sample reaches both kinds of stream, each in its own shape
+    let mut newer = fake_agent::sample_telemetry(server);
+    newer.seq = 8;
+    agent.send_telemetry(newer).await;
+    for (name, stream, asked) in [("without", &mut without, false), ("with", &mut with, true)] {
+        let event = within("an event with seq 8", Duration::from_secs(8), async {
+            loop {
+                let event = stream.expect_event("a telemetry event", STEP).await;
+                if data_json(&event)["seq"] == 8 {
+                    return event;
+                }
+            }
+        })
+        .await;
+        let object = data_json(&event);
+        assert_eq!(
+            object.get("processEntries").is_some() && object.get("processGroups").is_some(),
+            asked,
+            "{name}: {event:?}"
+        );
+        assert_eq!(
+            object.get("processEntries").is_some() || object.get("processGroups").is_some(),
+            asked,
+            "{name}: {event:?}"
+        );
+    }
+}
+
 /// The hub keeps ONE sample per server and every stream redacts for its own caller: a Viewer's
 /// stream next to an Owner's, read in turn for several events, never lends one the other's
 /// lines, whichever was opened first, and the sample in the hub is not changed by either.
@@ -2950,10 +3116,10 @@ async fn live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_onl
 async fn live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
-    let mut viewer = open_sse(&built, Who::Viewer, LIVE).await;
-    let mut owner = open_sse(&built, Who::Owner, LIVE).await;
-    let mut manager = open_sse(&built, Who::Manager, LIVE).await;
-    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE).await;
+    let mut viewer = open_sse(&built, Who::Viewer, LIVE_PROCESSES).await;
+    let mut owner = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let mut manager = open_sse(&built, Who::Manager, LIVE_PROCESSES).await;
+    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE_PROCESSES).await;
     for round in 1..=3 {
         for (name, stream, full) in [
             ("Viewer", &mut viewer, false),
@@ -2992,9 +3158,9 @@ async fn live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alo
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
-    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE).await;
-    let mut owner = open_sse(&built, Who::Owner, LIVE).await;
-    let mut viewer = open_sse(&built, Who::Viewer, LIVE).await;
+    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE_PROCESSES).await;
+    let mut owner = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let mut viewer = open_sse(&built, Who::Viewer, LIVE_PROCESSES).await;
     assert_command_lines(
         "Admin before",
         &admin.expect_event("the first event", STEP).await,
@@ -3064,7 +3230,7 @@ async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick
     // a NEW stream of the promoted Viewer and of the demoted Admin follows the roles of now
     assert_command_lines(
         "promoted Viewer, new stream",
-        &open_sse(&built, Who::Viewer, LIVE)
+        &open_sse(&built, Who::Viewer, LIVE_PROCESSES)
             .await
             .expect_event("the first event", STEP)
             .await,
@@ -3072,7 +3238,7 @@ async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick
     );
     assert_command_lines(
         "demoted Admin, new stream",
-        &open_sse(&built, Who::ClusterAdmin, LIVE)
+        &open_sse(&built, Who::ClusterAdmin, LIVE_PROCESSES)
             .await
             .expect_event("the first event", STEP)
             .await,
@@ -4285,8 +4451,7 @@ async fn after_a_closed_message_the_browser_node_stops_the_session_once_and_a_se
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard()
-{
+async fn the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let addr = built.socket().await.addr();
     let owner_token = built
@@ -4326,28 +4491,239 @@ async fn the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not
         );
     }
 
-    // the dashboard still accepts it (VEZHA-99): a platform admin's token in the
-    // URL opens the socket, and a non-admin's token is refused as usual
-    let path = format!("{DASHBOARD}?token={admin_token}");
-    let WsOutcome::Open(mut ws, head) = ws_connect(addr, &path, &ip).await else {
-        panic!("the dashboard refused a platform admin's token in the query string");
+    // the dashboard refuses it too (VEZHA-143, VEZHA-99): a platform admin's token in the URL
+    // is a request without a credential, the dashboard's own answer to one, and nothing is
+    // upgraded. A non-admin's, a garbage, a blank and an expired token in the query are the
+    // same answer: the query is not read, so what it holds cannot change the verdict.
+    let anonymous = match ws_connect(addr, DASHBOARD, &ip).await {
+        WsOutcome::Refused(response) => response,
+        WsOutcome::Open(..) => panic!("the dashboard opened with no credential"),
     };
-    assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        super::characterization::code_of(&anonymous).as_deref(),
+        Some("0x0008000A")
+    );
+    let expired_admin = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()).expired());
+    for (what, token) in [
+        ("a platform admin's token", admin_token.as_str()),
+        ("a non-admin's token", owner_token.as_str()),
+        ("a garbage token", "not-a-token"),
+        ("a blank token", "%20"),
+        ("an expired platform admin's token", expired_admin.as_str()),
+    ] {
+        let path = format!("{DASHBOARD}?token={token}");
+        let response = match ws_connect(addr, &path, &ip).await {
+            WsOutcome::Refused(response) => response,
+            WsOutcome::Open(..) => panic!("the dashboard opened for {what} in the query string"),
+        };
+        assert_eq!(response.status, anonymous.status, "{what}");
+        assert_eq!(
+            super::characterization::code_of(&response),
+            super::characterization::code_of(&anonymous),
+            "{what}"
+        );
+        assert_eq!(response.text(), anonymous.text(), "{what}");
+        // the token is echoed nowhere in the answer
+        let everything = format!("{:?} {}", response.headers, response.text());
+        for secret in [
+            admin_token.as_str(),
+            owner_token.as_str(),
+            expired_admin.as_str(),
+        ] {
+            assert!(
+                !everything.contains(secret),
+                "{what}: a token is in the answer"
+            );
+        }
+    }
+    // the tunnels give the same status to a missing credential
+    let tunnel = resolve(&built, TERMINAL);
+    let WsOutcome::Refused(bare) = ws_connect(addr, &tunnel, &ip).await else {
+        panic!("a tunnel opened with no credential");
+    };
+    assert_eq!(
+        bare.status, anonymous.status,
+        "the tunnels' status for a missing credential"
+    );
+}
+
+/// VEZHA-143: the credential the dashboard takes is the one the tunnels take (the
+/// Authorization header or the auth cookie), and a token in the query string never decides.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let mint = |who: Who| {
+        built
+            .app
+            .stub
+            .mint(&token_spec(who, built.fixture.as_ref()))
+    };
+    let admin_token = mint(Who::Admin);
+    let owner_token = mint(Who::Owner);
+    let expired_admin = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()).expired());
+    let ip = || ("x-forwarded-for".to_string(), next_client_ip());
+    let bearer = |token: &str| ("authorization".to_string(), format!("Bearer {token}"));
+    let cookie = |token: &str| ("cookie".to_string(), format!("auth_token={token}"));
+
+    // a valid platform admin is let in by the header and by the cookie, the credentials of the
+    // tunnels, and the first snapshot arrives
+    for (how, credential) in [
+        ("the Authorization header", bearer(&admin_token)),
+        ("the auth cookie", cookie(&admin_token)),
+    ] {
+        let WsOutcome::Open(mut ws, head) = ws_connect(addr, DASHBOARD, &[credential, ip()]).await
+        else {
+            panic!("the dashboard refused a platform admin's token in {how}");
+        };
+        assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS, "{how}");
+        assert!(
+            matches!(
+                ws.expect_data("the first snapshot", STEP).await,
+                WsEvent::Text(_)
+            ),
+            "{how}"
+        );
+    }
+    // a non-admin is 403 with the platform-admin text, an invalid or expired token is 401, in
+    // the header and in the cookie alike
+    for (how, credential, status) in [
+        (
+            "a non-admin's header",
+            bearer(&owner_token),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a non-admin's cookie",
+            cookie(&owner_token),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a garbage header",
+            bearer("not-a-token"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "a garbage cookie",
+            cookie("not-a-token"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an expired header",
+            bearer(&expired_admin),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an expired cookie",
+            cookie(&expired_admin),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let WsOutcome::Refused(response) = ws_connect(addr, DASHBOARD, &[credential, ip()]).await
+        else {
+            panic!("the dashboard opened for {how}");
+        };
+        assert_eq!(response.status, status, "{how}");
+        if status == StatusCode::FORBIDDEN {
+            assert_eq!(
+                super::characterization::code_of(&response).as_deref(),
+                Some("0x0008000B"),
+                "{how}"
+            );
+        }
+    }
+    // a query token is never a second chance and never a way round the gate: a valid admin
+    // header with a garbage token in the query is the admin's, and an invalid credential with a
+    // valid admin token in the query is refused
+    let path = format!("{DASHBOARD}?token=not-a-token");
+    let WsOutcome::Open(mut ws, _) = ws_connect(addr, &path, &[bearer(&admin_token), ip()]).await
+    else {
+        panic!("a garbage token in the query refused a platform admin's header");
+    };
     assert!(matches!(
         ws.expect_data("the first snapshot", STEP).await,
         WsEvent::Text(_)
     ));
-    let path = format!("{DASHBOARD}?token={owner_token}");
-    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
-        panic!("the dashboard opened for a non-admin token in the query");
-    };
-    assert_eq!(response.status, StatusCode::FORBIDDEN);
-    // a blank query token counts as missing
-    let path = format!("{DASHBOARD}?token=%20");
-    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
-        panic!("a blank token opened the dashboard");
-    };
-    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let path = format!("{DASHBOARD}?token={admin_token}");
+    for (how, credential) in [
+        ("a garbage header", bearer("not-a-token")),
+        ("a non-admin's header", bearer(&owner_token)),
+        ("an expired cookie", cookie(&expired_admin)),
+    ] {
+        let WsOutcome::Refused(response) = ws_connect(addr, &path, &[credential, ip()]).await
+        else {
+            panic!("a platform admin's token in the query string rescued {how}");
+        };
+        assert!(
+            response.status == StatusCode::UNAUTHORIZED || response.status == StatusCode::FORBIDDEN,
+            "{how}: {}",
+            response.status
+        );
+    }
+}
+
+/// VEZHA-143 QA: a token in the query string of the dashboard upgrade reaches no log line. The
+/// capture is at TRACE level (every level of every crate in the process, not only the warnings the
+/// other suites read), on this thread (the tests run on a current-thread runtime and the socket
+/// server is a task of it). Neither the whole token nor any of its three segments may appear;
+/// a canary line proves the capture is attached.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let admin_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()));
+    let owner_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Owner, built.fixture.as_ref()));
+    let ip = vec![("x-forwarded-for".to_string(), next_client_ip())];
+
+    let log = super::auth_db_outage_tests::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::warn!("vezha143-log-canary");
+
+    for token in [&admin_token, &owner_token] {
+        let path = format!("{DASHBOARD}?token={token}");
+        let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
+            panic!("the dashboard opened for a token in the query string");
+        };
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+    let text = log.text();
+    assert!(
+        text.contains("vezha143-log-canary"),
+        "the capture is attached"
+    );
+    for token in [&admin_token, &owner_token] {
+        assert!(
+            !text.contains(token.as_str()),
+            "a whole token is in the log"
+        );
+        for segment in token.split('.').filter(|segment| segment.len() >= 16) {
+            assert!(
+                !text.contains(segment),
+                "a segment of a token is in the log: {segment}"
+            );
+        }
+    }
 }
 
 // ---- the dashboard ----------------------------------------------------------
@@ -4612,19 +4988,13 @@ async fn sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_i
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc() {
+async fn the_dashboard_counts_live_sessions_from_the_tunnel_registry() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let addr = built.socket().await.addr();
     // two terminals of the same user on the same server, and one VNC session
-    let (_first, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (mut first, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     let (mut second, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
-    let (_vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
-        "2",
-    )
-    .await;
+    let (mut vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
 
     let WsOutcome::Open(mut dashboard, _) =
         ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
@@ -4635,34 +5005,93 @@ async fn the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts
         WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
         other => panic!("{other:?}"),
     };
-    let first_frame = frame(dashboard.expect_data("a snapshot", STEP).await);
-    assert_eq!(first_frame["activeTerminalSessions"], 2);
-    // a VNC session is open, and the dashboard says 0 (the field is a constant)
-    assert_eq!(first_frame["activeVncSessions"], 0);
-
-    // one of the two terminals closes: the SQL pairs a close with EVERY earlier
-    // open of the same user and server, so BOTH stop counting while the first
-    // terminal is still open
-    second.send_close(1000, "bye").await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
-        "1",
-    )
-    .await;
-    within(
-        "a snapshot without the open terminal",
-        Duration::from_secs(15),
-        async {
+    // the next snapshots until one carries `(terminals, vnc)`; every snapshot on the way is one of
+    // the `allowed` pairs (a count never jumps over a state it must pass through)
+    let mut wait_for = async |what: &str, want: (i64, i64), allowed: &[(i64, i64)]| {
+        within(what, Duration::from_secs(20), async {
             loop {
                 let snapshot = frame(
                     dashboard
                         .expect_data("a snapshot", Duration::from_secs(10))
                         .await,
                 );
-                if snapshot["activeTerminalSessions"] == 0 {
+                let seen = (
+                    snapshot["activeTerminalSessions"]
+                        .as_i64()
+                        .expect("a number"),
+                    snapshot["activeVncSessions"].as_i64().expect("a number"),
+                );
+                if seen == want {
                     return;
                 }
+                assert!(
+                    allowed.contains(&seen),
+                    "{what}: saw {seen:?} in {snapshot}"
+                );
+            }
+        })
+        .await;
+    };
+    // the VNC session is counted (it was the constant 0), next to both terminals
+    wait_for("two terminals and a VNC session", (2, 1), &[(2, 1)]).await;
+
+    // one of the two terminals closes: ONE is taken off, the other terminal and the VNC session
+    // stay counted (the audit-row SQL took both terminals off)
+    second.send_close(1000, "bye").await;
+    wait_for("one terminal closed", (1, 1), &[(2, 1), (1, 1)]).await;
+    // the VNC session closes: the terminal stays
+    vnc.send_close(1000, "bye").await;
+    wait_for("the VNC session closed", (1, 0), &[(1, 1), (1, 0)]).await;
+    // the last terminal closes: back to 0 and 0
+    first.send_close(1000, "bye").await;
+    wait_for("everything closed", (0, 0), &[(1, 0), (0, 0)]).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_drops_the_sessions_of_an_ended_agent_stream() {
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let (_terminal, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (_vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    let WsOutcome::Open(mut dashboard, _) =
+        ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
+    else {
+        panic!("the dashboard refused a platform admin");
+    };
+    let counts = |event: WsEvent| match event {
+        WsEvent::Text(text) => {
+            let snapshot: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            (
+                snapshot["activeTerminalSessions"]
+                    .as_i64()
+                    .expect("a number"),
+                snapshot["activeVncSessions"].as_i64().expect("a number"),
+            )
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        counts(dashboard.expect_data("a snapshot", STEP).await),
+        (1, 1)
+    );
+    // the agent's stream ends with both sessions open: the hub closes their tunnels, so the
+    // dashboard drops them (the browsers' sockets are still being closed)
+    built.agent.as_mut().expect("a fake agent").disconnect();
+    within(
+        "a snapshot without the sessions of the ended stream",
+        Duration::from_secs(20),
+        async {
+            loop {
+                let seen = counts(
+                    dashboard
+                        .expect_data("a snapshot", Duration::from_secs(10))
+                        .await,
+                );
+                if seen == (0, 0) {
+                    return;
+                }
+                assert!(seen == (1, 1), "a count in between: {seen:?}");
             }
         },
     )
@@ -8823,14 +9252,16 @@ async fn tunnel_terminal_audit_rows_carry_the_socket_peer_when_no_proxy_is_trust
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {
+async fn the_dashboard_ignores_terminal_audit_rows() {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Plain, &dirs).await;
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "dashboard-window")
         .await
         .expect("connect");
     let fixture = built.fixture.as_ref().unwrap();
-    // a terminal opened 2 h ago and one opened 30 h ago, neither closed
+    // a terminal opened 2 h ago and one opened 30 h ago, neither closed (a session that died
+    // with its process leaves exactly this): no tunnel is open, so nothing is live. Before
+    // VEZHA-149 the dashboard counted the row of the last 24 hours as an active session.
     for age in ["2 hours", "30 hours"] {
         client
             .execute(
@@ -8853,7 +9284,8 @@ async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {
         panic!("not a text frame");
     };
     let snapshot: serde_json::Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(snapshot["activeTerminalSessions"], 1, "{snapshot}");
+    assert_eq!(snapshot["activeTerminalSessions"], 0, "{snapshot}");
+    assert_eq!(snapshot["activeVncSessions"], 0, "{snapshot}");
 }
 
 #[tokio::test]

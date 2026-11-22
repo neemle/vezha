@@ -1392,7 +1392,6 @@
       "get": {
         "summary": "Admin dashboard snapshot (SSE stream or JSON)",
         "tags": ["Platform Admin"],
-        "parameters": [{"name": "token", "in": "query", "schema": {"type": "string"}, "required": false, "description": "Bearer token for SSE connections"}],
         "responses": {
           "200": {"description": "Dashboard snapshot", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AdminDashboardSnapshotResponse"}}}}
         }
