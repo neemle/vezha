@@ -795,7 +795,9 @@ async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
         expire_jwks_cache(&app).await;
         let by_query = format!("{DASHBOARD_ROUTE}?token={token}");
         let WsOutcome::Refused(response) = ws_connect(server.addr(), &by_query, &[]).await else {
-            panic!("a token in the query string got the dashboard socket (verifiable: {verifiable})");
+            panic!(
+                "a token in the query string got the dashboard socket (verifiable: {verifiable})"
+            );
         };
         assert_eq!(
             (
