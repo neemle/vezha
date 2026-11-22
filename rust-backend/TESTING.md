@@ -1581,7 +1581,7 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   that cluster: the dispatch's own check (`alert_eval::target_may_be_notified`, shared, not
   copied: owner, `cluster_members` row, holder of a `cluster_access_grants` row, platform admin).
   PUT checks against the cluster of the STORED rule (the cluster in the path is ignored, as
-  before) and checks `targetUserId` although it still does not store it (VEZHA-119). The group is
+  before) and checks `targetUserId` the same way (since VEZHA-119 it also stores it). The group is
   checked before the target. Order: the 401 / 404 / 403 gates and the older body checks
   (`0x0005001F`, `0x00050020` to `0x00050022`) come first, then the uuid parse (`0x00FF0006`, an
   empty string is no uuid, as before), then these checks, then the write. Absent and `null`
@@ -1615,8 +1615,8 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   ```
   Repair is the owner's: edit the rule (a PUT that names a good group), or delete it. A PUT
   whose `groupId` EQUALS the one the rule already stores is not checked (decided at TL review of
-  VEZHA-108: the edit form re-sends the stored group on every save and VEZHA-119 stops it from
-  clearing one, so a rule stored with a foreign or dangling group would otherwise never be
+  VEZHA-108: the edit form re-sends the stored group on every save and the PUT could not detach it (VEZHA-119 does),
+  so a rule stored with a foreign or dangling group would otherwise never be
   editable from the UI); any other group is checked as on create, and an unchanged group does
   not excuse a bad `targetUserId`. Test:
   `database_an_unchanged_stored_group_is_not_checked_again_on_update`. Frontend, not changed
@@ -1639,7 +1639,7 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   holds two rules (`update_group_ok_by_its_creator_answers_with_its_rules`, formerly
   `update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer`,
   `update_group_by_the_cluster_owner_is_accepted`, `update_group_by_a_platform_admin_is_accepted`,
-  `update_group_cannot_clear_the_channels`, `update_group_empty_body_changes_nothing`: their
+  `update_group_null_clears_the_channels` (renamed by VEZHA-119), `update_group_empty_body_changes_nothing`: their
   nested rules are byte for byte those of `get_group_ok_with_its_rules`; `create_group_ok` is
   unchanged, a new group has none), and four database tests
   in the alerts suite that compare the write answer with the GET bytes for every role
@@ -1665,6 +1665,83 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   sends the same one rules statement per group as before (the text is unchanged; the N+1 is the
   existing shape), and the rules of a group are ordered by `created_at` alone, so rules with an
   equal `created_at` have no defined order (the same for GET, the list and the writes).
+- **Clearing a reference on PUT (VEZHA-119).** PUT of an alert rule or of a rule group read its
+  body as plain `Option<T>`, so an explicit `null` and an absent field were the same "keep the
+  stored value": a rule could leave its group only by the group being deleted, `channelsJson`
+  (rule and group) could never be emptied (the group's UPDATE was `COALESCE($4, channels_json)`),
+  and the `targetUserId` of a rule update was checked (VEZHA-108) and then dropped.
+  *Step 0 on the tip (0e3b9b3), real routes over a disposable Postgres:* five of the new
+  database tests failed with the stored value unchanged (`groupId: null` left the group, the
+  PUT of another member answered the old target, `channelsJson: null` left the channels of a
+  rule and of a group); the three that guard what must not move passed. The decision per field:
+
+  | field | absent | `null` | text / value |
+  |---|---|---|---|
+  | rule `groupId` | keeps | detaches the rule | a group of the rule's cluster (`0x00050023` otherwise), as on create; the unchanged stored group is not looked at (VEZHA-108) |
+  | rule `targetUserId` | keeps | clears the target (the rule's creator is notified, as for a rule created without one) | a member of the rule's cluster (`0x00050024` otherwise, the very answer create gives), now STORED |
+  | rule `channelsJson` | keeps | clears (NULL) | blank text clears too; any other text (an empty list `[]` too) is stored as sent, as on create |
+  | group `channelsJson` | keeps | clears (NULL) | as the rule's |
+  | group `name`, `cooldownSeconds` | keep | keep (NOT NULL columns) | as before |
+
+  An empty text for an id is still no uuid (`0x00FF0006`), as before. **One mechanism:** the
+  tree had no double-option helper (the server alias uses "empty text clears", which would turn
+  `groupId: ""` from a 400 into a clear), so there is ONE small `present_or_null` serde helper
+  and `Option<Option<T>>` fields (`Some(None)` is the explicit null); the clearing text rule of
+  `channelsJson` is one function (`channels_json_change`). A refused request still applies
+  nothing, a clear included; the gates and the older body checks come first, unchanged. The
+  in-memory store follows the same rule (it has no groups). A full object that equals the stored
+  rule changes nothing (the stored row is byte for byte the same; test below).
+
+  **Decision, `targetUserId` of a rule GROUP.** The ticket named the group; the field that was
+  silently dropped is the RULE's. A group has no target (the table has no such column, create
+  takes no such field and no answer carries one), so there is nothing to honour or to refuse
+  and the same body field is ignored by create and by update alike: a test pins that the stored
+  group, the PUT answer and the GET answer are unaffected. Making a group target someone would
+  be a new feature (a column, the dispatch, the UI), not a bug fix; if the owner wants
+  `targetUserId` on a group refused instead, it is one more check in `update_alert_rule_group`
+  and in create (a new code is then the owner's call).
+
+  **Owner notes.** (1) The web form cannot use this yet: `alert-rule-list.component.ts` sends
+  `groupId: this.formState.groupId || undefined` and `channelsJson: ... : undefined` on an edit,
+  so an emptied group or a deselected channel list is an ABSENT field and keeps the old value;
+  it must send `null` (the DTOs `UpdateAlertRuleDto` / `UpdateAlertRuleGroupDto` type the fields
+  `string | undefined`, not `| null`), and it never sends `targetUserId` on an edit. Frontend was
+  only read here. (2) A cleared `channelsJson` is "no selection", which the dispatch reads as
+  EVERY verified channel of the recipient (`parse_channel_selection`: NULL, blank, `[]` and
+  `null` are all `All`), not "no channel": there is still no way to say "notify nobody". (3)
+  A `targetUserId` that is a member today is stored; a target who later leaves the cluster
+  makes the rule notify nobody (VEZHA-132) and, because an update always checks a non-null
+  target, a form that re-sent that stale target would be refused `0x00050024` (the form does
+  not send it today). (4) `dimensionFilterJson` has the same "cannot be cleared" shape; it was
+  not in the ticket and is left as it was. (5) `swagger.json` documents the new meaning of
+  `null` and the stored target; the `swagger_spec` pin was re-recorded deliberately by running
+  the suite with `VEZHA_UPDATE_SNAPSHOTS=1` and checked against the real file: 97296 bytes
+  after CR stripping (`tr -d '\r'`) and LF normalisation, sha256
+  `8a00b15449ad50c47cb9de73c11df604c672752e43cc6e6279f4f142dd2c0157` (was 96797 bytes,
+  `3f443434...`).
+
+  Pins re-recorded (each diff line reviewed):
+
+  | row | before | after | why |
+  |---|---|---|---|
+  | `update_alert_rule_cannot_change_the_target_user_or_clear_the_group` (renamed `update_alert_rule_null_clears_the_target_user_and_the_group`), body `{"groupId":null,"targetUserId":null}` | answer `groupId` and `targetUserId` unchanged; rules attached to a group 3 -> 3, rules targeting the manager 1 -> 1 | answer both `null`; 3 -> 2 and 1 -> 0 | the pin recorded the defect |
+  | `update_group_cannot_clear_the_channels` (renamed `update_group_null_clears_the_channels`), body `{"channelsJson":null}` | `channelsJson: "[\"email\"]"` kept | `channelsJson: null`; the nested rules are unchanged | the pin recorded the defect |
+  | `swagger_spec` | 96797 bytes, `3f443434...` | 97296 bytes, `8a00b154...` | descriptions of `channelsJson`, `groupId`, `targetUserId` and the 400 text of PUT alert rule |
+  | the pin text of the alerts suite for these two cases and the VEZHA-108 sentence | "cannot clear" | FIXED by VEZHA-119 | text only |
+
+  Tests: `alert_rule_clear_tests.rs` (4 plain: the request reading of rule and group, the
+  clearing rule, the in-memory store; 8 database tests: `database_put_rule_group_id_absent_keeps_and_null_detaches`,
+  `database_put_rule_channels_json_absent_keeps_null_and_blank_clear`,
+  `database_put_rule_target_user_id_is_stored_checked_and_cleared_by_null`,
+  `database_put_rule_one_request_clears_all_three_and_edits_another_field`,
+  `database_put_rule_a_full_object_changes_only_what_it_sets`,
+  `database_put_rule_a_refused_request_clears_nothing_and_new_values_are_checked`,
+  `database_put_group_channels_json_absent_keeps_null_and_blank_clear`,
+  `database_put_group_has_no_target_user_id_and_one_in_the_body_changes_nothing`); in
+  `alert_rule_reference_tests.rs` the loop that expected `{"groupId":null,"targetUserId":null}`
+  to keep the references no longer lists it (that body clears now). Planted failure (the helper
+  reading `null` as absent again): 8 of the 12 new tests fail, among them the plain ones.
+
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
