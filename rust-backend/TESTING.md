@@ -6148,9 +6148,17 @@ character outside it becomes `_`, a leading digit gets a `_` in front). `src/pro
 helpers in the plain tier and, with a database, both routes with a metric key, label keys, label values
 and a server alias that hold a backslash, a quote and a line feed, checked with a small line grammar
 instead of a snapshot (every non-comment line is `name{label="value",...} number integer`, no line
-feed inside a quoted value, the escaped values decode back to what was stored). Not done: two label keys
-that sanitise to the same name (`a.b` and `a-b`), or a metric label named `server`, `cluster` or
-`server_id`, are still written twice, as before (the format forbids a repeated label name).
+feed inside a quoted value, the escaped values decode back to what was stored, no label name repeated
+or starting with `__`). The labels an agent sends go through `agent_label_pairs`: a label whose
+sanitised name is `server_id`, `server` or `cluster` (the route's own labels), repeats an earlier
+one (`a-b` and `a.b`: the first in key order wins) or starts with `__` (reserved by Prometheus, for
+instance `__name__`) is left out, because a sample with a repeated label name makes Prometheus fail
+the whole scrape, so one tenant's label would hide every other metric of the user's scrape. Not done:
+two different metric keys that sanitise to the same exposed name (`a.b` and `a-b`, as before) are
+written as one family with one `# HELP` (the first key); with the same labels their samples are
+duplicates and Prometheus keeps one of them. The user route also still orders its samples by server
+before metric key, so one family is not contiguous when a user has several servers (parsers accept
+it).
 
 Owner note (VEZHA-72 item 1, no code change): `grpc_modes.rs` decodes the lookup with
 `maxminddb::geoip2::City`, while the database the image ships (`docker/geoip/GeoLite2-Country.mmdb`) is a

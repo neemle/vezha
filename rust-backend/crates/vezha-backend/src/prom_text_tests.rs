@@ -8,8 +8,8 @@
 //! escaped values decode back to what was stored.
 
 use crate::prom_text::{
-    escape_help, escape_label_value, exposed_metric_name, gauge_header, label_pair,
-    sanitize_label_name, sanitize_metric_name,
+    agent_label_pairs, escape_help, escape_label_value, exposed_metric_name, gauge_header,
+    label_pair, sanitize_label_name, sanitize_metric_name,
 };
 
 // ---------------------------------------------------------------------------
@@ -220,6 +220,14 @@ fn exposition_samples(body: &str) -> Result<Vec<Sample>, String> {
                     }
                 }
             }
+            // a sample may not repeat a label name (Prometheus fails the whole scrape on it) and
+            // `__` names are reserved for Prometheus itself
+            if key.starts_with("__") {
+                return Err(at(&format!("reserved label name {key:?}")));
+            }
+            if labels.iter().any(|(k, _): &(String, String)| *k == key) {
+                return Err(at(&format!("label name {key:?} repeated")));
+            }
             labels.push((key, value));
             match chars.get(i) {
                 Some(',') => i += 1,
@@ -263,6 +271,171 @@ fn the_grammar_check_accepts_a_good_body_and_rejects_the_old_output() {
     assert!(exposition_samples("# HELP vezha_a Vezha metric: a\nb\n").is_err());
 }
 
+#[test]
+fn the_grammar_check_rejects_repeated_and_reserved_label_names() {
+    assert!(exposition_samples("vezha_a{server=\"x\",server=\"y\"} 1 2\n").is_err());
+    assert!(exposition_samples("vezha_a{__name__=\"x\"} 1 2\n").is_err());
+    assert!(exposition_samples("vezha_a{_x=\"x\",x=\"y\"} 1 2\n").is_ok());
+    // a quote that is not escaped ends the value early, so what follows is not a label list
+    assert!(exposition_samples("vezha_a{a=\"x\"y\"} 1 2\n").is_err());
+    // a trailing backslash would swallow the closing quote
+    assert!(exposition_samples("vezha_a{a=\"x\\\"} 1 2\n").is_err());
+    // a forged second line: a bare sample without a label set is not a line these routes write
+    assert!(exposition_samples("vezha_a{a=\"x\"} 1 2\nevil_metric 99\n").is_err());
+}
+
+/// Strings a hostile agent could send as a metric key, a label value or a server name. Each one
+/// must stay inside the single quoted value / HELP text it was put into.
+fn adversarial_strings() -> Vec<String> {
+    let mut all: Vec<String> = [
+        "x 1\nevil_metric 99",
+        "x 1\r\nevil_metric 99",
+        "\\\"",
+        "\\\\\"",
+        "\\\\\\",
+        "trailing\\",
+        "\\",
+        "\"",
+        "\"}\n",
+        "\"} 1 2\nevil{a=\"b",
+        "\\n",
+        "\\\n",
+        "\n\n\n",
+        "\r",
+        "\t tab",
+        "nul\0byte",
+        // line separators the Prometheus parsers do not treat as a line end
+        "\u{2028}\u{2029}\u{0085}\u{000B}\u{000C}",
+        "emoji \u{1F980} and 日本語 and żółć",
+        "a\"b\\c\nd",
+        "",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    all.push("\\\"\n".repeat(50_000));
+    all
+}
+
+#[test]
+fn adversarial_label_values_stay_inside_their_quotes_on_one_line() {
+    for value in adversarial_strings() {
+        let line = format!("vezha_m{{{}}} 1 2\n", label_pair("l", &value));
+        assert_eq!(line.matches('\n').count(), 1, "the value added a line");
+        let samples = exposition_samples(&line)
+            .unwrap_or_else(|e| panic!("{e} for a value of {} bytes", value.len()));
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].1, vec![("l".to_string(), value.clone())]);
+    }
+}
+
+#[test]
+fn adversarial_metric_keys_stay_inside_the_help_line_and_the_name() {
+    for key in adversarial_strings() {
+        let name = exposed_metric_name(&key);
+        let body = format!("{}{name}{{a=\"b\"}} 1 2\n", gauge_header(&name, &key));
+        assert_eq!(body.matches('\n').count(), 3, "the key added a line");
+        let samples = exposition_samples(&body)
+            .unwrap_or_else(|e| panic!("{e} for a key of {} bytes", key.len()));
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].0, name);
+    }
+}
+
+#[test]
+fn ordinary_names_and_labels_are_written_as_the_old_code_wrote_them() {
+    // the old writer: `vezha_` + key with . - / replaced; label key with . - replaced; value with
+    // only the quote escaped. For input without backslash, line feed or other odd characters the
+    // new helpers must give the very same bytes.
+    for key in [
+        "cpu.total",
+        "mem-used/bytes",
+        "disk_used",
+        "net.eth0.rx-bytes",
+        "load1",
+        "A.b_C",
+        "9",
+    ] {
+        let old = format!("vezha_{}", key.replace(['.', '-', '/'], "_"));
+        assert_eq!(exposed_metric_name(key), old, "{key}");
+        let old_help = format!("# HELP {old} Vezha metric: {key}\n# TYPE {old} gauge\n");
+        assert_eq!(gauge_header(&old, key), old_help, "{key}");
+    }
+    let labels = [
+        ("mount_point", "/"),
+        ("net.iface", "eth0"),
+        ("disk-name", "sda 1"),
+        ("quote", "say \"hi\""),
+        ("empty", ""),
+        ("unicode", "żółć 日本"),
+        ("path", "C:/temp/x"),
+    ];
+    for (k, v) in labels {
+        let old = format!(
+            "{}=\"{}\"",
+            k.replace(['.', '-'], "_"),
+            v.replace('"', "\\\"")
+        );
+        assert_eq!(label_pair(k, v), old);
+    }
+    let all = agent_label_pairs(&["server_id", "server", "cluster"], labels);
+    let old_all: Vec<String> = labels
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}=\"{}\"",
+                k.replace(['.', '-'], "_"),
+                v.replace('"', "\\\"")
+            )
+        })
+        .collect();
+    assert_eq!(all, old_all);
+}
+
+#[test]
+fn agent_labels_never_repeat_a_label_name_or_use_a_reserved_one() {
+    let reserved = ["server_id", "server", "cluster"];
+    let pairs = agent_label_pairs(
+        &reserved,
+        vec![
+            ("__name__", "x"),
+            ("__x", "y"),
+            ("a-b", "1"),
+            ("a.b", "2"),
+            ("a b", "3"),
+            ("cluster", "evil"),
+            ("server", "evil"),
+            ("server_id", "evil"),
+            ("Server", "ok"),
+            ("ok", "fine"),
+            ("9x", "d"),
+            ("-", "e"),
+            ("._x", "dropped: sanitises to a reserved __ name"),
+            ("srv\"er", "x"),
+        ],
+    );
+    assert_eq!(
+        pairs,
+        vec![
+            r#"a_b="1""#,
+            r#"Server="ok""#,
+            r#"ok="fine""#,
+            r#"_9x="d""#,
+            r#"_="e""#,
+            r#"srv_er="x""#,
+        ]
+    );
+    // a sample line with the three route labels and these passes the grammar check
+    let route = [
+        label_pair("server_id", "s"),
+        label_pair("server", "n"),
+        label_pair("cluster", "c"),
+    ];
+    let line = format!("vezha_m{{{},{}}} 1 2\n", route.join(","), pairs.join(","));
+    exposition_samples(&line).expect("no repeated label name");
+    assert!(agent_label_pairs(&reserved, Vec::<(String, String)>::new()).is_empty());
+}
+
 mod over_http {
     use super::*;
     use crate::characterization::{Fixture, assert_clean_environment};
@@ -274,6 +447,9 @@ mod over_http {
 
     const METRIC_KEY: &str = "evil.key\nwith-newline\\and \"quote\"";
     const LABELS_JSON: &str = r#"{"path":"C:\\temp\nline2","quote":"say \"hi\"","bad-key.1":"dash and dot","9digit":"leading digit","with space":"space"}"#;
+    // labels that would repeat a name the route writes (server_id, server, cluster), two keys that
+    // sanitise equal (a-b, a.b) and a reserved `__` name: the scrape must stay parsable
+    const DUP_LABELS_JSON: &str = r#"{"__name__":"z","server":"evil","cluster":"evil","server_id":"evil","a.b":"2","a-b":"1","ok":"fine"}"#;
     const ALIAS: &str = "primary\\db \"x\"\nline2";
 
     struct World {
@@ -315,6 +491,13 @@ mod over_http {
         )
         .await
         .expect("plant the hostile sample");
+        met.execute(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, labels_json) \
+             VALUES ($1, $2, 3.5, $3)",
+            &[&sid, &"dup.labels", &DUP_LABELS_JSON],
+        )
+        .await
+        .expect("plant the sample with repeated and reserved label names");
 
         let app = TestApp::builder()
             .database(business)
@@ -387,6 +570,26 @@ mod over_http {
         assert_eq!(label(labels, "_9digit"), Some("leading digit"));
         assert_eq!(label(labels, "with_space"), Some("space"));
         assert_eq!(labels.len(), 8, "{labels:?}");
+
+        // repeated and reserved label names: the route's own labels win, the first of two keys
+        // that sanitise equal wins, `__name__` is dropped (the grammar check above already
+        // rejects a repeated or a reserved name for every line of the body)
+        let dup: Vec<&Sample> = samples
+            .iter()
+            .filter(|(name, _)| name == "vezha_dup_labels")
+            .collect();
+        assert_eq!(dup.len(), 1, "one dup.labels sample\n{body}");
+        let wanted: Vec<(String, String)> = [
+            ("server_id", db_server),
+            ("server", ALIAS),
+            ("cluster", "fixture-cluster"),
+            ("a_b", "1"),
+            ("ok", "fine"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(dup[0].1, wanted, "{body}");
 
         // the plain seeded metric is written exactly as before
         let cpu: Vec<&Sample> = samples

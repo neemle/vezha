@@ -81,6 +81,31 @@ pub(crate) fn label_pair(name: &str, value: &str) -> String {
     )
 }
 
+/// The label pairs for the labels an agent sent (`labels`, already in the order they are to be
+/// written). A sample may not carry one label name twice (a Prometheus scrape fails as a whole on
+/// such a line, so one agent label would hide every other metric of the scrape) and names that
+/// start with `__` are reserved for Prometheus itself (`__name__` would repeat the metric name).
+/// So a label is left out when its sanitised name is one of `reserved` (the labels the route
+/// writes itself: `server_id`, `server`, `cluster`), is already written (two keys that sanitise
+/// equal: the first in the given order wins) or starts with `__`. Every other label is written
+/// as [`label_pair`] writes it.
+pub(crate) fn agent_label_pairs<K: AsRef<str>, V: AsRef<str>>(
+    reserved: &[&str],
+    labels: impl IntoIterator<Item = (K, V)>,
+) -> Vec<String> {
+    let mut taken: Vec<String> = reserved.iter().map(|name| (*name).to_string()).collect();
+    let mut pairs = Vec::new();
+    for (key, value) in labels {
+        let name = sanitize_label_name(key.as_ref());
+        if name.starts_with("__") || taken.contains(&name) {
+            continue;
+        }
+        pairs.push(format!("{name}=\"{}\"", escape_label_value(value.as_ref())));
+        taken.push(name);
+    }
+    pairs
+}
+
 /// The `# HELP` and `# TYPE` lines (each ending in a line feed) of the gauge `exposed_name`
 /// (already sanitised, see [`exposed_metric_name`]) that exposes the agent metric `metric_key`.
 pub(crate) fn gauge_header(exposed_name: &str, metric_key: &str) -> String {
