@@ -4031,7 +4031,7 @@ passed on the tip, i.e. the defect was there.
   started and asking again mails a new code. The unsafe direction (a valid code nobody received) cannot happen.
 - **A send in flight**: the stored-code guard cannot see a send that is still being mailed, so a per-channel in-flight slot
   (`OtpSendSlot`, in memory, released on every exit including a dropped request) refuses a second send for the channel meanwhile
-  with the guard's own answer (400 `0x0006000F`). It is taken before the caps, so the refused request takes nothing from them.
+  with the guard's own answer (400 `0x0006000F`). It is taken before the guard is read (QA: a request that had read the guard while nothing was stored and took the slot only after the send ahead of it had stored its code and given the slot back would have mailed a second code) and before the caps, so the refused request takes nothing from them. It is given back only when the function ends, after the row and the in-memory copy are written. A relay that hangs holds the channel for the 20 s dialogue bound (a retry meanwhile gets the guard's own 400).
   Like the guard it is per process: another replica does not see it (the caps are in the database and still bound it).
 - **Caps (decision)**: unchanged. A send counts when it is ATTEMPTED (`reserve_email_verify_send`, the user, and the VEZHA-235
   platform limits), so a FAILED delivery is not given back: a relay that refuses or stalls must not be a free way to probe or use
@@ -4049,6 +4049,14 @@ passed on the tip, i.e. the defect was there.
   `a_mail_accepted_but_not_stored_leaves_a_code_that_verifies_nothing_and_no_guard`,
   `a_send_that_is_still_in_the_mail_blocks_a_second_one_and_a_dropped_one_leaves_nothing`,
   `failed_deliveries_retried_at_once_run_into_the_address_cap`, plus the VEZHA-201/235 tests that a refused mail still counts.
+  QA added `qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_frees_the_slot` (every refusing mode and a silent relay cut at
+  its dialogue bound: nothing of the relay in the body OR the headers, one log line naming the domain only, no code in it, slot free,
+  retry verifies), `qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it` (the earlier stored code and its guess count
+  survive a failed resend; one row per channel, a good send replaces it; the guard after a success still blocks) and
+  `qa_the_slot_is_held_until_the_code_is_stored` (slot still taken while the INSERT runs and while the in-memory copy waits).
+  Not testable here: two replicas (each has its own slot and guard; both mail, the last row written wins in `otps`, which `verify-otp`
+  reads, so only the later code verifies; the database caps count both), and the nanosecond race between reading the guard and taking
+  the slot on a multi-threaded runtime (closed by taking the slot first; no hook to pause between the two).
 - **Snapshots re-recorded** (every diff line reviewed; the successful send and every other send-otp case are byte-identical):
   `send_otp_when_the_recipient_is_refused`, `..._the_message_is_refused`, `..._the_login_is_refused`,
   `..._the_mail_server_drops_the_connection` (the answer's text now the fixed one, stored codes 2 -> 3 now 2 -> 2) and
