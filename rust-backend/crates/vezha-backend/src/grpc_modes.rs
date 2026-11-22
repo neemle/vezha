@@ -3355,19 +3355,16 @@ impl Drop for StreamCleanup {
             return;
         };
         let (server_id, generation) = (parts.server_id, parts.generation);
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                warn!(
-                    %server_id, generation,
-                    "agent stream task ended without its cleanup (a panic, or the task was \
-                     dropped): the drop guard runs it",
-                );
-                runtime.spawn(async move {
-                    parts.run().await;
-                });
-            }
-            // no runtime left (the process is shutting down): nothing outlives it
-            Err(_) => {}
+        // (no runtime left, the process is shutting down: nothing outlives it)
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            warn!(
+                %server_id, generation,
+                "agent stream task ended without its cleanup (a panic, or the task was \
+                 dropped): the drop guard runs it",
+            );
+            runtime.spawn(async move {
+                parts.run().await;
+            });
         }
     }
 }
