@@ -466,11 +466,9 @@ async fn database_empty_and_absent_references_behave_as_before() {
         .created(&[("groupId", json!(w.group_a.to_string()))])
         .await;
     let stored = w.stored(&rule).await;
-    for body in [
-        json!({}),
-        json!({"groupId": null, "targetUserId": null}),
-        json!({"metricKey": "mem.used"}),
-    ] {
+    // (an explicit `null` is no longer "keep": since VEZHA-119 it clears, see
+    // alert_rule_clear_tests.rs)
+    for body in [json!({}), json!({"metricKey": "mem.used"})] {
         let response = w.put(&rule, &body).await;
         assert_eq!(
             response.status,
