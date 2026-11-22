@@ -13,6 +13,9 @@
 //!   (dev-dependency; it is already in `Cargo.lock` because axum serves WebSockets
 //!   with it). A refused handshake comes back as the plain HTTP response.
 //!
+//! A clean close (EOF) ends a body; a read error does not (VEZHA-157): it fails the test, and
+//! only the `_tolerating_reset` readers, for a test that expects a reset, accept it.
+//!
 //! Robustness rules (the tests run in parallel, `--test-threads 8`): every socket
 //! is an ephemeral port, every await is bounded by [`within`], which fails with a
 //! readable message instead of hanging, and nothing sleeps to decide a result: an
@@ -296,59 +299,118 @@ enum BodyMode {
 }
 
 /// The body of an open response, read piece by piece.
+///
+/// The end of a body is told apart from a failure of the connection (VEZHA-157): the server
+/// closing the stream (`read` returns 0: a clean close, FIN) ends the body, and an I/O error
+/// (a reset, an abort, any other failure of the socket) is NOT an end. [`BodyReader::next_piece`]
+/// fails the test with a message that names the error; only a test that EXPECTS a reset reads
+/// through [`BodyReader::next_piece_tolerating_reset`], which ends the body on a reset and keeps
+/// the error for [`BodyReader::reset`].
 pub(crate) struct BodyReader {
     stream: TcpStream,
     buf: Vec<u8>,
     mode: BodyMode,
     finished: bool,
+    /// The text of the reset that ended the body, when it ended by one (only
+    /// [`BodyReader::next_piece_tolerating_reset`] gets here).
+    reset: Option<String>,
+}
+
+/// Is `error` the connection being torn down by the peer (as opposed to any other failure)?
+fn is_reset(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    matches!(
+        error.kind(),
+        ConnectionReset | ConnectionAborted | BrokenPipe
+    )
 }
 
 impl BodyReader {
-    async fn fill(&mut self) -> bool {
+    /// `Ok(true)`: bytes were read; `Ok(false)`: the server closed the connection cleanly (EOF);
+    /// `Err`: the read failed.
+    async fn fill(&mut self) -> std::io::Result<bool> {
         let mut chunk = [0u8; 8192];
-        match self.stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => false,
-            Ok(n) => {
+        match self.stream.read(&mut chunk).await? {
+            0 => Ok(false),
+            n => {
                 self.buf.extend_from_slice(&chunk[..n]);
-                true
+                Ok(true)
             }
         }
     }
 
-    /// The next piece of the decoded body; `None` at its end (or when the
-    /// connection closed).
+    /// The text of the reset that ended this body, if it ended by one (see
+    /// [`BodyReader::next_piece_tolerating_reset`]); `None` after a clean close or while open.
+    pub(crate) fn reset(&self) -> Option<&str> {
+        self.reset.as_deref()
+    }
+
+    /// The next piece of the decoded body; `None` at its end (the server closed the connection
+    /// cleanly, or the framing says the body is complete). A read ERROR is not an end: it fails
+    /// the test, because a test that expects a clean close must not pass on a reset.
     pub(crate) async fn next_piece(&mut self) -> Option<Vec<u8>> {
+        match self.read_piece().await {
+            Ok(piece) => piece,
+            Err(error) => panic!(
+                "reading the response body failed with an I/O error ({:?}: {error}), which is not \
+                 a clean close of the connection; a test that expects the server to reset it reads \
+                 through `next_piece_tolerating_reset`",
+                error.kind()
+            ),
+        }
+    }
+
+    /// Like [`BodyReader::next_piece`], for a test that EXPECTS the connection to be reset: a
+    /// reset or abort by the peer ends the body (and is kept for [`BodyReader::reset`]). Any other
+    /// I/O error still fails the test.
+    pub(crate) async fn next_piece_tolerating_reset(&mut self) -> Option<Vec<u8>> {
+        match self.read_piece().await {
+            Ok(piece) => piece,
+            Err(error) if is_reset(&error) => {
+                self.finished = true;
+                self.reset = Some(format!("{:?}: {error}", error.kind()));
+                None
+            }
+            Err(error) => panic!(
+                "reading the response body failed with an I/O error ({:?}: {error}) that is not \
+                 a reset",
+                error.kind()
+            ),
+        }
+    }
+
+    async fn read_piece(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         if self.finished {
-            return None;
+            return Ok(None);
         }
         match self.mode {
             BodyMode::UntilClose => {
-                if self.buf.is_empty() && !self.fill().await {
+                if self.buf.is_empty() && !self.fill().await? {
                     self.finished = true;
-                    return None;
+                    return Ok(None);
                 }
-                Some(std::mem::take(&mut self.buf))
+                Ok(Some(std::mem::take(&mut self.buf)))
             }
             BodyMode::Length(remaining) => {
                 if remaining == 0 {
                     self.finished = true;
-                    return None;
+                    return Ok(None);
                 }
-                if self.buf.is_empty() && !self.fill().await {
+                if self.buf.is_empty() && !self.fill().await? {
                     self.finished = true;
-                    return None;
+                    return Ok(None);
                 }
                 let take = remaining.min(self.buf.len());
                 let piece: Vec<u8> = self.buf.drain(..take).collect();
                 self.mode = BodyMode::Length(remaining - take);
-                Some(piece)
+                Ok(Some(piece))
             }
             BodyMode::Chunked => loop {
                 // "<hex size>[;ext]\r\n<data>\r\n"
                 let Some(line_end) = find(&self.buf, b"\r\n") else {
-                    if !self.fill().await {
+                    if !self.fill().await? {
                         self.finished = true;
-                        return None;
+                        return Ok(None);
                     }
                     continue;
                 };
@@ -357,18 +419,18 @@ impl BodyReader {
                     .unwrap_or_else(|_| panic!("bad chunk size line {size_text:?}"));
                 if size == 0 {
                     self.finished = true;
-                    return None;
+                    return Ok(None);
                 }
                 let need = line_end + 2 + size + 2;
                 while self.buf.len() < need {
-                    if !self.fill().await {
+                    if !self.fill().await? {
                         self.finished = true;
-                        return None;
+                        return Ok(None);
                     }
                 }
                 let piece = self.buf[line_end + 2..line_end + 2 + size].to_vec();
                 self.buf.drain(..need);
-                return Some(piece);
+                return Ok(Some(piece));
             },
         }
     }
@@ -410,7 +472,12 @@ async fn send_request(
                 return i;
             }
             let mut chunk = [0u8; 4096];
-            let n = stream.read(&mut chunk).await.expect("read the response");
+            let n = stream.read(&mut chunk).await.unwrap_or_else(|error| {
+                panic!(
+                    "reading the response head failed with an I/O error ({:?}: {error})",
+                    error.kind()
+                )
+            });
             assert!(
                 n > 0,
                 "the server closed the connection before a response head"
@@ -463,6 +530,7 @@ async fn send_request(
             buf: rest,
             mode,
             finished: false,
+            reset: None,
         },
     )
 }
@@ -528,9 +596,35 @@ impl SseStream {
         self.ended
     }
 
-    /// The next event, or `None` when the stream ended (the server closed it) or
-    /// `limit` passed without a complete event.
+    /// The text of the reset that ended the stream, if it ended by one (only the `_tolerating_reset`
+    /// readers get there); `None` after a clean close or while open.
+    pub(crate) fn reset(&self) -> Option<&str> {
+        self.reader.reset()
+    }
+
+    /// The next event, or `None` when the stream ended (the server closed it cleanly) or `limit`
+    /// passed without a complete event. A read ERROR (a reset, an abort) is not an end of the
+    /// stream: it fails the test (VEZHA-157); a test that expects a reset uses
+    /// [`SseStream::next_event_tolerating_reset`].
     pub(crate) async fn next_event(&mut self, limit: Duration) -> Option<SseEvent> {
+        self.next_event_reading(limit, false).await
+    }
+
+    /// [`SseStream::next_event`] for a test that EXPECTS the server to reset the connection: the
+    /// reset ends the stream (`ended()` is true, [`SseStream::reset`] says why). Any other I/O
+    /// error still fails the test.
+    pub(crate) async fn next_event_tolerating_reset(
+        &mut self,
+        limit: Duration,
+    ) -> Option<SseEvent> {
+        self.next_event_reading(limit, true).await
+    }
+
+    async fn next_event_reading(
+        &mut self,
+        limit: Duration,
+        tolerate_reset: bool,
+    ) -> Option<SseEvent> {
         let outcome = tokio::time::timeout(limit, async {
             loop {
                 if let Some(i) = self.pending.find("\n\n") {
@@ -543,7 +637,12 @@ impl SseStream {
                             .collect::<Vec<_>>(),
                     );
                 }
-                match self.reader.next_piece().await {
+                let piece = if tolerate_reset {
+                    self.reader.next_piece_tolerating_reset().await
+                } else {
+                    self.reader.next_piece().await
+                };
+                match piece {
                     Some(piece) => self
                         .pending
                         .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
@@ -621,6 +720,23 @@ impl SseStream {
         let mut events = Vec::new();
         for _ in 0..max {
             match self.next_event(limit).await {
+                Some(event) => events.push(event),
+                None => return events,
+            }
+        }
+        panic!("the event stream did not end within {max} events");
+    }
+
+    /// [`SseStream::read_to_end`] for a test that EXPECTS the server to reset the connection (see
+    /// [`SseStream::next_event_tolerating_reset`]).
+    pub(crate) async fn read_to_end_tolerating_reset(
+        &mut self,
+        limit: Duration,
+        max: usize,
+    ) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        for _ in 0..max {
+            match self.next_event_tolerating_reset(limit).await {
                 Some(event) => events.push(event),
                 None => return events,
             }
@@ -917,6 +1033,151 @@ mod tests {
         let response = http_request(server.addr(), "GET", "/healthz", &[], &[]).await;
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.text(), "ok");
+    }
+
+    /// A raw TCP server that answers ONE request with an event stream of one event (no length, no
+    /// chunking: the body ends with the connection) and then closes the connection: with a FIN
+    /// (`reset == false`) or with a RST (`reset == true`, `SO_LINGER` 0).
+    async fn one_event_then_a_close(reset: bool) -> SocketAddr {
+        answer_then_a_close(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: one\n\n",
+            reset,
+        )
+        .await
+    }
+
+    /// A raw TCP server that answers ONE request with exactly `answer` and then closes the
+    /// connection with a FIN (`reset == false`) or a RST (`reset == true`, `SO_LINGER` 0).
+    async fn answer_then_a_close(answer: &'static [u8], reset: bool) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("the bound address");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            // the whole request head is read first, so the close below has no unread data
+            // behind it: a RST is then the linger, not a side effect of unread input
+            let mut head = Vec::new();
+            while find(&head, b"\r\n\r\n").is_none() {
+                let mut chunk = [0u8; 1024];
+                let n = stream.read(&mut chunk).await.expect("read the request");
+                assert!(n > 0, "the client closed before its request was complete");
+                head.extend_from_slice(&chunk[..n]);
+            }
+            stream.write_all(answer).await.expect("write the response");
+            stream.flush().await.expect("flush");
+            if reset {
+                socket2::SockRef::from(&stream)
+                    .set_linger(Some(Duration::ZERO))
+                    .expect("SO_LINGER 0");
+            }
+            drop(stream);
+        });
+        addr
+    }
+
+    /// The panic text of `future`, which must panic.
+    async fn panic_text<T>(future: impl Future<Output = T>) -> String {
+        let outcome = std::panic::AssertUnwindSafe(future);
+        let payload = futures_util::FutureExt::catch_unwind(outcome)
+            .await
+            .map(|_| ())
+            .expect_err("must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_clean_close_ends_the_stream_and_is_no_reset() {
+        let addr = one_event_then_a_close(false).await;
+        let mut sse = sse_open(addr, "/", &[]).await;
+        let events = sse.read_to_end(STEP, 10).await;
+        assert_eq!(events, vec![vec!["data: one".to_string()]]);
+        assert!(sse.ended());
+        assert_eq!(sse.reset(), None, "a FIN is not a reset");
+    }
+
+    #[tokio::test]
+    async fn a_read_error_is_not_a_clean_close_and_fails_a_test_that_expects_one() {
+        let addr = one_event_then_a_close(true).await;
+        let mut sse = sse_open(addr, "/", &[]).await;
+        // the event may be delivered before the reset is seen, or lost with it: either way the
+        // strict reader must fail, with a message that says why (it used to end the stream)
+        let text = panic_text(async {
+            for _ in 0..3 {
+                if sse.next_event(STEP).await.is_none() {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(text.contains("I/O error"), "{text}");
+        assert!(text.contains("not a clean close"), "{text}");
+        assert!(text.contains("next_piece_tolerating_reset"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_test_that_expects_a_reset_reads_it_through_the_named_helper() {
+        let addr = one_event_then_a_close(true).await;
+        let mut sse = sse_open(addr, "/", &[]).await;
+        // the event before the reset may or may not survive it
+        let events = sse.read_to_end_tolerating_reset(STEP, 10).await;
+        assert!(events.len() <= 1, "{events:?}");
+        assert!(sse.ended());
+        let reset = sse.reset().expect("the reset is kept");
+        assert!(reset.contains("ConnectionReset"), "{reset}");
+    }
+
+    // VEZHA-157 QA: bodies that the framing says are NOT complete (10 of 100 declared bytes; a
+    // chunk without the closing zero chunk) and that a RST cuts off. Only an error can end them,
+    // so every strict reader must fail the test with the I/O error; before the fix `fill` turned
+    // the error into an EOF and each of these read the cut-off body as a finished one.
+    const SIZED_BODY_CUT_BY_A_RESET: &[u8] =
+        b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n0123456789";
+    const CHUNKED_BODY_CUT_BY_A_RESET: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\nhello\r\n";
+
+    #[tokio::test]
+    async fn http_request_fails_on_a_reset_inside_a_sized_body() {
+        let addr = answer_then_a_close(SIZED_BODY_CUT_BY_A_RESET, true).await;
+        let text = panic_text(http_request(addr, "GET", "/", &[], &[])).await;
+        assert!(text.contains("I/O error"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn read_body_fails_on_a_reset_inside_a_chunked_body() {
+        let addr = answer_then_a_close(CHUNKED_BODY_CUT_BY_A_RESET, true).await;
+        let text = panic_text(async { sse_open(addr, "/", &[]).await.read_body().await }).await;
+        assert!(text.contains("I/O error"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn poll_event_fails_on_a_reset_inside_a_chunked_body() {
+        let addr = answer_then_a_close(CHUNKED_BODY_CUT_BY_A_RESET, true).await;
+        let text = panic_text(async {
+            let mut sse = sse_open(addr, "/", &[]).await;
+            // `poll_event` never waits: the reset is seen by one of the polls (a loopback RST
+            // arrives at once; the bound is generous, 5 s)
+            for _ in 0..250 {
+                sse.poll_event().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(text.contains("I/O error"), "{text}");
+        assert!(text.contains("not a clean close"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_named_helper_reads_a_reset_inside_a_chunked_body() {
+        let addr = answer_then_a_close(CHUNKED_BODY_CUT_BY_A_RESET, true).await;
+        let mut sse = sse_open(addr, "/", &[]).await;
+        // "hello" is no event (no blank line), so nothing is read before the reset ends the stream
+        let events = sse.read_to_end_tolerating_reset(STEP, 10).await;
+        assert!(events.is_empty(), "{events:?}");
+        assert!(sse.ended());
+        let reset = sse.reset().expect("the reset is kept");
+        assert!(reset.contains("ConnectionReset"), "{reset}");
     }
 
     #[tokio::test]
