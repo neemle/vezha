@@ -3749,6 +3749,14 @@ database tier for the stored rows and the end-to-end channel), and the VEZHA-47 
   sender's punycode form. `swagger.json`: the request schema of this route (type in any case, `email`, `displayName`,
   `configJson` limits and the 400 codes; `configJson` is not required) and the lower-case response enum, both wrong before, are
   corrected; the `swagger_spec` digest snapshot is re-recorded for that one change.
+- **Tech lead decisions (VEZHA-127)**. (1) `recipient_domain_key` is NOT changed here: a Unicode spelling of a domain
+  (`a@Ａ.test`) and its punycode form are two keys of the VEZHA-235 per-domain budget, so a member can spread mail to one
+  domain over both spellings (a bypass that exists today, bounded by the platform ceiling and the per-user cap). Folding the
+  key with the same IDNA normalisation the mailbox parse applies would change VEZHA-235's keys for existing inputs and needs
+  its own test of the bypass; it belongs to a ticket on the budget, not to the channel validation (the two share only the
+  parser). (2) A leading no-break space, zero-width characters and a bidi override in an address stay accepted (the sender reads
+  them; refusing them is a policy of its own). (3) The deviation from the ticket text (the type is stored as `Email` /
+  `Telegram`, not lower case) is accepted: every consumer compares with the capitalised spelling.
 
 ### How the template / clone scheme works
 
