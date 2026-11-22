@@ -4163,10 +4163,12 @@ accident). Now:
   leaves its `reply_lost` row, so the outcome is recorded as unknown. Say so if the old behaviour is wanted for that
   case (the change would be to sweep in `register_relaying` only when the verdict is an eviction: the stream's own end
   still drops its waiters).
-  QA of VEZHA-248 added two plain tests: a cancelled caller (its future dropped, as for an HTTP client that went away;
-  the entry is left by `await_result`, which is not new) loses its entry with its late result or with the end of its
-  stream, and a command that waits for a registration is sent to AND recorded for the new stream, so the sweep of the
-  replaced generation cannot take it. Owner notes (not changed here): on the NATS relay (`handle_nats_command`) a
+  QA of VEZHA-248 added three plain tests: the lock discipline (while the registry of the waiters is held, the sender
+  stopped at its insert still holds the `connections` read lock that gave it the generation, so no registration can
+  replace the stream and sweep the old generation in between); a cancelled caller (its future dropped, as for an HTTP
+  client that went away; the entry is left by `await_result`, which is not new) loses its entry with its late result
+  or with the end of its stream; and a command that waits for a registration is sent to AND recorded for the new
+  stream, so the sweep of the replaced generation cannot take it. Owner notes (not changed here): on the NATS relay (`handle_nats_command`) a
   dropped waiter reaches the HTTP node as the reply `success: false` with the text `Command waiter dropped` (as every
   hub error already did there: the base answered `Command timed out` the same way), so a forensic or integrity write
   through the relay that loses its stream leaves no `reply_lost` row on that path (the HTTP node maps the reply to

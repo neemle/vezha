@@ -406,6 +406,40 @@ async fn the_entry_of_a_cancelled_caller_goes_with_its_stream_or_with_its_late_r
     );
 }
 
+/// The lock discipline that makes the generation of a waiter right: `send_command` reads the
+/// generation and the sender under a `connections` READ lock and inserts the waiter while that lock
+/// is still held (so a registration cannot replace the stream, and sweep the old generation,
+/// between the read and the insert). With the registry of the waiters held by the test, the
+/// sender is stopped at its insert and must still hold the `connections` lock.
+#[tokio::test(start_paused = true)]
+async fn the_waiter_is_inserted_while_the_connections_lock_that_gave_its_generation_is_held() {
+    let hub = Arc::new(AgentHub::new());
+    let server = Uuid::new_v4();
+    let (_registration, _rx) = open(&hub, server).await;
+
+    let gate = hub.command_waiters.write().await;
+    let caller = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.send_command(server, 9, HashMap::new()).await })
+    };
+    settle().await;
+    assert!(!caller.is_finished(), "the sender waits for its insert");
+    assert!(
+        hub.connections.try_write().is_err(),
+        "the sender gave up the connections lock before its waiter was inserted: a registration \
+         could replace the stream and sweep the old generation in that gap"
+    );
+    drop(gate);
+    settle().await;
+    assert_eq!(
+        waiters(&hub).await,
+        1,
+        "the waiter is in, the command waits"
+    );
+    caller.abort();
+    let _ = caller.await;
+}
+
 /// A command sent while a registration holds the `connections` write lock goes to the stream the
 /// registration installs, never to the one it replaces: the generation recorded with the waiter
 /// is the one of the sender it is sent on, and the sweep of the OLD generation (which a
