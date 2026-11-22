@@ -1736,6 +1736,17 @@ an agent that is really connected to the hub.
   takes no parameter and sends `POST /images/prune`. The exec COMMAND TEXT typed in the session is not
   validated anywhere, on purpose: exec is a feature of the Admin and Owner roles (the terminal does the
   same); only the container id is checked.
+  **Decisions of the VEZHA-140 review (text only, no code change).** The container id / name limit
+  is 128 characters, looser than the 64 the ticket first suggested: it is accepted on purpose,
+  because the agent applies the same limit (`docker_input.rs`), the audit row caps the id at the
+  same 128 (above) and a 129th character is refused with `0x00030027`; a real Docker id is 64
+  hex characters and a name is shorter, so the margin lets nothing through that Docker would take
+  differently. NOT proven: a LONE byte 0x80..0xFF (percent-encoded, not valid UTF-8 on its own) is
+  only shown to be a 4xx with nothing sent (the router or the validator refuses it; the HTTP byte
+  sweep `every_byte_value_inside_an_id_and_a_service_name_is_judged_over_http` asserts no more
+  than that); which of the two refuses it, and with which code, is not pinned. The same
+  characters as a valid pair (U+0080..U+00FF) are judged by the unit test
+  `the_length_edges_the_latin1_range_and_every_tail_up_to_the_cap_are_judged`.
 - **Join and reconnect OTPs (VEZHA-197).** `POST .../servers/generate-otp` (enrol a new server)
   and `POST .../servers/{id}/reconnect-otp` (take a server record over and rotate its identity secret)
   need the cluster Admin or Owner role (`OTP_MINT_MIN_ROLE`, the ONE constant of both routes and both
