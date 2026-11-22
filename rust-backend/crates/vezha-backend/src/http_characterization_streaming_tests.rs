@@ -12473,6 +12473,192 @@ async fn container_exec_refuses_a_bad_container_id_at_the_handshake_and_starts_a
     }
 }
 
+/// VEZHA-140 QA: two acceptance bullets that the tests above leave open. (1) A refused id, name or
+/// tail writes NO audit row (the id check comes before the audit write of every route, the
+/// handshake refusal before the open row of the exec session): the count of `audit_log` is the
+/// same after every refusal. (2) The routes forward nothing but what they validate: an extra
+/// query parameter naming `container_id`, `service_name`, `tail`, `image` or `command` is not
+/// copied into the command, and image prune takes no parameter at all.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_refusal_writes_no_audit_row_and_the_routes_forward_nothing_they_do_not_validate() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let addr = built.socket().await.addr();
+    let rows = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    for (what, segment) in bad_container_ids() {
+        for (who, method, path) in [
+            (Who::Manager, "POST", container_path(&segment, "restart")),
+            (Who::Owner, "POST", container_path(&segment, "stop")),
+            (Who::Admin, "GET", logs_path(&segment, "?tail=5")),
+        ] {
+            assert_refused_400(
+                &built,
+                who,
+                method,
+                &path,
+                ERR_CONTAINER_ID,
+                MSG_CONTAINER_ID,
+                what,
+            )
+            .await;
+        }
+        let outcome = ws_connect(
+            addr,
+            &resolve(&built, &container_path(&segment, "exec")),
+            &auth(&built, Who::Owner),
+        )
+        .await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "{what}");
+    }
+    for (what, segment) in bad_service_names() {
+        assert_refused_400(
+            &built,
+            Who::Owner,
+            "POST",
+            &service_path(&segment, "restart"),
+            ERR_SERVICE_NAME,
+            MSG_SERVICE_NAME,
+            what,
+        )
+        .await;
+    }
+    for (what, tail) in BAD_TAILS {
+        assert_refused_400(
+            &built,
+            Who::Owner,
+            "GET",
+            &logs_path("c0ffee0123", &format!("?tail={tail}")),
+            ERR_LOG_TAIL,
+            MSG_LOG_TAIL,
+            what,
+        )
+        .await;
+    }
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        rows,
+        "a refused call wrote an audit row"
+    );
+
+    // nothing but the validated values is forwarded
+    // (no second `tail`: the last one wins and is judged, see the logs test above)
+    let hostile =
+        "container_id=evil&service_name=evil&image=nginx&command=id&all=true&filters=%7B%7D";
+    assert_one_command(
+        &built,
+        Who::Manager,
+        "POST",
+        &format!("{}?{hostile}", container_path("c0ffee0123", "restart")),
+        14,
+        serde_json::json!({ "container_id": "c0ffee0123" }),
+        "control with extra query parameters",
+    )
+    .await;
+    assert_one_command(
+        &built,
+        Who::Manager,
+        "POST",
+        &format!("{}?{hostile}", service_path("nginx.service", "restart")),
+        1,
+        serde_json::json!({ "service_name": "nginx.service" }),
+        "service control with extra query parameters",
+    )
+    .await;
+    assert_one_command(
+        &built,
+        Who::Admin,
+        "GET",
+        &logs_path("c0ffee0123", &format!("?tail=7&{hostile}")),
+        LOGS_COMMAND,
+        serde_json::json!({ "container_id": "c0ffee0123", "tail": "7" }),
+        "logs with extra query parameters",
+    )
+    .await;
+    // image prune takes no parameter: a query is not copied into the command
+    let agent_mark = agent.mark();
+    let prune = format!("{PRUNE}?{hostile}");
+    let response = call(&built, Some(Who::Manager), "POST", &prune, None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let sent = sent_since(agent, agent_mark);
+    let [
+        Received::Command {
+            command_type: 18,
+            params,
+            ..
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("prune: expected exactly one command 18, got {sent:?}");
+    };
+    assert!(params.is_empty(), "prune forwarded {params:?}");
+}
+
+/// VEZHA-140 QA: ALL 256 byte values, written percent-encoded in the middle of a container id and of
+/// a service name, over HTTP. A byte the charset allows reaches the agent unchanged as the one
+/// command; every other byte (including the 128 that are not UTF-8 on their own, which the router or
+/// the validator refuses) is a 4xx, and the agent is sent nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_byte_value_inside_an_id_and_a_service_name_is_judged_over_http() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mut reached = 0;
+    for byte in 0u8..=255 {
+        let segment = format!("a%{byte:02X}b");
+        let c = byte as char;
+        let id_ok = byte < 128 && (c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        let svc_ok = byte < 128
+            && (c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '@' | '\\' | '-'));
+        for (path, ok, command, key) in [
+            (
+                container_path(&segment, "restart"),
+                id_ok,
+                14,
+                "container_id",
+            ),
+            (service_path(&segment, "restart"), svc_ok, 1, "service_name"),
+        ] {
+            let mark = agent.mark();
+            let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+            let sent = sent_since(agent, mark);
+            if ok {
+                reached += 1;
+                assert_eq!(response.status, StatusCode::OK, "{byte:#04x} {path}");
+                let [
+                    Received::Command {
+                        command_type,
+                        params,
+                        ..
+                    },
+                ] = sent.as_slice()
+                else {
+                    panic!("{byte:#04x} {path}: expected one command, got {sent:?}");
+                };
+                assert_eq!(*command_type, command, "{byte:#04x}");
+                assert_eq!(
+                    params.get(key).map(String::as_str),
+                    Some(format!("a{c}b").as_str()),
+                    "{byte:#04x} {path}"
+                );
+            } else {
+                assert!(
+                    response.status.is_client_error(),
+                    "{byte:#04x} {path}: {} {}",
+                    response.status,
+                    response.text()
+                );
+                assert!(
+                    sent.is_empty(),
+                    "{byte:#04x} {path}: reached the agent: {sent:?}"
+                );
+            }
+        }
+    }
+    // 62 alphanumerics and `_ . -` for the id (65); the same and `: @ \` for the service name (68)
+    assert_eq!(reached, 65 + 68);
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_bad_id_name_or_tail_is_refused_before_anything_is_published_to_an_agent_on_another_node()
