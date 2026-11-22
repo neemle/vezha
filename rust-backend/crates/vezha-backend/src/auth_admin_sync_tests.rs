@@ -746,9 +746,9 @@ async fn concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_
 }
 
 /// The platform-admin dashboard socket (`stream_admin_dashboard`, the most privileged
-/// upgrade, which also takes `?token=`): a verified admin gets the upgrade; the same admin
-/// whose role cannot be verified is refused before the upgrade (403), by the bearer and by
-/// the query form alike, and the stored flag stays.
+/// upgrade, which takes no `?token=` since VEZHA-143): a verified admin gets the upgrade; the
+/// same admin whose role cannot be verified is refused before the upgrade (403) by the bearer
+/// form (the query form is a missing credential, 401), and the stored flag stays.
 #[tokio::test]
 async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
     let app = TestApp::in_memory().await;
@@ -769,25 +769,41 @@ async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
     socket.send_close(1000, "premise done").await;
 
     app.stub.set_jwks_mode(JwksMode::Status(500));
-    let by_query = format!("{DASHBOARD_ROUTE}?token={token}");
-    for (how, path, headers) in [
-        ("bearer", DASHBOARD_ROUTE, bearer_header(&token)),
-        ("?token=", by_query.as_str(), Vec::new()),
-    ] {
+    expire_jwks_cache(&app).await;
+    let WsOutcome::Refused(response) =
+        ws_connect(server.addr(), DASHBOARD_ROUTE, &bearer_header(&token)).await
+    else {
+        panic!("an admin whose role could not be verified got the dashboard socket");
+    };
+    assert_eq!(
+        (
+            response.status,
+            response.json()["code"].as_str().map(String::from)
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            Some(ERR_DASHBOARD_NOT_ADMIN.to_string())
+        ),
+        "bearer"
+    );
+    // VEZHA-143: the query form is no credential at all, so it is the missing-credential 401
+    // (the gate is never reached), whether or not the role could be verified
+    for verifiable in [false, true] {
+        if verifiable {
+            app.stub.set_jwks_mode(JwksMode::Serve);
+        }
         expire_jwks_cache(&app).await;
-        let WsOutcome::Refused(response) = ws_connect(server.addr(), path, &headers).await else {
-            panic!("{how}: an admin whose role could not be verified got the dashboard socket");
+        let by_query = format!("{DASHBOARD_ROUTE}?token={token}");
+        let WsOutcome::Refused(response) = ws_connect(server.addr(), &by_query, &[]).await else {
+            panic!("a token in the query string got the dashboard socket (verifiable: {verifiable})");
         };
         assert_eq!(
             (
                 response.status,
                 response.json()["code"].as_str().map(String::from)
             ),
-            (
-                StatusCode::FORBIDDEN,
-                Some(ERR_DASHBOARD_NOT_ADMIN.to_string())
-            ),
-            "{how}"
+            (StatusCode::UNAUTHORIZED, Some("0x0008000A".to_string())),
+            "?token= (verifiable: {verifiable})"
         );
     }
     assert_eq!(

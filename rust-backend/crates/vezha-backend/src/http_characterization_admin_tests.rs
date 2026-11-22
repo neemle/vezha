@@ -113,7 +113,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "tracked, not exercised: pool connection held across two Keycloak calls (VEZHA-97, fixed: the connection is given back before the first call; proved by the parked-call tests, not by a snapshot)",
-        "found by reading the code; they need fault injection or concurrency, so no snapshot backs them (the fail-open blocked/deleted check on a DB error, VEZHA-96, is fixed and proved by `auth_db_outage_tests.rs`; the dashboard accepting the token as ?token=, VEZHA-99, is proved by a test of the streaming suite)",
+        "found by reading the code; they need fault injection or concurrency, so no snapshot backs them (the fail-open blocked/deleted check on a DB error, VEZHA-96, is fixed and proved by `auth_db_outage_tests.rs`; the dashboard accepting the token as ?token=, VEZHA-99, is fixed by VEZHA-143 and proved by tests of the streaming suite)",
     ),
     (
         "GET servers/disk-usage against TimescaleDB: hypertable_size, compression, chunk sizes",

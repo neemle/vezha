@@ -3049,6 +3049,33 @@ a loaded machine (its burst bound scales with the elapsed windows); it is short 
 owner, not implemented: the membership refusals and `require_admin` (about 40 sites) can use `log_role_refusal` with
 the same sweep classification.
 
+### The dashboard WebSocket takes no token in the URL (VEZHA-143, also VEZHA-99)
+
+`GET /api/platform-admin/dashboard` used to accept the access token as `?token=`, although the terminal / VNC /
+docker-exec tunnels and the SSE streams had dropped it (TASK-039-D) and answer 401 to it. Found by VEZHA-48 over a
+real loopback socket, and the observed confirmation of VEZHA-99 (found by reading the code): one fix covers both.
+The dashboard now reads its credential with `extract_bearer_token`, the function every tunnel and stream already
+uses (the `Authorization: Bearer` header, else the `auth_token` cookie), and no longer reads the query string at
+all (`DashboardTokenQuery` and `extract_dashboard_token` are gone; the `token` query parameter is removed from the
+route's entry in `swagger.json`). The frontend needed no change: `WebSocketService.buildUrl` has built URLs without a
+token since TASK-039-D and the browser sends the `auth_token` cookie on the same-origin upgrade.
+
+* A request whose token is only in the query is a request with no credential: 401, code `0x0008000A`, text
+  `missing bearer token` (the dashboard's own answer to no credential, recorded by `dashboard_anonymous`; the
+  tunnels answer 401 with their own codes and the text `missing token`), nothing upgraded. That holds for a valid
+  platform admin's token, a non-admin's, a garbage, a blank and an expired one, and the answer carries no token.
+* The header or the cookie of a valid platform admin is let in (first snapshot read); a non-admin gets 403
+  `0x0008000B`, an invalid or expired token 401; a valid admin token in the query rescues no invalid header or
+  cookie, and a garbage token in the query does not refuse a valid header.
+* Proof, over a real loopback socket (database tier):
+  `the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard` (the refusal, equal to the
+  anonymous answer, no echo) and
+  `the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides` (the
+  accepted and refused credentials). The first was red on a build of the previous tip (the query token upgraded) and
+  green on the fix; the snapshots needed no re-recording (the refusal answer was already the pinned one).
+* The token never reaches a log line: the dashboard handler does not touch the query, and the only code that logs a
+  request line (`request.uri().path()`) logs the path.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`

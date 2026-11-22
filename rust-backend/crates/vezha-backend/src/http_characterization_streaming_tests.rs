@@ -154,8 +154,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s while the database answers (plus the tick's queries), between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage: the revocation latency is up to 60 s while the database answers, and during a database outage until the next tick that can read the status; since VEZHA-214 a NON-administrator's session ends after SESSION_UNANSWERED_TICK_LIMIT (default 5) consecutive unanswered ticks, an administrator's session (a tunnel, the dashboard socket, a platform admin's or full-command-line stream) is exempt (the repair terminals of the outage); (3) the platform-admin claim lives in the identity provider and is read at the upgrade; since VEZHA-219 the tick reads the STORED flag, so a platform admin demoted through the route, or whose next request carries a verified token without the role, loses the dashboard socket and the tunnels and streams that only the flag gave them (a cluster Owner or member keeps what the cluster gives) at the next tick, but one whose role is withdrawn only at the identity provider and who makes no further request keeps them until the flag is written (the bound), and the route has no lasting effect while the user's token still carries the role (see the pinned `PUT users/{id}/role` entry); (4) the dashboard socket is re-checked for the account status and that stored flag only; (5) was the historical-metrics SSE stream, authorised once and not re-checked: FIXED by VEZHA-220, it is cut by the same watchdog with the Admin gate it is let in by (`sse_historical_stream_ends_at_the_next_tick_when_*`). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
     ),
     (
-        "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
-        "SEVERITY MEDIUM. `GET /api/platform-admin/dashboard` accepts the access token as `?token=` (and a blank one counts as missing), although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it. The most privileged socket is the one that still takes it. Proof: test (VEZHA-143, also VEZHA-99)",
+        "the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard / the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides",
+        "SEVERITY NONE now (the defect, SEVERITY MEDIUM, is FIXED by VEZHA-143, also VEZHA-99: `GET /api/platform-admin/dashboard` accepted the access token as `?token=` although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it; the most privileged socket was the one that still took it). The dashboard now reads the credential with `extract_bearer_token`, the function the tunnels use (the Authorization header or the `auth_token` cookie, which is what the frontend sends: its WebSocket URLs carry no token), and does not read the query at all: a request whose token is only in the query is the request with no credential (401, `0x0008000A`, the dashboard's own answer, nothing upgraded), a valid platform admin is let in by the header or the cookie, a non-admin is 403 and an invalid or expired token 401, and a platform admin's token in the query rescues no other credential. What stays: the answer text of a missing credential is the route's own (`missing bearer token`, code `0x0008000A`; the tunnels' is `missing token` with their own codes), and the one place that logs a request line (`request.uri().path()`) logs the path, never the query. Proof: tests (VEZHA-143, also VEZHA-99)",
     ),
     (
         "terminal_accepts_a_foreign_origin",
@@ -4285,8 +4285,7 @@ async fn after_a_closed_message_the_browser_node_stops_the_session_once_and_a_se
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard()
-{
+async fn the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let addr = built.socket().await.addr();
     let owner_token = built
@@ -4326,28 +4325,184 @@ async fn the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not
         );
     }
 
-    // the dashboard still accepts it (VEZHA-99): a platform admin's token in the
-    // URL opens the socket, and a non-admin's token is refused as usual
-    let path = format!("{DASHBOARD}?token={admin_token}");
-    let WsOutcome::Open(mut ws, head) = ws_connect(addr, &path, &ip).await else {
-        panic!("the dashboard refused a platform admin's token in the query string");
+    // the dashboard refuses it too (VEZHA-143, VEZHA-99): a platform admin's token in the URL
+    // is a request without a credential, the dashboard's own answer to one, and nothing is
+    // upgraded. A non-admin's, a garbage, a blank and an expired token in the query are the
+    // same answer: the query is not read, so what it holds cannot change the verdict.
+    let anonymous = match ws_connect(addr, DASHBOARD, &ip).await {
+        WsOutcome::Refused(response) => response,
+        WsOutcome::Open(..) => panic!("the dashboard opened with no credential"),
     };
-    assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        super::characterization::code_of(&anonymous).as_deref(),
+        Some("0x0008000A")
+    );
+    let expired_admin = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()).expired());
+    for (what, token) in [
+        ("a platform admin's token", admin_token.as_str()),
+        ("a non-admin's token", owner_token.as_str()),
+        ("a garbage token", "not-a-token"),
+        ("a blank token", "%20"),
+        ("an expired platform admin's token", expired_admin.as_str()),
+    ] {
+        let path = format!("{DASHBOARD}?token={token}");
+        let response = match ws_connect(addr, &path, &ip).await {
+            WsOutcome::Refused(response) => response,
+            WsOutcome::Open(..) => panic!("the dashboard opened for {what} in the query string"),
+        };
+        assert_eq!(response.status, anonymous.status, "{what}");
+        assert_eq!(
+            super::characterization::code_of(&response),
+            super::characterization::code_of(&anonymous),
+            "{what}"
+        );
+        assert_eq!(response.text(), anonymous.text(), "{what}");
+        // the token is echoed nowhere in the answer
+        let everything = format!("{:?} {}", response.headers, response.text());
+        for secret in [
+            admin_token.as_str(),
+            owner_token.as_str(),
+            expired_admin.as_str(),
+        ] {
+            assert!(
+                !everything.contains(secret),
+                "{what}: a token is in the answer"
+            );
+        }
+    }
+    // the tunnels give the same status to a missing credential
+    let tunnel = resolve(&built, TERMINAL);
+    let WsOutcome::Refused(bare) = ws_connect(addr, &tunnel, &ip).await else {
+        panic!("a tunnel opened with no credential");
+    };
+    assert_eq!(
+        bare.status, anonymous.status,
+        "the tunnels' status for a missing credential"
+    );
+}
+
+/// VEZHA-143: the credential the dashboard takes is the one the tunnels take (the
+/// Authorization header or the auth cookie), and a token in the query string never decides.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let mint = |who: Who| {
+        built
+            .app
+            .stub
+            .mint(&token_spec(who, built.fixture.as_ref()))
+    };
+    let admin_token = mint(Who::Admin);
+    let owner_token = mint(Who::Owner);
+    let expired_admin = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()).expired());
+    let ip = || ("x-forwarded-for".to_string(), next_client_ip());
+    let bearer = |token: &str| ("authorization".to_string(), format!("Bearer {token}"));
+    let cookie = |token: &str| ("cookie".to_string(), format!("auth_token={token}"));
+
+    // a valid platform admin is let in by the header and by the cookie, the credentials of the
+    // tunnels, and the first snapshot arrives
+    for (how, credential) in [
+        ("the Authorization header", bearer(&admin_token)),
+        ("the auth cookie", cookie(&admin_token)),
+    ] {
+        let WsOutcome::Open(mut ws, head) = ws_connect(addr, DASHBOARD, &[credential, ip()]).await
+        else {
+            panic!("the dashboard refused a platform admin's token in {how}");
+        };
+        assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS, "{how}");
+        assert!(
+            matches!(
+                ws.expect_data("the first snapshot", STEP).await,
+                WsEvent::Text(_)
+            ),
+            "{how}"
+        );
+    }
+    // a non-admin is 403 with the platform-admin text, an invalid or expired token is 401, in
+    // the header and in the cookie alike
+    for (how, credential, status) in [
+        (
+            "a non-admin's header",
+            bearer(&owner_token),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a non-admin's cookie",
+            cookie(&owner_token),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a garbage header",
+            bearer("not-a-token"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "a garbage cookie",
+            cookie("not-a-token"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an expired header",
+            bearer(&expired_admin),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an expired cookie",
+            cookie(&expired_admin),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let WsOutcome::Refused(response) = ws_connect(addr, DASHBOARD, &[credential, ip()]).await
+        else {
+            panic!("the dashboard opened for {how}");
+        };
+        assert_eq!(response.status, status, "{how}");
+        if status == StatusCode::FORBIDDEN {
+            assert_eq!(
+                super::characterization::code_of(&response).as_deref(),
+                Some("0x0008000B"),
+                "{how}"
+            );
+        }
+    }
+    // a query token is never a second chance and never a way round the gate: a valid admin
+    // header with a garbage token in the query is the admin's, and an invalid credential with a
+    // valid admin token in the query is refused
+    let path = format!("{DASHBOARD}?token=not-a-token");
+    let WsOutcome::Open(mut ws, _) = ws_connect(addr, &path, &[bearer(&admin_token), ip()]).await
+    else {
+        panic!("a garbage token in the query refused a platform admin's header");
+    };
     assert!(matches!(
         ws.expect_data("the first snapshot", STEP).await,
         WsEvent::Text(_)
     ));
-    let path = format!("{DASHBOARD}?token={owner_token}");
-    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
-        panic!("the dashboard opened for a non-admin token in the query");
-    };
-    assert_eq!(response.status, StatusCode::FORBIDDEN);
-    // a blank query token counts as missing
-    let path = format!("{DASHBOARD}?token=%20");
-    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
-        panic!("a blank token opened the dashboard");
-    };
-    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let path = format!("{DASHBOARD}?token={admin_token}");
+    for (how, credential) in [
+        ("a garbage header", bearer("not-a-token")),
+        ("a non-admin's header", bearer(&owner_token)),
+        ("an expired cookie", cookie(&expired_admin)),
+    ] {
+        let WsOutcome::Refused(response) = ws_connect(addr, &path, &[credential, ip()]).await
+        else {
+            panic!("a platform admin's token in the query string rescued {how}");
+        };
+        assert!(
+            response.status == StatusCode::UNAUTHORIZED || response.status == StatusCode::FORBIDDEN,
+            "{how}: {}",
+            response.status
+        );
+    }
 }
 
 // ---- the dashboard ----------------------------------------------------------
