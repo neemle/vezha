@@ -2043,6 +2043,7 @@ impl AgentHub {
         data: Vec<u8>,
         action: i32,
     ) -> Result<(), String> {
+        check_tunnel_frame_size(data.len())?;
         let td = grpc::TerminalData {
             session_id: session_id.to_string(),
             data,
@@ -2059,6 +2060,7 @@ impl AgentHub {
         data: Vec<u8>,
         action: i32,
     ) -> Result<(), String> {
+        check_tunnel_frame_size(data.len())?;
         let vd = grpc::VncData {
             session_id: session_id.to_string(),
             data,
@@ -3139,6 +3141,64 @@ impl GrpcRuntimeState {
     }
 }
 
+/// The largest message the `AgentControl` service DECODES from an agent, in bytes of one gRPC
+/// message (VEZHA-148). It is the same 4 MiB tonic applied silently before; it is written down
+/// because it is a decision, and because it binds BEFORE any identity exists: the hello is read
+/// under it, so every unauthenticated stream can make the hub buffer this much (at most
+/// `MAX_UNAUTHENTICATED_STREAMS_PER_PEER` streams per peer, `ingress_guard.rs`). That is the
+/// reason it is not raised.
+///
+/// Why it is enough: the largest message an agent sends on purpose is below 3 MiB. The agent caps
+/// its own answers: a forensic or integrity report chunk is read at most 2 MiB and sent as base64
+/// (2 MiB * 4 / 3 = 2.67 MiB plus a JSON envelope of about 100 bytes); a docker log answer is cut
+/// to `DOCKER_LOGS_MAX_OUTPUT_BYTES` (3 MiB, `agent/src/process/docker.rs`) since this ticket;
+/// a terminal read is 4 KiB, a VNC frame 50 to 150 KB, a telemetry sample is bounded by the TOPN
+/// of process groups (tens of KB), and the backend drops a sample of more than
+/// `MAX_METRICS_PER_SAMPLE` metrics anyway.
+///
+/// What a message over it does is fixed by tonic and cannot be survived: the length is checked
+/// when the 5-byte frame header is read, before one byte of the body is buffered, and the read
+/// fails with `OutOfRange`; `Streaming` yields that error once and then ends, because the
+/// framing of the call is lost. The stream therefore ends, with the status `[0x000C0018]` and
+/// the counter `unreadable_frames` (VEZHA-173): see `run_agent_loop`. An agent older than this
+/// ticket that answers a docker log request with more than 4 MiB is told that status and
+/// reconnects, as before.
+pub(crate) const AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The largest message the `AgentControl` service ENCODES for an agent, in bytes. 4 MiB is the
+/// limit every deployed agent decodes with (tonic's default; the agent sets none), so nothing
+/// larger can ever be read by one: with no limit here the hub would write a message (up to the
+/// 64 MiB a browser frame may be) that ends the AGENT's stream when it reads it. With it, tonic
+/// refuses the message when it is encoded, before it is written. Everything the backend sends on
+/// purpose is far below it (a command is a few parameters; a policy or a configuration, a few
+/// KB), and the only message of free size, the tunnel frame, is checked BEFORE it is queued
+/// ([`TUNNEL_FRAME_MAX_BYTES`]) so that this limit stays a backstop.
+pub(crate) const AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The room kept for the message around the bytes of a tunnel frame (the session id, the action,
+/// the oneof tags and the length prefixes): a session id is a UUID, so 4 KiB is generous.
+const TUNNEL_FRAME_ENVELOPE_BYTES: usize = 4 * 1024;
+
+/// The most bytes of one terminal or VNC frame the hub sends to an agent in ONE message
+/// (VEZHA-148). A browser frame is forwarded as one gRPC message and axum accepts 64 MiB: a frame
+/// over this could only end the agent's stream (the agent decodes 4 MiB at most). Keystrokes,
+/// pastes and RFB input are far smaller. The sender gets an error, the tunnel session ends as
+/// for any failed send, and the agent's stream is untouched.
+pub(crate) const TUNNEL_FRAME_MAX_BYTES: usize =
+    AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE - TUNNEL_FRAME_ENVELOPE_BYTES;
+
+/// The `Enrollment` service DECODES requests of at most this many bytes (VEZHA-148). It is
+/// called before any identity exists, so the limit is what an anonymous caller can make the
+/// process buffer per call; tonic's 4 MiB was never needed. A request is a code, a UUID and four
+/// short texts that the backend itself cuts to 253 bytes and fewer; the tests send a 100 000-byte
+/// text, so the limit is 1 MiB, not 64 KiB. An over-limit request is answered by `OutOfRange`
+/// and the fixed text of [`scrub_decode_status`].
+pub(crate) const ENROLLMENT_MAX_DECODING_MESSAGE_SIZE: usize = 1024 * 1024;
+
+/// The `Enrollment` service ENCODES responses of at most this many bytes: the largest is the
+/// certificate answer (three PEM documents, a few KB).
+pub(crate) const ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE: usize = 1024 * 1024;
+
 pub async fn run_enrollment_server<F>(
     bind_addr: SocketAddr,
     state: Arc<GrpcRuntimeState>,
@@ -3152,7 +3212,9 @@ where
 
     tonic::transport::Server::builder()
         .add_service(ScrubDecodeStatus(
-            grpc::enrollment_server::EnrollmentServer::new(service),
+            grpc::enrollment_server::EnrollmentServer::new(service)
+                .max_decoding_message_size(ENROLLMENT_MAX_DECODING_MESSAGE_SIZE)
+                .max_encoding_message_size(ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE),
         ))
         .serve_with_shutdown(bind_addr, shutdown)
         .await
@@ -3260,7 +3322,11 @@ where
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
         .initial_stream_window_size(4 * 1024 * 1024)
         .initial_connection_window_size(8 * 1024 * 1024)
-        .add_service(grpc::agent_control_server::AgentControlServer::new(service))
+        .add_service(
+            grpc::agent_control_server::AgentControlServer::new(service)
+                .max_decoding_message_size(AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE)
+                .max_encoding_message_size(AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE),
+        )
         .serve_with_shutdown(bind_addr, shutdown)
         .await
         .context("ingress gRPC server terminated with error")
@@ -3726,6 +3792,22 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         }
         Ok(wrap_stream(rx))
     }
+}
+
+/// Refuses a tunnel frame the agent could not read ([`TUNNEL_FRAME_MAX_BYTES`]). Nothing is
+/// queued and the content is never logged (it is the user's keystrokes or input), only its size.
+fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
+    if len > TUNNEL_FRAME_MAX_BYTES {
+        warn!(
+            bytes = len,
+            limit = TUNNEL_FRAME_MAX_BYTES,
+            "tunnel frame for an agent refused: it is larger than one agent message may be"
+        );
+        return Err(format!(
+            "Tunnel frame too large: {len} bytes, at most {TUNNEL_FRAME_MAX_BYTES}"
+        ));
+    }
+    Ok(())
 }
 
 fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
@@ -6016,3 +6098,6 @@ mod hello_refusal_tests;
 
 #[cfg(test)]
 mod policy_loop_bound_tests;
+
+#[cfg(test)]
+mod message_limits_tests;
