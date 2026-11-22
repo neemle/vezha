@@ -806,6 +806,40 @@ async fn evaluate(
     Ok(())
 }
 
+/// Whether the sample `(session_id, seq)` is the direct successor of the one the window of a key
+/// last stored (`stored_session`, `stored_seq`), so the window may go on; `false` means it starts
+/// over, and the warm-up of [`update_window_and_get_avg`] then makes the metric indeterminate for
+/// that message (VEZHA-133: an indeterminate evaluation fires and resolves nothing).
+///
+/// The protocol (`TelemetrySample.seq`): a counter per session that goes up by one for every
+/// tick of the agent, so the successor of `n` is `n + 1` and nothing else. Anything else is a
+/// hole or a restart of the counter, and an average over the samples before it would mix two
+/// runs:
+///
+/// * another session id: the agent reconnected;
+/// * a gap (a sample lost on the way), a repeat or a step back;
+/// * `seq == 0` (VEZHA-115): the counter starting over. It used to be invisible while the STORED
+///   sequence was 0 (`stored_seq > 0 &&` guarded the comparison), so a stream that kept sending 0,
+///   or a window whose last sample was 0 followed by 5, was never reset. Now 0 is a restart marker
+///   in every position: the sample that carries it begins a window, the next one (1) continues
+///   it, and a second 0 begins it again. The mock agent numbers its samples from 0, so its stream
+///   (0, 1, 2, ...) keeps its window; the real agent starts at 1;
+/// * no stored sequence at all: there is no history to continue;
+/// * `stored_seq == u64::MAX`: the counter is a `u64` and does not wrap here (it would take
+///   hundreds of billions of years at one sample a second), so there is no successor and the
+///   window restarts. This is also what keeps the comparison from overflowing (`stored_seq + 1`
+///   panicked in a debug build and wrapped to 0 in a release one).
+fn window_continues(
+    stored_session: &str,
+    stored_seq: Option<u64>,
+    session_id: &str,
+    seq: u64,
+) -> bool {
+    stored_session == session_id
+        && seq != 0
+        && stored_seq.and_then(|stored| stored.checked_add(1)) == Some(seq)
+}
+
 async fn update_window_and_get_avg(
     redis: &mut redis::aio::ConnectionManager,
     key: &str,
@@ -827,9 +861,10 @@ async fn update_window_and_get_avg(
         .await?;
 
     let stored_session = vals[4].as_deref().unwrap_or("");
-    let stored_seq: u64 = vals[5].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+    // `None`: the hash never stored a sequence (no history to continue)
+    let stored_seq: Option<u64> = vals[5].as_deref().and_then(|s| s.parse().ok());
 
-    // Reset if session changed or sequence gap
+    // Reset if session changed or sequence gap (see `window_continues`)
     let mut sum: f64 = vals[0]
         .as_deref()
         .and_then(|s| s.parse().ok())
@@ -841,7 +876,7 @@ async fn update_window_and_get_avg(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let need_reset = stored_session != session_id || (stored_seq > 0 && seq != stored_seq + 1);
+    let need_reset = !window_continues(stored_session, stored_seq, session_id, seq);
 
     if need_reset || ring.len() != window_size {
         ring = vec![0.0; window_size];
