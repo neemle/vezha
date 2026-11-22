@@ -400,12 +400,11 @@ async fn a_permanent_failure_is_not_retried_for_telegram_or_for_mail() {
     )
     .await;
     // Telegram: a chat that does not exist, a blocked bot, a bad token: 4xx other than 429
-    let mut failed = 0;
-    for status in [400u16, 401, 403, 404] {
+    for (n, status) in [400u16, 401, 403, 404].into_iter().enumerate() {
         bot.set_mode(TelegramMode::Fixed(status, r#"{"ok":false}"#.to_string()));
         let before = bot.calls_of("sendMessage").len();
         worker.nats.inject(SUBJECT, &telegram(7));
-        failed += 1;
+        let failed = n as u64 + 1;
         wait_until("the failure", || count(&worker.stats.failed) == failed).await;
         assert_eq!(
             bot.calls_of("sendMessage").len(),
@@ -414,15 +413,18 @@ async fn a_permanent_failure_is_not_retried_for_telegram_or_for_mail() {
         );
     }
     // mail: an unknown mailbox (550), a refused login (535), a refused message (554)
-    for mode in [
+    for (n, mode) in [
         MailMode::RefuseRecipient,
         MailMode::RefuseLogin,
         MailMode::RefuseMessage,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         mail.set_mode(mode);
         let before = mail.connections().len();
         worker.nats.inject(SUBJECT, &email("gone@vezha.test"));
-        failed += 1;
+        let failed = 4 + n as u64 + 1;
         wait_until("the failure", || count(&worker.stats.failed) == failed).await;
         assert_eq!(mail.connections().len(), before + 1, "one attempt");
     }
@@ -446,8 +448,10 @@ async fn a_telegram_429_waits_what_it_asks_inside_the_cap() {
         Some(bot.token.clone()),
     )
     .await;
-    let mut delivered = 0;
-    for (asked, waited) in [(Some(7u64), 7u64), (Some(3600), 30), (None, 1)] {
+    for (n, (asked, waited)) in [(Some(7u64), 7u64), (Some(3600), 30), (None, 1)]
+        .into_iter()
+        .enumerate()
+    {
         let body = match asked {
             Some(s) => {
                 format!(r#"{{"ok":false,"error_code":429,"parameters":{{"retry_after":{s}}}}}"#)
@@ -456,7 +460,7 @@ async fn a_telegram_429_waits_what_it_asks_inside_the_cap() {
         };
         bot.set_mode(TelegramMode::Fixed(429, body));
         worker.nats.inject(SUBJECT, &telegram(7));
-        delivered += 1;
+        let delivered = n as u64 + 1;
         wait_until("the delivery", || {
             count(&worker.stats.delivered) == delivered
         })
