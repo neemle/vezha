@@ -12,13 +12,26 @@ use super::*;
 use crate::fake_agent::{COMMAND_LINE_SECRET, SECRET_COMMAND_LINE, sample_telemetry};
 
 const ALL_SECTIONS: TelemetrySections = TelemetrySections {
+    processes: true,
     services: true,
     containers: true,
     web_stats: true,
     stream_web: true,
 };
 
+/// The stream of a caller that asked for nothing (`includeProcesses` and every other flag absent).
 const NO_SECTIONS: TelemetrySections = TelemetrySections {
+    processes: false,
+    services: false,
+    containers: false,
+    web_stats: false,
+    stream_web: false,
+};
+
+/// `includeProcesses=true` and nothing else: the process sections (VEZHA-152) are only in an
+/// event whose stream asked for them, so every redaction test reads its entries through this one.
+const PROCESSES_ONLY: TelemetrySections = TelemetrySections {
+    processes: true,
     services: false,
     containers: false,
     web_stats: false,
@@ -50,7 +63,7 @@ fn cmdlines(event: &serde_json::Value) -> Vec<(u64, String)> {
 #[test]
 fn a_caller_with_the_full_level_gets_every_command_line_as_the_agent_sent_it() {
     let sample = sample_telemetry(Uuid::nil());
-    let got = cmdlines(&event(&sample, NO_SECTIONS, true));
+    let got = cmdlines(&event(&sample, PROCESSES_ONLY, true));
     assert_eq!(
         got,
         vec![
@@ -87,7 +100,7 @@ fn a_caller_below_the_full_level_gets_the_executable_or_else_the_name_and_never_
 #[test]
 fn redaction_replaces_the_command_line_and_nothing_else() {
     let sample = sample_telemetry(Uuid::nil());
-    for sections in [NO_SECTIONS, ALL_SECTIONS] {
+    for sections in [PROCESSES_ONLY, ALL_SECTIONS] {
         let mut full = event(&sample, sections, true);
         let mut redacted = event(&sample, sections, false);
         // the entries stay (redacted, not dropped), every field but `cmdline` is the same
@@ -103,7 +116,7 @@ fn redaction_replaces_the_command_line_and_nothing_else() {
         assert_eq!(full, redacted);
     }
     // the DTO shape is unchanged: the same keys, `cmdline` among them
-    let json = event(&sample, NO_SECTIONS, false);
+    let json = event(&sample, PROCESSES_ONLY, false);
     let mut keys: Vec<&str> = json["processEntries"][0]
         .as_object()
         .unwrap()
@@ -155,13 +168,15 @@ fn building_an_event_for_one_caller_never_changes_the_shared_sample_or_the_next_
     assert_eq!(event(&sample, ALL_SECTIONS, true), before);
 }
 
-/// A process entry is in every event whatever the `include*` flags say (VEZHA-152 pinned that),
-/// and the flag decides the command line in each combination.
+/// For a stream that asked for the process sections (`includeProcesses=true`), the flag decides
+/// the command line whatever the other `include*` flags say (VEZHA-152: without the process flag
+/// there are no entries to redact, see `a_stream_that_did_not_ask_for_processes_*`).
 #[test]
 fn the_command_line_flag_is_independent_of_the_section_flags() {
     let sample = sample_telemetry(Uuid::nil());
     for bits in 0..16u8 {
         let sections = TelemetrySections {
+            processes: true,
             services: bits & 1 != 0,
             containers: bits & 2 != 0,
             web_stats: bits & 4 != 0,
@@ -181,6 +196,192 @@ fn the_command_line_flag_is_independent_of_the_section_flags() {
             );
         }
     }
+}
+
+// ---- VEZHA-152: the process sections follow `includeProcesses` ------------------------------
+
+/// The fake agent's sample (three process entries, one with a secret command line) plus one
+/// process group, so that BOTH process sections of the event have data to leak.
+fn processful_sample() -> proto::v1::TelemetrySample {
+    let mut sample = sample_telemetry(Uuid::nil());
+    sample.process_groups = vec![proto::v1::ProcessGroupSample {
+        group_kind: 1,
+        group_id: "exe:/opt/groupmark/worker".to_string(),
+        labels: [("exe".to_string(), "/opt/groupmark/worker".to_string())].into(),
+        metrics: vec![proto::v1::MetricPoint {
+            metric_key: "proc.cpu".to_string(),
+            labels: Default::default(),
+            value: 9.5,
+        }],
+        is_watched: true,
+    }];
+    sample
+}
+
+/// The sections of one stream from the sixteen combinations of the four other flags.
+fn sections_without_processes(bits: u8) -> TelemetrySections {
+    TelemetrySections {
+        processes: false,
+        services: bits & 1 != 0,
+        containers: bits & 2 != 0,
+        web_stats: bits & 4 != 0,
+        stream_web: bits & 8 != 0,
+    }
+}
+
+/// A stream that did not ask for the processes gets neither process key and none of the process
+/// data (no group, no entry, no command line, no secret), whichever other sections it asked for
+/// and whatever its role: absent, not an empty array, like every other optional section. The
+/// rest of the event is exactly the event of the same stream WITH the process sections minus
+/// those two keys (names, order, values), and the shared sample is not touched.
+#[test]
+fn a_stream_that_did_not_ask_for_processes_gets_neither_key_nor_any_process_data() {
+    let sample = processful_sample();
+    let untouched = sample.clone();
+    for bits in 0..16u8 {
+        let without = sections_without_processes(bits);
+        let with = TelemetrySections {
+            processes: true,
+            ..without
+        };
+        for full in [false, true] {
+            let json = event(&sample, without, full);
+            let text = serde_json::to_string(&build_telemetry_dto(&sample, without, full))
+                .expect("the event is JSON");
+            let obj = json.as_object().expect("an object");
+            assert!(
+                !obj.contains_key("processGroups") && !obj.contains_key("processEntries"),
+                "sections {bits:04b}, full = {full}: {text}"
+            );
+            for leak in [
+                "processGroups",
+                "processEntries",
+                "groupmark",
+                "proc.cpu",
+                "kthreadd",
+                "/usr/local/bin/backup",
+                COMMAND_LINE_SECRET,
+                "--password",
+            ] {
+                assert!(
+                    !text.contains(leak),
+                    "sections {bits:04b}, full = {full}: {leak} is in {text}"
+                );
+            }
+            // nothing else changed: the event of the same stream with the process sections, less
+            // the two keys, is this event
+            let mut rest = event(&sample, with, full);
+            rest.as_object_mut().unwrap().remove("processGroups");
+            rest.as_object_mut().unwrap().remove("processEntries");
+            assert_eq!(json, rest, "sections {bits:04b}, full = {full}");
+            // the field order of what is left is the DTO's (`Value` sorts its keys, the bytes
+            // of the frame do not): the three always-there fields first, then the sections the
+            // stream asked for in their declaration order
+            assert!(
+                text.starts_with(r#"{"seq":7,"timestamp":""#) && text.contains(r#","metrics":["#),
+                "sections {bits:04b}, full = {full}: the field order moved: {text}"
+            );
+            let positions: Vec<usize> = ["services", "containers", "webStats", "streamWeb"]
+                .iter()
+                .filter_map(|key| text.find(&format!(r#","{key}":"#)))
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "sections {bits:04b}, full = {full}: the section order moved: {text}"
+            );
+        }
+    }
+    assert_eq!(sample, untouched, "the shared sample was changed");
+}
+
+/// A stream that asked for the processes gets the event it got before VEZHA-152, byte for byte:
+/// `processGroups` and `processEntries` between `metrics` and the other sections, in the order
+/// the DTO declares (the raw string is the pin; the fields of each element in declaration order,
+/// the command line as the caller's level allows).
+#[test]
+fn a_stream_that_asked_for_processes_gets_the_event_it_always_got_byte_for_byte() {
+    let sample = proto::v1::TelemetrySample {
+        seq: 3,
+        timestamp: Some(prost_types::Timestamp {
+            seconds: 1_767_225_600,
+            nanos: 0,
+        }),
+        metrics: vec![proto::v1::MetricPoint {
+            metric_key: "cpu.total".to_string(),
+            labels: Default::default(),
+            value: 1.5,
+        }],
+        process_groups: vec![proto::v1::ProcessGroupSample {
+            group_kind: 1,
+            group_id: "exe:/usr/bin/x".to_string(),
+            labels: Default::default(),
+            metrics: vec![],
+            is_watched: true,
+        }],
+        process_entries: vec![proto::v1::ProcessEntry {
+            pid: 5,
+            ppid: 1,
+            name: "x".to_string(),
+            exe: "/usr/bin/x".to_string(),
+            cmdline: "/usr/bin/x --flag".to_string(),
+            status: "Run".to_string(),
+            user: "u".to_string(),
+            cpu_pct: 2.5,
+            rss_mib: 3.0,
+            virt_mib: 4.0,
+            read_bytes_sec: 0.5,
+            write_bytes_sec: 1.0,
+            start_time: 9,
+            iowait_ticks: 2,
+        }],
+        ..Default::default()
+    };
+    let sections = TelemetrySections {
+        processes: true,
+        ..NO_SECTIONS
+    };
+    let timestamp = event(&sample, sections, true)["timestamp"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (full, cmdline) in [(true, "/usr/bin/x --flag"), (false, "/usr/bin/x")] {
+        let expected = format!(
+            concat!(
+                r#"{{"seq":3,"timestamp":"{ts}","metrics":[{{"key":"cpu.total","labels":{{}},"value":1.5}}],"#,
+                r#""processGroups":[{{"groupKind":"Exe","groupId":"exe:/usr/bin/x","labels":{{}},"metrics":[],"isWatched":true}}],"#,
+                r#""processEntries":[{{"pid":5,"ppid":1,"name":"x","exe":"/usr/bin/x","cmdline":"{cmdline}","status":"Run","user":"u","#,
+                r#""cpuPct":2.5,"rssMib":3.0,"virtMib":4.0,"readBytesSec":0.5,"writeBytesSec":1.0,"startTime":9,"iowaitTicks":2}}]}}"#,
+            ),
+            ts = timestamp,
+            cmdline = cmdline,
+        );
+        assert_eq!(
+            serde_json::to_string(&build_telemetry_dto(&sample, sections, full)).unwrap(),
+            expected,
+            "full = {full}"
+        );
+    }
+}
+
+/// When asked for, a sample without processes is still two EMPTY arrays (the key answers the
+/// flag, not the data): a client that asked for the processes can tell "none" from "not sent".
+#[test]
+fn a_stream_that_asked_for_processes_gets_empty_arrays_from_a_sample_without_any() {
+    let mut sample = sample_telemetry(Uuid::nil());
+    sample.process_entries.clear();
+    sample.process_groups.clear();
+    let sections = TelemetrySections {
+        processes: true,
+        ..NO_SECTIONS
+    };
+    let json = event(&sample, sections, true);
+    assert_eq!(json["processGroups"], serde_json::json!([]));
+    assert_eq!(json["processEntries"], serde_json::json!([]));
+    let text = serde_json::to_string(&build_telemetry_dto(&sample, sections, true)).unwrap();
+    assert!(
+        text.contains(r#""processGroups":[],"processEntries":[]"#),
+        "{text}"
+    );
 }
 
 #[test]

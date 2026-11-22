@@ -1792,11 +1792,6 @@ struct AdminDashboardSnapshotResponse {
     active_vnc_sessions: i64,
 }
 
-#[derive(Deserialize)]
-struct DashboardTokenQuery {
-    token: Option<String>,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LicenseResponse {
@@ -3198,6 +3193,30 @@ CREATE TABLE IF NOT EXISTS process_favorites (
     display_name TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- VEZHA-135: one favourite per cluster and command-line pattern (byte for byte: `NGINX` and `nginx`
+-- stay two), whoever saved it. POST process-favorites checked that with a SELECT followed by an
+-- INSERT, so concurrent requests could both pass; the index makes the insert itself the check
+-- (the route inserts with ON CONFLICT DO NOTHING and answers the same 409). Additive and
+-- idempotent. It NEVER fails the start-up and never deletes anything: when a database already
+-- holds the same pattern twice in one cluster, the index is skipped with a WARNING (the route then
+-- still refuses a sequential duplicate through its SELECT), and an operator removes the surplus
+-- rows by hand (the SQL is in rust-backend/TESTING.md) and restarts. A concurrent start-up that
+-- creates the index at the same moment lands in the same handler (also 23505) and skips.
+-- The index is on the MD5 of the pattern, not on the pattern: a btree entry cannot exceed about
+-- 2.7 kB (a longer command line, a Java class path for one, fails the INSERT with 54000 and, in a
+-- database that already holds one, fails the CREATE INDEX itself, which is not a unique violation
+-- and would stop the start-up), and the column has no length limit. Two patterns count as one
+-- only when their MD5 is equal, which for patterns nobody crafted is the same as being equal.
+DO $vezha135$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_process_favorites_cluster_pattern
+        ON process_favorites (cluster_id, md5(cmdline_pattern));
+EXCEPTION WHEN unique_violation THEN
+    RAISE WARNING 'VEZHA-135: idx_process_favorites_cluster_pattern was NOT created: process_favorites holds % cluster/pattern pair(s) more than once, or another start-up is creating it right now; no row was changed; remove the duplicates (SQL in rust-backend/TESTING.md) and restart, until then concurrent creates of one favourite can still duplicate',
+        (SELECT count(*) FROM (SELECT 1 FROM process_favorites
+                               GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1) AS d);
+END
+$vezha135$;
 
 CREATE TABLE IF NOT EXISTS licenses (
     id UUID PRIMARY KEY,
@@ -8391,6 +8410,46 @@ async fn get_incident_metric_snapshots(
     Ok(Json(snapshots))
 }
 
+/// The statement of `acknowledge_incident` (VEZHA-124). Parameters: `$1` incident, `$2` its
+/// cluster, `$3` the acknowledging user, `$4` the trusted client address of the audit row (or
+/// NULL).
+///
+/// ONE statement, so the acknowledgement and what records it are one atomic unit without a
+/// transaction (the pool's single connection is shared by every task, a `BEGIN` on it would
+/// capture their statements; the precedents are `ISSUE_LICENSE_SQL` and `redeem_join_otp_sql`):
+///
+/// * `acked` is the guarded UPDATE: it changes the row only while `acknowledged_at IS NULL`, so
+///   a second acknowledge (sequential, or a parallel session that waited on the row lock and
+///   re-checks the guard after the first commit) changes nothing and the first acknowledger and
+///   time stay.
+/// * `event` (the incident event of the kind `Acknowledged`, the evaluator's naming:
+///   `AlertTriggered`, `GroupAlertTriggered`, `AutoResolved`; the message names the user, as the
+///   incident's own `acknowledgedBy` does) and `audit` (the `AcknowledgeIncident` row the route
+///   always wrote) read FROM `acked`, so they are written if and only if the UPDATE changed a
+///   row: exactly once per incident, whatever the number of calls or sessions.
+///
+/// It returns one row, `changed` (1 for the call that acknowledged, 0 for every other). The
+/// answer of the route is the incident re-read by a following statement (a statement does not
+/// see its own writes, and a call that lost a race must see the winner's).
+const ACKNOWLEDGE_INCIDENT_SQL: &str = "\
+WITH acked AS ( \
+  UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $3::uuid \
+  WHERE id = $1::uuid AND cluster_id = $2::uuid AND acknowledged_at IS NULL \
+  RETURNING id \
+), event AS ( \
+  INSERT INTO incident_events (id, incident_id, event_type, message) \
+  SELECT gen_random_uuid(), acked.id, 'Acknowledged', 'Acknowledged by ' || $3::uuid::text \
+  FROM acked \
+  RETURNING id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), $2::uuid, $3::uuid, 'AcknowledgeIncident', 'Incident', acked.id, \
+         NULL, $4::text \
+  FROM acked \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS changed FROM acked";
+
 async fn acknowledge_incident(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -8466,35 +8525,37 @@ async fn acknowledge_incident(
         _ => {}
     }
 
+    // VEZHA-124: what the list hides from this caller does not exist for them either (the
+    // role gates above answer first, as on the by-id reads)
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x00040018,
+        0x00040017,
+    )
+    .await?;
+
+    // VEZHA-124: the acknowledgement, its incident event and its audit row are ONE statement
+    // that writes the event and the row only if it changed the incident: a second acknowledge
+    // (or a parallel one) changes and records nothing
+    let ip = extract_client_ip(&headers);
     client
-        .execute(
-            "UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $1 \
-             WHERE id = $2 AND acknowledged_at IS NULL",
-            &[&auth.user_id, &incident_id],
+        .query_one(
+            ACKNOWLEDGE_INCIDENT_SQL,
+            &[&incident_id, &cluster_id, &auth.user_id, &ip],
         )
         .await
         .map_err(|err| db_error("failed to acknowledge incident", err))?;
 
-    // Re-read updated incident
+    // Re-read the incident (the statement does not see its own writes; a call that lost a race
+    // reads the winner's acknowledgement)
     let updated_row = client
         .query_one("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
         .await
         .map_err(|err| db_error("failed to reload incident", err))?;
     let updated = incident_from_row(&updated_row);
-
-    // Audit log
-    let ip = extract_client_ip(&headers);
-    write_audit_log(
-        client,
-        cluster_id,
-        auth.user_id,
-        "AcknowledgeIncident",
-        "Incident",
-        Some(incident_id),
-        None,
-        ip.as_deref(),
-    )
-    .await;
 
     Ok(Json(incident_to_response(&updated)))
 }
@@ -10862,10 +10923,14 @@ async fn list_customer_licenses(
 async fn stream_admin_dashboard(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<DashboardTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = extract_dashboard_token(&headers, &query)
+    // VEZHA-143 (and VEZHA-99): the credential is the Authorization header or the auth cookie,
+    // read by the function the tunnels use (`extract_bearer_token`, via `extract_streaming_token`).
+    // The `?token=` query string is not read at all: a request that carries its token only there
+    // is a request without a credential (401, nothing upgraded), and the token never reaches a
+    // response or a log line because nothing here touches the query.
+    let token = extract_bearer_token(&headers)
         .ok_or_else(|| ApiError::unauthorized(0x0008000A, "missing bearer token"))?;
     let auth = require_user_from_token(&state, token).await?;
     if !auth.is_admin {
@@ -10888,20 +10953,6 @@ async fn stream_admin_dashboard(
             )
         })
         .into_response())
-}
-
-fn extract_dashboard_token<'a>(
-    headers: &'a HeaderMap,
-    query: &'a DashboardTokenQuery,
-) -> Option<&'a str> {
-    if let Some(token) = extract_bearer_token(headers) {
-        return Some(token);
-    }
-
-    query
-        .token
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
 }
 
 async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppState>) {
@@ -13413,7 +13464,7 @@ async fn create_process_favorite(
     let existing = client
         .query_opt(
             "SELECT id FROM process_favorites \
-             WHERE cluster_id = $1 AND cmdline_pattern = $2",
+             WHERE cluster_id = $1 AND cmdline_pattern = $2 LIMIT 1",
             &[&cluster_id, &payload.cmdline_pattern],
         )
         .await
@@ -13422,12 +13473,18 @@ async fn create_process_favorite(
         return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
     }
 
+    // VEZHA-135: the SELECT above answers the sequential duplicate (and the one a database
+    // without the unique index still gets, LIMIT 1 because such a database may hold the pair
+    // several times and `query_opt` fails on a second row); the insert is the check for the
+    // concurrent one: a request that lost the race inserts nothing (no conflict target: it
+    // works with or without the index) and is refused with the same answer.
     let id = Uuid::new_v4();
-    client
+    let inserted = client
         .execute(
             "INSERT INTO process_favorites \
              (id, user_id, cluster_id, cmdline_pattern, display_name) \
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT DO NOTHING",
             &[
                 &id,
                 &auth.user_id,
@@ -13438,6 +13495,9 @@ async fn create_process_favorite(
         )
         .await
         .map_err(|e| db_error("failed to create favorite", e))?;
+    if inserted == 0 {
+        return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
+    }
 
     let row = client
         .query_one(
@@ -16558,6 +16618,7 @@ async fn stream_live_telemetry(
         redis,
         server_id,
         TelemetrySections {
+            processes: incl_proc,
             services: incl_svc,
             containers: incl_ctr,
             web_stats: incl_ws,
@@ -16614,6 +16675,7 @@ impl Drop for ViewerGuard {
 /// flags).
 #[derive(Clone, Copy)]
 struct TelemetrySections {
+    processes: bool,
     services: bool,
     containers: bool,
     web_stats: bool,
@@ -16723,6 +16785,7 @@ fn build_telemetry_dto(
     full_command_lines: bool,
 ) -> TelemetryEventDto {
     let TelemetrySections {
+        processes: include_processes,
         services: include_services,
         containers: include_containers,
         web_stats: include_web_stats,
@@ -16738,20 +16801,33 @@ fn build_telemetry_dto(
         seq: sample.seq,
         timestamp: ts,
         metrics: sample.metrics.iter().map(convert_metric_point).collect(),
-        process_groups: Some(
-            sample
-                .process_groups
-                .iter()
-                .map(convert_process_group)
-                .collect(),
-        ),
-        process_entries: Some(
-            sample
-                .process_entries
-                .iter()
-                .map(|p| convert_process_entry(p, full_command_lines))
-                .collect(),
-        ),
+        // VEZHA-152: like every other optional section, the process sections are in the event
+        // only when the stream asked for them (`includeProcesses`); before, both keys were in
+        // every event and carried the sample's process data whatever the flag said. When asked
+        // for, an empty sample section is still an empty array (the key answers the flag, not
+        // the data).
+        process_groups: if include_processes {
+            Some(
+                sample
+                    .process_groups
+                    .iter()
+                    .map(convert_process_group)
+                    .collect(),
+            )
+        } else {
+            None
+        },
+        process_entries: if include_processes {
+            Some(
+                sample
+                    .process_entries
+                    .iter()
+                    .map(|p| convert_process_entry(p, full_command_lines))
+                    .collect(),
+            )
+        } else {
+            None
+        },
         services: if include_services {
             Some(sample.services.iter().map(convert_service_info).collect())
         } else {

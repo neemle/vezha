@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 
 use super::{
     ACKNOWLEDGE, NOT_THROTTLED, THROTTLED, app_with_count, login, owner_request, peer_of,
-    stored_ips,
+    reopen_incident, stored_ips,
 };
 use crate::characterization::{Env, TestDirs, assert_clean_environment, build_database_app};
 use crate::client_ip::{
@@ -176,6 +176,7 @@ async fn db_the_audit_row_keeps_the_full_ipv6_address_the_throttle_keys_on_its_6
         "6.6.6.6, 2001:db8:209:c1::1",
         "6.6.6.6, 2001:db8:209:c1:aaaa:bbbb:cccc:dddd",
     ] {
+        reopen_incident(&built).await;
         let response = built
             .app
             .send(owner_request(
