@@ -7039,10 +7039,7 @@ async fn get_server(
             return Err(ApiError::forbidden(0x00030007, "server access denied"));
         }
 
-        let mut resp = server_to_response(&server);
-        resp.effective_license_level = resolve_effective_license_level(client, server_id).await;
-        enrich_web_discovery(&mut resp, &state, server_id).await;
-        return Ok(Json(resp));
+        return Ok(Json(server_response_db(client, &state, &server).await));
     }
 
     let store = state.store.read().await;
@@ -13374,7 +13371,7 @@ async fn update_server(
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                        platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch"
+                       agent_version, arch, last_ip, last_seen_at, has_gui"
         } else {
             "UPDATE servers SET \
                  name = COALESCE($2, name), \
@@ -13383,7 +13380,7 @@ async fn update_server(
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                        platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch"
+                       agent_version, arch, last_ip, last_seen_at, has_gui"
         };
 
         // The set-null statement has three placeholders (id, name, ingest_mode): passing the
@@ -13408,9 +13405,11 @@ async fn update_server(
         }
         .map_err(|e| db_error("failed to update server", e))?;
         let server = server_from_row(&updated);
+        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
+        let resp = server_response_db(client, &state, &server).await;
         let mut store = state.store.write().await;
-        store.servers.insert(server.id, server.clone());
-        return Ok(Json(server_to_response(&server)));
+        store.servers.insert(server.id, server);
+        return Ok(Json(resp));
     }
 
     // In-memory fallback
@@ -13475,15 +13474,17 @@ async fn pause_server(
                 "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
                  RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                            platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                           agent_version, arch",
+                           agent_version, arch, last_ip, last_seen_at, has_gui",
                 &[&server_id, &payload.platform_paused],
             )
             .await
             .map_err(|e| db_error("failed to pause server", e))?;
         let server = server_from_row(&row);
+        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
+        let resp = server_response_db(client, &state, &server).await;
         let mut store = state.store.write().await;
-        store.servers.insert(server.id, server.clone());
-        return Ok(Json(server_to_response(&server)));
+        store.servers.insert(server.id, server);
+        return Ok(Json(resp));
     }
 
     let mut store = state.store.write().await;
@@ -17130,6 +17131,23 @@ fn server_to_response(server: &Server) -> ServerResponse {
         web_logs_disabled: None,
         has_gui: server.has_gui,
     }
+}
+
+/// VEZHA-71: THE server representation of the database path. `GET .../servers/{id}`, `PUT
+/// .../servers/{id}` and `PUT .../servers/{id}/pause` answer it, so a client that replaces its
+/// state with a write's answer loses nothing the read carries: the row's fields (`lastIp`,
+/// `hasGui`, ...), the effective licence level (the one resolver of the agent handshake) and
+/// the web-discovery flags of the latest telemetry sample. Must be called WITHOUT the store
+/// lock held (the telemetry read takes it).
+async fn server_response_db(
+    client: &tokio_postgres::Client,
+    state: &AppState,
+    server: &Server,
+) -> ServerResponse {
+    let mut resp = server_to_response(server);
+    resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+    enrich_web_discovery(&mut resp, state, server.id).await;
+    resp
 }
 
 /// Populate the web-discovery capability flags on a server response from
