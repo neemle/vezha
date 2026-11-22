@@ -3184,6 +3184,25 @@ CREATE TABLE IF NOT EXISTS process_favorites (
     display_name TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- VEZHA-135: one favourite per cluster and command-line pattern (byte for byte: `NGINX` and `nginx`
+-- stay two), whoever saved it. POST process-favorites checked that with a SELECT followed by an
+-- INSERT, so concurrent requests could both pass; the index makes the insert itself the check
+-- (the route inserts with ON CONFLICT DO NOTHING and answers the same 409). Additive and
+-- idempotent. It NEVER fails the start-up and never deletes anything: when a database already
+-- holds the same pattern twice in one cluster, the index is skipped with a WARNING (the route then
+-- still refuses a sequential duplicate through its SELECT), and an operator removes the surplus
+-- rows by hand (the SQL is in rust-backend/TESTING.md) and restarts. A concurrent start-up that
+-- creates the index at the same moment lands in the same handler (also 23505) and skips.
+DO $vezha135$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_process_favorites_cluster_pattern
+        ON process_favorites (cluster_id, cmdline_pattern);
+EXCEPTION WHEN unique_violation THEN
+    RAISE WARNING 'VEZHA-135: idx_process_favorites_cluster_pattern was NOT created: process_favorites holds % cluster/pattern pair(s) more than once, or another start-up is creating it right now; no row was changed; remove the duplicates (SQL in rust-backend/TESTING.md) and restart, until then concurrent creates of one favourite can still duplicate',
+        (SELECT count(*) FROM (SELECT 1 FROM process_favorites
+                               GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1) AS d);
+END
+$vezha135$;
 
 CREATE TABLE IF NOT EXISTS licenses (
     id UUID PRIMARY KEY,
@@ -13287,7 +13306,7 @@ async fn create_process_favorite(
     let existing = client
         .query_opt(
             "SELECT id FROM process_favorites \
-             WHERE cluster_id = $1 AND cmdline_pattern = $2",
+             WHERE cluster_id = $1 AND cmdline_pattern = $2 LIMIT 1",
             &[&cluster_id, &payload.cmdline_pattern],
         )
         .await
@@ -13296,12 +13315,18 @@ async fn create_process_favorite(
         return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
     }
 
+    // VEZHA-135: the SELECT above answers the sequential duplicate (and the one a database
+    // without the unique index still gets, LIMIT 1 because such a database may hold the pair
+    // several times and `query_opt` fails on a second row); the insert is the check for the
+    // concurrent one: a request that lost the race inserts nothing (no conflict target: it
+    // works with or without the index) and is refused with the same answer.
     let id = Uuid::new_v4();
-    client
+    let inserted = client
         .execute(
             "INSERT INTO process_favorites \
              (id, user_id, cluster_id, cmdline_pattern, display_name) \
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT DO NOTHING",
             &[
                 &id,
                 &auth.user_id,
@@ -13312,6 +13337,9 @@ async fn create_process_favorite(
         )
         .await
         .map_err(|e| db_error("failed to create favorite", e))?;
+    if inserted == 0 {
+        return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
+    }
 
     let row = client
         .query_one(
