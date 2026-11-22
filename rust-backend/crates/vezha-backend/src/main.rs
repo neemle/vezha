@@ -13188,7 +13188,7 @@ async fn update_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
              JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
             &[&group_id],
         )
@@ -13201,6 +13201,17 @@ async fn update_alert_rule_group(
     if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001B, "group update denied"));
     }
+    // The update is allowed to the group's creator whether or not they still have access to the
+    // cluster, but GET refuses a caller without it (0x00050015): such a caller must not read the
+    // nested rules (other users' rules, their targets and channels) through the write answer
+    // (VEZHA-118 QA). Decided before the write, with the gate GET uses.
+    let may_read_rules = has_cluster_access_db(
+        client,
+        meta.get::<_, Uuid>("cluster_id"),
+        owner_id,
+        &auth,
+    )
+    .await?;
 
     let row = client
         .query_one(
@@ -13220,8 +13231,12 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
-    // the answer nests the group's rules exactly as GET does (VEZHA-118)
-    let rules = load_alert_rule_group_rules(client, group_id).await?;
+    // the answer nests the group's rules exactly as GET does (VEZHA-118), for a caller GET lets read them
+    let rules = if may_read_rules {
+        load_alert_rule_group_rules(client, group_id).await?
+    } else {
+        Vec::new()
+    };
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),

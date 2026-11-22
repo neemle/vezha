@@ -9759,3 +9759,117 @@ async fn rules_made_through_the_api_show_in_the_put_answer_and_a_refused_write_c
         put.text()
     );
 }
+
+// ---------------------------------------------------------------------------
+// VEZHA-118 QA: who may read the nested rules through a write answer, and what a
+// write answers when the read after it fails
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let group = world_id(&built, "group_id");
+    let path = format!("{GROUP_BY_ID}{group}");
+    // the group (two rules, made by its creator, a cluster Manager) is readable by the creator
+    let before = get_group_as(&built, Who::Manager, &group).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+    assert_eq!(before.json()["rules"].as_array().map(Vec::len), Some(2));
+
+    // the Manager leaves the cluster: GET refuses them with the cluster-access code ...
+    run_sql(
+        &built,
+        "DELETE FROM cluster_members WHERE cluster_id = '{cluster_id}' AND user_id = '{manager_user_id}'",
+    )
+    .await;
+    let get = get_group_as(&built, Who::Manager, &group).await;
+    assert_eq!(get.status, StatusCode::FORBIDDEN, "{}", get.text());
+    assert_eq!(code_of(&get).as_deref(), Some("0x00050015"));
+
+    // ... and the PUT, which the creator is still allowed (unchanged: it never looked at the
+    // cluster), answers the group but must not hand them the rules GET refuses them
+    let put = call(
+        &built,
+        Some(Who::Manager),
+        "PUT",
+        &path,
+        Some(UPDATE_GROUP_BODY),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(put.json()["name"], "renamed group");
+    assert_eq!(
+        put.json()["rules"],
+        serde_json::json!([]),
+        "rules read through a write by a caller GET refuses: {}",
+        put.text()
+    );
+
+    // the write happened, the rules were not touched, and the owner still reads both as GET nests them
+    let owner_get = get_group_as(&built, Who::Owner, &group).await;
+    assert_eq!(owner_get.status, StatusCode::OK, "{}", owner_get.text());
+    assert_eq!(owner_get.json()["name"], "renamed group");
+    assert_eq!(owner_get.json()["rules"].as_array().map(Vec::len), Some(2));
+    // every other field of the answer is what GET shows
+    let (mut written, mut read) = (put.json(), owner_get.json());
+    written["rules"] = serde_json::Value::Null;
+    read["rules"] = serde_json::Value::Null;
+    assert_eq!(written, read);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_write_whose_rules_cannot_be_read_answers_500_after_the_write_was_stored() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let group = world_id(&built, "group_id");
+    let path = format!("{GROUP_BY_ID}{group}");
+    let count = "SELECT count(*)::text FROM alert_rule_groups \
+                 WHERE cluster_id = '{cluster_id}' AND name = 'disk and load'";
+    let named = "SELECT name FROM alert_rule_groups WHERE id = '{group_id}'";
+    let was = scalar(&built, count).await.parse::<u32>().expect("a count");
+
+    // the statement that reads the rules fails (the table is out of the way); every statement
+    // the two handlers send before it is unaffected
+    run_sql(&built, "ALTER TABLE alert_rules RENAME TO alert_rules_gone").await;
+
+    // POST: the group is stored (autocommit, no transaction around the two statements), the
+    // caller is told 500, and a retry stores a second group: the same window the read of the
+    // created group (`failed to load created group`) always had, one statement wider
+    for attempt in 1..=2u32 {
+        let post = call(&built, Some(Who::Owner), "POST", GROUPS, Some(GROUP_BODY)).await;
+        assert_eq!(
+            post.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            post.text()
+        );
+        assert!(post.json().get("rules").is_none(), "{}", post.text());
+        assert_eq!(
+            scalar(&built, count).await,
+            (was + attempt).to_string(),
+            "POST attempt {attempt} stored its group"
+        );
+    }
+
+    // PUT: the update is stored, the answer is the same 500; repeating it changes nothing more
+    for _ in 0..2 {
+        let put = call(
+            &built,
+            Some(Who::Manager),
+            "PUT",
+            &path,
+            Some(UPDATE_GROUP_BODY),
+        )
+        .await;
+        assert_eq!(
+            put.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            put.text()
+        );
+        assert!(put.json().get("rules").is_none(), "{}", put.text());
+        assert_eq!(scalar(&built, named).await, "renamed group");
+    }
+}
