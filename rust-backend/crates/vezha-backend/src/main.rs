@@ -18915,6 +18915,9 @@ async fn run_terminal_local_with_audit(
         // is still greppable as "(unset)".
         #[allow(unused_assignments)]
         let mut break_reason: &'static str = "(unset)";
+        // the channel of the tunnel was closed by the hub: the agent's stream ended, or the agent
+        // reported the session over (VEZHA-147); the browser is told, see below
+        let mut agent_side_over = false;
         loop {
             tokio::select! {
                 data = tunnel_rx.recv() => {
@@ -18938,6 +18941,7 @@ async fn run_terminal_local_with_audit(
                         }
                         None => {
                             break_reason = "tunnel_rx-closed";
+                            agent_side_over = true;
                             break;
                         }
                     }
@@ -19021,6 +19025,10 @@ async fn run_terminal_local_with_audit(
         // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
         if tunnel_guard.closed_for_stall() {
             tell_stalled_browser(socket).await;
+        } else if agent_side_over {
+            // (VEZHA-147) a normal close frame, as for a relayed tunnel (VEZHA-240); the bytes
+            // queued before the channel closed were relayed above
+            tell_browser_agent_gone(socket).await;
         }
     }
     // The stream that owned the session ended (the hub closed the tunnel, VEZHA-199): the
@@ -19292,6 +19300,9 @@ async fn relay_local_loop(
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await; // skip immediate first tick
+    // the hub closed the channel: the agent's stream ended or the agent reported the session over
+    // (VEZHA-147)
+    let mut agent_side_over = false;
     loop {
         tokio::select! {
             data = tunnel_rx.recv() => {
@@ -19304,7 +19315,10 @@ async fn relay_local_loop(
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        agent_side_over = true;
+                        break;
+                    }
                 }
             }
             msg = socket.next() => {
@@ -19323,6 +19337,8 @@ async fn relay_local_loop(
     // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
     if tunnel_guard.closed_for_stall() {
         tell_stalled_browser(socket).await;
+    } else if agent_side_over {
+        tell_browser_agent_gone(socket).await;
     }
 }
 
@@ -19388,7 +19404,7 @@ const AGENT_GONE_CLOSE_CODE: u16 = 1000;
 /// The reason of that close frame.
 const AGENT_GONE_CLOSE_REASON: &str = "the agent's connection ended";
 
-/// Tells the browser of a NATS-relayed tunnel that the agent's stream ended, with a normal close
+/// Tells the browser of a tunnel whose agent side is over (a NATS-relayed tunnel whose stream ended, VEZHA-240; any tunnel whose channel the hub closed or whose session the agent reported over, VEZHA-147), with a normal close
 /// frame, bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
 /// cleanup as for a stop and drops the socket).
 async fn tell_browser_agent_gone(socket: &mut WebSocket) {

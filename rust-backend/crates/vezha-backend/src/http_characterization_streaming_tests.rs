@@ -170,8 +170,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW-MEDIUM (a business rule to confirm). Terminal, VNC and exec check the caller's role only, never the server's licence or its paused / ingest-ignored state: the paused, unlicensed db-01 gets a working terminal. Proof: test (VEZHA-146)",
     ),
     (
-        "tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and_does_not_close",
-        "SEVERITY LOW. The agent's own `exited` notification (action 4) is relayed as an empty binary frame without closing anything, so the socket of a terminal whose shell has exited stays open. (The other half of this finding, the browser's socket staying open and answering pings after the agent's STREAM ended until the user typed, a dead terminal that looked connected, is FIXED by VEZHA-199: the end of a stream closes the tunnels opened on it, `tunnel_terminal_closes_when_the_agent_goes_away`.) Proof: test (VEZHA-147)",
+        "tunnel_terminal_an_exited_notification_relays_its_payload_and_closes_the_socket",
+        "SEVERITY LOW now (FIXED by VEZHA-147; the defect was that the agent's own `exited` notification (action 4) was relayed as an empty binary frame without closing anything, so the socket of a terminal whose shell had exited stayed open). The frame that says the session is over (terminal and docker exec: `Exited`; VNC: `Stopped`; a VNC `Error` is only a notice and stays traffic) relays the payload it carries, if any (the agent puts `Failed to start terminal: ...` there), no empty message, and the browser's socket closes with a normal close frame (1000, a fixed reason). The other half of this finding, the browser's socket staying open and answering pings after the agent's STREAM ended until the user typed, was FIXED by VEZHA-199 (the end of a stream closes the tunnels opened on it) and now ends with the same normal close frame (VEZHA-147; before it the socket was dropped with no close frame, a plain 1006). What stays: the close frame cannot say the shell's exit code (the proto frame has none), and the end of the session is told by the agent, so an agent that dies without a frame is only noticed when its stream ends. Proof: tests (VEZHA-147: `grpc_modes/tunnel_end_tests.rs` with no database, `tunnel_terminal_an_exited_notification_relays_its_payload_and_closes_the_socket`, `tunnel_terminal_closes_when_the_agent_goes_away`)",
     ),
     (
         "tunnel_an_oversized_agent_message_tears_the_agent_connection_down",
@@ -1590,35 +1590,61 @@ async fn tunnel_terminal_closes_when_the_agent_goes_away() {
         }
     })
     .await;
-    // ... and the browser's socket closes with it, without a keystroke
+    // ... and the browser's socket closes with it, without a keystroke, with a normal close
+    // frame and the fixed reason (VEZHA-147: it was dropped with no close frame before)
     let end = ws
         .expect_end("the session to end with the agent's stream", STEP)
         .await;
-    assert!(
-        matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
-        "{end:?}"
+    assert_eq!(
+        end,
+        WsEvent::Close(Some((1000, "the agent's connection ended".to_string())))
     );
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and_does_not_close() {
+async fn tunnel_terminal_an_exited_notification_relays_its_payload_and_closes_the_socket() {
+    // VEZHA-147: the exited notification (TERMINAL_ACTION_EXITED = 4) used to be relayed as an
+    // empty binary frame and the socket stayed open. Now the payload it carries is relayed (the
+    // agent puts a last message there), no empty message is, and the socket closes with a normal
+    // close frame; the session count is back to 0 and the audit rows are the usual ones.
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let agent = built.agent.as_ref().unwrap();
     let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
-    // TERMINAL_ACTION_EXITED = 4, no data
+    agent.send_terminal(&session, b"last words\r\n", 4).await;
+    assert_eq!(
+        expect_binary(&mut ws, "the exited notification's payload").await,
+        b"last words\r\n".to_vec()
+    );
+    let end = ws
+        .expect_end("the session to close after the exited frame", STEP)
+        .await;
+    assert_eq!(
+        end,
+        WsEvent::Close(Some((1000, "the agent's connection ended".to_string())))
+    );
+    // the audit trail of the session is exactly what a close writes today
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+        "1",
+    )
+    .await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    let hub = built.app.state.agent_hub.clone();
+    assert_eq!(hub.tunnel_count().await, 0);
+    // and an exited frame without a payload relays no empty message either
+    let (mut second, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     agent.send_terminal(&session, b"", 4).await;
-    assert_eq!(
-        expect_binary(&mut ws, "the exited notification").await,
-        Vec::<u8>::new()
-    );
-    // the session is still open and still relays
-    agent.send_terminal(&session, b"still here", 1).await;
-    assert_eq!(
-        expect_binary(&mut ws, "later data").await,
-        b"still here".to_vec()
-    );
-    assert!(ping_barrier(&mut ws).await.is_empty());
+    let end = second
+        .expect_end("the second session to close without an empty message", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Close(Some((1000, _)))), "{end:?}");
 }
 
 #[tokio::test]

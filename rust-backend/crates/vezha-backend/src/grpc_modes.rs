@@ -2633,6 +2633,53 @@ impl AgentHub {
         }
     }
 
+    /// The agent reported the session `session_id` over (VEZHA-147: an exited terminal or docker
+    /// exec, a stopped VNC capture): the browser's socket must close, so the session ends here
+    /// the way a sweep ends the session of an ended stream, for this one entry. A local tunnel's
+    /// entry is removed (its sender goes, so the relay reads the bytes still queued, then a closed
+    /// channel; the flag is set first, so it sends no stop to an agent that ended the session
+    /// itself), a NATS-relayed session of this agent leaves the record and its browser node is told
+    /// with a `closed` message ([`AgentHub::publish_closed`], the message of VEZHA-240). Only the
+    /// agent the session was opened for may end it. Returns whether a session of this agent was
+    /// found. Called AFTER the frame's final payload was relayed (the agent's frames are handled
+    /// one at a time, so the order holds), with no lock held.
+    pub(crate) async fn end_session_of_agent(
+        &self,
+        session_id: &str,
+        from_server_id: Uuid,
+        nats: &Option<async_nats::Client>,
+    ) -> bool {
+        let mut found = false;
+        {
+            let mut tunnels = self.tunnel_senders.write().await;
+            if tunnels
+                .get(session_id)
+                .is_some_and(|tunnel| tunnel.server_id == from_server_id)
+                && let Some(tunnel) = tunnels.remove(session_id)
+            {
+                // before the sender goes, as in `close_tunnels_where`
+                tunnel.stream_ended.store(true, Ordering::SeqCst);
+                found = true;
+            }
+        }
+        let relayed = {
+            let mut sessions = self.nats_sessions.write().await;
+            if sessions
+                .get(session_id)
+                .is_some_and(|session| session.server_id == from_server_id)
+            {
+                sessions.remove(session_id).is_some()
+            } else {
+                false
+            }
+        };
+        if relayed {
+            self.publish_closed(nats, from_server_id, vec![session_id.to_string()]);
+            found = true;
+        }
+        found
+    }
+
     /// The other tunnels of the stream `target` runs on that hold at least one frame right now,
     /// each with the number of free slots its channel has (see
     /// [`AgentHub::deliver_tunnel_data`], "companions"). Takes the read lock for the scan only.
@@ -4127,14 +4174,26 @@ async fn handle_agent_message(
             // result is coming from the agent the command was sent to.
             hub.deliver_command_result(&cid, result, server_id).await;
         }
+        // VEZHA-147: the frame that says the session is over (`Exited` of a terminal or a docker
+        // exec; `Stopped` of a VNC capture, the end of the session its agent started) relays the
+        // payload it carries, if any, and then ends the session so that the browser's socket
+        // closes. A VNC `Error` is only a notice (the agent keeps the session), so it is traffic.
         grpc::agent_to_server::Payload::TerminalData(td) => {
-            relay_tunnel_to_nats(hub, nats, server_id, &td.session_id, "terminal", &td.data).await;
-            hub.deliver_tunnel_data(&td.session_id, td.data, server_id)
-                .await;
+            let over = td.action == grpc::TerminalAction::Exited as i32;
+            relay_agent_tunnel_frame(
+                hub,
+                nats,
+                server_id,
+                &td.session_id,
+                "terminal",
+                td.data,
+                over,
+            )
+            .await;
         }
         grpc::agent_to_server::Payload::VncData(vd) => {
-            relay_tunnel_to_nats(hub, nats, server_id, &vd.session_id, "vnc", &vd.data).await;
-            hub.deliver_tunnel_data(&vd.session_id, vd.data, server_id)
+            let over = vd.action == grpc::VncAction::Stopped as i32;
+            relay_agent_tunnel_frame(hub, nats, server_id, &vd.session_id, "vnc", vd.data, over)
                 .await;
         }
         // The heartbeat refreshed `last_seen_at` in the read loop (`LastSeenRefresher`); the
@@ -4152,6 +4211,34 @@ async fn handle_agent_message(
         grpc::agent_to_server::Payload::Hello(_) => hub
             .agent_frames
             .note_unconsumed(server_id, UnconsumedFrame::RepeatedHello),
+    }
+}
+
+/// One `TerminalData` / `VncData` frame of an agent: relayed to the NATS browser nodes and to the
+/// local tunnel of the session, as before. `session_over` (the frame is the agent's `Exited` /
+/// `Stopped`, VEZHA-147): the payload is relayed only when there is one (an empty message is no
+/// traffic: the browser got an empty message and a socket that stayed open), then the session
+/// ends ([`AgentHub::end_session_of_agent`]). A frame that ends nothing and relays nothing is
+/// still counted as one that named no session, as every frame was.
+async fn relay_agent_tunnel_frame(
+    hub: &AgentHub,
+    nats: &Option<async_nats::Client>,
+    server_id: Uuid,
+    session_id: &str,
+    kind: &str,
+    data: Vec<u8>,
+    session_over: bool,
+) {
+    let silent_end = session_over && data.is_empty();
+    if !silent_end {
+        relay_tunnel_to_nats(hub, nats, server_id, session_id, kind, &data).await;
+        hub.deliver_tunnel_data(session_id, data, server_id).await;
+    }
+    if session_over
+        && !hub.end_session_of_agent(session_id, server_id, nats).await
+        && silent_end
+    {
+        hub.agent_frames.note_unrouted_tunnel_frame();
     }
 }
 

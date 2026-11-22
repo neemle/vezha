@@ -6,7 +6,7 @@ agent -> hub: every byte value, an empty frame and a 3 MiB frame arrive unchange
 
 500 frames in a burst arrive in order
 
-agent -> hub: the action field (1 data, 2 resize, 3 started, 4 exited, or 99) is dropped on the way in: only the bytes are delivered
+agent -> hub: the action field (1 data, 2 resize, 3 started, or 99) is dropped on the way in: only the bytes are delivered (4, an exited terminal, ends the session: VEZHA-147, grpc_modes/tunnel_end_tests.rs)
 
 a frame for the session from ANOTHER agent, and one for an unknown session: dropped (the next frame delivered is the marker)
 
