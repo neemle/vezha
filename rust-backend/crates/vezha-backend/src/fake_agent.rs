@@ -217,7 +217,7 @@ async fn start_on_port_from(
             },
         );
         // Ready when the server has bound the port; a task that has ended without that lost it.
-        let ready = within(&format!("the {what} server to listen"), STEP, async {
+        let ready = within(&format!("the {what} server to listen"), LOADED_STEP, async {
             tokio::pin!(bound_rx);
             loop {
                 tokio::select! {
