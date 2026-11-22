@@ -134,7 +134,7 @@ async fn a_frame_for_another_servers_command_or_session_is_counted_and_never_del
     hub.command_waiters
         .write()
         .await
-        .insert(command.clone(), (owner, waiter));
+        .insert(command.clone(), (owner, 0, waiter));
     let (agent_tx, _agent_rx) = mpsc::channel(8);
     let _registration = hub.register(owner, agent_tx).await;
     let (tunnel_tx, mut tunnel_rx) = mpsc::channel(16);

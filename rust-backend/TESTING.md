@@ -2103,10 +2103,11 @@ an agent that is really connected to the hub.
   waiter dropped` (the command was sent: the row, `"reason": "reply_lost"`, told apart by the hub's
   text, which is a constant of `grpc_modes.rs` used on both sides; the client sees the same code and
   text as before). The relay's 502 `0x000D0014` (the reply subscription closed after the publish) is
-  `reply_lost` too. An agent that disconnects while a command is out does NOT drop the waiter (it
-  stays registered, only `await_result` removes it): the call ends in the 30 s 504 and leaves the
-  `timeout` row (`an_agent_that_disconnects_mid_command_leaves_a_timeout_row`); the waiter is dropped
-  only when the hub itself is. Tests (suite 5, DB):
+  `reply_lost` too. An agent that disconnects while a command is out drops the waiter of its stream at
+  once (VEZHA-248; before, the waiter stayed registered and the call ended in the 30 s 504 with the
+  `timeout` row): the call ends in the 500 `0x000D0008` `Command waiter dropped` and leaves the
+  `reply_lost` row (`an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500`).
+  Tests (suite 5, DB):
   `integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row` and
   `..._on_the_nats_relay_...` (the 30 s timer is moved by hand: 29 s must not end the call, 31 s must),
   `integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row` (both shapes),
@@ -4264,6 +4265,47 @@ accident). Now:
   start that was sent to a tunnel closed meanwhile (the guard would need its own stop command); it was not added
   (a change of the hot send path for a misconfigured-fleet edge, no product change in this ticket). Owner/follow-up note,
   not covered by a test.
+- **The command waiters end with their stream (VEZHA-248):** `AgentHub::send_command` registered its waiter keyed by
+  server id only, and nothing removed it when the stream the command went to ended, was evicted or was replaced, so
+  the caller (and the route behind it) waited the whole 30 s for a result that could not come. Each waiter now records
+  the generation of the stream it was sent to (read under the same `connections` read lock as the sender, so the entry
+  is inserted atomically with respect to a registration), and `register_relaying` (the replaced generation: evicted
+  or, when the flap breaker refuses, left open) and `deregister_relaying` (the ending generation, owner or not) drop
+  the senders of exactly that (server, generation) with `AgentHub::fail_command_waiters`, after `connections` is
+  released (lock order `connections` -> `command_waiters`, never the other way). The caller gets the existing
+  `Command waiter dropped` (`COMMAND_WAITER_DROPPED`, 500 `0x000D0008` like before): no new code, no new text, the
+  HTTP shape of the routes is unchanged. A waiter of a NEWER generation of the same server is never touched by the
+  old stream's end (generation compare, not server id). A result that arrives after the drop finds no entry and is
+  the existing counted "nobody waits for it" frame (`unmatched_command_results`, no log line); one for a live waiter is
+  delivered as before; the 30 s timeout stays for a stream that is alive and silent. Not changed: the hub's
+  generation/sweep logic, the live session counts, the tunnel registry and frames, the NATS relay, the routes.
+  `fire_command` and the tunnel start/stop commands have no waiter and are not affected.
+  `grpc_modes/command_waiter_tests.rs` (plain, no database, no sleeps: a real hub, a fake agent stream and the PAUSED
+  tokio clock, so a hub that still left the waiter to its 30 s timer fails the 1 s bound in virtual time at once):
+  the round trip, the end, the eviction, the replacement the breaker does not evict, the old stream's end against a
+  newer stream's waiter (both orders), twelve waiters of one stream and another server's waiter, the late result, the
+  30 s timeout, a server with no stream, a closed channel, and a stress test of callers racing registrations and ends.
+  Every test checks the waiter map is empty afterwards. On the base commit six of the twelve fail (end, eviction,
+  replacement, late result, old end vs new waiter, many waiters) and six pass (the unchanged behaviour).
+  Owner note: a command that went to a stream that is REPLACED but not evicted (the flap breaker refused: two live
+  processes with one server id) fails at once too, although that old stream is still open and could in theory
+  answer (on the base such a late result was still delivered while the caller waited). The agent that replaced it
+  owns the server and the hub no longer routes to the old stream (it already closed that stream's tunnels and
+  refuses its telemetry), and the caller is told at once that the way back is lost, which is all a 30 s wait would
+  have told it unless the old process happened to answer. The route does not retry: an integrity or forensic write
+  leaves its `reply_lost` row, so the outcome is recorded as unknown. Say so if the old behaviour is wanted for that
+  case (the change would be to sweep in `register_relaying` only when the verdict is an eviction: the stream's own end
+  still drops its waiters).
+  QA of VEZHA-248 added three plain tests: the lock discipline (while the registry of the waiters is held, the sender
+  stopped at its insert still holds the `connections` read lock that gave it the generation, so no registration can
+  replace the stream and sweep the old generation in between); a cancelled caller (its future dropped, as for an HTTP
+  client that went away; the entry is left by `await_result`, which is not new) loses its entry with its late result
+  or with the end of its stream; and a command that waits for a registration is sent to AND recorded for the new
+  stream, so the sweep of the replaced generation cannot take it. Owner notes (not changed here): on the NATS relay (`handle_nats_command`) a
+  dropped waiter reaches the HTTP node as the reply `success: false` with the text `Command waiter dropped` (as every
+  hub error already did there: the base answered `Command timed out` the same way), so a forensic or integrity write
+  through the relay that loses its stream leaves no `reply_lost` row on that path (the HTTP node maps the reply to
+  the agent's own `success: false`, `0x000D0033`, which is unaudited).
 - **Tests:** 12 in `agent_hub_tests.rs` (every end order of three streams, the reference model over random
   lives of streams and tunnels, two stress tests: tunnels opened while streams register and end, and stale
   cleanups against a newer stream's tunnel) and 6 in suite 5 (all three kinds on the old stream, on the new
@@ -4516,6 +4558,59 @@ Two limits of this design are known and accepted (VEZHA-251 TL):
   statement bound of their own (the session tick has one, VEZHA-218): left to the owner (a statement bound for the shared
   connection, with the longest legitimate statement measured first).
   The tests are the last four of `pool_cooldown_tests.rs`, over `FaultyPostgres::never_answering_a_query`.
+
+### MintCert: the bootstrap token is spent by a mint, not by an outage (VEZHA-252)
+
+`MintCert` took the token out of the process's store before its database work, so after an outage
+the agent's retry with the same token answered `[0x000C0004] Invalid bootstrap token` instead of
+succeeding and the agent had to be enrolled again (found by the VEZHA-182 QA). The token is now
+TAKEN first (`consume_bootstrap_token`, one write lock: of any number of parallel calls with one
+token exactly one gets it, so exactly one reaches the database) and is put back
+(`restore_bootstrap_token`, compare-and-restore: a vacant slot only, the session unchanged so the
+30 minutes are not extended, nothing when it has expired meanwhile) when, and only when, the
+database work it guards fails: the database being down or timing out (`[0x000C0001]`), the owner
+or server lookup failing (`[0x000C000D]`), the CA seeding failing (`[0x000C0010]`) or the identity
+secret not being stored (`[0x000C0012]`). It stays spent after a mint that succeeded, after the
+answers that say the token cannot be used (the owner is out, `[0x000C0004]`; the server is gone,
+`[0x000C000B]`) and after a signing failure (`[0x000C0011]`: nothing is stored, a retry cannot
+differ). An unknown or expired token never was in the store when the failure path could run, so
+nothing restores it. The texts and codes of every answer are unchanged and there is no new code.
+
+Decisions for the owner:
+
+* Take-then-restore, not peek-then-remove. With a peek, two parallel calls with one token would
+  both pass the check, both rotate `servers.identity_secret`, and the loser's secret would replace
+  the winner's (what MintCert stores and when is VEZHA-181's and was not touched). With a take,
+  the second call is refused while the first is at the database (`[0x000C0004]`, as for any
+  token); if the first fails, the token is back for the retry.
+* A call that is DROPPED before it answers (its caller cancelled or the connection went) gives the
+  token back too, but only while no identity secret could have been stored (QA): a small drop guard
+  (`TakenToken`) puts the token back, with the same compare-and-restore, when the call is dropped
+  during the owner/server lookups, the CA seeding or the signing, and is cleared right before the
+  statement that stores the secret. A call dropped at or after that statement leaves the token
+  spent: whether the secret was stored is not known then (a statement the caller no longer waits
+  for may still commit), and the agent enrols again as before. The put-back runs on a task, so a
+  retry that arrives within microseconds of the drop can still answer `[0x000C0004]`. A signing
+  failure leaves the token spent on purpose: the signing is local and deterministic, and the CA is
+  cached for the life of the process, so a retry could not differ.
+* The store is still the process's memory (VEZHA-168, not touched). With several replicas
+  nothing changes: a token is valid only on the replica that issued it, a mint that reaches
+  another replica is refused (`[0x000C0004]`) without touching the issuing replica's copy, and an
+  outage on the issuing replica now leaves its copy usable instead of burning it. A restart still
+  forgets every token.
+
+The tests are `grpc_modes/mint_token_tests.rs`: plain (a dead endpoint, an endpoint that fails
+every statement, one that holds every statement) for the survival of the token, the refusal of a
+parallel call while one holds the token, never restoring an unknown or expired token, and the
+compare-and-restore store half plus a source pin; and the database tests (`#[ignore]`, through
+`FaultyPostgres::forwarding` and column renames as planted faults) for the reported case end to
+end, sixteen parallel calls with one token (one winner, the stored secret is the winner's), a
+failing persist / owner lookup giving the token back, and a refused token staying spent. QA added
+two plain tests for the drop guard: a call aborted while it waits for the database gives the token
+back with its expiry (twice, then the retry reaches the database), and the guard's own rules (back
+on drop only while no secret could have been stored, never twice, never over a present entry, never
+expired, nothing after a decided spend); the source pin also fixes where the guard is cleared (right
+before the statement that stores the secret).
 
 ### Outbound stubs (VEZHA-47)
 
