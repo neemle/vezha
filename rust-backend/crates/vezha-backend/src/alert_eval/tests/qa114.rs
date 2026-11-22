@@ -137,7 +137,26 @@ const WRITERS: [&str; 7] = [
     "DELETE FROM clusters",
 ];
 
+/// Since VEZHA-106 the statements of the rule, group and favourite writes are top-level `const`s
+/// (and the rule update's SET list is built by `alert_rule_update_sql`), so a handler no longer
+/// holds the writer text itself: it holds the name of its statement. A function that uses one of
+/// these names writes as surely as one that holds the SQL.
+const WRITER_STATEMENTS: [&str; 6] = [
+    "CREATE_ALERT_RULE_SQL",
+    "alert_rule_update_sql(",
+    "DELETE_ALERT_RULE_SQL",
+    "CREATE_ALERT_RULE_GROUP_SQL",
+    "UPDATE_ALERT_RULE_GROUP_SQL",
+    "DELETE_ALERT_RULE_GROUP_SQL",
+];
+
+/// The item that builds the update statement of a rule: it holds the writer text but only builds
+/// it; the handler that runs it is the writer.
+const STATEMENT_BUILDERS: [&str; 1] = ["fn alert_rule_update_sql("];
+
 fn is_fn_start(line: &str) -> bool {
+    // a `const` / `static` at column 0 starts an item too, so that the text of a statement
+    // constant is not counted into the function above it
     [
         "async fn ",
         "fn ",
@@ -145,6 +164,8 @@ fn is_fn_start(line: &str) -> bool {
         "pub(crate) fn ",
         "pub async fn ",
         "pub fn ",
+        "const ",
+        "static ",
     ]
     .iter()
     .any(|start| line.starts_with(start))
@@ -167,7 +188,14 @@ fn every_function_of_main_that_writes_rules_groups_or_a_cluster_announces_the_ch
     }
     let mut writers = 0;
     for (head, body) in &functions {
-        let writes = WRITERS.iter().any(|w| body.contains(w));
+        if head.starts_with("const ")
+            || head.starts_with("static ")
+            || STATEMENT_BUILDERS.iter().any(|b| head.contains(b))
+        {
+            continue;
+        }
+        let writes = WRITERS.iter().any(|w| body.contains(w))
+            || WRITER_STATEMENTS.iter().any(|w| body.contains(w));
         if !writes || head.contains("fn test") {
             continue;
         }
