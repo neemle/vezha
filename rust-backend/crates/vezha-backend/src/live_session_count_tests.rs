@@ -379,9 +379,13 @@ async fn a_relayed_session_whose_task_panics_or_is_dropped_is_not_counted_any_mo
             std::future::pending::<()>().await;
         })
     };
-    while hub.live_session_counts().await.vnc != 1 {
+    for _ in 0..10_000 {
+        if hub.live_session_counts().await.vnc == 1 {
+            break;
+        }
         tokio::task::yield_now().await;
     }
+    assert_eq!(hub.live_session_counts().await, counts(0, 1, 0));
     parked.abort();
     let _ = parked.await;
     assert_eq!(hub.live_session_counts().await, counts(0, 0, 0));
