@@ -66,7 +66,7 @@ async fn said(
     let row = world
         .db
         .query_one(
-            "SELECT agent_version, arch, last_seen_at IS NOT NULL AS seen FROM servers WHERE id = $1",
+            "SELECT agent_version, arch, COALESCE(last_seen_at > TIMESTAMPTZ '2001-01-01', false) AS seen FROM servers WHERE id = $1",
             &[&id],
         )
         .await

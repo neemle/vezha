@@ -752,6 +752,46 @@ fn the_log_line_of_an_unknown_id_is_throttled_and_the_lines_of_real_servers_are_
     assert_eq!(lines_about(real).len(), 5);
 }
 
+/// VEZHA-158: the refusal of a server that has no secret and was never seen has its own cause
+/// word (no value of the peer in it) and is bounded like the unknown-id line, because a peer that
+/// knows nothing but an id can repeat it.
+#[test]
+fn the_never_seen_no_secret_refusal_has_its_own_logged_cause_and_is_throttled() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let window = std::time::Duration::from_secs(60);
+    let throttle = crate::WarnThrottle::new();
+    let begun = std::time::Instant::now();
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    for id in [first, second] {
+        log_identity_refusal(
+            &throttle,
+            begun,
+            window,
+            id,
+            IdentityCause::NoSecretNeverSeen,
+        );
+    }
+    let lines_about = |id: Uuid| -> Vec<String> {
+        log.text()
+            .lines()
+            .filter(|line| line.contains(&id.to_string()))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(lines_about(first).len(), 1);
+    assert!(lines_about(second).is_empty(), "held back");
+    let line = &lines_about(first)[0];
+    assert!(
+        line.contains("cause=\"no identity secret and never seen (enrolment not completed)\""),
+        "{line}"
+    );
+    assert_ne!(
+        IdentityCause::NoSecretNeverSeen.as_log(),
+        IdentityCause::UnknownServer.as_log(),
+        "a distinct cause for the operator"
+    );
+}
+
 /// The resolver logs through the throttled helper with the process-wide throttle, not with a bare
 /// `warn!` (a source pin: the DB tier reads the line, the throttle is tested above).
 #[test]
