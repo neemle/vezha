@@ -7554,6 +7554,16 @@ above: it asks for the Prometheus credential but has no extractor, so nothing is
 `PROMETHEUS_BEARER_TOKEN` path of the layer is the handler's own function but cannot be driven in-process (the variable is
 process-global and the characterization suites require it unset), so it is not pinned by a test.
 
+TL runs: plain tier 1382 passed (the one failure of a loaded run, `notify::tests::a_flood_behind_a_hung_relay...`,
+is the known load flake), 1390 after the merge of the VEZHA-142 tip; the WHOLE database tier (`--ignored --test-threads 8`)
+1088 passed, 0 failed, 1250 s; fmt clean; clippy 154 in 24 groups (baseline 171 in 26, not refreshed); the Swagger snapshot
+unchanged (100751 bytes, sha256 77007a05...). Planted mutations on a copy, each caught: the layer keeps no `Host`
+(`a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer`); `/api/platform-admin/customers` public for the layer
+(the anonymous and invalid-token matrices, the inventory test, the credential-shapes test, the method sweep); fail-open on any
+present token (the invalid-token matrix, the expired token, the three QA tests); `/api/platform-admin/users` public (only
+the gate table and the inventory cross-check fail: that route has no extractor, so no matrix request can tell, which is
+correct).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
