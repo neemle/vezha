@@ -40,8 +40,9 @@ export interface UpdateAlertRuleDto {
   critEnabled?: boolean;
   critThreshold?: number;
   cooldownSeconds?: number;
-  channelsJson?: string;
-  groupId?: string;
+  // On an update an absent field keeps the stored value and an explicit null clears it (VEZHA-119).
+  channelsJson?: string | null;
+  groupId?: string | null;
 }
 
 export interface AlertRuleGroup {
@@ -65,7 +66,7 @@ export interface CreateAlertRuleGroupDto {
 export interface UpdateAlertRuleGroupDto {
   name?: string;
   cooldownSeconds?: number;
-  channelsJson?: string;
+  channelsJson?: string | null;
 }
 
 export interface ProcessFavorite {
