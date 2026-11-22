@@ -39,6 +39,8 @@ mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;
 #[cfg(test)]
+mod alert_rule_reference_tests;
+#[cfg(test)]
 mod alert_rule_validation_tests;
 #[cfg(test)]
 mod app_config_tests;
@@ -50,6 +52,13 @@ mod auth_db_outage_tests;
 mod auth_tests;
 mod browser_socket;
 mod ca;
+mod channel_config;
+#[cfg(test)]
+mod channel_config_qa_tests;
+#[cfg(test)]
+mod channel_config_route_tests;
+#[cfg(test)]
+mod channel_config_tests;
 #[cfg(test)]
 mod characterization;
 mod client_ip;
@@ -1428,6 +1437,9 @@ struct UpdateAlertRuleRequest {
     cooldown_seconds: Option<i32>,
     channels_json: Option<String>,
     group_id: Option<String>,
+    /// Checked like the create route's (VEZHA-108) but NOT stored: the update has never applied
+    /// it (VEZHA-119 is the ticket for that).
+    target_user_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -7315,6 +7327,99 @@ fn validate_alert_rule_update(
     ))
 }
 
+/// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
+/// one text for a group that does not exist and for a group of another cluster, so the answer
+/// never tells a caller whether a group id exists in a cluster that is not theirs. The text
+/// does not repeat the id.
+fn alert_rule_group_refusal() -> ApiError {
+    ApiError::bad_request(0x00050023, "groupId must be a group of this cluster")
+}
+
+/// The refusal of a `targetUserId` that is not a member of the rule's cluster (VEZHA-108); the
+/// text does not repeat the id.
+fn alert_rule_target_refusal() -> ApiError {
+    ApiError::bad_request(0x00050024, "targetUserId must be a member of this cluster")
+}
+
+/// The `groupId` and `targetUserId` of an alert-rule UPDATE as uuids (`None`: not in the request,
+/// or `null`); a value that is no uuid is the same `invalid uuid` 400 the create route answers.
+fn parse_alert_rule_update_references(
+    payload: &UpdateAlertRuleRequest,
+) -> Result<(Option<Uuid>, Option<Uuid>), ApiError> {
+    let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+    let target_user_id = payload
+        .target_user_id
+        .as_deref()
+        .map(parse_uuid)
+        .transpose()?;
+    Ok((group_id, target_user_id))
+}
+
+/// VEZHA-108, database store: a rule of `cluster_id` may only name a group of that cluster
+/// (`0x00050023`, the group first) and a target user who is a member of it (`0x00050024`).
+/// The membership is [`alert_eval::target_may_be_notified`], the very check the dispatch makes
+/// when the rule fires (owner, member, access-grant holder, platform admin), so a target this
+/// accepts is a target the dispatch will notify. Absent references are not looked at. Runs after
+/// the access gates and before anything is written.
+async fn check_alert_rule_references_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    group_id: Option<Uuid>,
+    target_user_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if let Some(group_id) = group_id {
+        let group = client
+            .query_opt(
+                "SELECT 1 FROM alert_rule_groups WHERE id = $1 AND cluster_id = $2",
+                &[&group_id, &cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to check the alert rule group", err))?;
+        if group.is_none() {
+            return Err(alert_rule_group_refusal());
+        }
+    }
+    if let Some(target) = target_user_id {
+        let member = alert_eval::target_may_be_notified(client, cluster_id, target)
+            .await
+            .map_err(|err| db_error("failed to check the alert rule target", err))?;
+        if !member {
+            return Err(alert_rule_target_refusal());
+        }
+    }
+    Ok(())
+}
+
+/// VEZHA-108, in-memory store (the same rules as [`check_alert_rule_references_db`]): the store
+/// has no rule groups at all (the group routes need the database), so every group id is
+/// unknown; a target is a member when it owns the cluster, is listed in it or is a platform
+/// admin (the store has no access grants).
+fn check_alert_rule_references_in_memory(
+    store: &Store,
+    cluster_id: Uuid,
+    group_id: Option<Uuid>,
+    target_user_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if group_id.is_some() {
+        return Err(alert_rule_group_refusal());
+    }
+    if let Some(target) = target_user_id {
+        let owner = store
+            .clusters
+            .get(&cluster_id)
+            .is_some_and(|cluster| cluster.owner_id == target);
+        let listed = store
+            .cluster_members
+            .get(&cluster_id)
+            .is_some_and(|members| members.contains_key(&target));
+        let platform_admin = store.users.get(&target).is_some_and(|user| user.is_admin);
+        if !(owner || listed || platform_admin) {
+            return Err(alert_rule_target_refusal());
+        }
+    }
+    Ok(())
+}
+
 /// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
 /// update route alike. A filter that does not parse used to be stored and then matched every
 /// label set. The message is a fixed reason and never echoes the filter. On create it runs
@@ -7370,6 +7475,7 @@ async fn create_alert_rule(
             .map(parse_uuid)
             .transpose()?;
         let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+        check_alert_rule_references_db(client, cluster_id, group_id, target_user_id).await?;
         let rule = AlertRule {
             id: Uuid::new_v4(),
             user_id: auth.user_id,
@@ -7443,6 +7549,7 @@ async fn create_alert_rule(
         .map(parse_uuid)
         .transpose()?;
     let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+    check_alert_rule_references_in_memory(&store, cluster_id, group_id, target_user_id)?;
     let rule = AlertRule {
         id: Uuid::new_v4(),
         user_id: auth.user_id,
@@ -7535,6 +7642,14 @@ async fn update_alert_rule(
             existing_rule.warn_enabled,
             existing_rule.crit_enabled,
         )?;
+        // The references of the request, against the cluster the STORED rule belongs to
+        // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
+        // already stores is not looked at: the edit form re-sends it, and a rule stored before
+        // the check (a foreign or dangling group) would otherwise never be editable again.
+        let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
+        let group_id = group_id.filter(|group| existing_rule.group_id != Some(*group));
+        check_alert_rule_references_db(client, existing_rule.cluster_id, group_id, target_user_id)
+            .await?;
 
         let mut set_clauses = Vec::new();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
@@ -7623,9 +7738,12 @@ async fn update_alert_rule(
     }
 
     let mut store = state.store.write().await;
+    // Read first: the references are checked against the clusters of the store, which a
+    // mutable borrow of the rule would block (VEZHA-108).
+    let store = &mut *store;
     let rule = store
         .alert_rules
-        .get_mut(&rule_id)
+        .get(&rule_id)
         .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
 
     if rule.user_id != auth.user_id && !auth.is_admin {
@@ -7635,7 +7753,14 @@ async fn update_alert_rule(
     validate_alert_rule_update(&payload, rule.warn_enabled, rule.crit_enabled)?;
     // A group id that is no uuid is refused here too, not after the fields above it were
     // applied (the database path parses it before it writes).
-    let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+    let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
+    // An unchanged groupId is not looked at (as on the database path).
+    let group_to_check = group_id.filter(|group| rule.group_id != Some(*group));
+    check_alert_rule_references_in_memory(store, rule.cluster_id, group_to_check, target_user_id)?;
+    let rule = store
+        .alert_rules
+        .get_mut(&rule_id)
+        .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
 
     if let Some(v) = payload.metric_key {
         rule.metric_key = v;
@@ -8610,36 +8735,20 @@ async fn create_notification_channel(
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if !is_valid_channel_type(&payload.channel_type) {
-        return Err(ApiError::bad_request(
-            0x00060001,
-            "invalid notification channel type",
-        ));
-    }
-
-    // For Email channels, auto-build config_json from email field
-    let config_json = if payload.channel_type == "Email" {
-        if let Some(ref email) = payload.email {
-            if !email.contains('@') || !email.contains('.') {
-                return Err(ApiError::bad_request(0x00060002, "invalid email address"));
-            }
-            // TASK-039-K — use serde_json instead of hand-building the
-            // JSON. The previous `format!("{{\"email\":\"{}\"}}", ...)`
-            // only stripped `"` and would leave backslashes (or any
-            // future surrogate-pair input) breaking the parser when
-            // read back. serde_json escapes correctly per RFC 8259.
-            serde_json::json!({ "email": email }).to_string()
-        } else if !payload.config_json.is_empty() {
-            payload.config_json.clone()
-        } else {
-            return Err(ApiError::bad_request(
-                0x00060003,
-                "email address is required for Email channels",
-            ));
-        }
-    } else {
-        payload.config_json.clone()
-    };
+    // VEZHA-127: the type (any ASCII case, stored as `Email` / `Telegram`), the size of the config
+    // and the config of that type are decided by `channel_config` before anything is stored. For an
+    // Email channel the config is built from the `email` field when it is sent (TASK-039-K: with
+    // serde_json, which escapes per RFC 8259). The refusals are fixed texts: nothing the caller
+    // submitted is repeated in them.
+    let channel_config::ValidChannel {
+        channel_type,
+        config_json,
+    } = channel_config::validate_new_channel(
+        &payload.channel_type,
+        payload.email.as_deref(),
+        &payload.config_json,
+    )
+    .map_err(|refusal| ApiError::bad_request(refusal.code(), refusal.message()))?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -8648,7 +8757,7 @@ async fn create_notification_channel(
         let channel = NotificationChannel {
             id: Uuid::new_v4(),
             user_id: auth.user_id,
-            channel_type: payload.channel_type,
+            channel_type: channel_type.to_string(),
             config_json,
             display_name: payload.display_name.clone(),
             verified: false,
@@ -8674,7 +8783,7 @@ async fn create_notification_channel(
     let channel = NotificationChannel {
         id: Uuid::new_v4(),
         user_id: auth.user_id,
-        channel_type: payload.channel_type,
+        channel_type: channel_type.to_string(),
         config_json,
         display_name: payload.display_name,
         verified: false,
@@ -11240,6 +11349,16 @@ async fn delete_global_geo_block(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The four user PUTs (license, pause, ip-policy, role; VEZHA-87) share one shape: ONE UPDATE that
+/// skips a deleted account (`AND deleted_at IS NULL`, so a deleted or unknown id is the route's own
+/// 404 and nothing is written) and RETURNS the whole row with `blocked_at` / `deleted_at`. The
+/// answer and the in-memory user entry are both built from that row, so a blocked account shows
+/// its real `blockedAt` and the cache never gets a default for the two columns. The row lock the
+/// UPDATE takes makes a block or a delete that commits first visible to it. The cache write comes
+/// AFTER the UPDATE's commit and is a blind insert on purpose: re-reading the row under the store
+/// write lock would hold that lock across a database round trip (a stalled connection would then
+/// freeze every request that touches the store), so the two out-of-order cache writes this leaves
+/// open are an OWNER NOTE in `TESTING.md` (VEZHA-87 TL review), not a fix.
 async fn update_user_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11261,9 +11380,10 @@ async fn update_user_license(
             .query_opt(
                 "UPDATE app_users \
                  SET license_level = $2, license_expires_at = $3 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.license_level, &license_expires_at],
             )
             .await
@@ -11285,6 +11405,7 @@ async fn update_user_license(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x00080017, "user not found"))?;
 
     user.license_level = payload.license_level;
@@ -11309,9 +11430,10 @@ async fn update_user_pause(
             .query_opt(
                 "UPDATE app_users \
                  SET platform_paused = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.paused],
             )
             .await
@@ -11333,6 +11455,7 @@ async fn update_user_pause(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x00080019, "user not found"))?;
 
     user.platform_paused = payload.paused;
@@ -11362,9 +11485,10 @@ async fn update_user_ip_policy(
             .query_opt(
                 "UPDATE app_users \
                  SET ip_mismatch_policy = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.ip_mismatch_policy],
             )
             .await
@@ -11386,6 +11510,7 @@ async fn update_user_ip_policy(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x0008001C, "user not found"))?;
 
     user.ip_mismatch_policy = payload.ip_mismatch_policy;
@@ -11411,11 +11536,11 @@ async fn update_user_role(
         let row = client
             .query_opt(
                 "UPDATE app_users SET is_admin = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, \
                            created_at, license_level, \
                            license_expires_at, platform_paused, \
-                           ip_mismatch_policy",
+                           ip_mismatch_policy, blocked_at, deleted_at",
                 &[&user_id, &payload.is_platform_admin],
             )
             .await
@@ -11436,6 +11561,7 @@ async fn update_user_role(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x0008001F, "user not found"))?;
 
     user.is_admin = payload.is_platform_admin;
@@ -15636,10 +15762,6 @@ fn deserialize_selected_charts(raw_json: Option<&str>) -> Option<Vec<String>> {
     }
 
     serde_json::from_str::<Vec<String>>(json).ok()
-}
-
-fn is_valid_channel_type(channel_type: &str) -> bool {
-    matches!(channel_type, "Email" | "Telegram")
 }
 
 fn is_valid_geo_level(level: &str) -> bool {

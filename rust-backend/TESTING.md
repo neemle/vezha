@@ -482,6 +482,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/telemetry_ingest.rs`, `src/telemetry_ingest/tests.rs`, `src/grpc_ingress_tests/telemetry_ingest_tests.rs` | (VEZHA-172) the ingress validation of agent telemetry and its tests: the pure rules (`filter_metrics`, `SequenceGuard`, `TokenBucket` with an injected clock) as plain unit tests, and the same rules through the real stream, hub, NATS stub, alert evaluator and metrics database (database tier); see "Telemetry validation at the ingress" |
 | `src/grpc_modes/agent_frames.rs`, `src/grpc_modes/agent_frames_tests.rs`, `src/grpc_ingress_tests/agent_frames_tests.rs`, `src/grpc_modes/agent_frames_tests/qa.rs`, `src/grpc_ingress_tests/agent_frames_tests/qa.rs`, `src/grpc_modes/policy_loop_bound_tests.rs` | (VEZHA-173) the frames of the agent stream that nothing consumes (counted), the bounded `last_seen_at` refresh of a stream and the status of an unreadable message: the rules against a pool on a fake database (plain tier) and the refresh through the real stream with a trigger counting the statements (database tier); see "What the agent stream does with each frame" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
+| `src/channel_config.rs`, `src/channel_config_tests.rs`, `src/channel_config_route_tests.rs`, `src/channel_config_qa_tests.rs` | (VEZHA-127) what a notification channel may be created with: the pure validation (type in any case, Email address, Telegram `chat_id`, the 8 KiB cap), its unit tests, and the route tests (plain tier and database tier, a mixed-case channel through send-otp); see "Notification channel validation" |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name only; the `0x000C0007` entry was removed by VEZHA-176), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
@@ -747,6 +748,45 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- The four user PUTs (VEZHA-87): `PUT users/{id}/license|pause|ip-policy|role` are each ONE
+  statement, `UPDATE app_users SET ... WHERE id = $1 AND deleted_at IS NULL RETURNING <the whole row
+  with blocked_at and deleted_at>`; the answer is built from the returned row and the in-memory user
+  entry by a blind insert of that returned row (OWNER NOTE, two cache races left open on purpose:
+  the cache write comes AFTER the UPDATE's commit, so (a) a PUT that committed just before a
+  customer delete can insert its row after the delete evicted the entry and bring the tombstone back
+  into the in-memory cache, and (b) two concurrent PUTs can write the cache in the reverse of their
+  commit order and leave the older row cached. The database is right in both cases; the cache is
+  corrected by the next write to that user or a restart, and a deleted account is still refused by
+  the in-memory handlers and filtered out of the lists. The VEZHA-87 QA closed both with a helper that
+  re-read the row while holding the STORE WRITE LOCK across one database round trip; the TL review
+  dropped it: the pool is ONE shared connection with no statement timeout, so a statement queued
+  behind a stalled one (a network that drops packets) would hold the lock of the whole in-memory
+  store, which every authenticated request takes, for as long as the stall lasts, a freeze the
+  blind insert cannot cause. A safe fix needs a version of the row (a column or a generation
+  counter in the store) so the check can be made without the lock held across I/O: a ticket of
+  its own. Measured: the admin snapshot case took the same time with and without the helper
+  within load noise, so it was no hang, only a slow case on a busy host). The test
+  `the_legacy_mirror_follows_an_active_account...`
+  shows `ensure_legacy_user_row`, which re-reads the user without the `deleted_at` filter, is never
+  reached for an account that was already deleted: the guarded UPDATE answers 404 first; one deleted
+  in the few statements between is mirrored with the data it had, and the legacy tables have no
+  tombstone column to resurrect). A blocked account's answer shows its real `blockedAt` (the instant the customer
+  list shows), a deleted account is not modified and gets the route's own "user not found" 404
+  (0x00080016 / 0x00080018 / 0x0008001B / 0x0008001E; without a database 0x00080017 / 0x00080019 /
+  0x0008001C / 0x0008001F), the same as an id that never existed, and no cache entry is written for
+  it. Two VEZHA-46 snapshots changed on purpose and nothing else: the case
+  `update_user_license_of_a_deleted_user_still_works` (200, the tombstone edited) is now
+  `update_user_license_of_a_deleted_user_is_not_found` (404), and `update_user_role_promotes_a_blocked_user`
+  shows the blocked user's `blockedAt` instead of null; the matching `PINNED_QUESTIONABLE` entry is gone.
+  Dedicated tests at the end of `http_characterization_admin_tests.rs` prove the rest for all four
+  routes: a blocked account's answer and cache entry carry the stored `blockedAt`; a deleted account
+  answers the unknown-user 404, keeps its row and gets no cache entry; an active account is updated
+  and its cache entry is the answer; a PUT held at the row lock (waiting in `pg_stat_activity`, as in
+  VEZHA-89's block test) answers and caches the block another session committed while it waited, and
+  one that waited for a rival that deleted the account answers 404 and writes neither the row nor the
+  cache; and, without a database, a blocked user in the store shows its `blockedAt` and a deleted one
+  is the 404 (plain tier). Left alone, each a ticket of its own: the role PUT's lack of lasting effect
+  (VEZHA-84), `platformPaused` never being read (VEZHA-91), VEZHA-88.
 - The pool connection of the customer block / unblock / delete handlers (VEZHA-97). What
   `_pool_guard` was: not a semaphore permit and not a checkout. `PgPool` owns ONE shared
   connection (`Arc<tokio_postgres::Client>` behind an `RwLock`; there is no connection count and
@@ -1212,6 +1252,55 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   copies under `--ignored`). Rules stored before the checks are not re-validated. Not checked:
   the order of the warning and critical thresholds (VEZHA-115) and the `cooldownSeconds` of an
   alert rule GROUP (any integer is stored, the evaluator clamps it to 60 s).
+- **Rule references (VEZHA-108).** POST and PUT of an alert rule answer 400 `0x00050023` for a
+  `groupId` that is not a group of the rule's cluster (the group is looked up in
+  `alert_rule_groups` by id AND cluster: a group of another cluster and one that does not exist
+  get the same code and the same bytes, so the answer never tells whether a group id exists in a
+  cluster that is not the caller's) and `0x00050024` for a `targetUserId` who is not a member of
+  that cluster: the dispatch's own check (`alert_eval::target_may_be_notified`, shared, not
+  copied: owner, `cluster_members` row, holder of a `cluster_access_grants` row, platform admin).
+  PUT checks against the cluster of the STORED rule (the cluster in the path is ignored, as
+  before) and checks `targetUserId` although it still does not store it (VEZHA-119). The group is
+  checked before the target. Order: the 401 / 404 / 403 gates and the older body checks
+  (`0x0005001F`, `0x00050020` to `0x00050022`) come first, then the uuid parse (`0x00FF0006`, an
+  empty string is no uuid, as before), then these checks, then the write. Absent and `null`
+  references are not looked at. The in-memory store has no groups, so every group id is
+  unknown there. Tests: `alert_rule_reference_tests.rs` (in memory in every `cargo test`, the
+  database copies under `--ignored`) and the four re-recorded cases of the alerts suite.
+  **Rules stored before the check are not touched and are not re-validated.** A rule whose
+  `group_id` names a group row that does not exist still NEVER FIRES (the evaluator skips every
+  rule that has a group id on its standalone path and the group evaluation drops a group it
+  cannot load), and nothing reports it; a rule with a group of ANOTHER cluster is still
+  evaluated as a member of that group (the group's name, cooldown and channels, in the rule's
+  cluster); a rule whose target is no longer or never was a member still raises its incident
+  but notifies nobody (VEZHA-132). An operator finds them with these read-only queries:
+  ```sql
+  -- rules whose group row is missing (never fire) or belongs to another cluster
+  SELECT r.id AS rule_id, r.cluster_id, r.group_id,
+         CASE WHEN g.id IS NULL THEN 'group row missing: never fires'
+              ELSE 'group of another cluster' END AS problem
+    FROM alert_rules r LEFT JOIN alert_rule_groups g ON g.id = r.group_id
+   WHERE r.group_id IS NOT NULL AND (g.id IS NULL OR g.cluster_id <> r.cluster_id);
+
+  -- rules whose target is not (or no longer) of the cluster: nobody is notified
+  -- (add the last NOT EXISTS only where the optional table cluster_access_grants exists)
+  SELECT r.id AS rule_id, r.cluster_id, r.target_user_id
+    FROM alert_rules r
+   WHERE r.target_user_id IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM clusters c WHERE c.id = r.cluster_id AND c.owner_id = r.target_user_id)
+     AND NOT EXISTS (SELECT 1 FROM cluster_members m WHERE m.cluster_id = r.cluster_id AND m.user_id = r.target_user_id)
+     AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = r.target_user_id AND u.is_admin)
+     AND NOT EXISTS (SELECT 1 FROM cluster_access_grants a WHERE a.cluster_id = r.cluster_id AND a.user_id = r.target_user_id);
+  ```
+  Repair is the owner's: edit the rule (a PUT that names a good group), or delete it. A PUT
+  whose `groupId` EQUALS the one the rule already stores is not checked (decided at TL review of
+  VEZHA-108: the edit form re-sends the stored group on every save and VEZHA-119 stops it from
+  clearing one, so a rule stored with a foreign or dangling group would otherwise never be
+  editable from the UI); any other group is checked as on create, and an unchanged group does
+  not excuse a bad `targetUserId`. Test:
+  `database_an_unchanged_stored_group_is_not_checked_again_on_update`. Frontend, not changed
+  here: the group dropdown lists the groups of all the user's clusters, not of the chosen one, so
+  picking another cluster's group now answers 400 `0x00050023`.
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
@@ -3514,7 +3603,7 @@ routes store `channelsJson` as free text with NO validation (the swagger says on
 the frontend rule form writes `JSON.stringify(channelIds)`, a JSON array of NOTIFICATION CHANNEL IDS
 (uuid strings) picked from the CREATOR's own channels (`GET /api/notifications/channels` lists only
 the caller's); it omits the field when nothing is picked. `targetUserId` is the cluster member the
-rule is FOR (offered to cluster Admins at creation; validation of it is VEZHA-108, not done here).
+rule is FOR (offered to cluster Admins at creation; since VEZHA-108 the routes refuse a target who is not a member of the cluster, see the rule references bullet of section 2).
 A group (`alert_rule_groups`) has a `channels_json` of the same shape and no target.
 `notification_channels` holds `id`, `user_id` (the owner), `type`, `config_json` (the address) and
 `verified`.
@@ -3560,8 +3649,8 @@ QA of VEZHA-132 added and decided the following (tests in `alert_eval/tests/qa13
 
 8. An EXPLICIT target must still be of the cluster (its owner, a `cluster_members` row, a holder of
    a `cluster_access_grants` row (that table is optional, an absent table is no grant) or a platform
-   admin: the people `has_cluster_access_db` lets in). The routes do not check this at creation
-   (VEZHA-108) and a member can be removed afterwards; a removed member's channels would otherwise
+   admin: the people `has_cluster_access_db` lets in). The routes check this at creation since
+   VEZHA-108, but a member can be removed afterwards (and rules stored earlier were never checked); a removed member's channels would otherwise
    keep receiving the cluster's incidents. A target outside the cluster gets NOTHING: no channel is
    read, nobody else is notified in its place (not the creator), the incident is still raised, and
    the dispatch is counted (`DISPATCH_SKIPS.non_member`) and logged (`the rule's target is not a
@@ -3780,6 +3869,71 @@ async fn my_test() {
 - `TestDb::create_empty()` - an empty database, for code that applies the schema
   itself (used by `app_state_from_explicit_config_builds_against_a_supplied_database`).
 - `.url()` / `.name()` - connection URL and database name (`vezha_t_<uuid>`).
+
+### Notification channel validation (VEZHA-127)
+
+`POST /api/notifications/channels` used to store whatever `configJson` it was sent (VEZHA-47 pinned it). The decision is
+now one pure module, `src/channel_config.rs` (`validate_new_channel`), called by `create_notification_channel` before
+anything is stored, so the database path and the in-memory path give the same answers. Tests: `src/channel_config_tests.rs`
+(plain unit tests of the module), `src/channel_config_route_tests.rs` (the real router: plain tier without a database, and
+database tier for the stored rows and the end-to-end channel), and the VEZHA-47 snapshots of `snapshots/alerts/create_channel_*`.
+
+- **Type**: matched in any ASCII letter case and STORED as `Email` / `Telegram`. The ticket text said "lowercase", but every
+  consumer compares with the capitalised spelling (the INSERT's cap `$3::text <> 'Email'`, `send_channel_otp`,
+  `notify::prepare`, the frontend list), so that is the canonical one; storing lowercase would have broken them. An unknown type
+  keeps `0x00060001` and is decided FIRST, whatever else is wrong with the body. This is the only change to a valid request: a
+  mixed-case type is answered and stored as the canonical spelling. Channels already stored are not touched (no migration).
+- **Email**: from the `email` field the address must have an `@` and a `.` (as before), contain no control character, and be
+  readable by the mailbox parser of the sender (`verification_mail_guard::recipient_domain_key`, shared with the VEZHA-235 domain
+  budget, plus the untrimmed `lettre::message::Mailbox` call `send_email` makes; no second parser): refused with `0x00060002`,
+  text unchanged. From a raw `configJson` the same rule applies to the string field `email` of a JSON object: refused with the
+  new `0x00060022`. No address or config at all is still `0x00060003`.
+- **Telegram**: `configJson` must be a JSON object whose `chat_id` is an integer that fits an `i64` and is not 0 (what
+  `notify::resolve_telegram_chat_id` reads and the bot's `/link` writes); a string, a float, `null`, a missing field, an empty
+  config or a number past `i64` is refused with the new `0x00060023`. The bot token is the platform's, never a channel field.
+- **Unknown fields** in either config are kept, as they always were (both consumers read their one key and ignore the rest).
+  A valid raw config is stored byte for byte; only the Email config built from the `email` field is the `{"email":"<address>"}`
+  the route has always built.
+- **Size**: `configJson` is capped at 8 KiB (8192 bytes of UTF-8; `MAX_CONFIG_JSON_BYTES`): `0x00060021` above it, exactly
+  8192 passes. The cap also binds a `configJson` sent next to an `email` (not stored, but not waved through) and the config built
+  from a very long address.
+- **Codes**: `0x00060021` too large, `0x00060022` invalid Email config, `0x00060023` invalid Telegram config. The next free code
+  of the module was `0x00060020`, which `verification_mail_guard_tests` uses as a sample of an unlisted 429 code, so the new
+  codes start at `0x00060021`. The refusal texts are fixed: neither the answer nor any log line repeats the submitted address,
+  config or token (tests read the process-wide warning capture for a unique marker). The extractor's own 422 for a wrongly
+  typed JSON field (`email: 5`) is outside this module and still names the offending value type.
+- **Authorisation** is unchanged and first (no token is a 401 whatever the body).
+- **Snapshots re-recorded** (every diff line reviewed; the other `create_channel_*` snapshots are byte-identical):
+  `create_channel_email_from_a_raw_config_is_not_validated` (200 stored `{"email":`) is now
+  `create_channel_email_from_a_malformed_raw_config_is_refused` (400 `0x00060022`, no row);
+  `create_channel_type_is_case_sensitive` (400 `0x00060001`) is now
+  `create_channel_type_is_matched_in_any_case_and_stored_canonical` (200, `"type": "Email"`, one row more); four cases are new
+  (a valid raw Email config stored as typed, a control character in the address, a Telegram config without a chat id, a text
+  chat id). The oversize and the stored-row tests are dedicated tests (an 8 KiB body does not belong in a snapshot). `swagger.json` documents only the 200 of this route, so its responses are unchanged (QA: the request schema is corrected, see below).
+- **QA findings (VEZHA-127)**. Every consumer of the channel type compares with the capitalised spelling (the INSERT's cap, the
+  count after it, `send_channel_otp`, `notify::prepare`, the frontend list and form, the bot's `/link` insert); the deviation
+  from the ticket text is right. Tests: `src/channel_config_qa_tests.rs` (a differential of `is_mailable_address` against the
+  message `send_email` builds, over a corpus of about 190 addresses: nothing accepted is a sender failure, and nothing the sender
+  reads and the old `@`-and-`.` check accepted is refused except an address with a control character; the cap on the BUILT
+  config; the body limit; Telegram ids at the route; legacy rows listed and met by send-otp; memory path against database path)
+  and two tests in `src/notify/tests.rs` (legacy rows reach the worker without a panic; what the route accepts is what the
+  worker reads, both ways). Observed and left as it is: the body limit is axum's 2 MiB default (a 5 MiB body is a 413 from the
+  extractor, before any parse, and also before authorisation, as for every route); the extractor's 422 for a wrongly typed field
+  quotes a scalar of the wrong type (`integer `5``) but never a string, array or object; the sender takes a non-ASCII address
+  (IDN domain, non-ASCII local part) that a relay without SMTPUTF8 refuses at send time (a property of the relay, not of the
+  text), and a leading no-break space or a zero-width character is part of what the sender reads, so they stay accepted;
+  `recipient_domain_key` (VEZHA-235) lower-cases the domain but does not fold Unicode spellings of it (`a@Ａ.test`) into the
+  sender's punycode form. `swagger.json`: the request schema of this route (type in any case, `email`, `displayName`,
+  `configJson` limits and the 400 codes; `configJson` is not required) and the lower-case response enum, both wrong before, are
+  corrected; the `swagger_spec` digest snapshot is re-recorded for that one change.
+- **Tech lead decisions (VEZHA-127)**. (1) `recipient_domain_key` is NOT changed here: a Unicode spelling of a domain
+  (`a@Ａ.test`) and its punycode form are two keys of the VEZHA-235 per-domain budget, so a member can spread mail to one
+  domain over both spellings (a bypass that exists today, bounded by the platform ceiling and the per-user cap). Folding the
+  key with the same IDNA normalisation the mailbox parse applies would change VEZHA-235's keys for existing inputs and needs
+  its own test of the bypass; it belongs to a ticket on the budget, not to the channel validation (the two share only the
+  parser). (2) A leading no-break space, zero-width characters and a bidi override in an address stay accepted (the sender reads
+  them; refusing them is a policy of its own). (3) The deviation from the ticket text (the type is stored as `Email` /
+  `Telegram`, not lower case) is accepted: every consumer compares with the capitalised spelling.
 
 ### How the template / clone scheme works
 
