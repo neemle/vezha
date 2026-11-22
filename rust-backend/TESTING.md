@@ -861,6 +861,40 @@ How the runner behaves (details in the `characterization.rs` header):
   above and still without a stated reason. Until then the exemption is kept and every use of it is
   audited.
 
+  VEZHA-194 QA. Two more tests in `http_characterization_admin_tests/vezha82.rs`:
+  `the_attach_answers_the_documented_refusals_and_leaves_no_row` (no token 401 `0x00010023`, a
+  blocked or deleted account 403 `0x00010017` / `0x00010016`, a body the extractor refuses for an
+  owner, an Admin and a platform admin: truncated JSON 400, `{}` / a number / `null` as `licenseId`
+  422, no body at all 415, each WITHOUT a `code`; a path cluster that is not the server's, or no
+  uuid, 404 `0x00FF0003`: nothing changes, no `LicenseAssign` row) and
+  `parallel_attaches_leave_one_audit_row_per_created_assignment` (three rounds of twelve parallel
+  attaches by an owner, an Admin and a platform admin, one unknown licence in four: exactly one row
+  per 201, none for the 404s, the actors are the callers answered 201, every row names an existing
+  assignment of that server and licence, every assignment but the fixture's has its row, one
+  active assignment). Owner notes, no change made: (a) the swagger entry names the codes of the
+  route and its helpers; the answers every authenticated route shares (403 `0x00010016` /
+  `0x00010017` for a deleted or blocked account, 503 when the account status cannot be read, the
+  401 codes of a bad token, 415 for a body without a JSON content type) are not listed in any entry
+  of `swagger.json` (none mentions `0x00010017`), so they are not listed here either: a documented
+  cross-cutting section would be a separate swagger change. (b) The old unrouted path
+  `/api/servers/{server_id}/license-assignments` was a documentation error only: the frontend
+  (`server.service.ts`, `basePath(clusterId, serverId)`) and every test already used the routed
+  cluster path; the same unrouted `/api/servers/...` shape is still the path of 11 other entries of
+  `swagger.json` (the router has no `/api/servers/` route at all). (c) MERGING VEZHA-194 WITH VEZHA-234: both change `swagger.json` and re-record
+  the `swagger_spec` pin. `swagger.json` itself merges without a conflict (VEZHA-194 edits the
+  license-assignments entry near line 887, VEZHA-234 one sentence of the send-otp 429 description
+  near line 1154, about 250 lines apart; `git merge-tree` of `vezha194-dev` and `vezha234-dev`
+  reports a conflict in exactly one file), but `snapshots/health_auth/swagger_spec.snap` conflicts
+  on its ONE digest line (both sides changed `<body not recorded: ...>`). Resolution: take either
+  side of that line, then on the MERGED tree run, once,
+  `VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec cargo test -p vezha-backend http_characterization`
+  and read the diff (it must be that one line). The merged file measured with
+  `git show <merge-tree>:...swagger.json | tr -d '\r' | wc -c` is 100751 bytes (100566 of
+  VEZHA-194 + 185 of VEZHA-234 over 98086), sha256
+  `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`; the recorded line must show
+  exactly these (an independent check of the re-record). Never take one side's digest as the
+  result: neither side's pin describes the merged file.
+
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give

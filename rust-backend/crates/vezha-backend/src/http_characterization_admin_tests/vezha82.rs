@@ -579,6 +579,199 @@ async fn refused_unknown_invalid_and_failed_calls_leave_no_row() {
     );
 }
 
+/// VEZHA-194 QA: the answers the swagger entry documents that no other test reaches for the
+/// attach (no token 401 `0x00010023`, a blocked or deleted account 403 `0x00010017` /
+/// `0x00010016`, a body the parser refuses: 400 without a code, 422 without a code, a path cluster
+/// that is not the server's 404 `0x00FF0003`) leave no row and change nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_attach_answers_the_documented_refusals_and_leaves_no_row() {
+    let built = database_app().await;
+    let spare = fixture_id(&built, "spare_license_id").await;
+    let spare_body = format!(r#"{{"licenseId":"{spare}"}}"#);
+    let before = state_of(&built).await;
+
+    for (who, status, code) in [
+        (None, StatusCode::UNAUTHORIZED, "0x00010023"),
+        (Some(Who::Blocked), StatusCode::FORBIDDEN, "0x00010017"),
+        (Some(Who::Deleted), StatusCode::FORBIDDEN, "0x00010016"),
+    ] {
+        let refused = call(&built, who, "POST", ASSIGN_A, Some(&spare_body)).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (status, Some(code)),
+            "{who:?}: {}",
+            refused.text()
+        );
+    }
+    // a body the extractor refuses, for every kind of caller that could attach: no code
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for (body, status) in [
+            (r#"{"licenseId":"#, StatusCode::BAD_REQUEST),
+            ("{}", StatusCode::UNPROCESSABLE_ENTITY),
+            (r#"{"licenseId":5}"#, StatusCode::UNPROCESSABLE_ENTITY),
+            (r#"{"licenseId":null}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let refused = call(&built, Some(who), "POST", ASSIGN_A, Some(body)).await;
+            assert_eq!(refused.status, status, "{who:?} {body}: {}", refused.text());
+            assert_eq!(code_of(&refused), None, "{who:?} {body}: no code");
+        }
+        // no body (so no content type): the extractor's 415, also without a code
+        let refused = call(&built, Some(who), "POST", ASSIGN_A, None).await;
+        assert_eq!(
+            (refused.status, code_of(&refused)),
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, None),
+            "{who:?}: {}",
+            refused.text()
+        );
+    }
+    // the server of cluster A through the path of cluster B, or of a cluster that is no uuid
+    for path in [
+        "/api/clusters/{other_cluster_id}/servers/{server_id}/license-assignments",
+        "/api/clusters/not-a-uuid/servers/{server_id}/license-assignments",
+    ] {
+        for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+            let refused = call(&built, Some(who), "POST", path, Some(&spare_body)).await;
+            assert_eq!(
+                (refused.status, code_of(&refused).as_deref()),
+                (StatusCode::NOT_FOUND, Some("0x00FF0003")),
+                "{who:?} {path}: {}",
+                refused.text()
+            );
+        }
+    }
+    assert_eq!(state_of(&built).await, before, "nothing changed, no row");
+    assert_eq!(rows_of(&built, "LicenseAssign").await, 0);
+}
+
+/// VEZHA-194 QA: the audit rows survive concurrency. Twelve parallel attaches to one server
+/// (owner, cluster Admin and platform admin, valid and unknown licences) leave ONE row per created
+/// assignment (none for the unknown ids), each row names an assignment that exists, on this server
+/// and for that licence, the actors are the callers that were answered 201, and one assignment is
+/// still the only active one (the audit CTE neither disturbs the close of the VEZHA-67 statement
+/// nor writes a row for an attach that inserted nothing).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_attaches_leave_one_audit_row_per_created_assignment() {
+    let built = database_app().await;
+    let web = fixture_id(&built, "server_id").await;
+    let callers = [
+        (Who::Owner, "owner_user_id"),
+        (Who::ClusterAdmin, "admin_user_id"),
+        (Who::Admin, "platform_admin_user_id"),
+    ];
+    let mut totals = [0_i64; 3];
+    for round in 0..3 {
+        let rows_before = rows_of(&built, "LicenseAssign").await;
+        let answers = futures_util::future::join_all((0..12).map(|n| {
+            let who = callers[n % 3].0;
+            let body = if n % 4 == 3 {
+                r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#
+            } else {
+                r#"{"licenseId":"{spare_license_id}"}"#
+            };
+            let built = &built;
+            async move {
+                (
+                    n % 3,
+                    call(built, Some(who), "POST", ASSIGN_A, Some(body)).await,
+                )
+            }
+        }))
+        .await;
+        let mut created = [0_i64; 3];
+        let mut missing = 0;
+        for (caller, answer) in &answers {
+            match answer.status {
+                StatusCode::CREATED => created[*caller] += 1,
+                StatusCode::NOT_FOUND => {
+                    assert_eq!(code_of(answer).as_deref(), Some("0x00080039"));
+                    missing += 1;
+                }
+                other => panic!("round {round}: {other}: {}", answer.text()),
+            }
+        }
+        let created_total: i64 = created.iter().sum();
+        assert_eq!((created_total, missing), (9, 3), "round {round}");
+        for (total, round_count) in totals.iter_mut().zip(created) {
+            *total += round_count;
+        }
+        assert_eq!(
+            rows_of(&built, "LicenseAssign").await,
+            rows_before + created_total,
+            "round {round}: one row per created assignment, none for the unknown ids"
+        );
+    }
+    // every row names an assignment that exists, of this server and of the licence it names
+    let rows = rows_of(&built, "LicenseAssign").await;
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log a JOIN server_license_assignments s \
+                 ON s.id = (a.metadata->>'assignment_id')::uuid AND s.server_id = a.resource_id \
+                 AND s.license_id::text = a.metadata->>'license_id' \
+                 WHERE a.action = 'LicenseAssign' AND a.resource_id = '{web}'"
+            )
+        )
+        .await,
+        rows.to_string(),
+        "every row matches exactly one assignment"
+    );
+    // and every assignment (but the fixture's own) has its row: the same statement wrote both
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM server_license_assignments s WHERE s.server_id = '{web}' \
+                 AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'LicenseAssign' \
+                                 AND a.metadata->>'assignment_id' = s.id::text)"
+            )
+        )
+        .await,
+        scalar(
+            &built,
+            &format!(
+                "SELECT (count(*) - {rows})::text FROM server_license_assignments WHERE server_id = '{web}'"
+            )
+        )
+        .await,
+        "the assignments without a row are the fixture's own"
+    );
+    for ((who, actor_fixture), expected) in callers.into_iter().zip(totals) {
+        let actor = fixture_id(&built, actor_fixture).await;
+        assert_eq!(
+            rows_of_actor(&built, &actor).await,
+            expected,
+            "{who:?}: one row per attach that was answered 201, the caller as the actor"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM server_license_assignments \
+                 WHERE server_id = '{web}' AND deactivated_at IS NULL"
+            )
+        )
+        .await,
+        "1",
+        "one active assignment"
+    );
+}
+
+async fn rows_of_actor(built: &Built, actor: &str) -> i64 {
+    scalar(
+        built,
+        &format!(
+            "SELECT count(*)::text FROM audit_log WHERE action = 'LicenseAssign' AND actor_id = '{actor}'"
+        ),
+    )
+    .await
+    .parse()
+    .expect("a count")
+}
+
 /// The write and its row are one statement: when the audit insert fails the write is not done and
 /// the answer is the 500 of the write (nothing is half done, a retry is safe).
 #[tokio::test]
