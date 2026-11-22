@@ -70,6 +70,8 @@ mod client_ip;
 mod client_ip_tests;
 #[cfg(test)]
 mod cluster_fixture;
+#[cfg(test)]
+mod connection_string_tests;
 mod datetime;
 #[cfg(test)]
 mod datetime_tests;
@@ -86,6 +88,7 @@ mod enrolment_otp_tests;
 mod fail_silent_tests;
 #[cfg(test)]
 mod fake_agent;
+mod fixed_status;
 #[cfg(test)]
 mod grpc_ingress_tests;
 mod grpc_modes;
@@ -2984,15 +2987,22 @@ fn normalize_pg_connection_string(raw: &str) -> Result<String> {
 fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
 
-    for segment in raw.split(';') {
+    for (index, segment) in raw.split(';').enumerate() {
         let part = segment.trim();
         if part.is_empty() {
             continue;
         }
 
-        let (key, value) = part
-            .split_once('=')
-            .ok_or_else(|| anyhow!("invalid connection string segment: {part}"))?;
+        // VEZHA-253: the error names the POSITION of the segment (1-based, counting every
+        // `;`-separated segment, empty ones too) and never any part of the value: a password that
+        // itself contains a `;` splits into a segment that is a password fragment, and this error
+        // reaches the start-up log (`service startup failed`).
+        let (key, value) = part.split_once('=').ok_or_else(|| {
+            anyhow!(
+                "invalid connection string: segment {} has no `key=value` form",
+                index + 1
+            )
+        })?;
         values.insert(key.trim().to_lowercase(), value.trim().to_string());
     }
 

@@ -465,7 +465,7 @@ fn a_throttled_peer_is_refused_before_the_code_is_touched_and_with_the_same_answ
             "the failure is counted after the check, outside the retry: {body}"
         );
         assert_eq!(
-            body.matches(&format!("Status::not_found(\"{refusal}\")"))
+            body.matches(&format!("fixed(Code::NotFound, \"{refusal}\")"))
                 .count(),
             literals,
             "the throttled answer, the wrong-code answer (and a lost race on the join) are the same literal: {body}"
@@ -473,7 +473,7 @@ fn a_throttled_peer_is_refused_before_the_code_is_touched_and_with_the_same_answ
         // the throttle branch returns before anything else happens
         let branch = &body[throttled..check];
         assert!(
-            branch.contains(&format!("return Err(Status::not_found(\"{refusal}\"))")),
+            branch.contains(&format!("return Err(fixed(Code::NotFound, \"{refusal}\"))")),
             "{branch}"
         );
         assert!(

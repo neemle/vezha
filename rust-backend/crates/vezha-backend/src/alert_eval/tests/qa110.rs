@@ -277,13 +277,15 @@ async fn rows_with_unreadable_metadata_in_the_window_do_not_block_a_rule_and_do_
     assert!(!in_cooldown(&w.biz, w.id("cluster_id"), web, 300, &key).await);
 }
 
-/// Pre-existing, found by QA (not VEZHA-110): `resolve_stale_incidents` joins on
-/// `metadata_json::JSONB`, so one incident of the server whose metadata is not JSON makes the
-/// whole query fail and NOTHING of that server is auto-resolved. The new code writes only valid
-/// JSON, so the exposure is rows from before; pinned here as observed, not fixed.
+/// Found by QA of VEZHA-110 (a defect of its own), FIXED by the TL of VEZHA-111: the resolve
+/// query joined on a bare `metadata_json::JSONB`, so one incident of the server whose metadata is
+/// not JSON made the whole query fail and NOTHING of that server was auto-resolved. The cast is
+/// now guarded (`pg_input_is_valid`, as in `incident_visibility`): an unreadable row joins
+/// nothing and is an orphan (it closes after `ORPHAN_GRACE_SECS`), and the others are resolved
+/// as if it was not there (more in `tl111`). Pin flipped deliberately, see TESTING.md.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn pinned_one_incident_with_unreadable_metadata_stops_the_auto_resolve_of_its_server() {
+async fn one_incident_with_unreadable_metadata_no_longer_stops_the_auto_resolve_of_its_server() {
     let w = world().await;
     let rule = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
@@ -301,11 +303,14 @@ async fn pinned_one_incident_with_unreadable_metadata_stops_the_auto_resolve_of_
     let telemetry = w.telemetry("server_id", 1, &[]);
     let clear = all_rules_clear(&w).await;
     resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &clear).await;
+    // before: 0 (the query failed on the unreadable row, so the readable stale incident stayed
+    // open too); now both are closed: the readable one by its rule, the unreadable one as an
+    // orphan (an hour old, past `ORPHAN_GRACE_SECS`)
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
             .await,
-        0,
-        "the query fails on the unreadable row, so the readable stale incident stays open too"
+        2,
+        "the readable stale incident and the unreadable orphan are both closed"
     );
 }
 
@@ -516,13 +521,13 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     triggers.insert(member.id, trigger(&member, Severity::Warn, 90.0));
     let all = [member.clone(), alone.clone(), other.clone()];
     let telemetry = w.telemetry("server_id", 1, &[]);
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         4,
         "the legacy group incident (no group id) does not hold the group: one extra, by design"
     );
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         4,

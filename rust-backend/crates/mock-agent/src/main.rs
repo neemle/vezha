@@ -17,6 +17,9 @@
 //! Stays running until killed; use `--duration-secs N` for a
 //! self-terminating run.
 
+// VEZHA-253: tonic's generated client builds `Status::unknown(format!(..))` itself (4 sites): generated
+// code, not ours, and not an answer of the backend; the guard of `clippy.toml` is for the backend.
+#[allow(clippy::disallowed_methods)]
 mod proto {
     tonic::include_proto!("vezha.v1");
 }

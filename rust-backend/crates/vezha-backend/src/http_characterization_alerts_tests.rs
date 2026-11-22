@@ -190,8 +190,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED for new input by VEZHA-108 (this entry used to pin the gaps: a rule accepted any groupId, a group of ANOTHER cluster or one that does not exist, and any targetUserId): POST and PUT alert-rules now answer 400 0x00050023 for a groupId that is not a group of the rule's cluster (one answer, the same bytes, for a group of another cluster and for one that does not exist) and 400 0x00050024 for a targetUserId who is not a member of the cluster (owner, member, access-grant holder or platform admin: the dispatch's own check, VEZHA-132), checked after the 401/403/404 gates and the older body checks, before anything is written; PUT checks the target the same way and, since VEZHA-119, stores it. A rule STORED before the check with such a reference is untouched: the evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist still never fires and nothing reports it (TESTING.md has the read-only SQL that finds them)",
     ),
     (
-        "alert_eval::tests::a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity",
-        "a group incident is created without a rule id or a metric key (since VEZHA-110 its metadata is only its group id, the cooldown key), so the auto-resolve query finds no rule (cooldown 300 s by default) and `still_triggering` is always false: 300 s after it started it is closed although every rule of the group still breaches, and the next telemetry opens a new incident (flapping every ~5 minutes). It also publishes no `vezha.incident.started` and names the server by id in its notification (proven by the test); that its metrics route therefore answers [] (no metric key to look up) is CODE READING. Proven by the evaluator tests (VEZHA-111)",
+        "alert_eval::tests::a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_300_seconds_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity / alert_eval::tests::dev111 / an_alert_rule_group_incident_is_published_named_resolved_and_shown_on_the_production_code_path",
+        "FIXED for new incidents by VEZHA-111 (this entry used to pin: a group incident was created without a rule id or a metric key, its metadata only the group id, so the auto-resolve query found no rule and closed it 300 s after it started (the orphan grace) whatever the group's own cooldown was and although every rule of the group still breached, and the next telemetry opened a new incident (flapping every ~5 minutes); it published no `vezha.incident.started`; its notification named the server by id; and its metrics route answered `[]`, which the ticket had from code reading and the real-route test proves: it left no samples and had no metric key to look up). A group incident now stores its group id, the rules whose breach opened it and their metrics, publishes `vezha.incident.started` through the same function as a rule incident, names the server by alias or name (the canonical name of the incident DTO), copies the samples of its metrics (so the metrics route answers them), and auto-resolves by its GROUP's own cooldown through `effective_cooldown_secs` and only when its AND-condition is positively false (a rule of it evaluated and clear): never while every rule still breaches, never on a message that evaluated nothing. What stays, by decision: an incident ALREADY STORED before VEZHA-111 (metadata the group id alone) keeps the orphan grace of 300 s and the behaviour above (no backfill, no direct database change outside a migration); a group incident whose rules were all deleted or detached, or whose group was deleted (300 s, the group row being gone), closes once past its window without a verdict. Proven by `alert_eval::tests::dev111`, `dev111_parts` and the production-path test of this suite (VEZHA-111)",
     ),
     (
         "alert_eval::tests::a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last",
@@ -8491,6 +8491,228 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         "4",
         "3 fixture rows + the acknowledgement: no row for the rule, the incident or its resolution"
     );
+    drop(pipeline);
+}
+
+/// VEZHA-111: the life of the incident of an alert-rule GROUP on the PRODUCTION code path: a group
+/// of 600 s and two rules made through the API, telemetry played into the real evaluator worker,
+/// the incident read through the API (name of the server, metadata, its metrics route), what the
+/// evaluator published, and the closing: not while both rules still breach (the old behaviour
+/// closed it 300 s after it started and the next message opened a second one), by the GROUP's
+/// own 600 s once a rule is clear.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_alert_rule_group_incident_is_published_named_resolved_and_shown_on_the_production_code_path()
+ {
+    use super::alert_pipeline::{Pipeline, wait_for};
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let web = built.fixture.as_ref().unwrap().id("server_id");
+    let cluster = built.fixture.as_ref().unwrap().id("cluster_id");
+    run_sql(
+        &built,
+        "DELETE FROM incidents WHERE server_id = '{server_id}'",
+    )
+    .await;
+    let pipeline = Pipeline::start(
+        built.app.db.as_ref().unwrap().url(),
+        built.app.metrics_db.as_ref().unwrap().url(),
+    )
+    .await;
+
+    // 1. a group of 600 s and its two rules, through the API
+    let group = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        GROUPS,
+        Some(r#"{"clusterId":"{cluster_id}","name":"load and memory","cooldownSeconds":600}"#),
+    )
+    .await;
+    assert_eq!(group.status, StatusCode::CREATED, "{}", group.text());
+    let group_id = group.json()["id"].as_str().unwrap().to_string();
+    for (metric, warn, crit) in [("load.1m", 5, 10), ("mem.used_pct", 50, 90)] {
+        let body = r#"{"clusterId":"{cluster_id}","metricKey":"METRIC","comparator":"Above","warnEnabled":true,"warnThreshold":WARN,"critEnabled":true,"critThreshold":CRIT,"cooldownSeconds":1,"groupId":"GROUP"}"#
+            .replace("METRIC", metric)
+            .replace("WARN", &warn.to_string())
+            .replace("CRIT", &crit.to_string())
+            .replace("GROUP", &group_id);
+        let rule = call(&built, Some(Who::Owner), "POST", RULES, Some(&body)).await;
+        assert_eq!(rule.status, StatusCode::CREATED, "{}", rule.text());
+    }
+
+    // 2. three samples of both metrics warm the windows up; the third breaches both
+    let both_breach = [("load.1m", &[][..], 12.0), ("mem.used_pct", &[][..], 95.0)];
+    for seq in 1..=3u64 {
+        pipeline.send(web, None, "session-1", seq, &both_breach);
+    }
+    let count = |sql: &'static str| {
+        let built = &built;
+        async move { scalar(built, sql).await }
+    };
+    wait_for("the group incident and its notifications", || async {
+        count("SELECT count(*)::text FROM incidents WHERE server_id = '{server_id}'").await == "1"
+            && !pipeline
+                .nats
+                .published_on("vezha.notification.request")
+                .is_empty()
+    })
+    .await;
+    // copying the samples is the LAST thing the group path does: give it a bounded time (10 s)
+    // and let the route below say what it answers (the base never copies any)
+    for _ in 0..100 {
+        if count(
+            "SELECT count(*)::text FROM incident_metric_snapshots WHERE server_id = '{server_id}'",
+        )
+        .await
+            == "6"
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // 3. what the API shows
+    let list = call(&built, Some(Who::Owner), "GET", INCIDENTS, None).await;
+    let items = list.json()["items"].as_array().unwrap().clone();
+    let mine: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|i| {
+            i["metadataJson"]
+                .as_str()
+                .is_some_and(|m| m.contains(&group_id))
+        })
+        .collect();
+    assert_eq!(mine.len(), 1, "{items:?}");
+    let incident = mine[0];
+    let incident_id = incident["id"].as_str().unwrap().to_string();
+    assert_eq!(incident["severity"], "Critical");
+    assert_eq!(incident["serverName"], "web-01");
+    let incident_path = format!("/api/clusters/{{cluster_id}}/incidents/{incident_id}");
+
+    // 3b. VEZHA-111 (D): its metrics route answers the samples of both metrics. Before, it answered
+    //     `[]`: the metadata had no metric key to look up and no sample had been copied.
+    let metrics = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        &format!("{incident_path}/metrics"),
+        None,
+    )
+    .await;
+    let metrics = metrics.json();
+    assert_eq!(
+        metrics.as_array().unwrap().len(),
+        6,
+        "the metrics route of a group incident answered {metrics}"
+    );
+    let mut keys: Vec<&str> = metrics
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["metricKey"].as_str().unwrap())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys, ["load.1m", "mem.used_pct"]);
+
+    // 3c. what it stores: its group, the rules that opened it, their metrics
+    let metadata: serde_json::Value =
+        serde_json::from_str(incident["metadataJson"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["group_id"], group_id);
+    assert_eq!(
+        metadata["rule_ids"].as_array().unwrap().len(),
+        2,
+        "{metadata}"
+    );
+    assert_eq!(
+        metadata["metric_keys"],
+        serde_json::json!(["load.1m", "mem.used_pct"])
+    );
+
+    // 4. what the evaluator published: one `started` in the shape of a rule incident, named
+    let started = pipeline.nats.published_on("vezha.incident.started");
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(started[0].json()["incident_id"], incident_id);
+    assert_eq!(
+        started[0].json()["user_id"],
+        built
+            .fixture
+            .as_ref()
+            .unwrap()
+            .id("owner_user_id")
+            .to_string()
+    );
+    let requests = pipeline.nats.published_on("vezha.notification.request");
+    assert!(!requests.is_empty());
+    assert!(
+        requests.iter().all(|p| p.json()["body"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("Server web-01: all conditions in 'load and memory'"))),
+        "{requests:?}"
+    );
+
+    // 5. both rules keep breaching, and the incident is 301 s old (past the 300 s the old orphan
+    //    grace closed it at, inside the group's 600 s): it stays open and no second one starts
+    run_sql(
+        &built,
+        "UPDATE incidents SET started_at = NOW() - interval '301 seconds' WHERE server_id = '{server_id}'",
+    )
+    .await;
+    for seq in 4..=6u64 {
+        pipeline.send(web, Some(cluster), "session-1", seq, &both_breach);
+    }
+    super::alert_pipeline::wait_until("the window to take the 6th sample", || {
+        pipeline
+            .redis
+            .hash(&format!("win:{cluster}:{web}:load.1m:default"))
+            .is_some_and(|h| h["last_seq"] == "6")
+            && pipeline
+                .redis
+                .hash(&format!("win:{cluster}:{web}:mem.used_pct:default"))
+                .is_some_and(|h| h["last_seq"] == "6")
+    })
+    .await;
+    assert_eq!(
+        count("SELECT count(*)::text FROM incidents WHERE server_id = '{server_id}'").await,
+        "1",
+        "no second incident"
+    );
+    assert_eq!(
+        count("SELECT count(*)::text FROM incidents WHERE server_id = '{server_id}' AND ended_at IS NULL")
+            .await,
+        "1",
+        "still open while both rules breach, 301 s old"
+    );
+
+    // 6. the load returns to normal under a new session, the incident is past its 600 s: closed
+    run_sql(
+        &built,
+        "UPDATE incidents SET started_at = NOW() - interval '620 seconds' WHERE server_id = '{server_id}'",
+    )
+    .await;
+    let load_clear = [("load.1m", &[][..], 1.0), ("mem.used_pct", &[][..], 95.0)];
+    for seq in 1..=3u64 {
+        pipeline.send(web, Some(cluster), "session-2", seq, &load_clear);
+    }
+    wait_for("the group incident to be resolved", || async {
+        count("SELECT count(*)::text FROM incidents WHERE server_id = '{server_id}' AND ended_at IS NOT NULL")
+            .await
+            == "1"
+    })
+    .await;
+    // the row is closed BEFORE the event is published: wait for the event
+    super::alert_pipeline::wait_until("the resolved event", || {
+        !pipeline
+            .nats
+            .published_on("vezha.incident.resolved")
+            .is_empty()
+    })
+    .await;
+    let resolved = pipeline.nats.published_on("vezha.incident.resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].json()["incident_id"], incident_id);
     drop(pipeline);
 }
 

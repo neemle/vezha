@@ -110,10 +110,10 @@ async fn a_statement_error_the_bare_text_and_a_pool_refusal_are_not_a_closed_con
     );
 
     // the text of `db_status` without the marker used to be the whole test
-    assert!(!is_transient_closed(&Status::internal(FIXED)));
+    assert!(!is_transient_closed(&fixed(Code::Internal, FIXED)));
 
     // the marker only counts on the code `db_status` uses
-    let mut wrong_code = Status::not_found("[0x000C000A] Cluster not found");
+    let mut wrong_code = fixed(Code::NotFound, "[0x000C000A] Cluster not found");
     wrong_code.set_source(Arc::new(LostConnection));
     assert!(!is_transient_closed(&wrong_code));
 
@@ -265,8 +265,8 @@ async fn a_step_is_run_again_once_after_a_closed_connection_and_never_otherwise(
     let (fake, pool, closed) = closed_connection().await;
     let closed = db_status(closed);
     let statement = db_status(statement_error().await);
-    let pool_refusal = Status::internal("[0x000C0001] database unavailable");
-    let not_found = Status::not_found("[0x000C0002] Invalid or expired OTP");
+    let pool_refusal = fixed(Code::Internal, "[0x000C0001] database unavailable");
+    let not_found = fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP");
 
     // outcomes[n] is the answer of the n-th run of the step
     async fn run(pool: &PgPool, outcomes: &[Result<u32, Status>]) -> (Result<u32, Status>, usize) {
@@ -548,7 +548,7 @@ async fn a_closed_connection_whose_reconnect_fails_ends_with_the_refusal_of_the_
         let at = calls.fetch_add(1, Ordering::SeqCst);
         let outcome = match at {
             0 => Err(closed.clone()),
-            1 => Err(Status::internal("[0x000C0001] database unavailable")),
+            1 => Err(fixed(Code::Internal, "[0x000C0001] database unavailable")),
             _ => panic!("run {at} of the step was not expected"),
         };
         async move { outcome }

@@ -498,11 +498,15 @@ async fn every_label_set_clear_closes_every_incident_of_the_rule() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn group_incidents_and_incidents_of_a_deleted_rule_are_closed_as_before() {
-    // UNCHANGED, and not part of this ticket: a group incident carries no rule id (VEZHA-111) and
-    // the incident of a deleted rule has no rule (VEZHA-113), so the auto-resolve of both ignores
-    // the verdicts: 300 s after it started each is closed on whatever message arrives, the first
-    // message of a new session included, although the group still breaches.
+async fn a_group_incident_waits_for_a_message_that_evaluates_its_group_and_a_deleted_rules_is_closed_as_before()
+ {
+    // RE-RECORDED by VEZHA-111 (it was `group_incidents_and_incidents_of_a_deleted_rule_are_closed_as_before`:
+    // a group incident carried no rule id, so its auto-resolve ignored the verdicts and closed it
+    // 300 s after it started on whatever message arrived, the first message of a new session
+    // included, although the group still breached). Now the group incident is decided by its
+    // group's condition (`group_condition_is_clear`): the first message of a new session
+    // evaluates nothing, so the group incident stays open. The incident of a deleted rule has no
+    // rule (VEZHA-113) and still ignores the verdicts: it is closed on whatever message arrives.
     let w = world().await;
     let cluster = w.id("cluster_id");
     let group = Uuid::new_v4();
@@ -554,9 +558,11 @@ async fn group_incidents_and_incidents_of_a_deleted_rule_are_closed_as_before() 
     agent.send(&both).await;
     assert_eq!(
         closed(&w).await,
-        2,
-        "the group incident and the deleted rule's, as before"
+        1,
+        "only the deleted rule's, as before; the group incident (400 s old, past its 300 s group window) stays open on a \
+         message that evaluated nothing"
     );
+    assert_eq!(open(&w).await, 1, "the group incident");
 }
 
 // ---------------------------------------------------------------------------
