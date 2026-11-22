@@ -3061,7 +3061,8 @@ async fn qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_fre
             Some(MAIL_FAILURE_ANSWER),
             "{mode:?}"
         );
-        let everything = format!("{}\n{}", all_headers_lowercase(&failed), failed.text()).to_lowercase();
+        let everything =
+            format!("{}\n{}", all_headers_lowercase(&failed), failed.text()).to_lowercase();
         for word in relay_words.iter().copied().chain([
             "127.0.0.1",
             "localhost",
@@ -3076,7 +3077,13 @@ async fn qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_fre
             );
         }
         assert!(
-            built.app.state.otp_sends_in_flight.lock().unwrap().is_empty(),
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .is_empty(),
             "{mode:?}: the slot of a failed send is still taken"
         );
         assert_eq!(
@@ -3137,7 +3144,11 @@ async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() 
     );
     assert_eq!(mails(&built), 1);
     // two wrong guesses, then two minutes pass and the relay refuses the next mail
-    let wrong = if earlier == "000001" { "000002" } else { "000001" };
+    let wrong = if earlier == "000001" {
+        "000002"
+    } else {
+        "000001"
+    };
     for _ in 0..2 {
         let answer = verify_with(&built, Who::Owner, OWNER_VERIFY, wrong).await;
         assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
@@ -3145,7 +3156,12 @@ async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() 
     skip_resend_guard(&built, channel).await;
     mail.set_mode(MailMode::RefuseMessage);
     let failed = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
-    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", failed.text());
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.text()
+    );
     assert_eq!(
         scalar(
             &built,
@@ -3214,13 +3230,22 @@ async fn qa_the_slot_is_held_until_the_code_is_stored() {
     let probe = async {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while mail.messages().is_empty() {
-            assert!(std::time::Instant::now() < deadline, "the mail never arrived");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the mail never arrived"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         // the mail is accepted; the INSERT is sleeping: take the in-memory store before it ends
         let held = built.app.state.store.write().await;
         assert!(
-            built.app.state.otp_sends_in_flight.lock().unwrap().contains(&channel),
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .contains(&channel),
             "the slot was given back before the store"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -3233,18 +3258,35 @@ async fn qa_the_slot_is_held_until_the_code_is_stored() {
             if rows == "1" {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "the row never arrived");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the row never arrived"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(
-            built.app.state.otp_sends_in_flight.lock().unwrap().contains(&channel),
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .contains(&channel),
             "the slot was given back after the row but before the in-memory copy"
         );
         drop(held);
     };
     let (sent, ()) = tokio::join!(send, probe);
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
-    assert!(built.app.state.otp_sends_in_flight.lock().unwrap().is_empty());
+    assert!(
+        built
+            .app
+            .state
+            .otp_sends_in_flight
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         stored_codes_of_the_owner_channel(&built).await,
         ("1".to_string(), true)
