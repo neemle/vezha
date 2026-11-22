@@ -285,8 +285,56 @@ pub(crate) struct AdminCall {
     pub(crate) body: String,
 }
 
+/// (VEZHA-97) Which Keycloak admin call a hold parks: the token call that comes first, or the
+/// user call (`PUT` / `DELETE` of the user) that comes second.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AdminHoldPoint {
+    Token,
+    User,
+}
+
+struct AdminHoldInner {
+    point: AdminHoldPoint,
+    /// One permit per call that arrived and is parked.
+    reached: tokio::sync::Semaphore,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+/// (VEZHA-97) A hold on the stub's Keycloak admin API, from [`OidcStub::hold_admin_call`]: the
+/// call of its point is recorded and then parked, with no answer, until [`AdminHold::release`]
+/// (or the drop of the hold, so a test that fails cannot leave the handler parked). A released
+/// hold lets every later call through. Deterministic: the test waits for the call to ARRIVE
+/// ([`AdminHold::reached`]) and releases it by hand; no timing decides anything.
+pub(crate) struct AdminHold(Arc<AdminHoldInner>);
+
+impl AdminHold {
+    /// Waits until a call of the held point is parked in the stub. Panics after 10 s (the
+    /// handler never got there).
+    pub(crate) async fn reached(&self) {
+        let permit =
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.0.reached.acquire())
+                .await
+                .expect("no Keycloak admin call reached the held point of the stub within 10 s")
+                .expect("the hold's semaphore is never closed");
+        permit.forget();
+    }
+
+    /// Lets the parked call (and every later one) answer.
+    pub(crate) fn release(&self) {
+        self.0.release.send_replace(true);
+    }
+}
+
+impl Drop for AdminHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct StubState {
     issuer: String,
+    /// (VEZHA-97) See [`AdminHold`].
+    admin_hold: Mutex<Option<Arc<AdminHoldInner>>>,
     /// (VEZHA-46) See [`AdminMode`].
     admin_mode: Mutex<AdminMode>,
     admin_calls: Mutex<Vec<AdminCall>>,
@@ -372,6 +420,16 @@ async fn close_connections_when_unreachable(
     response
 }
 
+/// (VEZHA-97) Parks the call of `point` while a hold on it is in place and not released.
+async fn park_if_held(state: &StubState, point: AdminHoldPoint) {
+    let hold = state.admin_hold.lock().unwrap().clone();
+    if let Some(hold) = hold.filter(|h| h.point == point) {
+        hold.reached.add_permits(1);
+        let mut released = hold.release.subscribe();
+        let _ = released.wait_for(|released| *released).await;
+    }
+}
+
 /// (VEZHA-46) `POST /realms/master/protocol/openid-connect/token`: the
 /// admin-cli / service-account token the admin client asks for first.
 async fn serve_admin_token(
@@ -389,6 +447,7 @@ async fn serve_admin_token(
             .map(str::to_string),
         body,
     });
+    park_if_held(&state, AdminHoldPoint::Token).await;
     let mode = *state.admin_mode.lock().unwrap();
     match mode {
         AdminMode::TokenStatus(status) => {
@@ -420,6 +479,7 @@ async fn serve_admin_user(
             .map(str::to_string),
         body,
     });
+    park_if_held(&state, AdminHoldPoint::User).await;
     let mode = *state.admin_mode.lock().unwrap();
     match mode {
         AdminMode::UsersStatus(status) => {
@@ -561,6 +621,7 @@ impl OidcStub {
         let state = Arc::new(StubState {
             issuer,
             admin_mode: Mutex::new(AdminMode::Ok),
+            admin_hold: Mutex::new(None),
             admin_calls: Mutex::new(Vec::new()),
             addr,
             dropping: std::sync::atomic::AtomicBool::new(false),
@@ -684,6 +745,19 @@ impl OidcStub {
     /// (VEZHA-46) How the Keycloak admin API behaves from now on.
     pub(crate) fn set_admin_mode(&self, mode: AdminMode) {
         *self.state.admin_mode.lock().unwrap() = mode;
+    }
+
+    /// (VEZHA-97) Parks the next Keycloak admin call of `point` (recorded, not answered) until
+    /// the returned hold is released or dropped. See [`AdminHold`].
+    pub(crate) fn hold_admin_call(&self, point: AdminHoldPoint) -> AdminHold {
+        let (release, _) = tokio::sync::watch::channel(false);
+        let inner = Arc::new(AdminHoldInner {
+            point,
+            reached: tokio::sync::Semaphore::new(0),
+            release,
+        });
+        *self.state.admin_hold.lock().unwrap() = Some(inner.clone());
+        AdminHold(inner)
     }
 
     /// (VEZHA-46) Every admin API request received so far, in order.

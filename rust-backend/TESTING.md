@@ -747,6 +747,44 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- The pool connection of the customer block / unblock / delete handlers (VEZHA-97). What
+  `_pool_guard` was: not a semaphore permit and not a checkout. `PgPool` owns ONE shared
+  connection (`Arc<tokio_postgres::Client>` behind an `RwLock`; there is no connection count and
+  no queue), and `pool.get()` returns a `PgConn`, a clone of that `Arc` that "holds no lock of
+  the pool, only a share of the connection" (its own doc). The handlers bound it to `_pool_guard`
+  and let it live to the end of the function, across the admin-token call and the user call (10 s
+  client timeout each, so up to 20 s). Nothing else could wait on it: no other handler, no
+  VEZHA-251 caller class and not the VEZHA-214 hold-off / outage contract looks at who holds a
+  `PgConn`; any number of requests use the one connection at the same time (the driver pipelines
+  them), and the handlers ran no transaction. So the held guard blocked no other request. Its one
+  effect was a leak of lifetime: a connection the pool had replaced meanwhile (reconnect after an
+  outage, the stalled-connection condemnation) stayed open, with its backend, for as long as
+  Keycloak took to answer. It also did not serialise the handler against itself (two blocks of
+  one customer ran their UPDATEs side by side, ordered by the row lock the UPDATE takes, as
+  VEZHA-89's tests pin), so no explicit serialisation was added: the base behaviour never
+  depended on one. Now each handler takes the connection in a block around its one UPDATE and
+  gives it back before the first Keycloak call; nothing after Keycloak needs the database
+  (delete's eviction is the in-memory store), so there is no second acquisition. The order of
+  effects (UPDATE, then the token call, then the user call), the one-statement UPDATEs, the
+  answers and every Keycloak failure mode are unchanged: no VEZHA-46 snapshot changed.
+  The stub (`oidc_stub.rs`) gained `hold_admin_call(AdminHoldPoint::Token | User)`: the call is
+  recorded and then parked, unanswered, until the returned `AdminHold` is released (or dropped,
+  so a failing test cannot leave a handler parked); the test waits for the call to ARRIVE, no
+  sleep decides anything. The database-tier tests of `http_characterization_admin_tests.rs`
+  (`a_block_parked_in_keycloak_...`, `an_unblock_parked_in_keycloak_...`,
+  `a_delete_parked_in_keycloak_...`, each for the token call and the user call) park the call
+  and prove, while it is parked: the row is already written and the Keycloak calls so far are
+  the handler's; the customer list (another request that needs the database) is served within
+  3 s; and the connection the pool replaces on `force_reconnect` is released at once (a weak
+  reference to it dies; a handler that kept its `PgConn` keeps it alive, which is the
+  observable of "pinned"). After the release the answer, the row and the call sequence are those
+  of an unparked call. The plain test
+  `the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call` reads the
+  three handlers' source: one `pool.get()`, in a scope that has closed before the first Keycloak
+  call, and no `_pool_guard` binding. Caveat that is not proven here: whether a slow Keycloak
+  ever delayed another request in production (it could not, by the reading above); the change
+  removes the pinned connection, nothing more. VEZHA-88 (the only guard on block / delete
+  is "not yourself") is a separate ticket and is untouched.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
