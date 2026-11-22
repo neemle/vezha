@@ -976,7 +976,7 @@ fn tunnel_cases() -> Vec<Case> {
             .bearer_of(Who::Owner)
             .shared_db()
             .websocket(0),
-        case("terminal_invalid_cluster_id_is_a_400_after_authorisation", "GET", "/api/clusters/not-a-uuid/servers/{server_id}/terminal")
+        case("terminal_invalid_cluster_id_is_refused_like_an_unknown_server", "GET", "/api/clusters/not-a-uuid/servers/{server_id}/terminal")
             .bearer_of(Who::Owner)
             .shared_db()
             .websocket(0),
@@ -3525,6 +3525,90 @@ async fn read_routes_keep_their_answers_on_the_right_path_and_refuse_every_other
             &through_b,
             &unknown,
         );
+    }
+}
+
+/// VEZHA-145 QA: the path cluster is compared as a UUID, not as text (an upper-case spelling of
+/// the owner is the owner), and the spellings that are no UUID of the owner, or the id of the
+/// server itself where a cluster id belongs, are answered like an unknown server.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_path_cluster_is_compared_as_a_uuid_and_other_spellings_are_refused() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    make_the_outsider_an_admin_of_cluster_b(&built).await;
+    let cluster = built
+        .fixture
+        .as_ref()
+        .expect("a fixture")
+        .id("cluster_id")
+        .to_string();
+    for suffix in ["", "/services", "/docker/containers"] {
+        // no existence oracle: a member of B only, asking through B's own path, gets the same
+        // answer for web-01 (a server of A) as for a server id nobody has
+        let through_b = |server: &str| {
+            format!("/api/clusters/{{other_cluster_id}}/servers/{server}{suffix}")
+        };
+        let of_a = call(
+            &built,
+            Some(Who::Outsider),
+            "GET",
+            &through_b("{server_id}"),
+            None,
+        )
+        .await;
+        let nobody = call(
+            &built,
+            Some(Who::Outsider),
+            "GET",
+            &through_b(UNKNOWN_SERVER_ID),
+            None,
+        )
+        .await;
+        assert_answers_like_an_unknown_server(
+            &format!("a member of B only, B's path, web-01{suffix}"),
+            &of_a,
+            &nobody,
+        );
+        let route = format!("/api/clusters/{{cluster_id}}/servers/{{server_id}}{suffix}");
+        let right = call(&built, Some(Who::Viewer), "GET", &route, None).await;
+        assert_eq!(right.status, StatusCode::OK, "{route}: {}", right.text());
+        let upper = call(
+            &built,
+            Some(Who::Viewer),
+            "GET",
+            &route.replace("{cluster_id}", &cluster.to_uppercase()),
+            None,
+        )
+        .await;
+        assert_eq!(upper.status, StatusCode::OK, "{route} upper-case");
+        assert_eq!(upper.body, right.body, "{route} upper-case: body");
+        let unknown = call(
+            &built,
+            Some(Who::Viewer),
+            "GET",
+            &route.replace("{server_id}", UNKNOWN_SERVER_ID),
+            None,
+        )
+        .await;
+        for spelled in [
+            format!("{cluster}%20"),
+            format!("%20{cluster}"),
+            "{server_id}".to_string(),
+        ] {
+            let got = call(
+                &built,
+                Some(Who::Viewer),
+                "GET",
+                &route.replace("{cluster_id}", &spelled),
+                None,
+            )
+            .await;
+            assert_answers_like_an_unknown_server(
+                &format!("{route} through {spelled}"),
+                &got,
+                &unknown,
+            );
+        }
     }
 }
 

@@ -2122,10 +2122,10 @@ for a server of A) and `delete_server_through_another_clusters_path_is_refused_l
 `live_telemetry_through_another_clusters_path_is_refused_like_an_unknown_server`,
 `historical_stream_through_another_clusters_path_is_refused_like_an_unknown_server` and
 `services_through_another_clusters_path_are_refused_like_an_unknown_server` (were `..._ignore[s]_the_cluster_of_the_path`:
-200 -> 404 0x00030024), and suite 5 `terminal_invalid_cluster_id_is_a_400_after_authorisation` (a
+200 -> 404 0x00030024), and suite 5 `terminal_invalid_cluster_id_is_refused_like_an_unknown_server` (a
 malformed cluster id in the terminal path: 400 0x00FF0006 -> 404 0x00030024, the answer of an unknown
-server; the case NAME still says "400": the label is stale and the rename, a source change plus a
-snapshot move, was left to the next change to this file). Fixtures that reached a server of cluster B through the path of A to test
+server; the case was named `terminal_invalid_cluster_id_is_a_400_after_authorisation` and was
+renamed in QA together with its snapshot file). Fixtures that reached a server of cluster B through the path of A to test
 something else now use B's own path (`get_server_of_a_cluster_the_caller_cannot_access_is_denied`,
 `integrity_watch_list_of_a_server_of_another_cluster_is_denied`, `HISTORY_OF_B01`, the four "a server
 of another cluster" steps of the integrity and forensic role tests): the answers are unchanged.
