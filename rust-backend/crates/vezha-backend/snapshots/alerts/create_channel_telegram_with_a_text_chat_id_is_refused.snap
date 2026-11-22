@@ -1,17 +1,12 @@
 POST /api/notifications/channels
 > auth: bearer token of a cluster owner
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
-> body: {"configJson":"{\"email\":","type":"Email"}
+> body: {"configJson":"{\"chat_id\":\"12345\"}","type":"Telegram"}
 
-200 OK
+400 Bad Request
 content-type: application/json
 
 {
-  "configJson": "{\"email\":",
-  "createdAt": "<ts>",
-  "displayName": null,
-  "id": "<uuid-1>",
-  "type": "Email",
-  "userId": "<owner>",
-  "verified": false
+  "code": "0x00060023",
+  "error": "invalid Telegram channel config: an object with a non-zero integer `chat_id`"
 }
