@@ -504,7 +504,8 @@
           "licenseLevel": {"type": "string", "enum": ["360", "720", "Total"]},
           "createdAt": {"type": "string", "format": "date-time"},
           "platformPaused": {"type": "boolean"},
-          "ipMismatchPolicy": {"type": "string", "enum": ["Allow", "Warn", "Block"]}
+          "ipMismatchPolicy": {"type": "string", "enum": ["Allow", "Warn", "Block"]},
+          "blockedAt": {"type": "string", "format": "date-time", "nullable": true, "description": "When a platform admin blocked the account (the first block); null when not blocked. GET /api/platform-admin/users rows carry it too. A deleted account is not listed there."}
         }
       },
       "AdminClusterDetailResponse": {
@@ -529,9 +530,9 @@
           "name": {"type": "string"},
           "hostname": {"type": "string", "nullable": true},
           "os": {"type": "string", "nullable": true},
-          "lastSeenAt": {"type": "string", "format": "date-time", "nullable": true},
-          "activeLicenseLevel": {"type": "string", "nullable": true},
-          "activeLicenseId": {"type": "string", "format": "uuid", "nullable": true}
+          "lastSeenAt": {"type": "string", "format": "date-time", "nullable": true, "description": "When the server's agent was last heard; null when never heard."},
+          "activeLicenseLevel": {"type": "string", "nullable": true, "description": "The level of the licence the server holds today, as stored (360 or Level360): the one GET /api/platform-admin/servers shows; null when none is in force (paused, expired, not yet started, cancelled, deleted, deactivated or not yet activated)."},
+          "activeLicenseId": {"type": "string", "format": "uuid", "nullable": true, "description": "The id of that licence; null when none is in force."}
         }
       },
       "AdminDashboardSnapshotResponse": {
