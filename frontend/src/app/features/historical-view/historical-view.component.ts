@@ -8,6 +8,7 @@ import {
   ElementRef,
   viewChildren,
   effect,
+  computed,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
@@ -38,9 +39,31 @@ import {
 import {
   HistoricalHostMetricDto,
   HistoricalMetricsResponse,
+  MetricsRangeResponse,
 } from '../../core/models/historical-metrics.model';
 
 Chart.register(...registerables, Filler);
+
+const HOUR_MS = 3_600_000;
+
+/** `selectedTimeRange` value of the custom from/to range (the presets are hour counts). */
+export const CUSTOM_RANGE = 0;
+
+/** `YYYY-MM-DD` of an instant in the viewer's time zone: the value format of a date input. */
+function toDateInput(ms: number): string {
+  const d = new Date(ms);
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${month}-${day}`;
+}
+
+/** The local day of a `YYYY-MM-DD` value: its first millisecond, or its last one. */
+function dayBound(value: string, end: boolean): number {
+  const [y, m, d] = value.split('-').map(Number);
+  return end
+    ? new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
+    : new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+}
 
 interface BucketValues {
   avg: number;
@@ -101,8 +124,49 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   readonly activeGroups = signal<ChartGroupDef[]>([]);
   readonly loadProgress = signal(0);
 
+  /**
+   * The span the server has history for (VEZHA-20), from `GET .../metrics-range`. `null` until the
+   * answer arrives, and after a failed call: the presets then stay as they were (all enabled, no
+   * custom range) and the history loads whole, as before.
+   */
+  readonly metricsRange = signal<MetricsRangeResponse | null>(null);
+  /** `[earliest, latest]` in epoch milliseconds, or `null` when the server has no history. */
+  readonly span = computed<{ from: number; to: number } | null>(() => {
+    const range = this.metricsRange();
+    if (!range?.earliest || !range.latest) return null;
+    const from = new Date(range.earliest).getTime();
+    const to = new Date(range.latest).getTime();
+    return Number.isNaN(from) || Number.isNaN(to) ? null : { from, to };
+  });
+  /** The range call answered and the server has no history at all (both bounds null). */
+  readonly noRange = computed(
+    () => this.metricsRange() !== null && this.span() === null,
+  );
+  /** Bounds of the custom date inputs; empty when there is no span to constrain them to. */
+  readonly customMin = computed(() => {
+    const span = this.span();
+    return span ? toDateInput(span.from) : '';
+  });
+  readonly customMax = computed(() => {
+    const span = this.span();
+    return span ? toDateInput(span.to) : '';
+  });
+  readonly customFrom = signal('');
+  readonly customTo = signal('');
+  /** The custom range is chosen but unusable: a day missing or `from` after `to`. */
+  readonly customInvalid = computed(
+    () =>
+      this.selectedTimeRange() === CUSTOM_RANGE &&
+      (!this.customFrom() ||
+        !this.customTo() ||
+        this.customFrom() > this.customTo()),
+  );
+
   selectedInterval = 1;
-  selectedTimeRange = 1;
+  /** Hours of the preset, or `CUSTOM_RANGE`. */
+  readonly selectedTimeRange = signal(1);
+
+  readonly customRange = CUSTOM_RANGE;
 
   readonly intervalOptions: IntervalOption[] = [
     { labelKey: 'historical.1min', value: 1 },
@@ -140,6 +204,82 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.loadServer();
+    this.loadRange();
+  }
+
+  /** A preset longer than the history the server has cannot be chosen. */
+  presetDisabled(hours: number): boolean {
+    const span = this.span();
+    return span !== null && hours * HOUR_MS > span.to - span.from;
+  }
+
+  onCustomFrom(event: Event): void {
+    this.customFrom.set(this.clampedInput(event));
+  }
+
+  onCustomTo(event: Event): void {
+    this.customTo.set(this.clampedInput(event));
+  }
+
+  /**
+   * The day typed into the input, pulled into the history. The input is written back: when the
+   * clamped day equals what the signal already holds nothing re-renders, and the input would keep
+   * showing the day that was refused.
+   */
+  private clampedInput(event: Event): string {
+    const el = event.target as HTMLInputElement;
+    const day = this.clampDay(el.value);
+    el.value = day;
+    return day;
+  }
+
+  /** A day outside `[earliest, latest]` is pulled back to the nearer bound; an empty one stays empty. */
+  private clampDay(value: string): string {
+    if (!value) return '';
+    const min = this.customMin();
+    const max = this.customMax();
+    if (min && value < min) return min;
+    if (max && value > max) return max;
+    return value;
+  }
+
+  private loadRange(): void {
+    this.serverService
+      .getMetricsRange(this.clusterId(), this.serverId())
+      .subscribe({
+        next: (range) => {
+          this.metricsRange.set(range);
+          if (this.span() === null) return;
+          this.customFrom.set(this.customMin());
+          this.customTo.set(this.customMax());
+          // No preset fits a history shorter than the shortest one: start on the whole history.
+          if (
+            this.timeRangeOptions.every((opt) => this.presetDisabled(opt.hours))
+          ) {
+            this.selectedTimeRange.set(CUSTOM_RANGE);
+          }
+        },
+        // The picker is an aid, not a gate: without the range the view works as it did.
+        error: () => this.metricsRange.set(null),
+      });
+  }
+
+  /**
+   * The `[from, to]` the load asks for, in epoch milliseconds: the preset counted back from the
+   * newest data, or the custom days (whole local days, cut to the history). `null` when the
+   * range is unknown: the whole history is then loaded.
+   */
+  private requestedRange(): { from: number; to: number } | null {
+    const span = this.span();
+    if (!span) return null;
+    const hours = this.selectedTimeRange();
+    if (hours !== CUSTOM_RANGE) {
+      return { from: span.to - hours * HOUR_MS, to: span.to };
+    }
+    return {
+      from: Math.max(dayBound(this.customFrom(), false), span.from),
+      to: Math.min(dayBound(this.customTo(), true), span.to),
+    };
   }
 
   ngOnDestroy(): void {
@@ -148,6 +288,8 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   }
 
   loadData(): void {
+    // a server with no history has nothing to load; a custom range that is not a range is refused
+    if (this.noRange() || this.customInvalid()) return;
     this.closeEventSource();
     this.fetching.set(true);
     this.noData.set(false);
@@ -168,6 +310,11 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
       intervalMinutes: this.selectedInterval.toString(),
       token,
     });
+    const range = this.requestedRange();
+    if (range) {
+      params.set('from', new Date(range.from).toISOString());
+      params.set('to', new Date(range.to).toISOString());
+    }
     const url = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/historical-metrics-stream?${params.toString()}`;
 
     this.eventSource = new EventSource(url);
@@ -192,7 +339,16 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
         }
 
         if (data.metrics && data.metrics.length > 0) {
-          this.accumulatedMetrics.push(...data.metrics);
+          // The stream route does not read `from` / `to` yet (it streams the whole history), so
+          // the chosen range is also applied here: only the buckets inside it are drawn.
+          this.accumulatedMetrics.push(
+            ...(range
+              ? data.metrics.filter((m) => {
+                  const at = new Date(m.bucket).getTime();
+                  return at >= range.from && at <= range.to;
+                })
+              : data.metrics),
+          );
         }
 
         const progress =

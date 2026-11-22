@@ -427,7 +427,11 @@
     "range6h": "Last 6 hours",
     "range24h": "Last 24 hours",
     "range7d": "Last 7 days",
-    "range30d": "Last 30 days"
+    "range30d": "Last 30 days",
+    "rangeCustom": "Custom range",
+    "rangeFrom": "From",
+    "rangeTo": "To",
+    "noRangeHint": "This server has not reported any metrics yet, so there is no history to show."
   },
   "vnc": {
     "title": "Remote Desktop:",
