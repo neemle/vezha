@@ -581,9 +581,17 @@ async fn a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_l
         assert_eq!(row.get::<_, String>("severity"), expected, "{points:?}");
         let metadata: serde_json::Value =
             serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
+        // RE-RECORDED by VEZHA-111 (was `{ "group_id": .. }` alone): the group, the rules that
+        // opened the incident (sorted) and their metrics (sorted)
+        let mut rule_ids = [rules[0].id.to_string(), rules[1].id.to_string()];
+        rule_ids.sort();
         assert_eq!(
             metadata,
-            serde_json::json!({ "group_id": group.to_string() })
+            serde_json::json!({
+                "group_id": group.to_string(),
+                "rule_ids": rule_ids,
+                "metric_keys": ["cpu.total", "disk.used_pct"],
+            })
         );
         let event: String = w
             .biz
@@ -592,7 +600,11 @@ async fn a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_l
             .unwrap()
             .get(0);
         assert_eq!(event, row.get::<_, String>("title"));
-        assert!(w.published("vezha.incident.started").await.is_empty());
+        // RE-RECORDED by VEZHA-111 (was: nothing is published for a group incident): one
+        // `incident.started`, at the level of the incident
+        let started = w.published("vezha.incident.started").await;
+        assert_eq!(started.len(), 1, "{points:?}");
+        assert_eq!(started[0].json()["severity"], expected, "{points:?}");
         let notifications = w.published("vezha.notification.request").await;
         assert!(!notifications.is_empty());
         assert!(
