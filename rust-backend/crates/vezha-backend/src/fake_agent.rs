@@ -1546,6 +1546,43 @@ mod tests {
         let _ = start_on_port_from("the test", || foreign_addr, bind_then_serve).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn servers_started_at_once_each_hold_their_own_port() {
+        // VEZHA-183 QA: the start is what every parallel gRPC test goes through (8 test threads,
+        // each with its own ingress). Twenty-four starts at the same moment pick their ports by
+        // bind-and-release; two picks of one port, or a pick taken by a neighbour's server, must
+        // end in distinct ports, each held by the server that was started on it.
+        let mut starts = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            starts.spawn(async { start_on_free_port("the test", bind_then_serve).await });
+        }
+        let mut servers = Vec::new();
+        while let Some(started) = starts.join_next().await {
+            servers.push(started.expect("a start"));
+        }
+        let mut ports: Vec<u16> = servers.iter().map(|(addr, _, _)| addr.port()).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(
+            ports.len(),
+            24,
+            "two servers were given one port: {ports:?}"
+        );
+        for (addr, _, task) in &servers {
+            assert!(!task.is_finished(), "{addr}: the server is not running");
+            assert!(
+                tokio::net::TcpStream::connect(addr).await.is_ok(),
+                "{addr} does not answer"
+            );
+        }
+        for (_, stop, task) in servers {
+            drop(stop);
+            within("the server to stop", STEP, task)
+                .await
+                .expect("the server task");
+        }
+    }
+
     async fn app_with_server() -> (TestApp, Uuid) {
         let db = TestDb::create().await.expect("create the test database");
         let client = crate::connect_postgres(db.url(), "fake-agent-test")

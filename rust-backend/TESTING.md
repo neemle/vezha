@@ -5514,6 +5514,13 @@ unchanged).
   the returned one is the second), `a_free_port_is_returned_with_a_server_that_listens_on_it`,
   `eight_foreign_ports_in_a_row_fail_the_start_with_a_message`. The "uncovered" note in
   `http_characterization_streaming_tests.rs` was updated.
+  QA (VEZHA-183): the tonic claim was read in the vendored `tonic-0.12.3` (`Server::serve_with_shutdown`
+  builds `TcpIncoming::new(addr)`, a synchronous `std::net::TcpListener::bind` + listen, and only then
+  awaits the server loop whose `select!` first polls the stop future), for both `run_ingress_server` and
+  `run_enrollment_server`, so the first poll implies a held port and a failed bind never polls. Added
+  `servers_started_at_once_each_hold_their_own_port` (24 concurrent starts: distinct ports, each
+  answering); it is a stress guard, not a pin of the race (the kernel rarely hands one released port to
+  two pickers at once), the foreign-listener test above is the pin.
 - **Owner notes (not done, by design).**
   - *Splitting `grpc_ingress_tests.rs` (about 14 000 lines):* not done, it conflicts with every parallel
     gRPC ticket. New tests of this ticket went into a submodule (`policy_refresh_tests.rs`) to add no
