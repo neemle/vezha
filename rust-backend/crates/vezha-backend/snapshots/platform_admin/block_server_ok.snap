@@ -8,4 +8,4 @@ PUT /api/platform-admin/servers/{server_id}/block
 
 database rows, before -> after the call:
   platform-paused servers: 1 -> 2
-  audit_log rows: 3 -> 3
+  audit_log rows: 3 -> 4

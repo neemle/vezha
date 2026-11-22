@@ -25,7 +25,8 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use tokio::net::TcpListener;
+
+use crate::stub_net::{StubTask, bind_loopback, serve_http};
 
 /// How `sendMessage` (and every other method) answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +61,7 @@ impl TelegramCall {
 }
 
 struct Inner {
-    dropping: AtomicBool,
+    dropping: Arc<AtomicBool>,
     mode: Mutex<TelegramMode>,
     calls: Mutex<Vec<TelegramCall>>,
     updates: Mutex<Vec<serde_json::Value>>,
@@ -90,13 +91,13 @@ impl Drop for InFlightGuard {
 pub(crate) struct TelegramStub {
     inner: Arc<Inner>,
     pub(crate) token: String,
-    task: tokio::task::JoinHandle<()>,
+    // Dropped after the registry entry is removed: aborts the server task.
+    _task: StubTask,
 }
 
 impl Drop for TelegramStub {
     fn drop(&mut self) {
         registry().lock().unwrap().remove(&self.token);
-        self.task.abort();
     }
 }
 
@@ -181,42 +182,14 @@ async fn handle(
     }
 }
 
-/// A plain listener that closes every connection at once while the stub is in
-/// [`TelegramMode::Drop`] (the pattern of `oidc_stub`).
-struct StubListener {
-    inner: TcpListener,
-    state: Arc<Inner>,
-}
-
-impl axum::serve::Listener for StubListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = std::net::SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
-            if self.state.dropping.load(Ordering::SeqCst) {
-                drop(io);
-                continue;
-            }
-            return (io, addr);
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
-    }
-}
-
 impl TelegramStub {
-    /// Starts the stub and registers it under a fresh bot token.
+    /// Starts the stub and registers it under a fresh bot token. In
+    /// [`TelegramMode::Drop`] the listener closes every new connection at once.
     pub(crate) async fn start() -> TelegramStub {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the Telegram stub on a loopback port");
-        let port = listener.local_addr().unwrap().port();
+        let (listener, addr) = bind_loopback("Telegram").await;
+        let port = addr.port();
         let inner = Arc::new(Inner {
-            dropping: AtomicBool::new(false),
+            dropping: Arc::new(AtomicBool::new(false)),
             mode: Mutex::new(TelegramMode::Ok),
             calls: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
@@ -224,13 +197,7 @@ impl TelegramStub {
             peak_in_flight: AtomicUsize::new(0),
         });
         let router = Router::new().fallback(handle).with_state(inner.clone());
-        let listener = StubListener {
-            inner: listener,
-            state: inner.clone(),
-        };
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
+        let task = serve_http(listener, inner.dropping.clone(), router);
         // 123456:ABC-style, but unique per stub and obviously fake.
         let token = format!(
             "{}:TEST-{}",
@@ -241,7 +208,11 @@ impl TelegramStub {
             .lock()
             .unwrap()
             .insert(token.clone(), format!("http://127.0.0.1:{port}"));
-        TelegramStub { inner, token, task }
+        TelegramStub {
+            inner,
+            token,
+            _task: task,
+        }
     }
 
     pub(crate) fn set_mode(&self, mode: TelegramMode) {

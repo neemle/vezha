@@ -87,6 +87,7 @@ use super::pg_test_harness::TestDb;
 mod vezha106;
 mod vezha106_qa;
 mod vezha121;
+mod vezha136;
 
 const SUITE_NAME: &str = "alerts";
 
@@ -98,7 +99,7 @@ const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
         "assertions known to be too loose (TL review of VEZHA-47, mutations survived): POST notifications/telegram/link response `expiresAt` (normalised to <ts>; only the database expiry is read), the audit row's resource_type / resource_id / ip written by acknowledge (only the action is counted), the integrity watch path check for a two-character Windows-style root such as `C:`",
-        "found by an independent mutation spot check; a follow-up should assert the response expiry is within 14m50s..15m of now, read the audit row back, and add a two-character path case",
+        "FIXED by VEZHA-136 (found by an independent mutation spot check): the three assertions are `http_characterization_alerts_tests::vezha136` (the link response `expiresAt` within [now + 14m50s, now + 15m]; the acknowledge audit row read back: actor, cluster, resource_type, resource_id, ip; the two-character drive path `C:` refused 0x000D0043 by create and update), each shown to fail under a planted mutation",
     ),
     (
         "forensic_* / integrity_*: an agent connected to THIS node through the hub (the gRPC stream)",

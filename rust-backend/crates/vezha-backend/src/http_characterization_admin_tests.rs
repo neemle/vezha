@@ -89,8 +89,9 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, build_memory_app,
-    call, case, code_of, matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app,
+    build_database_app_in_zone, build_memory_app, call, case, code_of, matrix,
+    read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
     write_matrix as own_write_matrix,
 };
 use super::cluster_fixture;
@@ -98,6 +99,8 @@ use super::connect_postgres;
 use super::http_harness::{TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::TestDb;
+
+mod vezha82;
 
 const SUITE_NAME: &str = "platform_admin";
 
@@ -176,7 +179,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "block_customer_ok / delete_customer_ok / create_license_ok / issue_license_ok / block_server_ok / update_user_role_promotes_a_user",
-        "none of the platform admin writes leaves an audit row (audit_log rows 3 -> 3 in each of the six that probe it): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers never write it, so blocking or deleting a customer, issuing a licence or changing a role is recorded in no audit table (VEZHA-82); the one exception is clear-metrics, which writes a ServerMetricsClear row under the server's cluster since VEZHA-90",
+        "the platform-level admin writes leave no audit row (audit_log rows 3 -> 3 in block_customer_ok, delete_customer_ok, create_license_ok and update_user_role_promotes_a_user): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers have no cluster to write it under, so blocking or deleting a customer, creating a licence or changing a role is recorded in no audit table (VEZHA-82 slice B, an owner design choice); the server-scoped writes are audited since VEZHA-82 slice A (block, unblock, ip-stick-mode, issue-license and a platform admin's license-assignments write one row each under the server's cluster: audit_log rows 3 -> 4 in issue_license_ok and block_server_ok; proved in full by the vezha82 tests), and clear-metrics writes a ServerMetricsClear row since VEZHA-90",
     ),
     (
         "block_another_platform_admin_is_allowed / delete_another_platform_admin_is_allowed / block_customer_cannot_block_yourself / delete_customer_cannot_delete_yourself",
@@ -3606,6 +3609,58 @@ async fn every_boundary_of_a_licence_duration_is_answered_and_none_panics() {
     );
 }
 
+/// VEZHA-101: a licence created without a start date (the field absent, or `null`) starts TOMORROW
+/// in UTC: the day after the database's today (VEZHA-180), and the database of this test runs in
+/// UTC, so that is the UTC date. The expected day is read from the database clock before and after
+/// the call and either is accepted (a run across UTC midnight cannot flake); the stored row and the
+/// end date agree. No snapshot: the date moves every day, the assertion pins the rule instead.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_without_a_start_date_starts_tomorrow_in_utc() {
+    assert_clean_environment();
+    let built =
+        build_database_app_in_zone(&SUITE, Env::Plain, &TestDirs::create(), Some("UTC")).await;
+    let utc_tomorrow = || {
+        scalar(
+            &built,
+            "SELECT ((now() AT TIME ZONE 'UTC')::date + 1)::text",
+        )
+    };
+    for body in [
+        r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12}"#,
+        r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12,"startDate":null}"#,
+    ] {
+        let before = utc_tomorrow().await;
+        let created = call(&built, Some(Who::Admin), "POST", LICENSES, Some(body)).await;
+        let after = utc_tomorrow().await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{body}: {}",
+            created.text()
+        );
+        let json = created.json();
+        let start = json["startDate"].as_str().expect("the start date");
+        assert!(
+            start == before || start == after,
+            "{body}: the start must be tomorrow in UTC ({before} or {after}), got {start}"
+        );
+        let id = json["id"].as_str().expect("the id");
+        let stored = scalar(
+            &built,
+            &format!("SELECT start_date::text FROM licenses WHERE id = '{id}'"),
+        )
+        .await;
+        assert_eq!(stored, start, "{body}: the stored start date");
+        let end = scalar(
+            &built,
+            &format!("SELECT (DATE '{start}' + interval '12 months')::date::text"),
+        )
+        .await;
+        assert_eq!(json["endDate"], end.as_str(), "{body}: the end date");
+    }
+}
+
 /// VEZHA-79 (QA): the start date is the other input of the end-date arithmetic. Every form of it
 /// (absent, `null`, the far past, the first and last supported dates, text that is not a date)
 /// through the real route, with every level and with durations at the ends of the range: no
@@ -6145,6 +6200,7 @@ async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assig
                 &end,
                 &admin,
                 &Uuid::new_v4(),
+                &None::<String>,
             ],
         )
         .await
@@ -6198,12 +6254,12 @@ async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assig
     );
 }
 
-/// What the issue leaves behind besides the licence and the assignment: no audit row (it never
-/// wrote one), no other server touched, no other licence changed, no other assignment of another
+/// What the issue leaves behind besides the licence and the assignment: ONE audit row (VEZHA-82; it
+/// wrote none before), no other server touched, no other licence changed, no other assignment of another
 /// server changed. Ingestion is activated for the issued server only.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence() {
+async fn the_issue_writes_one_audit_row_and_touches_no_other_server_or_licence() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let audit = "SELECT count(*)::text FROM audit_log";
@@ -6234,7 +6290,11 @@ async fn the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence() 
     .await;
     assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
     let new_id = ok.json()["id"].as_str().unwrap().to_string();
-    assert_eq!(scalar(&built, audit).await, audit_before, "no audit row");
+    assert_eq!(
+        scalar(&built, audit).await.parse::<i64>().unwrap(),
+        audit_before.parse::<i64>().unwrap() + 1,
+        "exactly one audit row (LicenseIssue, VEZHA-82)"
+    );
     assert_eq!(
         scalar(&built, servers).await,
         servers_before,

@@ -69,7 +69,11 @@ describe('HistoricalViewComponent: a stream that ends without its done event', (
       imports: [HistoricalViewComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
-        { provide: ServerService, useValue: { getById: () => of(SERVER) } },
+        {
+          provide: ServerService,
+          // the range never answers: these tests are about the stream, not the range picker
+          useValue: { getById: () => of(SERVER), getMetricsRange: () => NEVER },
+        },
         // No cluster answer: no chart group is active, so no canvas is needed.
         { provide: ClusterService, useValue: { getById: () => NEVER } },
         { provide: AuthService, useValue: { getAccessToken: () => 'token' } },

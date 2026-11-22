@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
+
+use crate::stub_net::{StubTask, accept_loop, bind_loopback};
 
 #[derive(Default)]
 struct Data {
@@ -39,13 +41,8 @@ struct Data {
 pub(crate) struct RedisStub {
     data: Arc<Mutex<Data>>,
     port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for RedisStub {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    // Held for its drop: aborts the accept loop.
+    _task: StubTask,
 }
 
 fn bulk(value: Option<&str>) -> Vec<u8> {
@@ -173,18 +170,18 @@ async fn serve(data: Arc<Mutex<Data>>, stream: TcpStream) {
 
 impl RedisStub {
     pub(crate) async fn start() -> RedisStub {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the Redis stub on a loopback port");
-        let port = listener.local_addr().unwrap().port();
+        let (listener, addr) = bind_loopback("Redis").await;
+        let port = addr.port();
         let data = Arc::new(Mutex::new(Data::default()));
         let accept_data = data.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(accept_data.clone(), stream));
-            }
+        let task = accept_loop(listener, move |stream| {
+            tokio::spawn(serve(accept_data.clone(), stream));
         });
-        RedisStub { data, port, task }
+        RedisStub {
+            data,
+            port,
+            _task: task,
+        }
     }
 
     /// `redis://127.0.0.1:<port>`.
