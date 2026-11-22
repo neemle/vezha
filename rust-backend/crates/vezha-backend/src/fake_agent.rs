@@ -217,19 +217,23 @@ async fn start_on_port_from(
             },
         );
         // Ready when the server has bound the port; a task that has ended without that lost it.
-        let ready = within(&format!("the {what} server to listen"), LOADED_STEP, async {
-            tokio::pin!(bound_rx);
-            loop {
-                tokio::select! {
-                    bound = &mut bound_rx => return bound.is_ok(),
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                        if task.is_finished() {
-                            return false;
+        let ready = within(
+            &format!("the {what} server to listen"),
+            LOADED_STEP,
+            async {
+                tokio::pin!(bound_rx);
+                loop {
+                    tokio::select! {
+                        bound = &mut bound_rx => return bound.is_ok(),
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                            if task.is_finished() {
+                                return false;
+                            }
                         }
                     }
                 }
-            }
-        })
+            },
+        )
         .await;
         if ready {
             return (addr, tx, task);
