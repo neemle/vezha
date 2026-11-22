@@ -334,3 +334,200 @@ async fn without_a_duplicate_every_frame_of_the_owning_stream_works_as_before() 
     assert_eq!(tunnel_rx.try_recv().expect("delivered"), b"x");
     assert_eq!(hub.agent_frame_stats().stale_generation_tunnel_frames, 0);
 }
+
+// --- VEZHA-249 QA -------------------------------------------------------------------------
+//
+// The dev tests use a hub whose flap breaker refuses every eviction. The cases below are the
+// ones an agent that RECONNECTS meets (the default hub, which evicts), and the ones where the
+// owner of the server ends: the new stream of a legitimate agent is never locked out of the
+// sessions it opens, a late frame of the evicted stream never reaches (or ends) a session of the
+// same id that the new stream opened, and nothing of the owner's is left behind when it ends.
+
+#[tokio::test]
+async fn a_reconnected_agents_new_stream_feeds_its_sessions_and_the_evicted_stream_cannot() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old_tx, _old_rx) = mpsc::channel(64);
+    let (new_tx, _new_rx) = mpsc::channel(64);
+    let old = hub.register(server, old_tx).await;
+
+    // a session on the first stream, then the agent reconnects: the hub closes it with the eviction
+    let (first_tx, mut first_rx) = mpsc::channel(16);
+    let _first = hub
+        .register_tunnel_guarded(server, "s".to_string(), first_tx)
+        .await;
+    let new = hub.register(server, new_tx).await;
+    assert!(old.cancel.is_cancelled(), "the default hub evicts");
+    assert_eq!(
+        hub.tunnel_count().await,
+        0,
+        "the old stream's session was closed"
+    );
+    assert!(first_rx.try_recv().is_err());
+
+    // the browser opens the same session id again: it belongs to the NEW stream
+    let (tunnel_tx, mut tunnel_rx) = mpsc::channel(16);
+    let _guard = hub
+        .register_tunnel_guarded(server, "s".to_string(), tunnel_tx)
+        .await;
+    let frame = |generation, data: &'static [u8], action| {
+        let hub = hub.clone();
+        async move {
+            handle_agent_message(
+                &hub,
+                server,
+                generation,
+                frame_of("terminal", "s", data, action),
+                &None,
+                &None,
+            )
+            .await;
+        }
+    };
+
+    // the evicted stream's frames that were already in flight: dropped and counted, and a
+    // report of the end (`Exited`, with and without a payload) does not end the new session
+    frame(old.generation, b"late", DATA).await;
+    frame(old.generation, b"late-bye", EXITED).await;
+    frame(old.generation, b"", EXITED).await;
+    assert!(
+        tunnel_rx.try_recv().is_err(),
+        "nothing of the old stream arrived"
+    );
+    assert!(hub.tunnel_senders.read().await.contains_key("s"));
+    assert_eq!(hub.agent_frame_stats().stale_generation_tunnel_frames, 2);
+
+    // a generation of 0 (never handed out) is as stale as an old one
+    hub.deliver_tunnel_data_from("s", b"zero".to_vec(), server, 0)
+        .await;
+    assert!(tunnel_rx.try_recv().is_err());
+    assert_eq!(hub.agent_frame_stats().stale_generation_tunnel_frames, 3);
+
+    // the new stream is not locked out: bytes arrive, and it can end its own session
+    frame(new.generation, b"hello", DATA).await;
+    assert_eq!(
+        tunnel_rx.try_recv().expect("the new stream's bytes"),
+        b"hello"
+    );
+    frame(new.generation, b"bye", EXITED).await;
+    assert_eq!(tunnel_rx.try_recv().expect("the last words"), b"bye");
+    assert!(!hub.tunnel_senders.read().await.contains_key("s"));
+    assert_eq!(
+        hub.agent_frame_stats().stale_generation_tunnel_frames,
+        3,
+        "the owner's frames moved nothing"
+    );
+}
+
+#[tokio::test]
+async fn when_the_owner_ends_nothing_of_it_is_left_and_a_stream_that_comes_later_is_not_locked_out()
+{
+    let rig = duplicate().await;
+    let (tunnel_tx, mut tunnel_rx) = mpsc::channel(16);
+    let _guard = rig
+        .hub
+        .register_tunnel_guarded(rig.server, "s".to_string(), tunnel_tx)
+        .await;
+    assert_eq!(
+        rig.hub.record_nats_session(rig.server, "n").await,
+        NatsSessionRecord::Recorded
+    );
+
+    // the owner's stream ends: its sessions (hub-local and NATS) are swept, none is leaked
+    assert!(rig.hub.deregister_if_current(rig.server, rig.new).await);
+    assert_eq!(rig.hub.tunnel_count().await, 0);
+    assert_eq!(rig.hub.nats_session_count().await, 0);
+    assert!(
+        tunnel_rx.recv().await.is_none(),
+        "the session's channel closed"
+    );
+
+    // the duplicate's frames now name nothing: unrouted, not "stale" (there is no owner to
+    // compare with), and they end and feed nothing
+    rig.frame(rig.old, "terminal", "s", b"x", DATA, &None).await;
+    rig.frame(rig.old, "terminal", "s", b"", EXITED, &None)
+        .await;
+    let stats = rig.hub.agent_frame_stats();
+    assert_eq!(stats.stale_generation_tunnel_frames, 0, "{stats:?}");
+    assert!(stats.unrouted_tunnel_frames >= 1, "{stats:?}");
+
+    // the agent reconnects (a third stream): it opens sessions and feeds them; the duplicate
+    // that is still named by its generation stays out
+    let (third_tx, _third_rx) = mpsc::channel(64);
+    let third = rig.hub.register(rig.server, third_tx).await;
+    assert!(third.generation > rig.new);
+    let (tunnel_tx, mut tunnel_rx) = mpsc::channel(16);
+    let _again = rig
+        .hub
+        .register_tunnel_guarded(rig.server, "s".to_string(), tunnel_tx)
+        .await;
+    assert_eq!(
+        rig.hub.record_nats_session(rig.server, "n").await,
+        NatsSessionRecord::Recorded
+    );
+    rig.frame(rig.old, "terminal", "s", b"forged", DATA, &None)
+        .await;
+    rig.frame(rig.new, "terminal", "s", b"dead stream", DATA, &None)
+        .await;
+    assert!(tunnel_rx.try_recv().is_err());
+    assert_eq!(
+        rig.hub.agent_frame_stats().stale_generation_tunnel_frames,
+        2
+    );
+    rig.frame(third.generation, "terminal", "s", b"mine", DATA, &None)
+        .await;
+    assert_eq!(tunnel_rx.try_recv().expect("the new stream"), b"mine");
+    assert_eq!(
+        rig.hub
+            .route_agent_tunnel_frame("n", rig.server, third.generation, "terminal", 4)
+            .await,
+        TunnelFrameRoute::Publish
+    );
+    assert_eq!(
+        rig.hub
+            .route_agent_tunnel_frame("n", rig.server, rig.old, "terminal", 4)
+            .await,
+        TunnelFrameRoute::Refused
+    );
+}
+
+#[tokio::test]
+async fn the_generation_check_does_not_blur_the_wrong_server_check() {
+    // generations are handed out across all servers: a frame of the right generation number
+    // but of another server's session is still a wrong-server frame, and one of the right
+    // server with another generation a stale one; each moves its own counter only
+    let hub = AgentHub::new();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (tx_a, _rx_a) = mpsc::channel(8);
+    let (tx_b, _rx_b) = mpsc::channel(8);
+    let ra = hub.register(a, tx_a).await;
+    let rb = hub.register(b, tx_b).await;
+    let (tunnel_tx, mut tunnel_rx) = mpsc::channel(16);
+    let _guard = hub
+        .register_tunnel_guarded(a, "s".to_string(), tunnel_tx)
+        .await;
+    hub.deliver_tunnel_data_from("s", b"x".to_vec(), b, rb.generation)
+        .await;
+    let stats = hub.agent_frame_stats();
+    assert_eq!(
+        (
+            stats.wrong_server_tunnel_frames,
+            stats.stale_generation_tunnel_frames
+        ),
+        (1, 0)
+    );
+    hub.deliver_tunnel_data_from("s", b"x".to_vec(), a, rb.generation)
+        .await;
+    let stats = hub.agent_frame_stats();
+    assert_eq!(
+        (
+            stats.wrong_server_tunnel_frames,
+            stats.stale_generation_tunnel_frames
+        ),
+        (1, 1)
+    );
+    assert!(tunnel_rx.try_recv().is_err());
+    hub.deliver_tunnel_data_from("s", b"ok".to_vec(), a, ra.generation)
+        .await;
+    assert_eq!(tunnel_rx.try_recv().expect("owner"), b"ok");
+}
