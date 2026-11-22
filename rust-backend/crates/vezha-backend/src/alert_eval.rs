@@ -1605,7 +1605,7 @@ const RECIPIENT_CHANNELS_SQL: &str = "SELECT id, user_id, type, verified, \
 /// Whether `user` still belongs to `cluster`: its owner, a member, a holder of an access grant
 /// (that table is optional in the schema) or a platform admin; the people `has_cluster_access_db`
 /// lets in.
-async fn target_may_be_notified(
+pub(crate) async fn target_may_be_notified(
     db: &PgClient,
     cluster: Uuid,
     user: Uuid,

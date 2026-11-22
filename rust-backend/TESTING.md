@@ -1013,6 +1013,47 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   copies under `--ignored`). Rules stored before the checks are not re-validated. Not checked:
   the order of the warning and critical thresholds (VEZHA-115) and the `cooldownSeconds` of an
   alert rule GROUP (any integer is stored, the evaluator clamps it to 60 s).
+- **Rule references (VEZHA-108).** POST and PUT of an alert rule answer 400 `0x00050023` for a
+  `groupId` that is not a group of the rule's cluster (the group is looked up in
+  `alert_rule_groups` by id AND cluster: a group of another cluster and one that does not exist
+  get the same code and the same bytes, so the answer never tells whether a group id exists in a
+  cluster that is not the caller's) and `0x00050024` for a `targetUserId` who is not a member of
+  that cluster: the dispatch's own check (`alert_eval::target_may_be_notified`, shared, not
+  copied: owner, `cluster_members` row, holder of a `cluster_access_grants` row, platform admin).
+  PUT checks against the cluster of the STORED rule (the cluster in the path is ignored, as
+  before) and checks `targetUserId` although it still does not store it (VEZHA-119). The group is
+  checked before the target. Order: the 401 / 404 / 403 gates and the older body checks
+  (`0x0005001F`, `0x00050020` to `0x00050022`) come first, then the uuid parse (`0x00FF0006`, an
+  empty string is no uuid, as before), then these checks, then the write. Absent and `null`
+  references are not looked at. The in-memory store has no groups, so every group id is
+  unknown there. Tests: `alert_rule_reference_tests.rs` (in memory in every `cargo test`, the
+  database copies under `--ignored`) and the four re-recorded cases of the alerts suite.
+  **Rules stored before the check are not touched and are not re-validated.** A rule whose
+  `group_id` names a group row that does not exist still NEVER FIRES (the evaluator skips every
+  rule that has a group id on its standalone path and the group evaluation drops a group it
+  cannot load), and nothing reports it; a rule with a group of ANOTHER cluster is still
+  evaluated as a member of that group (the group's name, cooldown and channels, in the rule's
+  cluster); a rule whose target is no longer or never was a member still raises its incident
+  but notifies nobody (VEZHA-132). An operator finds them with these read-only queries:
+  ```sql
+  -- rules whose group row is missing (never fire) or belongs to another cluster
+  SELECT r.id AS rule_id, r.cluster_id, r.group_id,
+         CASE WHEN g.id IS NULL THEN 'group row missing: never fires'
+              ELSE 'group of another cluster' END AS problem
+    FROM alert_rules r LEFT JOIN alert_rule_groups g ON g.id = r.group_id
+   WHERE r.group_id IS NOT NULL AND (g.id IS NULL OR g.cluster_id <> r.cluster_id);
+
+  -- rules whose target is not (or no longer) of the cluster: nobody is notified
+  -- (add the last NOT EXISTS only where the optional table cluster_access_grants exists)
+  SELECT r.id AS rule_id, r.cluster_id, r.target_user_id
+    FROM alert_rules r
+   WHERE r.target_user_id IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM clusters c WHERE c.id = r.cluster_id AND c.owner_id = r.target_user_id)
+     AND NOT EXISTS (SELECT 1 FROM cluster_members m WHERE m.cluster_id = r.cluster_id AND m.user_id = r.target_user_id)
+     AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = r.target_user_id AND u.is_admin)
+     AND NOT EXISTS (SELECT 1 FROM cluster_access_grants a WHERE a.cluster_id = r.cluster_id AND a.user_id = r.target_user_id);
+  ```
+  Repair is the owner's: edit the rule (a PUT that names a good group), or delete it.
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
@@ -3288,7 +3329,7 @@ routes store `channelsJson` as free text with NO validation (the swagger says on
 the frontend rule form writes `JSON.stringify(channelIds)`, a JSON array of NOTIFICATION CHANNEL IDS
 (uuid strings) picked from the CREATOR's own channels (`GET /api/notifications/channels` lists only
 the caller's); it omits the field when nothing is picked. `targetUserId` is the cluster member the
-rule is FOR (offered to cluster Admins at creation; validation of it is VEZHA-108, not done here).
+rule is FOR (offered to cluster Admins at creation; since VEZHA-108 the routes refuse a target who is not a member of the cluster, see the rule references bullet of section 2).
 A group (`alert_rule_groups`) has a `channels_json` of the same shape and no target.
 `notification_channels` holds `id`, `user_id` (the owner), `type`, `config_json` (the address) and
 `verified`.
@@ -3334,8 +3375,8 @@ QA of VEZHA-132 added and decided the following (tests in `alert_eval/tests/qa13
 
 8. An EXPLICIT target must still be of the cluster (its owner, a `cluster_members` row, a holder of
    a `cluster_access_grants` row (that table is optional, an absent table is no grant) or a platform
-   admin: the people `has_cluster_access_db` lets in). The routes do not check this at creation
-   (VEZHA-108) and a member can be removed afterwards; a removed member's channels would otherwise
+   admin: the people `has_cluster_access_db` lets in). The routes check this at creation since
+   VEZHA-108, but a member can be removed afterwards (and rules stored earlier were never checked); a removed member's channels would otherwise
    keep receiving the cluster's incidents. A target outside the cluster gets NOTHING: no channel is
    read, nobody else is notified in its place (not the creator), the incident is still raised, and
    the dispatch is counted (`DISPATCH_SKIPS.non_member`) and logged (`the rule's target is not a
