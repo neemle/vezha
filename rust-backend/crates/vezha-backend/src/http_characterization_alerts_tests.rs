@@ -158,8 +158,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity was usable as a spam relay by anyone who can register accounts (VEZHA-235 bounds the total: a global daily ceiling, a per-source and a per-recipient-domain budget in `verification_mail_guard`; registration itself is still the owner's to harden); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
-        "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
-        "send-otp writes the code (otps table and memory) and starts the 2-minute resend guard BEFORE it sends the mail: when the SMTP server refuses (550, 554, 535) or drops the connection, or the stored address does not parse, the answer is a 500 but a valid code nobody received is stored, the next try within two minutes is refused with 'verification code already sent, please wait' (proven by the dedicated test: no mail was ever delivered), and the 500 message repeats the SMTP server's own reply text to the caller (`failed to send email: permanent error (550): 5.1.1 no such mailbox`) (VEZHA-103)",
+        "a_refused_mail_leaves_no_code_and_does_not_block_the_next_send (dedicated test, was a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_stores_no_code (was send_otp_to_an_address_that_does_not_parse_still_stores_the_code)",
+        "FIXED by VEZHA-103 (the five snapshots were re-recorded: two lines each, the answer's text and the stored-code row count 2 -> 3 became 2 -> 2): send-otp wrote the code (otps table and memory) and started the 2-minute resend guard BEFORE it sent the mail, so a mail the SMTP server refused (550, 554, 535), a dropped connection or a stored address that does not parse left a valid code nobody received, blocked the next try for two minutes ('verification code already sent, please wait') and answered with the SMTP server's own reply text (`failed to send email: permanent error (550): 5.1.1 no such mailbox`). Now the mail goes first and the code is stored after the relay accepted it: a failed delivery stores nothing and starts no guard, the retry is allowed at once, and the 500 keeps its code (0x00FF000C, 0x00FF0009 for an address that does not parse) with the fixed text `failed to send the verification email, try again later` (the reply goes to the server log only, scrubbed of the address, with the recipient's domain). A failed delivery still COUNTS against the VEZHA-201/235 caps (decision: a send counts when it is attempted; the retry is paid for like any other). STILL TRUE, the window the other way round: a mail the relay accepted whose code is then not stored (the database fails, or the client goes away between the two steps) leaves the user a code that does not verify, and asking again mails a new one; the unsafe direction (a valid code nobody received) cannot happen. The resend guard is memory-only and per replica, so a send in flight on one replica is not seen by another (the caps are in the database and still bound it). Proven by the dedicated tests of VEZHA-103 and the snapshots (VEZHA-103)",
     ),
     (
         "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report",
@@ -1876,7 +1876,7 @@ fn otp_cases() -> Vec<Case> {
         .own_db()
         .probes(&[P_EMAIL_CODES]),
         case(
-            "send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
+            "send_otp_to_an_address_that_does_not_parse_stores_no_code",
             "POST",
             "/api/notifications/channels/{owner_bad_address_channel_id}/send-otp",
         )
@@ -2633,9 +2633,332 @@ async fn a_code_that_was_mailed_verifies_the_channel_exactly_once() {
     assert_eq!(code_of(&resend).as_deref(), Some("0x0006000E"));
 }
 
+/// The answer to a mail that could not be sent (VEZHA-103): what a caller is told, whatever the
+/// relay said.
+const MAIL_FAILURE_ANSWER: &str = "failed to send the verification email, try again later";
+
+const OWNER_VERIFY_OTP: &str =
+    "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp";
+
+/// Rows of the owner's unverified channel in `otps`, and whether the in-memory copy (the resend
+/// guard reads it) holds a code for it.
+async fn stored_codes_of_the_owner_channel(built: &Built) -> (String, bool) {
+    let rows = scalar(
+        built,
+        "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'",
+    )
+    .await;
+    let channel = fid(built, "owner_unverified_channel_id");
+    let in_memory = built
+        .app
+        .state
+        .store
+        .read()
+        .await
+        .otps
+        .contains_key(&("email_verify".to_string(), channel));
+    (rows, in_memory)
+}
+
+/// A send-otp of the owner's channel that has reached the SMTP stub and is still waiting for it
+/// (`MailMode::Hang`): the returned future is parked in the middle of the SMTP dialogue. Dropping
+/// it is the client giving up.
+async fn send_parked_in_the_mail(
+    built: &Built,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + '_>> {
+    let mut attempt: std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + '_>> =
+        Box::pin(call(built, Some(Who::Owner), "POST", SEND_OTP, None));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        tokio::select! {
+            _ = &mut attempt => panic!("a silent relay answered"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                if !built.mail.as_ref().unwrap().connections().is_empty() {
+                    return attempt;
+                }
+                assert!(std::time::Instant::now() < deadline, "the send never reached the relay");
+            }
+        }
+    }
+}
+
+/// VEZHA-103: a mail the relay refuses (550, 554, 535) or drops leaves NO code (neither the row
+/// nor the in-memory copy that the resend guard reads), the answer carries a fixed text and none
+/// of what the relay said, a retry is not blocked, and the code of the refused mail (read from the
+/// message the stub was offered, 554) verifies nothing. The failed attempt still counts against
+/// the address (decision) and the retry that follows works and is byte-for-byte the usual send.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes() {
+async fn a_refused_mail_leaves_no_code_and_does_not_block_the_next_send() {
+    assert_clean_environment();
+    for (mode, relay_words) in [
+        (
+            MailMode::RefuseRecipient,
+            &["550", "5.1.1", "no such mailbox", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseMessage,
+            &["554", "5.3.0", "transaction failed", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseLogin,
+            &["535", "5.7.8", "authentication", "permanent"][..],
+        ),
+        (MailMode::Drop, &["incomplete", "response error"][..]),
+    ] {
+        let built = build_database_app(&SUITE, Env::Mail(mode), &TestDirs::create()).await;
+        let mail = built.mail.as_ref().unwrap();
+        let first = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(
+            (first.status, code_of(&first).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "{mode:?}: {}",
+            first.text()
+        );
+        assert_eq!(
+            first.json()["error"].as_str(),
+            Some(MAIL_FAILURE_ANSWER),
+            "{mode:?}: {}",
+            first.text()
+        );
+        let shown = first.text().to_lowercase();
+        for word in relay_words
+            .iter()
+            .copied()
+            .chain(["127.0.0.1", "localhost", "@", "smtp"])
+        {
+            assert!(
+                !shown.contains(word),
+                "{mode:?}: the answer carries `{word}`: {shown}"
+            );
+        }
+        assert!(
+            mail.messages().is_empty(),
+            "{mode:?}: nothing was delivered"
+        );
+        assert_eq!(
+            stored_codes_of_the_owner_channel(&built).await,
+            ("0".to_string(), false),
+            "{mode:?}: a code nobody received is stored"
+        );
+        if mode == MailMode::RefuseMessage {
+            // the code the relay was offered and refused: it must verify nothing
+            let offered = mail.refused_messages();
+            assert_eq!(offered.len(), 1);
+            let body = offered[0].body();
+            let at = body.find("code is: ").expect("the code line") + "code is: ".len();
+            let code = &body[at..at + 6];
+            let answer = call(
+                &built,
+                Some(Who::Owner),
+                "POST",
+                OWNER_VERIFY_OTP,
+                Some(&format!(r#"{{"otp":"{code}"}}"#)),
+            )
+            .await;
+            assert_eq!(
+                (answer.status, code_of(&answer).as_deref()),
+                (StatusCode::BAD_REQUEST, Some("0x00060014")),
+                "the code of a refused mail verified the channel: {}",
+                answer.text()
+            );
+            assert_eq!(
+                scalar(
+                    &built,
+                    "SELECT verified::text FROM notification_channels WHERE id = '{owner_unverified_channel_id}'"
+                )
+                .await,
+                "false"
+            );
+        }
+
+        // the relay recovers; the user asks again at once: not blocked, an ordinary send
+        mail.set_mode(MailMode::Accept);
+        let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(retry.status, StatusCode::OK, "{mode:?}: {}", retry.text());
+        assert_eq!(retry.json()["message"], "Verification code sent");
+        assert_eq!(mail.messages().len(), 1, "{mode:?}");
+        assert_eq!(
+            stored_codes_of_the_owner_channel(&built).await,
+            ("1".to_string(), true),
+            "{mode:?}"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT (attempts = 0 AND expires_at > now() + interval '9 minutes' \
+                 AND expires_at <= now() + interval '10 minutes')::text \
+                 FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'"
+            )
+            .await,
+            "true",
+            "{mode:?}: the stored row has its usual shape"
+        );
+        // both attempts count against the address: the failed one is not given back
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+            )
+            .await,
+            "2",
+            "{mode:?}"
+        );
+        // and the code that was mailed is the one that verifies
+        let code = emailed_code(&built);
+        let ok = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            OWNER_VERIFY_OTP,
+            Some(&format!(r#"{{"otp":"{code}"}}"#)),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::OK, "{mode:?}: {}", ok.text());
+    }
+}
+
+/// VEZHA-103: the window the other way round. The relay accepted the mail and storing the code then
+/// fails (a trigger that refuses the INSERT stands for the database failing): the answer is a 500,
+/// no code is stored, the resend guard is not started, so the user asks again at once and the new
+/// mail verifies; the code of the first mail, which was never stored, verifies nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mail_accepted_but_not_stored_leaves_a_code_that_verifies_nothing_and_no_guard() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "CREATE FUNCTION refuse_otp_insert() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'otps refuses the insert'; END $$; \
+         CREATE TRIGGER refuse_otp_insert BEFORE INSERT ON otps \
+         FOR EACH ROW EXECUTE FUNCTION refuse_otp_insert();",
+    )
+    .await;
+    let first = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        first.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        first.text()
+    );
+    let mail = built.mail.as_ref().unwrap();
+    assert_eq!(mail.messages().len(), 1, "the relay accepted the mail");
+    let unstored = emailed_code(&built);
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("0".to_string(), false)
+    );
+    let answer = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        OWNER_VERIFY_OTP,
+        Some(&format!(r#"{{"otp":"{unstored}"}}"#)),
+    )
+    .await;
+    assert_eq!(
+        (answer.status, code_of(&answer).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x00060014")),
+        "{}",
+        answer.text()
+    );
+
+    run_sql(
+        &built,
+        "DROP TRIGGER refuse_otp_insert ON otps; DROP FUNCTION refuse_otp_insert();",
+    )
+    .await;
+    let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
+    assert_eq!(mail.messages().len(), 2);
+    let stored = emailed_code(&built);
+    let ok = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        OWNER_VERIFY_OTP,
+        Some(&format!(r#"{{"otp":"{stored}"}}"#)),
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+}
+
+/// VEZHA-103: the code is stored only after the mail, so while a send is on its way (a slow relay)
+/// the stored-code guard cannot see it: a second send for the channel is refused with the guard's
+/// own answer (400 `0x0006000F`), reaches the relay no more, and takes nothing from the caps. When
+/// the first request is dropped (the client gives up) nothing is stored, the slot is free again and
+/// the next send goes through.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_send_that_is_still_in_the_mail_blocks_a_second_one_and_a_dropped_one_leaves_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Hang), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let parked = send_parked_in_the_mail(&built).await;
+    assert_eq!(mail.connections().len(), 1);
+
+    let second = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        (second.status, code_of(&second).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
+        "{}",
+        second.text()
+    );
+    assert_eq!(
+        mail.connections().len(),
+        1,
+        "the second send never reached the relay"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+        )
+        .await,
+        "1",
+        "the refused second send took nothing from the address cap"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_user_sends"
+        )
+        .await,
+        "1",
+        "nor from the user's"
+    );
+
+    drop(parked);
+    assert!(
+        built
+            .app
+            .state
+            .otp_sends_in_flight
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "a dropped request keeps its slot"
+    );
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("0".to_string(), false)
+    );
+    mail.set_mode(MailMode::Accept);
+    let again = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("1".to_string(), true)
+    );
+}
+
+/// VEZHA-103: the caps are not weakened by the retry that is no longer blocked. A relay that
+/// refuses every mail: the fourth attempt on one address in an hour is the address cap's 429, not
+/// another try at the relay, and the platform-wide counters kept every failed attempt.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn failed_deliveries_retried_at_once_run_into_the_address_cap() {
     assert_clean_environment();
     let built = build_database_app(
         &SUITE,
@@ -2643,37 +2966,330 @@ async fn a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_mi
         &TestDirs::create(),
     )
     .await;
-    let first = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    let mail = built.mail.as_ref().unwrap();
+    for n in 1..=3 {
+        let sent = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(
+            (sent.status, code_of(&sent).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "attempt {n}: {}",
+            sent.text()
+        );
+    }
+    let connections = mail.connections().len();
+    let fourth = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert!(is_address_capped(&fourth), "{}", fourth.text());
     assert_eq!(
-        (first.status, code_of(&first).as_deref()),
-        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C"))
+        mail.connections().len(),
+        connections,
+        "the capped send never reached the relay"
     );
-    assert!(
-        built.mail.as_ref().unwrap().messages().is_empty(),
-        "nothing was delivered"
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("0".to_string(), false)
     );
+}
 
-    // the mail server recovers; the user retries at once
-    built.mail.as_ref().unwrap().set_mode(MailMode::Accept);
-    let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+/// Every header of a response, names and values, as one lower-case text.
+fn all_headers_lowercase(response: &HttpResponse) -> String {
+    response
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{}: {}", name, String::from_utf8_lossy(value.as_bytes())))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase()
+}
+
+/// VEZHA-103 (QA): what the failed mail leaves anywhere a caller or an operator could read it.
+/// For every refusing relay and for a silent one cut at its dialogue bound: the 500 carries the
+/// fixed text in the body AND nothing of the relay, the host, the stored address in the headers;
+/// the log has ONE line for the failure (the domain, never the local part, never the code), the
+/// in-flight slot is free afterwards, no code is stored and the retry is an ordinary send.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_frees_the_slot() {
+    assert_clean_environment();
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    for (mode, relay_words) in [
+        (
+            MailMode::RefuseRecipient,
+            &["550", "5.1.1", "no such mailbox", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseMessage,
+            &["554", "5.3.0", "transaction failed", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseLogin,
+            &["535", "5.7.8", "authentication", "permanent"][..],
+        ),
+        (MailMode::Drop, &["incomplete", "response error"][..]),
+        (MailMode::Hang, &["timed out", "timeout"][..]),
+    ] {
+        let built = build_database_app(&SUITE, Env::Mail(mode), &TestDirs::create()).await;
+        let mail = built.mail.as_ref().unwrap();
+        // a recipient of its own: the log lines of this test are the ones that name its domain
+        let domain = format!("qa103-{}.example", Uuid::new_v4().simple());
+        let local = format!("Owner{}", Uuid::new_v4().simple());
+        run_sql(
+            &built,
+            &format!(
+                "UPDATE notification_channels SET config_json = \
+                 json_build_object('email', '{local}@{domain}')::text \
+                 WHERE id = '{{owner_unverified_channel_id}}'"
+            ),
+        )
+        .await;
+        let failed = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(
+                std::time::Duration::from_millis(if mode == MailMode::Hang { 500 } else { 60_000 }),
+                call(&built, Some(Who::Owner), "POST", SEND_OTP, None),
+            ),
+        )
+        .await
+        .expect("a silent relay is cut at the dialogue bound");
+        assert_eq!(
+            (failed.status, code_of(&failed).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "{mode:?}: {}",
+            failed.text()
+        );
+        assert_eq!(
+            failed.json()["error"].as_str(),
+            Some(MAIL_FAILURE_ANSWER),
+            "{mode:?}"
+        );
+        let everything =
+            format!("{}\n{}", all_headers_lowercase(&failed), failed.text()).to_lowercase();
+        for word in relay_words.iter().copied().chain([
+            "127.0.0.1",
+            "localhost",
+            "@",
+            &local.to_lowercase(),
+            &domain,
+            "stub",
+        ]) {
+            assert!(
+                !everything.contains(word),
+                "{mode:?}: the response carries `{word}`: {everything}"
+            );
+        }
+        assert!(
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{mode:?}: the slot of a failed send is still taken"
+        );
+        assert_eq!(
+            stored_codes_of_the_owner_channel(&built).await,
+            ("0".to_string(), false),
+            "{mode:?}"
+        );
+        // the log: one line for this failure, naming the domain only
+        let text = logs.text();
+        let ours: Vec<&str> = text.lines().filter(|l| l.contains(&domain)).collect();
+        assert_eq!(ours.len(), 1, "{mode:?}: one failure, one line: {ours:?}");
+        assert!(
+            ours[0].contains("ERROR") && ours[0].contains("failed to send email"),
+            "{mode:?}: {}",
+            ours[0]
+        );
+        assert!(
+            !text.to_lowercase().contains(&local.to_lowercase()),
+            "{mode:?}: the local part reached the log"
+        );
+        if mode == MailMode::RefuseMessage {
+            let offered = mail.refused_messages();
+            let body = offered[0].body();
+            let at = body.find("code is: ").unwrap() + "code is: ".len();
+            let code = &body[at..at + 6];
+            assert!(!ours[0].contains(code), "the offered code is in the log");
+        }
+        // the retry is not blocked and is the ordinary send
+        mail.set_mode(MailMode::Accept);
+        let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(retry.status, StatusCode::OK, "{mode:?}: {}", retry.text());
+        let code = emailed_code(&built);
+        let ok = verify_with(&built, Who::Owner, OWNER_VERIFY, &code).await;
+        assert_eq!(ok.status, StatusCode::OK, "{mode:?}: {}", ok.text());
+    }
+}
+
+/// VEZHA-103 (QA): the mail goes first, so an EARLIER code is still the stored one when a later
+/// send fails (the user received it): the failed send replaces nothing, resets no guess counter,
+/// and the earlier code still verifies; a send that succeeds replaces it (one row per channel,
+/// `ON CONFLICT`), after which the earlier code verifies nothing. The resend guard still blocks a
+/// second send within two minutes of a SUCCESSFUL one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let channel = fid(&built, "owner_unverified_channel_id");
+    let first = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let earlier = emailed_code(&built);
+    // the guard after a success: refused, no mail, nothing counted
+    let too_soon = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
     assert_eq!(
-        (retry.status, code_of(&retry).as_deref()),
-        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
-        "the rate limiter counted the failed attempt: {}",
-        retry.text()
+        (too_soon.status, code_of(&too_soon).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F"))
     );
-    assert!(
-        built.mail.as_ref().unwrap().messages().is_empty(),
-        "still no mail"
+    assert_eq!(mails(&built), 1);
+    // two wrong guesses, then two minutes pass and the relay refuses the next mail
+    let wrong = if earlier == "000001" {
+        "000002"
+    } else {
+        "000001"
+    };
+    for _ in 0..2 {
+        let answer = verify_with(&built, Who::Owner, OWNER_VERIFY, wrong).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
+    }
+    skip_resend_guard(&built, channel).await;
+    mail.set_mode(MailMode::RefuseMessage);
+    let failed = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.text()
     );
     assert_eq!(
         scalar(
             &built,
-            "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'"
+            &format!("SELECT otp || ' ' || attempts::text FROM otps WHERE {OWNER_CODE_ROW}")
         )
         .await,
-        "1",
-        "a code the user never received is stored and valid"
+        format!("{earlier} 2"),
+        "the failed send replaced the stored code or reset its guesses"
+    );
+    assert_eq!(
+        built
+            .app
+            .state
+            .store
+            .read()
+            .await
+            .otps
+            .get(&("email_verify".to_string(), channel))
+            .map(|record| record.otp.clone()),
+        Some(earlier.clone())
+    );
+    // a good send replaces it: one row, new code, guesses reset, the earlier code verifies nothing
+    mail.set_mode(MailMode::Accept);
+    let good = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(good.status, StatusCode::OK, "{}", good.text());
+    let later = emailed_code(&built);
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text || ' ' || attempts::text FROM otps WHERE {OWNER_CODE_ROW} GROUP BY attempts"
+            )
+        )
+        .await,
+        "1 0"
+    );
+    if later != earlier {
+        let old = verify_with(&built, Who::Owner, OWNER_VERIFY, &earlier).await;
+        assert_eq!(old.status, StatusCode::BAD_REQUEST, "{}", old.text());
+    }
+    let ok = verify_with(&built, Who::Owner, OWNER_VERIFY, &later).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+}
+
+/// VEZHA-103 (QA): the slot is held until the code is STORED, not only until the relay answered:
+/// the INSERT is slowed by a trigger and, with the in-memory store held by the test (the write of
+/// the in-memory copy, the last step, cannot run), the channel is still in flight once the row is
+/// there; it is free again when the request is done. (A second request cannot be used to see
+/// this: the pool's one connection answers it only after the INSERT.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_slot_is_held_until_the_code_is_stored() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let channel = fid(&built, "owner_unverified_channel_id");
+    run_sql(
+        &built,
+        "CREATE FUNCTION slow_otp_insert() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$; \
+         CREATE TRIGGER slow_otp_insert BEFORE INSERT ON otps \
+         FOR EACH ROW EXECUTE FUNCTION slow_otp_insert();",
+    )
+    .await;
+    let send = call(&built, Some(Who::Owner), "POST", SEND_OTP, None);
+    let probe = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while mail.messages().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the mail never arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // the mail is accepted; the INSERT is sleeping: take the in-memory store before it ends
+        let held = built.app.state.store.write().await;
+        assert!(
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .contains(&channel),
+            "the slot was given back before the store"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let rows = scalar(
+                &built,
+                "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'",
+            )
+            .await;
+            if rows == "1" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the row never arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .contains(&channel),
+            "the slot was given back after the row but before the in-memory copy"
+        );
+        drop(held);
+    };
+    let (sent, ()) = tokio::join!(send, probe);
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert!(
+        built
+            .app
+            .state
+            .otp_sends_in_flight
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("1".to_string(), true)
     );
 }
 
@@ -3542,8 +4158,8 @@ async fn the_address_cap_spans_channels_users_and_spelling_but_not_other_address
     );
 }
 
-/// A send counts when it is ATTEMPTED (VEZHA-103: the code is stored and the guard started before
-/// the mail goes out): a mail the SMTP server refuses is not given back.
+/// A send counts when it is ATTEMPTED (decision of VEZHA-201, kept by VEZHA-103 which moved the
+/// storing of the code to after the mail): a mail the SMTP server refuses is not given back.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_mail_the_smtp_server_refuses_still_counts_against_the_address() {

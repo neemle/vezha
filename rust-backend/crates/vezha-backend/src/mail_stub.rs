@@ -117,6 +117,9 @@ pub(crate) struct MailConnection {
 struct Inner {
     mode: Mutex<MailMode>,
     messages: Mutex<Vec<MailMessage>>,
+    /// Messages whose DATA the server read and then refused (554): never delivered, kept so a test
+    /// can tell what was offered (VEZHA-103: the code of a refused verification mail).
+    refused: Mutex<Vec<MailMessage>>,
     connections: Mutex<Vec<MailConnection>>,
     /// Connections open right now, and the most there ever were at once.
     open: AtomicUsize,
@@ -316,6 +319,11 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
                     data.push_str("\r\n");
                 }
                 if mode == MailMode::RefuseMessage {
+                    inner.refused.lock().unwrap().push(MailMessage {
+                        mail_from: mail_from.clone(),
+                        rcpt_to: rcpt_to.clone(),
+                        data: data.trim_end_matches("\r\n").to_string(),
+                    });
                     "554 5.3.0 transaction failed\r\n".to_string()
                 } else {
                     inner.messages.lock().unwrap().push(MailMessage {
@@ -348,6 +356,7 @@ impl SmtpStub {
         let inner = Arc::new(Inner {
             mode: Mutex::new(MailMode::Accept),
             messages: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
             open: AtomicUsize::new(0),
             peak_open: AtomicUsize::new(0),
@@ -376,6 +385,11 @@ impl SmtpStub {
 
     pub(crate) fn messages(&self) -> Vec<MailMessage> {
         self.inner.messages.lock().unwrap().clone()
+    }
+
+    /// The messages the server read and refused after `DATA` (`MailMode::RefuseMessage`).
+    pub(crate) fn refused_messages(&self) -> Vec<MailMessage> {
+        self.inner.refused.lock().unwrap().clone()
     }
 
     pub(crate) fn connections(&self) -> Vec<MailConnection> {

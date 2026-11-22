@@ -1884,9 +1884,9 @@ an agent that is really connected to the hub.
   (`forty_connections_record_exactly_three_sends_to_one_address`, the daily twin, and a two-replica live
   run); the same statement drops the send times older than a day, and every send deletes the rows of
   addresses idle for a day (retention: the table holds the addresses mailed in the last day, a hash
-  and at most ten timestamps each). A send counts when it is ATTEMPTED, before the code is stored and the
-  mail handed to SMTP (VEZHA-103: a refused mail has stored its code and started the guard; it is not
-  given back); sends refused by the resend guard or an earlier check are not attempts. Cap 2 is one
+  and at most ten timestamps each). A send counts when it is ATTEMPTED, before the mail is handed to SMTP
+  (a failed delivery is not given back, and VEZHA-103 keeps that decision when it moves the storing of the code
+  to after the mail: see "send-otp: mail first, store after"); sends refused by the resend guard or an earlier check are not attempts. Cap 2 is one
   `INSERT ... SELECT ... WHERE count < N` (exact within a backend process, whose requests share one
   database connection) plus a second statement that counts again and takes the new row back when the
   count is above N, so two replicas racing cannot leave more than N (the price: two simultaneous
@@ -4153,6 +4153,58 @@ async fn my_test() {
 - `TestDb::create_empty()` - an empty database, for code that applies the schema
   itself (used by `app_state_from_explicit_config_builds_against_a_supplied_database`).
 - `.url()` / `.name()` - connection URL and database name (`vezha_t_<uuid>`).
+
+### send-otp: mail first, store after (VEZHA-103)
+
+`POST /api/notifications/channels/{id}/send-otp` used to store the code (the `otps` row and the in-memory copy that the
+2-minute resend guard reads) BEFORE it mailed it (VEZHA-47 pinned that, found with the SMTP stub in its refusing modes). A
+mail the relay refused (550, 554, 535), a dropped connection, a timeout or a stored address that does not parse therefore left
+a valid code nobody received, blocked the next try for two minutes (400 `0x0006000F`) and answered with the relay's own reply
+text. Step 0 of the ticket re-proved it on the integration tip (VEZHA-201, 235 and 127 had not touched the order): the
+dedicated test `a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes` and the four refusing snapshots
+passed on the tip, i.e. the defect was there.
+
+- **Order**: `send_channel_otp` now generates the code, MAILS it, and only after the relay accepted the mail writes the row and
+  the in-memory copy. Nothing is written before the mail goes out, so a failed delivery needs no rollback (the pool shares ONE
+  connection and has no transactions to roll back in): no usable code, no resend guard, the user asks again at once. A code is
+  valid only once stored, so a code is never valid unless the relay accepted its mail.
+- **The window the other way round** (stated, not hidden): the relay accepted the mail and storing the code then fails (the
+  database errors, or the client goes away and the request is dropped between the two steps). The user holds a code that is
+  not stored, which verifies nothing (`verify-otp` reads the stored code only); the answer is the usual 500, the guard is not
+  started and asking again mails a new code. The unsafe direction (a valid code nobody received) cannot happen.
+- **A send in flight**: the stored-code guard cannot see a send that is still being mailed, so a per-channel in-flight slot
+  (`OtpSendSlot`, in memory, released on every exit including a dropped request) refuses a second send for the channel meanwhile
+  with the guard's own answer (400 `0x0006000F`). It is taken before the guard is read (QA: a request that had read the guard while nothing was stored and took the slot only after the send ahead of it had stored its code and given the slot back would have mailed a second code) and before the caps, so the refused request takes nothing from them. It is given back only when the function ends, after the row and the in-memory copy are written. A relay that hangs holds the channel for the 20 s dialogue bound (a retry meanwhile gets the guard's own 400).
+  Like the guard it is per process: another replica does not see it (the caps are in the database and still bound it).
+- **Caps (decision)**: unchanged. A send counts when it is ATTEMPTED (`reserve_email_verify_send`, the user, and the VEZHA-235
+  platform limits), so a FAILED delivery is not given back: a relay that refuses or stalls must not be a free way to probe or use
+  the platform's mail limits. The retry that is no longer blocked is paid for like any other attempt (three refused sends to one
+  address in an hour end in the address cap's 429). Nothing was weakened.
+- **The answer**: a mail failure keeps its status and code (500, `0x00FF0008..0x00FF000C`) and carries the fixed text
+  `failed to send the verification email, try again later`: no SMTP reply, relay host, address or timeout figure. The reply goes
+  to the server log once (`send_email_within` / `send_email_bounded`, recipient DOMAIN only, scrubbed of the address); the
+  failures that happen before any network are logged by `send_verification_email`. The notification worker is unchanged (it
+  calls `send_email_within` and logs the text).
+- **Tests** (all in `src/http_characterization_alerts_tests.rs`, database tier; the stub's `refused_messages()` hands a test the
+  message a 554 relay was offered): `a_refused_mail_leaves_no_code_and_does_not_block_the_next_send` (550, 554, 535 and a dropped
+  connection: fixed answer without any relay word, no row and no memory copy, the code of the refused 554 mail verifies nothing,
+  an immediate retry succeeds with the usual row shape and verifies, both attempts counted against the address),
+  `a_mail_accepted_but_not_stored_leaves_a_code_that_verifies_nothing_and_no_guard`,
+  `a_send_that_is_still_in_the_mail_blocks_a_second_one_and_a_dropped_one_leaves_nothing`,
+  `failed_deliveries_retried_at_once_run_into_the_address_cap`, plus the VEZHA-201/235 tests that a refused mail still counts.
+  QA added `qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_frees_the_slot` (every refusing mode and a silent relay cut at
+  its dialogue bound: nothing of the relay in the body OR the headers, one log line naming the domain only, no code in it, slot free,
+  retry verifies), `qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it` (the earlier stored code and its guess count
+  survive a failed resend; one row per channel, a good send replaces it; the guard after a success still blocks) and
+  `qa_the_slot_is_held_until_the_code_is_stored` (slot still taken while the INSERT runs and while the in-memory copy waits).
+  Not testable here: two replicas (each has its own slot and guard; both mail, the last row written wins in `otps`, which `verify-otp`
+  reads, so only the later code verifies; the database caps count both), and the nanosecond race between reading the guard and taking
+  the slot on a multi-threaded runtime (closed by taking the slot first; no hook to pause between the two).
+- **Snapshots re-recorded** (every diff line reviewed; the successful send and every other send-otp case are byte-identical):
+  `send_otp_when_the_recipient_is_refused`, `..._the_message_is_refused`, `..._the_login_is_refused`,
+  `..._the_mail_server_drops_the_connection` (the answer's text now the fixed one, stored codes 2 -> 3 now 2 -> 2) and
+  `send_otp_to_an_address_that_does_not_parse_still_stores_the_code`, renamed `send_otp_to_an_address_that_does_not_parse_stores_no_code`
+  (same two changes; the code `0x00FF0009` is kept). `swagger.json` is unchanged: it documents the codes `0x00FF0008..C`, not the text.
 
 ### Notification channel validation (VEZHA-127)
 

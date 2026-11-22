@@ -849,6 +849,11 @@ struct AppState {
     /// The platform-wide bounds on verification mail: per source, per recipient domain and a
     /// global daily ceiling (VEZHA-235).
     verification_mail: Arc<verification_mail_guard::VerificationMailGuard>,
+    /// The channels a `send-otp` is mailing right now (VEZHA-103): the code is stored only after
+    /// the relay accepted the mail, so the 2-minute resend guard (which reads the stored code) is
+    /// blind to a send that is still on its way; this is the part of it that covers that time. One
+    /// per process, like the guard it completes.
+    otp_sends_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     /// Single flight, run bound and minimum interval of `POST /api/platform-admin/vacuum-metrics`
     /// (VEZHA-83, see `vacuum_gate`). One per process.
     metrics_vacuum: Arc<vacuum_gate::VacuumGate>,
@@ -4375,6 +4380,7 @@ async fn build_app_state_from(
         verification_mail: Arc::new(verification_mail_guard::VerificationMailGuard::new(
             verification_mail_limits,
         )),
+        otp_sends_in_flight: Arc::default(),
         metrics_vacuum: vacuum_gate::VacuumGate::production(),
     }))
 }
@@ -9123,10 +9129,12 @@ enum SendReservation {
 /// from the row. Rows of addresses idle for a day are then deleted (any send does it; the table
 /// is bounded by the addresses mailed in the last day).
 ///
-/// A send counts when it is ATTEMPTED, before the code is stored and the mail is handed to SMTP
-/// (VEZHA-103: a refused mail has already stored its code and started the resend guard, so the
-/// attempt is what costs the platform and the address owner something; a failed delivery is not
-/// refunded). `now` is a parameter so the sliding window can be tested without waiting.
+/// A send counts when it is ATTEMPTED, before the mail is handed to SMTP (and so before the code
+/// is stored, which VEZHA-103 moved to after the mail): the attempt is what costs the platform and
+/// the address owner something, so a failed delivery is not refunded (the code of a refused mail
+/// is no longer stored and does not start the resend guard, but the cap still counts it: a relay
+/// that refuses must not be a free probe). `now` is a parameter so the sliding window can be
+/// tested without waiting.
 async fn reserve_email_verify_send(
     client: &tokio_postgres::Client,
     address: &str,
@@ -9311,6 +9319,37 @@ struct MessageResponse {
     message: String,
 }
 
+/// The right to mail a verification code for one channel (VEZHA-103). Taken before the mail
+/// goes out and given back when the value is dropped, on every path out of `send_channel_otp`,
+/// the dropping of a cancelled request included.
+struct OtpSendSlot {
+    in_flight: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+    channel_id: Uuid,
+}
+
+impl OtpSendSlot {
+    /// `None` while another send for the channel is on its way.
+    fn take(
+        in_flight: &Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+        channel_id: Uuid,
+    ) -> Option<Self> {
+        let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(channel_id).then(|| Self {
+            in_flight: Arc::clone(in_flight),
+            channel_id,
+        })
+    }
+}
+
+impl Drop for OtpSendSlot {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.channel_id);
+    }
+}
+
 async fn send_channel_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -9369,6 +9408,21 @@ async fn send_channel_otp(
     if locked_until.is_some_and(|until| until > datetime::now()) {
         return Err(email_verify_locked_error());
     }
+
+    // VEZHA-103: the code is stored only AFTER the relay accepted the mail (below), so the guard
+    // below cannot see a send that is still on its way. One send per channel at a time closes that
+    // gap: a second request for the channel while one is mailing gets the guard's own answer, and
+    // (like any refusal of the guard) takes nothing from the caps. Held until this function ends,
+    // however it ends (an error, or the client giving up and the request being dropped), so
+    // after the code is stored. Taken BEFORE the guard is read (QA): a request that read the guard
+    // while no code was stored and took the slot only after the send ahead of it had stored its
+    // code and given the slot back would mail a second code.
+    let Some(_send_slot) = OtpSendSlot::take(&state.otp_sends_in_flight, channel_id) else {
+        return Err(ApiError::bad_request(
+            0x0006000F,
+            "verification code already sent, please wait",
+        ));
+    };
 
     // Rate limit: check if OTP was sent recently
     {
@@ -9451,6 +9505,30 @@ async fn send_channel_otp(
     }
 
     let otp = generate_numeric_otp();
+
+    // VEZHA-103: MAIL FIRST, STORE AFTER. A code is valid only once it is stored, so it is stored
+    // only once the relay has accepted the mail: a refused, dropped or timed-out delivery leaves no
+    // code that nobody received and does not start the resend guard (the user can ask again at
+    // once). No rollback is needed, because nothing was written before the mail went out (the pool
+    // shares one connection and has no transactions to roll back in).
+    //
+    // The caps above are NOT given back for a failed delivery (decision, unchanged since
+    // VEZHA-201/235: a send counts when it is attempted, see `reserve_email_verify_send`): a relay
+    // that refuses or stalls must not be a way to probe or use the platform's mail limits for free.
+    // The retry the user can now make at once is therefore paid for like any other attempt.
+    //
+    // The window the other way round: the relay accepted the mail and storing the code then fails
+    // (the database errors, or the client goes away and the request is dropped between the two
+    // steps). The user holds a code that is not stored, so it never verifies anything (`verify-otp`
+    // reads the stored code only); the answer to a failed store is the usual 500, the resend guard
+    // is not started, and asking again mails a new code. The unsafe direction (a valid code nobody
+    // received) cannot happen.
+    let body = format!(
+        "Your Vezha verification code is: {otp}\n\n\
+         This code expires in 10 minutes."
+    );
+    send_verification_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
+
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
 
     // Persist OTP
@@ -9475,13 +9553,6 @@ async fn send_channel_otp(
             },
         );
     }
-
-    // Send email
-    let body = format!(
-        "Your Vezha verification code is: {otp}\n\n\
-         This code expires in 10 minutes."
-    );
-    send_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
 
     Ok(Json(MessageResponse {
         message: "Verification code sent".to_string(),
@@ -15860,6 +15931,36 @@ fn smtp_dialogue_timeout() -> StdDuration {
         return bound;
     }
     SMTP_DIALOGUE_TIMEOUT
+}
+
+/// What the caller of `send-otp` is told when the mail could not be built or sent (VEZHA-103).
+/// Fixed: the failure's own text (an SMTP server's reply, which may quote the recipient or name the
+/// relay, a relay host, the stored address) goes to the server log only, never into the answer.
+const MAIL_FAILURE_TEXT: &str = "failed to send the verification email, try again later";
+
+/// The mail of `send-otp`: [`send_email`] with the failure the CALLER sees reduced to its code
+/// (`0x00FF0008..C`, 500) and `MAIL_FAILURE_TEXT`. The SMTP failure and the timeout are logged
+/// where they happen (domain only, the reply scrubbed of the address); the failures that happen
+/// before any network (a configured sender or a stored recipient that does not parse, the relay
+/// setup) are logged here, with their text scrubbed of the recipient the same way.
+async fn send_verification_email(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    send_email(config, to, subject, body).await.map_err(|e| {
+        if e.code != 0x00FF000C {
+            error!(
+                recipient_domain = %mail_log_recipient(to),
+                %subject,
+                code = format_args!("{:#010X}", e.code),
+                error = %redact_mail_address(&e.message, to),
+                "failed to send email: the message could not be prepared"
+            );
+        }
+        ApiError::internal(e.code, MAIL_FAILURE_TEXT)
+    })
 }
 
 async fn send_email(
