@@ -3285,6 +3285,50 @@ terminals, one closed, count 0 with one still open).
   `activeVncSessions` of the customer list are still the constants `false` and 0 (those handlers are not part
   of this slice; the hub has the per-server count, `live_session_counts_of`).
 
+### The dashboard WebSocket takes no token in the URL (VEZHA-143, also VEZHA-99)
+
+`GET /api/platform-admin/dashboard` used to accept the access token as `?token=`, although the terminal / VNC /
+docker-exec tunnels and the SSE streams had dropped it (TASK-039-D) and answer 401 to it. Found by VEZHA-48 over a
+real loopback socket, and the observed confirmation of VEZHA-99 (found by reading the code): one fix covers both.
+The dashboard now reads its credential with `extract_bearer_token`, the function every tunnel and stream already
+uses (the `Authorization: Bearer` header, else the `auth_token` cookie), and no longer reads the query string at
+all (`DashboardTokenQuery` and `extract_dashboard_token` are gone; the `token` query parameter is removed from the
+route's entry in `swagger.json`). The frontend needed no change: `WebSocketService.buildUrl` has built URLs without a
+token since TASK-039-D and the browser sends the `auth_token` cookie on the same-origin upgrade.
+
+* A request whose token is only in the query is a request with no credential: 401, code `0x0008000A`, text
+  `missing bearer token` (the dashboard's own answer to no credential, recorded by `dashboard_anonymous`; the
+  tunnels answer 401 with their own codes and the text `missing token`), nothing upgraded. That holds for a valid
+  platform admin's token, a non-admin's, a garbage, a blank and an expired one, and the answer carries no token.
+* The header or the cookie of a valid platform admin is let in (first snapshot read); a non-admin gets 403
+  `0x0008000B`, an invalid or expired token 401; a valid admin token in the query rescues no invalid header or
+  cookie, and a garbage token in the query does not refuse a valid header.
+* Proof, over a real loopback socket (database tier):
+  `the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard` (the refusal, equal to the
+  anonymous answer, no echo) and
+  `the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides` (the
+  accepted and refused credentials). The first was red on a build of the previous tip (the query token upgraded) and
+  green on the fix; the snapshots needed no re-recording (the refusal answer was already the pinned one).
+* The token never reaches a log line: the dashboard handler does not touch the query. There is NO request-line
+  logger in the process (no tower-http trace layer; the only `request.uri().path()` is in `csrf_guard`, which reads
+  the path to decide and logs nothing), so the first version of this sentence ("the code that logs a request line
+  logs the path") named code that does not exist. QA proved the outcome instead:
+  `a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line` captures every level (TRACE) of every crate on
+  the test thread during two query-token upgrades (a platform admin's token and a non-admin's) and asserts neither
+  the token nor any 16-character-or-longer segment of it appears (a canary line proves the capture is attached);
+  planted failure: a `warn!` of the request URI in the handler fails it. The access log of the reverse proxy in
+  front of the process (outside this repository, `stack/` configures none) is a different log: a client that still
+  sends `?token=` would have it recorded there.
+* Owner notes (not changed here, outside the dashboard socket): the `token` field of `LiveTelemetryQuery`,
+  `HistoricalMetricsStreamQuery` and `StreamingTokenQuery` is deserialised and then ignored by
+  `extract_streaming_token` (dead, harmless); `swagger.json` still documents `?token=` ("Authenticate via ?token=
+  query parameter" and a `token` query parameter) on the live-telemetry SSE stream and the docker-exec, terminal
+  and VNC tunnels, which refuse it: the documentation is stale for those four routes (fixing it re-records the
+  `swagger_spec` pin). No other handler reads a credential from the query string (every `Query<..>` extractor of
+  `main.rs` was read; the other two `HashMap` queries read only `tail` and `from` / `to`); the frontend builds no
+  `?token=` URL (`WebSocketService.buildUrl`, the `EventSource` calls) and nothing in `scripts/`, `tests/`, `ci/`,
+  `stack/`, `docker/` or `agent/` uses `?token=` against the backend.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`

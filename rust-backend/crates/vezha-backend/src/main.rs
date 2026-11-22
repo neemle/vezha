@@ -1792,11 +1792,6 @@ struct AdminDashboardSnapshotResponse {
     active_vnc_sessions: i64,
 }
 
-#[derive(Deserialize)]
-struct DashboardTokenQuery {
-    token: Option<String>,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LicenseResponse {
@@ -10928,10 +10923,14 @@ async fn list_customer_licenses(
 async fn stream_admin_dashboard(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<DashboardTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = extract_dashboard_token(&headers, &query)
+    // VEZHA-143 (and VEZHA-99): the credential is the Authorization header or the auth cookie,
+    // read by the function the tunnels use (`extract_bearer_token`, via `extract_streaming_token`).
+    // The `?token=` query string is not read at all: a request that carries its token only there
+    // is a request without a credential (401, nothing upgraded), and the token never reaches a
+    // response or a log line because nothing here touches the query.
+    let token = extract_bearer_token(&headers)
         .ok_or_else(|| ApiError::unauthorized(0x0008000A, "missing bearer token"))?;
     let auth = require_user_from_token(&state, token).await?;
     if !auth.is_admin {
@@ -10954,20 +10953,6 @@ async fn stream_admin_dashboard(
             )
         })
         .into_response())
-}
-
-fn extract_dashboard_token<'a>(
-    headers: &'a HeaderMap,
-    query: &'a DashboardTokenQuery,
-) -> Option<&'a str> {
-    if let Some(token) = extract_bearer_token(headers) {
-        return Some(token);
-    }
-
-    query
-        .token
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
 }
 
 async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppState>) {
