@@ -596,9 +596,11 @@ export class AlertRuleListComponent implements OnInit {
       critEnabled: this.formState.critEnabled,
       critThreshold: this.formState.critThreshold ?? undefined,
       cooldownSeconds: this.formState.cooldownSeconds ?? undefined,
-      groupId: this.formState.groupId || undefined,
+      // An emptied selection is sent as null: on an update an absent field keeps the old value,
+      // only null clears it (VEZHA-119).
+      groupId: this.formState.groupId || null,
       channelsJson: updateChannelIds.length > 0
-        ? JSON.stringify(updateChannelIds) : undefined,
+        ? JSON.stringify(updateChannelIds) : null,
     };
 
     this.alertRuleService.update(this.formState.clusterId, ruleId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({

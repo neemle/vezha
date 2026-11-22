@@ -41,6 +41,8 @@ mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;
 #[cfg(test)]
+mod alert_rule_clear_tests;
+#[cfg(test)]
 mod alert_rule_reference_tests;
 #[cfg(test)]
 mod alert_rule_validation_tests;
@@ -1354,12 +1356,34 @@ struct CreateAlertRuleGroupRequest {
     channels_json: Option<String>,
 }
 
+/// For a field of an UPDATE body that can be cleared (VEZHA-119): `Option<Option<T>>` with
+/// `#[serde(default, deserialize_with = "present_or_null")]` tells an ABSENT field (`None`: keep
+/// the stored value) from an explicit `null` (`Some(None)`: clear it) and from a value
+/// (`Some(Some(v))`). A plain `Option<T>` reads absent and `null` alike.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// What an update does with a `channelsJson` (VEZHA-119): `null` and a blank text (nothing but
+/// whitespace, which the dispatch reads as no selection too) clear it, so the column is NULL;
+/// any other text is stored as sent. `None`: the field was absent, keep the stored value.
+fn channels_json_change(field: Option<Option<String>>) -> Option<Option<String>> {
+    field.map(|value| value.filter(|text| !text.trim().is_empty()))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateAlertRuleGroupRequest {
     name: Option<String>,
     cooldown_seconds: Option<i32>,
-    channels_json: Option<String>,
+    /// Absent keeps, `null` or a blank text clears (VEZHA-119). A group has no `targetUserId`
+    /// (no column, nothing on create or in any answer), so one in the body is not a field.
+    #[serde(default, deserialize_with = "present_or_null")]
+    channels_json: Option<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -1450,11 +1474,17 @@ struct UpdateAlertRuleRequest {
     crit_enabled: Option<bool>,
     crit_threshold: Option<i32>,
     cooldown_seconds: Option<i32>,
-    channels_json: Option<String>,
-    group_id: Option<String>,
-    /// Checked like the create route's (VEZHA-108) but NOT stored: the update has never applied
-    /// it (VEZHA-119 is the ticket for that).
-    target_user_id: Option<String>,
+    /// Absent keeps; `null` or a blank text clears (VEZHA-119).
+    #[serde(default, deserialize_with = "present_or_null")]
+    channels_json: Option<Option<String>>,
+    /// Absent keeps; `null` detaches the rule from its group (VEZHA-119); a value is checked as
+    /// on create (VEZHA-108).
+    #[serde(default, deserialize_with = "present_or_null")]
+    group_id: Option<Option<String>>,
+    /// Absent keeps; `null` clears the target (the rule's creator is notified again); a value is
+    /// checked as on create (VEZHA-108) and stored (VEZHA-119).
+    #[serde(default, deserialize_with = "present_or_null")]
+    target_user_id: Option<Option<String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -7512,18 +7542,23 @@ fn alert_rule_target_refusal() -> ApiError {
     ApiError::bad_request(0x00050024, "targetUserId must be a member of this cluster")
 }
 
-/// The `groupId` and `targetUserId` of an alert-rule UPDATE as uuids (`None`: not in the request,
-/// or `null`); a value that is no uuid is the same `invalid uuid` 400 the create route answers.
+/// What an alert-rule UPDATE does with a reference (`groupId`, `targetUserId`): the outer `None`
+/// is "not in the request" (keep the stored value), `Some(None)` is an explicit `null` (clear it),
+/// `Some(Some(id))` is a new value (VEZHA-119).
+type ReferenceChange = Option<Option<Uuid>>;
+
+/// The `groupId` and `targetUserId` of an alert-rule UPDATE as uuids; a value that is no uuid
+/// (an empty text included) is the same `invalid uuid` 400 the create route answers.
 fn parse_alert_rule_update_references(
     payload: &UpdateAlertRuleRequest,
-) -> Result<(Option<Uuid>, Option<Uuid>), ApiError> {
-    let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
-    let target_user_id = payload
-        .target_user_id
-        .as_deref()
-        .map(parse_uuid)
-        .transpose()?;
-    Ok((group_id, target_user_id))
+) -> Result<(ReferenceChange, ReferenceChange), ApiError> {
+    let parse = |field: &Option<Option<String>>| -> Result<ReferenceChange, ApiError> {
+        field
+            .as_ref()
+            .map(|value| value.as_deref().map(parse_uuid).transpose())
+            .transpose()
+    };
+    Ok((parse(&payload.group_id)?, parse(&payload.target_user_id)?))
 }
 
 /// VEZHA-108, database store: a rule of `cluster_id` may only name a group of that cluster
@@ -7816,10 +7851,18 @@ async fn update_alert_rule(
         // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
         // already stores is not looked at: the edit form re-sends it, and a rule stored before
         // the check (a foreign or dangling group) would otherwise never be editable again.
-        let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
-        let group_id = group_id.filter(|group| existing_rule.group_id != Some(*group));
-        check_alert_rule_references_db(client, existing_rule.cluster_id, group_id, target_user_id)
-            .await?;
+        // A `null` clears and has nothing to check; a new non-empty value is checked as on create.
+        let (group_change, target_change) = parse_alert_rule_update_references(&payload)?;
+        let group_to_check = group_change
+            .flatten()
+            .filter(|group| existing_rule.group_id != Some(*group));
+        check_alert_rule_references_db(
+            client,
+            existing_rule.cluster_id,
+            group_to_check,
+            target_change.flatten(),
+        )
+        .await?;
 
         let mut set_clauses = Vec::new();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
@@ -7866,16 +7909,34 @@ async fn update_alert_rule(
             params.push(Box::new(v));
             idx += 1;
         }
-        if let Some(ref v) = payload.channels_json {
-            set_clauses.push(format!("channels_json = ${idx}"));
-            params.push(Box::new(v.clone()));
-            idx += 1;
+        // Absent keeps the column; an explicit null (or a blank channelsJson) writes NULL
+        // (VEZHA-119); a value is bound.
+        match channels_json_change(payload.channels_json.clone()) {
+            Some(Some(v)) => {
+                set_clauses.push(format!("channels_json = ${idx}"));
+                params.push(Box::new(v));
+                idx += 1;
+            }
+            Some(None) => set_clauses.push("channels_json = NULL".to_string()),
+            None => {}
         }
-        if let Some(ref v) = payload.group_id {
-            let gid = parse_uuid(v)?;
-            set_clauses.push(format!("group_id = ${idx}"));
-            params.push(Box::new(gid));
-            idx += 1;
+        match group_change {
+            Some(Some(gid)) => {
+                set_clauses.push(format!("group_id = ${idx}"));
+                params.push(Box::new(gid));
+                idx += 1;
+            }
+            Some(None) => set_clauses.push("group_id = NULL".to_string()),
+            None => {}
+        }
+        match target_change {
+            Some(Some(target)) => {
+                set_clauses.push(format!("target_user_id = ${idx}"));
+                params.push(Box::new(target));
+                idx += 1;
+            }
+            Some(None) => set_clauses.push("target_user_id = NULL".to_string()),
+            None => {}
         }
         let _ = idx;
 
@@ -7930,10 +7991,18 @@ async fn update_alert_rule(
     validate_alert_rule_update(&payload, rule)?;
     // A group id that is no uuid is refused here too, not after the fields above it were
     // applied (the database path parses it before it writes).
-    let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
-    // An unchanged groupId is not looked at (as on the database path).
-    let group_to_check = group_id.filter(|group| rule.group_id != Some(*group));
-    check_alert_rule_references_in_memory(store, rule.cluster_id, group_to_check, target_user_id)?;
+    let (group_change, target_change) = parse_alert_rule_update_references(&payload)?;
+    // An unchanged groupId is not looked at (as on the database path); a `null` has nothing to
+    // check.
+    let group_to_check = group_change
+        .flatten()
+        .filter(|group| rule.group_id != Some(*group));
+    check_alert_rule_references_in_memory(
+        store,
+        rule.cluster_id,
+        group_to_check,
+        target_change.flatten(),
+    )?;
     let rule = store
         .alert_rules
         .get_mut(&rule_id)
@@ -7963,11 +8032,14 @@ async fn update_alert_rule(
     if let Some(v) = payload.cooldown_seconds {
         rule.cooldown_seconds = v;
     }
-    if let Some(v) = payload.channels_json {
-        rule.channels_json = Some(v);
+    if let Some(v) = channels_json_change(payload.channels_json) {
+        rule.channels_json = v;
     }
-    if let Some(gid) = group_id {
-        rule.group_id = Some(gid);
+    if let Some(v) = group_change {
+        rule.group_id = v;
+    }
+    if let Some(v) = target_change {
+        rule.target_user_id = v;
     }
 
     Ok(Json(alert_rule_to_response(rule)))
@@ -13602,12 +13674,18 @@ async fn update_alert_rule_group(
     let may_read_rules =
         has_cluster_access_db(client, meta.get::<_, Uuid>("cluster_id"), owner_id, &auth).await?;
 
+    // `name` and `cooldownSeconds` are NOT NULL, so a `null` there keeps (as absent does);
+    // `channelsJson` is nullable: absent keeps, `null` or a blank text clears (VEZHA-119).
+    let (set_channels, channels_json) = match channels_json_change(payload.channels_json) {
+        Some(value) => (true, value),
+        None => (false, None),
+    };
     let row = client
         .query_one(
             "UPDATE alert_rule_groups SET \
                  name = COALESCE($2, name), \
                  cooldown_seconds = COALESCE($3, cooldown_seconds), \
-                 channels_json = COALESCE($4, channels_json) \
+                 channels_json = CASE WHEN $4::BOOLEAN THEN $5::TEXT ELSE channels_json END \
              WHERE id = $1 \
              RETURNING id, user_id, cluster_id, name, cooldown_seconds, \
                        channels_json, created_at",
@@ -13615,7 +13693,8 @@ async fn update_alert_rule_group(
                 &group_id,
                 &payload.name,
                 &payload.cooldown_seconds,
-                &payload.channels_json,
+                &set_channels,
+                &channels_json,
             ],
         )
         .await
