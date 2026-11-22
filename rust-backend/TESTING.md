@@ -3561,9 +3561,9 @@ snapshots `clusters_servers/update_server_as_owner` and `pause_server_as_owner` 
 that answer web-01 (`update_server_empty_body_changes_nothing`,
 `update_server_name_and_alias_lose_control_and_bidi_characters`,
 `update_server_oversized_name_and_alias_are_cut_to_253_bytes`), re-recorded deliberately (the diff
-is those three lines per file and nothing else); their `PINNED_QUESTIONABLE` entry is gone. Two database tests pin it (PUT and pause equal the GET for
-owner, cluster Admin and platform admin, on a server that has the fields and one that has none;
-the cache row keeps them). The frontend replaces its server state with the PUT answer
+is those three lines per file and nothing else); the `PINNED_QUESTIONABLE` entry of the first two is
+gone. Two database tests pin it (PUT and pause equal the GET for owner, cluster Admin and platform
+admin, on a server that has the fields and one that has none; the cache row keeps them). The frontend replaces its server state with the PUT answer
 (`server-detail.component.ts`, alias save) and ignores the pause answer (reloads the list), so
 the change only restores what that state lost. No swagger text changed.
 
