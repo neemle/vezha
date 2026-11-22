@@ -141,7 +141,8 @@ fn an_unusable_selection_never_widens_past_the_recipients_own_verified_channels(
 
 async fn resolve_all(w: &World) {
     let telemetry = w.telemetry("server_id", 1, &[]);
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &HashMap::new()).await;
+    let clear = all_rules_clear(w).await;
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &clear).await;
 }
 
 /// Makes the incidents raised so far old enough to be resolved by `resolve_all`.
