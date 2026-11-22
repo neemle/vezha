@@ -104,7 +104,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "DELETE .../servers/{id}: legacy `enrollment_otps` and `server_certificates` cleanup",
-        "neither table is in BUSINESS_SCHEMA_SQL (or anywhere in this repository); the handler's old best-effort deletes of them (errors ignored) cannot be part of the one `WITH ... DELETE` statement of VEZHA-68 (a missing table would fail it) and were dropped",
+        "neither table is in BUSINESS_SCHEMA_SQL (or anywhere in this repository; only the retired .NET InitialCreate migration made them); the handler's old best-effort deletes of them cannot be part of the one `WITH ... DELETE` statement of VEZHA-68 (a missing table would fail it), so the server delete keeps ONE guarded best-effort delete of `enrollment_otps` (the table whose foreign key blocks the server's row) before it, run only when `to_regclass` finds the table; `a_server_delete_on_a_database_with_the_legacy_enrollment_otps_table_still_works` creates the table with the old shape. `server_certificates` cascades and needs none",
     ),
     (
         "GET .../servers/{id}/license-log with rows",
@@ -140,7 +140,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// a deliberate decision. Each entry names the snapshots that show it.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
-    // left deactivated on failure: fixed, one statement), 68 (otps rows left behind), 69 ({cluster_id}
+    // left deactivated on failure: fixed, one statement), 68 (otps rows left behind: fixed, one statement each), 69 ({cluster_id}
     // ignored in the path), 70 (invitations), 71 (dropped response fields: fixed in VEZHA-71),
     // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade sidecar/500/debug text), 75 (stats and
     // metrics without a metrics DB), 76 (licence date gap).
@@ -4877,6 +4877,30 @@ fn server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_sec
         "events, incidents, otps, the server: the order the handler always used"
     );
     assert!(crate::DELETE_CLUSTER_SQL.contains("otp_type = 'cluster_join' AND subject_id = $1"));
+    // the legacy `enrollment_otps` table of a database built by the .NET migrations (VEZHA-68
+    // TL): never inside either one statement (a missing table would fail it); the server
+    // delete runs a probe and, only when the table is there, one best-effort delete BEFORE it
+    for sql in [crate::DELETE_SERVER_SQL, crate::DELETE_CLUSTER_SQL] {
+        assert!(!sql.contains("enrollment_otps") && !sql.contains("server_certificates"));
+    }
+    assert!(crate::LEGACY_ENROLLMENT_OTPS_PROBE_SQL.contains("to_regclass('enrollment_otps')"));
+    assert_eq!(
+        crate::LEGACY_ENROLLMENT_OTPS_DELETE_SQL,
+        "DELETE FROM enrollment_otps WHERE server_id = $1"
+    );
+    let helper = handler_source("delete_legacy_enrollment_otps");
+    assert!(
+        helper.find("LEGACY_ENROLLMENT_OTPS_PROBE_SQL").unwrap()
+            < helper.find("LEGACY_ENROLLMENT_OTPS_DELETE_SQL").unwrap()
+            && helper.contains("if !present"),
+        "the legacy delete runs only after the probe found the table"
+    );
+    let handler = handler_source("delete_server");
+    assert!(
+        handler.find("delete_legacy_enrollment_otps(").unwrap()
+            < handler.find(".execute(DELETE_SERVER_SQL").unwrap(),
+        "the legacy cleanup comes before the one statement, as the old best-effort deletes did"
+    );
 
     for (name, constant, guards) in [
         (
@@ -4910,7 +4934,13 @@ fn server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_sec
             !body.contains("BEGIN") && !body.contains("transaction"),
             "{name}"
         );
-        assert!(!body.contains("enrollment_otps"), "{name}");
+        // the legacy table is named by the handler ONLY through the one best-effort call of the
+        // server delete (VEZHA-68 TL), never by the cluster delete and never by a statement
+        assert_eq!(
+            body.matches("enrollment_otps").count(),
+            usize::from(name == "delete_server"),
+            "{name}"
+        );
         for guard in guards {
             assert!(body.contains(guard), "{name}: the guard {guard} is gone");
         }
@@ -5233,6 +5263,138 @@ async fn a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted() {
         .await,
         "0"
     );
+}
+
+// ---- TL of VEZHA-68: a database built by the retired .NET migrations ----
+
+/// `enrollment_otps` and `server_certificates` as the retired .NET `InitialCreate` migration
+/// made them (`enrollment_otps.server_id` a plain foreign key: no ON DELETE action).
+const LEGACY_DOTNET_TABLES_SQL: &str = "\
+    CREATE TABLE enrollment_otps ( \
+        id uuid PRIMARY KEY, \
+        cluster_id uuid NOT NULL REFERENCES clusters(id) ON DELETE CASCADE, \
+        server_id uuid NULL REFERENCES servers(id), \
+        otp_hash text NOT NULL, type text NOT NULL, \
+        expires_at timestamptz NOT NULL, used_at timestamptz NULL); \
+    CREATE TABLE server_certificates ( \
+        id uuid PRIMARY KEY, \
+        server_id uuid NOT NULL REFERENCES servers(id) ON DELETE CASCADE, \
+        serial varchar(64) NOT NULL, \
+        not_before timestamptz NOT NULL, not_after timestamptz NOT NULL, \
+        revoked_at timestamptz NULL);";
+
+/// A production database that was created by the .NET migrations and never rebuilt still has the
+/// legacy `enrollment_otps` table, and a row of it that names a server blocks that server's row
+/// (a plain foreign key). The old handler deleted such a row first, ignoring errors; the one
+/// statement alone would turn the server's delete into a 500. `delete_legacy_enrollment_otps`
+/// keeps the old behaviour on such a database and costs one probe on every other. The test
+/// proves the premise (the one statement alone fails on the foreign key and changes nothing),
+/// then that the route deletes the server, takes only that server's legacy rows (and the
+/// certificate by cascade), and leaves the other server's legacy row, the cluster-level row and
+/// every other table as they were. Without the legacy table (every other test of this suite) the
+/// route is unchanged.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_delete_on_a_database_with_the_legacy_enrollment_otps_table_still_works() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-legacy").await;
+    plant_unrelated_otps(&client, &built).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (web, db, cluster_a) = (
+        fixture.id("server_id"),
+        fixture.id("db_server_id"),
+        fixture.id("cluster_id"),
+    );
+    async fn legacy_table_present(client: &tokio_postgres::Client) -> bool {
+        client
+            .query_one(crate::LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[])
+            .await
+            .expect("probe")
+            .get::<_, bool>(0)
+    }
+    assert!(
+        !legacy_table_present(&client).await,
+        "the test schema has no legacy table"
+    );
+    client
+        .batch_execute(LEGACY_DOTNET_TABLES_SQL)
+        .await
+        .expect("create the legacy tables");
+    assert!(legacy_table_present(&client).await);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO enrollment_otps (id, cluster_id, server_id, otp_hash, type, expires_at) VALUES \
+             (gen_random_uuid(), '{cluster_a}', '{web}', 'h1', 'reconnect', NOW() + interval '1 hour'), \
+             (gen_random_uuid(), '{cluster_a}', '{web}', 'h2', 'enroll', NOW() - interval '1 hour'), \
+             (gen_random_uuid(), '{cluster_a}', '{db}', 'h3', 'reconnect', NOW() + interval '1 hour'), \
+             (gen_random_uuid(), '{cluster_a}', NULL, 'h4', 'enroll', NOW() + interval '1 hour'); \
+             INSERT INTO server_certificates (id, server_id, serial, not_before, not_after) VALUES \
+             (gen_random_uuid(), '{web}', 's1', NOW(), NOW() + interval '1 day'), \
+             (gen_random_uuid(), '{db}', 's2', NOW(), NOW() + interval '1 day')"
+        ))
+        .await
+        .expect("plant the legacy rows");
+
+    // the premise: the one statement alone is refused by the foreign key and deletes nothing
+    let before = whole_database(&client).await;
+    let blocked = client.execute(crate::DELETE_SERVER_SQL, &[&web]).await;
+    let message = format!(
+        "{:?}",
+        blocked.expect_err("the legacy foreign key blocks the row")
+    );
+    assert!(
+        message.contains("enrollment_otps_servers_server_id") || message.contains("23503"),
+        "{message}"
+    );
+    assert_eq!(
+        whole_database(&client).await,
+        before,
+        "a failed statement changes nothing"
+    );
+
+    let legacy_rows =
+        "SELECT coalesce(string_agg(otp_hash, ',' ORDER BY otp_hash), '') FROM enrollment_otps";
+    assert_eq!(scalar(&built, legacy_rows).await, "h1,h2,h3,h4");
+    let deleted = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(deleted.text(), "");
+    assert_eq!(
+        scalar(&built, legacy_rows).await,
+        "h3,h4",
+        "the server's legacy rows went, the other server's and the cluster-level row stay"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT string_agg(serial, ',') FROM server_certificates"
+        )
+        .await,
+        "s2",
+        "the certificate of the server went by cascade"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM servers WHERE id = '{server_id}'"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'"
+        )
+        .await,
+        "0",
+        "the unified code went with the one statement"
+    );
+    // a refused call (not found) runs no legacy delete and writes nothing
+    let after = whole_database(&client).await;
+    let again = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text());
+    assert_eq!(whole_database(&client).await, after);
 }
 
 // ---- QA of VEZHA-68: a delete that meets another delete of the same row ----

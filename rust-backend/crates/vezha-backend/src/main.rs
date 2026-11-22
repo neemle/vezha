@@ -13551,6 +13551,40 @@ const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
      ) \
      DELETE FROM servers WHERE id = $1";
 
+/// Is the legacy `enrollment_otps` table there? Only a database created by the retired .NET
+/// migrations (`InitialCreate`) has it: this repository's schema script never creates it. The
+/// probe keeps the statement below from ever naming a table that is missing (VEZHA-68 TL).
+const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str = "SELECT to_regclass('enrollment_otps') IS NOT NULL";
+/// `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON DELETE action), so a
+/// leftover row would fail the server's delete: the row goes first, as in the handler before
+/// VEZHA-68. (`server_certificates.server_id` cascades; `enrollment_otps.cluster_id` cascades.)
+const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHERE server_id = $1";
+
+/// Best effort and OUTSIDE the one statement of `DELETE_SERVER_SQL` (a missing table cannot be
+/// part of it): on a database without the legacy table nothing runs but the probe; an error of
+/// either query is logged and ignored, like the old handler's ignored deletes.
+async fn delete_legacy_enrollment_otps(client: &tokio_postgres::Client, server_id: Uuid) {
+    let present = match client
+        .query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[])
+        .await
+    {
+        Ok(row) => row.get::<_, bool>(0),
+        Err(err) => {
+            warn!(error = %err, "legacy enrollment_otps probe failed; skipping its cleanup");
+            return;
+        }
+    };
+    if !present {
+        return;
+    }
+    if let Err(err) = client
+        .execute(LEGACY_ENROLLMENT_OTPS_DELETE_SQL, &[&server_id])
+        .await
+    {
+        warn!(error = %err, %server_id, "legacy enrollment_otps cleanup failed");
+    }
+}
+
 async fn delete_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13563,6 +13597,10 @@ async fn delete_server(
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+
+        // a database built by the retired .NET migrations may still hold the legacy table that
+        // blocks the server's row (best effort, before the one statement, as it always was)
+        delete_legacy_enrollment_otps(client, server_id).await;
 
         // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
         client
