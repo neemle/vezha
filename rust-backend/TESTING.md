@@ -6317,6 +6317,41 @@ storable day still issued). The response shape is unchanged and the swagger text
 its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
 VEZHA-94 family).
 
+### VEZHA-86: defaults chosen for the licence lifecycle
+
+VEZHA-46 found that the state of a licence is kept consistently by no route. The ticket is the minimal
+slice with three DEFAULTS chosen by the TL, recorded here for the owner to overrule (a different rule is a
+small change of one statement each, with the snapshots below re-recorded). Defaults chosen: **(1)** deleting a
+licence deactivates its server assignments exactly as cancel does (`deactivated_at = CURRENT_DATE` on those
+not yet deactivated), in the SAME single statement (`DELETE_LICENSE_SQL`, a `WITH`; no `BEGIN` on the shared
+connection); the licence's `is_active` is left as it was. The server's effective level is unchanged by it
+(the resolver already ignored a deleted licence). **(2)** Pausing a CANCELLED licence is the 409
+`0x00080095` "license is cancelled and cannot be paused" (new, unique; the next free code of the
+platform-admin module after VEZHA-92's `0x00080092` to `0x00080094`); an unknown or a DELETED licence keeps
+the 404 `0x0008002E` (cancel also answers a deleted licence 404, so a deleted licence is "not found" on
+both routes, not a 409), and pausing a licence that is already paused is unchanged: the 404 `0x0008002E`
+"not found or already paused" with the first pause's time and reason left alone (idempotent in what it
+writes, not a 200). Pause still does not deactivate the assignments, and resume / un-pause, cancel, issue and
+assign are untouched. **(3)** `activeLicenseCount` of `GET /api/platform-admin/clusters` (both copies of the
+SQL: with and without `ownerId`) counts only the OWNER's licences that are `is_active` and not paused, not
+cancelled and not deleted (the entitlement check's "in force" of `licence_resolver::in_force` without its dates, which stay
+out of a count of rows); it is still the owner's count repeated on every cluster of that owner.
+
+Snapshots re-recorded on purpose: `platform_admin/delete_license_ok_deactivates_its_server_assignment`
+(was `..._leaves_its_server_assignment_active`: active assignments of web 2 -> 1),
+`platform_admin/pause_license_that_is_cancelled_is_a_conflict` (was `..._is_accepted`: 200 -> 409, paused
+licences 1 -> 1), `platform_admin/list_clusters_as_platform_admin` and, because it is the same SQL,
+`platform_admin/list_clusters_filtered_by_an_owner_with_inactive_licences` (the owner's count 3 -> 2: the
+paused licence no longer counts). Dedicated tests (`src/http_characterization_admin_tests.rs`):
+`the_licence_delete_is_one_statement_that_also_deactivates_the_assignments`,
+`deleting_a_licence_deactivates_its_assignments_and_only_those`,
+`a_failing_deactivation_leaves_the_licence_not_deleted` (a trigger on the assignment update: 500, nothing
+deleted),
+`deleting_a_licence_does_not_change_the_effective_level_of_its_server`,
+`a_cancelled_licence_cannot_be_paused_and_the_other_answers_are_unchanged`,
+`the_cluster_list_counts_only_the_licences_in_force`. `swagger.json` lists only the 200 of the pause route
+(no error code per route is documented there), so it is unchanged.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

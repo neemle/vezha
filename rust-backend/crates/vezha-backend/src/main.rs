@@ -10480,6 +10480,8 @@ async fn list_admin_clusters_db(
                  (SELECT COUNT(*) FROM licenses l \
                   WHERE l.customer_id = c.owner_id \
                   AND l.is_active = true \
+                  AND l.paused_at IS NULL \
+                  AND l.cancelled_at IS NULL \
                   AND l.deleted_at IS NULL) \
                   AS active_license_count, \
                  (SELECT COUNT(*) FROM alert_rules ar \
@@ -10504,6 +10506,8 @@ async fn list_admin_clusters_db(
                  (SELECT COUNT(*) FROM licenses l \
                   WHERE l.customer_id = c.owner_id \
                   AND l.is_active = true \
+                  AND l.paused_at IS NULL \
+                  AND l.cancelled_at IS NULL \
                   AND l.deleted_at IS NULL) \
                   AS active_license_count, \
                  (SELECT COUNT(*) FROM alert_rules ar \
@@ -14440,6 +14444,7 @@ async fn pause_license(
             concat!(
                 "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
                  WHERE id = $1 AND paused_at IS NULL AND deleted_at IS NULL \
+                   AND cancelled_at IS NULL \
                  RETURNING id, customer_id, level, start_date, duration_months, \
                            end_date, paused_at, pause_reason, created_by_user_id, \
                            created_at, is_active, cancelled_at, cancel_reason, \
@@ -14449,8 +14454,32 @@ async fn pause_license(
             &[&license_id, &payload.reason],
         )
         .await
-        .map_err(|e| db_error("failed to pause license", e))?
-        .ok_or_else(|| ApiError::not_found(0x0008002E, "license not found or already paused"))?;
+        .map_err(|e| db_error("failed to pause license", e))?;
+
+    let Some(row) = row else {
+        // Nothing was written (the guard `cancelled_at IS NULL` is part of the UPDATE, VEZHA-86).
+        // A licence that is cancelled and not deleted is a conflict; an unknown or deleted one,
+        // and one that is already paused, keep the 404 they always had (cancel answers a deleted
+        // licence 404 as well).
+        let cancelled = client
+            .query_opt(
+                "SELECT 1 FROM licenses \
+                 WHERE id = $1 AND deleted_at IS NULL AND cancelled_at IS NOT NULL",
+                &[&license_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up license", e))?;
+        if cancelled.is_some() {
+            return Err(ApiError::conflict(
+                0x00080095,
+                "license is cancelled and cannot be paused",
+            ));
+        }
+        return Err(ApiError::not_found(
+            0x0008002E,
+            "license not found or already paused",
+        ));
+    };
 
     Ok(Json(license_response_from_row(&row)))
 }
@@ -14503,19 +14532,33 @@ async fn delete_license(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let updated = client
-        .execute(
-            "UPDATE licenses SET deleted_at = NOW() \
-             WHERE id = $1 AND deleted_at IS NULL",
-            &[&license_id],
-        )
+    let deleted = client
+        .query_opt(DELETE_LICENSE_SQL, &[&license_id])
         .await
         .map_err(|e| db_error("failed to delete license", e))?;
-    if updated == 0 {
+    if deleted.is_none() {
         return Err(ApiError::not_found(0x00080032, "license not found"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// The one statement of `delete_license` (VEZHA-86). Deleting a licence deactivates its server
+/// assignments exactly as `cancel_license` does (`deactivated_at = CURRENT_DATE` on the ones not
+/// yet deactivated), in the SAME statement: an error in either step undoes the other, so no
+/// licence is deleted with its assignments left active and none is deactivated for a licence
+/// that stayed. No `BEGIN`: the pool's one connection is shared by every task (the precedent is
+/// `ISSUE_LICENSE_SQL` / `DELETE_SERVER_SQL`). The row returned exists if and only if the
+/// licence was deleted now (an unknown or an already deleted one returns nothing and writes
+/// nothing). The licence's `is_active` is left alone, as before; the server's effective level
+/// does not change (the resolver already ignores a deleted licence).
+const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
+       UPDATE licenses SET deleted_at = NOW() \
+       WHERE id = $1 AND deleted_at IS NULL RETURNING id \
+     ), released AS ( \
+       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
+       WHERE license_id IN (SELECT id FROM deleted) AND deactivated_at IS NULL RETURNING id \
+     ) \
+     SELECT id FROM deleted";
 
 /// The statement of `issue_license_to_server`. Parameters: `$1` server, `$2` licence id, `$3`
 /// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
