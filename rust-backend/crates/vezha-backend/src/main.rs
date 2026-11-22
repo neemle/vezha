@@ -3119,6 +3119,26 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- VEZHA-116: one row for every notification the worker could not deliver (a permanent failure, or the
+-- last of its attempts failed). No message text, no address, no chat id, no bot token, no error text:
+-- the channel id (NULL when the channel was deleted or never found), the incident id (NULL when the
+-- message names none), the kind (alert / group_alert / resolved / other), the channel type, the number of
+-- attempts and the CLASS of the last error (a fixed word). No foreign keys, so a record outlives its
+-- channel and incident. The worker keeps the newest 1000 rows (every insert prunes the older ones,
+-- `notify::retry::DEAD_LETTER_MAX_ROWS`). A plain CREATE ... IF NOT EXISTS is the whole migration: the
+-- table is new, so there are no existing rows for an index to fail on (the DO block of VEZHA-135/92 guards
+-- UNIQUE indexes over data that may already hold duplicates).
+CREATE TABLE IF NOT EXISTS notification_dead_letters (
+    id BIGSERIAL PRIMARY KEY,
+    channel_id UUID NULL,
+    incident_id UUID NULL,
+    kind TEXT NOT NULL,
+    channel_type TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    error_class TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS geo_blocks (
     id UUID PRIMARY KEY,
     customer_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -3474,6 +3494,10 @@ SELECT add_retention_policy('metric_samples_1m',
 
 async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
+    if matches!(mode, ServiceMode::AlertEvaluator) {
+        // VEZHA-116: the host of the incident link; a value that is not a base URL stops the start
+        notify::incident_link::configure(&env_lookup).map_err(|message| anyhow!(message))?;
+    }
     let aux_state = Arc::new(build_aux_mode_state(mode).await?);
     let mode_name = aux_state.mode;
 
@@ -7833,7 +7857,7 @@ async fn list_my_alert_rules(
 async fn update_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, rule_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, rule_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateAlertRuleRequest>,
 ) -> Result<Json<AlertRuleResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -7850,10 +7874,18 @@ async fn update_alert_rule(
             return Err(ApiError::not_found(0x00050005, "alert rule not found"));
         };
         let existing_rule = alert_rule_from_row(&existing);
+        // VEZHA-121: a rule of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, existing_rule.cluster_id, || {
+            ApiError::not_found(0x00050005, "alert rule not found")
+        })?;
 
         if existing_rule.user_id != auth.user_id && !auth.is_admin {
             return Err(ApiError::forbidden(0x00050006, "alert rule update denied"));
         }
+        require_cluster_access_db(client, existing_rule.cluster_id, &auth, || {
+            ApiError::forbidden(0x00050006, "alert rule update denied")
+        })
+        .await?;
         // After the access check, on the request merged with the stored flags; nothing is
         // written before it passes (VEZHA-107).
         validate_alert_rule_update(&payload, &existing_rule)?;
@@ -7986,8 +8018,19 @@ async fn update_alert_rule(
         .alert_rules
         .get(&rule_id)
         .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, rule.cluster_id, || {
+        ApiError::not_found(0x00050007, "alert rule not found")
+    })?;
 
     if rule.user_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
+    }
+    if !store
+        .clusters
+        .get(&rule.cluster_id)
+        .is_some_and(|cluster| has_cluster_access(store, cluster, &auth))
+    {
         return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
     // Same checks as the database path, before the first field is applied (VEZHA-107).
@@ -8051,7 +8094,7 @@ async fn update_alert_rule(
 async fn delete_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, rule_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, rule_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
@@ -8060,16 +8103,27 @@ async fn delete_alert_rule(
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
-            .query_opt("SELECT user_id FROM alert_rules WHERE id = $1", &[&rule_id])
+            .query_opt(
+                "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
+                &[&rule_id],
+            )
             .await
-            .map_err(|err| db_error("failed to load alert rule owner", err))?;
-        let owner_id = owner_row
-            .map(|row| row.get::<_, Uuid>("user_id"))
+            .map_err(|err| db_error("failed to load alert rule owner", err))?
             .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
+        let owner_id: Uuid = owner_row.get("user_id");
+        let rule_cluster: Uuid = owner_row.get("cluster_id");
+        // VEZHA-121: a rule of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, rule_cluster, || {
+            ApiError::not_found(0x00050009, "alert rule not found")
+        })?;
 
         if owner_id != auth.user_id && !auth.is_admin {
             return Err(ApiError::forbidden(0x0005000A, "alert rule delete denied"));
         }
+        require_cluster_access_db(client, rule_cluster, &auth, || {
+            ApiError::forbidden(0x0005000A, "alert rule delete denied")
+        })
+        .await?;
 
         client
             .execute("DELETE FROM alert_rules WHERE id = $1", &[&rule_id])
@@ -8082,13 +8136,24 @@ async fn delete_alert_rule(
     }
 
     let mut store = state.store.write().await;
-    let owner_id = store
+    let (owner_id, rule_cluster) = store
         .alert_rules
         .get(&rule_id)
-        .map(|rule| rule.user_id)
+        .map(|rule| (rule.user_id, rule.cluster_id))
         .ok_or_else(|| ApiError::not_found(0x0005000B, "alert rule not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, rule_cluster, || {
+        ApiError::not_found(0x0005000B, "alert rule not found")
+    })?;
 
     if owner_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
+    }
+    if !store
+        .clusters
+        .get(&rule_cluster)
+        .is_some_and(|cluster| has_cluster_access(&store, cluster, &auth))
+    {
         return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
     }
 
@@ -8280,7 +8345,7 @@ async fn list_incidents_by_cluster(
 async fn get_incident(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<IncidentResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -8299,6 +8364,10 @@ async fn get_incident(
             return Err(incident_visibility::incident_not_found(0x00040005));
         };
         let incident = incident_from_row(&incident_row);
+        // VEZHA-121: an incident of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+            incident_visibility::incident_not_found(0x00040005)
+        })?;
 
         let cluster_row = client
             .query_opt(
@@ -8339,6 +8408,10 @@ async fn get_incident(
         .incidents
         .get(&incident_id)
         .ok_or_else(|| ApiError::not_found(0x00040008, "incident not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+        ApiError::not_found(0x00040008, "incident not found")
+    })?;
 
     let cluster = store
         .clusters
@@ -8355,7 +8428,7 @@ async fn get_incident(
 async fn get_incident_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<IncidentEventResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -8371,6 +8444,10 @@ async fn get_incident_events(
             return Err(incident_visibility::incident_not_found(0x0004000B));
         };
         let incident = incident_from_row(&incident_row);
+        // VEZHA-121: an incident of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+            incident_visibility::incident_not_found(0x0004000B)
+        })?;
 
         let cluster_row = client
             .query_opt(
@@ -8430,6 +8507,10 @@ async fn get_incident_events(
         .incidents
         .get(&incident_id)
         .ok_or_else(|| ApiError::not_found(0x0004000E, "incident not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+        ApiError::not_found(0x0004000E, "incident not found")
+    })?;
 
     let cluster = store
         .clusters
@@ -8446,7 +8527,7 @@ async fn get_incident_events(
 async fn get_incident_metric_snapshots(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<IncidentMetricSnapshotResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -8466,6 +8547,10 @@ async fn get_incident_metric_snapshots(
         return Err(incident_visibility::incident_not_found(0x00040012));
     };
     let incident = incident_from_row(&incident_row);
+    // VEZHA-121: an incident of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+        incident_visibility::incident_not_found(0x00040012)
+    })?;
 
     let cluster_row = client
         .query_opt(
@@ -13510,7 +13595,7 @@ async fn list_alert_rule_groups(
 async fn get_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, group_id)): AxumPath<(String, String)>,
 ) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
@@ -13536,6 +13621,10 @@ async fn get_alert_rule_group(
 
     let owner_id: Uuid = row.get("owner_id");
     let cluster_id: Uuid = row.get("cluster_id");
+    // VEZHA-121: a group of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, cluster_id, || {
+        ApiError::not_found(0x00050014, "group not found")
+    })?;
     let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
@@ -13634,7 +13723,7 @@ async fn create_alert_rule_group(
 async fn update_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, group_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateAlertRuleGroupRequest>,
 ) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -13658,15 +13747,19 @@ async fn update_alert_rule_group(
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
+    // VEZHA-121: a group of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, meta.get::<_, Uuid>("cluster_id"), || {
+        ApiError::not_found(0x0005001A, "group not found")
+    })?;
     if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001B, "group update denied"));
     }
-    // The update is allowed to the group's creator whether or not they still have access to the
-    // cluster, but GET refuses a caller without it (0x00050015): such a caller must not read the
-    // nested rules (other users' rules, their targets and channels) through the write answer
-    // (VEZHA-118 QA). Decided before the write, with the gate GET uses.
-    let may_read_rules =
-        has_cluster_access_db(client, meta.get::<_, Uuid>("cluster_id"), owner_id, &auth).await?;
+    // VEZHA-121: the creator of a group who has left its cluster no longer updates it (VEZHA-118
+    // let them, and answered `rules: []` so that they could not read the nested rules; a caller
+    // without access is now refused, with the gate GET uses, before anything is written).
+    if !has_cluster_access_db(client, meta.get::<_, Uuid>("cluster_id"), owner_id, &auth).await? {
+        return Err(ApiError::forbidden(0x0005001B, "group update denied"));
+    }
 
     // `name` and `cooldownSeconds` are NOT NULL, so a `null` there keeps (as absent does);
     // `channelsJson` is nullable: absent keeps, `null` or a blank text clears (VEZHA-119).
@@ -13693,12 +13786,8 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
-    // the answer nests the group's rules exactly as GET does (VEZHA-118), for a caller GET lets read them
-    let rules = if may_read_rules {
-        load_alert_rule_group_rules(client, group_id).await?
-    } else {
-        Vec::new()
-    };
+    // the answer nests the group's rules exactly as GET does (VEZHA-118)
+    let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -13715,7 +13804,7 @@ async fn update_alert_rule_group(
 async fn delete_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, group_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
@@ -13728,7 +13817,7 @@ async fn delete_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
              JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
             &[&group_id],
         )
@@ -13738,7 +13827,15 @@ async fn delete_alert_rule_group(
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
+    let group_cluster: Uuid = meta.get("cluster_id");
+    // VEZHA-121: a group of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, group_cluster, || {
+        ApiError::not_found(0x0005001D, "group not found")
+    })?;
     if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
+    }
+    if !has_cluster_access_db(client, group_cluster, owner_id, &auth).await? {
         return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
     }
 
@@ -13956,7 +14053,7 @@ async fn create_process_favorite(
 async fn delete_process_favorite(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, favorite_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, favorite_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let favorite_id = parse_uuid(&favorite_id)?;
@@ -13969,7 +14066,7 @@ async fn delete_process_favorite(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT pf.user_id, c.owner_id \
+            "SELECT pf.user_id, pf.cluster_id, c.owner_id \
              FROM process_favorites pf \
              JOIN clusters c ON c.id = pf.cluster_id \
              WHERE pf.id = $1",
@@ -13981,7 +14078,15 @@ async fn delete_process_favorite(
 
     let fav_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
+    let fav_cluster: Uuid = meta.get("cluster_id");
+    // VEZHA-121: a favourite of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, fav_cluster, || {
+        ApiError::not_found(0x000F0008, "favorite not found")
+    })?;
     if fav_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
+    }
+    if !has_cluster_access_db(client, fav_cluster, owner_id, &auth).await? {
         return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
     }
 
@@ -16514,31 +16619,78 @@ async fn send_email_within(
     body: &str,
     connect_timeout: StdDuration,
 ) -> Result<(), ApiError> {
+    send_email_classified(config, to, subject, body, connect_timeout)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// Why a mail could not be sent, for the notification worker's retry (VEZHA-116): the failure as
+/// [`send_email_within`] has always returned it, plus whether a later attempt can succeed.
+struct MailFailure {
+    error: ApiError,
+    /// A fixed word for the class of failure (never a reply text, an address or a host):
+    /// `smtp_transient` (4xx), `timeout` and `network` can pass; `smtp_permanent` (5xx),
+    /// `smtp_setup` (TLS, client) and `invalid_request` (an address, a sender or a relay setting
+    /// that cannot be built into a message) cannot. `notify::retry::FailureClass::from_mail` reads it.
+    class: &'static str,
+}
+
+impl MailFailure {
+    fn permanent(class: &'static str, error: ApiError) -> Self {
+        MailFailure { error, class }
+    }
+}
+
+/// [`send_email_within`] that also says what kind of failure it was. The message and the code of
+/// the error are exactly those `send_email_within` returned before.
+async fn send_email_classified(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    connect_timeout: StdDuration,
+) -> Result<(), MailFailure> {
     use lettre::message::header::ContentType;
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
-    let email =
-        lettre::Message::builder()
-            .from(config.from.parse().map_err(|e| {
-                ApiError::internal(0x00FF0008, format!("invalid from address: {e}"))
-            })?)
-            .to(to
-                .parse()
-                .map_err(|e| ApiError::internal(0x00FF0009, format!("invalid to address: {e}")))?)
-            .subject(subject)
-            .header(ContentType::TEXT_PLAIN)
-            .body(body.to_string())
-            .map_err(|e| ApiError::internal(0x00FF000A, format!("failed to build email: {e}")))?;
+    let email = lettre::Message::builder()
+        .from(config.from.parse().map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF0008, format!("invalid from address: {e}")),
+            )
+        })?)
+        .to(to.parse().map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF0009, format!("invalid to address: {e}")),
+            )
+        })?)
+        .subject(subject)
+        .header(ContentType::TEXT_PLAIN)
+        .body(body.to_string())
+        .map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF000A, format!("failed to build email: {e}")),
+            )
+        })?;
     let creds = Credentials::new(config.user.clone(), config.pass.clone());
     #[cfg(not(test))]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
-        .map_err(|e| ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")))?;
+    let relay =
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host).map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")),
+            )
+        })?;
     // TEST BUILDS ONLY (VEZHA-47): the same transport without the TLS upgrade
     // and for loopback hosts only; see `mail_stub`. Production is unchanged.
     #[cfg(test)]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(mail_stub::checked_host(
-        &config.host,
-    )?);
+    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+        mail_stub::checked_host(&config.host)
+            .map_err(|e| MailFailure::permanent("invalid_request", e))?,
+    );
     let mailer = relay
         .port(config.port)
         .credentials(creds)
@@ -16552,7 +16704,24 @@ async fn send_email_within(
         // is scrubbed of the recipient before it is logged AND before it is returned (VEZHA-239).
         let shown = redact_mail_address(&e.to_string(), to);
         error!(recipient_domain = %recipient, %subject, error = %shown, "failed to send email");
-        ApiError::internal(0x00FF000C, format!("failed to send email: {shown}"))
+        // permanent: a 5xx reply (an unknown mailbox, a refused login, a refused message), a TLS
+        // problem or a client error; everything else (a refused or dropped connection, a
+        // timeout, a 4xx reply) can pass
+        let class = if e.is_permanent() {
+            "smtp_permanent"
+        } else if e.is_tls() || e.is_client() {
+            "smtp_setup"
+        } else if e.is_transient() {
+            "smtp_transient"
+        } else if e.is_timeout() {
+            "timeout"
+        } else {
+            "network"
+        };
+        MailFailure {
+            error: ApiError::internal(0x00FF000C, format!("failed to send email: {shown}")),
+            class,
+        }
     })?;
     info!(recipient_domain = %recipient, %subject, "email sent");
     Ok(())
@@ -21633,7 +21802,61 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
 /// owner's either, so it is refused like any other cluster (a malformed id used to be ignored
 /// by every route but the terminal).
 fn path_cluster_owns_server(path_cluster: &str, server_cluster: Uuid) -> bool {
-    Uuid::parse_str(path_cluster).is_ok_and(|path| path == server_cluster)
+    path_cluster_owns(path_cluster, server_cluster)
+}
+
+/// The comparison itself, for any object that belongs to one cluster (a server, VEZHA-145; an
+/// alert rule, rule group, process favourite or incident, VEZHA-121): the `{cluster_id}` of the
+/// path names the object's cluster. A path id that is not a UUID is not the cluster's either.
+fn path_cluster_owns(path_cluster: &str, object_cluster: Uuid) -> bool {
+    Uuid::parse_str(path_cluster).is_ok_and(|path| path == object_cluster)
+}
+
+/// VEZHA-121: the ONE rule of every id-addressed route under `/api/clusters/{cluster_id}/...` that
+/// is not a server sub-resource (alert rule update / delete, rule group get / update / delete,
+/// process favourite delete, incident get / events / metrics; acknowledge binds the incident in
+/// its own statement). The object the id names must belong to the path cluster, and a path that
+/// is not its cluster answers exactly like an unknown id of the route (`unknown` is the route's
+/// own not-found answer: the same status, code and text), for every caller and before membership
+/// is looked at, so the answer is no oracle for an object of a cluster the caller is not in.
+fn require_object_in_path_cluster(
+    path_cluster: &str,
+    object_cluster: Uuid,
+    unknown: impl FnOnce() -> ApiError,
+) -> Result<(), ApiError> {
+    if path_cluster_owns(path_cluster, object_cluster) {
+        Ok(())
+    } else {
+        Err(unknown())
+    }
+}
+
+/// VEZHA-121: the write routes that gate on the object's creator (rule, group, favourite) also
+/// need the caller to have access to the cluster the object is bound to (the path cluster, once
+/// `require_object_in_path_cluster` passed): a creator who has left the cluster no longer acts in
+/// it. The platform admin and the cluster owner pass as in `has_cluster_access_db`; `denied` is
+/// the route's own 403. The rule routes load no cluster row, so they use this; the group and
+/// favourite routes already join the cluster's owner and call `has_cluster_access_db` directly.
+async fn require_cluster_access_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+    denied: impl FnOnce() -> ApiError,
+) -> Result<(), ApiError> {
+    let owner_id = client
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster owner", err))?
+        .map(|row| row.get::<_, Uuid>("owner_id"));
+    match owner_id {
+        Some(owner_id) if has_cluster_access_db(client, cluster_id, owner_id, auth).await? => {
+            Ok(())
+        }
+        _ => Err(denied()),
+    }
 }
 
 /// A server sub-resource route acts on the cluster that OWNS the server and refuses a path

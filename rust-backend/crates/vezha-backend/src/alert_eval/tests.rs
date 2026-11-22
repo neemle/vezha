@@ -3641,6 +3641,8 @@ mod qa133;
 mod qa133_lifecycle;
 // VEZHA-115: sequence 0 restarts the window; a restart is indeterminate
 mod dev115;
+// VEZHA-116: the host of the incident link is configured
+mod dev116;
 
 // VEZHA-113: one effective cooldown for firing and auto-resolve, one orphan lifetime
 mod dev113;
