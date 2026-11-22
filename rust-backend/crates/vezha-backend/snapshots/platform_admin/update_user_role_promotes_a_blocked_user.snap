@@ -7,7 +7,7 @@ PUT /api/platform-admin/users/{blocked_user_id}/role
 content-type: application/json
 
 {
-  "blockedAt": null,
+  "blockedAt": "<ts>",
   "createdAt": "<ts>",
   "deletedAt": null,
   "id": "<blocked>",
