@@ -5712,6 +5712,33 @@ unchanged).
   - The exact-period test depends on real time being short between the welcome and the 29 s check (see
     item 2); on a machine so loaded that three attempts in a row take more than 700 ms the test fails
     with that message and is not a finding about the period.
+- **TL review (VEZHA-183).** The ticket's commits touch no production file (`git diff a4144b91 <ticket tip>
+  --stat`: TESTING.md, `fake_agent.rs` (cfg(test) and the test helpers), `grpc_ingress_tests.rs`,
+  `policy_refresh_tests.rs` and one note string).
+  - *`FRESH` = 700 ms kept.* Measured (4 CPUs, 8 test threads, the whole `grpc_ingress_tests` suite alongside,
+    once with a compile running too): the 29 s check comes at 201 to 202 ms of real time (the 200 ms `ABSENCE`),
+    the refresh at 30 s arrives 4 to 31 ms later, and the second period ends at 412 to 443 ms. So 400 ms of the
+    budget are the two fixed absence waits and the variable part (the database reads of a refresh) is 12 to 31 ms
+    against 290 ms of room: a host about 10 times slower still fits, and all three attempts must be slower to
+    fail. A period of 31 s delivers its refresh 1.004 to 1.007 s after the welcome in every attempt (3 of 3), so
+    the bound has about 300 ms of room on that side too; 850 ms would buy 150 ms of headroom and cost half of that
+    margin. `ABSENCE` must not be cut instead (a refresh slower than `ABSENCE` after an early timer would let a
+    29 s period pass as silent). Not changed. One residual: a stall of more than about 600 ms of the test thread
+    between the start of the policy loop and the test reading the welcome is not counted by `began` and could fire
+    the 60 s tick at the second 29 s check (a spurious failure, never a false pass).
+  - *Geo test.* Each `World::create` is its own clone of the template database (`TestDb`, dropped on success,
+    error and panic), so the `global_geo_blocks` row of `the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported`
+    lives in a database nobody else reads, and the test deletes it itself before its last check. The three refreshes
+    land on the ticks at 30, 60 and 90 s of the interval (burst catch-up): each jump takes exactly one.
+  - *`start_on_free_port`* waits for the bind signal with `LOADED_STEP` (a hang detector, like the other waits of
+    the fake agent since VEZHA-142), not `STEP`.
+  - *Mutations (TL, on throw-away copies, all caught):* policy loop `geoip` -> `None` (the geo test fails at the
+    Ignore check); interval 31 s (the period test: three attempts of 1.004 to 1.007 s each, then the slow-machine
+    panic); interval 29 s ("a message after 29 s of the period"); `rpc_shape` reading the request for the server
+    side (`the_stream_direction_of_an_rpc_is_read_from_its_line` and
+    `a_planted_change_of_direction_in_the_protos_is_caught_by_the_guard` fail); `start_on_port_from` counting a
+    server whose bind failed as ready (`a_port_held_by_a_foreign_listener_is_not_counted_as_ours` and
+    `eight_foreign_ports_in_a_row_fail_the_start_with_a_message` fail).
 
 ### Caller classes of the pool and its cooldown (VEZHA-251)
 
