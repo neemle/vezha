@@ -748,6 +748,45 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- The four user PUTs (VEZHA-87): `PUT users/{id}/license|pause|ip-policy|role` are each ONE
+  statement, `UPDATE app_users SET ... WHERE id = $1 AND deleted_at IS NULL RETURNING <the whole row
+  with blocked_at and deleted_at>`; the answer is built from the returned row and the in-memory user
+  entry by a blind insert of that returned row (OWNER NOTE, two cache races left open on purpose:
+  the cache write comes AFTER the UPDATE's commit, so (a) a PUT that committed just before a
+  customer delete can insert its row after the delete evicted the entry and bring the tombstone back
+  into the in-memory cache, and (b) two concurrent PUTs can write the cache in the reverse of their
+  commit order and leave the older row cached. The database is right in both cases; the cache is
+  corrected by the next write to that user or a restart, and a deleted account is still refused by
+  the in-memory handlers and filtered out of the lists. The VEZHA-87 QA closed both with a helper that
+  re-read the row while holding the STORE WRITE LOCK across one database round trip; the TL review
+  dropped it: the pool is ONE shared connection with no statement timeout, so a statement queued
+  behind a stalled one (a network that drops packets) would hold the lock of the whole in-memory
+  store, which every authenticated request takes, for as long as the stall lasts, a freeze the
+  blind insert cannot cause. A safe fix needs a version of the row (a column or a generation
+  counter in the store) so the check can be made without the lock held across I/O: a ticket of
+  its own. Measured: the admin snapshot case took the same time with and without the helper
+  within load noise, so it was no hang, only a slow case on a busy host). The test
+  `the_legacy_mirror_follows_an_active_account...`
+  shows `ensure_legacy_user_row`, which re-reads the user without the `deleted_at` filter, is never
+  reached for an account that was already deleted: the guarded UPDATE answers 404 first; one deleted
+  in the few statements between is mirrored with the data it had, and the legacy tables have no
+  tombstone column to resurrect). A blocked account's answer shows its real `blockedAt` (the instant the customer
+  list shows), a deleted account is not modified and gets the route's own "user not found" 404
+  (0x00080016 / 0x00080018 / 0x0008001B / 0x0008001E; without a database 0x00080017 / 0x00080019 /
+  0x0008001C / 0x0008001F), the same as an id that never existed, and no cache entry is written for
+  it. Two VEZHA-46 snapshots changed on purpose and nothing else: the case
+  `update_user_license_of_a_deleted_user_still_works` (200, the tombstone edited) is now
+  `update_user_license_of_a_deleted_user_is_not_found` (404), and `update_user_role_promotes_a_blocked_user`
+  shows the blocked user's `blockedAt` instead of null; the matching `PINNED_QUESTIONABLE` entry is gone.
+  Dedicated tests at the end of `http_characterization_admin_tests.rs` prove the rest for all four
+  routes: a blocked account's answer and cache entry carry the stored `blockedAt`; a deleted account
+  answers the unknown-user 404, keeps its row and gets no cache entry; an active account is updated
+  and its cache entry is the answer; a PUT held at the row lock (waiting in `pg_stat_activity`, as in
+  VEZHA-89's block test) answers and caches the block another session committed while it waited, and
+  one that waited for a rival that deleted the account answers 404 and writes neither the row nor the
+  cache; and, without a database, a blocked user in the store shows its `blockedAt` and a deleted one
+  is the 404 (plain tier). Left alone, each a ticket of its own: the role PUT's lack of lasting effect
+  (VEZHA-84), `platformPaused` never being read (VEZHA-91), VEZHA-88.
 - The pool connection of the customer block / unblock / delete handlers (VEZHA-97). What
   `_pool_guard` was: not a semaphore permit and not a checkout. `PgPool` owns ONE shared
   connection (`Arc<tokio_postgres::Client>` behind an `RwLock`; there is no connection count and
