@@ -5291,7 +5291,8 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
 /// a session lock that a cancelled request would leak) or a database guarantee (a partial unique
 /// index on the active assignments of a server, which needs a migration and a clean-up of the
 /// servers that already hold two: VEZHA-86). This test pins the gap as it is, so that adding
-/// either guard flips it on purpose.
+/// either guard flips it on purpose: it documents a KNOWN GAP and goes RED when a guard lands
+/// (then it is rewritten to expect one active assignment, not deleted).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap()
