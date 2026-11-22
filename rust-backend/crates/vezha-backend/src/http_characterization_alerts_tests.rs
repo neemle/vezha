@@ -224,8 +224,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots (VEZHA-119)",
     ),
     (
-        "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once",
-        "an incident's server is named three ways: the list uses alias, else hostname (`web-01.example.test`), else name; GET incident uses alias (when not empty), else name (`web-01`); the acknowledge answer has `serverName: null`. The list's COALESCE does not skip an EMPTY alias, so a server whose alias is '' is listed with `serverName: \"\"` (list_incidents_of_an_empty_cluster) while GET shows its name (get_incident_of_a_server_with_an_empty_alias_uses_its_name). Proven by the snapshots (VEZHA-120)",
+        "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once / the_same_incident_names_its_server_alike_on_the_list_the_read_and_the_acknowledge_for_every_role (dedicated test)",
+        "FIXED by VEZHA-120 (the snapshots were re-recorded, see TESTING.md). An incident's server was named three ways: the list used alias, else hostname (`web-01.example.test`), else name (an EMPTY alias was kept as `\"\"`, list_incidents_of_an_empty_cluster); GET incident used alias (when not empty), else name (`web-01`); the acknowledge answer had `serverName: null`. Now ONE select (`INCIDENT_WITH_SERVER_NAME_SQL`) feeds all three: alias unless empty, else name, `null` only when the server row does not exist. Proven by the snapshots and the dedicated differential test of every route and role (VEZHA-120)",
     ),
     (
         "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_accepted / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
@@ -6923,7 +6923,9 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     assert_eq!(incident["severity"], "Critical");
     assert_eq!(incident["type"], "MetricAlert");
     assert_eq!(incident["isGlobal"], false);
-    assert_eq!(incident["serverName"], "web-01.example.test");
+    // VEZHA-120: the name of the server (its alias unless empty), not its hostname as the list
+    // said before, the value the by-id read and the acknowledge answer carry
+    assert_eq!(incident["serverName"], "web-01");
     assert!(incident["acknowledgedAt"].is_null() && incident["endedAt"].is_null());
     let metadata: serde_json::Value =
         serde_json::from_str(incident["metadataJson"].as_str().unwrap()).unwrap();
@@ -10669,4 +10671,299 @@ async fn the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each
             "{cluster}"
         );
     }
+}
+
+// ---- VEZHA-120: one name for the server of an incident ------------------------------------------
+//
+// The incident object has ONE server field pair, `serverId` and `serverName` (events and metrics
+// answer no server at all). Before VEZHA-120 the list resolved `serverName` as alias, else
+// hostname, else name (an empty alias was kept as ""), GET as alias (when not empty), else name,
+// and the acknowledge answer never resolved it (`null`). Now ONE SQL fragment
+// (`INCIDENT_SERVER_NAME_SQL`) is part of the select of all three, so the same incident carries
+// the same pair on every route and for every role that may see it.
+
+/// A server that is deleted again right after (the server-delete route removes the incidents of
+/// the server, so only the database can leave one behind), an incident of it, and a non-global
+/// incident of the rule that targets the Manager (the Manager may see and acknowledge it).
+const NAMING_WORLD_SQL: &str = r#"
+INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, alias,
+                     ip_stick_mode, agent_version, arch, created_at) VALUES
+  ('d1200000-0000-0000-0000-000000000001', '{cluster_id}', 'gone-01', 'gone-01.example.test', 'linux', '', false, 'Active',
+   'gone alias', true, '0.8.30', 'x86_64', NOW() - interval '1 day');
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, ended_at, created_at, metadata_json) VALUES
+  ('d1200000-0000-0000-0000-0000000000a1', '{cluster_id}', 'naming: server deleted', 'd1200000-0000-0000-0000-000000000001', 'MetricAlert', 'Warning', false, NOW() - interval '25 minutes', NULL, NOW() - interval '25 minutes', NULL),
+  ('d1200000-0000-0000-0000-0000000000a2', '{cluster_id}', 'naming: the manager rule', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '26 minutes', NULL, NOW() - interval '26 minutes', '{"rule_id":"{manager_rule_id}"}');
+DELETE FROM servers WHERE id = 'd1200000-0000-0000-0000-000000000001';
+"#;
+
+const NAMING_GONE_SERVER: &str = "d1200000-0000-0000-0000-000000000001";
+const NAMING_GONE_INCIDENT: &str = "d1200000-0000-0000-0000-0000000000a1";
+const NAMING_MANAGERS_INCIDENT: &str = "d1200000-0000-0000-0000-0000000000a2";
+
+type NamingPair = (serde_json::Value, serde_json::Value);
+
+/// `serverId` and `serverName` of an incident object; both keys must be present (a missing key
+/// and a `null` are different answers).
+fn naming_pair(route: &str, incident: &serde_json::Value) -> NamingPair {
+    let object = incident
+        .as_object()
+        .unwrap_or_else(|| panic!("{route}: {incident}"));
+    for key in ["serverId", "serverName"] {
+        assert!(
+            object.contains_key(key),
+            "{route}: no `{key}` in {incident}"
+        );
+    }
+    (incident["serverId"].clone(), incident["serverName"].clone())
+}
+
+async fn naming_list(built: &Built, who: Who, cluster: &str) -> Vec<serde_json::Value> {
+    let path = format!("/api/clusters/{{{cluster}}}/incidents?pageSize=100");
+    let list = call(built, Some(who), "GET", &path, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    list.json()["items"].as_array().expect("items").clone()
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_same_incident_names_its_server_alike_on_the_list_the_read_and_the_acknowledge_for_every_role()
+ {
+    use serde_json::json;
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, NAMING_WORLD_SQL).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let web = fixture.id("server_id").to_string();
+    let db = fixture.id("db_server_id").to_string();
+    let cache = fixture.id("empty_alias_server_id").to_string();
+
+    // (incident, label, expected pair): a server whose hostname is not its name (the old list
+    // said the hostname), an alias (kept), no server (a global incident), a server that no longer
+    // exists, the Manager's own rule
+    let cluster_a: Vec<(String, &str, NamingPair)> = vec![
+        (
+            fixture.id("incident_id").to_string(),
+            "web",
+            (json!(web), json!("web-01")),
+        ),
+        (
+            fixture.id("resolved_incident_id").to_string(),
+            "alias",
+            (json!(db), json!("primary db")),
+        ),
+        (
+            fixture.id("cluster_incident_id").to_string(),
+            "global",
+            (json!(null), json!(null)),
+        ),
+        (
+            NAMING_GONE_INCIDENT.to_string(),
+            "deleted",
+            (json!(NAMING_GONE_SERVER), json!(null)),
+        ),
+        (
+            NAMING_MANAGERS_INCIDENT.to_string(),
+            "manager-rule",
+            (json!(web), json!("web-01")),
+        ),
+    ];
+    // a server whose alias is EMPTY (the old list said "")
+    let cluster_c: (String, &str, NamingPair) = (
+        fixture.id("empty_alias_incident_id").to_string(),
+        "empty-alias",
+        (json!(cache), json!("cache-01")),
+    );
+
+    // the stored data: the hostname really differs from the name, the alias is really empty, the
+    // server of one incident is really gone
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT hostname FROM servers WHERE id = '{server_id}'"
+        )
+        .await,
+        "web-01.example.test"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT '[' || alias || ']' FROM servers WHERE id = '{empty_alias_server_id}'"
+        )
+        .await,
+        "[]"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT count(*)::text FROM servers WHERE id = '{NAMING_GONE_SERVER}'")
+        )
+        .await,
+        "0"
+    );
+
+    // every row is recorded in the table and checked at the end, so a failure shows ALL the
+    // routes that disagree and not only the first one
+    let mut table: Vec<String> = Vec::new();
+    let mut wrong: Vec<String> = Vec::new();
+    let roles = [
+        Who::Owner,
+        Who::ClusterAdmin,
+        Who::Admin,
+        Who::Manager,
+        Who::Viewer,
+    ];
+    for who in roles {
+        let items = naming_list(&built, who, "cluster_id").await;
+        for (id, label, expected) in &cluster_a {
+            let listed = items.iter().find(|i| i["id"] == *id);
+            let path = format!("/api/clusters/{{cluster_id}}/incidents/{id}");
+            let get = call(&built, Some(who), "GET", &path, None).await;
+            let Some(listed) = listed else {
+                // what the list hides does not exist for the caller (VEZHA-123): unchanged
+                assert_eq!(get.status, StatusCode::NOT_FOUND, "{} {label}", who.label());
+                continue;
+            };
+            assert_eq!(
+                get.status,
+                StatusCode::OK,
+                "{} {label}: {}",
+                who.label(),
+                get.text()
+            );
+            let from_list = naming_pair("list", listed);
+            let from_get = naming_pair("get", &get.json());
+            table.push(format!(
+                "list {:<14} {label:<13} {from_list:?}",
+                who.label()
+            ));
+            table.push(format!("get  {:<14} {label:<13} {from_get:?}", who.label()));
+            for (route, pair) in [("list", &from_list), ("get", &from_get)] {
+                if pair != expected {
+                    wrong.push(format!("{route}, {} {label}: {pair:?}", who.label()));
+                }
+            }
+            // the acknowledge answer (a Viewer, and a Manager for a global incident, are refused)
+            let ack = call(
+                &built,
+                Some(who),
+                "POST",
+                &format!("{path}/acknowledge"),
+                None,
+            )
+            .await;
+            let refused = match who {
+                Who::Viewer => Some("0x00040019"),
+                Who::Manager if listed["isGlobal"] == json!(true) => Some("0x0004001A"),
+                _ => None,
+            };
+            if let Some(code) = refused {
+                assert_eq!(
+                    (ack.status, code_of(&ack).as_deref()),
+                    (StatusCode::FORBIDDEN, Some(code)),
+                    "{} {label}",
+                    who.label()
+                );
+                continue;
+            }
+            assert_eq!(
+                ack.status,
+                StatusCode::OK,
+                "{} {label}: {}",
+                who.label(),
+                ack.text()
+            );
+            let from_ack = naming_pair("acknowledge", &ack.json());
+            table.push(format!("ack  {:<14} {label:<13} {from_ack:?}", who.label()));
+            if &from_ack != expected {
+                wrong.push(format!(
+                    "acknowledge, {} {label}: {from_ack:?}",
+                    who.label()
+                ));
+            }
+        }
+    }
+
+    // the cluster whose only server has an EMPTY alias
+    for who in [Who::Owner, Who::Admin] {
+        let (id, label, expected) = &cluster_c;
+        let items = naming_list(&built, who, "empty_cluster_id").await;
+        let listed = items.iter().find(|i| i["id"] == *id).expect("listed");
+        let path = format!("/api/clusters/{{empty_cluster_id}}/incidents/{id}");
+        let get = call(&built, Some(who), "GET", &path, None).await;
+        let ack = call(
+            &built,
+            Some(who),
+            "POST",
+            &format!("{path}/acknowledge"),
+            None,
+        )
+        .await;
+        assert_eq!((get.status, ack.status), (StatusCode::OK, StatusCode::OK));
+        let got = [
+            ("list", naming_pair("list", listed)),
+            ("get", naming_pair("get", &get.json())),
+            ("ack", naming_pair("acknowledge", &ack.json())),
+        ];
+        for (route, pair) in &got {
+            table.push(format!(
+                "{route:<4} {:<14} {label:<13} {pair:?}",
+                who.label()
+            ));
+            if pair != expected {
+                wrong.push(format!("{route}, {} {label}: {pair:?}", who.label()));
+            }
+        }
+    }
+
+    // after the acknowledgements the same incidents still read the same
+    let after = naming_list(&built, Who::Owner, "cluster_id").await;
+    for (id, label, expected) in &cluster_a {
+        let listed = after.iter().find(|i| i["id"] == *id).expect("listed");
+        let pair = naming_pair("list", listed);
+        if &pair != expected {
+            wrong.push(format!("after the acknowledgements, {label}: {pair:?}"));
+        }
+    }
+
+    // events and metrics answer no server at all (nothing there to disagree)
+    for (path, what) in [
+        (
+            "/api/clusters/{cluster_id}/incidents/{incident_id}/events",
+            "events",
+        ),
+        (
+            "/api/clusters/{cluster_id}/incidents/{acked_incident_id}/events",
+            "events",
+        ),
+        (
+            "/api/clusters/{cluster_id}/incidents/{meta_incident_id}/metrics",
+            "metrics",
+        ),
+    ] {
+        let response = call(&built, Some(Who::Owner), "GET", path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{what}: {}",
+            response.text()
+        );
+        let body = response.json();
+        for item in body.as_array().expect("an array") {
+            for key in item.as_object().unwrap().keys() {
+                assert!(
+                    !key.to_lowercase().contains("server"),
+                    "{what} carries `{key}`"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "VEZHA-120 table (route role incident (serverId, serverName)):\n{}",
+        table.join("\n")
+    );
+    assert!(
+        wrong.is_empty(),
+        "the same incident is named differently:\n{}",
+        wrong.join("\n")
+    );
 }

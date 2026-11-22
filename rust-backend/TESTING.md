@@ -1271,6 +1271,50 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
     visibility check moved AFTER the write fails only
     `a_manager_acknowledges_what_a_rule_of_theirs_opened...` (its `a refusal writes nothing`
     assertion; the by-id consistency test checks the answer, not the footprint).
+- **The server of an incident (VEZHA-120).** The incident object has ONE server field pair,
+  `serverId` and `serverName` (the events and metrics routes answer no server field; the frontend
+  reads `serverName` and falls back to `serverId`, `incident.model.ts`). Before this ticket the
+  same incident was named three ways: the list (`list_incidents_by_cluster`) resolved `serverName`
+  as `COALESCE(alias, hostname, name)` (so `web-01.example.test`, and `""` for a server whose alias
+  is the empty string), `GET .../incidents/{id}` as `COALESCE(NULLIF(alias, ''), name)`
+  (`web-01`), and the acknowledge answer never resolved it (`null`; since VEZHA-124 it re-reads
+  the incident, the name was simply not looked up). Now the three routes read the incident through
+  ONE select, `INCIDENT_WITH_SERVER_NAME_SQL` in `main.rs` (a scalar subquery on `servers`, so the
+  list also lost its second query), and map the row with ONE function,
+  `incident_response_from_row`. The value is **the alias unless it is empty, else the server's
+  name**, which is what the by-id read answered, what the evaluator's incident messages call the
+  server (`alert_eval.rs`) and what the frontend shows for a server everywhere
+  (`alias || name || hostname`; `name` is `NOT NULL`, so the hostname is never reached); `null`
+  only when the server row does not exist (an incident outlives its server only through the
+  database: the server-delete route removes the incidents of the server), the same on every
+  route (it already was: list, GET and acknowledge all answered `null` there). `serverId` is the
+  incident's `server_id` as before, so a deleted server keeps its id. No field was added or
+  renamed, the field order is the one pinned, and authorisation, visibility and status codes are
+  unchanged. Not changed here (out of scope or not an incident object): the in-memory fallback
+  (no database; no route creates an incident there, `serverName` stays `null`), and the
+  evaluator's notification text, which names a server that no longer exists by its id.
+  Snapshots re-recorded (every line reviewed; before -> after): the list snapshots
+  (`list_incidents_as_owner_shows_all_newest_first`, `..._as_a_platform_admin_is_an_admin_view`,
+  `..._second_page`, `..._page_size_is_clamped_to_one`, `..._page_size_is_clamped_to_one_hundred`,
+  `..._page_zero_and_negative_become_page_one`): `serverName` `web-01.example.test` -> `web-01`;
+  `list_incidents_of_an_empty_cluster`: `""` -> `cache-01`; the five acknowledge snapshots
+  (`acknowledge_incident_ok`, `..._by_the_cluster_admin`, `..._by_a_platform_admin`,
+  `..._that_has_ended_is_accepted`, `..._twice_keeps_the_first_acknowledger_and_audits_once`):
+  `null` -> `web-01` (four) and `null` -> `primary db` (the ended incident, whose server has an
+  alias). Every other incident snapshot is unchanged (the by-id reads already answered the
+  canonical value). One more pin changed: the list assertion `serverName` of the lifecycle test
+  `an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path`
+  (`web-01.example.test` -> `web-01`). Planted failures (run once, not kept, in a separate copy of the tree): the
+  list reverted to `COALESCE(alias, hostname, name)` and the acknowledge answer reverted to the
+  unresolved `null` both fail the dedicated test, which names every route and role that disagrees. The dedicated test
+  `the_same_incident_names_its_server_alike_on_the_list_the_read_and_the_acknowledge_for_every_role`
+  reads the same incidents (a server whose hostname differs from its name, one with an alias, a
+  global incident, an incident of a deleted server, a Manager's own rule, a server with an empty
+  alias) through the list, the by-id read and the acknowledge as the Owner, a cluster Admin, a
+  platform admin, a Manager and a Viewer (what a role may not see answers as before) and demands
+  the identical pair everywhere, `null` for the deleted server on every route, and no server key
+  in the events and metrics answers. The `PINNED_QUESTIONABLE` entry of the alerts suite now
+  says FIXED.
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
