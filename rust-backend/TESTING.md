@@ -5187,6 +5187,7 @@ each (the harness prints the line, every other byte is unchanged):
 | `alerts/create_alert_rule_ok` | `audit_log rows: 3 -> 3` | `3 -> 4` | a created rule leaves a `CreateAlertRule` row |
 | `alerts/create_group_ok` | `audit_log rows: 3 -> 3` | `3 -> 4` | a created group leaves a `CreateAlertRuleGroup` row |
 | `alerts/create_favorite_ok` | `audit_log rows: 3 -> 3` | `3 -> 4` | a created favorite leaves a `CreateProcessFavorite` row |
+| `an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path` (assertion, not a snapshot) | total `audit_log` rows `4` ("no row for the rule") | `5`, and `CreateAlertRule` rows `2` (the fixture's and this test's rule) | the test creates its rule through the real route, which now audits; the incident and its resolution are still not audited |
 
 `create_alert_rule_malformed_dimension_filter_is_rejected` stays `3 -> 3` (a refused write). The
 PINNED entry "none of the writes ... leaves an audit row" is split: channels and link tokens stay

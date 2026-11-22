@@ -8481,7 +8481,8 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         .unwrap()
         .get(0);
     assert_eq!(license_samples, 10);
-    // the audit log recorded the acknowledgement only; starting and resolving are not audited
+    // the audit log recorded the acknowledgement and (VEZHA-106) the creation of the rule;
+    // starting and resolving the incident are not audited
     assert_eq!(
         scalar(
             &built,
@@ -8491,10 +8492,21 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         "2",
         "the fixture's own row and this acknowledgement"
     );
+    // VEZHA-106: the rule this test created through the route is audited now (this assertion
+    // used to pin "4: no row for the rule"); the incident and its resolution still are not
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'CreateAlertRule'"
+        )
+        .await,
+        "2",
+        "the fixture's own row and the rule this test created"
+    );
     assert_eq!(
         scalar(&built, "SELECT count(*)::text FROM audit_log").await,
-        "4",
-        "3 fixture rows + the acknowledgement: no row for the rule, the incident or its resolution"
+        "5",
+        "3 fixture rows + the acknowledgement + the created rule: none for the incident or its resolution"
     );
     drop(pipeline);
 }
