@@ -5482,6 +5482,33 @@ route at all, so the new 400/409 of `POST global-geo-blocks` have no documented 
 `geo_blocks.customer_id` is NOT NULL and the global blocks live in their own table with their own raw
 `UNIQUE (level, code, block_type)`, so the NULL-customer case of the per-user index does not exist.
 
+### Licence duration: every boundary through the route (VEZHA-79)
+
+Found by VEZHA-46 (suite 3): `POST /api/platform-admin/licenses` cast `durationMonths` with `as u32` and
+the month addition panicked for -1, `i32::MIN`, 4000000 and `i32::MAX`. Step 0 on the tip
+(`09ce9f71`) read `create_license`, `src/license_duration.rs` and the pin, and ran every boundary through
+the real route: **the defect was already fixed by VEZHA-130** (the range, its 400 `0x0008003A`, the end date
+past the last supported date `0x0008003B`, and `datetime::add_months`, which returns `None` instead of
+panicking), so VEZHA-79 changes no handler code, no swagger and no snapshot. What it adds is the proof of
+every boundary in one database-tier test, `every_boundary_of_a_licence_duration_is_answered_and_none_panics`
+(`src/http_characterization_admin_tests.rs`), each request run under `catch_unwind` so a panic would fail
+the test by name.
+
+| `durationMonths` | answer (tip, unchanged) |
+| --- | --- |
+| -1, `i32::MIN`, 1201, 1202, 4000000, `i32::MAX` | 400 `0x0008003A` "durationMonths must be between 0 and 1200", one fixed text, the value is never echoed |
+| 0, 1, 1199, 1200 (with starts on the 29th to 31st, leap years) | 201; the stored row and the answer agree; the end date equals the one Postgres computes for the same month addition |
+| past the `i32` range (2147483648, -2147483649, `i64::MIN`/`MAX`, `u64::MAX`), fractions (`1.5`, `12.0`, `1e30`), string, `""`, `null`, `true`, array, object, field absent | 422 text/plain from the body extractor (it names the value; not in the `{code,error}` envelope, see the pin), before the handler and so before authentication |
+| -1 with no token / as a cluster owner | 401 / 403 (the duration is never looked at); -1 with an invalid level is still `0x0008002A`; 1201 for an unknown customer is `0x0008003A` (checked before the database); 12 for an unknown customer is still `0x00080092` |
+
+No refusal writes a row (the licence count is read before and after), and the accepted ones add exactly one
+row each. Decision: the range stays 0 to 1200 months (VEZHA-130: 0 is kept because it always was valid and
+the licence-label tests rely on it; the frontend offers 1 to 24, 1200 is the longest the fixtures use), and
+the code stays `0x0008003A` (nothing new was allocated). The `PINNED_QUESTIONABLE` row for
+`create_license_zero_months_ends_the_day_it_starts` already recorded the VEZHA-130 behaviour, no snapshot
+recorded the panic, so nothing was re-recorded. Planted failure: the `as u32` cast restored in place of the
+range check is caught by the new test (and by VEZHA-130's own).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
