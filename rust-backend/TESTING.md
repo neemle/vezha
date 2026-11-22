@@ -7480,6 +7480,200 @@ Country database, so for a shipped database the subdivision and city rules of a 
 (continent and country rules do). Which one is meant (ship GeoLite2-City, or decode `geoip2::Country` and
 drop the subdivision and city levels) is the owner's choice and is open; nothing here depends on it.
 
+### Authentication before extractor errors (VEZHA-94)
+
+Before: every authenticated handler authenticates INSIDE its body (`require_user` / `require_admin` /
+`require_prometheus_auth` / the token read of the four streaming routes) and takes its `Json`, `Query`,
+`Path` and `WebSocketUpgrade` extractors as arguments. axum runs extractors before the body, so an
+anonymous request with a body or query that does not fit got the extractor's text/plain 400 / 422
+(`missing field `clusterId``, `page: invalid digit`, `Invalid URL`...) instead of the 401 of a
+well-formed anonymous request: the shape of the admin and cluster APIs was readable without a credential.
+
+**The choice: one layer, `src/auth_first.rs`** (`authenticate_before_extractor_errors`, the innermost
+`.layer` of `build_router`, one line in `route_inventory.snap`). The alternatives were (a) reorder
+arguments or wrap every extractor in a `Result` and map after `require_*` in ~110 handlers (invasive, and
+nothing app-wide stops the next handler from doing it the old way), and (b) a layer that authenticates
+EVERY request before the handler (a second OIDC userinfo call on every good request; the credential
+check is not a header read, it asks the identity provider and the database). The layer instead lets the
+request run and acts ONLY on an answer that is an extractor refusal (status 400 / 413 / 415 / 422 / 426
+with a `text/plain` body; every `ApiError` is JSON) on a route that needs a credential:
+
+- no valid credential: the answer becomes the one the route's own handler gives a well-formed
+  anonymous request, byte for byte, by calling the SAME functions (`require_user`,
+  `require_prometheus_auth`, `require_user_from_token`, `require_allowed_ws_origin`): 401 `0x00010023`
+  `missing bearer token` (every `require_user` / `require_admin` route), `0x000A0001` (Prometheus),
+  `0x0008000A` (admin dashboard), `0x000E0001` (historical stream), `0x000E0004` (live telemetry),
+  `0x000B0001` / `0x000B0002` / `0x000B0003` (terminal / VNC / exec: `missing token`), the 401 of an
+  invalid token as the credential check words it, and on the four upgrade routes the 403 `0x000B0004`
+  of a foreign `Origin` first (VEZHA-144);
+- a valid credential: the extractor's own answer stays, unchanged (the authentication ran a second time,
+  only for a request an extractor refused, never for a good one). A credential that is refused for another
+  reason than being no credential (a blocked or deleted account 403, a database that cannot answer 503)
+  also keeps the extractor's answer: only a 401 replaces it.
+
+Not touched: public routes (`/healthz`, `/api/health`, `/api/downloads/*`, `/api/auth/*`
+except `/api/auth/me`, Swagger, the SPA): their extractor refusals are their own gate and stay (login
+`{}` is still a text/plain 422). `/metrics` is NOT public (its handler asks for the Prometheus credential,
+`require_prometheus_auth`) but is not gated by the layer either: it is outside `/api` and takes no extractor
+(`State` and `HeaderMap` only), so there is no extractor refusal to answer; the test files list it with the
+public routes only because of that. A `Query` or `Json` added to `serve_metrics` must add a `Gate::Prometheus`
+arm for `/metrics` in `Gate::of` and take it out of the test lists. The refusals of the WebSocket upgrade extractor itself (`Connection
+header did not include 'upgrade'`, 426 ...) stay on the four upgrade routes: they are the protocol's
+answer, name nothing of the API, and `ws_origin_tests` / `http_characterization_admin_tests` pin that a
+request that is no handshake is answered by the upgrade extractor before the Origin and the token (the
+`Origin` is no oracle). A bad PATH id on those routes is refused by the `Path` extractor before the upgrade
+one and does become the 401 (or the Origin 403).
+
+**Tests** (`src/auth_first_tests.rs`, plain tier, in-memory app + OIDC stub, 9 tests; DB tier: one
+assertion changed): the list of routes comes from the router inventory (`characterization::inventory_routes`)
+minus a public list written in the test, so a NEW route is tested as an authenticated one until someone
+lists it as public. For each of the 115 authenticated routes, with a valid and with a non-UUID id in every
+path parameter, it sends 6 (GET) or 12 (other methods) inputs (as is, five bad queries, and for non-GET six bodies: truncated
+JSON, `{}`, `[]`, wrong types, `text/plain`, no content type): 2148 requests anonymous (all must be the
+route's 401, the exact `{code, error}` JSON per family, written out in the test and cross-checked with the
+well-formed anonymous rows the streaming and `matrix_memory_anonymous_*` snapshots already pin), the same
+with two invalid tokens (the 401 of `GET /api/auth/me` with the same token), an expired token, the foreign
+Origin on the upgrade routes, and for two valid tokens (user, admin) never a 401 and at least 300
+extractor refusals still visible, plus three exact texts (`POST /api/clusters` missing `name`, admin
+`GET /api/platform-admin/customers?page=-1`, a plain user's `POST /api/platform-admin/licenses {}`), plus
+the public routes (login / register / refresh / oidc-exchange `{}` still a 422 text/plain). Unit tests pin
+the gate table and the refusal shape. The well-formed anonymous baseline cannot be taken from the router
+in-process for the same request (the layer is on every request, and the upgrade routes cannot upgrade
+without a socket), so it is the written table; the well-formed 401s over a real socket are the DB-tier
+`*_anonymous` streaming snapshots and `ws_origin_tests`.
+
+**Planted failures** (on a copy, each run of `cargo test auth_first`): the layer removed from `build_router`
+(= the behaviour before this ticket: an extractor before the authentication; 4 of the 9 tests fail: the
+anonymous matrix, the invalid-token matrix, the expired token, the foreign Origin); the Prometheus family
+dropped from the gate table (4 fail: the matrices, the gate table, the inventory cross-check); 422 dropped from
+the refusal statuses (4 fail: the matrices, the expired token, the refusal-shape test).
+
+**Snapshot rows re-recorded** (only anonymous rows; every one was a text/plain 4xx naming a field, now the
+401 `0x00010023` `missing bearer token`):
+`alerts/create_alert_rule_bad_body_is_rejected_before_authentication` (POST alert-rules `{}`, was 422 naming
+`clusterId`), `alerts/forensic_start_bad_body_is_rejected_before_authentication` (POST forensic-report
+`{"days":-1}`), `alerts/list_incidents_bad_page_is_rejected_before_authentication` (`?page=abc`, was 400),
+`clusters_servers/create_cluster_bad_body_is_rejected_before_authentication` (POST clusters `{}`),
+`platform_admin/ip_stick_mode_bad_body_is_rejected_before_authentication` (PUT ip-stick-mode `{}`). The case
+names are kept (the old name now reads as the ticket title). Also `route_inventory.snap` (one new layer line)
+and the DB-tier assertion in `every_boundary_of_a_licence_duration_is_answered_and_none_panics` (the
+anonymous 422 is the 401 now). The snapshots of authenticated callers (`*_rejected_by_the_extractor`,
+`list_customers_invalid_page_is_rejected_by_the_extractor`, ...) are unchanged. The Swagger pin does not
+change (no route and no documented answer changed: 100751 bytes, sha256 77007a05...).
+
+**Owner notes (no change here):**
+1. A signed-in user who is NOT a platform admin still reads the extractor's message on an admin route
+   (`POST /api/platform-admin/licenses {}` is a 422 naming the field, not the 403 of the role gate), because
+   the role is checked inside the handler, after its extractors. The ticket's scope is the anonymous caller
+   (AC 2 also says an authenticated caller keeps today's 4xx); making the 422 a 403 for a non-admin would be
+   a role check in the layer, which needs the path-to-role mapping the handlers own today.
+2. The layer decides "extractor refusal" by shape (refusal status + `text/plain`). A new handler that
+   turns a rejection into its OWN JSON error BEFORE it authenticates would not be caught by the layer; the
+   inventory test, which sends malformed input to every authenticated route, is what catches it.
+3. The customer list (`GET /api/platform-admin/customers`) still silently ignores an unparsable `from` /
+   `to` (VEZHA-193 owns that), an unknown `sortField` / `sortOrder` (falls back to creation time /
+   descending) and clamps `pageSize` (to 200) without saying so; `page=abc` / `page=-1` are the extractor's
+   400. All of it is pinned by `list_customers_invalid_dates_are_ignored`,
+   `list_customers_unknown_sort_field_falls_back_to_creation_time`,
+   `list_customers_page_size_is_clamped_to_200` and left as it is: a 400 for each would be a visible
+   contract change owned by the list's ticket, not by this one.
+
+**QA of VEZHA-94 (`src/auth_first_qa_tests.rs`, 10 plain tests + 2 `db_*`).** One defect found and fixed: on the four
+upgrade routes the layer read the refusal body with a 256-byte limit and, when the read failed (the `Path`
+refusal repeats the offending segment, so `GET .../servers/<300 characters>/terminal` is longer), put an EMPTY
+body back; a caller with a VALID token got a 400 with no text. The body is now read whole and put back
+(`to_bytes(body, usize::MAX)`; it is the in-memory text of a rejection). The developer's matrix skipped the
+upgrade routes for valid tokens, so it did not see it; `a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token`
+fails on the old code. Also driven, all green, none found a bypass: sixteen presentations of the credential
+(`Bearer` with nothing, `Bearer ` with an empty token, lower-case `bearer`, `Basic`, two `Authorization` headers
+in both orders, the `auth_token` cookie valid / garbage / empty, a token only in the query or in another header)
+against the answer of the SAME request with a well-formed body (the layer must say what the handler says);
+`?token=a&token=b`, which is the only way to make the QUERY extractor of the four streaming routes refuse (the
+matrix's bad queries carry no `token` key and unknown keys are ignored); 8 methods (HEAD, OPTIONS, TRACE, PATCH ...)
+x 2 ids x 8 inputs on every authenticated path (no anonymous plain-text refusal except the fixed upgrade ones);
+odd paths (trailing and double slash, upper case, percent-encoding, dot segments); a 3 MiB body with four content
+types, sized and chunked (413 with a valid token, 401 anonymous); the identity provider failing (userinfo 500 / 502 /
+503: the same 401 as the handler gives a good request; an unusable key set: the extractor's text stays); the
+foreign / `null` / repeated Origin; and the count of questions to the identity provider (below).
+DB tier: a blocked or deleted account keeps the extractor's text (and its own 403 for a good request), and a
+refused token provisions nobody.
+Planted failures of QA, each caught: wrong code in the Terminal gate (the anonymous matrix), 422 dropped from the
+statuses (5 tests), an always-replacing layer (the authenticated matrix), "any refusal status replaces" instead of
+"only a 401" (the DB test of a blocked account), the old 256-byte read (the long-text test).
+
+**QA owner notes (VEZHA-94):**
+1. Cost. The credential check is a call to the identity provider's userinfo endpoint (plus our database), not a
+   header read. A request with no credential at all never reaches it (0 calls; pinned). A request with ANY bearer
+   token or `auth_token` cookie that also fits no extractor now makes exactly ONE call, as a well-formed one always
+   did; before VEZHA-94 a malformed request with a garbage token made none. So an anonymous flood of malformed
+   requests with a random token costs the same as one of well-formed requests (nothing new is reachable), but the
+   cheap class is gone. A per-client limit on failed credentials would be a separate ticket (the login routes have
+   one, the authenticated routes none). A request an extractor does not refuse makes ONE call, not two (pinned).
+2. Side effect. Authenticating a valid token of a user the store has not seen creates its `app_users` row, so a
+   first request that is malformed now provisions the user (before: nothing). Same as a well-formed first request;
+   pinned by `db_a_valid_token_of_a_new_user_is_provisioned_by_a_malformed_request_too`.
+3. During an identity-provider outage a caller with a good token and a malformed body gets the 401 of the userinfo
+   family (`0x0001001D` / `0x0001001F`), not its 4xx; that is what its well-formed request gets, so it is consistent,
+   but it is a change for that caller. A database outage keeps the extractor's text (the layer only answers a 401).
+4. The five re-recorded snapshot cases and several tests keep the name `..._is_rejected_before_authentication`, which
+   is now the opposite of what they pin. Renaming changes the snapshot file names; left to the owner.
+5. `Request method must be `GET`` (405, `MethodNotGet`) is in the layer's list of upgrade texts but 405 is not in its
+   status list, so that entry is never consulted; harmless (a 405 is left alone either way).
+6. An anonymous caller can still make the server buffer up to 2 MiB of a well-formed JSON body before the 401 (the
+   `Json` extractor runs first); not part of this ticket.
+
+**TL review of VEZHA-94 (security lead).** The layer calls the SAME functions as the handlers (`require_user`,
+`require_prometheus_auth`, `extract_bearer_token` + `require_user_from_token` for the four stream routes, whose
+`extract_streaming_token` ignores the query token, and `require_allowed_ws_origin`), only a 401 replaces an
+answer, and the layer sits innermost: the CSRF guard and the client-address layer (the only other layers; the
+router has no CORS, body-limit, tracing, request-id or rate-limit layer, the limits are in the handlers and the 2 MiB
+body limit is the extractors') run outside it, so a cookie caller with no CSRF token gets the CSRF 403 before any
+extractor, as before. One defect found and fixed:
+
+- **The layer did not give the origin check the `Host`.** It copied three headers (`Authorization`, `Cookie`,
+  `Origin`) into the map it asks. With no `PUBLIC_BASE_URL` (the `Host` fallback of VEZHA-144) `ws_origin_allowed`
+  compares the `Origin` with the request's `Host`, found none and refused: a malformed handshake from the
+  application's OWN origin got 403 `0x000B0004` instead of the 401 of the route (anonymous) or instead of the
+  extractor's text (valid token). Not a leak and not an authentication bypass (the answer was a refusal either way),
+  but the layer said something the handler does not. The layer now keeps the whole header map
+  (`credentials_of` is `headers.clone()`: reference-counted values, no byte copied), so what the shared functions read is,
+  by construction, what the handler gives them, and a header a check starts to read later cannot be forgotten. (A
+  filtered copy that added `header::HOST` failed `no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header`,
+  which counts the production reads of `Host`: the whole-map copy needs no new read.) Pinned by
+  `a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer` (terminal, VNC, exec; anonymous 401, valid
+  token keeps the text, foreign `Origin` still 403).
+
+Decisions on the QA owner notes: **2 (a malformed first request provisions the user): accepted, no change.** The token
+was just validated by the identity provider, the row is what the caller's very next well-formed request creates, nothing
+is granted that the token does not grant, and a "validate without provisioning" path would be a second implementation of
+the credential check (the layer's whole safety is that it is NOT one). **3 (identity provider down: a good token with a
+malformed body gets the 401 of the userinfo family): accepted, no change.** It is what the same caller's well-formed request
+gets in that outage, so the answer does not depend on the body; separating "invalid" from "could not be checked" would need a
+change in `fetch_oidc_profile`, which maps a transport error to a 401 for every route (a different ticket). **1, 6**
+(cost): the cost of a token is the cost of a well-formed request with it; the 2 MiB buffering is the extractor's, before the
+layer. **4 (stale `..._is_rejected_before_authentication` names): left as an owner note, not renamed.** A rename is five
+snapshot file renames plus the keys in the `PINNED_QUESTIONABLE` tables of three suites, in a branch that other tickets
+(VEZHA-77, VEZHA-168) merge into; the cost is a misleading name, the risk is merge churn in files the other trains edit.
+**5** (the dead `Request method must be GET` entry) is harmless and left. **7** stays an owner note.
+
+The public list of the test (`is_public` in `auth_first_tests.rs` and `auth_first_qa_tests.rs`) was checked route by
+route against the handlers: `/healthz`, `/api/health`, `/api/downloads/*` and the `/api/auth/*` routes except `/api/auth/me`
+need no credential (`logout` and `refresh-cookie` have no body or query extractor; `login`, `register`, `refresh`,
+`oidc-exchange` are credential-less by design); `/metrics` is the one entry that is wrongly called public (see "Not touched"
+above: it asks for the Prometheus credential but has no extractor, so nothing is hidden today). The static
+`PROMETHEUS_BEARER_TOKEN` path of the layer is the handler's own function but cannot be driven in-process (the variable is
+process-global and the characterization suites require it unset), so it is not pinned by a test.
+
+TL runs: plain tier 1382 passed (the one failure of a loaded run, `notify::tests::a_flood_behind_a_hung_relay...`,
+is the known load flake), 1390 after the merge of the VEZHA-142 tip; the WHOLE database tier (`--ignored --test-threads 8`)
+1088 passed, 0 failed, 1250 s; fmt clean; clippy 154 in 24 groups (baseline 171 in 26, not refreshed); the Swagger snapshot
+unchanged (100751 bytes, sha256 77007a05...). Planted mutations on a copy, each caught: the layer keeps no `Host`
+(`a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer`); `/api/platform-admin/customers` public for the layer
+(the anonymous and invalid-token matrices, the inventory test, the credential-shapes test, the method sweep); fail-open on any
+present token (the invalid-token matrix, the expired token, the three QA tests); `/api/platform-admin/users` public (only
+the gate table and the inventory cross-check fail: that route has no extractor, so no matrix request can tell, which is
+correct).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

@@ -228,7 +228,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "ip_stick_mode_bad_body_is_rejected_before_authentication / *_rejected_by_the_extractor / pause_user_snake_case_field_is_rejected",
-        "body and query extractors run before the handler's authentication: an anonymous request with a malformed body gets a text/plain 422 that names the missing field and the column, not the JSON 401; extractor errors are not in the {code,error} envelope (also pinned for suite 2) (VEZHA-94)",
+        "body and query extractors run before the handler, and for a caller WITH a credential their refusals are text/plain, not the {code,error} envelope (also pinned for suite 2). FIXED for the anonymous caller by VEZHA-94 (layer auth_first.rs): an anonymous or invalid-token request with a malformed body or query gets the 401 of the route, the *_before_authentication snapshots were re-recorded as 401; a plain user (authenticated, not admin) on an admin route still gets the extractor's text, see TESTING.md",
     ),
     (
         "matrix_memory_plain_user_every_route / block_customer_in_memory_needs_a_database / create_license_in_memory_needs_a_database / cancel_license_in_memory_needs_a_database",
@@ -3901,8 +3901,9 @@ async fn every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500
             answer.text()
         );
     }
-    // the extractor runs before authentication: an unauthenticated caller gets the same 422
-    // text/plain for a body that does not fit (the owner note of VEZHA-94's family), not a 401
+    // VEZHA-94: an unauthenticated caller with a body that does not fit gets the 401 of the
+    // route, not the extractor's text/plain 422 that names the value (the layer of
+    // `auth_first.rs` answers it before the extractor's refusal leaves)
     let anonymous = call(
         &built,
         None,
@@ -3911,11 +3912,9 @@ async fn every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500
         Some(&with("Total", 1, r#""startDate":true"#)),
     )
     .await;
-    assert_eq!(anonymous.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        anonymous.header("content-type"),
-        Some("text/plain; charset=utf-8")
-    );
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.header("content-type"), Some("application/json"));
+    assert_eq!(code_of(&anonymous).as_deref(), Some("0x00010023"));
 
     // 5. every level with the shortest and the longest duration: the level is stored as given
     for level in ["Total", "Level360", "Level720", "Free"] {

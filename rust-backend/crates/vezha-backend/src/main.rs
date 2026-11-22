@@ -52,6 +52,11 @@ mod app_config_tests;
 mod auth_admin_sync_tests;
 #[cfg(test)]
 mod auth_db_outage_tests;
+mod auth_first;
+#[cfg(test)]
+mod auth_first_qa_tests;
+#[cfg(test)]
+mod auth_first_tests;
 #[cfg(test)]
 mod auth_tests;
 mod browser_socket;
@@ -4223,13 +4228,21 @@ fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
     //
     // The client-address layer is the OUTERMOST one: it runs before everything else and
     // is the only place that decides which address a request is attributed to (VEZHA-209).
+    //
+    // VEZHA-94: the innermost layer answers an extractor's refusal (a text/plain 400 / 422 for a
+    // body or query that does not fit) with the route's own 401 when the caller has no valid
+    // credential, so that nothing about the shape of the API is told before authentication.
     let client_ip_policy = state.client_ip.clone();
-    app.layer(axum::middleware::from_fn(csrf_guard))
-        .layer(axum::middleware::from_fn_with_state(
-            client_ip_policy,
-            client_ip::stamp_client_ip,
-        ))
-        .with_state(state)
+    app.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth_first::authenticate_before_extractor_errors,
+    ))
+    .layer(axum::middleware::from_fn(csrf_guard))
+    .layer(axum::middleware::from_fn_with_state(
+        client_ip_policy,
+        client_ip::stamp_client_ip,
+    ))
+    .with_state(state)
 }
 
 /// Everything `build_app_state` needs from the outside world, as plain
