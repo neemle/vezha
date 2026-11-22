@@ -307,7 +307,7 @@ fn rule_without_a_base_the_origin_must_be_the_host_of_the_request() {
 fn rule_the_refusal_is_a_403_with_a_fixed_text_that_does_not_echo_the_origin() {
     let state_less = origin("https://evil.example/<script>alert(1)</script>");
     assert!(!allowed(&state_less, Some(BASE), false));
-    let err = ApiError::forbidden(ERR_WS_ORIGIN_REFUSED, WS_ORIGIN_REFUSED_TEXT);
+    let err = ApiError::forbidden(0x000B0004, WS_ORIGIN_REFUSED_TEXT);
     assert_eq!(err.status, StatusCode::FORBIDDEN);
     assert_eq!(err.code, 0x000B0004);
     assert_eq!(err.message, "WebSocket origin is not allowed");

@@ -1006,6 +1006,11 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x0005001B, "ownership of an alert rule group"),
     (0x0005001E, "ownership of an alert rule group"),
     (0x000F0009, "ownership of a process favorite"),
+    // the Origin of a WebSocket handshake is not the application's own (VEZHA-144)
+    (
+        0x000B0004,
+        "WebSocket Origin check: a cross-site handshake, not a role",
+    ),
     // the platform administrator role: not a cluster or server role (follow-up)
     (0x0008000B, "platform admin"),
     (0x00080038, "platform admin"),

@@ -458,7 +458,11 @@ fn public_base_url_forms_that_hide_another_host_or_more_than_a_host_are_refused(
 
 /// The agent download URL is never read from a header anywhere in the production code: the three
 /// header names that could carry a host appear once, in the function only the development flag
-/// reaches, and that function has one caller.
+/// reaches, and that function has one caller. The one deliberate exception is a SECOND read of
+/// `Host` in `ws_origin_allowed` (VEZHA-144): it is not a base URL, it is the same-origin
+/// comparison of a WebSocket handshake's `Origin` against the request's own `Host`, used only when
+/// no `PUBLIC_BASE_URL` is configured (a browser of another site cannot forge `Host`; nothing is
+/// built from it and nothing but a yes/no leaves the function). `X-Forwarded-*` is not read there.
 #[test]
 fn no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header() {
     fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
@@ -504,7 +508,11 @@ fn no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header()
     };
     assert_eq!(count("x-forwarded-host"), 1, "X-Forwarded-Host");
     assert_eq!(count("x-forwarded-proto"), 1, "X-Forwarded-Proto");
-    assert_eq!(count("header::HOST"), 1, "Host");
+    assert_eq!(
+        count("header::HOST"),
+        2,
+        "Host: the dev-flag function and the same-origin comparison of ws_origin_allowed (VEZHA-144)"
+    );
     assert_eq!(
         count("external_base_url_from_headers("),
         2,
@@ -528,6 +536,20 @@ fn no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header()
     assert!(
         main[enclosing..].starts_with("\nfn upgrade_download_base("),
         "the header-built URL is reachable only from upgrade_download_base"
+    );
+    // the second Host read is the one of `ws_origin_allowed`; the dev-flag function holds the other
+    let ws_host = main
+        .find("headers.get_all(header::HOST)")
+        .expect("the Host read of ws_origin_allowed");
+    let ws_host_fn = main[..ws_host].rfind("\nfn ").expect("inside a function");
+    assert!(
+        main[ws_host_fn..].starts_with("\nfn ws_origin_allowed("),
+        "the second Host read is in ws_origin_allowed"
+    );
+    assert_eq!(
+        main.matches("headers.get(header::HOST)").count(),
+        1,
+        "the dev-flag function reads the Host once"
     );
     let route = main
         .find("let base = upgrade_download_base(&state, &headers)?;")

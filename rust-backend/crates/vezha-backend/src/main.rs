@@ -20838,10 +20838,6 @@ fn extract_streaming_token<'a>(
     extract_bearer_token(headers)
 }
 
-/// The code of the refusal of a WebSocket handshake whose `Origin` is not the application's own
-/// (VEZHA-144). One code for the four upgrade routes.
-const ERR_WS_ORIGIN_REFUSED: u64 = 0x000B0004;
-
 /// The text of that refusal: fixed, it never repeats the `Origin` it refuses.
 const WS_ORIGIN_REFUSED_TEXT: &str = "WebSocket origin is not allowed";
 
@@ -20936,10 +20932,11 @@ fn require_allowed_ws_origin(state: &AppState, headers: &HeaderMap) -> Result<()
     ) {
         Ok(())
     } else {
-        Err(ApiError::forbidden(
-            ERR_WS_ORIGIN_REFUSED,
-            WS_ORIGIN_REFUSED_TEXT,
-        ))
+        // 0x000B0004: the refusal of a WebSocket handshake whose `Origin` is not the application's
+        // own (VEZHA-144), one code for the four upgrade routes. A literal, like every other 403
+        // code of this file, so the role-refusal inventory can classify it (it is not a role
+        // gate: NOT_A_ROLE_GATE in role_refusal_log_tests.rs).
+        Err(ApiError::forbidden(0x000B0004, WS_ORIGIN_REFUSED_TEXT))
     }
 }
 
