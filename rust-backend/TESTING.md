@@ -4784,6 +4784,10 @@ resolve query does not read `alert_rule_groups`; (2) an incident whose `metadata
 expression is the one of before this ticket, so this is not a regression; (3) the resolve query now returns every
 open MetricAlert incident of the server on each message instead of only the stale ones (the index
 `idx_incidents_cooldown_window` covers `(cluster_id, server_id, type)`, the rows scanned are the same as before).
+Measured on a disposable Postgres with ONE server holding N young open incidents (the old and the new statement
+timed one after the other): N = 100: 9.7 ms old (0 rows), 5.9 ms new (100 rows); N = 1 000: 11.9 / 13.9 ms;
+N = 10 000: 61 / 87 ms; N = 50 000: 424 / 741 ms. One incident per rule and dimension per server is what the
+evaluator opens, so tens to a few hundreds in practice: the extra cost is a few milliseconds per message.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
