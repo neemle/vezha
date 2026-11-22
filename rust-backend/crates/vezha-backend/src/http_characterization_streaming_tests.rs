@@ -3612,6 +3612,95 @@ async fn the_path_cluster_is_compared_as_a_uuid_and_other_spellings_are_refused(
     }
 }
 
+/// VEZHA-145 QA: the in-memory twins (no business database) of `get_server` and
+/// `generate_reconnect_otp` refuse the path of another cluster like an unknown server of their
+/// own route, and a platform admin is refused too. Plain tier: no database.
+#[tokio::test]
+async fn in_memory_server_routes_refuse_the_path_of_another_cluster_like_an_unknown_server() {
+    use super::http_harness::{TestApp, TestRequest, next_client_ip};
+    use super::oidc_stub::TokenSpec;
+    let app = TestApp::builder().build().await;
+    let (cluster_a, cluster_b, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    {
+        let mut store = app.state.store.write().await;
+        for id in [cluster_a, cluster_b] {
+            store.clusters.insert(
+                id,
+                crate::Cluster {
+                    id,
+                    owner_id: Uuid::new_v4(),
+                    name: "c".into(),
+                    offline_threshold_seconds: 60,
+                    metric_window_config_json: None,
+                    selected_charts_json: None,
+                    enabled_collectors_json: None,
+                    created_at: crate::datetime::now(),
+                },
+            );
+        }
+        store.servers.insert(
+            server,
+            crate::Server {
+                id: server,
+                cluster_id: cluster_a,
+                name: "store-web".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: crate::datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+    }
+    let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
+    let ask = |method: &'static str, path: String| {
+        let (app, token) = (&app, &token);
+        async move {
+            app.fetch(
+                TestRequest::new(method, &path)
+                    .bearer(token)
+                    .client_ip(&next_client_ip()),
+            )
+            .await
+        }
+    };
+    let right = ask("GET", format!("/api/clusters/{cluster_a}/servers/{server}")).await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text());
+    let upper = ask(
+        "GET",
+        format!("/api/clusters/{}/servers/{server}", cluster_a.to_string().to_uppercase()),
+    )
+    .await;
+    assert_eq!(upper.status, StatusCode::OK, "upper-case path cluster");
+    for (method, suffix) in [("GET", ""), ("POST", "/reconnect-otp")] {
+        let unknown = ask(
+            method,
+            format!("/api/clusters/{cluster_a}/servers/{}{suffix}", Uuid::new_v4()),
+        )
+        .await;
+        for path_cluster in [cluster_b.to_string(), "not-a-uuid".to_string()] {
+            let got = ask(
+                method,
+                format!("/api/clusters/{path_cluster}/servers/{server}{suffix}"),
+            )
+            .await;
+            assert_answers_like_an_unknown_server(
+                &format!("in memory: {method} {suffix} through {path_cluster}"),
+                &got,
+                &unknown,
+            );
+        }
+    }
+}
+
 #[test]
 fn the_path_cluster_owns_the_server_only_when_it_is_the_same_uuid() {
     let owner = Uuid::new_v4();
