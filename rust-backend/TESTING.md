@@ -1478,7 +1478,9 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   id, the 404, the 403 and only then the same body checks, before the first field is written
   (both stores: `alert_rule_validation_tests.rs`, in memory in every `cargo test`, the database
   copies under `--ignored`). Rules stored before the checks are not re-validated. Not checked:
-  the order of the warning and critical thresholds (VEZHA-115) and the `cooldownSeconds` of an
+  the order of the warning and critical thresholds (VEZHA-115: since then refused with
+  `0x00050025`, see "Alert evaluator: sequence 0, the dimension hash, the order of the
+  thresholds") and the `cooldownSeconds` of an
   alert rule GROUP (any integer is stored, the evaluator clamps it to 60 s).
 - **Rule references (VEZHA-108).** POST and PUT of an alert rule answer 400 `0x00050023` for a
   `groupId` that is not a group of the rule's cluster (the group is looked up in
@@ -2373,6 +2375,121 @@ an agent that is really connected to the hub.
   `--include-ignored` adds the in-memory tier). Run one dedicated test by name, for
   example `cargo test -p vezha-backend -- --ignored tunnel_vnc`.
 
+### Server sub-resource routes and the cluster of the path (VEZHA-145)
+
+Until VEZHA-145 every route of `/api/clusters/{cluster_id}/servers/{server_id}/...` bound the path's
+cluster id and ignored it (VEZHA-69): the server id alone decided, authorisation already used the
+server's own cluster (so no caller gained access), and the audit rows already went under the owning
+cluster (the terminal since VEZHA-138, the other routes through `audit_server_write` since VEZHA-217).
+What was wrong was the URL: a server answered under any cluster id. Now a route of this family acts
+on the cluster that OWNS the server and refuses a path naming any other cluster id (a cluster the
+caller is a member of, one the caller is not a member of, one that does not exist, text that is no
+UUID: the platform admin too) with exactly the answer of an unknown server id of that route (status,
+code, text, headers; the lookup comes before membership and role, as for an unknown id, so the answer
+is no oracle for a server of a cluster the caller cannot see; sign-in is still decided first). A
+refused request starts, publishes, audits and changes nothing. Valid requests (the path names the
+owning cluster) are byte-identical.
+
+One comparison, `path_cluster_owns_server`, used by all of them: `lookup_server_cluster` (behind
+`get_server_cluster_id`, which now delegates to it with no path, and `require_server_in_path_cluster`,
+called right after sign-in by the 26 handlers that gate through the `verify_server_*` family: the
+three tunnels, live telemetry, services, containers, the docker prune, the forensic and integrity
+proxies), `require_server_cluster_admin_db` (a `path_cluster` argument; `None` on the prometheus route,
+which has no cluster in its path) for update, pause, delete, upgrade, licence assignments and log,
+metrics-range and both historical routes, and the two handlers that load the server row themselves
+(`get_server`, `generate_reconnect_otp`, database and in-memory branches). The unknown-server answer
+of each route is kept: the 404 codes are 0x00030024 (the `verify_server_*` family and the tunnels),
+0x00FF0003, 0x00030005 (get), 0x0003000F (reconnect-otp), and the in-memory twins.
+
+Tests (database tier, `http_characterization_streaming_tests.rs`):
+`tunnel_{terminal,vnc,docker_exec}_follows_the_cluster_of_the_server_not_the_one_of_the_path` (every
+wrong path refused like an unknown server for a member of A and C, a member of A only, a member of B
+only, the platform admin, a Viewer and a Manager whose role would otherwise be refused; the
+anonymous 401 first; a member of B only on the right path gets the 403 membership answer; nothing
+sent to the agent, no audit row; the right path opens and its open, close and terminal-command rows
+go under cluster A and none under B or C),
+`container_control_through_the_path_of_another_cluster_is_refused_like_an_unknown_server`,
+`every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server` (the 35
+method and route pairs of the family that answer as plain HTTP, each against the unknown-server
+answer of the same route with its own body; the world is unchanged afterwards: servers, name,
+pause flag, licence assignments, OTP rows, audit rows, nothing sent to the agent),
+`read_routes_keep_their_answers_on_the_right_path_and_refuse_every_other` and the unit test
+`the_path_cluster_owns_the_server_only_when_it_is_the_same_uuid`.
+
+Pins that changed (every line reviewed; before -> after, why: they pinned the defect): suite 2
+`get_server_through_another_clusters_path_is_refused_like_an_unknown_server` (was
+`get_server_access_follows_the_servers_cluster_not_the_path`: 200 -> 404 0x00030005, the path of C
+for a server of A) and `delete_server_through_another_clusters_path_is_refused_like_an_unknown_server`
+(was `..._works_if_the_servers_cluster_allows_it`: 204 and the server and its dependents gone -> 404
+0x00FF0003 and nothing deleted); suite 4
+`integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server` (was
+`..._is_accepted`: 200 -> 404 0x00030024); suite 5
+`live_telemetry_through_another_clusters_path_is_refused_like_an_unknown_server`,
+`historical_stream_through_another_clusters_path_is_refused_like_an_unknown_server` and
+`services_through_another_clusters_path_are_refused_like_an_unknown_server` (were `..._ignore[s]_the_cluster_of_the_path`:
+200 -> 404 0x00030024), and suite 5 `terminal_invalid_cluster_id_is_refused_like_an_unknown_server` (a
+malformed cluster id in the terminal path: 400 0x00FF0006 -> 404 0x00030024, the answer of an unknown
+server; the case was named `terminal_invalid_cluster_id_is_a_400_after_authorisation` and was
+renamed in QA together with its snapshot file). Fixtures that reached a server of cluster B through the path of A to test
+something else now use B's own path (`get_server_of_a_cluster_the_caller_cannot_access_is_denied`,
+`integrity_watch_list_of_a_server_of_another_cluster_is_denied`, `HISTORY_OF_B01`, the four "a server
+of another cluster" steps of the integrity and forensic role tests): the answers are unchanged.
+`the_otp_role_is_the_callers_role_in_the_servers_own_cluster_not_the_one_in_the_path` keeps its
+three role assertions on the right paths and adds the three wrong paths as the 404. The old test
+`tunnel_terminal_audits_under_the_cluster_of_the_server_not_the_one_of_the_path` (which opened the
+terminal through the paths of B and C and asserted the rows landed in A) is replaced by the three
+`tunnel_*_follows_the_cluster_of_the_server...` tests: the audit half of its claim is kept on the
+right path. Counts in this file are NOT updated here (owner task at the gate).
+
+Owner notes (further family members, NOT changed here): the alert rule, alert group, incident,
+process-favourite and agent-facing routes under `/api/clusters/{cluster_id}/...` still ignore the
+path cluster (about 35 handlers; VEZHA-121, a separate ticket). The platform-admin routes
+(`/api/platform-admin/servers/{server_id}/...`) and `/api/prometheus/server/{server_id}` have no
+cluster in the path and are not part of the family. `GET /api/clusters/{cluster_id}/servers` and
+`.../servers/generate-otp` use the path cluster as the subject already.
+
+QA of VEZHA-145 (vezha145-qa, on the integration tip e97382d): the route census of the router is
+38 method and route pairs under `/api/clusters/{cluster_id}/servers/{server_id}/...` (the 35 of the
+matrix plus the three WebSocket tunnels terminal, vnc and docker exec, which have their own tests),
+each covered by `path_cluster_owns_server` through the 12 REST handlers that carry it (get, update,
+delete, pause, upgrade, reconnect-otp, licence assignments get and post, licence log, metrics-range,
+historical-metrics and its stream) and the 26 handlers behind `require_server_in_path_cluster`; no
+route takes both ids and was missed (`generate-otp` and the list have no server id). Differential on
+a build of the tip and a build of the branch (the same 492 exchanges through the real router: the
+right path for ten callers over 35 routes, an unknown server, a malformed server id, then a wrong
+cluster path and another cluster's server): every answer on the right path, for an unknown server and
+for a malformed server id is byte-identical (status, headers, body, ids and times masked); the only 70
+answers that differ are the wrong-path ones (35 routes by two ways in), each 404 with the code of the
+route's unknown-server answer (0x00030024, 0x00FF0003, 0x00030005, 0x0003000F). The snapshot cases
+(clusters, alerts, streaming; each alone, normal mode, on the merged tree) and the two integrity role
+tests edited blind pass. QA tests: `the_path_cluster_is_compared_as_a_uuid_and_other_spellings_are_refused`
+(an upper-case spelling of the owning cluster is the owner; an encoded leading or trailing space and
+the server's own id in place of the cluster answer like an unknown server; a member of B only through
+B's path gets the same bytes for web-01 as for an id nobody has: no existence oracle) and, in the plain
+tier, `in_memory_server_routes_refuse_the_path_of_another_cluster_like_an_unknown_server` (the
+in-memory twins of get and reconnect-otp, a platform admin included). The stale case name of the
+terminal pin was renamed with its snapshot (see above). Planted failures (separate build, never the
+real binary): `path_cluster_owns_server` always true fails every new test (all three tunnels, container
+control, the matrix, the read routes, the OTP role test, the spelling test; the unit test and the
+in-memory test too); the check removed from `integrity_diff_fetch` alone fails the matrix on that
+route, removed from `list_containers` alone it fails the matrix and the read-route test.
+
+Owner notes of the QA: (1) a platform admin asking through a wrong cluster path is refused like any
+caller (the ticket: act on the owning cluster); an admin screen that links a server through a cluster
+that is not its own would now show "not found". (2) The frontend always builds these URLs from the
+server's own `clusterId` (server detail, live view, terminal) or from the cluster whose list it is
+showing, and its access probe (`GET /api/clusters/{c}/servers/{s}`) reads a 404 with a JSON body as
+"access revoked": no frontend code or test depends on the terminal's old 400, but a future link that
+passes another cluster id would be reported as revoked access. (3) Cost: the 26 handlers behind
+`require_server_in_path_cluster` now run one primary-key lookup (with its pool checkout) before the
+role gate, which repeats it through `get_server_cluster_id`; once per request or per tunnel or stream
+open, never per frame or per tick (the session watchdog passes no path). Passing the cluster the
+helper returned to the gate would save it and was left alone (the gate signatures are called
+directly by `role_refusal_log_tests`). (4) Servers never change cluster in production code (only
+tests move one with SQL), so the lookup and the later role lookup cannot disagree. (5) The path
+cluster is parsed and then compared, so the other spellings `Uuid::parse_str` accepts (upper case,
+no hyphens, braces, `urn:uuid:`) name the owner too.
+
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
 `src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160
@@ -2504,6 +2621,55 @@ contains a certificate, a key, the test identity secret or a port.
   The handler's `match` over the payload has no catch-all arm (a test pins it): a frame kind added to the proto
   must be decided, and the ones nothing uses are counted, never dropped without a counter. The counters live in the
   hub (`AgentFrameCounters`; process lifetime, read by tests as `agent_frame_stats()`).
+
+  Message size limits of the agent services (VEZHA-148; named constants in `grpc_modes.rs`, with their reasoning):
+
+  | Service and direction | Limit | Why |
+  |---|---|---|
+  | AgentControl, agent to backend (decode) `AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE` | 4 MiB (the value tonic applied silently before) | the largest message a capped agent sends is under 3 MiB (forensic and integrity chunks: 2 MiB read, base64, 2.67 MiB; docker logs: the agent cuts its answer to 3 MiB; terminal 4 KiB; VNC frame 50 to 150 KB; telemetry bounded by TOPN). The limit binds before authentication (the hello is read under it), so it is not raised: each unauthenticated stream can make the hub buffer this much |
+  | AgentControl, backend to agent (encode) `AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE` | 4 MiB | every deployed agent decodes 4 MiB at most (tonic's default); the backend sends nothing near it on purpose. The one free-size message, a terminal or VNC frame from a browser (axum accepts 64 MiB), is refused by the hub before it is queued (`TUNNEL_FRAME_MAX_BYTES`, 4 MiB less 4 KiB of envelope; the sender gets an error and its tunnel session ends as for any failed send) so a frame the agent cannot read no longer ends the agent's stream; tonic's encode limit is the backstop |
+  | Enrollment, request (decode) `ENROLLMENT_MAX_DECODING_MESSAGE_SIZE` and response (encode) `ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE` | 1 MiB each (was 4 MiB decode, no encode limit) | unauthenticated unary calls: a request is a code, a UUID and four short texts (cut to 253 bytes and fewer); the largest response is the certificate answer (a few KB). An over-limit request is `OutOfRange` with the fixed text `[0x000C0017]` |
+
+  A message over the decode limit cannot be survived (tonic 0.12): the length is checked when the 5-byte frame
+  header is read, before any of the body is buffered, the read fails with `OutOfRange`, and `Streaming` yields that
+  error once and then ends (the framing of the call is lost). So the defined outcome is the end of THAT stream with
+  the fixed status above, counted as `unreadable_frames`, one warn line with the gRPC code only, and the cleanup of
+  any stream end (registration and sample removed, ingress slot returned, tunnel sessions swept; other agents are
+  untouched); the agent reconnects after its fixed 5 s. An in-flight command of that stream is not failed at once
+  (VEZHA-248 is not in this build): it ends at its own 30 s bound, as for any other end of a stream. Old and new
+  agents: the wire format is unchanged. The agent change of VEZHA-148 cuts a docker log answer (`DOCKER_LOGS_MAX_OUTPUT_BYTES`,
+  3 MiB, the most recent bytes, a one-line notice first) because `tail` caps the number of lines, not their length;
+  a NEW agent therefore stays under the 4 MiB of every backend, old or new; an OLD agent against the new backend
+  behaves as before (a log answer over 4 MiB ends its stream with the fixed status and it reconnects). Tests:
+  `grpc_modes/message_limits_tests.rs` (plain: the values, the build of the services, the hub's frame check) and
+  `grpc_ingress_tests/message_limits_tests.rs` (database tier: a message of exactly the limit passes, one byte more is
+  the defined refusal with the cleanup and a reconnect, the encode limit, the Enrollment limit); the agent's are in
+  `agent/src/process/docker_logs_cap_tests.rs`.
+
+  VEZHA-148 QA (text only; the code reading behind it): (1) Census: the backend builds exactly two gRPC servers
+  (`tonic::transport::Server::builder()` twice in `grpc_modes.rs`): `AgentControl` (4 MiB both ways) and `Enrollment`
+  (1 MiB both ways); `proto/vezha/v1/live_view.proto` defines a `LiveView` service that no mode of the backend serves
+  (the `live-view` mode name is a process profile only), so no service is left on tonic's defaults. The mock-agent
+  crate and the fake agent are clients. (2) The frame check (`check_tunnel_frame_size`) sits in `send_terminal_data`
+  and `send_vnc_data`, the two functions every terminal, VNC and docker-exec frame goes through: the local WebSocket
+  relay, the resize frames, and the NATS path (`handle_nats_tunnel` -> `dispatch_tunnel_action`, run by the node that
+  holds the agent's stream, so a browser on another node cannot get a frame past it; pinned by
+  `a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing`). The envelope allowance
+  (4 KiB) is about 80 times the real envelope (a UUID session id, three tags and lengths: under 60 bytes), and a
+  test measures it with `encoded_len`. TL DECISION (a): a frame refused on the NATS path, or a
+  resize frame refused on the WebSocket path, is dropped and the session stays open (those two callers ignore the
+  error; only a data frame ends the session); QA found that the `warn!` of `check_tunnel_frame_size` was one line per
+  frame there (with the stack's NATS, `max_payload` 1 MiB, not set by `stack.yml`, a NATS frame cannot reach the cap
+  at all, but on the WebSocket path a 4 MiB+ text frame that parses as a resize command qualified for an Admin/Owner
+  session); the TL put it behind the process-wide `WarnThrottle` of VEZHA-213 (`TUNNEL_FRAME_REFUSED_WARN`, one line
+  per 60 s window with `similar_refusals_held_back`, as `owner_gate` does), the refusal itself is never throttled;
+  pinned by `the_refusal_warning_of_the_frame_check_is_rate_limited` and
+  `every_frame_over_the_cap_is_refused_whatever_the_warning_throttle_said`. OWNER NOTES (none changed here): (b) the check counts the frame bytes only, not the session id:
+  on the NATS path the id is a subject token the browser node chose (up to about 4 000 bytes within NATS's default
+  control line), which stays inside the 4 KiB allowance, but a deployment that raised both `max_payload` and
+  `max_control_line` could build a message over 4 MiB and end the agent's stream (the encode limit is the backstop);
+  (c) `docker_get` in the agent still collects the whole Docker answer before the 3 MiB cut (agent memory is not
+  bounded for a huge log; the cut protects the stream, not the agent's memory).
 
   `servers.last_seen_at` while an agent is connected (the online count of the cluster statistics falls back to it
   when the metrics database cannot answer): one statement at most per 30 s per STREAM (`LAST_SEEN_REFRESH_INTERVAL`,
@@ -4257,6 +4423,107 @@ several evaluations:
 - Single-label-set evaluations were compared between the tip and this branch with the same
   inputs (incident rows, events, NATS messages, snapshots, the resolve path, a group): identical
   (a temporary differential test, not kept).
+
+### Alert evaluator: sequence 0, the dimension hash, the order of the thresholds (VEZHA-115)
+
+Three defects found by VEZHA-47, each verified on the integration tip first.
+
+**(A) Sequence 0 (fixed).** The window of a metric (`win:{cluster}:{server}:{metric}:{dim_hash}`, a
+Redis hash) keeps the session id and the sequence of the last sample and starts over when the next
+sample is not its direct successor. The test was `stored_seq > 0 && seq != stored_seq + 1`, so
+while the STORED sequence was 0 no gap was ever seen: a stream that kept sending seq 0 filled the
+window with duplicates and was evaluated on them (the pin `sequence_zero_never_counts_as_a_gap`
+pinned exactly that), and 0 followed by 5 went on. A seq 0 AFTER a run (5..7, then 0) was already a
+restart on the tip (0 is not 8): the report of the ticket (a gap not seen after 5..7) is not
+reproducible, the defect is the stored-0 half. The protocol (`TelemetrySample.seq`): a counter per
+session; the real agent starts at 1 and adds one per tick, the mock agent numbers from 0, so a seq
+of 0 is a restart marker, never a normal value in the middle of a run. Rule now
+(`alert_eval::window_continues`): the window goes on only for the same session AND `seq != 0` AND
+`seq == stored + 1` (checked: a stored `u64::MAX` has no successor and restarts the window, where
+`stored_seq + 1` panicked in a debug build). So: seq 0 first begins a window and 1 continues it
+(the mock agent's 0, 1, 2 keeps its window); seq 0 after a run restarts it; seq 0 repeated
+restarts it every time, so a stream that does not number its samples is never evaluated (it was
+evaluated on duplicates); a gap after a stored 0 restarts it. A restart reports no average until
+the window holds three samples, which is INDETERMINATE for the verdict model of VEZHA-133: it
+fires nothing and resolves nothing (`dev115.rs`: an open incident stays open through the restart
+and closes only when the three samples of the new run are clear). Consequence to know: an agent
+that never sets `seq` (the proto3 default is 0) would raise no alert and close none; the shipped
+agent and the mock agent both number their samples. This is not new for the gRPC path (VEZHA-115
+QA): the ingress (`telemetry_ingest::SequenceGuard`) accepts the first number of a stream and drops
+every later sample whose number is equal or lower, so an always-0 stream already reached the
+evaluator once per stream; only a publisher on the unauthenticated NATS subject can still feed the
+evaluator repeated numbers. A reconnect is a new session id (and the real agent counts from 1
+again), so it restarts the window on the session test alone.
+
+**(B) The dimension hash (NOT changed: OWNER DECISION).** `compute_dim_hash` is `default` for no
+labels, otherwise the first 8 bytes of SHA-256 of `k=v,k=v` (keys sorted) as 16 hex characters:
+64 bits. The value is stored: it is a part of the Redis window key AND the `dim_hash` in the
+metadata of every incident the evaluator opened since VEZHA-110 (matching of resolve, cooldown,
+the cooldown lock name), so a different value orphans both: an open incident whose `dim_hash` no
+longer appears in any message is never resolved by its dimension and a second one opens beside
+it; every window warms up again (three samples, indeterminate meanwhile). Changing it needs a
+compatible path, which exists only as a change of seven call sites (verdict sets, `may_resolve`,
+`incident_holds_cooldown`, the lock name, the window key, the tie-break of the worst breach, the
+metadata of new incidents) and is not made here.
+*Quantified risk.* A collision needs two label sets of the SAME metric on the SAME server (the
+window key has cluster, server and metric; verdicts, cooldown and incidents are per message,
+server and rule). By the birthday bound the chance of at least one collision among n label sets is
+about n^2 / 2^65: n = 100: 2.7e-16; 1 000: 2.7e-14; 10 000: 2.7e-12; 100 000: 2.7e-10; 1 000 000
+(far more than one host has mounts, interfaces or containers): 2.7e-8. (VEZHA-115 QA: the first
+draft of these figures was half of the formula's value, 1.4e-8 for a million; the verdict is
+unchanged.) The test
+`the_dimension_hash_is_sixty_four_bits_of_sha256_or_default_and_a_wider_one_is_an_owner_decision`
+hashes 100 000 label sets with no collision and pins the 16-hex-character format. The effect of
+a collision would be one shared window and one shared incident for two label sets of one host.
+*A second, deterministic collision* is not about the width: the input has no escaping, so
+`{a: "1,b=2"}` and `{a: "1", b: "2"}` hash alike (pinned by
+`crafted_label_values_can_collide_in_the_dimension_hash`). It needs a label key set that the
+agent does not emit for one metric (the agent emits one fixed key set per metric, e.g. `mount`),
+so it can only be produced by an agent that sends crafted labels, and it only merges that agent's
+own series on its own server.
+*Options for the owner:* (1) keep, the risk above is negligible (recommended); (2) widen to 128
+bits (32 hex characters whose first 16 are today's value, so a stored `dim_hash` is a prefix of the
+new one and legacy incidents can match by prefix; new incidents and windows use the wide value;
+the one-off cost is that every window restarts once at the deploy); (3) escape `,`, `=` and `\` in
+keys and values (every label set without those characters hashes exactly as today; sets with them
+change value and their open incidents are orphaned once). Neither is a migration of stored rows;
+both need the call sites above and tests.
+
+**(C) The order of the thresholds (fixed for new input).** The evaluator tests critical first and
+both comparisons include the threshold (`>=` for `Above`, `<=` for `Below`), so a warning
+threshold that is not strictly inside the critical one can never be reported: with `Above`, warn
+over crit or EQUAL to it makes every average that reaches warn already critical. POST and PUT of an
+alert rule therefore answer 400 `0x00050025` (the next free code of the alert module after
+`0x00050024`; text fixed, repeats nothing: "warnThreshold must be below critThreshold for an Above
+rule and above critThreshold for a Below rule when both levels are enabled") when BOTH levels are on
+and warn >= crit (`Above`) or warn <= crit (`Below`); equal values are refused (the warning level
+would be unreachable exactly as when reversed; the sweep test in the evaluator tests proves it for
+both comparators and both spellings). A level that is off is not looked at (its stored threshold is
+ignored by the evaluator); a comparator the evaluator does not know has no order (0x00050020
+refuses it first when it is in the request). On POST the check runs after the older body checks
+(0x0005001F, 0x00050020..22) and before the cluster lookup and the references (0x00050023..24), so
+the order of the gates is unchanged (the token first, then the body, then the cluster). On PUT it
+runs after the 401 / 404 / 403 gates and the older checks, on the rule AS IT WILL BE STORED (an
+absent field keeps its stored value). Valid rules are accepted and stored exactly as before.
+**Rules stored misordered are untouched** (no migration; the evaluator is unchanged, the pin
+`the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered` stays): a PUT that
+leaves comparator, thresholds and switches as stored (the edit form re-sends every field) is not
+refused, so such a rule stays editable in its other fields; any change that leaves the pair
+misordered is refused. Read-only SQL for the operator that lists them:
+
+```sql
+SELECT id, cluster_id, metric_key, comparator, warn_threshold, crit_threshold
+FROM alert_rules
+WHERE warn_enabled AND crit_enabled
+  AND ((comparator IN ('Above', 'above') AND warn_threshold >= crit_threshold)
+    OR (comparator IN ('Below', 'below') AND warn_threshold <= crit_threshold))
+ORDER BY cluster_id, created_at;
+```
+
+Tests: `alert_eval::tests` (`window_continues`, the Redis stub cases, the hash format, the sweep),
+`alert_eval::tests::dev115` (database), `alert_rule_validation_tests::threshold_order` (in memory
+in every `cargo test`, the database copies under `--ignored`). `swagger.json` documents the new
+400 on both routes; the `swagger_spec` digest snapshot is re-recorded for that one change.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 

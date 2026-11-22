@@ -6895,7 +6895,7 @@ async fn list_servers_by_cluster(
 async fn get_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -6911,6 +6911,10 @@ async fn get_server(
             return Err(ApiError::not_found(0x00030005, "server not found"));
         };
         let server = server_from_row(&server_row);
+        // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
+        if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+            return Err(ApiError::not_found(0x00030005, "server not found"));
+        }
 
         let cluster_row = client
             .query_opt(
@@ -6941,6 +6945,9 @@ async fn get_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030008, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030008, "server not found"));
+    }
 
     let cluster = store
         .clusters
@@ -7090,7 +7097,7 @@ async fn generate_join_otp(
 async fn generate_reconnect_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<OtpResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -7106,6 +7113,10 @@ async fn generate_reconnect_otp(
             return Err(ApiError::not_found(0x0003000F, "server not found"));
         };
         let server = server_from_row(&server_row);
+        // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
+        if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+            return Err(ApiError::not_found(0x0003000F, "server not found"));
+        }
 
         let cluster_row = client
             .query_opt(
@@ -7127,7 +7138,7 @@ async fn generate_reconnect_otp(
         // VEZHA-197: a reconnect code lets an agent take the server record over and rotate
         // its identity secret (see `OTP_MINT_MIN_ROLE`). The role is the caller's role in the
         // cluster of the SERVER (`cluster`, loaded from the server row), never the path's
-        // {cluster_id}, which this route ignores. Checked before any code is generated.
+        // {cluster_id}, which must be the server's own (VEZHA-145). Checked before any code is generated.
         let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
         if !caller_may_mint_otp(caller_rank) {
             return Err(otp_role_denied(
@@ -7196,6 +7207,9 @@ async fn generate_reconnect_otp(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030012, "server not found"))?
         .clone();
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030012, "server not found"));
+    }
 
     let cluster = store
         .clusters
@@ -7312,9 +7326,8 @@ impl<'a> AlertRuleInput<'a> {
 ///   default to 0, so "warning on, no threshold" meant "fire as soon as the average reaches 0".
 ///   An explicit 0 is still a threshold.
 ///
-/// The order of the thresholds (warning on the inner side of critical) is NOT checked: the
-/// evaluator tests critical first and does not assume an order (misordered thresholds are
-/// VEZHA-115). Rules stored before this check are not re-validated; the evaluator is unchanged.
+/// The order of the thresholds is the next check, [`validate_alert_rule_threshold_order`]
+/// (VEZHA-115). Rules stored before these checks are not re-validated; the evaluator is unchanged.
 fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError> {
     if let Some(comparator) = input.comparator
         && alert_eval::Comparator::parse(comparator).is_none()
@@ -7352,21 +7365,110 @@ fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError>
     Ok(())
 }
 
+/// The thresholds of a rule as the evaluator reads them (`alert_eval::evaluate_threshold`): the
+/// direction, and the threshold of each level that is switched on (`None`: the level is off, its
+/// stored threshold is not looked at).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AlertThresholds {
+    /// `None` for a text the evaluator does not know (a rule stored before VEZHA-107: it never
+    /// fires, so there is no order to keep).
+    comparator: Option<alert_eval::Comparator>,
+    warn: Option<i32>,
+    crit: Option<i32>,
+}
+
+impl AlertThresholds {
+    fn of_create(payload: &CreateAlertRuleRequest) -> Self {
+        Self {
+            comparator: alert_eval::Comparator::parse(&payload.comparator),
+            // a level that is on has a threshold here (0x00050022 refused it before otherwise)
+            warn: payload
+                .warn_enabled
+                .then(|| payload.warn_threshold.unwrap_or(0)),
+            crit: payload
+                .crit_enabled
+                .then(|| payload.crit_threshold.unwrap_or(0)),
+        }
+    }
+
+    fn of_rule(rule: &AlertRule) -> Self {
+        Self {
+            comparator: alert_eval::Comparator::parse(&rule.comparator),
+            warn: rule.warn_enabled.then_some(rule.warn_threshold),
+            crit: rule.crit_enabled.then_some(rule.crit_threshold),
+        }
+    }
+
+    /// What the rule will be once the update is applied: a field the request leaves out keeps
+    /// its stored value.
+    fn after_update(payload: &UpdateAlertRuleRequest, stored: &AlertRule) -> Self {
+        let comparator = payload.comparator.as_deref().unwrap_or(&stored.comparator);
+        let warn_enabled = payload.warn_enabled.unwrap_or(stored.warn_enabled);
+        let crit_enabled = payload.crit_enabled.unwrap_or(stored.crit_enabled);
+        Self {
+            comparator: alert_eval::Comparator::parse(comparator),
+            warn: warn_enabled.then(|| payload.warn_threshold.unwrap_or(stored.warn_threshold)),
+            crit: crit_enabled.then(|| payload.crit_threshold.unwrap_or(stored.crit_threshold)),
+        }
+    }
+
+    /// Both levels are on and the warning level is not strictly on the inner side of the
+    /// critical one, so the evaluator could never report it. It tests critical first and both
+    /// comparisons include the threshold (`>=` for Above, `<=` for Below): with warning at or
+    /// above critical (Above), or at or below it (Below), every average that reaches the warning
+    /// threshold has already reached the critical one. EQUAL thresholds are therefore refused
+    /// too: the warning level would be unreachable exactly as when it is misordered.
+    fn warning_is_unreachable(self) -> bool {
+        match (self.comparator, self.warn, self.crit) {
+            (Some(alert_eval::Comparator::Above), Some(warn), Some(crit)) => warn >= crit,
+            (Some(alert_eval::Comparator::Below), Some(warn), Some(crit)) => warn <= crit,
+            _ => false,
+        }
+    }
+}
+
+/// `0x00050025` (VEZHA-115): both levels of the rule are on and the warning threshold is not
+/// strictly below the critical one for an `Above` rule (strictly above it for a `Below` rule),
+/// equal values included ([`AlertThresholds::warning_is_unreachable`]). The text is fixed: it
+/// names the fields and repeats nothing the caller sent. A level that is off is not looked at.
+///
+/// `stored` is the rule being updated (`None` on create): a request that leaves the thresholds,
+/// the comparator and the switches as the stored rule has them is not refused, so a rule that
+/// was stored misordered before this check stays editable in its other fields (the edit form
+/// sends every field back, as it does for the group of VEZHA-108), and it is never rewritten.
+fn validate_alert_rule_threshold_order(
+    after: AlertThresholds,
+    stored: Option<AlertThresholds>,
+) -> Result<(), ApiError> {
+    if after.warning_is_unreachable() && stored != Some(after) {
+        return Err(ApiError::bad_request(
+            0x00050025,
+            "warnThreshold must be below critThreshold for an Above rule and above critThreshold \
+             for a Below rule when both levels are enabled",
+        ));
+    }
+    Ok(())
+}
+
 /// Every body check of an alert-rule UPDATE, in one place so the two storage paths can not
-/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107).
+/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107), then
+/// the order of the thresholds of the rule as it will be stored (VEZHA-115).
 /// Called only after the 404 and 403 gates, so a caller who may not touch the rule is never told
-/// what is wrong with the body. `stored_*_enabled` are the flags of the stored rule.
+/// what is wrong with the body. `stored` is the rule as it is stored now.
 fn validate_alert_rule_update(
     payload: &UpdateAlertRuleRequest,
-    stored_warn_enabled: bool,
-    stored_crit_enabled: bool,
+    stored: &AlertRule,
 ) -> Result<(), ApiError> {
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
     validate_alert_rule_input(&AlertRuleInput::for_update(
         payload,
-        stored_warn_enabled,
-        stored_crit_enabled,
-    ))
+        stored.warn_enabled,
+        stored.crit_enabled,
+    ))?;
+    validate_alert_rule_threshold_order(
+        AlertThresholds::after_update(payload, stored),
+        Some(AlertThresholds::of_rule(stored)),
+    )
 }
 
 /// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
@@ -7488,6 +7590,7 @@ async fn create_alert_rule(
     // Before any lookup, so the in-memory and the database stores answer alike (VEZHA-107, VEZHA-109).
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
     validate_alert_rule_input(&AlertRuleInput::for_create(&payload))?;
+    validate_alert_rule_threshold_order(AlertThresholds::of_create(&payload), None)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -7679,11 +7782,7 @@ async fn update_alert_rule(
         }
         // After the access check, on the request merged with the stored flags; nothing is
         // written before it passes (VEZHA-107).
-        validate_alert_rule_update(
-            &payload,
-            existing_rule.warn_enabled,
-            existing_rule.crit_enabled,
-        )?;
+        validate_alert_rule_update(&payload, &existing_rule)?;
         // The references of the request, against the cluster the STORED rule belongs to
         // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
         // already stores is not looked at: the edit form re-sends it, and a rule stored before
@@ -7792,7 +7891,7 @@ async fn update_alert_rule(
         return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
     // Same checks as the database path, before the first field is applied (VEZHA-107).
-    validate_alert_rule_update(&payload, rule.warn_enabled, rule.crit_enabled)?;
+    validate_alert_rule_update(&payload, rule)?;
     // A group id that is no uuid is refused here too, not after the fields above it were
     // applied (the database path parses it before it writes).
     let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
@@ -12414,7 +12513,7 @@ async fn get_prometheus_server_metrics(
         let met_client: &tokio_postgres::Client = &*_met_guard;
         // Verify user can access this server (skip for static token — already admin)
         if !auth.is_admin || auth.user_id != Uuid::nil() {
-            require_server_cluster_admin_db(&biz_client, server_uuid, &auth).await?;
+            require_server_cluster_admin_db(&biz_client, None, server_uuid, &auth).await?;
         }
 
         let srow = biz_client
@@ -12849,7 +12948,7 @@ async fn cancel_cluster_invitation(
 async fn update_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateServerRequest>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -12877,7 +12976,7 @@ async fn update_server(
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, server_id, &auth).await?;
+        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
         // Build nullable alias for SQL
         let alias_param: Option<&str> = match &alias_value {
@@ -12940,6 +13039,9 @@ async fn update_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030016, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030016, "server not found"));
+    }
     let cluster_id = server.cluster_id;
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
         refuse_role(
@@ -12978,7 +13080,7 @@ async fn update_server(
 async fn pause_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<PauseServerRequest>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -12987,7 +13089,7 @@ async fn pause_server(
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, server_id, &auth).await?;
+        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
         let row = client
             .query_one(
                 "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
@@ -13009,6 +13111,9 @@ async fn pause_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030019, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030019, "server not found"));
+    }
     let cluster_id = server.cluster_id;
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
         refuse_role(
@@ -13038,7 +13143,7 @@ async fn pause_server(
 async fn delete_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -13046,7 +13151,7 @@ async fn delete_server(
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, server_id, &auth).await?;
+        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
         // Cascade: delete dependent rows before server
         let incident_ids: Vec<Uuid> = client
@@ -13109,6 +13214,9 @@ async fn delete_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x0003001C, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x0003001C, "server not found"));
+    }
     let cluster_id = server.cluster_id;
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
         refuse_role(
@@ -14074,7 +14182,7 @@ async fn issue_license_to_server(
 async fn list_server_license_assignments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -14085,7 +14193,7 @@ async fn list_server_license_assignments(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, server_id, &auth).await?;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
     let rows = client
         .query(
@@ -14112,7 +14220,7 @@ async fn list_server_license_assignments(
 async fn assign_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<AssignLicenseRequest>,
 ) -> Result<(StatusCode, Json<ServerLicenseAssignmentResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -14128,7 +14236,7 @@ async fn assign_license_to_server(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, server_id, &auth).await?;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
     // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
     require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
 
@@ -14181,7 +14289,7 @@ async fn assign_license_to_server(
 async fn get_server_license_log(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<DailyLicenseLogResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -14193,7 +14301,7 @@ async fn get_server_license_log(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, server_id, &auth).await?;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
     // Check if daily_license_logs table exists
     if !table_exists(client, "daily_license_logs").await? {
@@ -14276,7 +14384,7 @@ struct MetricsRangeResponse {
 async fn get_metrics_range(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<MetricsRangeResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_uuid = parse_uuid(&server_id)?;
@@ -14290,7 +14398,7 @@ async fn get_metrics_range(
 
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
-    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(MetricsRangeResponse {
@@ -14326,7 +14434,7 @@ async fn get_metrics_range(
 async fn get_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HistoricalMetricsQuery>,
 ) -> Result<Json<HistoricalMetricsResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -14345,7 +14453,7 @@ async fn get_historical_metrics(
 
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
-    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(HistoricalMetricsResponse {
@@ -14492,7 +14600,7 @@ fn history_stream_error_event() -> SseEvent {
 async fn stream_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HistoricalMetricsStreamQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &params.token)
@@ -14509,7 +14617,7 @@ async fn stream_historical_metrics(
         .ok_or_else(|| ApiError::internal(0x000E0002, "no database"))?;
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
-    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
 
     let met_pool = state
         .metrics_db
@@ -15632,8 +15740,13 @@ fn is_valid_ingest_mode(mode: &str) -> bool {
 
 /// Get the caller's cluster role rank for a server's cluster (DB path).
 /// Loads cluster_id from the server row, then delegates to role check.
+///
+/// `path_cluster` is the `{cluster_id}` of a `/api/clusters/{cluster_id}/servers/{server_id}`
+/// route (`None` on a route that has none): a path that is not the server's own cluster
+/// answers like an unknown server (VEZHA-145), before the caller's role is looked at.
 async fn require_server_cluster_admin_db(
     client: &tokio_postgres::Client,
+    path_cluster: Option<&str>,
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
@@ -15648,6 +15761,9 @@ async fn require_server_cluster_admin_db(
         .map_err(|e| db_error("failed to load server", e))?
         .ok_or_else(|| ApiError::not_found(0x00FF0003, "server not found"))?;
     let cluster_id: Uuid = row.get("cluster_id");
+    if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
+        return Err(ApiError::not_found(0x00FF0003, "server not found"));
+    }
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, auth)
         .await?
         .ok_or_else(|| {
@@ -16792,12 +16908,13 @@ fn is_resize_json(data: &[u8]) -> bool {
 async fn stream_live_telemetry(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<LiveTelemetryQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000E0004, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Membership first (the answer of every server route), then, from the same ladder, whether
     // the caller's role may read full process command lines (VEZHA-215): see
     // `FULL_COMMAND_LINE_MIN_ROLE`.
@@ -17390,9 +17507,10 @@ async fn get_telemetry_sample(
 async fn list_services(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ServiceInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let sample = get_telemetry_sample(&state, server_id).await;
     let services = match sample {
@@ -17405,7 +17523,7 @@ async fn list_services(
 async fn control_service(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, service_name, action)): AxumPath<(
+    AxumPath((path_cluster, server_id, service_name, action)): AxumPath<(
         String,
         Uuid,
         String,
@@ -17413,6 +17531,7 @@ async fn control_service(
     )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Starting or stopping a service changes the host: Manager or higher (VEZHA-137).
     verify_server_manager_access(&state, server_id, &auth).await?;
     // After the role (a caller below Manager is refused first) and before the name is used for
@@ -17451,9 +17570,10 @@ async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool
 async fn list_containers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ContainerInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let sample = get_telemetry_sample(&state, server_id).await;
     let containers = match sample {
@@ -17466,7 +17586,7 @@ async fn list_containers(
 async fn control_container(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, container_id, action)): AxumPath<(
+    AxumPath((path_cluster, server_id, container_id, action)): AxumPath<(
         String,
         Uuid,
         String,
@@ -17474,6 +17594,7 @@ async fn control_container(
     )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Starting or stopping a container changes the host: Manager or higher (VEZHA-137).
     let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
     // After the role, before the id goes anywhere near the agent's Docker API path (VEZHA-196).
@@ -17513,10 +17634,11 @@ async fn control_container(
 async fn get_container_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Container logs can carry credentials and personal data, and the terminal, VNC and
     // docker exec already need Admin to reach the same data: Admin or higher (VEZHA-141).
     // The role is decided before the container id is read, before any command is built and
@@ -17562,9 +17684,10 @@ fn audit_container_id(id: &str) -> String {
 async fn prune_docker_images(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Pruning images deletes data on the host: Manager or higher (VEZHA-137; whether
     // Manager should be allowed here at all is a product question).
     let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
@@ -17614,10 +17737,11 @@ struct ForensicFetchQuery {
 async fn forensic_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Json(body): Json<ForensicStartRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // A log scan of up to 30 days runs on the customer's host: Manager or higher
     // (VEZHA-104). The role is decided before the licence and before anything is sent.
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
@@ -17643,9 +17767,10 @@ async fn forensic_start(
 async fn forensic_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // The report is a log analysis with client IPs and URLs: Manager or higher (VEZHA-216),
     // decided before the licence, the id and anything sent to the agent.
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
@@ -17658,10 +17783,11 @@ async fn forensic_status(
 async fn forensic_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<ForensicFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // The chunks ARE the report (client IPs and URLs): Manager or higher (VEZHA-216).
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
@@ -17682,9 +17808,10 @@ async fn forensic_fetch(
 async fn forensic_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
@@ -17750,9 +17877,10 @@ struct IntegrityDiffFetchQuery {
 async fn integrity_watch_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Watch configuration (watched directories, globs): Manager or higher (VEZHA-216).
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
@@ -17762,10 +17890,11 @@ async fn integrity_watch_list(
 async fn integrity_watch_create(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Every write of the integrity feature changes what runs on the host: Manager or
     // higher (VEZHA-104). The read routes stay membership-only.
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
@@ -17790,9 +17919,10 @@ async fn integrity_watch_create(
 async fn integrity_watch_get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?; // same char set as a report id
@@ -17803,10 +17933,11 @@ async fn integrity_watch_get(
 async fn integrity_watch_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // An update can switch the monitoring off (excludes `**`): Admin or Owner (VEZHA-211).
     let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
@@ -17831,9 +17962,10 @@ async fn integrity_watch_update(
 async fn integrity_watch_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Deleting a watch removes its snapshots and baseline: Admin or Owner (VEZHA-211).
     let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
@@ -17860,9 +17992,10 @@ async fn integrity_watch_delete(
 async fn integrity_reset_baseline(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // A reset wipes every snapshot taken so far: Admin or Owner (VEZHA-211).
     let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
@@ -17887,9 +18020,10 @@ async fn integrity_reset_baseline(
 async fn integrity_snapshot_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
@@ -17900,9 +18034,10 @@ async fn integrity_snapshot_list(
 async fn integrity_snapshot_run_now(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
@@ -17926,10 +18061,11 @@ async fn integrity_snapshot_run_now(
 async fn integrity_diff_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityDiffRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
@@ -17964,7 +18100,7 @@ async fn integrity_diff_start(
 async fn integrity_diff_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id, report_id)): AxumPath<(
+    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -17972,6 +18108,7 @@ async fn integrity_diff_status(
     )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     // the watch id is not sent to the agent, but it is checked like on the other watch routes
@@ -17985,7 +18122,7 @@ async fn integrity_diff_status(
 async fn integrity_diff_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id, report_id)): AxumPath<(
+    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -17994,6 +18131,7 @@ async fn integrity_diff_fetch(
     Query(query): Query<IntegrityDiffFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // The chunks ARE the diff (paths, sizes and hashes of the watched files): Manager or
     // higher (VEZHA-216).
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
@@ -18016,7 +18154,7 @@ async fn integrity_diff_fetch(
 async fn integrity_diff_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id, report_id)): AxumPath<(
+    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -18024,6 +18162,7 @@ async fn integrity_diff_delete(
     )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     // not sent to the agent, but checked like the other watch routes (VEZHA-128)
@@ -18243,7 +18382,7 @@ struct UpgradeAgentResponse {
 async fn upgrade_agent(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<(StatusCode, Json<UpgradeAgentResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = server_id;
@@ -18253,7 +18392,7 @@ async fn upgrade_agent(
         if let Some(ref pool) = state.business_db {
             let client_guard = pool.get().await?;
             let client: &tokio_postgres::Client = &*client_guard;
-            require_server_cluster_admin_db(client, server_id, &auth).await?;
+            require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
             let row_opt = client
                 .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
                 .await
@@ -18269,6 +18408,9 @@ async fn upgrade_agent(
                 .get(&server_id)
                 .ok_or_else(|| ApiError::not_found(0x000D0002, "server not found"))?
                 .clone();
+            if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+                return Err(ApiError::not_found(0x000D0002, "server not found"));
+            }
             // Cluster-admin check via in-memory store
             let cluster_id = server.cluster_id;
             let caller_rank =
@@ -18585,24 +18727,25 @@ fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiEr
 async fn ws_terminal(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
+    // The `{cluster_id}` of the path must be the cluster that OWNS the server, else the
+    // answer is the one of an unknown server and nothing is audited or started (VEZHA-145;
+    // a malformed id is no owner either: it used to be a 400 after the role gate).
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
     let server_cluster = verify_server_admin_access(&state, server_id, &auth).await?;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    // The `{cluster_id}` of the path is still parsed (a malformed one is a 400, as
-    // before) but, like on every server route, it does not decide anything. The audit
-    // rows go to the cluster that OWNS the server (VEZHA-145): the typed lines of a
-    // server of cluster A must never land in the audit log of another cluster B, whose
+    // The audit rows go to the cluster that OWNS the server (VEZHA-138): the typed lines of
+    // a server of cluster A must never land in the audit log of another cluster B, whose
     // Owner and Admins would read them (the audit read is Admin-only since VEZHA-138).
-    let _path_cluster = parse_uuid(&cluster_id)?;
     let cluster_uuid = server_cluster;
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
@@ -18687,13 +18830,14 @@ async fn ws_terminal(
 async fn ws_vnc(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0002, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
     let cluster_id = verify_server_admin_access(&state, server_id, &auth).await?;
     let user_id = auth.user_id;
@@ -18793,13 +18937,14 @@ async fn remote_session_has_agent(
 async fn ws_docker_exec(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0003, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
     let cluster_id = verify_server_admin_access(&state, server_id, &auth).await?;
     // After the role, BEFORE the upgrade: a bad id is a plain 400 answer to the handshake (as
@@ -21101,6 +21246,39 @@ async fn server_role_rank_with(
 }
 
 async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {
+    lookup_server_cluster(state, server_id, None).await
+}
+
+/// Whether the `{cluster_id}` of a server sub-resource path names the cluster that OWNS the
+/// server (VEZHA-145). The ONE comparison every route of `/api/clusters/{cluster_id}/servers/
+/// {server_id}/...` makes, whichever lookup it runs: a path id that is not a UUID is not the
+/// owner's either, so it is refused like any other cluster (a malformed id used to be ignored
+/// by every route but the terminal).
+fn path_cluster_owns_server(path_cluster: &str, server_cluster: Uuid) -> bool {
+    Uuid::parse_str(path_cluster).is_ok_and(|path| path == server_cluster)
+}
+
+/// A server sub-resource route acts on the cluster that OWNS the server and refuses a path
+/// whose cluster is not the server's, answering exactly like an unknown server id (VEZHA-145):
+/// the same status, code and text, before membership or role is looked at, so the answer is no
+/// oracle for the existence of a server in a cluster the caller is not a member of. Call it
+/// right after sign-in (and after the server id is parsed) on every such route that has no
+/// lookup of its own; it returns the server's cluster, the one the audit rows go under.
+async fn require_server_in_path_cluster(
+    state: &AppState,
+    path_cluster: &str,
+    server_id: Uuid,
+) -> Result<Uuid, ApiError> {
+    lookup_server_cluster(state, server_id, Some(path_cluster)).await
+}
+
+/// The server's cluster id, from the database or the in-memory store. With `path_cluster`
+/// (VEZHA-145) a path that is not the owner's answers as the unknown server does.
+async fn lookup_server_cluster(
+    state: &AppState,
+    server_id: Uuid,
+    path_cluster: Option<&str>,
+) -> Result<Uuid, ApiError> {
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
@@ -21117,14 +21295,22 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
         let Some(record) = row else {
             return Err(ApiError::not_found(0x00030024, "Server not found"));
         };
-        return Ok(record.get("cluster_id"));
+        let cluster_id: Uuid = record.get("cluster_id");
+        if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
+            return Err(ApiError::not_found(0x00030024, "Server not found"));
+        }
+        return Ok(cluster_id);
     }
     let store = state.store.read().await;
-    store
+    let cluster_id = store
         .servers
         .get(&server_id)
         .map(|s| s.cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00030025, "Server not found"))
+        .ok_or_else(|| ApiError::not_found(0x00030025, "Server not found"))?;
+    if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
+        return Err(ApiError::not_found(0x00030025, "Server not found"));
+    }
+    Ok(cluster_id)
 }
 
 /// What a gate does with a lookup that FAILS (no database connection, a query error), as

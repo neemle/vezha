@@ -180,7 +180,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- silently dead or wrong alerts -------------------------------------
     (
         "create_alert_rule_defaults / create_alert_rule_unknown_comparator_is_rejected / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
-        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and auto-resolve still uses the raw value: VEZHA-113); (3) warn / crit ordering is not validated (crit is checked first, so a reversed pair reports critical early: VEZHA-115). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
+        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and auto-resolve still uses the raw value: VEZHA-113); (3) warn / crit ordering: refused by VEZHA-115 for new input (0x00050025), a rule stored with a reversed pair is untouched and still reports critical early (crit is checked first). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
     ),
     (
         "create_alert_rule_refuses_a_group_of_another_cluster / create_alert_rule_refuses_a_group_that_does_not_exist / update_alert_rule_refuses_a_group_of_another_cluster / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_refuses_a_target_user_outside_the_cluster",
@@ -203,8 +203,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "the rule cache holds one cluster at a time for 30 s: a rule created, edited or deleted through the API is not seen by the evaluator for up to 30 s, and telemetry of servers from two clusters evicts each other's rules on every alternate message. Proven by the evaluator test (VEZHA-114)",
     ),
     (
-        "alert_eval::tests::sequence_zero_never_counts_as_a_gap / alert_eval::tests::crafted_label_values_can_collide_in_the_dimension_hash / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
-        "small quirks of the window: with a stored sequence of 0 no gap is ever detected; the dimension hash is the first 8 bytes of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window; warn / crit thresholds in the wrong order are not validated (the critical branch is checked first). Proven by the evaluator tests (VEZHA-115)",
+        "alert_eval::tests::crafted_label_values_can_collide_in_the_dimension_hash / alert_eval::tests::the_dimension_hash_is_sixty_four_bits_of_sha256_or_default_and_a_wider_one_is_an_owner_decision / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
+        "small quirks of the window, after VEZHA-115: the dimension hash is the first 8 bytes (64 bits) of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window; the stored value is the key of the Redis windows and the `dim_hash` of every stored incident, so a wider or escaped hash would orphan both and is left as an OWNER DECISION (numbers and options in TESTING.md, VEZHA-115). FIXED by VEZHA-115: a sequence of 0 is a restart marker (it used to hide every gap after a stored 0) and POST / PUT refuse a pair of thresholds in which the warning level can never be reported (0x00050025); a rule STORED misordered is untouched and the critical branch is still checked first for it",
     ),
     (
         "notify::tests::a_delivery_that_fails_is_logged_and_never_retried / alert_eval::tests::firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messages",
@@ -224,7 +224,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "an incident's server is named three ways: the list uses alias, else hostname (`web-01.example.test`), else name; GET incident uses alias (when not empty), else name (`web-01`); the acknowledge answer has `serverName: null`. The list's COALESCE does not skip an EMPTY alias, so a server whose alias is '' is listed with `serverName: \"\"` (list_incidents_of_an_empty_cluster) while GET shows its name (get_incident_of_a_server_with_an_empty_alias_uses_its_name). Proven by the snapshots (VEZHA-120)",
     ),
     (
-        "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_accepted / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
+        "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
         "the {cluster_id} of an id-addressed route is ignored by rule, group, favorite, incident, integrity and forensic routes (access is decided from the object's own cluster, so nothing leaks), and the body `clusterId` that create requires is ignored too (create_alert_rule_ignores_the_cluster_id_of_the_body); only acknowledge also requires the incident to belong to the path's cluster. Update and delete of a rule and delete of a favorite check the creator or the platform admin and never the cluster at all. Proven by the snapshots (VEZHA-121)",
     ),
     // ---- roles are applied unevenly -----------------------------------------
@@ -2061,7 +2061,7 @@ fn proxy_cases() -> Vec<Case> {
             .env(json)
             .shared_db(),
         case("integrity_watch_list_of_a_server_of_another_cluster_is_denied", "GET",
-            "/api/clusters/{cluster_id}/servers/{other_server_id}/integrity/watches")
+            "/api/clusters/{other_cluster_id}/servers/{other_server_id}/integrity/watches")
             .bearer_of(Owner)
             .env(json)
             .shared_db(),
@@ -2070,7 +2070,7 @@ fn proxy_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .env(json)
             .shared_db(),
-        case("integrity_watch_list_through_another_clusters_path_is_accepted", "GET",
+        case("integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server", "GET",
             "/api/clusters/{other_cluster_id}/servers/{server_id}/integrity/watches")
             .bearer_of(Owner)
             .env(json)

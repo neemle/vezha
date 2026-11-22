@@ -162,8 +162,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW. No WebSocket handshake checks the Origin header: a handshake with `Origin: https://evil.example` and a valid bearer token opens a terminal. The auth cookie is SameSite=Strict, which keeps a browser from attaching it cross-site, so this is defence in depth that is missing, not an open hole. Proof: snapshot (VEZHA-144)",
     ),
     (
-        "tunnel_terminal_audits_under_the_cluster_of_the_server_not_the_one_of_the_path / live_telemetry_ignores_the_cluster_of_the_path / historical_stream_ignores_the_cluster_of_the_path / services_ignore_the_cluster_of_the_path",
-        "SEVERITY LOW (the terminal's audit part fixed with VEZHA-138, VEZHA-145). The `{cluster_id}` of the path is still ignored by every route here (the server id alone decides, a deliberate-change question of VEZHA-69); the terminal parses it (a malformed one is a 400) but, since VEZHA-145, writes its audit rows under the cluster that OWNS the server, so a session on a server of cluster A opened through the path of cluster B or C is audited in A and nothing lands in B or C. Same family as suite 2's path finding. Proof: snapshots and test (VEZHA-145)",
+        "tunnel_terminal_follows_the_cluster_of_the_server_not_the_one_of_the_path / tunnel_vnc_follows_the_cluster_of_the_server_not_the_one_of_the_path / tunnel_docker_exec_follows_the_cluster_of_the_server_not_the_one_of_the_path / live_telemetry_through_another_clusters_path_is_refused_like_an_unknown_server / historical_stream_through_another_clusters_path_is_refused_like_an_unknown_server / services_through_another_clusters_path_are_refused_like_an_unknown_server",
+        "FIXED by VEZHA-145 (SEVERITY LOW; the terminal's audit part by VEZHA-138). It was: the `{cluster_id}` of the path was ignored by every route here (the server id alone decided; the terminal parsed it, a malformed one was a 400). Now a path whose cluster is not the cluster that OWNS the server answers exactly like an unknown server id of the route (404 0x00030024, before membership and role, for every caller including a platform admin; a malformed cluster id counts as another cluster, where the terminal said 400), nothing is started, published or audited, and the rows of a session on the right path go under the owning cluster. Proof: snapshots and the dedicated tests `tunnel_*_follows_the_cluster_of_the_server_not_the_one_of_the_path`, `container_control_through_the_path_of_another_cluster_is_refused_like_an_unknown_server`, `every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server` (VEZHA-145)",
     ),
     (
         "tunnel_terminal_needs_no_licence_and_ignores_a_paused_server",
@@ -614,7 +614,7 @@ fn telemetry_cases() -> Vec<Case> {
             .bearer_of(Who::Owner)
             .shared_db()
             .sse(1),
-        case("live_telemetry_ignores_the_cluster_of_the_path", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/live-telemetry")
+        case("live_telemetry_through_another_clusters_path_is_refused_like_an_unknown_server", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/live-telemetry")
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db()
@@ -704,7 +704,7 @@ fn history_cases() -> Vec<Case> {
             .bearer_of(Who::Owner)
             .shared_db()
             .over_socket(),
-        case("historical_stream_ignores_the_cluster_of_the_path", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stream")
+        case("historical_stream_through_another_clusters_path_is_refused_like_an_unknown_server", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stream")
             .bearer_of(Who::Owner)
             .env(Env::Metrics)
             .shared_db()
@@ -734,7 +734,7 @@ fn service_cases() -> Vec<Case> {
         case("services_invalid_server_id", "GET", "/api/clusters/{cluster_id}/servers/not-a-uuid/services")
             .bearer_of(Who::Owner)
             .shared_db(),
-        case("services_ignore_the_cluster_of_the_path", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/services")
+        case("services_through_another_clusters_path_are_refused_like_an_unknown_server", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/services")
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db(),
@@ -984,7 +984,7 @@ fn tunnel_cases() -> Vec<Case> {
             .bearer_of(Who::Owner)
             .shared_db()
             .websocket(0),
-        case("terminal_invalid_cluster_id_is_a_400_after_authorisation", "GET", "/api/clusters/not-a-uuid/servers/{server_id}/terminal")
+        case("terminal_invalid_cluster_id_is_refused_like_an_unknown_server", "GET", "/api/clusters/not-a-uuid/servers/{server_id}/terminal")
             .bearer_of(Who::Owner)
             .shared_db()
             .websocket(0),
@@ -1175,7 +1175,7 @@ use std::time::{Duration, Instant};
 
 use super::characterization::{scalar, token_spec};
 use super::fake_agent::{self, Received};
-use super::http_harness::next_client_ip;
+use super::http_harness::{HttpResponse, next_client_ip};
 use super::socket_harness::{
     NO_PROGRESS, Observed, PROGRESS_CAP, STEP, SseStream, WsClient, WsEvent, WsOutcome,
     http_request, sse_open, until_progress, within, ws_connect,
@@ -3246,78 +3246,649 @@ async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick
     );
 }
 
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_audits_under_the_cluster_of_the_server_not_the_one_of_the_path() {
-    // The `{cluster_id}` of the path still decides nothing (the server id alone
-    // does: VEZHA-69), but the audit rows no longer follow it (VEZHA-145): they go
-    // to the cluster that owns the server. Before, a session on web-01 of cluster A
-    // opened through the path of cluster B was audited in B, where B's Owner and
-    // Admins could read what was typed, a password included (VEZHA-138).
+// ---- the server sub-resource routes and the cluster of the path (VEZHA-145) -------------------
+//
+// `/api/clusters/{cluster_id}/servers/{server_id}/...` acts on the cluster that OWNS the server
+// and refuses a path whose cluster is another one, answering exactly like an unknown server id
+// of the same route (before membership and role are looked at, so the answer tells nothing about
+// a server of a cluster the caller is no member of). Before, every route ignored the path.
+
+/// An id no server has: what a path of the wrong cluster must be answered like.
+const UNKNOWN_SERVER_ID: &str = "00000000-0000-4000-8000-00000000dead";
+
+/// Ways to reach web-01 (cluster A) through a cluster that is NOT its own, as
+/// `(who, the cluster of the path)`: callers who are members of both A and C (the Owner owns
+/// both, the Admin, Manager and Viewer are members of both), members of A who are no members of
+/// B, a platform admin, and paths that name no cluster at all. The Outsider is made an Admin of
+/// B by [`make_the_outsider_an_admin_of_cluster_b`]: a member of B only.
+const WRONG_PATHS: &[(Who, &str)] = &[
+    (Who::Owner, "{empty_cluster_id}"),
+    (Who::ClusterAdmin, "{empty_cluster_id}"),
+    (Who::Manager, "{empty_cluster_id}"),
+    (Who::Viewer, "{empty_cluster_id}"),
+    (Who::Owner, "{other_cluster_id}"),
+    (Who::ClusterAdmin, "{other_cluster_id}"),
+    (Who::Outsider, "{other_cluster_id}"),
+    (Who::Admin, "{other_cluster_id}"),
+    (Who::Owner, "00000000-0000-4000-8000-00000000beef"),
+    (Who::Owner, "not-a-uuid"),
+];
+
+/// Makes the Outsider (a member of nothing in the fixture) an Admin of cluster B: a caller who
+/// is a member of B only.
+async fn make_the_outsider_an_admin_of_cluster_b(built: &Built) {
+    let fixture = built.fixture.as_ref().expect("a fixture");
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "path-cluster-setup")
+        .await
+        .expect("connect");
+    client
+        .execute(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ($1, $2, 'Admin')",
+            &[
+                &fixture.id("other_cluster_id"),
+                &fixture.id("outsider_user_id"),
+            ],
+        )
+        .await
+        .expect("make the Outsider a member of B");
+}
+
+/// The headers of an answer that say something about the route (the date and a request id differ
+/// between any two answers).
+fn answer_headers(response: &HttpResponse) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = response
+        .headers
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "date" | "x-request-id"))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    headers.sort();
+    headers
+}
+
+/// `got` is the answer of the route to an unknown server id, byte for byte: status, body and
+/// headers (`unknown` is that answer, a 404, asked for the same route).
+fn assert_answers_like_an_unknown_server(what: &str, got: &HttpResponse, unknown: &HttpResponse) {
+    assert_eq!(
+        unknown.status,
+        StatusCode::NOT_FOUND,
+        "{what}: the unknown server's own answer is a 404 (a body the route's extractor refused would make this test vacuous): {}",
+        unknown.text()
+    );
+    assert_eq!(
+        got.status,
+        unknown.status,
+        "{what}: status ({})",
+        got.text()
+    );
+    assert_eq!(got.body, unknown.body, "{what}: body");
+    assert_eq!(
+        answer_headers(got),
+        answer_headers(unknown),
+        "{what}: headers"
+    );
+}
+
+/// The handshake of a tunnel as a refusal (a plain HTTP answer), `who` None = anonymous.
+async fn refused_handshake(built: &Built, who: Option<Who>, template: &str) -> HttpResponse {
+    let addr = built.socket().await.addr();
+    let headers = match who {
+        Some(who) => auth(built, who),
+        None => vec![("x-forwarded-for".to_string(), next_client_ip())],
+    };
+    match ws_connect(addr, &resolve(built, template), &headers).await {
+        WsOutcome::Refused(response) => response,
+        WsOutcome::Open(..) => panic!("{template}: the handshake was not refused"),
+    }
+}
+
+/// What the agent of web-01 was told to do since `mark`: a command or tunnel bytes.
+fn agent_was_told_since(built: &Built, mark: usize) -> usize {
+    built
+        .agent
+        .as_ref()
+        .expect("a fake agent")
+        .received_since(mark)
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Received::Command { .. } | Received::TerminalData { .. } | Received::VncData { .. }
+            )
+        })
+        .count()
+}
+
+/// The audit rows of `actions` under any cluster.
+async fn audit_rows_of(built: &Built, actions: &str) -> String {
+    scalar(
+        built,
+        &format!("SELECT count(*)::text FROM audit_log WHERE action IN ({actions})"),
+    )
+    .await
+}
+
+/// One of the three tunnels of web-01 through every wrong cluster: refused like an unknown
+/// server, nothing audited, nothing started; the right path opens and audits under cluster A.
+async fn assert_tunnel_follows_the_cluster_of_the_server(
+    route: &str,
+    start_cmd: i32,
+    missing_token_code: &str,
+    open_row: &str,
+    close_row: &str,
+) {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
-    // the Owner of A reaches web-01 through the path of C, an unrelated cluster it
-    // also owns: the session opens and the audit row carries A
-    let (mut ws, _session) = open_tunnel(
+    make_the_outsider_an_admin_of_cluster_b(&built).await;
+    let actions = format!("'{open_row}', '{close_row}'");
+    let unknown = refused_handshake(
         &built,
-        Who::Owner,
-        "/api/clusters/{empty_cluster_id}/servers/{server_id}/terminal",
-        8,
+        Some(Who::Owner),
+        &route.replace("{server_id}", UNKNOWN_SERVER_ID),
     )
     .await;
-    assert!(ping_barrier(&mut ws).await.is_empty());
+    let mark = built.agent.as_ref().unwrap().mark();
+    for (who, cluster) in WRONG_PATHS {
+        let path = route.replace("{cluster_id}", cluster);
+        let got = refused_handshake(&built, Some(*who), &path).await;
+        assert_answers_like_an_unknown_server(
+            &format!("{route} as {} through {cluster}", who.short()),
+            &got,
+            &unknown,
+        );
+    }
+    // sign-in is decided first, as before: an anonymous caller is told to sign in
+    let anonymous = refused_handshake(
+        &built,
+        None,
+        &route.replace("{cluster_id}", "{other_cluster_id}"),
+    )
+    .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(code_of(&anonymous).as_deref(), Some(missing_token_code));
+    // a member of B only, through the RIGHT path, is no member of A: the membership answer of
+    // every server route (the authorisation is the server's own cluster's)
+    let b_only = refused_handshake(&built, Some(Who::Outsider), route).await;
+    assert_eq!(b_only.status, StatusCode::FORBIDDEN);
+    assert_eq!(code_of(&b_only).as_deref(), Some("0x00030022"));
+    // nothing was started on the agent and nothing was audited, anywhere
+    assert_eq!(agent_was_told_since(&built, mark), 0, "{route}");
+    assert_eq!(audit_rows_of(&built, &actions).await, "0", "{route}");
+
+    // the right path opens, and its rows go to the cluster that owns the server
+    let (mut ws, session) = open_tunnel(&built, Who::ClusterAdmin, route, start_cmd).await;
+    if open_row == "TerminalOpen" {
+        ws.send_binary(b"id\r").await;
+        agent_got(
+            &built,
+            "the typed line",
+            0,
+            terminal_data(&session, b"id\r".to_vec(), 1),
+        )
+        .await;
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand' AND cluster_id = '{cluster_id}'",
+            "1",
+        )
+        .await;
+    }
     wait_for_count(
         &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{cluster_id}'",
-        "1",
-    )
-    .await;
-    // an Admin of A, with no role in B at all, comes in through the path of B and
-    // types a secret
-    let (mut ws_b, session_b) = open_tunnel(
-        &built,
-        Who::ClusterAdmin,
-        "/api/clusters/{other_cluster_id}/servers/{server_id}/terminal",
-        8,
-    )
-    .await;
-    ws_b.send_binary(b"hunter2-not-a-real-password\r").await;
-    agent_got(
-        &built,
-        "the typed line",
-        0,
-        terminal_data(&session_b, b"hunter2-not-a-real-password\r".to_vec(), 1),
-    )
-    .await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand' AND cluster_id = '{cluster_id}'",
+        &format!(
+            "SELECT count(*)::text FROM audit_log WHERE action = '{open_row}' AND cluster_id = '{{cluster_id}}'"
+        ),
         "1",
     )
     .await;
     ws.send_close(1000, "bye").await;
-    ws_b.send_close(1000, "bye").await;
-    // all of it in A: two opens, two closes (and the one typed line above)
     wait_for_count(
         &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{cluster_id}'",
-        "2",
+        &format!(
+            "SELECT count(*)::text FROM audit_log WHERE action = '{close_row}' AND cluster_id = '{{cluster_id}}'"
+        ),
+        "1",
     )
     .await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose' AND cluster_id = '{cluster_id}'",
-        "2",
-    )
-    .await;
-    // and nothing in B or C: not an open, not the typed line, not a close
     assert_eq!(
         scalar(
             &built,
-            "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' AND cluster_id IN ('{other_cluster_id}', '{empty_cluster_id}')"
+            "SELECT count(*)::text FROM audit_log WHERE resource_type = 'Server' AND resource_id = '{server_id}' \
+             AND cluster_id IN ('{other_cluster_id}', '{empty_cluster_id}')"
+        )
+        .await,
+        "0",
+        "{route}: nothing under B or C"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_follows_the_cluster_of_the_server_not_the_one_of_the_path() {
+    assert_tunnel_follows_the_cluster_of_the_server(
+        TERMINAL,
+        8,
+        "0x000B0001",
+        "TerminalOpen",
+        "TerminalClose",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_vnc_follows_the_cluster_of_the_server_not_the_one_of_the_path() {
+    assert_tunnel_follows_the_cluster_of_the_server(VNC, 3, "0x000B0002", "VncOpen", "VncClose")
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_docker_exec_follows_the_cluster_of_the_server_not_the_one_of_the_path() {
+    assert_tunnel_follows_the_cluster_of_the_server(
+        CONTAINER_EXEC,
+        16,
+        "0x000B0003",
+        "DockerExecOpen",
+        "DockerExecClose",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_control_through_the_path_of_another_cluster_is_refused_like_an_unknown_server() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    make_the_outsider_an_admin_of_cluster_b(&built).await;
+    let unknown = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        &CONTAINER_RESTART.replace("{server_id}", UNKNOWN_SERVER_ID),
+        None,
+    )
+    .await;
+    let mark = built.agent.as_ref().unwrap().mark();
+    for (who, cluster) in WRONG_PATHS {
+        let path = CONTAINER_RESTART.replace("{cluster_id}", cluster);
+        let got = call(&built, Some(*who), "POST", &path, None).await;
+        assert_answers_like_an_unknown_server(
+            &format!("restart as {} through {cluster}", who.short()),
+            &got,
+            &unknown,
+        );
+    }
+    // nothing reached the agent and nothing was audited
+    assert_eq!(agent_was_told_since(&built, mark), 0);
+    assert_eq!(
+        audit_rows_of(
+            &built,
+            "'ContainerRestart', 'ContainerStart', 'ContainerStop'"
         )
         .await,
         "0"
     );
+    // a member of B only, through the right path, is no member of A (403, not the unknown answer)
+    let b_only = call(&built, Some(Who::Outsider), "POST", CONTAINER_RESTART, None).await;
+    assert_eq!(b_only.status, StatusCode::FORBIDDEN);
+    assert_eq!(code_of(&b_only).as_deref(), Some("0x00030022"));
+    // the right path is unchanged: it acts, and the row goes under the cluster of the server
+    let response = call(&built, Some(Who::Manager), "POST", CONTAINER_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(agent_was_told_since(&built, mark), 1);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'ContainerRestart' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "1"
+    );
+}
+
+/// Every route of the family with a body its extractor takes, as `(method, route, body)`: the
+/// matrix below asks each one for web-01 through the path of another cluster. The WebSocket
+/// tunnels have their own tests above.
+const SERVER_ROUTES: &[(&str, &str, Option<&str>)] = &[
+    ("GET", "", None),
+    ("PUT", "", Some(r#"{"name":"renamed"}"#)),
+    ("DELETE", "", None),
+    ("PUT", "/pause", Some(r#"{"platformPaused":true}"#)),
+    ("POST", "/upgrade", None),
+    ("POST", "/reconnect-otp", None),
+    ("GET", "/license-assignments", None),
+    (
+        "POST",
+        "/license-assignments",
+        Some(r#"{"licenseId":"00000000-0000-4000-8000-00000000cafe"}"#),
+    ),
+    ("GET", "/license-log", None),
+    ("GET", "/metrics-range", None),
+    ("GET", "/historical-metrics", None),
+    ("GET", "/historical-metrics-stream", None),
+    ("GET", "/live-telemetry", None),
+    ("GET", "/services", None),
+    ("POST", "/services/nginx.service/restart", None),
+    ("GET", "/docker/containers", None),
+    ("POST", "/docker/containers/c0ffee0123/restart", None),
+    ("GET", "/docker/containers/c0ffee0123/logs", None),
+    ("POST", "/docker/images/prune", None),
+    ("POST", "/web-stats/forensic-report", Some("{}")),
+    ("GET", "/web-stats/forensic-report/r1", None),
+    ("DELETE", "/web-stats/forensic-report/r1", None),
+    ("GET", "/web-stats/forensic-report/r1/chunk", None),
+    ("GET", "/integrity/watches", None),
+    ("POST", "/integrity/watches", Some(r#"{"path":"/etc"}"#)),
+    ("GET", "/integrity/watches/w1", None),
+    ("PUT", "/integrity/watches/w1", Some(r#"{"path":"/etc"}"#)),
+    ("DELETE", "/integrity/watches/w1", None),
+    ("POST", "/integrity/watches/w1/reset-baseline", None),
+    ("GET", "/integrity/watches/w1/snapshots", None),
+    ("POST", "/integrity/watches/w1/snapshots/run-now", None),
+    (
+        "POST",
+        "/integrity/watches/w1/diff",
+        Some(r#"{"fromTs":"a","toTs":"b"}"#),
+    ),
+    ("GET", "/integrity/watches/w1/diff/r1", None),
+    ("DELETE", "/integrity/watches/w1/diff/r1", None),
+    ("GET", "/integrity/watches/w1/diff/r1/chunk", None),
+];
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server()
+{
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    make_the_outsider_an_admin_of_cluster_b(&built).await;
+    let state_of_the_world = "SELECT (SELECT count(*) FROM servers)::text || '/' \
+        || (SELECT name FROM servers WHERE id = '{server_id}') || '/' \
+        || (SELECT platform_paused::text FROM servers WHERE id = '{server_id}') || '/' \
+        || (SELECT count(*) FROM server_license_assignments)::text || '/' \
+        || (SELECT count(*) FROM otps)::text || '/' \
+        || (SELECT count(*) FROM server_reconnect_otps)::text || '/' \
+        || (SELECT count(*) FROM audit_log)::text";
+    let before = scalar(&built, state_of_the_world).await;
+    let mark = built.agent.as_ref().unwrap().mark();
+    for (method, suffix, body) in SERVER_ROUTES {
+        let route = format!("/api/clusters/{{cluster_id}}/servers/{{server_id}}{suffix}");
+        let unknown = call(
+            &built,
+            Some(Who::Owner),
+            method,
+            &route.replace("{server_id}", UNKNOWN_SERVER_ID),
+            *body,
+        )
+        .await;
+        // a caller who is a member of both clusters, a caller who is a member of B only, and the
+        // platform admin, each through the path of the wrong cluster
+        for (who, cluster) in [
+            (Who::Owner, "{empty_cluster_id}"),
+            (Who::ClusterAdmin, "{other_cluster_id}"),
+            (Who::Outsider, "{other_cluster_id}"),
+            (Who::Admin, "{other_cluster_id}"),
+            (Who::Owner, "not-a-uuid"),
+        ] {
+            let path = route.replace("{cluster_id}", cluster);
+            let got = call(&built, Some(who), method, &path, *body).await;
+            assert_answers_like_an_unknown_server(
+                &format!("{method} {route} as {} through {cluster}", who.short()),
+                &got,
+                &unknown,
+            );
+        }
+    }
+    // nothing was changed, minted, audited or sent to the agent by any of them
+    assert_eq!(scalar(&built, state_of_the_world).await, before);
+    assert_eq!(agent_was_told_since(&built, mark), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn read_routes_keep_their_answers_on_the_right_path_and_refuse_every_other() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    make_the_outsider_an_admin_of_cluster_b(&built).await;
+    for route in [
+        SERVICES,
+        CONTAINERS,
+        "/api/clusters/{cluster_id}/servers/{server_id}",
+    ] {
+        // the right path is what it was: 200 for a member
+        let response = call(&built, Some(Who::Viewer), "GET", route, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{route}: {}",
+            response.text()
+        );
+        // a member of B only has no access to A's server through A's path either (the
+        // membership answer: the authorisation is the server's own cluster's)
+        let b_only = call(&built, Some(Who::Outsider), "GET", route, None).await;
+        assert_eq!(b_only.status, StatusCode::FORBIDDEN, "{route}");
+        // and through B's path the unknown answer, with no sign that the server exists
+        let unknown = call(
+            &built,
+            Some(Who::Outsider),
+            "GET",
+            &route.replace("{server_id}", UNKNOWN_SERVER_ID),
+            None,
+        )
+        .await;
+        let through_b = call(
+            &built,
+            Some(Who::Outsider),
+            "GET",
+            &route.replace("{cluster_id}", "{other_cluster_id}"),
+            None,
+        )
+        .await;
+        assert_answers_like_an_unknown_server(
+            &format!("{route} as a member of B only through B"),
+            &through_b,
+            &unknown,
+        );
+    }
+}
+
+/// VEZHA-145 QA: the path cluster is compared as a UUID, not as text (an upper-case spelling of
+/// the owner is the owner), and the spellings that are no UUID of the owner, or the id of the
+/// server itself where a cluster id belongs, are answered like an unknown server.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_path_cluster_is_compared_as_a_uuid_and_other_spellings_are_refused() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    make_the_outsider_an_admin_of_cluster_b(&built).await;
+    let cluster = built
+        .fixture
+        .as_ref()
+        .expect("a fixture")
+        .id("cluster_id")
+        .to_string();
+    for suffix in ["", "/services", "/docker/containers"] {
+        // no existence oracle: a member of B only, asking through B's own path, gets the same
+        // answer for web-01 (a server of A) as for a server id nobody has
+        let through_b =
+            |server: &str| format!("/api/clusters/{{other_cluster_id}}/servers/{server}{suffix}");
+        let of_a = call(
+            &built,
+            Some(Who::Outsider),
+            "GET",
+            &through_b("{server_id}"),
+            None,
+        )
+        .await;
+        let nobody = call(
+            &built,
+            Some(Who::Outsider),
+            "GET",
+            &through_b(UNKNOWN_SERVER_ID),
+            None,
+        )
+        .await;
+        assert_answers_like_an_unknown_server(
+            &format!("a member of B only, B's path, web-01{suffix}"),
+            &of_a,
+            &nobody,
+        );
+        let route = format!("/api/clusters/{{cluster_id}}/servers/{{server_id}}{suffix}");
+        let right = call(&built, Some(Who::Viewer), "GET", &route, None).await;
+        assert_eq!(right.status, StatusCode::OK, "{route}: {}", right.text());
+        let upper = call(
+            &built,
+            Some(Who::Viewer),
+            "GET",
+            &route.replace("{cluster_id}", &cluster.to_uppercase()),
+            None,
+        )
+        .await;
+        assert_eq!(upper.status, StatusCode::OK, "{route} upper-case");
+        assert_eq!(upper.body, right.body, "{route} upper-case: body");
+        let unknown = call(
+            &built,
+            Some(Who::Viewer),
+            "GET",
+            &route.replace("{server_id}", UNKNOWN_SERVER_ID),
+            None,
+        )
+        .await;
+        for spelled in [
+            format!("{cluster}%20"),
+            format!("%20{cluster}"),
+            "{server_id}".to_string(),
+        ] {
+            let got = call(
+                &built,
+                Some(Who::Viewer),
+                "GET",
+                &route.replace("{cluster_id}", &spelled),
+                None,
+            )
+            .await;
+            assert_answers_like_an_unknown_server(
+                &format!("{route} through {spelled}"),
+                &got,
+                &unknown,
+            );
+        }
+    }
+}
+
+/// VEZHA-145 QA: the in-memory twins (no business database) of `get_server` and
+/// `generate_reconnect_otp` refuse the path of another cluster like an unknown server of their
+/// own route, and a platform admin is refused too. Plain tier: no database.
+#[tokio::test]
+async fn in_memory_server_routes_refuse_the_path_of_another_cluster_like_an_unknown_server() {
+    use super::http_harness::{TestApp, TestRequest, next_client_ip};
+    use super::oidc_stub::TokenSpec;
+    let app = TestApp::builder().build().await;
+    let (cluster_a, cluster_b, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    {
+        let mut store = app.state.store.write().await;
+        for id in [cluster_a, cluster_b] {
+            store.clusters.insert(
+                id,
+                crate::Cluster {
+                    id,
+                    owner_id: Uuid::new_v4(),
+                    name: "c".into(),
+                    offline_threshold_seconds: 60,
+                    metric_window_config_json: None,
+                    selected_charts_json: None,
+                    enabled_collectors_json: None,
+                    created_at: crate::datetime::now(),
+                },
+            );
+        }
+        store.servers.insert(
+            server,
+            crate::Server {
+                id: server,
+                cluster_id: cluster_a,
+                name: "store-web".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: crate::datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+    }
+    let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
+    let ask = |method: &'static str, path: String| {
+        let (app, token) = (&app, &token);
+        async move {
+            app.fetch(
+                TestRequest::new(method, &path)
+                    .bearer(token)
+                    .client_ip(&next_client_ip()),
+            )
+            .await
+        }
+    };
+    let right = ask("GET", format!("/api/clusters/{cluster_a}/servers/{server}")).await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text());
+    let upper = ask(
+        "GET",
+        format!(
+            "/api/clusters/{}/servers/{server}",
+            cluster_a.to_string().to_uppercase()
+        ),
+    )
+    .await;
+    assert_eq!(upper.status, StatusCode::OK, "upper-case path cluster");
+    for (method, suffix) in [("GET", ""), ("POST", "/reconnect-otp")] {
+        let unknown = ask(
+            method,
+            format!(
+                "/api/clusters/{cluster_a}/servers/{}{suffix}",
+                Uuid::new_v4()
+            ),
+        )
+        .await;
+        for path_cluster in [cluster_b.to_string(), "not-a-uuid".to_string()] {
+            let got = ask(
+                method,
+                format!("/api/clusters/{path_cluster}/servers/{server}{suffix}"),
+            )
+            .await;
+            assert_answers_like_an_unknown_server(
+                &format!("in memory: {method} {suffix} through {path_cluster}"),
+                &got,
+                &unknown,
+            );
+        }
+    }
+}
+
+#[test]
+fn the_path_cluster_owns_the_server_only_when_it_is_the_same_uuid() {
+    let owner = Uuid::new_v4();
+    assert!(super::path_cluster_owns_server(&owner.to_string(), owner));
+    assert!(super::path_cluster_owns_server(
+        &owner.to_string().to_uppercase(),
+        owner
+    ));
+    for other in [
+        Uuid::new_v4().to_string(),
+        Uuid::nil().to_string(),
+        "not-a-uuid".to_string(),
+        String::new(),
+        format!("{owner} "),
+    ] {
+        assert!(!super::path_cluster_owns_server(&other, owner), "{other:?}");
+    }
 }
 
 #[tokio::test]
@@ -5723,7 +6294,7 @@ async fn sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is
 // 1-minute buckets the aggregate would hold for them, and reads the whole stream back.
 
 const HISTORY_OF_B01: &str =
-    "/api/clusters/{cluster_id}/servers/{other_server_id}/historical-metrics-stream";
+    "/api/clusters/{other_cluster_id}/servers/{other_server_id}/historical-metrics-stream";
 
 /// Seeds server-b with the raw `samples` (timestamp literal, value) and their 1-minute buckets
 /// (what the continuous aggregate computes: one row per minute with the average, minimum,
@@ -10473,7 +11044,10 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
             );
         }
         // a server of another cluster: the Viewer is no member there
-        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let other = route
+            .path
+            .replace("{server_id}", "{other_server_id}")
+            .replace("{cluster_id}", "{other_cluster_id}");
         let response = call(&built, Some(Who::Viewer), route.method, &other, route.body).await;
         assert_eq!(
             code_of(&response).as_deref(),
@@ -10988,7 +11562,10 @@ async fn integrity_read_routes_refuse_a_viewer_and_send_the_agent_nothing() {
             );
         }
         // a server of another cluster: the Viewer is no member there
-        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let other = route
+            .path
+            .replace("{server_id}", "{other_server_id}")
+            .replace("{cluster_id}", "{other_cluster_id}");
         let response = call(&built, Some(Who::Viewer), "GET", &other, None).await;
         assert_eq!(
             code_of(&response).as_deref(),
@@ -11192,6 +11769,15 @@ async fn integrity_read_routes_give_a_role_in_another_cluster_no_weight() {
             route.path.replace("{cluster_id}", "{other_cluster_id}"),
         ] {
             let response = call(&built, Some(Who::Outsider), "GET", &path, None).await;
+            if path != route.path {
+                // VEZHA-145: the path of another cluster is the answer of an unknown server
+                assert_eq!(
+                    (response.status, code_of(&response).as_deref()),
+                    (StatusCode::NOT_FOUND, Some("0x00030024")),
+                    "{path}"
+                );
+                continue;
+            }
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
                 (StatusCode::FORBIDDEN, Some("0x00030022")),
@@ -11205,6 +11791,15 @@ async fn integrity_read_routes_give_a_role_in_another_cluster_no_weight() {
             route.path.replace("{cluster_id}", "{other_cluster_id}"),
         ] {
             let response = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+            if path != route.path {
+                // VEZHA-145: the path of another cluster is the answer of an unknown server
+                assert_eq!(
+                    (response.status, code_of(&response).as_deref()),
+                    (StatusCode::NOT_FOUND, Some("0x00030024")),
+                    "{path}"
+                );
+                continue;
+            }
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
                 (StatusCode::FORBIDDEN, Some("0x000B000D")),
@@ -11213,7 +11808,10 @@ async fn integrity_read_routes_give_a_role_in_another_cluster_no_weight() {
             );
         }
         // the Manager of cluster-a on the server of cluster-b
-        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let other = route
+            .path
+            .replace("{server_id}", "{other_server_id}")
+            .replace("{cluster_id}", "{other_cluster_id}");
         let response = call(&built, Some(Who::Manager), "GET", &other, None).await;
         assert_eq!(
             (response.status, code_of(&response).as_deref()),
@@ -12014,6 +12612,17 @@ async fn integrity_write_routes_give_a_role_in_another_cluster_no_weight() {
             }
             for (who, code) in cases {
                 let response = call(&built, Some(who), route.method, &path, route.body).await;
+                if path != route.path {
+                    // VEZHA-145: the path of another cluster is the answer of an unknown server
+                    assert_eq!(
+                        (response.status, code_of(&response).as_deref()),
+                        (StatusCode::NOT_FOUND, Some("0x00030024")),
+                        "{who:?} {} {path}: {}",
+                        route.method,
+                        response.text()
+                    );
+                    continue;
+                }
                 assert_eq!(
                     (response.status, code_of(&response).as_deref()),
                     (StatusCode::FORBIDDEN, Some(code)),
@@ -12024,7 +12633,10 @@ async fn integrity_write_routes_give_a_role_in_another_cluster_no_weight() {
             }
         }
         // the Admin of cluster-a on the server of cluster-b
-        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let other = route
+            .path
+            .replace("{server_id}", "{other_server_id}")
+            .replace("{cluster_id}", "{other_cluster_id}");
         let response = call(
             &built,
             Some(Who::ClusterAdmin),
