@@ -2993,14 +2993,18 @@ async fn flag_before_close_body() {
     //
     // How many rounds are enough: a hub that stores the flag AFTER the sender went (the old order,
     // planted in `close_tunnels_where`) leaves the spinning receiver a window of a few
-    // nanoseconds per round, and it fell into it in 149 of 1000 rounds (about 15 %) of a quiet
-    // run, and the test failed on its assertion (not on the bound) in 3 of 3 runs under a 4-CPU
-    // quota with 48 busy loops (see the VEZHA-253 section of TESTING.md). The chance that n rounds
-    // find no late round is (1 - p)^n: for p = 0.15 and `MIN_ROUNDS` = 100 rounds that is below
-    // 1e-7, so the minimum is a measured margin, not a hope, and a quiet run still does all
-    // `ROUNDS`.
+    // nanoseconds per round. Its rate per round depends on how busy the machine is: 149 of 1000
+    // rounds (15 %) on the dev's quiet run, and 30 to 310 of 1000 (3 % to 31 %, median about
+    // 15 %) in 20 consecutive runs on a shared 24-CPU host (VEZHA-253 QA), and the test failed on
+    // its assertion (not on the bound) in all of them and in 3 of 3 runs under a 4-CPU quota with
+    // 48 busy loops (see the VEZHA-253 section of TESTING.md). The chance that n rounds find no
+    // late round is (1 - p)^n. A run that does all `ROUNDS` misses it with a probability of
+    // 0.97^1000 < 1e-13 even at the lowest rate measured; a run cut at `MIN_ROUNDS` = 200 rounds
+    // (only when the budget ran out, that is on a starved machine) misses it with 0.97^200 < 0.3 %
+    // at that lowest rate and with < 1e-14 at the median one. (100 rounds, the first value of
+    // VEZHA-253, would miss it 5 % of the time at the lowest rate measured.)
     const ROUNDS: usize = 1000;
-    const MIN_ROUNDS: usize = 100;
+    const MIN_ROUNDS: usize = 200;
     const BUDGET: Duration = Duration::from_secs(20);
     let started = std::time::Instant::now();
     let mut late = 0;

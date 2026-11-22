@@ -3274,15 +3274,24 @@ start of `{e:?}`), of the connect path's whole chain and of the log line, for pa
 `=`, both quotes, a backslash, a space and unicode; the positions; and that valid strings (both
 spellings, aliases, trimming, a password with `=`, quotes and unicode) normalise byte-identically.
 No test needs a database or reads the environment. The URL spellings (`postgres://`) are passed
-to the driver untouched and are not the normaliser's.
+to the driver untouched and are not the normaliser's. The QA of VEZHA-253 ran the real driver
+(tokio-postgres 0.7.18) against malformed values of both spellings with a password in the string:
+its parse errors name an option (`port`, `sslmode`, `host`, `connect_timeout`) or a position, never
+a value; the one word of the string it echoes is the NAME of an unknown option of a URL query
+(`unknown option `x``), which is the operator's query and never the userinfo. Two tests pin the
+exact chain of each case (a driver that starts to echo a value fails them), and one pins the
+CRLF / quoted-semicolon positions of the plain split.
 
 **The hub flag-before-close test under a starved machine.**
 `agent_hub_tests::a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set` runs at most
-1000 rounds (was 3000) and at least 100 (was 300) before its 20 s wall-clock budget ends it, and its
+1000 rounds (was 3000) and at least 200 (was 300; the dev's first value, 100, was raised by the QA
+of VEZHA-253) before its 20 s wall-clock budget ends it, and its
 bound is `STRESS_TIMEOUT` (60 s) times `max(1, 8 / available CPUs)` (a cgroup quota counts: 4 CPUs
 give 120 s). No sleep was added. The planted failure (`close_tunnels_where` storing the flag AFTER the
-sender is dropped, the old order) is caught in 149 of 1000 rounds on a quiet run (about 15 %), so
-100 rounds miss it with a probability below 1e-7, and under `--cpus=4` with 48 busy loops the
+sender is dropped, the old order) is caught in 149 of 1000 rounds on a quiet run (about 15 %); the
+QA measured 30 to 310 of 1000 (3 % to 31 %) in 20 runs on a shared host, all 20 caught. At the
+lowest rate a run of all 1000 rounds misses it with a probability below 1e-13 and a run cut at 200
+rounds (a starved machine) below 0.3 % (100 rounds would miss it 5 % of the time). Under `--cpus=4` with 48 busy loops the
 planted test failed on its assertion (not on the bound) in 3 of 3 runs. The unplanted base did not
 fail alone under that load (it ran into its 25 s budget); the failure the ticket describes needs the
 rest of the suite running beside it, which was not reproduced here.
