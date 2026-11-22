@@ -7003,6 +7003,94 @@ Country database, so for a shipped database the subdivision and city rules of a 
 (continent and country rules do). Which one is meant (ship GeoLite2-City, or decode `geoip2::Country` and
 drop the subdivision and city levels) is the owner's choice and is open; nothing here depends on it.
 
+### Authentication before extractor errors (VEZHA-94)
+
+Before: every authenticated handler authenticates INSIDE its body (`require_user` / `require_admin` /
+`require_prometheus_auth` / the token read of the four streaming routes) and takes its `Json`, `Query`,
+`Path` and `WebSocketUpgrade` extractors as arguments. axum runs extractors before the body, so an
+anonymous request with a body or query that does not fit got the extractor's text/plain 400 / 422
+(`missing field `clusterId``, `page: invalid digit`, `Invalid URL`...) instead of the 401 of a
+well-formed anonymous request: the shape of the admin and cluster APIs was readable without a credential.
+
+**The choice: one layer, `src/auth_first.rs`** (`authenticate_before_extractor_errors`, the innermost
+`.layer` of `build_router`, one line in `route_inventory.snap`). The alternatives were (a) reorder
+arguments or wrap every extractor in a `Result` and map after `require_*` in ~110 handlers (invasive, and
+nothing app-wide stops the next handler from doing it the old way), and (b) a layer that authenticates
+EVERY request before the handler (a second OIDC userinfo call on every good request; the credential
+check is not a header read, it asks the identity provider and the database). The layer instead lets the
+request run and acts ONLY on an answer that is an extractor refusal (status 400 / 413 / 415 / 422 / 426
+with a `text/plain` body; every `ApiError` is JSON) on a route that needs a credential:
+
+- no valid credential: the answer becomes the one the route's own handler gives a well-formed
+  anonymous request, byte for byte, by calling the SAME functions (`require_user`,
+  `require_prometheus_auth`, `require_user_from_token`, `require_allowed_ws_origin`): 401 `0x00010023`
+  `missing bearer token` (every `require_user` / `require_admin` route), `0x000A0001` (Prometheus),
+  `0x0008000A` (admin dashboard), `0x000E0001` (historical stream), `0x000E0004` (live telemetry),
+  `0x000B0001` / `0x000B0002` / `0x000B0003` (terminal / VNC / exec: `missing token`), the 401 of an
+  invalid token as the credential check words it, and on the four upgrade routes the 403 `0x000B0004`
+  of a foreign `Origin` first (VEZHA-144);
+- a valid credential: the extractor's own answer stays, unchanged (the authentication ran a second time,
+  only for a request an extractor refused, never for a good one). A credential that is refused for another
+  reason than being no credential (a blocked or deleted account 403, a database that cannot answer 503)
+  also keeps the extractor's answer: only a 401 replaces it.
+
+Not touched: public routes (`/healthz`, `/api/health`, `/metrics`, `/api/downloads/*`, `/api/auth/*`
+except `/api/auth/me`, Swagger, the SPA): their extractor refusals are their own gate and stay (login
+`{}` is still a text/plain 422). The refusals of the WebSocket upgrade extractor itself (`Connection
+header did not include 'upgrade'`, 426 ...) stay on the four upgrade routes: they are the protocol's
+answer, name nothing of the API, and `ws_origin_tests` / `http_characterization_admin_tests` pin that a
+request that is no handshake is answered by the upgrade extractor before the Origin and the token (the
+`Origin` is no oracle). A bad PATH id on those routes is refused by the `Path` extractor before the upgrade
+one and does become the 401 (or the Origin 403).
+
+**Tests** (`src/auth_first_tests.rs`, plain tier, in-memory app + OIDC stub, 9 tests; DB tier: one
+assertion changed): the list of routes comes from the router inventory (`characterization::inventory_routes`)
+minus a public list written in the test, so a NEW route is tested as an authenticated one until someone
+lists it as public. For each of the 115 authenticated routes, with a valid and with a non-UUID id in every
+path parameter, it sends 6 (GET) or 12 (other methods) inputs (as is, five bad queries, and for non-GET six bodies: truncated
+JSON, `{}`, `[]`, wrong types, `text/plain`, no content type): 2148 requests anonymous (all must be the
+route's 401, the exact `{code, error}` JSON per family, written out in the test and cross-checked with the
+well-formed anonymous rows the streaming and `matrix_memory_anonymous_*` snapshots already pin), the same
+with two invalid tokens (the 401 of `GET /api/auth/me` with the same token), an expired token, the foreign
+Origin on the upgrade routes, and for two valid tokens (user, admin) never a 401 and at least 300
+extractor refusals still visible, plus three exact texts (`POST /api/clusters` missing `name`, admin
+`GET /api/platform-admin/customers?page=-1`, a plain user's `POST /api/platform-admin/licenses {}`), plus
+the public routes (login / register / refresh / oidc-exchange `{}` still a 422 text/plain). Unit tests pin
+the gate table and the refusal shape. The well-formed anonymous baseline cannot be taken from the router
+in-process for the same request (the layer is on every request, and the upgrade routes cannot upgrade
+without a socket), so it is the written table; the well-formed 401s over a real socket are the DB-tier
+`*_anonymous` streaming snapshots and `ws_origin_tests`.
+
+**Snapshot rows re-recorded** (only anonymous rows; every one was a text/plain 4xx naming a field, now the
+401 `0x00010023` `missing bearer token`):
+`alerts/create_alert_rule_bad_body_is_rejected_before_authentication` (POST alert-rules `{}`, was 422 naming
+`clusterId`), `alerts/forensic_start_bad_body_is_rejected_before_authentication` (POST forensic-report
+`{"days":-1}`), `alerts/list_incidents_bad_page_is_rejected_before_authentication` (`?page=abc`, was 400),
+`clusters_servers/create_cluster_bad_body_is_rejected_before_authentication` (POST clusters `{}`),
+`platform_admin/ip_stick_mode_bad_body_is_rejected_before_authentication` (PUT ip-stick-mode `{}`). The case
+names are kept (the old name now reads as the ticket title). Also `route_inventory.snap` (one new layer line)
+and the DB-tier assertion in `every_boundary_of_a_licence_duration_is_answered_and_none_panics` (the
+anonymous 422 is the 401 now). The snapshots of authenticated callers (`*_rejected_by_the_extractor`,
+`list_customers_invalid_page_is_rejected_by_the_extractor`, ...) are unchanged. The Swagger pin does not
+change (no route and no documented answer changed: 100751 bytes, sha256 77007a05...).
+
+**Owner notes (no change here):**
+1. A signed-in user who is NOT a platform admin still reads the extractor's message on an admin route
+   (`POST /api/platform-admin/licenses {}` is a 422 naming the field, not the 403 of the role gate), because
+   the role is checked inside the handler, after its extractors. The ticket's scope is the anonymous caller
+   (AC 2 also says an authenticated caller keeps today's 4xx); making the 422 a 403 for a non-admin would be
+   a role check in the layer, which needs the path-to-role mapping the handlers own today.
+2. The layer decides "extractor refusal" by shape (refusal status + `text/plain`). A new handler that
+   turns a rejection into its OWN JSON error BEFORE it authenticates would not be caught by the layer; the
+   inventory test, which sends malformed input to every authenticated route, is what catches it.
+3. The customer list (`GET /api/platform-admin/customers`) still silently ignores an unparsable `from` /
+   `to` (VEZHA-193 owns that), an unknown `sortField` / `sortOrder` (falls back to creation time /
+   descending) and clamps `pageSize` (to 200) without saying so; `page=abc` / `page=-1` are the extractor's
+   400. All of it is pinned by `list_customers_invalid_dates_are_ignored`,
+   `list_customers_unknown_sort_field_falls_back_to_creation_time`,
+   `list_customers_page_size_is_clamped_to_200` and left as it is: a 400 for each would be a visible
+   contract change owned by the list's ticket, not by this one.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

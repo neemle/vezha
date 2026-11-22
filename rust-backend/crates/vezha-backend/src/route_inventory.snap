@@ -108,6 +108,7 @@ route /swagger => get:swagger_ui
 route /swagger/ => get:swagger_ui
 route /swagger/index.html => get:swagger_ui
 route /swagger/v1/swagger.json => get:swagger_spec
+layer axum::middleware::from_fn_with_state( state.clone(), auth_first::authenticate_before_extractor_errors, )
 layer axum::middleware::from_fn(csrf_guard)
 layer axum::middleware::from_fn_with_state( client_ip_policy, client_ip::stamp_client_ip, )
 with_state state

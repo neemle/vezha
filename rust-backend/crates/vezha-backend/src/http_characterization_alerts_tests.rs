@@ -265,7 +265,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "create_alert_rule_bad_body_is_rejected_before_authentication / forensic_start_bad_body_is_rejected_before_authentication / list_incidents_bad_page_is_rejected_before_authentication / create_alert_rule_missing_fields_is_rejected_by_the_extractor / list_incidents_page_must_be_a_number",
-        "body and query extractors run before the handler's authentication and are not in the `{code,error}` envelope: an anonymous request with a malformed body gets a text/plain 422 that names the missing field, not the JSON 401; a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots (VEZHA-94)",
+        "for a caller WITH a credential the refusals of the body and query extractors are text/plain, not the `{code,error}` envelope; FIXED for the anonymous caller by VEZHA-94 (layer auth_first.rs: the *_before_authentication snapshots are 401 now); a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots (VEZHA-94)",
     ),
     (
         "matrix_memory_plain_user_every_route / create_group_in_memory_needs_a_database / create_favorite_in_memory_needs_a_database / acknowledge_incident_in_memory_needs_a_database / get_incident_metrics_in_memory_needs_a_database / verify_otp_in_memory_needs_a_database / send_otp_without_smtp_is_refused_before_anything_else / telegram_link_in_memory_hands_out_a_token_it_never_stores / create_channel_in_memory_works_without_a_database",
