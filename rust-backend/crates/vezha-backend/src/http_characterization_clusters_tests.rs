@@ -2126,6 +2126,201 @@ async fn an_empty_alias_clears_the_alias_and_the_other_fields_of_the_same_call_s
     assert_eq!(scalar(&built, ALIAS).await, "kept");
 }
 
+/// What the stored alias of a server must be after one `PUT` (VEZHA-66).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AliasAfter {
+    /// the alias is cleared (stored NULL), the DTO says `"alias": null`
+    Cleared,
+    /// the body did not change the alias
+    Kept,
+    /// the alias was stored as this text
+    Stored(String),
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_alias_of_a_server_put_follows_one_rule_for_every_value_and_every_role_that_may_write()
+{
+    // VEZHA-66 (the 500 of `{"alias":""}` was fixed by VEZHA-169; this is the regression matrix):
+    // alias value x the three callers that may write a server (owner, cluster Admin, platform
+    // admin). For every cell: the exact status, the DTO, the value read back from the table, the
+    // rest of the row unchanged, the by-id read and the list showing the same alias, and the name
+    // an incident of the server shows (VEZHA-120: the alias unless empty, else the server's name).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    const ALIAS: &str = "SELECT COALESCE(alias, '<null>') FROM servers WHERE id = '{server_id}'";
+    const REST: &str = "SELECT concat_ws('|', cluster_id, name, hostname, os, pinned_ip, \
+         platform_paused, ingest_mode, ip_stick_mode, agent_version, arch, last_ip, has_gui) \
+         FROM servers WHERE id = '{server_id}'";
+    const INCIDENT: &str = "/api/clusters/{cluster_id}/incidents/{incident_id}";
+    const SEED: &str = r#"{"alias":"seeded"}"#;
+
+    let long_body = format!(r#"{{"alias":"{}"}}"#, "a".repeat(300));
+    let cases: Vec<(&str, String, AliasAfter)> = vec![
+        ("empty", r#"{"alias":""}"#.into(), AliasAfter::Cleared),
+        (
+            "whitespace only",
+            r#"{"alias":"   \t  "}"#.into(),
+            AliasAfter::Cleared,
+        ),
+        // `alias` is an `Option<String>`: an explicit null reads as "not sent", exactly like an
+        // absent key, so it keeps the alias (it does not clear it; an empty string does)
+        ("null", r#"{"alias":null}"#.into(), AliasAfter::Kept),
+        ("absent", "{}".into(), AliasAfter::Kept),
+        (
+            "normal",
+            r#"{"alias":"frontend"}"#.into(),
+            AliasAfter::Stored("frontend".into()),
+        ),
+        (
+            "padded",
+            r#"{"alias":"  Front End  "}"#.into(),
+            AliasAfter::Stored("Front End".into()),
+        ),
+        (
+            "very long (300 characters, cut at 253 bytes, never refused)",
+            long_body,
+            AliasAfter::Stored("a".repeat(253)),
+        ),
+    ];
+
+    let rest_before = scalar(&built, REST).await;
+    let mut table = Vec::new();
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for (label, body, expected) in &cases {
+            let cell = format!("{} / {label}", who.label());
+            let seeded = call(&built, Some(who), "PUT", SERVER, Some(SEED)).await;
+            assert_eq!(seeded.status, StatusCode::OK, "{cell}: {}", seeded.text());
+            assert_eq!(scalar(&built, ALIAS).await, "seeded", "{cell}");
+
+            let response = call(&built, Some(who), "PUT", SERVER, Some(body)).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{cell}: {}",
+                response.text()
+            );
+            let dto = response.json();
+            let (stored, dto_alias, shown_name) = match expected {
+                AliasAfter::Cleared => ("<null>".to_string(), None, "web-01".to_string()),
+                AliasAfter::Kept => (
+                    "seeded".to_string(),
+                    Some("seeded".to_string()),
+                    "seeded".to_string(),
+                ),
+                AliasAfter::Stored(text) => (text.clone(), Some(text.clone()), text.clone()),
+            };
+            // the DTO: the alias key is always present (null when cleared), nothing else moved
+            assert!(
+                dto.as_object().is_some_and(|o| o.contains_key("alias")),
+                "{cell}: {}",
+                response.text()
+            );
+            assert_eq!(dto["alias"], serde_json::json!(dto_alias), "{cell}");
+            assert_eq!(dto["name"], "web-01", "{cell}");
+            assert_eq!(dto["hostname"], "web-01.example.test", "{cell}");
+            assert_eq!(dto["ingestMode"], "Active", "{cell}");
+            assert_eq!(dto["platformPaused"], false, "{cell}");
+            // the table
+            assert_eq!(scalar(&built, ALIAS).await, stored, "{cell}");
+            assert_eq!(scalar(&built, REST).await, rest_before, "{cell}");
+            // the by-id read and the list show the same alias
+            let id = dto["id"].as_str().expect("the DTO has an id").to_string();
+            let read = call(&built, Some(Who::Viewer), "GET", SERVER, None).await;
+            assert_eq!(read.status, StatusCode::OK, "{cell}: {}", read.text());
+            assert_eq!(read.json()["alias"], serde_json::json!(dto_alias), "{cell}");
+            let list = call(&built, Some(Who::Viewer), "GET", SERVERS, None).await;
+            assert_eq!(list.status, StatusCode::OK, "{cell}: {}", list.text());
+            let listed = list
+                .json()
+                .as_array()
+                .and_then(|all| all.iter().find(|s| s["id"] == id.as_str()).cloned())
+                .unwrap_or_else(|| panic!("{cell}: the server is not listed: {}", list.text()));
+            assert_eq!(listed["alias"], serde_json::json!(dto_alias), "{cell}");
+            // the canonical display name of the server (VEZHA-120)
+            let incident = call(&built, Some(Who::Owner), "GET", INCIDENT, None).await;
+            assert_eq!(
+                incident.status,
+                StatusCode::OK,
+                "{cell}: {}",
+                incident.text()
+            );
+            assert_eq!(incident.json()["serverName"], shown_name.as_str(), "{cell}");
+            let short = |text: &str| match text.len() {
+                0..=24 => format!("{text:?}"),
+                n => format!("<{n} bytes>"),
+            };
+            table.push(format!(
+                "{:<16} {:<12} 200 stored {} shown {}",
+                who.short(),
+                label.split(' ').next().unwrap_or(label),
+                short(&stored),
+                short(&shown_name)
+            ));
+        }
+    }
+    eprintln!(
+        "VEZHA-66 table (caller, alias value, answer):\n{}",
+        table.join("\n")
+    );
+
+    // the callers that may not write refuse an empty alias like any other body and clear nothing;
+    // a path cluster that does not own the server is a 404 for every caller, the admin included
+    let refusals: [(Option<Who>, &str, StatusCode, &str); 7] = [
+        (
+            Some(Who::Manager),
+            SERVER,
+            StatusCode::FORBIDDEN,
+            "0x00FF0005",
+        ),
+        (
+            Some(Who::Viewer),
+            SERVER,
+            StatusCode::FORBIDDEN,
+            "0x00FF0005",
+        ),
+        (
+            Some(Who::Outsider),
+            SERVER,
+            StatusCode::FORBIDDEN,
+            "0x00FF0004",
+        ),
+        (None, SERVER, StatusCode::UNAUTHORIZED, "0x00010023"),
+        (
+            Some(Who::Owner),
+            "/api/clusters/{other_cluster_id}/servers/{server_id}",
+            StatusCode::NOT_FOUND,
+            "0x00FF0003",
+        ),
+        (
+            Some(Who::ClusterAdmin),
+            "/api/clusters/{other_cluster_id}/servers/{server_id}",
+            StatusCode::NOT_FOUND,
+            "0x00FF0003",
+        ),
+        (
+            Some(Who::Admin),
+            "/api/clusters/{other_cluster_id}/servers/{server_id}",
+            StatusCode::NOT_FOUND,
+            "0x00FF0003",
+        ),
+    ];
+    let seeded = call(&built, Some(Who::Owner), "PUT", SERVER, Some(SEED)).await;
+    assert_eq!(seeded.status, StatusCode::OK, "{}", seeded.text());
+    for (who, path, status, code) in refusals {
+        let label = who.map_or("anonymous", Who::label);
+        let refused = call(&built, who, "PUT", path, Some(r#"{"alias":""}"#)).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (status, Some(code)),
+            "{label} on {path}: {}",
+            refused.text()
+        );
+        assert_eq!(scalar(&built, ALIAS).await, "seeded", "{label} on {path}");
+    }
+    assert_eq!(scalar(&built, REST).await, rest_before);
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_creator_of_a_cluster_is_its_owner_without_a_member_row() {
