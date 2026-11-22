@@ -1270,8 +1270,7 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
     fails the second-acknowledge test, both parallel tests and the events-route test; the
     visibility check moved AFTER the write fails only
     `a_manager_acknowledges_what_a_rule_of_theirs_opened...` (its `a refusal writes nothing`
-    assertion; the by-id consistency test checks the answer, not the footprint) and the plain order
-    test.
+    assertion; the by-id consistency test checks the answer, not the footprint).
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
