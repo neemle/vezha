@@ -8,7 +8,7 @@ GET /api/clusters/{cluster_id}/incidents/{meta_incident_id}/metrics
   platform admin  200
   owner           200
   Admin           200
-  Manager         200
+  Manager         404 0x00040012 incident not found
   Viewer          404 0x00040012 incident not found
   outsider        403 0x00040014 incident access denied
   blocked         403 0x00010017 account has been blocked
