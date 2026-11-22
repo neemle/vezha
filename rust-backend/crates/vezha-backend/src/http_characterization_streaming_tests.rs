@@ -3325,12 +3325,19 @@ async fn tunnel_vnc_relays_opaque_bytes_unchanged_in_both_directions() {
         (all_bytes(), 1),
         (pattern(150_000), 1),
         (vec![0u8; 4], 3),
-        (Vec::new(), 4),
+        (b"Capture error: x".to_vec(), 5),
     ] {
         agent.send_vnc(&session, &frame, action).await;
         assert_eq!(expect_binary(&mut ws, "a VNC frame").await, frame);
     }
     assert!(ping_barrier(&mut ws).await.is_empty());
+    // VNC_ACTION_STOPPED = 4 (VEZHA-147): the agent ended the session; it used to be relayed as an
+    // empty frame with the socket left open, now the socket closes with a normal close frame
+    agent.send_vnc(&session, b"", 4).await;
+    let end = ws
+        .expect_end("the VNC session to close after the stopped frame", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Close(Some((1000, _)))), "{end:?}");
 }
 
 #[tokio::test]
