@@ -108,6 +108,7 @@ mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
 mod incident_visibility;
+mod ingest_gate;
 mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
@@ -151,6 +152,9 @@ mod platform_admin_error_mapping_tests;
 mod platform_admin_race_qa_tests;
 #[cfg(test)]
 mod pool_backoff_tests;
+mod prom_text;
+#[cfg(test)]
+mod prom_text_tests;
 mod proto;
 #[cfg(test)]
 mod raw_h2;
@@ -172,6 +176,8 @@ mod session_grace_tests;
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
+#[cfg(test)]
+mod stub_net;
 #[cfg(test)]
 mod telegram_stub;
 mod telemetry_ingest;
@@ -847,6 +853,10 @@ struct AppState {
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     agent_binary_checksums: HashMap<String, (String, u64)>,
+    /// The directory the agent binaries (and their `.sig` sidecars) are read from: the one the
+    /// checksums above were computed in (VEZHA-74: the upgrade used to read the sidecar from the
+    /// literal `/app/downloads` whatever this was).
+    agent_binary_dir: PathBuf,
     /// The public base URL (`PUBLIC_BASE_URL`, scheme and authority, no path) the agents download
     /// their upgrade from. The download URL of an upgrade command is built from this and from
     /// nothing a request carries (VEZHA-225). `None`: upgrades are refused.
@@ -4430,7 +4440,7 @@ async fn build_app_state_from(
         Some(url) => connect_nats_at(url).await,
         None => None,
     };
-    let vezha_metrics = metrics::VezhaMetrics::new();
+    let vezha_metrics = metrics::VezhaMetrics::new(agent_hub.ingest_mode_drops());
 
     let smtp_config = match smtp {
         Some(cfg) => {
@@ -4485,6 +4495,7 @@ async fn build_app_state_from(
         metrics: vezha_metrics,
         smtp_config,
         agent_binary_checksums,
+        agent_binary_dir,
         public_base_url,
         dev_upgrade_url_from_headers,
         ws_dev_origins,
@@ -6390,6 +6401,17 @@ async fn update_cluster(
     Ok(Json(cluster_to_response(cluster)))
 }
 
+/// The one statement of `delete_cluster` (VEZHA-68). `otps` is polymorphic (`otp_type`,
+/// `subject_id`: no foreign key can point at two tables), so the cluster's `cluster_join` code
+/// is removed explicitly, in the same statement as the cluster's row: an error in either step
+/// undoes the other. Everything else of the cluster goes by foreign-key cascade, as before. No
+/// `BEGIN`: the pool's one connection is shared by every task (the precedent is
+/// `ISSUE_LICENSE_SQL`).
+const DELETE_CLUSTER_SQL: &str = "WITH dead_otps AS ( \
+       DELETE FROM otps WHERE otp_type = 'cluster_join' AND subject_id = $1 RETURNING 1 \
+     ) \
+     DELETE FROM clusters WHERE id = $1";
+
 async fn delete_cluster(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6437,8 +6459,10 @@ async fn delete_cluster(
             ));
         }
 
+        // ONE statement: the cluster's join code of the unified `otps` table goes with its row
+        // (VEZHA-68), all or nothing (see `DELETE_CLUSTER_SQL`)
         client
-            .execute("DELETE FROM clusters WHERE id = $1", &[&cluster_id])
+            .execute(DELETE_CLUSTER_SQL, &[&cluster_id])
             .await
             .map_err(|err| db_error("failed to delete cluster", err))?;
         // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
@@ -12852,13 +12876,10 @@ async fn get_prometheus_user_metrics(
                 let value: f64 = row.get("metric_value");
                 let ts_ms: i64 = row.get("ts_ms");
 
-                let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+                let prom_key = prom_text::exposed_metric_name(&metric_key);
 
                 if !seen_keys.contains(&prom_key) {
-                    out.push_str(&format!(
-                        "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                        prom_key, metric_key, prom_key,
-                    ));
+                    out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                     seen_keys.insert(prom_key.clone());
                 }
 
@@ -12868,9 +12889,9 @@ async fn get_prometheus_user_metrics(
                     .unwrap_or_else(|| (server_id.clone(), "unknown".to_string()));
 
                 let mut label_parts = vec![
-                    format!("server_id=\"{}\"", server_id),
-                    format!("server=\"{}\"", display_name.replace('"', "\\\"")),
-                    format!("cluster=\"{}\"", cluster_name.replace('"', "\\\"")),
+                    prom_text::label_pair("server_id", &server_id),
+                    prom_text::label_pair("server", &display_name),
+                    prom_text::label_pair("cluster", &cluster_name),
                 ];
 
                 if !labels_json.is_empty() {
@@ -12880,13 +12901,10 @@ async fn get_prometheus_user_metrics(
                     {
                         let mut sorted: Vec<_> = labels.into_iter().collect();
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for (k, v) in sorted {
-                            label_parts.push(format!(
-                                "{}=\"{}\"",
-                                k.replace(['.', '-'], "_"),
-                                v.replace('"', "\\\""),
-                            ));
-                        }
+                        label_parts.extend(prom_text::agent_label_pairs(
+                            &prom_text::ROUTE_LABELS,
+                            sorted,
+                        ));
                     }
                 }
 
@@ -12971,8 +12989,8 @@ async fn get_prometheus_server_metrics(
 
         let mut out = String::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let esc_display = display.replace('"', "\\\"");
-        let esc_cluster = cluster_name.replace('"', "\\\"");
+        let server_label = prom_text::label_pair("server", &display);
+        let cluster_label = prom_text::label_pair("cluster", &cluster_name);
 
         for row in &metric_rows {
             let metric_key: String = row.get("metric_key");
@@ -12980,20 +12998,17 @@ async fn get_prometheus_server_metrics(
             let value: f64 = row.get("metric_value");
             let ts_ms: i64 = row.get("ts_ms");
 
-            let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+            let prom_key = prom_text::exposed_metric_name(&metric_key);
 
             if !seen_keys.contains(&prom_key) {
-                out.push_str(&format!(
-                    "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                    prom_key, metric_key, prom_key,
-                ));
+                out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                 seen_keys.insert(prom_key.clone());
             }
 
             let mut label_parts = vec![
-                format!("server_id=\"{}\"", sid),
-                format!("server=\"{}\"", esc_display),
-                format!("cluster=\"{}\"", esc_cluster),
+                prom_text::label_pair("server_id", &sid),
+                server_label.clone(),
+                cluster_label.clone(),
             ];
 
             if !labels_json.is_empty() {
@@ -13002,13 +13017,10 @@ async fn get_prometheus_server_metrics(
                 {
                     let mut sorted: Vec<_> = labels.into_iter().collect();
                     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (k, v) in sorted {
-                        label_parts.push(format!(
-                            "{}=\"{}\"",
-                            k.replace(['.', '-'], "_"),
-                            v.replace('"', "\\\""),
-                        ));
-                    }
+                    label_parts.extend(prom_text::agent_label_pairs(
+                        &prom_text::ROUTE_LABELS,
+                        sorted,
+                    ));
                 }
             }
 
@@ -13566,6 +13578,57 @@ async fn pause_server(
     Ok(Json(server_to_response(server)))
 }
 
+/// The one statement of `delete_server` (VEZHA-68), the dependents in the order the handler
+/// always used: the events of the server's incidents, the incidents, the server's
+/// `server_reconnect` code of the unified `otps` table (polymorphic, no foreign key can reach
+/// it), then the server's row. An error in any step undoes the others, so a failure leaves
+/// nothing deleted. No `BEGIN`: the pool's one connection is shared by every task (the
+/// precedent is `ISSUE_LICENSE_SQL`). The rest of the server (its licence assignments, its
+/// per-table reconnect code, the incident snapshots) goes by foreign-key cascade, as before.
+const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
+       DELETE FROM incident_events \
+       WHERE incident_id IN (SELECT id FROM incidents WHERE server_id = $1) RETURNING 1 \
+     ), dead_incidents AS ( \
+       DELETE FROM incidents WHERE server_id = $1 RETURNING 1 \
+     ), dead_otps AS ( \
+       DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1 RETURNING 1 \
+     ) \
+     DELETE FROM servers WHERE id = $1";
+
+/// Is the legacy `enrollment_otps` table there? Only a database created by the retired .NET
+/// migrations (`InitialCreate`) has it: this repository's schema script never creates it. The
+/// probe keeps the statement below from ever naming a table that is missing (VEZHA-68 TL).
+const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str = "SELECT to_regclass('enrollment_otps') IS NOT NULL";
+/// `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON DELETE action), so a
+/// leftover row would fail the server's delete: the row goes first, as in the handler before
+/// VEZHA-68. (`server_certificates.server_id` cascades; `enrollment_otps.cluster_id` cascades.)
+const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHERE server_id = $1";
+
+/// Best effort and OUTSIDE the one statement of `DELETE_SERVER_SQL` (a missing table cannot be
+/// part of it): on a database without the legacy table nothing runs but the probe; an error of
+/// either query is logged and ignored, like the old handler's ignored deletes.
+async fn delete_legacy_enrollment_otps(client: &tokio_postgres::Client, server_id: Uuid) {
+    let present = match client
+        .query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[])
+        .await
+    {
+        Ok(row) => row.get::<_, bool>(0),
+        Err(err) => {
+            warn!(error = %err, "legacy enrollment_otps probe failed; skipping its cleanup");
+            return;
+        }
+    };
+    if !present {
+        return;
+    }
+    if let Err(err) = client
+        .execute(LEGACY_ENROLLMENT_OTPS_DELETE_SQL, &[&server_id])
+        .await
+    {
+        warn!(error = %err, %server_id, "legacy enrollment_otps cleanup failed");
+    }
+}
+
 async fn delete_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13579,47 +13642,13 @@ async fn delete_server(
         let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
-        // Cascade: delete dependent rows before server
-        let incident_ids: Vec<Uuid> = client
-            .query(
-                "SELECT id FROM incidents WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to list incidents for cascade", e))?
-            .iter()
-            .map(|r| r.get("id"))
-            .collect();
-        if !incident_ids.is_empty() {
-            client
-                .execute(
-                    "DELETE FROM incident_events \
-                     WHERE incident_id = ANY($1)",
-                    &[&incident_ids],
-                )
-                .await
-                .map_err(|e| db_error("failed to cascade delete incident events", e))?;
-            client
-                .execute("DELETE FROM incidents WHERE server_id = $1", &[&server_id])
-                .await
-                .map_err(|e| db_error("failed to cascade delete incidents", e))?;
-        }
-        // Ignore errors for optional tables (may not exist)
-        let _ = client
-            .execute(
-                "DELETE FROM enrollment_otps WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await;
-        let _ = client
-            .execute(
-                "DELETE FROM server_certificates WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await;
+        // a database built by the retired .NET migrations may still hold the legacy table that
+        // blocks the server's row (best effort, before the one statement, as it always was)
+        delete_legacy_enrollment_otps(client, server_id).await;
 
+        // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
         client
-            .execute("DELETE FROM servers WHERE id = $1", &[&server_id])
+            .execute(DELETE_SERVER_SQL, &[&server_id])
             .await
             .map_err(|e| db_error("failed to delete server", e))?;
 
@@ -19163,8 +19192,9 @@ async fn upgrade_agent(
         ApiError::bad_request(
             0x000D0005,
             format!(
-                "no agent binary available for os={:?} arch={:?}",
-                server.os, server.arch
+                "no agent binary available for os={} arch={}",
+                server.os.as_deref().unwrap_or("unknown"),
+                server.arch.as_deref().unwrap_or("unknown")
             ),
         )
     })?;
@@ -19174,8 +19204,8 @@ async fn upgrade_agent(
         .get(filename)
         .cloned()
         .ok_or_else(|| {
-            ApiError::internal(
-                0x000D0006,
+            ApiError::service_unavailable(
+                ERR_AGENT_BINARY_NOT_INSTALLED,
                 format!("agent binary {filename} is not installed on the server"),
             )
         })?;
@@ -19199,14 +19229,19 @@ async fn upgrade_agent(
     // The release pipeline (or the operator manually) signs each
     // agent binary's hash with the private key matching the agent's
     // embedded SIGNING_PUBKEY_HEX, and stores the base64 signature
-    // at `${filename}.sig` next to the binary in /app/downloads/.
+    // at `${filename}.sig` next to the binary, in the configured agent binary directory
+    // (`/app/downloads` in the image).
     // If the .sig file is absent we send an empty string and let
     // the agent's policy decide (it'll refuse the upgrade if its
     // pubkey is set, or proceed legacy-mode if it isn't).
-    let sig_path = format!("/app/downloads/{filename}.sig");
-    let signature_b64 = match std::fs::read_to_string(&sig_path) {
+    let sig_path = state.agent_binary_dir.join(format!("{filename}.sig"));
+    let signature_b64 = match tokio::fs::read_to_string(&sig_path).await {
         Ok(s) => s.trim().to_string(),
-        Err(_) => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            warn!(path = %sig_path.display(), error = %e, "agent signature sidecar unreadable; upgrading without a signature");
+            String::new()
+        }
     };
     params.insert("signature_b64".to_string(), signature_b64);
 
@@ -19273,6 +19308,11 @@ fn agent_binary_filename_for(os: &str, arch: &str) -> Option<&'static str> {
 
 /// The code of the refusal when no public base URL is configured.
 const ERR_UPGRADE_BASE_URL_UNSET: u64 = 0x000D0016;
+
+/// The code of the 503 an upgrade answers when the agent binary for the server's os and arch is
+/// not installed in the agent binary directory (VEZHA-74; it was a 500 `0x000D0006`). A
+/// deployment state an operator fixes, not a fault of the request or of the server's code.
+const ERR_AGENT_BINARY_NOT_INSTALLED: u64 = 0x000D0017;
 
 /// The base URL (`https://app.vezha.io`) of the download an upgrade command hands the agent:
 /// `PUBLIC_BASE_URL`. Without it the upgrade is refused with a 503 that names the setting; only
@@ -22737,8 +22777,10 @@ const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 /// they carry no `Retry-After` (a hint to retry in 5 s is a lie there, and a client that obeys
 /// it only hammers a server that cannot help). Today: the agent upgrade refused because the
 /// server has no `PUBLIC_BASE_URL` (VEZHA-225, a configuration error). Add the code of any new
-/// 503 of that kind here; the default of a 503 is the hint.
-const NOT_TRANSIENT_503_CODES: &[u64] = &[ERR_UPGRADE_BASE_URL_UNSET];
+/// 503 of that kind here; the default of a 503 is the hint. The agent upgrade whose binary is
+/// not installed (VEZHA-74) is the second: it stays so until the binary is installed.
+const NOT_TRANSIENT_503_CODES: &[u64] =
+    &[ERR_UPGRADE_BASE_URL_UNSET, ERR_AGENT_BINARY_NOT_INSTALLED];
 
 impl ApiError {
     /// The `Retry-After` of this answer in seconds: a transient 503, and the three 429s of the

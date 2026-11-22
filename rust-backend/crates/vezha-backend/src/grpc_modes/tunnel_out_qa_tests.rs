@@ -627,7 +627,7 @@ async fn a_flood_of_refusals_writes_a_bounded_number_of_log_lines() {
     rig.ask(&rig.b, &s, "start-terminal", b"").await;
     for _ in 0..20_000 {
         rig.hub
-            .route_agent_tunnel_frame(&s, rig.a.id, "terminal", 6)
+            .route_agent_tunnel_frame(&s, rig.a.id, rig.a.generation, "terminal", 6)
             .await;
     }
     let held_back = rig
