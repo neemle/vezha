@@ -3545,9 +3545,8 @@ async fn the_path_cluster_is_compared_as_a_uuid_and_other_spellings_are_refused(
     for suffix in ["", "/services", "/docker/containers"] {
         // no existence oracle: a member of B only, asking through B's own path, gets the same
         // answer for web-01 (a server of A) as for a server id nobody has
-        let through_b = |server: &str| {
-            format!("/api/clusters/{{other_cluster_id}}/servers/{server}{suffix}")
-        };
+        let through_b =
+            |server: &str| format!("/api/clusters/{{other_cluster_id}}/servers/{server}{suffix}");
         let of_a = call(
             &built,
             Some(Who::Outsider),
@@ -3676,14 +3675,20 @@ async fn in_memory_server_routes_refuse_the_path_of_another_cluster_like_an_unkn
     assert_eq!(right.status, StatusCode::OK, "{}", right.text());
     let upper = ask(
         "GET",
-        format!("/api/clusters/{}/servers/{server}", cluster_a.to_string().to_uppercase()),
+        format!(
+            "/api/clusters/{}/servers/{server}",
+            cluster_a.to_string().to_uppercase()
+        ),
     )
     .await;
     assert_eq!(upper.status, StatusCode::OK, "upper-case path cluster");
     for (method, suffix) in [("GET", ""), ("POST", "/reconnect-otp")] {
         let unknown = ask(
             method,
-            format!("/api/clusters/{cluster_a}/servers/{}{suffix}", Uuid::new_v4()),
+            format!(
+                "/api/clusters/{cluster_a}/servers/{}{suffix}",
+                Uuid::new_v4()
+            ),
         )
         .await;
         for path_cluster in [cluster_b.to_string(), "not-a-uuid".to_string()] {

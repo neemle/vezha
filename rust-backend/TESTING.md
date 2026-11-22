@@ -2143,6 +2143,48 @@ path cluster (about 35 handlers; VEZHA-121, a separate ticket). The platform-adm
 cluster in the path and are not part of the family. `GET /api/clusters/{cluster_id}/servers` and
 `.../servers/generate-otp` use the path cluster as the subject already.
 
+QA of VEZHA-145 (vezha145-qa, on the integration tip e97382d): the route census of the router is
+38 method and route pairs under `/api/clusters/{cluster_id}/servers/{server_id}/...` (the 35 of the
+matrix plus the three WebSocket tunnels terminal, vnc and docker exec, which have their own tests),
+each covered by `path_cluster_owns_server` through the 12 REST handlers that carry it (get, update,
+delete, pause, upgrade, reconnect-otp, licence assignments get and post, licence log, metrics-range,
+historical-metrics and its stream) and the 26 handlers behind `require_server_in_path_cluster`; no
+route takes both ids and was missed (`generate-otp` and the list have no server id). Differential on
+a build of the tip and a build of the branch (the same 492 exchanges through the real router: the
+right path for ten callers over 35 routes, an unknown server, a malformed server id, then a wrong
+cluster path and another cluster's server): every answer on the right path, for an unknown server and
+for a malformed server id is byte-identical (status, headers, body, ids and times masked); the only 70
+answers that differ are the wrong-path ones (35 routes by two ways in), each 404 with the code of the
+route's unknown-server answer (0x00030024, 0x00FF0003, 0x00030005, 0x0003000F). The snapshot cases
+(clusters, alerts, streaming; each alone, normal mode, on the merged tree) and the two integrity role
+tests edited blind pass. QA tests: `the_path_cluster_is_compared_as_a_uuid_and_other_spellings_are_refused`
+(an upper-case spelling of the owning cluster is the owner; an encoded leading or trailing space and
+the server's own id in place of the cluster answer like an unknown server; a member of B only through
+B's path gets the same bytes for web-01 as for an id nobody has: no existence oracle) and, in the plain
+tier, `in_memory_server_routes_refuse_the_path_of_another_cluster_like_an_unknown_server` (the
+in-memory twins of get and reconnect-otp, a platform admin included). The stale case name of the
+terminal pin was renamed with its snapshot (see above). Planted failures (separate build, never the
+real binary): `path_cluster_owns_server` always true fails every new test (all three tunnels, container
+control, the matrix, the read routes, the OTP role test, the spelling test; the unit test and the
+in-memory test too); the check removed from `integrity_diff_fetch` alone fails the matrix on that
+route, removed from `list_containers` alone it fails the matrix and the read-route test.
+
+Owner notes of the QA: (1) a platform admin asking through a wrong cluster path is refused like any
+caller (the ticket: act on the owning cluster); an admin screen that links a server through a cluster
+that is not its own would now show "not found". (2) The frontend always builds these URLs from the
+server's own `clusterId` (server detail, live view, terminal) or from the cluster whose list it is
+showing, and its access probe (`GET /api/clusters/{c}/servers/{s}`) reads a 404 with a JSON body as
+"access revoked": no frontend code or test depends on the terminal's old 400, but a future link that
+passes another cluster id would be reported as revoked access. (3) Cost: the 26 handlers behind
+`require_server_in_path_cluster` now run one primary-key lookup (with its pool checkout) before the
+role gate, which repeats it through `get_server_cluster_id`; once per request or per tunnel or stream
+open, never per frame or per tick (the session watchdog passes no path). Passing the cluster the
+helper returned to the gate would save it and was left alone (the gate signatures are called
+directly by `role_refusal_log_tests`). (4) Servers never change cluster in production code (only
+tests move one with SQL), so the lookup and the later role lookup cannot disagree. (5) The path
+cluster is parsed and then compared, so the other spellings `Uuid::parse_str` accepts (upper case,
+no hyphens, braces, `urn:uuid:`) name the owner too.
+
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
 `src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160
