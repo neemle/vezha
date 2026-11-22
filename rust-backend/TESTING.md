@@ -3798,8 +3798,15 @@ newly refuses:
 
     SELECT count(*) FROM servers WHERE identity_secret IS NULL AND last_seen_at IS NULL;
 
-(each needs a reconnect OTP, or the owner accepts that it stays cut off; the query of slice B
-below counts these and the legacy servers in service together). Also QA-added, same answer shape:
+(each one that runs an agent needs a reconnect OTP, or the owner accepts that it stays cut off;
+the count also includes rows that never ran an agent at all, such as an abandoned enrolment, which
+need nothing; the query of slice B below counts these and the legacy servers in service together).
+TL verdict (VEZHA-158 TL): slice A is safe to deploy without the owner's switch and without waiting
+for this count. Every legacy server that is in service has said hello since 2026-04-14 (a backend
+restart makes every agent say hello again), so it is stamped and keeps `Legacy`; only a server that
+has been silent for months and has no secret is cut off, and it has the way back above. The count is
+worth running before the deploy so that an operator expects the few rows it shows, but nothing in
+it blocks the slice. Also QA-added, same answer shape:
 `a_never_seen_server_without_a_secret_answers_and_costs_like_an_unknown_id_for_every_hello_shape`
 (ten hello shapes, bare, wrong, missing, malformed, oversized, stale and future proof fields: the
 answer and the proof work equal those for an id that is not a server). A test that says hello with
