@@ -79,6 +79,8 @@ use super::cluster_fixture;
 use super::http_harness::{TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
 
+mod vezha77;
+
 const SUITE_NAME: &str = "clusters_servers";
 
 /// In-scope routes that no case covers, as `("METHOD path", reason)`.
