@@ -269,3 +269,88 @@ fn every_ascii_character_is_judged_by_the_charset_not_only_the_characters_the_ta
         assert_eq!(parse_log_tail(Some(&format!("1{c}"))), None, "tail {c:?}");
     }
 }
+
+/// VEZHA-140 QA: the edges of the three bounds and every character U+0080..U+00FF (a percent-decoded
+/// byte 0x80..0xFF that is valid UTF-8 only as a pair; the lone bytes are not text and the router
+/// refuses them, see the HTTP sweep of `http_characterization_streaming_tests.rs`), in the first
+/// place and inside; and EVERY `tail` from 0 to the cap + 1, written plainly and with leading zeros.
+#[test]
+fn the_length_edges_the_latin1_range_and_every_tail_up_to_the_cap_are_judged() {
+    // container id: 127, 128 pass, 129 fails (also with a bad last character at the limit)
+    for (len, ok) in [
+        (1, true),
+        (127, true),
+        (128, true),
+        (129, false),
+        (130, false),
+    ] {
+        assert_eq!(is_valid_container_id(&"a".repeat(len)), ok, "id {len}");
+    }
+    assert!(!is_valid_container_id(&format!("{}/", "a".repeat(127))));
+    // service name: 255, 256 pass, 257 fails
+    for (len, ok) in [
+        (1, true),
+        (255, true),
+        (256, true),
+        (257, false),
+        (258, false),
+    ] {
+        assert_eq!(is_valid_service_name(&"a".repeat(len)), ok, "service {len}");
+    }
+    assert!(!is_valid_service_name(&format!("{}/", "a".repeat(255))));
+    assert!(is_valid_service_name(&format!("_{}", "a".repeat(255))));
+    assert!(!is_valid_service_name(&format!("_{}", "a".repeat(256))));
+    // U+0080..=U+00FF: never part of a valid id, name or tail
+    for code in 0x80u32..=0xFF {
+        let c = char::from_u32(code).unwrap();
+        for value in [
+            format!("{c}"),
+            format!("a{c}"),
+            format!("{c}a"),
+            format!("a{c}b"),
+        ] {
+            assert!(!is_valid_container_id(&value), "id {code:#x}");
+            assert!(!is_valid_service_name(&value), "service {code:#x}");
+        }
+        assert_eq!(
+            parse_log_tail(Some(&format!("1{c}"))),
+            None,
+            "tail {code:#x}"
+        );
+        assert_eq!(
+            parse_log_tail(Some(&format!("{c}1"))),
+            None,
+            "tail {code:#x}"
+        );
+    }
+    // tail: every number from 0 to the cap is accepted as itself (also with 1..3 leading zeros),
+    // everything from the cap + 1 on is refused, the sign, a space and a unicode digit never help
+    for n in 0u32..=10_001 {
+        let want = (n <= 10_000).then_some(n);
+        for zeros in 0..=3 {
+            let raw = format!("{}{n}", "0".repeat(zeros));
+            assert_eq!(parse_log_tail(Some(&raw)), want, "{raw:?}");
+        }
+        if n > 0 {
+            for raw in [
+                format!("+{n}"),
+                format!("-{n}"),
+                format!(" {n}"),
+                format!("{n} "),
+            ] {
+                assert_eq!(parse_log_tail(Some(&raw)), None, "{raw:?}");
+            }
+        }
+    }
+    for raw in [
+        "-0",
+        "+0",
+        "\u{ff15}",
+        "\u{0665}",
+        "\u{2075}",
+        "5\u{200b}",
+        "05\n",
+    ] {
+        assert_eq!(parse_log_tail(Some(raw)), None, "{raw:?}");
+    }
+}

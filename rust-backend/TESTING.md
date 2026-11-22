@@ -1607,17 +1607,19 @@ an agent that is really connected to the hub.
   of these values).** Service restart / start / stop (commands 1 / 10 / 11): the agent's `match` on the
   command type has NO arm for them, they fall to `_ => {}`: nothing runs and no `CommandResult` is
   sent, so the backend's call times out (pinned; VEZHA-198). The agent calls `systemctl` and `launchctl`
-  only to LIST services (`process/services.rs`), never with a name the backend sent; the service-name
-  rule therefore protects no execution today and guards the day an arm is added, which must pass the
+  to LIST services (`process/services.rs`), to read the boot target (`systemctl get-default`) and, with
+  the fixed name of its OWN unit, to install or remove itself (`service/`), never with a name the backend
+  sent; the service-name rule therefore protects no execution today and guards the day an arm is added, which must pass the
   name as ONE argv element after `--` and never through a shell. Container start / stop / restart
   (12 / 13 / 14): `docker_action(id, action)` checks the id and the action again, then sends
   `POST /containers/{id}/{action}` over the Docker socket (no CLI, no shell). Container logs (15):
   `docker_logs(id, tail)` checks the id again and refuses a `tail` above 10000, then sends
   `GET /containers/{id}/logs?stdout=true&stderr=true&tail=N`; a `tail` the agent cannot parse as a
   number becomes 1000. Docker exec start (16): the id is checked, then the argument list
-  `exec -it -- <id> /bin/sh` is handed to a PTY as separate arguments (no shell string; an id that
-  starts with `-` can never be an option); the privileged / host-namespace refusal of the agent
-  (`container_runs_with_dangerous_privs`) comes after that check. Docker exec stop (17): closes the
+  `exec -it -- <id> /bin/sh` is handed to a PTY, after the program `docker` (`podman` when that is
+  installed), as separate arguments (no shell string; an id that starts with `-` can never be an
+  option); the privileged / host-namespace refusal of the agent (`container_runs_with_dangerous_privs`,
+  which runs `docker inspect` on the already checked id) comes after that check. Docker exec stop (17): closes the
   session by the session id the backend generated (a UUID, never a caller value). Image prune (18):
   takes no parameter and sends `POST /images/prune`. The exec COMMAND TEXT typed in the session is not
   validated anywhere, on purpose: exec is a feature of the Admin and Owner roles (the terminal does the
