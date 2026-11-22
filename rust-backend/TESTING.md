@@ -3631,6 +3631,24 @@ Two defects of the browser socket of a tunnel (terminal, VNC, docker exec), both
   socket and the missing close frame). Planted failure: the exited frame ignored again fails the B tests.
 - **Not done:** a relayed session whose agent node dies without publishing anything still ends only through
   the silence watchdog of the browser node (about 209 s); the exit code of the shell is not in the frame.
+- **QA of VEZHA-147 (owner notes and extra proof).** Extra plain tests in `grpc_modes/tunnel_end_tests.rs`: the
+  exited frame racing the user's close (15 rounds per kind: nothing left, at most one stop, never two), a storm of
+  exited frames (every one twice, at once, 24 sessions of three kinds: the counts go 8/8/8 to 0/8/0 to 0/0/0,
+  never negative, the other kind untouched and still relaying, no stop), and a repeated exited frame of a relayed
+  session (one `closed` message, the late frame is not published, both nodes hold nothing). Database tier:
+  `tunnel_terminal_audit_rows_are_the_same_whichever_side_ends_the_session` (four sessions ended by the user, by
+  an exited frame with and without a payload and by the end of the stream: one open, one command and one close
+  row each, the rows identical but for their time). Decisions for the owner, none of them a defect of this
+  change: (1) the BROWSER does not look at the close code: any close of a tunnel socket (1000 as well as the old
+  1006) reconnects with a new session after the `[disconnected, reconnecting ...]` note, and a successful open
+  resets the back-off, so a shell that ends at once (an `exit` typed, or `Failed to start terminal: ...`) now
+  reopens a new shell about every 0.25 to 0.5 s (plus the access probe) for as long as the tab is open (it used to stay open and dead); every
+  reopen writes a `TerminalOpen` and a `TerminalClose` row. Whether a close with 1000 should stop the
+  reconnect (and the terminal show `[the session ended]`) is a frontend decision. (2) On the NATS path the
+  browser node still publishes a `stop-*` after the `closed` message and the agent's node forwards it, so an agent
+  that ended the session itself gets one redundant stop (a no-op in the agent); the local path sends none.
+  (3) The frame's kind is not checked: an exited frame of a terminal naming a VNC session of the SAME agent ends
+  that session (the data frames never checked it either).
 
 #### Evicting a replaced stream (VEZHA-175, spec BR-022)
 

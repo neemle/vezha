@@ -14144,3 +14144,84 @@ async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_
         assert_eq!(denied.status, StatusCode::FORBIDDEN, "{who:?}");
     }
 }
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_rows_are_the_same_whichever_side_ends_the_session() {
+    // VEZHA-147 QA, the differential the ticket asks for ("the audit row of a terminal session
+    // records the end exactly as today"): four sessions of one agent, each with one typed line,
+    // ended by the USER's close, by an exited frame WITH a payload, by an exited frame WITHOUT
+    // one, and by the end of the agent's stream (the one ending the tip already closed at once).
+    // Every session writes exactly one TerminalOpen, one TerminalCommand and one TerminalClose
+    // row, and the rows of the four endings are identical but for their time (same actor,
+    // resource and metadata).
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    for ending in 1..=4usize {
+        let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+        ws.send_binary(b"whoami\r").await;
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+            &ending.to_string(),
+        )
+        .await;
+        match ending {
+            1 => {
+                ws.send_close(1000, "bye").await;
+                let end = ws.expect_end("the server's side of the close", STEP).await;
+                assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+            }
+            2 => {
+                let agent = built.agent.as_ref().unwrap();
+                agent.send_terminal(&session, b"last words\r\n", 4).await;
+                assert_eq!(
+                    expect_binary(&mut ws, "the payload").await,
+                    b"last words\r\n".to_vec()
+                );
+                let end = ws
+                    .expect_end("the close after the exited frame", STEP)
+                    .await;
+                assert!(matches!(end, WsEvent::Close(Some((1000, _)))), "{end:?}");
+            }
+            3 => {
+                let agent = built.agent.as_ref().unwrap();
+                agent.send_terminal(&session, b"", 4).await;
+                let end = ws
+                    .expect_end("the close after the exited frame", STEP)
+                    .await;
+                assert!(matches!(end, WsEvent::Close(Some((1000, _)))), "{end:?}");
+            }
+            _ => {
+                built.agent.as_mut().unwrap().disconnect();
+                let end = ws
+                    .expect_end("the close after the stream's end", STEP)
+                    .await;
+                assert!(matches!(end, WsEvent::Close(Some((1000, _)))), "{end:?}");
+            }
+        }
+        for action in ["TerminalOpen", "TerminalClose", "TerminalCommand"] {
+            wait_for_count(
+                &built,
+                &format!("SELECT count(*)::text FROM audit_log WHERE action = '{action}'"),
+                &ending.to_string(),
+            )
+            .await;
+        }
+    }
+    // one row per session and kind, never a second Close for an ending that was seen twice
+    for action in ["TerminalOpen", "TerminalClose"] {
+        let distinct = scalar(
+            &built,
+            &format!(
+                "SELECT count(DISTINCT (actor_id::text || '|' || resource_type || '|' || \
+                 resource_id::text || '|' || coalesce(metadata::text, '')))::text \
+                 FROM audit_log WHERE action = '{action}'"
+            ),
+        )
+        .await;
+        assert_eq!(
+            distinct, "1",
+            "{action}: the rows of the four endings differ"
+        );
+    }
+}

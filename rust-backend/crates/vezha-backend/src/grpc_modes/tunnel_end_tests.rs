@@ -682,3 +682,130 @@ async fn an_exited_frame_of_another_agent_does_not_close_a_relayed_tunnel() {
     );
     assert_eq!(rig.ingress.hub.nats_session_count().await, 1);
 }
+
+// ---- QA additions (VEZHA-147 QA): the races, the storm and the repeats --------------------------
+
+/// The agent's exited frame and the user's close arrive at once (either may win): the relay
+/// returns once, the registry entry and the count are gone, nothing panics, and the agent is
+/// told AT MOST one stop: one when the user's close won (the agent did not end the session
+/// before it), none when the exited frame won (the agent ended the session itself). Never two.
+#[tokio::test]
+async fn an_exited_frame_racing_the_users_close_leaves_nothing_and_sends_at_most_one_stop() {
+    for kind in KINDS {
+        let mut rig = local().await;
+        for round in 1..=15usize {
+            let (mut ws, session) = rig.open(kind).await;
+            let frame = kind.frame(&session, b"bye", EXITED);
+            let _ = tokio::join!(ws.send_close(1000, "bye"), rig.agent_sends(frame));
+            let _ = read_until_closed(&mut ws, &format!("{kind:?} round {round}")).await;
+            rig.relays_ended(round).await;
+            rig.assert_nothing_left(&format!("{kind:?} round {round}"))
+                .await;
+            let stops = rig.stops();
+            assert!(
+                stops.is_empty() || stops == vec![(kind.stop_command(), session.clone())],
+                "{kind:?} round {round}: at most one stop, for this session: {stops:?}"
+            );
+        }
+    }
+}
+
+/// A storm of exited frames (every one twice, all at once) for terminals and docker execs ends
+/// exactly those sessions: the live counts go 8/8/8 -> 0/8/0 (never negative, the VNC sessions of
+/// the same agent untouched and still relaying), then the VNC sessions end one by one -> 0/0/0.
+/// No stop goes to the agent that ended the sessions itself.
+#[tokio::test]
+async fn a_storm_of_exited_frames_releases_every_session_once_and_touches_no_other_kind() {
+    let mut rig = local().await;
+    let mut open: Vec<(Kind, WsClient, String)> = Vec::new();
+    for kind in KINDS {
+        for _ in 0..8 {
+            let (ws, session) = rig.open(kind).await;
+            open.push((kind, ws, session));
+        }
+    }
+    let counts = rig.hub.live_session_counts().await;
+    assert_eq!(
+        (counts.terminals, counts.vnc, counts.docker_exec),
+        (8, 8, 8)
+    );
+
+    let mut storm = tokio::task::JoinSet::new();
+    for (kind, _, session) in open.iter().filter(|(kind, _, _)| !kind.is_vnc()) {
+        for _ in 0..2 {
+            let hub = rig.hub.clone();
+            let (server, generation) = (rig.server, rig.generation);
+            let frame = kind.frame(session, b"", EXITED);
+            storm.spawn(async move {
+                handle_agent_message(&hub, server, generation, frame, &None, &None).await;
+            });
+        }
+    }
+    while storm.join_next().await.is_some() {}
+    for (kind, ws, _) in open.iter_mut().filter(|(kind, _, _)| !kind.is_vnc()) {
+        let (data, end) = read_until_closed(ws, &format!("{kind:?} of the storm")).await;
+        assert!(data.is_empty(), "{kind:?}: {data:?}");
+        assert_normal_close(&end, &format!("{kind:?} of the storm"));
+    }
+    rig.relays_ended(16).await;
+    let counts = rig.hub.live_session_counts().await;
+    assert_eq!(
+        (counts.terminals, counts.vnc, counts.docker_exec),
+        (0, 8, 0),
+        "only the terminals and the docker execs were released, once each"
+    );
+    assert_eq!(rig.hub.tunnel_count().await, 8);
+    // the VNC sessions are alive: a frame still reaches each of them
+    for (kind, ws, session) in open.iter_mut().filter(|(kind, _, _)| kind.is_vnc()) {
+        rig.agent_sends(kind.frame(session, b"still", DATA)).await;
+        assert_eq!(
+            ws.expect_data("a VNC frame after the storm", STEP).await,
+            WsEvent::Binary(b"still".to_vec())
+        );
+    }
+    for (kind, ws, session) in open.iter_mut().filter(|(kind, _, _)| kind.is_vnc()) {
+        rig.agent_sends(kind.frame(session, b"", EXITED)).await;
+        let (_, end) = read_until_closed(ws, "a VNC session after the storm").await;
+        assert_normal_close(&end, "a VNC session after the storm");
+    }
+    rig.relays_ended(24).await;
+    rig.assert_nothing_left("after the storm").await;
+    assert!(rig.stops().is_empty(), "the agent ended all of them itself");
+}
+
+/// A repeated exited frame of a relayed session (and a data frame after the end) changes
+/// nothing: the browser's socket closes once, ONE `closed` message is published, the late frame
+/// is not published, and the agent's node and the browser's node hold nothing.
+#[tokio::test]
+async fn a_repeated_exited_frame_of_a_relayed_session_publishes_one_closed_message_and_leaves_nothing()
+ {
+    for kind in KINDS {
+        let mut rig = relayed().await;
+        let (mut ws, session) = rig.open(kind).await;
+        rig.agent_sends(kind.frame(&session, b"", EXITED)).await;
+        rig.agent_sends(kind.frame(&session, b"", EXITED)).await;
+        rig.agent_sends(kind.frame(&session, b"late", DATA)).await;
+        let (data, end) = read_until_closed(&mut ws, &format!("{kind:?}")).await;
+        assert!(data.is_empty(), "{kind:?}: {data:?}");
+        assert_normal_close(&end, &format!("{kind:?}"));
+        rig.relays_ended(1).await;
+        rig.assert_released(&format!("{kind:?}")).await;
+        // the closed message goes out from a task of the hub: let the batches finish
+        within("the closed batches to finish", STEP, async {
+            while rig.ingress.hub.closed_batches_in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let out = rig.out_of(&session);
+        assert_eq!(
+            out.iter().filter(|(token, _)| token == "closed").count(),
+            1,
+            "{kind:?}: one closed message: {out:?}"
+        );
+        assert!(
+            out.iter().all(|(_, payload)| payload != b"late"),
+            "{kind:?}: a frame after the end was published: {out:?}"
+        );
+    }
+}
