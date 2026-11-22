@@ -342,7 +342,11 @@ async fn database_cases_match_their_snapshots() {
 /// The metrics stand-in: the cluster fixture's samples plus history for web-01
 /// that makes the historical stream emit four hourly chunks. Everything is
 /// aligned to the HOUR `H` of the seed time (so the minute the suite runs at does
-/// not matter): the oldest raw sample at H-3h sets the chunk grid
+/// not matter). Since VEZHA-20 the chunk grid is planned from the span of the 1-minute
+/// aggregate (extended by the raw samples), the span `metrics-range` reports, so the
+/// fixture's own buckets of 2026-01-01 (suite 2's data, next to raw samples of today) are
+/// deleted first: they would stretch every stream to the 100-day bound and make its
+/// snapshot depend on the date. The oldest raw sample at H-3h (with its bucket) sets the grid
 /// ([H-3h, H-2h), [H-2h, H-1h), [H-1h, H), [H, now]); the first chunk holds four
 /// 1-minute buckets at :07 (avg 10, 1 sample), :08 (avg 20, 1), :13 (avg 30, 2)
 /// and :40 (avg 50, 4), the second one bucket at :07 (avg 40), the third and
@@ -357,6 +361,10 @@ fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, 
             .await
             .expect("connect to the metrics stand-in");
         let web = fixture.id("server_id");
+        client
+            .batch_execute("DELETE FROM metric_samples_1m WHERE bucket < timestamptz '2026-02-01 00:00:00+00'")
+            .await
+            .expect("drop the fixture's buckets of 2026-01-01");
         client
             .batch_execute(&format!(
                 "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
@@ -6854,6 +6862,305 @@ async fn sse_historical_stream_of_a_very_old_sparse_history_is_bounded() {
             .iter()
             .all(|event| event["metrics"] == serde_json::json!([]))
     );
+}
+
+// ---- the historical stream streams the range `metrics-range` offers (VEZHA-20) ----------
+//
+// The stream planned its chunks from the span of the RAW samples (kept 7 days) and ignored
+// `from` / `to`, while `metrics-range` (the range the picker of the history view offers) reports
+// the span of the 1-minute aggregate (kept 90 days): every day older than the oldest raw sample
+// was offered and never streamed. Both routes now take the span from ONE query
+// (`load_metrics_range`) and the stream clamps it by the optional `from` / `to`, which have the
+// semantics of `historical-metrics`: the buckets with `from <= bucket <= to`.
+
+/// The planner alone (no database). `t(h, m, s)` is `h:m:s` after an hour-aligned instant.
+#[test]
+fn the_history_plan_is_the_available_range_clamped_by_the_window() {
+    let t = |h: i64, m: i64, s: i64| {
+        super::datetime::from_unix(1_773_000_000 + h * 3600 + m * 60 + s, 0).unwrap()
+    };
+    let plan = super::plan_history_stream;
+    let (first, last) = (Some(t(0, 7, 30)), Some(t(2, 30, 10)));
+
+    // no data, or a half of a range: nothing
+    assert!(plan(None, None, None, None, 1).is_empty());
+    assert!(plan(first, None, None, None, 1).is_empty());
+    assert!(plan(None, last, None, None, 1).is_empty());
+
+    // the whole range: from the minute of the first instant to the END of the minute of the last
+    let whole = plan(first, last, None, None, 1);
+    assert_eq!(
+        whole,
+        vec![
+            (t(0, 7, 0), t(1, 7, 0)),
+            (t(1, 7, 0), t(2, 7, 0)),
+            (t(2, 7, 0), t(2, 31, 0))
+        ]
+    );
+    // on the grid of 60-minute buckets the first chunk starts at the hour
+    assert_eq!(plan(first, last, None, None, 60)[0], (t(0, 0, 0), t(1, 0, 0)));
+
+    // a window inside the range moves the first chunk's lower bound up to `from` (the first
+    // coarse bucket then holds only the minutes at or after it) and the end to the minute of `to`
+    assert_eq!(
+        plan(first, last, Some(t(1, 20, 0)), None, 60),
+        vec![(t(1, 20, 0), t(2, 0, 0)), (t(2, 0, 0), t(2, 31, 0))]
+    );
+    assert_eq!(
+        plan(first, last, None, Some(t(1, 20, 30)), 60),
+        vec![(t(0, 0, 0), t(1, 0, 0)), (t(1, 0, 0), t(1, 21, 0))]
+    );
+    assert_eq!(
+        plan(first, last, Some(t(1, 20, 0)), Some(t(1, 20, 0)), 60),
+        vec![(t(1, 20, 0), t(1, 21, 0))],
+        "from == to is the one minute"
+    );
+
+    // a bound outside the range is clamped to it
+    assert_eq!(
+        plan(first, last, Some(t(-100, 0, 0)), Some(t(100, 0, 0)), 1),
+        whole
+    );
+
+    // an empty window plans nothing: from after to, wholly before and wholly after the range
+    assert!(plan(first, last, Some(t(2, 0, 0)), Some(t(1, 0, 0)), 1).is_empty());
+    assert!(plan(first, last, None, Some(t(0, 3, 0)), 1).is_empty());
+    assert!(plan(first, last, Some(t(5, 0, 0)), None, 1).is_empty());
+    assert!(plan(first, last, Some(t(5, 0, 0)), Some(t(6, 0, 0)), 1).is_empty());
+}
+
+/// The coarse bucket and minute floors are the UTC expressions of the SQL (`date_trunc('hour') +
+/// (minute / interval) * interval`), also for an interval that does not divide the hour.
+#[test]
+fn the_history_floors_are_the_utc_bucket_expressions() {
+    let base = 1_773_000_000; // an hour boundary
+    let at = |secs: i64| super::datetime::from_unix(base + secs, 0).unwrap();
+    assert_eq!(super::floor_to_minute(at(7 * 60 + 59)), at(7 * 60));
+    assert_eq!(super::floor_to_minute(at(7 * 60)), at(7 * 60));
+    for (minute, interval, bucket) in [
+        (7, 1, 7),
+        (7, 5, 5),
+        (59, 5, 55),
+        (59, 60, 0),
+        (44, 45, 0),
+        (46, 45, 45),
+        (41, 7, 35),
+        (6, 7, 0),
+    ] {
+        assert_eq!(
+            super::coarse_bucket_start(at(minute * 60 + 30), interval),
+            at(bucket * 60),
+            "minute {minute}, interval {interval}"
+        );
+    }
+}
+
+/// Server-b gets one 1-minute bucket a day for 30 days (the 30th is 2026-03-09, 12:07; the value
+/// is the number of the day, 1 to 30) and RAW samples for the last 7 of them only: the shape of
+/// production, where the aggregate keeps far more than the raw table.
+async fn seed_b01_thirty_days_of_buckets_and_seven_of_raw(built: &Built) {
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01-30-days")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT timestamptz '2026-02-08 12:07:00+00' + (n - 1) * interval '24 hours',
+                        '{server}', 'cpu.total', n, n, n, 1
+                 FROM generate_series(1, 30) n;
+             INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at)
+                 SELECT '{server}', 'cpu.total', n,
+                        timestamptz '2026-02-08 12:07:30+00' + (n - 1) * interval '24 hours'
+                 FROM generate_series(24, 30) n;"
+        ))
+        .await
+        .expect("seed 30 days of buckets and 7 days of raw samples");
+}
+
+/// The stamp of the 60-minute bucket of day `n` (1 to 30) of that seed.
+fn day_of_b01_thirty(n: u32) -> String {
+    if n <= 21 {
+        format!("2026-02-{:02}T12:00:00+00:00", 7 + n)
+    } else {
+        format!("2026-03-{:02}T12:00:00+00:00", n - 21)
+    }
+}
+
+/// Every data event of the stream of server-b with `query` (`?...` or empty), the `done` event
+/// last, the chunks numbered from 0 and counted.
+async fn stream_of_b01(built: &Built, query: &str) -> Vec<serde_json::Value> {
+    let mut stream = open_sse(built, Who::Admin, &format!("{HISTORY_OF_B01}{query}")).await;
+    let events = data_events(&stream.read_to_end(STEP, 5000).await);
+    assert!(stream.ended(), "{query}");
+    let last = events.last().expect("at least the done event");
+    assert_eq!(last["done"], true, "{query}");
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["chunk"], index, "{query}");
+        assert_eq!(event["totalChunks"], events.len() - 1, "{query}");
+    }
+    events
+}
+
+/// The `(bucket, avg)` pairs of every chunk of a stream, in the order they were sent.
+fn buckets_of(events: &[serde_json::Value]) -> Vec<(String, f64)> {
+    events
+        .iter()
+        .flat_map(|event| event["metrics"].as_array().unwrap().iter())
+        .map(|b| {
+            (
+                b["bucket"].as_str().unwrap().to_string(),
+                b["avg"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The defect: 30 days of buckets, raw samples for the last 7. The stream carries every one of
+/// the 30 days, the 23 older than the oldest raw sample included, and starts where
+/// `metrics-range` says the history starts (the same query).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_delivers_the_buckets_older_than_the_raw_window() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_thirty_days_of_buckets_and_seven_of_raw(&built).await;
+
+    let events = stream_of_b01(&built, "?intervalMinutes=60").await;
+    // 2026-02-08 12:00 to the end of the minute of 2026-03-09 12:07:30: 29 days and 8 minutes
+    assert_eq!(events.len(), 29 * 24 + 1 + 1, "697 chunks and done");
+    let expected: Vec<(String, f64)> = (1..=30).map(|n| (day_of_b01_thirty(n), n as f64)).collect();
+    assert_eq!(buckets_of(&events), expected);
+    // days 1 to 23 are older than the oldest raw sample (day 24): the first 23 days of chunks
+    let older_than_the_raw = events
+        .iter()
+        .take(22 * 24 + 1)
+        .map(|e| e["metrics"].as_array().unwrap().len())
+        .sum::<usize>();
+    assert_eq!(older_than_the_raw, 23, "days 1 to 23, all older than the raw samples");
+
+    // the stream starts where the range route says the history starts: ONE shared query
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01-range")
+        .await
+        .expect("connect");
+    let (earliest, latest) = super::load_metrics_range(&client, &server.to_string())
+        .await
+        .expect("the range");
+    assert_eq!(
+        earliest.map(super::to_rfc3339).as_deref(),
+        Some("2026-02-08T12:07:00+00:00")
+    );
+    assert_eq!(
+        latest.map(super::to_rfc3339).as_deref(),
+        Some("2026-03-09T12:07:30+00:00")
+    );
+}
+
+/// `from` / `to` pick the buckets with `from <= bucket <= to` (as `historical-metrics`), in
+/// RFC 3339 with `Z` or an offset and in UTC without one, a bound outside the range is clamped,
+/// an empty value is an absent one, and the response events are the same ones.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_honours_from_and_to() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_thirty_days_of_buckets_and_seven_of_raw(&built).await;
+    let q = |from: &str, to: &str| format!("?intervalMinutes=60&from={from}&to={to}");
+    let days = |from: u32, to: u32| -> Vec<(String, f64)> {
+        (from..=to).map(|n| (day_of_b01_thirty(n), n as f64)).collect()
+    };
+
+    // days 13 to 15 (2026-02-20 to 2026-02-22): 72 hourly chunks and nothing else
+    let window = stream_of_b01(&built, &q("2026-02-20T00:00:00Z", "2026-02-22T23:59:59Z")).await;
+    assert_eq!(window.len(), 72 + 1);
+    assert_eq!(buckets_of(&window), days(13, 15));
+    // the same window in an offset (the + is %2B in a query) and in UTC without an offset
+    let offset = q("2026-02-20T02:00:00%2B02:00", "2026-02-23T00:59:59%2B01:00");
+    assert_eq!(stream_of_b01(&built, &offset).await, window);
+    let naive = q("2026-02-20T00:00:00", "2026-02-22T23:59:59");
+    assert_eq!(stream_of_b01(&built, &naive).await, window);
+
+    // the bounds are inclusive and exact to the second: the bucket of 12:07 is in for a `from`
+    // of 12:07:00 and out for 12:08:00; a `to` of 12:07:00 keeps it and 12:06:59 drops it
+    let day13 = stream_of_b01(&built, &q("2026-02-20T12:07:00Z", "2026-02-20T12:07:30Z")).await;
+    assert_eq!(buckets_of(&day13), days(13, 13));
+    assert_eq!(day13.len(), 1 + 1, "one chunk and done");
+    let after = stream_of_b01(&built, "?intervalMinutes=60&from=2026-02-20T12:08:00Z").await;
+    assert_eq!(buckets_of(&after), days(14, 30));
+    let before = stream_of_b01(&built, "?intervalMinutes=60&to=2026-02-20T12:06:59Z").await;
+    assert_eq!(buckets_of(&before), days(1, 12));
+    let upto = stream_of_b01(&built, "?intervalMinutes=60&to=2026-02-20T12:07:00Z").await;
+    assert_eq!(buckets_of(&upto), days(1, 13));
+
+    // outside the range: clamped to it, the whole history; an empty value is no value
+    let whole = stream_of_b01(&built, "?intervalMinutes=60").await;
+    assert_eq!(buckets_of(&whole), days(1, 30));
+    let wide = q("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
+    assert_eq!(stream_of_b01(&built, &wide).await, whole);
+    assert_eq!(stream_of_b01(&built, &q("", "")).await, whole);
+
+    // an empty window is a stream of the `done` event alone, 0 of 0 (the way `historical-metrics`
+    // answers it with an empty list): from after to, wholly before the range, wholly after it
+    let nothing = vec![serde_json::json!({"chunk": 0, "totalChunks": 0, "metrics": [], "done": true})];
+    for (from, to) in [
+        ("2026-02-22T00:00:00Z", "2026-02-20T00:00:00Z"),
+        ("2025-01-01T00:00:00Z", "2026-02-08T12:06:59Z"),
+        ("2026-03-09T12:08:00Z", "2027-01-01T00:00:00Z"),
+    ] {
+        assert_eq!(stream_of_b01(&built, &q(from, to)).await, nothing, "{from} {to}");
+    }
+}
+
+/// What the stream of `who` answers when it does NOT stream: the status and the JSON body.
+async fn refused_history(built: &Built, who: Who, template: &str) -> (StatusCode, serde_json::Value) {
+    let addr = built.socket().await.addr();
+    let stream = sse_open(addr, &resolve(built, template), &auth(built, who)).await;
+    let response = stream.read_body().await;
+    let body = serde_json::from_slice(&response.body).expect("an error body is JSON");
+    (response.status, body)
+}
+
+/// A `from` or `to` that is no instant is a 400 with the code the route registered for it
+/// (0x000E0006, the next free one of its family), before anything streams; a refused path keeps
+/// being refused first: another cluster's path with an invalid `from` is the same answer as
+/// without it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_refuses_an_invalid_from_or_to_and_keeps_its_gate() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_thirty_days_of_buckets_and_seven_of_raw(&built).await;
+    let refused = serde_json::json!({"error": "invalid datetime", "code": "0x000E0006"});
+    for query in [
+        "?from=yesterday",
+        "?to=tomorrow",
+        "?from=2026-13-01T00:00:00Z",
+        "?to=2026-02-30T00:00:00Z",
+        "?from=2026-02-20&to=2026-02-21T00:00:00Z",
+        "?from=2026-02-20T00:00:00Z&to=1e9",
+        "?from=%20",
+    ] {
+        let (status, body) =
+            refused_history(&built, Who::Admin, &format!("{HISTORY_OF_B01}{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(body, refused, "{query}");
+    }
+
+    // the gate first: a server of another cluster through this cluster's path is refused like an
+    // unknown server, whatever the query holds
+    let foreign = "/api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stream";
+    let plain = refused_history(&built, Who::Owner, foreign).await;
+    assert_eq!(plain.0, StatusCode::NOT_FOUND);
+    for query in ["?from=garbage", "?from=2026-02-20T00:00:00Z&to=2026-02-22T00:00:00Z"] {
+        assert_eq!(
+            refused_history(&built, Who::Owner, &format!("{foreign}{query}")).await,
+            plain,
+            "{query}"
+        );
+    }
 }
 
 // ---- the historical stream's session watchdog (VEZHA-220) ----------------------
