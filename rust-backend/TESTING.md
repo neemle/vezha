@@ -3085,7 +3085,7 @@ terminals, one closed, count 0 with one still open).
   (`the_dashboard_counts_live_sessions_from_the_tunnel_registry`); the agent's stream ending with a terminal
   and a VNC session open reads (0, 0) (`the_dashboard_drops_the_sessions_of_an_ended_agent_stream`);
   audit rows of a terminal that was never closed count for nothing (`the_dashboard_ignores_terminal_audit_rows`,
-  the re-recorded `the_dashboard_counts_terminal_opens_of_the_last_24_hours_only`).
+  re-recorded, and renamed from `the_dashboard_counts_terminal_opens_of_the_last_24_hours_only`).
 - Planted failures (each caught): a close that resets the count of its server and kind, and a kind that is
   not counted (VNC), both fail the plain tests above and the database tier.
 - What stays: the counts are per backend node (a second business-api replica counts its own browser sockets
