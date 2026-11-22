@@ -8,5 +8,5 @@ content-type: application/json
 
 {
   "code": "0x000D0005",
-  "error": "no agent binary available for os=Some(\"freebsd\") arch=None"
+  "error": "no agent binary available for os=freebsd arch=unknown"
 }

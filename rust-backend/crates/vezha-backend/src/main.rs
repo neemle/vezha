@@ -848,6 +848,10 @@ struct AppState {
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     agent_binary_checksums: HashMap<String, (String, u64)>,
+    /// The directory the agent binaries (and their `.sig` sidecars) are read from: the one the
+    /// checksums above were computed in (VEZHA-74: the upgrade used to read the sidecar from the
+    /// literal `/app/downloads` whatever this was).
+    agent_binary_dir: PathBuf,
     /// The public base URL (`PUBLIC_BASE_URL`, scheme and authority, no path) the agents download
     /// their upgrade from. The download URL of an upgrade command is built from this and from
     /// nothing a request carries (VEZHA-225). `None`: upgrades are refused.
@@ -4486,6 +4490,7 @@ async fn build_app_state_from(
         metrics: vezha_metrics,
         smtp_config,
         agent_binary_checksums,
+        agent_binary_dir,
         public_base_url,
         dev_upgrade_url_from_headers,
         ws_dev_origins,
@@ -19114,8 +19119,9 @@ async fn upgrade_agent(
         ApiError::bad_request(
             0x000D0005,
             format!(
-                "no agent binary available for os={:?} arch={:?}",
-                server.os, server.arch
+                "no agent binary available for os={} arch={}",
+                server.os.as_deref().unwrap_or("unknown"),
+                server.arch.as_deref().unwrap_or("unknown")
             ),
         )
     })?;
@@ -19125,8 +19131,8 @@ async fn upgrade_agent(
         .get(filename)
         .cloned()
         .ok_or_else(|| {
-            ApiError::internal(
-                0x000D0006,
+            ApiError::service_unavailable(
+                ERR_AGENT_BINARY_NOT_INSTALLED,
                 format!("agent binary {filename} is not installed on the server"),
             )
         })?;
@@ -19150,14 +19156,19 @@ async fn upgrade_agent(
     // The release pipeline (or the operator manually) signs each
     // agent binary's hash with the private key matching the agent's
     // embedded SIGNING_PUBKEY_HEX, and stores the base64 signature
-    // at `${filename}.sig` next to the binary in /app/downloads/.
+    // at `${filename}.sig` next to the binary, in the configured agent binary directory
+    // (`/app/downloads` in the image).
     // If the .sig file is absent we send an empty string and let
     // the agent's policy decide (it'll refuse the upgrade if its
     // pubkey is set, or proceed legacy-mode if it isn't).
-    let sig_path = format!("/app/downloads/{filename}.sig");
-    let signature_b64 = match std::fs::read_to_string(&sig_path) {
+    let sig_path = state.agent_binary_dir.join(format!("{filename}.sig"));
+    let signature_b64 = match tokio::fs::read_to_string(&sig_path).await {
         Ok(s) => s.trim().to_string(),
-        Err(_) => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            warn!(path = %sig_path.display(), error = %e, "agent signature sidecar unreadable; upgrading without a signature");
+            String::new()
+        }
     };
     params.insert("signature_b64".to_string(), signature_b64);
 
@@ -19224,6 +19235,11 @@ fn agent_binary_filename_for(os: &str, arch: &str) -> Option<&'static str> {
 
 /// The code of the refusal when no public base URL is configured.
 const ERR_UPGRADE_BASE_URL_UNSET: u64 = 0x000D0016;
+
+/// The code of the 503 an upgrade answers when the agent binary for the server's os and arch is
+/// not installed in the agent binary directory (VEZHA-74; it was a 500 `0x000D0006`). A
+/// deployment state an operator fixes, not a fault of the request or of the server's code.
+const ERR_AGENT_BINARY_NOT_INSTALLED: u64 = 0x000D0017;
 
 /// The base URL (`https://app.vezha.io`) of the download an upgrade command hands the agent:
 /// `PUBLIC_BASE_URL`. Without it the upgrade is refused with a 503 that names the setting; only
@@ -22688,8 +22704,10 @@ const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 /// they carry no `Retry-After` (a hint to retry in 5 s is a lie there, and a client that obeys
 /// it only hammers a server that cannot help). Today: the agent upgrade refused because the
 /// server has no `PUBLIC_BASE_URL` (VEZHA-225, a configuration error). Add the code of any new
-/// 503 of that kind here; the default of a 503 is the hint.
-const NOT_TRANSIENT_503_CODES: &[u64] = &[ERR_UPGRADE_BASE_URL_UNSET];
+/// 503 of that kind here; the default of a 503 is the hint. The agent upgrade whose binary is
+/// not installed (VEZHA-74) is the second: it stays so until the binary is installed.
+const NOT_TRANSIENT_503_CODES: &[u64] =
+    &[ERR_UPGRADE_BASE_URL_UNSET, ERR_AGENT_BINARY_NOT_INSTALLED];
 
 impl ApiError {
     /// The `Retry-After` of this answer in seconds: a transient 503, and the three 429s of the
