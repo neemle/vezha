@@ -4076,7 +4076,12 @@ the window holds three samples, which is INDETERMINATE for the verdict model of 
 fires nothing and resolves nothing (`dev115.rs`: an open incident stays open through the restart
 and closes only when the three samples of the new run are clear). Consequence to know: an agent
 that never sets `seq` (the proto3 default is 0) would raise no alert and close none; the shipped
-agent and the mock agent both number their samples.
+agent and the mock agent both number their samples. This is not new for the gRPC path (VEZHA-115
+QA): the ingress (`telemetry_ingest::SequenceGuard`) accepts the first number of a stream and drops
+every later sample whose number is equal or lower, so an always-0 stream already reached the
+evaluator once per stream; only a publisher on the unauthenticated NATS subject can still feed the
+evaluator repeated numbers. A reconnect is a new session id (and the real agent counts from 1
+again), so it restarts the window on the session test alone.
 
 **(B) The dimension hash (NOT changed: OWNER DECISION).** `compute_dim_hash` is `default` for no
 labels, otherwise the first 8 bytes of SHA-256 of `k=v,k=v` (keys sorted) as 16 hex characters:
@@ -4091,8 +4096,10 @@ metadata of new incidents) and is not made here.
 *Quantified risk.* A collision needs two label sets of the SAME metric on the SAME server (the
 window key has cluster, server and metric; verdicts, cooldown and incidents are per message,
 server and rule). By the birthday bound the chance of at least one collision among n label sets is
-about n^2 / 2^65: n = 100: 1.3e-16; 1 000: 1.4e-14; 10 000: 1.4e-12; 100 000: 1.4e-10; 1 000 000
-(far more than one host has mounts, interfaces or containers): 1.4e-8. The test
+about n^2 / 2^65: n = 100: 2.7e-16; 1 000: 2.7e-14; 10 000: 2.7e-12; 100 000: 2.7e-10; 1 000 000
+(far more than one host has mounts, interfaces or containers): 2.7e-8. (VEZHA-115 QA: the first
+draft of these figures was half of the formula's value, 1.4e-8 for a million; the verdict is
+unchanged.) The test
 `the_dimension_hash_is_sixty_four_bits_of_sha256_or_default_and_a_wider_one_is_an_owner_decision`
 hashes 100 000 label sets with no collision and pins the 16-hex-character format. The effect of
 a collision would be one shared window and one shared incident for two label sets of one host.
