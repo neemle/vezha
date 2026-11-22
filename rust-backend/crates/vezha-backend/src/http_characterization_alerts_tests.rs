@@ -11388,8 +11388,8 @@ async fn the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each
 // answer no server at all). Before VEZHA-120 the list resolved `serverName` as alias, else
 // hostname, else name (an empty alias was kept as ""), GET as alias (when not empty), else name,
 // and the acknowledge answer never resolved it (`null`). Now ONE SQL fragment
-// (`INCIDENT_SERVER_NAME_SQL`) is part of the select of all three, so the same incident carries
-// the same pair on every route and for every role that may see it.
+// (`INCIDENT_WITH_SERVER_NAME_SQL` in `main.rs`) is part of the select of all three, so the
+// same incident carries the same pair on every route and for every role that may see it.
 
 /// A server that is deleted again right after (the server-delete route removes the incidents of
 /// the server, so only the database can leave one behind), an incident of it, and a non-global

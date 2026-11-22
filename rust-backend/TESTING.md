@@ -1406,6 +1406,27 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   the identical pair everywhere, `null` for the deleted server on every route, and no server key
   in the events and metrics answers. The `PINNED_QUESTIONABLE` entry of the alerts suite now
   says FIXED.
+  QA of VEZHA-120 (owner notes, nothing changed for them): (1) planted failures, one at a time in a
+  separate copy: the by-id read reverted to `COALESCE(alias, hostname, name)`, the acknowledge
+  re-read dropping the name, the list back on a second query with the old `COALESCE`: each fails
+  the dedicated test and names exactly the routes that were planted. (2) The scalar subquery is
+  keyed on `servers.id` (the primary key): `EXPLAIN ANALYZE` on 200,000 incidents and 2,000 servers
+  shows one `servers_pkey` index scan per row (no sequential scan of `servers`), 0.8 ms for a page
+  of 100 and 5.7 ms for a page of 1000. The select is evaluated for the rows an `OFFSET` skips
+  too, so a very deep page (offset 50,000) costs about 175 ms instead of about 11 ms (the old
+  second query only named the 100 rows of the page); the list has no offset cap (`pagination.rs`),
+  only the page size is capped at 100. Left as is; selecting the page first and naming only its
+  rows would keep the cost flat. (3) The subquery has no cluster predicate (`servers.id =
+  incidents.server_id` only, as the old list and by-id read): an incident row that names a server
+  of ANOTHER cluster would answer that server's name. No route can write such a row
+  (`alert_eval.rs` takes the server from the telemetry of the same cluster, no FK
+  `incidents.server_id -> servers.id` exists, no route moves a server between clusters), so it is
+  reachable by hand-written data only. Adding `AND s.cluster_id = incidents.cluster_id` would
+  answer `null` there. Owner decision. (4) An alias of only white space is not empty to
+  `NULLIF(alias, '')`, so it would be shown as is (the old by-id read and the evaluator's
+  notification do the same); the server update route trims the alias and stores none for an
+  empty result (`sanitize_label_text`), so only a row written before VEZHA-169 or by hand can
+  hold one.
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
