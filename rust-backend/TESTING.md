@@ -4423,6 +4423,42 @@ build graph by another dependency, so the line only records that the tests rely 
 it. Every await is bounded by `within(what, limit,
 future)`, which panics with what was awaited instead of hanging; ports are ephemeral.
 
+#### A clean close is not a reset; two barriers (VEZHA-157)
+
+The body reader of the harness used to count a read ERROR as the end of the body (`Ok(0) | Err(_)`), so a stream
+that the server tore down with a reset passed every test that expects it to END. `BodyReader::next_piece`,
+`SseStream::next_event`, `read_to_end`, `poll_event`, `read_body` and `http_request` now fail with the I/O error
+(its kind and text, and "not a clean close") when a read fails; EOF (the server's FIN) and the framing's own end are
+the only ends. A test that really expects a reset reads through `next_piece_tolerating_reset`,
+`SseStream::next_event_tolerating_reset` or `read_to_end_tolerating_reset` (a reset, an abort or a broken pipe ends
+the body and is kept for `reset()`; any other error still fails). No test of the tree uses the tolerant helpers
+(none expects a reset); they are proved by the harness's own tests
+(`a_clean_close_ends_the_stream_and_is_no_reset`,
+`a_read_error_is_not_a_clean_close_and_fails_a_test_that_expects_one`,
+`a_test_that_expects_a_reset_reads_it_through_the_named_helper`, a raw server that closes with a FIN or with
+`SO_LINGER` 0); the second of them fails when `fill` is mutated back to `unwrap_or(0)` (an error as EOF). A server
+that resets only AFTER a complete chunked body was delivered is not seen by any test: the framing already says the
+body is over.
+
+The proofs that another agent's tunnel frame is dropped (`tunnel_terminal_drops_data_for_another_session_or_from_another_agent`,
+`tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are_dropped`) put the injected frame and the real
+marker on two gRPC streams, which nothing orders. The barrier is a command round trip through the other agent's
+stream (`the_other_agents_tunnel_frame_was_handled_and_dropped`: the backend reads one stream in order) and the
+hub's own counter of frames for a session of another server, which must have grown by exactly one. The "a session
+that is still authorised is never closed" watchdog test (`tunnel_watchdog_never_closes_a_session_that_is_still_authorised`)
+has a marker for the LAST extra tick: the Owner's terminal on db-01, opened before the first tick and revoked just
+before the fourth, must end (a watchdog that stopped after its first tick used to keep every keeper open and the test
+green).
+
+Not done here, recorded: the 14 900-line streaming test file is not split, and the accept loop of `SocketServer`
+is not folded into the stub helper of VEZHA-136; the `Ingress::start` port race (bind, release, rebind) fails loudly
+and is not fixed (it needs a signature change in production or a `cfg(test)` copy of the server builder); the fake
+agent has no low-level function that opens a stream with an arbitrary `Hello` and returns the raw inbound stream
+(`an_unknown_server_is_not_admitted` still builds it by hand); the two unpinned observations (a `TerminalOpen`
+audit row is written when the agent is offline and the socket closes at once; the server answers a client `Close`
+by dropping the connection with no close frame) stay with VEZHA-142 / VEZHA-147. A body that ends by FIN in the
+middle of a chunk or before its declared length is still read as an end (EOF), not as an error.
+
 ### The fake agent (`src/fake_agent.rs`, VEZHA-48 and VEZHA-49)
 
 A real agent connects over gRPC (`AgentControl.AgentStream`), says `Hello`, gets a
