@@ -4908,6 +4908,18 @@ request out (the backend waits 30 s), so a test must register a responder for a
 request it provokes. `flush` on a NATS client only empties the client's buffer;
 tests that read what the evaluator published publish a marker and wait for it.
 
+(VEZHA-136) The five stubs (SMTP, NATS, Redis, Telegram and the OIDC stub) share ONE
+listener implementation, `src/stub_net.rs`: `bind_loopback` (an ephemeral `127.0.0.1`
+port), `accept_loop` (the raw protocol stubs), `serve_http` (an axum router that closes a
+new connection at once while the stub's `dropping` flag is set; used by the Telegram and
+OIDC stubs) and `StubTask` (aborts the server task when the stub is dropped). The NATS
+stub's `dropping` flag was never set, so it and its read were removed; a test that needs
+a NATS server that refuses connections would add the setter to `serve_http`'s pattern
+again. The suite-4 assertions the VEZHA-47 TL review found too loose are in
+`http_characterization_alerts_tests/vezha136.rs` (the Telegram link response `expiresAt`
+within [now + 14m50s, now + 15m]; the acknowledge audit row read back; the two-character
+drive path `C:`, which the route refuses with `0x000D0043` as it always did).
+
 ### Notification delivery bounds (VEZHA-134)
 
 The notification worker (`src/notify.rs`) delivers concurrently and every delivery is
