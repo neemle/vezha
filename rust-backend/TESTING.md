@@ -7311,6 +7311,32 @@ Planted failure in the real source (the old `Status::internal(format!("...: {cau
 "read_first_message uses `format!`" and `hello_refusal_tests::an_undecodable_first_message_gets_one_fixed_text_and_nothing_of_the_decoder`
 fails on the wire; clippy (`disallowed_methods`) would refuse the constructor as well.
 
+**QA of VEZHA-192.** (1) The fixtures were run against the real 0.12 / 0.13 build (commit 783aaf97, Cargo.lock
+tonic 0.12.3 / prost 0.13.5): the three wire tests pass there, and re-recording on that build (`VEZHA_WIRE_FIXTURES_RECORD=1`)
+rewrote the 15 committed files byte for byte; `git diff 783aaf97 14f78bcb -- wire_fixtures` is empty. The plain
+tests only READ the files; the record mode needs `VEZHA_WIRE_FIXTURES_RECORD=1`, which no workflow, script or
+Dockerfile sets. (2) Ten more fixtures, recorded on the 0.12 build, cover the messages the first set did not (every
+other `AgentToServer` / `ServerToAgent` payload and every message nested in a telemetry sample): `agent_user_session_event`,
+`agent_removable_storage_event`, `agent_vnc_data`, `agent_terminal_data`, `agent_telemetry_full`, `server_welcome_full`,
+`server_policy_update`, `server_config_update`, `server_vnc_data`, `server_terminal_data`. `wire_compat_edge_tests.rs`
+adds what prost never writes but the format allows (unknown fields of every wire type and a group, fields out of order,
+repeated enums packed / unpacked / mixed, map entries with the value first, a duplicate key, no value, padded and
+10-byte varints, a duplicated oneof) as hand-assembled bytes, read by the decoders and sent to the real ingress and
+Enrollment servers, and the scrub of every kind of unreadable Enrollment request on all three methods.
+`every_fixture_file_is_used_by_a_test` fails when a fixture file is left over or missing. (3) `grpc_wire_probe_tests.rs`
+(raw `h2` client, dev-dependency; `raw_h2` now records the server's SETTINGS and WINDOW_UPDATE) printed 31 observations
+(`PROBE name => ...`, run with `--nocapture`) on the 0.12 build and on the 0.14 build: all are identical except that
+0.12 adds `content-length: 0` to a Trailers-Only answer and sends no `content-type` with the `Timeout expired`
+status of a `grpc-timeout`, which 0.14 does send. Neither version enforces `te: trailers`, accepts a request
+with `application/json` as a call (answer: gRPC 13), answers a compressed message with 12 (`gzip` / `zstd`, "isn't
+supported") or 13 (flag set, no `grpc-encoding`), and `grpc-accept-encoding: identity` is announced; the h2 settings
+are INITIAL_WINDOW_SIZE 4 MiB + connection window 8 MiB on the ingress, 1 MiB on Enrollment, in both. Owner note: the
+tonic texts of those compression answers ("Content is compressed with `gzip` which isn't supported", "protocol error:
+received message with compressed-flag but no grpc-encoding was specified") and `Missing request message.` /
+`Unexpected EOF decoding stream.` / `Timeout expired` reach an unauthenticated caller unscrubbed on both servers, in
+both versions (the scrub of Enrollment covers decode errors and the size limit only); they name no code path of ours.
+The dev's note above says `matchit` 0.7.1 was removed; the lock had 0.7.3.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

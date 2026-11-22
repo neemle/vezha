@@ -92,6 +92,8 @@ mod fixed_status;
 #[cfg(test)]
 mod grpc_ingress_tests;
 mod grpc_modes;
+#[cfg(test)]
+mod grpc_wire_probe_tests;
 mod hello_text;
 #[cfg(test)]
 mod hello_text_tests;
@@ -200,6 +202,8 @@ mod vacuum_route_tests;
 mod verification_mail_guard;
 #[cfg(test)]
 mod verification_mail_guard_tests;
+#[cfg(test)]
+mod wire_compat_edge_tests;
 #[cfg(test)]
 mod wire_compat_tests;
 #[cfg(test)]

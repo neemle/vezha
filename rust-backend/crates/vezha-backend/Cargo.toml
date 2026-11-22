@@ -51,6 +51,10 @@ protoc-bin-vendored = "3.1.0"
 tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
+# TEST ONLY (VEZHA-192 QA): the raw HTTP/2 client of `grpc_wire_probe_tests` (headers, trailers and
+# bytes chosen by the test). Already in Cargo.lock (hyper depends on it), so only this package's
+# dependency list in Cargo.lock grows.
+h2 = "0.4"
 # TEST ONLY (VEZHA-43): `ServiceExt::oneshot` drives the real axum Router in
 # process. Already in Cargo.lock (axum depends on it with `util`).
 tower = { version = "0.5", features = ["util"] }

@@ -29,7 +29,7 @@ use crate::proto::v1 as grpc;
 use crate::raw_h2::grpc_message;
 use prost::Message;
 
-const SERVER: &str = "5b0c1a2e-7d3f-4c8a-9e61-0a1b2c3d4e5f";
+pub(crate) const SERVER: &str = "5b0c1a2e-7d3f-4c8a-9e61-0a1b2c3d4e5f";
 
 fn timestamp(seconds: i64) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds, nanos: 0 }
@@ -51,6 +51,153 @@ fn to_agent(payload: grpc::server_to_agent::Payload) -> Vec<u8> {
         payload: Some(payload),
     }
     .encode_to_vec()
+}
+
+/// A `MetricConfig` with every field set (one entry per map: a map with several entries is
+/// encoded in the iteration order of a `HashMap`, which is not stable).
+fn full_metric_config() -> grpc::MetricConfig {
+    grpc::MetricConfig {
+        topn_size: 10,
+        metric_windows: one("cpu.total_pct", 60),
+        watches: vec![grpc::ProcessWatch {
+            watch_id: "watch-1".to_string(),
+            group_kind: grpc::ProcessGroupKind::Docker as i32,
+            group_id: "abc".to_string(),
+            expires_at: Some(timestamp(1_700_000_500)),
+            include_children: true,
+        }],
+        watch_ttl_seconds: 30,
+        process_entry_limit: 50,
+        favorite_cmdlines: vec!["nginx".to_string(), "postgres: main".to_string()],
+        active_collectors: vec![1, 2, 3, 10, 11, 12, 13, 14, 15, 16],
+    }
+}
+
+/// A telemetry sample with every message type nested in it (VEZHA-192 QA).
+fn full_telemetry() -> grpc::TelemetrySample {
+    let top = |path: &str| grpc::WebTopUrl {
+        path: path.to_string(),
+        count: 9,
+        avg_time_ms: 0.1,
+        bytes: i64::MAX,
+        status: -1,
+    };
+    grpc::TelemetrySample {
+        server_id: SERVER.to_string(),
+        session_id: "wire-fixture-session".to_string(),
+        seq: u64::MAX,
+        timestamp: Some(timestamp(1_700_000_060)),
+        metrics: vec![
+            grpc::MetricPoint {
+                metric_key: "net.rx_kib_s".to_string(),
+                labels: one("iface", "eth0".to_string()),
+                value: 1e308,
+            },
+            grpc::MetricPoint {
+                metric_key: "mem.used_pct".to_string(),
+                labels: Default::default(),
+                value: f64::MIN_POSITIVE,
+            },
+        ],
+        process_groups: vec![grpc::ProcessGroupSample {
+            group_kind: grpc::ProcessGroupKind::Docker as i32,
+            group_id: "abc".to_string(),
+            labels: one("image", "nginx:1".to_string()),
+            metrics: vec![grpc::MetricPoint {
+                metric_key: "cpu".to_string(),
+                labels: Default::default(),
+                value: 0.1,
+            }],
+            is_watched: true,
+        }],
+        process_entries: vec![grpc::ProcessEntry {
+            pid: u32::MAX,
+            ppid: 1,
+            name: "nginx".to_string(),
+            exe: "/usr/sbin/nginx".to_string(),
+            cmdline: "nginx: master".to_string(),
+            status: "S".to_string(),
+            user: "root".to_string(),
+            cpu_pct: 1.5,
+            rss_mib: 20.25,
+            virt_mib: 100.0,
+            read_bytes_sec: 1.0,
+            write_bytes_sec: 2.0,
+            start_time: u64::MAX,
+            iowait_ticks: 7,
+        }],
+        services: vec![grpc::ServiceInfo {
+            name: "nginx.service".to_string(),
+            display_name: "nginx".to_string(),
+            status: "running".to_string(),
+            enabled: true,
+            description: "web".to_string(),
+            is_agent: true,
+        }],
+        containers: vec![grpc::ContainerInfo {
+            container_id: "c0ffee".to_string(),
+            name: "web".to_string(),
+            image: "nginx:1".to_string(),
+            state: grpc::ContainerState::Running as i32,
+            status: "Up 2 hours".to_string(),
+            created: 1_700_000_000,
+            stack_name: "stack".to_string(),
+            service_name: "web".to_string(),
+            ports: vec![grpc::ContainerPort {
+                private_port: 80,
+                public_port: 65535,
+                protocol: "tcp".to_string(),
+                ip: "0.0.0.0".to_string(),
+            }],
+            cpu_pct: 0.5,
+            memory_mib: 12.5,
+            memory_limit_mib: 512.0,
+            health_status: "healthy".to_string(),
+            read_kib_s: 3.0,
+            write_kib_s: 4.0,
+        }],
+        web_stats: vec![grpc::WebStatsEntry {
+            server_type: "nginx".to_string(),
+            vhost: "_".to_string(),
+            requests_per_min: 100,
+            status_2xx: 90,
+            status_3xx: 5,
+            status_4xx: 4,
+            status_5xx: 1,
+            avg_response_time_ms: 12.5,
+            bytes_sent: 1 << 40,
+            top_by_count: vec![top("/a")],
+            top_by_time: vec![top("/b"), top("/c")],
+        }],
+        stream_web: vec![grpc::StreamWebEntry {
+            server_type: "traefik".to_string(),
+            container_key: "web".to_string(),
+            container_name: "web".to_string(),
+            format: "traefik-json".to_string(),
+            requests_per_min: 5,
+            status_2xx: 1,
+            status_3xx: 1,
+            status_4xx: 1,
+            status_5xx: 2,
+            error_rate_pct: 60.0,
+            top_offenders: vec![grpc::WebOffenderIp {
+                ip: "198.51.100.9".to_string(),
+                count_4xx: 1,
+                count_5xx: 2,
+                total: 3,
+                error_rate_pct: 100.0,
+                last_seen: Some(timestamp(1_700_000_050)),
+            }],
+            offender_count: 1,
+            worst_error_rate_pct: 100.0,
+        }],
+        web_discovery: Some(grpc::WebServerDiscovery {
+            native_detected: true,
+            streamed_detected: true,
+            streamed_containers: vec!["web".to_string(), "api".to_string()],
+            logs_disabled: vec!["old".to_string()],
+        }),
+    }
 }
 
 /// The requests of an agent: (fixture name, protobuf bytes of the message). The first four are
@@ -116,6 +263,64 @@ fn requests() -> Vec<(&'static str, Vec<u8>)> {
                     exit_code: -1,
                 },
             )),
+        ),
+        (
+            "agent_user_session_event",
+            from_agent(grpc::agent_to_server::Payload::UserSessionEvent(
+                grpc::UserSessionEvent {
+                    server_id: SERVER.to_string(),
+                    session_id: "wire-fixture-session".to_string(),
+                    event_type: 1,
+                    username: "alice".to_string(),
+                    method: "ssh".to_string(),
+                    source_ip: "198.51.100.7".to_string(),
+                    logon_id: "42".to_string(),
+                    timestamp: Some(prost_types::Timestamp {
+                        seconds: 1_700_000_120,
+                        nanos: 999_999_999,
+                    }),
+                },
+            )),
+        ),
+        (
+            "agent_removable_storage_event",
+            from_agent(grpc::agent_to_server::Payload::RemovableStorageEvent(
+                grpc::RemovableStorageEvent {
+                    server_id: SERVER.to_string(),
+                    session_id: "wire-fixture-session".to_string(),
+                    event_type: 1,
+                    device_id: "/dev/sdb1".to_string(),
+                    mountpoint: "/media/usb".to_string(),
+                    fs_type: "vfat".to_string(),
+                    total_bytes: i64::MAX,
+                    free_bytes: 1,
+                    free_delta_bytes: -1,
+                    free_delta_available: true,
+                    timestamp: Some(timestamp(1_700_000_130)),
+                },
+            )),
+        ),
+        (
+            "agent_vnc_data",
+            from_agent(grpc::agent_to_server::Payload::VncData(grpc::VncData {
+                session_id: "vnc-1".to_string(),
+                data: (0..=255u8).collect(),
+                action: grpc::VncAction::Frame as i32,
+            })),
+        ),
+        (
+            "agent_terminal_data",
+            from_agent(grpc::agent_to_server::Payload::TerminalData(
+                grpc::TerminalData {
+                    session_id: "term-1".to_string(),
+                    data: b"ls -la\r\n\x1b[0m\xff\x00".to_vec(),
+                    action: grpc::TerminalAction::Data as i32,
+                },
+            )),
+        ),
+        (
+            "agent_telemetry_full",
+            from_agent(grpc::agent_to_server::Payload::Telemetry(full_telemetry())),
         ),
         (
             "enrol_join_with_otp_request",
@@ -200,6 +405,63 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
             )),
         ),
         (
+            "server_welcome_full",
+            to_agent(grpc::server_to_agent::Payload::Welcome(grpc::Welcome {
+                admission: grpc::AdmissionStatus::Rejected as i32,
+                rejection_reason: grpc::RejectionReason::ServerNotFound as i32,
+                rejection_message: "fixture refusal text".to_string(),
+                ingest_mode: grpc::IngestMode::Active as i32,
+                ignore_reasons: vec![1, 2],
+                effective_license: grpc::LicenseLevel::Total as i32,
+                license_expires_at: Some(prost_types::Timestamp {
+                    seconds: 1_800_000_000,
+                    nanos: 5,
+                }),
+                ip_mismatch_policy: grpc::IpMismatchPolicy::Ignore as i32,
+                effective_ip: "203.0.113.9".to_string(),
+                pinned_ip: "203.0.113.10".to_string(),
+                metric_config: Some(full_metric_config()),
+            })),
+        ),
+        (
+            "server_policy_update",
+            to_agent(grpc::server_to_agent::Payload::PolicyUpdate(
+                grpc::PolicyUpdate {
+                    ingest_mode: grpc::IngestMode::Active as i32,
+                    ignore_reasons: vec![1, 2],
+                    effective_license: grpc::LicenseLevel::Total as i32,
+                    license_expires_at: Some(timestamp(1_800_000_000)),
+                    ip_mismatch_policy: grpc::IpMismatchPolicy::Ignore as i32,
+                },
+            )),
+        ),
+        (
+            "server_config_update",
+            to_agent(grpc::server_to_agent::Payload::ConfigUpdate(
+                grpc::ConfigUpdate {
+                    metric_config: Some(full_metric_config()),
+                },
+            )),
+        ),
+        (
+            "server_vnc_data",
+            to_agent(grpc::server_to_agent::Payload::VncData(grpc::VncData {
+                session_id: "vnc-1".to_string(),
+                data: (0..=255u8).rev().collect(),
+                action: grpc::VncAction::Input as i32,
+            })),
+        ),
+        (
+            "server_terminal_data",
+            to_agent(grpc::server_to_agent::Payload::TerminalData(
+                grpc::TerminalData {
+                    session_id: "term-1".to_string(),
+                    data: b"\x1b[2J\xe2\x82\xac".to_vec(),
+                    action: grpc::TerminalAction::Resize as i32,
+                },
+            )),
+        ),
+        (
             "enrol_join_with_otp_response",
             grpc::JoinWithOtpResponse {
                 server_id: SERVER.to_string(),
@@ -230,6 +492,18 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
             .encode_to_vec(),
         ),
     ]
+}
+
+/// The names of all fixtures: the messages of both lists and the frame the real server wrote
+/// (compared in `grpc_ingress_tests.rs`).
+pub(crate) fn fixture_names() -> Vec<String> {
+    let mut names: Vec<String> = requests()
+        .into_iter()
+        .chain(responses())
+        .map(|(name, _)| name.to_string())
+        .collect();
+    names.push("server_welcome_to_unknown_server_wire".to_string());
+    names
 }
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -266,7 +540,7 @@ pub(crate) fn same_as_recorded(name: &str, frame: &[u8]) {
 }
 
 /// The message bytes of a recorded frame, after checking the 5-byte gRPC prefix.
-fn payload_of(frame: &[u8]) -> &[u8] {
+pub(crate) fn payload_of(frame: &[u8]) -> &[u8] {
     assert_eq!(frame[0], 0, "no compression flag");
     let len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
     assert_eq!(frame.len(), 5 + len, "the length prefix names the message");
@@ -301,7 +575,8 @@ fn the_encoded_frames_are_the_recorded_bytes() {
 /// The real ingress server over a pool whose database answers every query with an error: a
 /// first message that is read and understood reaches the database layer and is answered with the
 /// fixed database text; one that cannot be read is answered with the fixed unreadable text.
-async fn ingress_without_a_database() -> (FaultyPostgres, TestApp, Ingress, crate::AppState) {
+pub(crate) async fn ingress_without_a_database()
+-> (FaultyPostgres, TestApp, Ingress, crate::AppState) {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha192").await.unwrap();
     let app = TestApp::in_memory().await;
@@ -329,6 +604,26 @@ async fn requests_encoded_by_the_old_build_are_read_by_the_server() {
         ),
         (
             "agent_command_result",
+            "[0x000C0006] first message must be hello payload",
+        ),
+        (
+            "agent_user_session_event",
+            "[0x000C0006] first message must be hello payload",
+        ),
+        (
+            "agent_removable_storage_event",
+            "[0x000C0006] first message must be hello payload",
+        ),
+        (
+            "agent_vnc_data",
+            "[0x000C0006] first message must be hello payload",
+        ),
+        (
+            "agent_terminal_data",
+            "[0x000C0006] first message must be hello payload",
+        ),
+        (
+            "agent_telemetry_full",
             "[0x000C0006] first message must be hello payload",
         ),
     ] {

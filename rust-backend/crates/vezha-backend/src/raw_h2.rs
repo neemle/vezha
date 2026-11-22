@@ -40,6 +40,11 @@ pub(crate) struct RawState {
     pub(crate) closed: bool,
     /// How many PING frames the server sent (its keep-alive).
     pub(crate) pings: u32,
+    /// The (identifier, value) pairs of the server's SETTINGS frames (VEZHA-192 QA).
+    pub(crate) settings: Vec<(u16, u32)>,
+    /// The (stream, increment) of the WINDOW_UPDATE frames the server sent (stream 0 is the
+    /// connection; VEZHA-192 QA).
+    pub(crate) window_updates: Vec<(u32, u32)>,
 }
 
 impl RawState {
@@ -125,6 +130,15 @@ impl RawH2 {
                 match kind {
                     // SETTINGS: acknowledge the server's
                     4 if flags & 1 == 0 => {
+                        {
+                            let mut state = reader_state.lock().unwrap();
+                            for entry in payload.chunks_exact(6) {
+                                state.settings.push((
+                                    u16::from_be_bytes([entry[0], entry[1]]),
+                                    u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]),
+                                ));
+                            }
+                        }
                         let mut w = reader_write.lock().await;
                         let _ = w.write_all(&frame(4, 1, 0, &[])).await;
                     }
@@ -160,6 +174,14 @@ impl RawH2 {
                         reader_state.lock().unwrap().rst = Some(u32::from_be_bytes([
                             payload[0], payload[1], payload[2], payload[3],
                         ]));
+                    }
+                    // WINDOW_UPDATE
+                    8 if payload.len() == 4 => {
+                        reader_state.lock().unwrap().window_updates.push((
+                            stream,
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                & 0x7fff_ffff,
+                        ));
                     }
                     // GOAWAY
                     7 => {
