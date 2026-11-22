@@ -129,7 +129,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "incident listing: concurrency (an acknowledge racing another), and a membership removed after the token was issued",
-        "single requests only; the acknowledge UPDATE is guarded by `acknowledged_at IS NULL`, so a race keeps the first acknowledger, which `acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again` shows sequentially",
+        "single requests only; the acknowledge UPDATE is guarded by `acknowledged_at IS NULL`, so a race keeps the first acknowledger, which `acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once` shows sequentially; VEZHA-124 adds the parallel tests of the route and of the statement (one acknowledger, one event, one audit row)",
     ),
     (
         "alert rules of a user who has since left the cluster",
@@ -158,8 +158,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity was usable as a spam relay by anyone who can register accounts (VEZHA-235 bounds the total: a global daily ceiling, a per-source and a per-recipient-domain budget in `verification_mail_guard`; registration itself is still the owner's to harden); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
-        "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
-        "send-otp writes the code (otps table and memory) and starts the 2-minute resend guard BEFORE it sends the mail: when the SMTP server refuses (550, 554, 535) or drops the connection, or the stored address does not parse, the answer is a 500 but a valid code nobody received is stored, the next try within two minutes is refused with 'verification code already sent, please wait' (proven by the dedicated test: no mail was ever delivered), and the 500 message repeats the SMTP server's own reply text to the caller (`failed to send email: permanent error (550): 5.1.1 no such mailbox`) (VEZHA-103)",
+        "a_refused_mail_leaves_no_code_and_does_not_block_the_next_send (dedicated test, was a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_stores_no_code (was send_otp_to_an_address_that_does_not_parse_still_stores_the_code)",
+        "FIXED by VEZHA-103 (the five snapshots were re-recorded: two lines each, the answer's text and the stored-code row count 2 -> 3 became 2 -> 2): send-otp wrote the code (otps table and memory) and started the 2-minute resend guard BEFORE it sent the mail, so a mail the SMTP server refused (550, 554, 535), a dropped connection or a stored address that does not parse left a valid code nobody received, blocked the next try for two minutes ('verification code already sent, please wait') and answered with the SMTP server's own reply text (`failed to send email: permanent error (550): 5.1.1 no such mailbox`). Now the mail goes first and the code is stored after the relay accepted it: a failed delivery stores nothing and starts no guard, the retry is allowed at once, and the 500 keeps its code (0x00FF000C, 0x00FF0009 for an address that does not parse) with the fixed text `failed to send the verification email, try again later` (the reply goes to the server log only, scrubbed of the address, with the recipient's domain). A failed delivery still COUNTS against the VEZHA-201/235 caps (decision: a send counts when it is attempted; the retry is paid for like any other). STILL TRUE, the window the other way round: a mail the relay accepted whose code is then not stored (the database fails, or the client goes away between the two steps) leaves the user a code that does not verify, and asking again mails a new one; the unsafe direction (a valid code nobody received) cannot happen. The resend guard is memory-only and per replica, so a send in flight on one replica is not seen by another (the caps are in the database and still bound it). Proven by the dedicated tests of VEZHA-103 and the snapshots (VEZHA-103)",
     ),
     (
         "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report",
@@ -213,7 +213,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- the API says one thing and stores another ---------------------------
     (
         "create_channel_email_builds_the_config_from_the_address",
-        "POST notifications/channels echoes `displayName` in its answer but never stores it (the INSERT has no display_name column): the probe shows channels with a display name 2 -> 2 and the next list shows null; only PUT display-name stores it. Proven by the snapshot (VEZHA-117)",
+        "FIXED by VEZHA-117 (this entry used to pin that POST notifications/channels echoed `displayName` in its answer but never stored it: the probe showed channels with a display name 2 -> 2 and the next list showed null): the same INSERT now stores it, so the probe shows 2 -> 3, the answer shows the stored value and the list shows the same. The display name has exactly the rules of PUT display-name, which are the JSON extractor's alone: a string (a number, boolean, array or object is refused with the extractor's 422; `null` or an absent field means no name and stays NULL), with no length, trim or character rule, so an empty name is stored as `\"\"`, as PUT stores it. Unchanged: the answer's shape, authorisation first, the VEZHA-127 validation order and codes, the per-user cap. Proven by the snapshot and the tests in channel_config_route_tests (VEZHA-117)",
     ),
     (
         "update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer / create_group_ok / list_groups_as_owner_nests_the_rules_of_each / get_group_ok_with_its_rules",
@@ -224,7 +224,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots (VEZHA-119)",
     ),
     (
-        "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again",
+        "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once",
         "an incident's server is named three ways: the list uses alias, else hostname (`web-01.example.test`), else name; GET incident uses alias (when not empty), else name (`web-01`); the acknowledge answer has `serverName: null`. The list's COALESCE does not skip an EMPTY alias, so a server whose alias is '' is listed with `serverName: \"\"` (list_incidents_of_an_empty_cluster) while GET shows its name (get_incident_of_a_server_with_an_empty_alias_uses_its_name). Proven by the snapshots (VEZHA-120)",
     ),
     (
@@ -233,8 +233,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- roles are applied unevenly -----------------------------------------
     (
-        "acknowledge_incident_by_a_manager_of_a_non_global_incident / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again / acknowledge_incident_that_has_ended_is_accepted / an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path (dedicated test)",
-        "the Manager rule 'only incidents of your own servers' is not implemented (a Manager can acknowledge any non-global incident); acknowledging an already acknowledged incident answers 200 with the FIRST acknowledger and writes another audit row (audit rows 1 -> 2, acknowledged incidents 1 -> 1); an ended incident can be acknowledged; the acknowledgement adds no incident event (the lifecycle test shows the event list unchanged). Proven by the snapshots and the lifecycle test (VEZHA-124)",
+        "acknowledge_incident_by_a_manager_of_a_hidden_incident_is_not_found / acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once / acknowledge_incident_that_has_ended_is_accepted / an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path (dedicated test)",
+        "VEZHA-124 fixed three of the four defects the first snapshots pinned: a Manager acknowledges only the non-global incidents the list shows them (an incident no rule of theirs opened answers as an unknown id, 404 `0x00040018`; the role gates still answer first), acknowledging an already acknowledged incident answers the same 200 with the FIRST acknowledger and writes no audit row and no event (audit rows 1 -> 1, acknowledged incidents 1 -> 1), and the acknowledgement is recorded as an incident event of the kind `Acknowledged` (events 0 -> 1). The fourth is an OWNER DECISION kept as it was: an ended incident (`ended_at` set, the evaluator's only mark) can still be acknowledged, because the web UI offers the button on it and has no error branch for a refusal. Proven by the snapshots, the lifecycle test and the dedicated tests of VEZHA-124",
     ),
     (
         "update_group_by_the_cluster_admin_is_denied / delete_group_by_the_cluster_admin_is_denied / update_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_favorite_of_a_member_by_a_manager_is_denied / delete_favorite_of_a_member_by_the_cluster_owner / update_group_by_the_cluster_owner_is_accepted",
@@ -658,6 +658,10 @@ const P_AUDIT: (&str, &str) = ("audit_log rows", "SELECT count(*) FROM audit_log
 const P_AUDIT_ACK: (&str, &str) = (
     "audit rows AcknowledgeIncident",
     "SELECT count(*) FROM audit_log WHERE action = 'AcknowledgeIncident'",
+);
+const P_EVENTS_ACK: (&str, &str) = (
+    "incident events Acknowledged",
+    "SELECT count(*) FROM incident_events WHERE event_type = 'Acknowledged'",
 );
 const P_CHANNELS: (&str, &str) = (
     "notification channels",
@@ -1555,14 +1559,14 @@ fn incident_cases() -> Vec<Case> {
         case("acknowledge_incident_ok", "POST", ACKNOWLEDGE)
             .bearer_of(Owner)
             .own_db()
-            .probes(&[P_ACKED, P_AUDIT_ACK, P_AUDIT]),
+            .probes(&[P_ACKED, P_AUDIT_ACK, P_EVENTS_ACK, P_AUDIT]),
         case("acknowledge_incident_by_the_cluster_admin", "POST", ACKNOWLEDGE)
             .bearer_of(ClusterAdmin)
             .own_db(),
-        case("acknowledge_incident_by_a_manager_of_a_non_global_incident", "POST", ACKNOWLEDGE)
+        case("acknowledge_incident_by_a_manager_of_a_hidden_incident_is_not_found", "POST", ACKNOWLEDGE)
             .bearer_of(Manager)
             .own_db()
-            .probes(&[P_ACKED]),
+            .probes(&[P_ACKED, P_AUDIT_ACK, P_EVENTS_ACK]),
         case("acknowledge_incident_by_a_manager_of_a_global_incident_is_denied", "POST",
             "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/acknowledge")
             .bearer_of(Manager)
@@ -1579,11 +1583,11 @@ fn incident_cases() -> Vec<Case> {
         case("acknowledge_incident_by_a_platform_admin", "POST", ACKNOWLEDGE)
             .bearer_of(Admin)
             .own_db(),
-        case("acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again", "POST",
+        case("acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once", "POST",
             "/api/clusters/{cluster_id}/incidents/{acked_incident_id}/acknowledge")
             .bearer_of(Owner)
             .own_db()
-            .probes(&[P_ACKED, P_AUDIT_ACK]),
+            .probes(&[P_ACKED, P_AUDIT_ACK, P_EVENTS_ACK]),
         case("acknowledge_incident_that_has_ended_is_accepted", "POST",
             "/api/clusters/{cluster_id}/incidents/{resolved_incident_id}/acknowledge")
             .bearer_of(Owner)
@@ -1876,7 +1880,7 @@ fn otp_cases() -> Vec<Case> {
         .own_db()
         .probes(&[P_EMAIL_CODES]),
         case(
-            "send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
+            "send_otp_to_an_address_that_does_not_parse_stores_no_code",
             "POST",
             "/api/notifications/channels/{owner_bad_address_channel_id}/send-otp",
         )
@@ -2633,9 +2637,332 @@ async fn a_code_that_was_mailed_verifies_the_channel_exactly_once() {
     assert_eq!(code_of(&resend).as_deref(), Some("0x0006000E"));
 }
 
+/// The answer to a mail that could not be sent (VEZHA-103): what a caller is told, whatever the
+/// relay said.
+const MAIL_FAILURE_ANSWER: &str = "failed to send the verification email, try again later";
+
+const OWNER_VERIFY_OTP: &str =
+    "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp";
+
+/// Rows of the owner's unverified channel in `otps`, and whether the in-memory copy (the resend
+/// guard reads it) holds a code for it.
+async fn stored_codes_of_the_owner_channel(built: &Built) -> (String, bool) {
+    let rows = scalar(
+        built,
+        "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'",
+    )
+    .await;
+    let channel = fid(built, "owner_unverified_channel_id");
+    let in_memory = built
+        .app
+        .state
+        .store
+        .read()
+        .await
+        .otps
+        .contains_key(&("email_verify".to_string(), channel));
+    (rows, in_memory)
+}
+
+/// A send-otp of the owner's channel that has reached the SMTP stub and is still waiting for it
+/// (`MailMode::Hang`): the returned future is parked in the middle of the SMTP dialogue. Dropping
+/// it is the client giving up.
+async fn send_parked_in_the_mail(
+    built: &Built,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + '_>> {
+    let mut attempt: std::pin::Pin<Box<dyn std::future::Future<Output = HttpResponse> + '_>> =
+        Box::pin(call(built, Some(Who::Owner), "POST", SEND_OTP, None));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        tokio::select! {
+            _ = &mut attempt => panic!("a silent relay answered"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                if !built.mail.as_ref().unwrap().connections().is_empty() {
+                    return attempt;
+                }
+                assert!(std::time::Instant::now() < deadline, "the send never reached the relay");
+            }
+        }
+    }
+}
+
+/// VEZHA-103: a mail the relay refuses (550, 554, 535) or drops leaves NO code (neither the row
+/// nor the in-memory copy that the resend guard reads), the answer carries a fixed text and none
+/// of what the relay said, a retry is not blocked, and the code of the refused mail (read from the
+/// message the stub was offered, 554) verifies nothing. The failed attempt still counts against
+/// the address (decision) and the retry that follows works and is byte-for-byte the usual send.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes() {
+async fn a_refused_mail_leaves_no_code_and_does_not_block_the_next_send() {
+    assert_clean_environment();
+    for (mode, relay_words) in [
+        (
+            MailMode::RefuseRecipient,
+            &["550", "5.1.1", "no such mailbox", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseMessage,
+            &["554", "5.3.0", "transaction failed", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseLogin,
+            &["535", "5.7.8", "authentication", "permanent"][..],
+        ),
+        (MailMode::Drop, &["incomplete", "response error"][..]),
+    ] {
+        let built = build_database_app(&SUITE, Env::Mail(mode), &TestDirs::create()).await;
+        let mail = built.mail.as_ref().unwrap();
+        let first = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(
+            (first.status, code_of(&first).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "{mode:?}: {}",
+            first.text()
+        );
+        assert_eq!(
+            first.json()["error"].as_str(),
+            Some(MAIL_FAILURE_ANSWER),
+            "{mode:?}: {}",
+            first.text()
+        );
+        let shown = first.text().to_lowercase();
+        for word in relay_words
+            .iter()
+            .copied()
+            .chain(["127.0.0.1", "localhost", "@", "smtp"])
+        {
+            assert!(
+                !shown.contains(word),
+                "{mode:?}: the answer carries `{word}`: {shown}"
+            );
+        }
+        assert!(
+            mail.messages().is_empty(),
+            "{mode:?}: nothing was delivered"
+        );
+        assert_eq!(
+            stored_codes_of_the_owner_channel(&built).await,
+            ("0".to_string(), false),
+            "{mode:?}: a code nobody received is stored"
+        );
+        if mode == MailMode::RefuseMessage {
+            // the code the relay was offered and refused: it must verify nothing
+            let offered = mail.refused_messages();
+            assert_eq!(offered.len(), 1);
+            let body = offered[0].body();
+            let at = body.find("code is: ").expect("the code line") + "code is: ".len();
+            let code = &body[at..at + 6];
+            let answer = call(
+                &built,
+                Some(Who::Owner),
+                "POST",
+                OWNER_VERIFY_OTP,
+                Some(&format!(r#"{{"otp":"{code}"}}"#)),
+            )
+            .await;
+            assert_eq!(
+                (answer.status, code_of(&answer).as_deref()),
+                (StatusCode::BAD_REQUEST, Some("0x00060014")),
+                "the code of a refused mail verified the channel: {}",
+                answer.text()
+            );
+            assert_eq!(
+                scalar(
+                    &built,
+                    "SELECT verified::text FROM notification_channels WHERE id = '{owner_unverified_channel_id}'"
+                )
+                .await,
+                "false"
+            );
+        }
+
+        // the relay recovers; the user asks again at once: not blocked, an ordinary send
+        mail.set_mode(MailMode::Accept);
+        let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(retry.status, StatusCode::OK, "{mode:?}: {}", retry.text());
+        assert_eq!(retry.json()["message"], "Verification code sent");
+        assert_eq!(mail.messages().len(), 1, "{mode:?}");
+        assert_eq!(
+            stored_codes_of_the_owner_channel(&built).await,
+            ("1".to_string(), true),
+            "{mode:?}"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT (attempts = 0 AND expires_at > now() + interval '9 minutes' \
+                 AND expires_at <= now() + interval '10 minutes')::text \
+                 FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'"
+            )
+            .await,
+            "true",
+            "{mode:?}: the stored row has its usual shape"
+        );
+        // both attempts count against the address: the failed one is not given back
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+            )
+            .await,
+            "2",
+            "{mode:?}"
+        );
+        // and the code that was mailed is the one that verifies
+        let code = emailed_code(&built);
+        let ok = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            OWNER_VERIFY_OTP,
+            Some(&format!(r#"{{"otp":"{code}"}}"#)),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::OK, "{mode:?}: {}", ok.text());
+    }
+}
+
+/// VEZHA-103: the window the other way round. The relay accepted the mail and storing the code then
+/// fails (a trigger that refuses the INSERT stands for the database failing): the answer is a 500,
+/// no code is stored, the resend guard is not started, so the user asks again at once and the new
+/// mail verifies; the code of the first mail, which was never stored, verifies nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mail_accepted_but_not_stored_leaves_a_code_that_verifies_nothing_and_no_guard() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "CREATE FUNCTION refuse_otp_insert() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'otps refuses the insert'; END $$; \
+         CREATE TRIGGER refuse_otp_insert BEFORE INSERT ON otps \
+         FOR EACH ROW EXECUTE FUNCTION refuse_otp_insert();",
+    )
+    .await;
+    let first = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        first.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        first.text()
+    );
+    let mail = built.mail.as_ref().unwrap();
+    assert_eq!(mail.messages().len(), 1, "the relay accepted the mail");
+    let unstored = emailed_code(&built);
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("0".to_string(), false)
+    );
+    let answer = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        OWNER_VERIFY_OTP,
+        Some(&format!(r#"{{"otp":"{unstored}"}}"#)),
+    )
+    .await;
+    assert_eq!(
+        (answer.status, code_of(&answer).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x00060014")),
+        "{}",
+        answer.text()
+    );
+
+    run_sql(
+        &built,
+        "DROP TRIGGER refuse_otp_insert ON otps; DROP FUNCTION refuse_otp_insert();",
+    )
+    .await;
+    let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
+    assert_eq!(mail.messages().len(), 2);
+    let stored = emailed_code(&built);
+    let ok = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        OWNER_VERIFY_OTP,
+        Some(&format!(r#"{{"otp":"{stored}"}}"#)),
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+}
+
+/// VEZHA-103: the code is stored only after the mail, so while a send is on its way (a slow relay)
+/// the stored-code guard cannot see it: a second send for the channel is refused with the guard's
+/// own answer (400 `0x0006000F`), reaches the relay no more, and takes nothing from the caps. When
+/// the first request is dropped (the client gives up) nothing is stored, the slot is free again and
+/// the next send goes through.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_send_that_is_still_in_the_mail_blocks_a_second_one_and_a_dropped_one_leaves_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Hang), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let parked = send_parked_in_the_mail(&built).await;
+    assert_eq!(mail.connections().len(), 1);
+
+    let second = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        (second.status, code_of(&second).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
+        "{}",
+        second.text()
+    );
+    assert_eq!(
+        mail.connections().len(),
+        1,
+        "the second send never reached the relay"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+        )
+        .await,
+        "1",
+        "the refused second send took nothing from the address cap"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_user_sends"
+        )
+        .await,
+        "1",
+        "nor from the user's"
+    );
+
+    drop(parked);
+    assert!(
+        built
+            .app
+            .state
+            .otp_sends_in_flight
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "a dropped request keeps its slot"
+    );
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("0".to_string(), false)
+    );
+    mail.set_mode(MailMode::Accept);
+    let again = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("1".to_string(), true)
+    );
+}
+
+/// VEZHA-103: the caps are not weakened by the retry that is no longer blocked. A relay that
+/// refuses every mail: the fourth attempt on one address in an hour is the address cap's 429, not
+/// another try at the relay, and the platform-wide counters kept every failed attempt.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn failed_deliveries_retried_at_once_run_into_the_address_cap() {
     assert_clean_environment();
     let built = build_database_app(
         &SUITE,
@@ -2643,37 +2970,330 @@ async fn a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_mi
         &TestDirs::create(),
     )
     .await;
-    let first = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    let mail = built.mail.as_ref().unwrap();
+    for n in 1..=3 {
+        let sent = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(
+            (sent.status, code_of(&sent).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "attempt {n}: {}",
+            sent.text()
+        );
+    }
+    let connections = mail.connections().len();
+    let fourth = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert!(is_address_capped(&fourth), "{}", fourth.text());
     assert_eq!(
-        (first.status, code_of(&first).as_deref()),
-        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C"))
+        mail.connections().len(),
+        connections,
+        "the capped send never reached the relay"
     );
-    assert!(
-        built.mail.as_ref().unwrap().messages().is_empty(),
-        "nothing was delivered"
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("0".to_string(), false)
     );
+}
 
-    // the mail server recovers; the user retries at once
-    built.mail.as_ref().unwrap().set_mode(MailMode::Accept);
-    let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+/// Every header of a response, names and values, as one lower-case text.
+fn all_headers_lowercase(response: &HttpResponse) -> String {
+    response
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{}: {}", name, String::from_utf8_lossy(value.as_bytes())))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase()
+}
+
+/// VEZHA-103 (QA): what the failed mail leaves anywhere a caller or an operator could read it.
+/// For every refusing relay and for a silent one cut at its dialogue bound: the 500 carries the
+/// fixed text in the body AND nothing of the relay, the host, the stored address in the headers;
+/// the log has ONE line for the failure (the domain, never the local part, never the code), the
+/// in-flight slot is free afterwards, no code is stored and the retry is an ordinary send.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_frees_the_slot() {
+    assert_clean_environment();
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    for (mode, relay_words) in [
+        (
+            MailMode::RefuseRecipient,
+            &["550", "5.1.1", "no such mailbox", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseMessage,
+            &["554", "5.3.0", "transaction failed", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseLogin,
+            &["535", "5.7.8", "authentication", "permanent"][..],
+        ),
+        (MailMode::Drop, &["incomplete", "response error"][..]),
+        (MailMode::Hang, &["timed out", "timeout"][..]),
+    ] {
+        let built = build_database_app(&SUITE, Env::Mail(mode), &TestDirs::create()).await;
+        let mail = built.mail.as_ref().unwrap();
+        // a recipient of its own: the log lines of this test are the ones that name its domain
+        let domain = format!("qa103-{}.example", Uuid::new_v4().simple());
+        let local = format!("Owner{}", Uuid::new_v4().simple());
+        run_sql(
+            &built,
+            &format!(
+                "UPDATE notification_channels SET config_json = \
+                 json_build_object('email', '{local}@{domain}')::text \
+                 WHERE id = '{{owner_unverified_channel_id}}'"
+            ),
+        )
+        .await;
+        let failed = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(
+                std::time::Duration::from_millis(if mode == MailMode::Hang { 500 } else { 60_000 }),
+                call(&built, Some(Who::Owner), "POST", SEND_OTP, None),
+            ),
+        )
+        .await
+        .expect("a silent relay is cut at the dialogue bound");
+        assert_eq!(
+            (failed.status, code_of(&failed).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "{mode:?}: {}",
+            failed.text()
+        );
+        assert_eq!(
+            failed.json()["error"].as_str(),
+            Some(MAIL_FAILURE_ANSWER),
+            "{mode:?}"
+        );
+        let everything =
+            format!("{}\n{}", all_headers_lowercase(&failed), failed.text()).to_lowercase();
+        for word in relay_words.iter().copied().chain([
+            "127.0.0.1",
+            "localhost",
+            "@",
+            &local.to_lowercase(),
+            &domain,
+            "stub",
+        ]) {
+            assert!(
+                !everything.contains(word),
+                "{mode:?}: the response carries `{word}`: {everything}"
+            );
+        }
+        assert!(
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{mode:?}: the slot of a failed send is still taken"
+        );
+        assert_eq!(
+            stored_codes_of_the_owner_channel(&built).await,
+            ("0".to_string(), false),
+            "{mode:?}"
+        );
+        // the log: one line for this failure, naming the domain only
+        let text = logs.text();
+        let ours: Vec<&str> = text.lines().filter(|l| l.contains(&domain)).collect();
+        assert_eq!(ours.len(), 1, "{mode:?}: one failure, one line: {ours:?}");
+        assert!(
+            ours[0].contains("ERROR") && ours[0].contains("failed to send email"),
+            "{mode:?}: {}",
+            ours[0]
+        );
+        assert!(
+            !text.to_lowercase().contains(&local.to_lowercase()),
+            "{mode:?}: the local part reached the log"
+        );
+        if mode == MailMode::RefuseMessage {
+            let offered = mail.refused_messages();
+            let body = offered[0].body();
+            let at = body.find("code is: ").unwrap() + "code is: ".len();
+            let code = &body[at..at + 6];
+            assert!(!ours[0].contains(code), "the offered code is in the log");
+        }
+        // the retry is not blocked and is the ordinary send
+        mail.set_mode(MailMode::Accept);
+        let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(retry.status, StatusCode::OK, "{mode:?}: {}", retry.text());
+        let code = emailed_code(&built);
+        let ok = verify_with(&built, Who::Owner, OWNER_VERIFY, &code).await;
+        assert_eq!(ok.status, StatusCode::OK, "{mode:?}: {}", ok.text());
+    }
+}
+
+/// VEZHA-103 (QA): the mail goes first, so an EARLIER code is still the stored one when a later
+/// send fails (the user received it): the failed send replaces nothing, resets no guess counter,
+/// and the earlier code still verifies; a send that succeeds replaces it (one row per channel,
+/// `ON CONFLICT`), after which the earlier code verifies nothing. The resend guard still blocks a
+/// second send within two minutes of a SUCCESSFUL one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let channel = fid(&built, "owner_unverified_channel_id");
+    let first = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let earlier = emailed_code(&built);
+    // the guard after a success: refused, no mail, nothing counted
+    let too_soon = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
     assert_eq!(
-        (retry.status, code_of(&retry).as_deref()),
-        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
-        "the rate limiter counted the failed attempt: {}",
-        retry.text()
+        (too_soon.status, code_of(&too_soon).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F"))
     );
-    assert!(
-        built.mail.as_ref().unwrap().messages().is_empty(),
-        "still no mail"
+    assert_eq!(mails(&built), 1);
+    // two wrong guesses, then two minutes pass and the relay refuses the next mail
+    let wrong = if earlier == "000001" {
+        "000002"
+    } else {
+        "000001"
+    };
+    for _ in 0..2 {
+        let answer = verify_with(&built, Who::Owner, OWNER_VERIFY, wrong).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
+    }
+    skip_resend_guard(&built, channel).await;
+    mail.set_mode(MailMode::RefuseMessage);
+    let failed = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.text()
     );
     assert_eq!(
         scalar(
             &built,
-            "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'"
+            &format!("SELECT otp || ' ' || attempts::text FROM otps WHERE {OWNER_CODE_ROW}")
         )
         .await,
-        "1",
-        "a code the user never received is stored and valid"
+        format!("{earlier} 2"),
+        "the failed send replaced the stored code or reset its guesses"
+    );
+    assert_eq!(
+        built
+            .app
+            .state
+            .store
+            .read()
+            .await
+            .otps
+            .get(&("email_verify".to_string(), channel))
+            .map(|record| record.otp.clone()),
+        Some(earlier.clone())
+    );
+    // a good send replaces it: one row, new code, guesses reset, the earlier code verifies nothing
+    mail.set_mode(MailMode::Accept);
+    let good = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(good.status, StatusCode::OK, "{}", good.text());
+    let later = emailed_code(&built);
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text || ' ' || attempts::text FROM otps WHERE {OWNER_CODE_ROW} GROUP BY attempts"
+            )
+        )
+        .await,
+        "1 0"
+    );
+    if later != earlier {
+        let old = verify_with(&built, Who::Owner, OWNER_VERIFY, &earlier).await;
+        assert_eq!(old.status, StatusCode::BAD_REQUEST, "{}", old.text());
+    }
+    let ok = verify_with(&built, Who::Owner, OWNER_VERIFY, &later).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+}
+
+/// VEZHA-103 (QA): the slot is held until the code is STORED, not only until the relay answered:
+/// the INSERT is slowed by a trigger and, with the in-memory store held by the test (the write of
+/// the in-memory copy, the last step, cannot run), the channel is still in flight once the row is
+/// there; it is free again when the request is done. (A second request cannot be used to see
+/// this: the pool's one connection answers it only after the INSERT.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_slot_is_held_until_the_code_is_stored() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let channel = fid(&built, "owner_unverified_channel_id");
+    run_sql(
+        &built,
+        "CREATE FUNCTION slow_otp_insert() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$; \
+         CREATE TRIGGER slow_otp_insert BEFORE INSERT ON otps \
+         FOR EACH ROW EXECUTE FUNCTION slow_otp_insert();",
+    )
+    .await;
+    let send = call(&built, Some(Who::Owner), "POST", SEND_OTP, None);
+    let probe = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while mail.messages().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the mail never arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // the mail is accepted; the INSERT is sleeping: take the in-memory store before it ends
+        let held = built.app.state.store.write().await;
+        assert!(
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .contains(&channel),
+            "the slot was given back before the store"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let rows = scalar(
+                &built,
+                "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'",
+            )
+            .await;
+            if rows == "1" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the row never arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            built
+                .app
+                .state
+                .otp_sends_in_flight
+                .lock()
+                .unwrap()
+                .contains(&channel),
+            "the slot was given back after the row but before the in-memory copy"
+        );
+        drop(held);
+    };
+    let (sent, ()) = tokio::join!(send, probe);
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert!(
+        built
+            .app
+            .state
+            .otp_sends_in_flight
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("1".to_string(), true)
     );
 }
 
@@ -3542,8 +4162,8 @@ async fn the_address_cap_spans_channels_users_and_spelling_but_not_other_address
     );
 }
 
-/// A send counts when it is ATTEMPTED (VEZHA-103: the code is stored and the guard started before
-/// the mail goes out): a mail the SMTP server refuses is not given back.
+/// A send counts when it is ATTEMPTED (decision of VEZHA-201, kept by VEZHA-103 which moved the
+/// storing of the code to after the mail): a mail the SMTP server refuses is not given back.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_mail_the_smtp_server_refuses_still_counts_against_the_address() {
@@ -5605,6 +6225,99 @@ async fn every_table_shape_the_insert_has_always_accepted_still_takes_a_channel(
     }
 }
 
+/// QA (VEZHA-117): the eight table shapes above have no `display_name` column, so they never took
+/// the new column. The statement is built from a column list and numbered placeholders, and the
+/// cap is the LAST placeholder: for every one of the sixteen shapes (the eight above, each with and
+/// without `display_name`) a named Email channel is stored, the name lands in the column when
+/// there is one (and a missing column is no error), the cap still turns the eleventh channel away
+/// and a turned-away channel leaves no name (nor any row) behind.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_display_name_is_stored_in_every_table_shape_that_has_the_column() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "table-shapes-name").await;
+    for (config_column, config_type) in [("config_json", "TEXT"), ("config", "JSONB")] {
+        for has_created_at in [true, false] {
+            for has_verified in [true, false] {
+                for has_display_name in [true, false] {
+                    let shape = format!(
+                        "{config_column} created_at={has_created_at} verified={has_verified} \
+                         display_name={has_display_name}"
+                    );
+                    let mut ddl = format!(
+                        "DROP TABLE IF EXISTS notification_channels CASCADE; \
+                         CREATE TABLE notification_channels (id UUID PRIMARY KEY, \
+                         user_id UUID NOT NULL, type TEXT NOT NULL, \
+                         {config_column} {config_type} NOT NULL"
+                    );
+                    if has_created_at {
+                        ddl.push_str(", created_at TIMESTAMPTZ NOT NULL DEFAULT now()");
+                    }
+                    if has_verified {
+                        ddl.push_str(", verified BOOLEAN NOT NULL DEFAULT FALSE");
+                    }
+                    if has_display_name {
+                        ddl.push_str(", display_name TEXT NULL");
+                    }
+                    ddl.push(')');
+                    client.batch_execute(&ddl).await.expect(&shape);
+                    let user = Uuid::new_v4();
+                    for n in 0..10 {
+                        let mut channel = email_channel_of(user, n);
+                        channel.display_name = Some(format!("name-{n}"));
+                        let outcome = super::insert_notification_channel(&client, &channel)
+                            .await
+                            .map_err(|err| format!("{err:?}"));
+                        assert!(
+                            matches!(outcome, Ok(super::ChannelInsert::Created)),
+                            "{shape}: email {n}"
+                        );
+                        if has_display_name {
+                            let stored: Option<String> = client
+                                .query_one(
+                                    "SELECT display_name FROM notification_channels WHERE id = $1",
+                                    &[&channel.id],
+                                )
+                                .await
+                                .expect(&shape)
+                                .get(0);
+                            assert_eq!(stored, channel.display_name, "{shape}: email {n}");
+                        }
+                    }
+                    let mut eleventh = email_channel_of(user, 10);
+                    eleventh.display_name = Some("name-turned-away".to_string());
+                    let outcome = super::insert_notification_channel(&client, &eleventh)
+                        .await
+                        .map_err(|err| format!("{err:?}"));
+                    assert!(
+                        matches!(outcome, Ok(super::ChannelInsert::CapReached)),
+                        "{shape}: the eleventh"
+                    );
+                    let rows: i64 = client
+                        .query_one("SELECT count(*) FROM notification_channels", &[])
+                        .await
+                        .expect(&shape)
+                        .get(0);
+                    assert_eq!(rows, 10, "{shape}: the turned-away channel left no row");
+                    if has_display_name {
+                        let named: i64 = client
+                            .query_one(
+                                "SELECT count(*) FROM notification_channels \
+                                 WHERE display_name = 'name-turned-away'",
+                                &[],
+                            )
+                            .await
+                            .expect(&shape)
+                            .get(0);
+                        assert_eq!(named, 0, "{shape}: the turned-away name was kept");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// QA: the per-user cap counts the user's own unverified Email channels and nobody else's: ten
 /// channels of one user at an address do not stop another user from adding a channel at the same
 /// address (that is the per-ADDRESS cap's business), and one user at the cap does not stop another
@@ -7005,7 +7718,8 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     .await;
     assert_eq!(incidents().await, "1");
 
-    // 6. the cluster admin acknowledges it through the API; it adds no event
+    // 6. the cluster admin acknowledges it through the API; it adds the event `Acknowledged`
+    //    (VEZHA-124) and publishes nothing
     let ack_path = format!("{incident_path}/acknowledge");
     let ack = call(&built, Some(Who::ClusterAdmin), "POST", &ack_path, None).await;
     assert_eq!(ack.status, StatusCode::OK, "{}", ack.text());
@@ -7028,8 +7742,8 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     .await;
     assert_eq!(
         events_after_ack.json().as_array().unwrap().len(),
-        1,
-        "acknowledging writes no incident event"
+        2,
+        "acknowledging writes the incident event `Acknowledged`"
     );
 
     // 7. the metric returns to normal under a new session: the window restarts,
@@ -7103,8 +7817,8 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         .iter()
         .map(|e| e["eventType"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["AlertTriggered", "AutoResolved"]);
-    assert_eq!(events[1]["message"], "Metric returned to normal range");
+    assert_eq!(kinds, ["AlertTriggered", "Acknowledged", "AutoResolved"]);
+    assert_eq!(events[2]["message"], "Metric returned to normal range");
     let resolved = pipeline.nats.published_on("vezha.incident.resolved");
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].json()["incident_id"], incident_id);
@@ -8098,6 +8812,537 @@ async fn without_a_database_the_incident_list_and_the_by_id_reads_are_unfiltered
         }
     }
 }
+
+// ---- VEZHA-124: the acknowledge route ---------------------------------------------------------
+//
+// Four defects of VEZHA-47's snapshots: a Manager acknowledged any non-global incident (the list
+// and the three by-id reads hid it), a second acknowledge wrote another audit row, an ended
+// incident was acknowledged (kept: owner decision, see TESTING.md) and no incident event
+// recorded the acknowledgement. The write is the single statement `ACKNOWLEDGE_INCIDENT_SQL`.
+
+const ACK_UNKNOWN_PATH: &str =
+    "/api/clusters/{cluster_id}/incidents/00000000-0000-0000-0000-000000000000/acknowledge";
+
+/// Three incidents of cluster A that the fixture does not have: a running and an ended one that
+/// the rule targeting the Manager opened, and one of a rule that targets nobody.
+const ACK_WORLD_SQL: &str = r#"
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, ended_at, created_at, metadata_json) VALUES
+  ('a0000000-0000-0000-0000-000000000001', '{cluster_id}', 'ack: targeted, running', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '20 minutes', NULL, NOW() - interval '20 minutes', '{"rule_id":"{manager_rule_id}"}'),
+  ('a0000000-0000-0000-0000-000000000002', '{cluster_id}', 'ack: targeted, ended', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '40 minutes', NOW() - interval '30 minutes', NOW() - interval '40 minutes', '{"rule_id":"{manager_rule_id}"}'),
+  ('a0000000-0000-0000-0000-000000000003', '{cluster_id}', 'ack: rule of nobody', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '50 minutes', NULL, NOW() - interval '50 minutes', '{"rule_id":"{viewer_rule_id}"}');
+"#;
+const ACK_TARGETED: &str = "a0000000-0000-0000-0000-000000000001";
+const ACK_TARGETED_ENDED: &str = "a0000000-0000-0000-0000-000000000002";
+const ACK_NOBODYS: &str = "a0000000-0000-0000-0000-000000000003";
+
+fn ack_path(id: &str) -> String {
+    format!("/api/clusters/{{cluster_id}}/incidents/{id}/acknowledge")
+}
+
+async fn ack(built: &Built, who: Who, id: &str) -> HttpResponse {
+    call(built, Some(who), "POST", &ack_path(id), None).await
+}
+
+/// What the acknowledge writes, as one string: the acknowledged incidents, the audit rows of the
+/// action and the incident events of the kind `Acknowledged`, over the WHOLE database.
+async fn ack_footprint(built: &Built) -> String {
+    scalar(
+        built,
+        "SELECT (SELECT count(*) FROM incidents WHERE acknowledged_at IS NOT NULL)::text || ' acked, ' \
+         || (SELECT count(*) FROM audit_log WHERE action = 'AcknowledgeIncident')::text || ' audit, ' \
+         || (SELECT count(*) FROM incident_events WHERE event_type = 'Acknowledged')::text || ' events'",
+    )
+    .await
+}
+
+/// The acknowledger and time of one incident.
+async fn acked_state(built: &Built, id: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT coalesce(acknowledged_by::text, '-') || ' ' || coalesce(acknowledged_at::text, '-') \
+             FROM incidents WHERE id = '{id}'"
+        ),
+    )
+    .await
+}
+
+/// The audit rows of the action and the `Acknowledged` events of one incident.
+async fn ack_rows_of(built: &Built, id: &str) -> (String, String) {
+    (
+        scalar(
+            built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log \
+                 WHERE action = 'AcknowledgeIncident' AND resource_id = '{id}'"
+            ),
+        )
+        .await,
+        scalar(
+            built,
+            &format!(
+                "SELECT count(*)::text FROM incident_events \
+                 WHERE event_type = 'Acknowledged' AND incident_id = '{id}'"
+            ),
+        )
+        .await,
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_manager_acknowledges_what_a_rule_of_theirs_opened_and_what_is_hidden_from_them_does_not_exist()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let hidden_fixture = fixture.id("incident_id").to_string();
+    let global = fixture.id("cluster_incident_id").to_string();
+    let manager_id = fixture.id("manager_user_id").to_string();
+    let unknown = call(&built, Some(Who::Manager), "POST", ACK_UNKNOWN_PATH, None).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&unknown).as_deref(), Some("0x00040018"));
+
+    // (a) hidden from the Manager (no rule of theirs opened it): the answer of an unknown id, to
+    // the byte, and nothing is written
+    let before = ack_footprint(&built).await;
+    for id in [hidden_fixture.as_str(), ACK_NOBODYS] {
+        let refused = ack(&built, Who::Manager, id).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{id}: {}",
+            refused.text()
+        );
+        assert_eq!(
+            wire_bytes(&refused),
+            wire_bytes(&unknown),
+            "{id}: a hidden incident answers with the very bytes of an unknown id"
+        );
+        assert_eq!(acked_state(&built, id).await.split(' ').next(), Some("-"));
+    }
+    assert_eq!(
+        ack_footprint(&built).await,
+        before,
+        "a refusal writes nothing"
+    );
+
+    // the role gates come first: a Viewer is told about the role (403), whichever the incident;
+    // an outsider about the cluster; a Manager about a global incident (not about visibility)
+    let viewer = ack(&built, Who::Viewer, ACK_NOBODYS).await;
+    assert_eq!(
+        (viewer.status, code_of(&viewer).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00040019"))
+    );
+    let outsider = ack(&built, Who::Outsider, ACK_NOBODYS).await;
+    assert_eq!(
+        (outsider.status, code_of(&outsider).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00040017"))
+    );
+    let manager_global = ack(&built, Who::Manager, &global).await;
+    assert_eq!(
+        (manager_global.status, code_of(&manager_global).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x0004001A"))
+    );
+    assert_eq!(
+        ack_footprint(&built).await,
+        before,
+        "the gates write nothing"
+    );
+
+    // (a) the incident a rule of the Manager opened is theirs to acknowledge
+    let ok = ack(&built, Who::Manager, ACK_TARGETED).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(ok.json()["acknowledgedBy"], manager_id);
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED).await,
+        ("1".into(), "1".into())
+    );
+
+    // the rule is re-targeted: the Manager's incident is no longer theirs, at once
+    run_sql(&built, UNTARGET_THE_MANAGER_SQL).await;
+    let after_untarget = ack(&built, Who::Manager, ACK_TARGETED_ENDED).await;
+    assert_eq!(
+        wire_bytes(&after_untarget),
+        wire_bytes(&unknown),
+        "no rule targets the Manager any more"
+    );
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED_ENDED).await,
+        ("0".into(), "0".into())
+    );
+
+    // whoever sees everything still acknowledges a hidden incident
+    for (who, id) in [
+        (Who::ClusterAdmin, hidden_fixture.as_str()),
+        (Who::Admin, ACK_NOBODYS),
+    ] {
+        let ok = ack(&built, who, id).await;
+        assert_eq!(ok.status, StatusCode::OK, "{who:?} {id}: {}", ok.text());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_manager_acknowledges_exactly_the_incidents_the_list_shows_them() {
+    // The consistency test with the list (as for the three by-id reads): over every incident of
+    // the fixture and of the edge data, before and after no rule targets the Manager. Global ones
+    // are the Admin's (403, as before); a listed one is acknowledged; a hidden one is not found.
+    let (built, _client) = world_with_the_edge_incidents().await;
+    let unknown = call(&built, Some(Who::Manager), "POST", ACK_UNKNOWN_PATH, None).await;
+    for phase in 0..2 {
+        if phase == 1 {
+            run_sql(&built, UNTARGET_THE_MANAGER_SQL).await;
+        }
+        let listed = listed_incident_ids(&built, Who::Manager).await;
+        let globals = scalar(
+            &built,
+            "SELECT string_agg(id::text, ',') FROM incidents \
+             WHERE cluster_id = '{cluster_id}' AND is_global",
+        )
+        .await;
+        let (mut acknowledged, mut hidden, mut gated) = (0, 0, 0);
+        for id in cluster_incident_ids(&built).await {
+            let response = ack(&built, Who::Manager, &id).await;
+            if globals.contains(&id) {
+                gated += 1;
+                assert_eq!(
+                    response.status,
+                    StatusCode::FORBIDDEN,
+                    "{id} (phase {phase})"
+                );
+                assert_eq!(code_of(&response).as_deref(), Some("0x0004001A"));
+            } else if listed.contains(&id) {
+                acknowledged += 1;
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{id} (phase {phase}): {}",
+                    response.text()
+                );
+            } else {
+                hidden += 1;
+                assert_eq!(
+                    wire_bytes(&response),
+                    wire_bytes(&unknown),
+                    "{id} (phase {phase}): the list hides it"
+                );
+            }
+        }
+        assert!(
+            gated >= 4 && hidden >= 10,
+            "{gated} {hidden} (phase {phase})"
+        );
+        assert_eq!(
+            acknowledged > 0,
+            phase == 0,
+            "phase {phase}: {acknowledged}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_second_acknowledge_changes_nothing_and_answers_as_the_first_did() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let manager_id = fixture.id("manager_user_id").to_string();
+    let already = fixture.id("acked_incident_id").to_string();
+
+    let first = ack(&built, Who::Manager, ACK_TARGETED).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json()["acknowledgedBy"], manager_id);
+    let state = acked_state(&built, ACK_TARGETED).await;
+    let footprint = ack_footprint(&built).await;
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED).await,
+        ("1".into(), "1".into())
+    );
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin, Who::Manager] {
+        let again = ack(&built, who, ACK_TARGETED).await;
+        assert_eq!(
+            wire_bytes(&again),
+            wire_bytes(&first),
+            "{who:?}: the same 200 body, the first acknowledger"
+        );
+    }
+    assert_eq!(
+        acked_state(&built, ACK_TARGETED).await,
+        state,
+        "acknowledger and time kept"
+    );
+    assert_eq!(
+        ack_footprint(&built).await,
+        footprint,
+        "no second audit row, no second event"
+    );
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED).await,
+        ("1".into(), "1".into())
+    );
+
+    // an incident acknowledged before this change has no event and gets none now
+    let state = acked_state(&built, &already).await;
+    let again = ack(&built, Who::Owner, &already).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_eq!(
+        again.json()["acknowledgedBy"],
+        fixture.id("admin_user_id").to_string()
+    );
+    assert_eq!(acked_state(&built, &already).await, state);
+    assert_eq!(
+        ack_rows_of(&built, &already).await,
+        ("0".into(), "0".into())
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_ended_incident_is_still_acknowledged_and_its_end_is_not_touched() {
+    // Owner decision (TESTING.md, VEZHA-124): an incident is ENDED when `ended_at` is set (the
+    // evaluator's `AutoResolved` sets it and nothing else: there is no status column). The list
+    // of the web UI offers the button on an ended, unacknowledged incident and its click handler
+    // has no error branch, so a refusal would be a button that does nothing: kept, as before.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let ended = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("resolved_incident_id")
+        .to_string();
+    let end_of = format!("SELECT ended_at::text FROM incidents WHERE id = '{ended}'");
+    let ended_at = scalar(&built, &end_of).await;
+    let response = ack(&built, Who::Owner, &ended).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert!(response.json()["acknowledgedAt"].is_string());
+    assert!(response.json()["endedAt"].is_string());
+    assert_eq!(scalar(&built, &end_of).await, ended_at);
+    assert_eq!(ack_rows_of(&built, &ended).await, ("1".into(), "1".into()));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_acknowledgement_is_an_incident_event_the_events_route_lists() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let open = fixture.id("meta_incident_id").to_string();
+    let global = fixture.id("cluster_incident_id").to_string();
+    let owner_id = fixture.id("owner_user_id").to_string();
+    let admin_id = fixture.id("admin_user_id").to_string();
+    let events_path = |id: &str| format!("/api/clusters/{{cluster_id}}/incidents/{id}/events");
+
+    let before = call(&built, Some(Who::Owner), "GET", &events_path(&open), None)
+        .await
+        .json();
+    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
+    let response = ack(&built, Who::Owner, &open).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let after = call(&built, Some(Who::Owner), "GET", &events_path(&open), None)
+        .await
+        .json();
+    let events = after.as_array().unwrap();
+    assert_eq!(events.len(), 2, "{after}");
+    assert_eq!(
+        events[0], before[0],
+        "the existing event is unchanged, to the field"
+    );
+    assert_eq!(events[1]["eventType"], "Acknowledged");
+    assert_eq!(events[1]["message"], format!("Acknowledged by {owner_id}"));
+    let mut keys: Vec<_> = events[1].as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["createdAt", "eventType", "id", "message"],
+        "the payload shape is the old one"
+    );
+    // a second acknowledge lists no second event
+    ack(&built, Who::ClusterAdmin, &open).await;
+    let again = call(&built, Some(Who::Owner), "GET", &events_path(&open), None)
+        .await
+        .json();
+    assert_eq!(again, after);
+
+    // a Viewer reads the event of a global incident, as every event of it
+    let ok = ack(&built, Who::ClusterAdmin, &global).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    let viewer = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        &events_path(&global),
+        None,
+    )
+    .await
+    .json();
+    let last = viewer.as_array().unwrap().last().unwrap();
+    assert_eq!(last["eventType"], "Acknowledged");
+    assert_eq!(last["message"], format!("Acknowledged by {admin_id}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_acknowledges_through_the_route_leave_one_acknowledger_one_event_one_audit_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let before = ack_footprint(&built).await;
+    let callers = [Who::Owner, Who::ClusterAdmin, Who::Manager, Who::Admin];
+    let answers = futures_util::future::join_all(
+        (0..12).map(|i| ack(&built, callers[i % callers.len()], ACK_TARGETED)),
+    )
+    .await;
+    for answer in &answers {
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+        assert_eq!(
+            answer.json()["acknowledgedBy"],
+            answers[0].json()["acknowledgedBy"]
+        );
+        assert_eq!(
+            answer.json()["acknowledgedAt"],
+            answers[0].json()["acknowledgedAt"]
+        );
+    }
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED).await,
+        ("1".into(), "1".into())
+    );
+    assert_ne!(ack_footprint(&built).await, before);
+    let winner = acked_state(&built, ACK_TARGETED).await;
+    let audit_actor = scalar(
+        &built,
+        &format!("SELECT actor_id::text FROM audit_log WHERE resource_id = '{ACK_TARGETED}'"),
+    )
+    .await;
+    assert_eq!(
+        winner.split(' ').next(),
+        Some(audit_actor.as_str()),
+        "the audit row is the winner's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_statement_run_by_parallel_sessions_changes_one_row_and_writes_one_event_and_one_audit_row()
+ {
+    // Sessions of several backends (each with its own connection), not the one shared connection
+    // of one backend: the guard `acknowledged_at IS NULL` is on the row the UPDATE locks, so the
+    // statement that waited re-checks it after the first commit and changes nothing.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let cluster = fixture.id("cluster_id");
+    let incident = Uuid::parse_str(ACK_TARGETED).unwrap();
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let actors = [
+        fixture.id("owner_user_id"),
+        fixture.id("admin_user_id"),
+        fixture.id("manager_user_id"),
+    ];
+    let mut sessions = Vec::new();
+    for n in 0..9 {
+        sessions.push(
+            connect_postgres(&url, &format!("vezha124-race-{n}"))
+                .await
+                .unwrap(),
+        );
+    }
+    let changed =
+        futures_util::future::join_all(sessions.iter().enumerate().map(|(n, session)| {
+            let actor = actors[n % actors.len()];
+            async move {
+                let ip: Option<String> = None;
+                session
+                    .query_one(
+                        crate::ACKNOWLEDGE_INCIDENT_SQL,
+                        &[&incident, &cluster, &actor, &ip],
+                    )
+                    .await
+                    .expect("the statement")
+                    .get::<_, i64>("changed")
+            }
+        }))
+        .await;
+    assert_eq!(
+        changed.iter().sum::<i64>(),
+        1,
+        "{changed:?}: exactly one statement changed the row"
+    );
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED).await,
+        ("1".into(), "1".into())
+    );
+    let winner = acked_state(&built, ACK_TARGETED).await;
+    let event = scalar(
+        &built,
+        &format!(
+            "SELECT message FROM incident_events \
+             WHERE incident_id = '{ACK_TARGETED}' AND event_type = 'Acknowledged'"
+        ),
+    )
+    .await;
+    let acknowledger = winner.split(' ').next().unwrap();
+    assert_eq!(event, format!("Acknowledged by {acknowledger}"));
+}
+
+/// The plain tier, no database: the write of the acknowledge is ONE statement (a `WITH` of the
+/// guarded UPDATE and the event and audit inserts that read from it), and the handler runs it
+/// once, after the role gates and the visibility check, with no second write and no message.
+#[test]
+fn the_acknowledge_is_one_statement_and_the_handler_checks_visibility_before_running_it() {
+    let sql = crate::ACKNOWLEDGE_INCIDENT_SQL;
+    assert!(sql.starts_with("WITH "), "{sql}");
+    assert!(!sql.contains(';'), "one statement only: {sql}");
+    assert!(!sql.to_uppercase().contains("BEGIN"));
+    for part in [
+        "UPDATE incidents SET acknowledged_at = NOW()",
+        "AND acknowledged_at IS NULL",
+        "INSERT INTO incident_events",
+        "'Acknowledged'",
+        "INSERT INTO audit_log",
+        "'AcknowledgeIncident'",
+    ] {
+        assert_eq!(sql.matches(part).count(), 1, "{part}");
+    }
+    assert_eq!(
+        sql.matches("FROM acked").count(),
+        3,
+        "the event, the audit row and the answer read from the UPDATE"
+    );
+
+    let source = include_str!("main.rs");
+    let start = source.find("async fn acknowledge_incident(").unwrap();
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert_eq!(body.matches("ACKNOWLEDGE_INCIDENT_SQL").count(), 1);
+    assert_eq!(body.matches(".execute(").count(), 0, "no second write");
+    assert!(
+        !body.contains("write_audit_log"),
+        "the audit row is in the statement"
+    );
+    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    assert!(
+        !body.contains("publish") && !body.contains("nats"),
+        "no new message"
+    );
+    let run = body.find("ACKNOWLEDGE_INCIDENT_SQL").unwrap();
+    let gate_viewer = body.find("0x00040019").expect("the Viewer gate");
+    let gate_global = body.find("0x0004001A").expect("the global gate");
+    let visible = body
+        .find("ensure_incident_visible(")
+        .expect("the visibility check");
+    assert!(
+        gate_viewer < visible && gate_global < visible,
+        "the role gates come first"
+    );
+    assert!(visible < run, "the visibility check comes before the write");
+}
+
 // ---- VEZHA-235: the platform-wide limits on verification mail --------------------------------
 //
 // VEZHA-201 bounds one ACCOUNT (30 mails a day). With self-service registration N accounts were
@@ -9485,6 +10730,115 @@ ANALYZE alert_rules;
             );
         }
     }
+}
+
+// ---- VEZHA-124 QA: what the dev tests left unproven ---------------------------------------------
+
+/// The failing audit insert is part of the one statement (documented in TESTING.md as a
+/// deliberate change: it used to be only counted): the acknowledge answers the database error and
+/// NOTHING is acknowledged, no event, no audit row; once the table works the same call succeeds.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_insert_fails_the_acknowledge_and_acknowledges_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let before = ack_footprint(&built).await;
+    run_sql(
+        &built,
+        "CREATE FUNCTION vezha124_fail_audit() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN RAISE EXCEPTION 'planted audit failure'; END $f$; \
+         CREATE TRIGGER vezha124_fail_audit BEFORE INSERT ON audit_log \
+         FOR EACH ROW EXECUTE FUNCTION vezha124_fail_audit();",
+    )
+    .await;
+    let failed = ack(&built, Who::Manager, ACK_TARGETED).await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.text()
+    );
+    assert_eq!(code_of(&failed).as_deref(), Some("0x00FF0002"));
+    assert!(
+        !failed.text().contains("planted"),
+        "the database's text is not shown: {}",
+        failed.text()
+    );
+    assert_eq!(acked_state(&built, ACK_TARGETED).await, "- -");
+    assert_eq!(ack_footprint(&built).await, before, "nothing is written");
+    run_sql(&built, "DROP TRIGGER vezha124_fail_audit ON audit_log").await;
+    let ok = ack(&built, Who::Manager, ACK_TARGETED).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED).await,
+        ("1".into(), "1".into())
+    );
+}
+
+/// A hidden incident answers with every header of the unknown id's answer, not only the content
+/// type (`wire_bytes` compares status, content type and body).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_hidden_incident_answers_the_acknowledge_with_every_header_of_an_unknown_id() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let headers = |response: &HttpResponse| {
+        let mut all: Vec<(String, Vec<u8>)> = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.as_str() != "date")
+            .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+            .collect();
+        all.sort();
+        all
+    };
+    let unknown = call(&built, Some(Who::Manager), "POST", ACK_UNKNOWN_PATH, None).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert!(headers(&unknown).len() >= 2, "{:?}", headers(&unknown));
+    let hidden = ack(&built, Who::Manager, ACK_NOBODYS).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+    assert_eq!(headers(&hidden), headers(&unknown));
+    assert_eq!(hidden.body, unknown.body);
+}
+
+/// An ended incident is acknowledged AFTER its `AutoResolved` event: the events route lists the
+/// resolution first and the acknowledgement last, and the resolution is not touched.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn acknowledging_an_ended_incident_lists_its_event_after_the_resolution() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    run_sql(
+        &built,
+        &format!(
+            "INSERT INTO incident_events (id, incident_id, event_type, message, created_at) \
+             VALUES (gen_random_uuid(), '{ACK_TARGETED_ENDED}', 'AutoResolved', \
+                     'Metric returned to normal range', NOW() - interval '30 minutes')"
+        ),
+    )
+    .await;
+    let events_path = format!("/api/clusters/{{cluster_id}}/incidents/{ACK_TARGETED_ENDED}/events");
+    let before = call(&built, Some(Who::Manager), "GET", &events_path, None)
+        .await
+        .json();
+    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
+    let ok = ack(&built, Who::Manager, ACK_TARGETED_ENDED).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert!(ok.json()["endedAt"].is_string());
+    let after = call(&built, Some(Who::Manager), "GET", &events_path, None)
+        .await
+        .json();
+    let kinds: Vec<&str> = after
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["AutoResolved", "Acknowledged"], "{after}");
+    assert_eq!(after[0], before[0], "the resolution is untouched");
 }
 
 // ---------------------------------------------------------------------------

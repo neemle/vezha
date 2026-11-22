@@ -601,6 +601,17 @@ type AuditCase<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>, &'a str
 const WATCHES: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches";
 const ACKNOWLEDGE: &str = "/api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge";
 
+/// The fixture incident acknowledged again by the next call (VEZHA-124: a second acknowledge of an
+/// incident writes no audit row, so a test of the row's address makes each call a first one).
+pub(super) async fn reopen_incident(built: &crate::characterization::Built) {
+    scalar(
+        built,
+        "WITH reopened AS (UPDATE incidents SET acknowledged_at = NULL, acknowledged_by = NULL \
+         WHERE id = '{incident_id}' RETURNING id) SELECT count(*)::text FROM reopened",
+    )
+    .await;
+}
+
 /// The `ip` column of every row of `action`, oldest first, NULL as `-`.
 async fn stored_ips(built: &crate::characterization::Built, action: &str) -> String {
     scalar(
@@ -730,6 +741,7 @@ async fn db_the_audit_row_of_an_acknowledgement_stores_the_trusted_address_or_nu
         ("not an address", "-"),
         ("[2001:db8::21]:8443", "2001:db8::21"),
     ] {
+        reopen_incident(&built).await;
         let response = built
             .app
             .send(owner_request(

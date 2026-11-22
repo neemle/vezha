@@ -18,5 +18,5 @@ content-type: application/json
 
 database rows, before -> after the call:
   notification channels: 7 -> 8
-  channels with a display name: 2 -> 2
+  channels with a display name: 2 -> 3
   verified channels: 3 -> 3

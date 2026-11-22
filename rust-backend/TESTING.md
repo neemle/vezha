@@ -485,8 +485,9 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/channel_config.rs`, `src/channel_config_tests.rs`, `src/channel_config_route_tests.rs`, `src/channel_config_qa_tests.rs` | (VEZHA-127) what a notification channel may be created with: the pure validation (type in any case, Email address, Telegram `chat_id`, the 8 KiB cap), its unit tests, and the route tests (plain tier and database tier, a mixed-case channel through send-otp); see "Notification channel validation" |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name only; the `0x000C0007` entry was removed by VEZHA-176), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
+| `src/admin_server_licence_tests.rs` | (VEZHA-100) the licence `GET /api/platform-admin/servers` shows as a server's active one, 10 database-tier tests (one of them asks the list and the agent handshake loader about the same rows) and one plain test of the wait that keeps them clear of the database midnight, with dates relative to the database's `CURRENT_DATE`: a future (2099) assignment, a licence not yet started, an expired, paused, cancelled, deleted or deactivated one is not shown; a started one is shown with its level text, id and days remaining; the start-day boundary; past plus future assignment; see "Platform-admin server list: the active licence" |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
-| `src/licence_resolver.rs`, `src/licence_resolver_tests.rs` | the pure resolver of the licence an agent is told at the handshake (VEZHA-162): paused, not-yet-active, expired and unknown-level assignments do not licence, the highest level wins (ties: latest expiry), the expiry is the winner's; the date is an argument (the database's `CURRENT_DATE`). 17 plain tests (state table, level order, ties, every date boundary, unknown levels, clock, input order); the handshake and policy-refresh tests through a real database are `the_handshake_tells_the_licence_the_resolver_decides` and `a_licence_paused_while_the_agent_is_connected_stops_it_at_the_next_policy_refresh` in `grpc_ingress_tests.rs` |
+| `src/licence_resolver.rs`, `src/licence_resolver_tests.rs` | the pure resolver of the licence an agent is told at the handshake (VEZHA-162): paused, not-yet-active, expired and unknown-level assignments do not licence, the highest level wins (ties: latest expiry), the expiry is the winner's; the date is an argument (the database's `CURRENT_DATE`). 27 plain tests (state table, level order, ties, every date boundary, unknown levels, clock, input order, and since VEZHA-100 the agreement of the server list with the check); the handshake and policy-refresh tests through a real database are `the_handshake_tells_the_licence_the_resolver_decides` and `a_licence_paused_while_the_agent_is_connected_stops_it_at_the_next_policy_refresh` in `grpc_ingress_tests.rs` |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
 Licence level spellings and the HTTP copies of the licence rules (VEZHA-162, QA round). One level parser
@@ -499,8 +500,10 @@ which validates nothing, and by the UI). The agent handshake, the 30 s refresh, 
 (`compute_license_days`, the alert evaluator's `license.days_until_expiry`: nearest end among licences that
 licence the server) and the HTTP effective level (the level shown in the server list and detail and the Total
 gate `require_total_license`) all load the assignments with `grpc_modes::load_licence_of_server`. The admin
-server list subqueries and the licence labels (`license_is_active_today!`) are NOT swapped: owner decisions,
-see the ticket. Read-only SQL for the owner to count the licence rows per level spelling in production (run it
+server list's licence subqueries were NOT swapped by that ticket (owner decision); VEZHA-100 has since made the
+list judge the active licence by the entitlement check's predicate (see "Platform-admin server list: the active
+licence", below), without ranking levels. The licence labels (`license_is_active_today!`) are still not swapped.
+Read-only SQL for the owner to count the licence rows per level spelling in production (run it
 on the business database yourself; nothing here runs it):
 
 ```sql
@@ -949,6 +952,94 @@ How the runner behaves (details in the `characterization.rs` header):
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
 
+### Platform-admin server list: the active licence (VEZHA-100)
+
+Defect (found by the dev round of VEZHA-46, pinned by its snapshot, re-proved on the tip of the train before
+the fix): `GET /api/platform-admin/servers` took a server's active licence from three subqueries that picked the
+newest assignment that was not deactivated, whose licence was `is_active` and not deleted, WITHOUT looking at the
+assignment's `activates_at`, the licence's own `start_date` / `end_date` or its `paused_at`. A licence assigned
+from 2099 was listed as the active one with its level, id and days remaining (app-01 in the fixture showed
+`Level360`), and so were an expired and a paused licence.
+
+Fix: the three subqueries are gone; the list loads the assignments of the listed servers in ONE statement (newest
+activation first, with the database's own `CURRENT_DATE`, the day the agent handshake judges by, VEZHA-180) and the
+active one is the first that `licence_resolver::first_in_force` accepts. That function is a one-liner over
+`licence_resolver::in_force`, the predicate of the entitlement check (`resolve_effective_licence`, the handshake and the
+30 s refresh): licence not paused / deleted / cancelled, assignment not deactivated, `activates_at <= today`, licence
+`start_date <= today <= end_date`. There is ONE definition, not a second SQL; the plain tests prove the list and the
+check agree on every way of not being in force. Response shape, field names and the swagger document are unchanged
+(no new field: a server with only a future assignment shows `activeLicenseLevel`, `activeLicenseId` and
+`licenseDaysRemaining` as null, like one with no assignment). No migration.
+
+Not changed on purpose, so that a server that holds a currently valid licence is listed byte for byte as before: the
+level is shown as stored (`Level360`, not the canonical `360`), of several licences in force the NEWEST activation is
+shown (the entitlement check ranks levels, the highest wins) and an in-force licence of level `Free` or of an unknown text
+is still shown (the check licenses nothing for them). Pinned by tests, owner notes below.
+
+Pin (VEZHA-46), reviewed line by line: TWO snapshots changed and nothing else (the dev round re-recorded only the
+first by hand and wrote "the filtered variants are unchanged"; the QA run of `database_cases_match_their_snapshots`
+found that `list_servers_filtered_by_owner` also lists app-01 and failed on the same three lines: 1 of 236 cases,
+the other 235 matched; the second file was edited by hand with the same three lines and the case re-run).
+
+| snapshot / case | field | before | after | why |
+|---|---|---|---|---|
+| `platform_admin/list_servers_as_platform_admin` (app-01, assignment from 2099-01-01) | `activeLicenseId` | `<license-360>` | `null` | the assignment has not started |
+| same | `activeLicenseLevel` | `Level360` | `null` | same |
+| same | `licenseDaysRemaining` | `<days>` | `null` | same |
+| `platform_admin/list_servers_filtered_by_owner` (QA: the same app-01 row) | the same three fields | `<license-360>`, `Level360`, `<days>` | `null`, `null`, `null` | same |
+
+web-01 (valid Total plus a newer assignment of a deleted licence: still Total), db-01 (cancelled licence), b-01
+(deactivated assignment) and every other row, and the other filtered variants, are byte-identical. The matching
+`PINNED_QUESTIONABLE` entry is gone and the fixture comment says app-01 shows none.
+
+New tests. Plain tier (`licence_resolver_tests.rs`, 4, and the midnight wait rule in `admin_server_licence_tests.rs`, 1): the list and the check agree on each of eight ways of not
+being in force (assignment from tomorrow, from 2099, licence not started, ended yesterday, paused, deleted,
+cancelled, deactivated); `first_in_force` takes the first in force in the given order (future skipped; of two in force
+the newest, not the higher level); the start-day boundary (the day before no, the day itself yes) equals the check's;
+a `Free` / unknown level in force is listed although the check licenses nothing. Database tier
+(`admin_server_licence_tests.rs`, 10 (the nine of the dev round, then the agreement test of QA below), every date relative to the database's `CURRENT_DATE`, so the clock is the
+database's and the boundary is exact): assignment from 2099 not active; a started assignment shows its level text, its
+licence id and `end_date - today` days; expired not active and a licence that ends today still active (0 days); one past
+and one future assignment shows the past one although the future one is the newest; an assignment that activates today
+is shown and one that activates tomorrow is not; a licence whose own `start_date` is in the future is not shown; a
+paused, cancelled, deleted and deactivated one is not shown; of two in force the newest is shown, a `Free` one is shown;
+no assignment and an empty list are unchanged. Planted failure: removing `a.activates_at <= now` from `in_force` fails
+the 2099, the past-and-future, the boundary and the plain activation tests (see the ticket report).
+
+Owner notes (found while reading the siblings; NOT changed here, VEZHA-86 / VEZHA-76 and the dashboard tickets own them):
+- `GET /api/platform-admin/clusters` counts `activeLicenseCount` as the owner's licences with `is_active` and no
+  `deleted_at`: a paused, not yet started or expired licence still counts (the same family as VEZHA-86). Its
+  `servers[].activeLicenseLevel` / `activeLicenseId` are always null (VEZHA-93).
+- The admin dashboard's `serversByLicense` reads `app_users.license_level` (the legacy per-user column), not the
+  assignments: it is not the flaw above but it does not follow the entitlement check either (VEZHA-149 area).
+- The list ranks by newest activation and shows `Free` / unknown levels while the handshake ranks by level and licenses
+  nothing for them; aligning the list with the handshake's winner (and the canonical spelling) would change the payload
+  of servers that hold a valid licence today and is an owner decision.
+- `grpc_modes::load_licence_of_server` and the list's loader select the same assignment columns twice (the
+  list needs the licence id, which `LicenceOfServer` does not carry); one loader returning the rows is a refactor for
+  when `grpc_modes.rs` is free.
+- The customer-facing readers (`effective_license_level` in the cluster server list and detail, the Total gate) already
+  use the entitlement check: no flaw found. The licence list's `isActive` and the assignment list's `isPending` labels
+  already judge by the database's date.
+
+QA of VEZHA-100. One clock: the list's loader, the handshake's `load_licence_of_server` and the old subqueries all
+judge by the database's own `CURRENT_DATE` read in the statement that loads the assignments (`activates_at`,
+`deactivated_at`, `start_date` and `end_date` are all `DATE` columns, so there is no date-to-timestamp comparison at
+the boundary); no code of the list or the check reads the application clock. The two statements of the list (servers,
+then the assignments of the listed servers) are not one snapshot: a licence change between them shows the server with
+the newer licence state, harmless. Ties on the same `activates_at` are ordered by `created_at DESC, id` like the
+handshake's loader (the old subqueries left a tie to the planner). Differential against the tip on one world (18
+servers: valid 360 / Total / bare 720, none, two in force, Free, unknown level, cancelled, deleted, deactivated,
+assignment today, ends today: byte-identical; changed: 2099, assignment from tomorrow, licence not started, and also
+the expired licence (days remaining -1) and the paused one, which the shared predicate rightly stops listing) and a
+list of 1000 servers with three assignments each: about 0.1 s against about 1.2 s for the three subqueries on a loaded
+host. QA tests: `the_list_and_the_agent_handshake_agree_on_the_same_database_rows` asks the list and
+`load_licence_of_server` about the same database rows (thirteen kinds, boundaries today and tomorrow for the
+assignment, the licence start and the licence end) and requires the same yes or no; the database tests now wait for
+the new day when fewer than two minutes remain to the database's midnight (a run that crossed midnight saw every
+relative date one day older: days remaining 39 for 40, a licence "ending today" expired), with a plain test of the
+wait rule.
+
 ### The metrics vacuum: one at a time, bounded, not back to back (VEZHA-83)
 
 What `VACUUM FULL metric_samples` does: it REWRITES the table into new files and takes an ACCESS
@@ -1159,9 +1250,9 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   is cast, so one malformed row hides itself and cannot fail the list (PostgreSQL 16 or later;
   the pinned image is 18). The predicate is `IncidentVisibility::ManagerScope` in
   `src/incident_visibility.rs`, the only place; Viewer, Admin, Owner and platform admin are
-  unchanged. Owner notes, not changed here: a Manager can still acknowledge any non-global
-  incident of the cluster by id (VEZHA-124); a Manager targeted by one rule sees that rule's
-  incidents on every server of the cluster, which is the rule's own reach.
+  unchanged. Owner note, not changed here: a Manager targeted by one rule sees that rule's
+  incidents on every server of the cluster, which is the rule's own reach. (A Manager could
+  still acknowledge any non-global incident of the cluster by id; fixed by VEZHA-124, below.)
 
   QA of VEZHA-122 (text only; the first two are owner notes, not changed here):
   - *Group incidents, the alternative.* A group (`alert_rule_groups`) has no target column, the
@@ -1208,6 +1299,69 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
     evaluator itself writes none; `unwrap_or_default` of its own serialisation would write an empty
     text) fails that query for the whole server on every telemetry batch; left alone as outside this
     ticket (`alert_eval.rs` is out of its scope).
+- **Acknowledging an incident (VEZHA-124).** `POST .../incidents/{id}/acknowledge` (database
+  only) answers, in this order: 404 `0x00040016` unknown cluster, 403 `0x00040017` no access,
+  404 `0x00040018` unknown incident (or one of another cluster), 403 `0x00040019` a Viewer,
+  403 `0x0004001A` a Manager of a global incident (the role gates), then the visibility of the
+  list: an incident the list hides from the caller (a non-global incident that no rule of the
+  cluster targeting the Manager opened, VEZHA-122; Admin, Owner and platform admin see all)
+  answers as an unknown id, 404 `0x00040018`, the same bytes (`ensure_incident_visible`, the
+  predicate of the list and the by-id reads). The write is ONE statement, `ACKNOWLEDGE_INCIDENT_SQL`
+  (a `WITH` of the guarded `UPDATE ... WHERE acknowledged_at IS NULL` and the event and audit
+  inserts that read from it; no transaction, the precedent is `ISSUE_LICENSE_SQL`), so the first
+  acknowledge sets the acknowledger and time and writes exactly one incident event (kind
+  `Acknowledged`, the evaluator's PascalCase naming next to `AlertTriggered`,
+  `GroupAlertTriggered` and `AutoResolved`; the message is `Acknowledged by <user id>`) and one
+  `AcknowledgeIncident` audit row; every later call (the same or another user, sequential or
+  parallel, from one backend or several) answers the same 200 body (the first acknowledger and
+  time) and writes nothing. The events route lists the new event after the evaluator's, with the
+  existing four fields; an incident acknowledged before this change has no event and gets none.
+  No NATS message is published: no event kind of the evaluator is published by the event (the
+  evaluator publishes `vezha.incident.started` / `resolved` itself). Notes, not changed here:
+  - *Owner decision: an ENDED incident is still acknowledged.* An incident is ended when
+    `ended_at` is set (the evaluator's `AutoResolved` sets it and `resolve_stale_incidents` marks
+    nothing else; there is no status column), whichever user or evaluator ended it. The web UI's
+    incident list shows the Acknowledge button on every unacknowledged incident, ended ones
+    included (`isNew`), and its click handler has no error branch, so a refusal (a new 409) would
+    be a button that does nothing on every click. The answer is kept as it was (200, the end
+    untouched); refusing it needs the button hidden for an ended incident first (frontend) and
+    then one guard `AND ended_at IS NULL` plus a code in the statement.
+  - *The audit row is now part of the statement.* It used to be written by a second statement
+    whose failure was only counted (`audit_write_failures`); now a failing audit insert fails the
+    acknowledge with the 500 of a database error and acknowledges nothing (nothing writes to
+    `audit_log` that can fail here: no foreign key but the cluster the handler just read).
+  - *Role gates before the incident's existence for a Viewer.* The incident is loaded before the
+    Viewer gate, so a Viewer gets 403 for an incident id that exists (hidden or not) and 404 for
+    one that does not: an id probe, as before (ids are random UUIDs). Closing it means moving the
+    Viewer gate before the load, which changes the unknown-id answer of a Viewer.
+  - *The visibility check and the write are two statements*, as the by-id reads and their
+    answer are: a Manager de-targeted between them still acknowledges that one incident.
+  Planted failures (run once, not kept): the visibility call removed fails the three
+  Manager tests (`a_manager_acknowledges_what_a_rule_of_theirs_opened...`,
+  `the_manager_acknowledges_exactly_the_incidents_the_list_shows_them` and the plain
+  `the_acknowledge_is_one_statement...`); the audit insert reading from the incident instead of
+  from `acked` (an unconditional row) fails the second-acknowledge, both parallel tests and the
+  plain test.
+
+  QA of VEZHA-124 (three tests, text only otherwise; the first is an owner note, not changed here):
+  - *The audit failure policy differs from VEZHA-214.* Every other audit row of the backend is
+    written by `write_audit_log`, whose failure is only counted and never fails the call; the
+    acknowledge is now the one route whose audit row is part of an atomic statement, so a failing
+    audit insert answers 500 `0x00FF0002` (the database's text is not shown) and acknowledges
+    nothing (no event, no row, the caller can retry), and the failure is logged by `db_error` but
+    not counted in `audit_write_failures`. The alternative (the audit row from a second statement)
+    cannot give "exactly one audit row" without a transaction, which the shared connection does not
+    allow. Pinned by `a_failing_audit_insert_fails_the_acknowledge_and_acknowledges_nothing`.
+  - *The hidden answer is the unknown-id answer in every header*, not only the content type that
+    `wire_bytes` compares: `a_hidden_incident_answers_the_acknowledge_with_every_header_of_an_unknown_id`.
+  - *An ended incident acknowledged later lists its event after the `AutoResolved` one* (the events
+    route orders by `created_at`) and keeps its end:
+    `acknowledging_an_ended_incident_lists_its_event_after_the_resolution`.
+  - *Planted failures of the QA* (run once, not kept): the event insert not reading from `acked`
+    fails the second-acknowledge test, both parallel tests and the events-route test; the
+    visibility check moved AFTER the write fails only
+    `a_manager_acknowledges_what_a_rule_of_theirs_opened...` (its `a refusal writes nothing`
+    assertion; the by-id consistency test checks the answer, not the footprint).
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
@@ -1694,9 +1848,10 @@ an agent that is really connected to the hub.
   (VEZHA-219, `current_authority`: no extra query, and a token that gave no verdict, `Unknown` or
   `NoClaim`, never lowered that flag, so it cannot lower this path either). The fake agent's
   sample now carries three processes (`fake_agent::sample_process_entries`: nginx, a backup job with
-  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so every live-telemetry
-  snapshot shows `processEntries`: `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
-  are the five roles side by side. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
+  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so the live-telemetry
+  snapshots of a stream that asks for the processes show `processEntries` (since VEZHA-152 only
+  such a stream does, see the next entry): `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
+  are the five roles side by side, on `?includeProcesses=true`. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
   builder, the shared sample, every section combination, the DTO keys, the level),
   `live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only` (real tables),
   `live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone`,
@@ -1727,6 +1882,37 @@ an agent that is really connected to the hub.
   Tests: `a_favourite_pattern_with_arguments_is_shown_below_admin_as_its_executable` (plain table),
   `a_favourite_stored_with_a_command_line_is_shown_whole_to_admins_and_as_its_executable_to_the_rest`
   (the route against the real tables, five callers).
+- **Process sections of the live-telemetry stream follow `includeProcesses` (VEZHA-152).**
+  `GET .../servers/{id}/live-telemetry` always put `processGroups` and `processEntries` in every
+  event, with the process data of the sample, whatever `includeProcesses` said (the flag only
+  registered the viewer so the agent's process collector was switched on; the VEZHA-48 snapshots
+  showed the keys, and since VEZHA-215 the fake agent's three processes showed the data too).
+  `build_telemetry_dto` now gates both on the flag (`TelemetrySections.processes`) exactly as it
+  gates services and containers. *Shape decision: the keys are ABSENT, not empty arrays,* when the
+  stream did not ask: the DTO fields are `Option` with `skip_serializing_if` like every other
+  optional section, so the whole family behaves one way, and an empty array would still tell a
+  client "the server has no processes" when it was never asked. The only consumer, the Processes
+  page (`process-list.component.ts`), opens `?includeProcesses=true` and already guards
+  `if (data.processEntries)`; the live view, the containers page and the historical view read other
+  fields, so no frontend change was needed. When the stream DID ask, the two keys are always there
+  (an empty array for a sample without processes: the key answers the flag, not the data) and the
+  event is byte for byte what it was (same names, order, values; the VEZHA-215 redaction is
+  unchanged). The flags are fixed when the stream opens (the SSE route has no subscribe message),
+  so a stream cannot be toggled; two streams of one server each follow their own flag. Nothing else
+  in the event changed (the freshness rules and the per-node counters are other code). Snapshots
+  re-recorded because they pinned the defect (the body lost the two keys, the request is as
+  before): `live_telemetry_viewer_first_two_events`,
+  `live_telemetry_default_flags_omit_services_and_containers`,
+  `live_telemetry_authenticated_by_the_auth_cookie`, `live_telemetry_ignores_the_cluster_of_the_path`;
+  the five `live_telemetry_command_lines_as_*` cases now ask `?includeProcesses=true` (the body is
+  the one recorded before, the request line changed), so they still pin the redaction. Tests:
+  `telemetry_redaction_tests.rs` (plain: no key and no datum for any combination of the other flags
+  and either level, the rest of the event unchanged and in the same order; the byte-exact event of
+  a stream that asked; empty arrays for an empty sample),
+  `live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role`
+  and `live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag` (real
+  tables, a sample with a process group and three entries). A change that puts the sections back
+  into every event fails all of them.
 - **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
   (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
   logs route are checked AFTER the role and membership check of each route and before anything goes
@@ -1852,9 +2038,9 @@ an agent that is really connected to the hub.
   (`forty_connections_record_exactly_three_sends_to_one_address`, the daily twin, and a two-replica live
   run); the same statement drops the send times older than a day, and every send deletes the rows of
   addresses idle for a day (retention: the table holds the addresses mailed in the last day, a hash
-  and at most ten timestamps each). A send counts when it is ATTEMPTED, before the code is stored and the
-  mail handed to SMTP (VEZHA-103: a refused mail has stored its code and started the guard; it is not
-  given back); sends refused by the resend guard or an earlier check are not attempts. Cap 2 is one
+  and at most ten timestamps each). A send counts when it is ATTEMPTED, before the mail is handed to SMTP
+  (a failed delivery is not given back, and VEZHA-103 keeps that decision when it moves the storing of the code
+  to after the mail: see "send-otp: mail first, store after"); sends refused by the resend guard or an earlier check are not attempts. Cap 2 is one
   `INSERT ... SELECT ... WHERE count < N` (exact within a backend process, whose requests share one
   database connection) plus a second statement that counts again and takes the new row back when the
   count is above N, so two replicas racing cannot leave more than N (the price: two simultaneous
@@ -4229,6 +4415,58 @@ async fn my_test() {
   itself (used by `app_state_from_explicit_config_builds_against_a_supplied_database`).
 - `.url()` / `.name()` - connection URL and database name (`vezha_t_<uuid>`).
 
+### send-otp: mail first, store after (VEZHA-103)
+
+`POST /api/notifications/channels/{id}/send-otp` used to store the code (the `otps` row and the in-memory copy that the
+2-minute resend guard reads) BEFORE it mailed it (VEZHA-47 pinned that, found with the SMTP stub in its refusing modes). A
+mail the relay refused (550, 554, 535), a dropped connection, a timeout or a stored address that does not parse therefore left
+a valid code nobody received, blocked the next try for two minutes (400 `0x0006000F`) and answered with the relay's own reply
+text. Step 0 of the ticket re-proved it on the integration tip (VEZHA-201, 235 and 127 had not touched the order): the
+dedicated test `a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes` and the four refusing snapshots
+passed on the tip, i.e. the defect was there.
+
+- **Order**: `send_channel_otp` now generates the code, MAILS it, and only after the relay accepted the mail writes the row and
+  the in-memory copy. Nothing is written before the mail goes out, so a failed delivery needs no rollback (the pool shares ONE
+  connection and has no transactions to roll back in): no usable code, no resend guard, the user asks again at once. A code is
+  valid only once stored, so a code is never valid unless the relay accepted its mail.
+- **The window the other way round** (stated, not hidden): the relay accepted the mail and storing the code then fails (the
+  database errors, or the client goes away and the request is dropped between the two steps). The user holds a code that is
+  not stored, which verifies nothing (`verify-otp` reads the stored code only); the answer is the usual 500, the guard is not
+  started and asking again mails a new code. The unsafe direction (a valid code nobody received) cannot happen.
+- **A send in flight**: the stored-code guard cannot see a send that is still being mailed, so a per-channel in-flight slot
+  (`OtpSendSlot`, in memory, released on every exit including a dropped request) refuses a second send for the channel meanwhile
+  with the guard's own answer (400 `0x0006000F`). It is taken before the guard is read (QA: a request that had read the guard while nothing was stored and took the slot only after the send ahead of it had stored its code and given the slot back would have mailed a second code) and before the caps, so the refused request takes nothing from them. It is given back only when the function ends, after the row and the in-memory copy are written. A relay that hangs holds the channel for the 20 s dialogue bound (a retry meanwhile gets the guard's own 400).
+  Like the guard it is per process: another replica does not see it (the caps are in the database and still bound it).
+- **Caps (decision)**: unchanged. A send counts when it is ATTEMPTED (`reserve_email_verify_send`, the user, and the VEZHA-235
+  platform limits), so a FAILED delivery is not given back: a relay that refuses or stalls must not be a free way to probe or use
+  the platform's mail limits. The retry that is no longer blocked is paid for like any other attempt (three refused sends to one
+  address in an hour end in the address cap's 429). Nothing was weakened.
+- **The answer**: a mail failure keeps its status and code (500, `0x00FF0008..0x00FF000C`) and carries the fixed text
+  `failed to send the verification email, try again later`: no SMTP reply, relay host, address or timeout figure. The reply goes
+  to the server log once (`send_email_within` / `send_email_bounded`, recipient DOMAIN only, scrubbed of the address); the
+  failures that happen before any network are logged by `send_verification_email`. The notification worker is unchanged (it
+  calls `send_email_within` and logs the text).
+- **Tests** (all in `src/http_characterization_alerts_tests.rs`, database tier; the stub's `refused_messages()` hands a test the
+  message a 554 relay was offered): `a_refused_mail_leaves_no_code_and_does_not_block_the_next_send` (550, 554, 535 and a dropped
+  connection: fixed answer without any relay word, no row and no memory copy, the code of the refused 554 mail verifies nothing,
+  an immediate retry succeeds with the usual row shape and verifies, both attempts counted against the address),
+  `a_mail_accepted_but_not_stored_leaves_a_code_that_verifies_nothing_and_no_guard`,
+  `a_send_that_is_still_in_the_mail_blocks_a_second_one_and_a_dropped_one_leaves_nothing`,
+  `failed_deliveries_retried_at_once_run_into_the_address_cap`, plus the VEZHA-201/235 tests that a refused mail still counts.
+  QA added `qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_frees_the_slot` (every refusing mode and a silent relay cut at
+  its dialogue bound: nothing of the relay in the body OR the headers, one log line naming the domain only, no code in it, slot free,
+  retry verifies), `qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it` (the earlier stored code and its guess count
+  survive a failed resend; one row per channel, a good send replaces it; the guard after a success still blocks) and
+  `qa_the_slot_is_held_until_the_code_is_stored` (slot still taken while the INSERT runs and while the in-memory copy waits).
+  Not testable here: two replicas (each has its own slot and guard; both mail, the last row written wins in `otps`, which `verify-otp`
+  reads, so only the later code verifies; the database caps count both), and the nanosecond race between reading the guard and taking
+  the slot on a multi-threaded runtime (closed by taking the slot first; no hook to pause between the two).
+- **Snapshots re-recorded** (every diff line reviewed; the successful send and every other send-otp case are byte-identical):
+  `send_otp_when_the_recipient_is_refused`, `..._the_message_is_refused`, `..._the_login_is_refused`,
+  `..._the_mail_server_drops_the_connection` (the answer's text now the fixed one, stored codes 2 -> 3 now 2 -> 2) and
+  `send_otp_to_an_address_that_does_not_parse_still_stores_the_code`, renamed `send_otp_to_an_address_that_does_not_parse_stores_no_code`
+  (same two changes; the code `0x00FF0009` is kept). `swagger.json` is unchanged: it documents the codes `0x00FF0008..C`, not the text.
+
 ### Notification channel validation (VEZHA-127)
 
 `POST /api/notifications/channels` used to store whatever `configJson` it was sent (VEZHA-47 pinned it). The decision is
@@ -4293,6 +4531,63 @@ database tier for the stored rows and the end-to-end channel), and the VEZHA-47 
   parser). (2) A leading no-break space, zero-width characters and a bidi override in an address stay accepted (the sender reads
   them; refusing them is a policy of its own). (3) The deviation from the ticket text (the type is stored as `Email` /
   `Telegram`, not lower case) is accepted: every consumer compares with the capitalised spelling.
+
+#### The display name given at create is stored (VEZHA-117)
+
+`POST /api/notifications/channels` used to echo the `displayName` it was sent in its answer and drop it: the INSERT of
+`insert_notification_channel` had no `display_name` column, so the row and the next list had NULL and only `PUT .../display-name`
+stored a name (VEZHA-47 pinned it as `channels with a display name: 2 -> 2`). The same INSERT (no extra statement) now stores
+it; the column is added to the statement the way `verified` and `created_at` are, only when the table has it (every shape the
+INSERT has always accepted still takes a channel), and it is the start-up script's `display_name TEXT NULL` (no migration).
+
+- **Validation is PUT display-name's, which is the extractor's alone**: the name must be a JSON string (a number, boolean, array
+  or object is the extractor's 422, before authorisation, as for PUT); there is no length, trim or character rule in either
+  route, so none was added to create: a name with blanks or a control character is stored as sent, and so is an empty one
+  (`""`: the answer already showed `""`, the row and the list now hold it, as PUT stores it). `null` or an absent field means no
+  name: NULL in the row, `null` in the answer and the list, as before. A NUL character (`\u0000`) cannot be stored by Postgres
+  TEXT and is refused by both routes alike (the same status and code, a database error rather than a validation answer) (`an_invalid_display_name_is_refused_like_put_and_nothing_is_stored`).
+- **Unchanged**: the answer's shape (the stored value is the one bound, shown by the answer, the row and the list), authorisation
+  first, the VEZHA-127 validation order and codes (`0x00060001..03`, `0x00060021..23`, all decided before the display name is
+  looked at), the per-user cap of unverified Email channels (a turned-away channel leaves no name behind), the in-memory path (it
+  already stored the name). `swagger.json` documents the field as `displayName` (nullable string) in both request and answer and
+  says nothing about storing it, so it is unchanged.
+- **Snapshot re-recorded** (one line, reviewed): `create_channel_email_builds_the_config_from_the_address` shows
+  `channels with a display name: 2 -> 3` (was `2 -> 2`); its status, headers and body are byte-identical, and so is every other
+  snapshot. The `PINNED_QUESTIONABLE` entry that pinned the defect now reads FIXED.
+- **Tests** (`src/channel_config_route_tests.rs`): `a_display_name_given_at_create_is_stored_and_listed` and
+  `an_invalid_display_name_is_refused_like_put_and_nothing_is_stored` (database tier), and
+  `the_in_memory_store_lists_the_display_name_given_at_create` (plain). Planted failure (the INSERT without the `display_name`
+  column, which is also what the tip did): the first test fails at the row (NULL for the sent name), the second fails at the
+  NUL name (create answers 200 where PUT refuses), and the snapshot case shows `2 -> 2` against the recorded `2 -> 3`; the
+  in-memory test passes either way, because that path never used the INSERT.
+
+**QA of VEZHA-117** (independent; branch `vezha117-qa`):
+
+- **Reproduction on the tip**: the tip's `main.rs` with the three new tests and the re-recorded snapshot fails exactly where
+  the defect is (the row holds NULL for the sent name; the NUL create answers 200 where PUT refuses; the snapshot shows
+  `2 -> 2` against `2 -> 3`) and the branch passes them.
+- **Added** (two database-tier tests, each with a planted failure of the INSERT without the `display_name` column):
+  `the_display_name_is_stored_in_every_table_shape_that_has_the_column` (`http_characterization_alerts_tests.rs`: the eight
+  table shapes of `every_table_shape_the_insert_has_always_accepted_still_takes_a_channel` all lack `display_name`, so they never
+  exercised the new column; this one runs sixteen shapes, with and without it, and checks the placeholder numbering: the name
+  lands in the column when there is one, a missing column is no error, the cap, always the last placeholder, still turns the
+  eleventh channel away and a turned-away channel leaves no row and no name) and
+  `a_nul_name_leaves_no_row_and_odd_names_round_trip_on_create_and_put` (`channel_config_route_tests.rs`: a NUL character
+  is `500` with the fixed code `0x00FF0002` on create and on PUT, the answer does not repeat the name, create stores no row and
+  uses up no cap slot, PUT keeps the old name; a 100 kB name, emoji, right-to-left and combining characters, CR/LF and markup
+  are stored and listed back byte for byte by both routes).
+- **Injection safety of the dynamic INSERT**: the only interpolated pieces are constant column names (`display_name`,
+  `verified`, `created_at`, the config column) and the placeholder numbers computed from the length of the parameter list; the
+  name itself is always a bound parameter (`$n::text`).
+- **Consumers of the stored name** (read, nothing changed): the list route and PUT answer it as JSON; `notify.rs` and the alert
+  evaluation never read `notification_channels.display_name` (their channel query selects id, user, type, verified and
+  config only), so no mail subject, mail body or Telegram message prints it: a stored name is not an injection vector there.
+  The Angular channel list prints it as an interpolation (`{{ channel.displayName || channel.type }}`, escaped by Angular) and in
+  the alert-rule picker as an `nzLabel` text: `''` and `null` render alike (`||`). The create form sends the alias untrimmed
+  and with no length limit (the edit dialog trims): **owner note** a whitespace-only alias typed at create is now stored (it
+  used to be dropped) and shows a blank card title; trimming it in the form would be the one-line fix (frontend, not part of
+  this ticket). **Owner note** there is still no length limit on a display name beyond the 2 MiB request body (a 100 kB name
+  round-trips).
 
 ### How the template / clone scheme works
 
