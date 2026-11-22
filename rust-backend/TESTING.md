@@ -1108,6 +1108,32 @@ server shows one); plain tier, `live_session_count_tests`:
 `the_server_list_flags_follow_the_live_sessions_of_each_server` (terminal, VNC, docker-exec, a NATS-relayed session,
 all closed). The existing plain test `the_admin_server_summary_carries_last_seen_at_when_the_server_has_one` stays.
 
+QA of VEZHA-93 (independent): one test added, `http_characterization_admin_tests`:
+`the_cluster_list_shows_the_newest_licence_in_force_when_a_server_holds_two` (database tier). The dev's world held at most
+one licence in force per server, so a cluster list that picked the HIGHEST level instead of the first in force (the newest
+activation, the server list's rule) was not caught: a planted failure of exactly that passed the dev's cluster test and
+fails this one. Findings left to the owner (nothing here changes behaviour):
+
+* The two lists show the licence the server list has shown since VEZHA-100, the newest activation in force. The level the
+  agent is told (`try_effective_license_level`, `resolve_effective_licence`) is the HIGHEST in force. When a server holds
+  two licences in force at once, "active licence" of the admin lists and the effective level can differ.
+* `activeSshSession` / `activeVncSession` count the sessions whose browser socket is on the node that answers (the hub's
+  `tunnel_senders` plus the NATS-relayed `remote_sessions` of that node); a session whose browser socket is on another node
+  shows there only, so behind a load balancer the flag can be a false `false`, never a stale `true`. The admin servers page
+  loads once (no refresh) and renders a bare check mark for `true`, so it is a snapshot of the moment the page loaded.
+* `AgentHub::live_session_counts_of` takes the registry read lock and the relay mutex once PER ROW and scans every tunnel
+  each time (cost rows x tunnels): negligible at today's sizes; a per-server map from one scan would make a page of
+  thousands of rows linear. Not redesigned.
+* Swagger: `GET /platform-admin/servers` (the list that carries the session flags) has no path entry at all, and
+  `AdminUserResponse` (used for `GET /platform-admin/users`) omits `email`, `licenseExpiresAt`, `isInGracePeriod`,
+  `effectiveLicenseLevel` and, on the PUT answers, `deletedAt`; both were so before VEZHA-93.
+* `getUsers()` of the frontend platform-admin service is not called by any component, so no screen renders the user list's
+  `blockedAt` (the customer list screen reads its own `blockedAt`).
+* SDD-001 (spec 10.1, archived design) DOES define the grace period and the effective level (30 days from `created_at` is
+  `Total`; admin DTO carries `IsInGracePeriod` and `EffectiveLicenseLevel`). It is a definition nobody implemented and the
+  live entitlement moved to the per-server resolver, so the dev's "no live definition" is right and "no definition anywhere"
+  would not be: the owner decision above stands (options a to d).
+
 `grpc_modes::AgentHub::live_session_counts_of` was compiled for tests only (`#[cfg(test)]`); the one line is removed so
 the server list can call it (its body and semantics are untouched): a deliberate, minimal touch of `grpc_modes.rs`,
 kept in its own commit. `swagger.json` documents `blockedAt` on `AdminUserResponse` and the meaning of the three
