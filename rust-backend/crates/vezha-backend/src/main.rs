@@ -123,6 +123,9 @@ mod license_duration;
 mod license_duration_tests;
 #[cfg(test)]
 mod live_session_count_tests;
+mod log_filter;
+#[cfg(test)]
+mod log_filter_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
@@ -1127,11 +1130,30 @@ struct OtpRecord {
     expires_at: Timestamp,
 }
 
-#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: u64,
     message: String,
+    /// A wait (seconds) the answer itself computed, sent as `Retry-After` (VEZHA-234: the two
+    /// verification-mail caps). `None` for every other answer, whose header (if any) is decided by
+    /// `ApiError::retry_after_secs` from the status and the code.
+    retry_after: Option<u64>,
+}
+
+// By hand so that the `Debug` text (logged by `grpc_modes` and pinned there) stays
+// `ApiError { status, code, message }` unless a wait was attached.
+impl std::fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("ApiError");
+        shown
+            .field("status", &self.status)
+            .field("code", &self.code)
+            .field("message", &self.message);
+        if let Some(secs) = self.retry_after {
+            shown.field("retry_after", &secs);
+        }
+        shown.finish()
+    }
 }
 
 #[derive(Clone)]
@@ -1929,6 +1951,11 @@ fn default_interval_minutes() -> i32 {
 #[serde(rename_all = "camelCase")]
 struct HistoricalMetricsStreamQuery {
     token: Option<String>,
+    /// VEZHA-20: the first and the last instant the stream carries (RFC 3339, or a UTC time
+    /// without an offset, the formats of `historical-metrics`); absent or empty = the whole
+    /// available range, one outside the range is clamped to it.
+    from: Option<String>,
+    to: Option<String>,
     #[serde(default = "default_interval_minutes")]
     interval_minutes: i32,
 }
@@ -2011,8 +2038,9 @@ async fn main() -> Result<()> {
 }
 
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // VEZHA-207: RUST_LOG on top of a pin that keeps the targets that log payloads (statement
+    // parameters, WebSocket frames) at `info`: `log_filter`
+    let filter = log_filter::env_filter(env::var("RUST_LOG").ok().as_deref());
 
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
@@ -9629,10 +9657,11 @@ fn email_verify_address_key(address: &str) -> String {
 /// the dots of the local part and the `googlemail.com` alias. Over-folding is harmless (a
 /// verification mail is delayed, never lost; two real mailboxes `a+x@corp` and `a+y@corp` share an
 /// allowance); under-folding is the hole. What is NOT folded, because its meaning belongs to the
-/// provider: dots elsewhere, `-tag` or sub-domain addressing, Unicode and punycode spellings of a
-/// domain; the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those.
+/// provider: dots elsewhere, `-tag` or sub-domain addressing (Workspace dots, an owner decision,
+/// VEZHA-236); the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those. The
+/// Unicode spelling of a domain IS folded to its punycode spelling (`fold_domain`, VEZHA-236).
 fn canonical_mailbox(local: &str, domain: &str) -> String {
-    let mut domain = domain.to_lowercase();
+    let mut domain = fold_domain(domain);
     let mut local = local.to_lowercase();
     let unquoted = local
         .strip_prefix('"')
@@ -9652,12 +9681,35 @@ fn canonical_mailbox(local: &str, domain: &str) -> String {
     format!("{local}@{domain}")
 }
 
+/// The domain of a mailbox as the per-address cap sees it (VEZHA-236): lower case, and a Unicode
+/// domain in its ASCII (punycode) spelling, so `bücher.example` and `xn--bcher-kva.example` are one
+/// domain (lettre validates a domain with IDNA but keeps the text as written, so without this each
+/// spelling of one domain was an address of its own with its own allowance).
+///
+/// An all-ASCII domain is only lower-cased, exactly as before: no stored key of an ASCII address
+/// changes, and an `xn--` label that is not valid punycode stays as it stands (the same key as
+/// today). A trailing dot never gets here: the `Mailbox` parser refuses it, so that text is never
+/// mailed and is keyed as it stands, as before (the key test pins it). Only a
+/// domain with a non-ASCII character goes through IDNA (UTS 46: it folds case, composed and
+/// decomposed forms, full-width characters). The raw text is converted, not the lower-cased one,
+/// because the UTS 46 mapping is the one that knows the final sigma and the like. A domain IDNA
+/// refuses cannot be mailed (lettre refused it too, or `Mailbox` parsing failed and this is never
+/// reached) and keeps the lower-cased text, the key it had before.
+fn fold_domain(domain: &str) -> String {
+    let lower = domain.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    idna::domain_to_ascii(domain).unwrap_or(lower)
+}
+
 /// What `reserve_email_verify_send` decided.
 enum SendReservation {
     /// The send is recorded; it may go ahead.
     Reserved,
-    /// The address has had its share of mails in the last hour or day; nothing was recorded.
-    Refused,
+    /// The address has had its share of mails in the last hour or day; nothing was recorded. The
+    /// seconds until the window that tripped lets its oldest send go (VEZHA-234, `Retry-After`).
+    Refused { retry_after_secs: u64 },
 }
 
 /// Records one verification mail to `address`, unless the address has already had
@@ -9763,19 +9815,35 @@ async fn reserve_in_send_log(
     per_day: i64,
 ) -> Result<SendReservation, ApiError> {
     let (table, key_column) = log.names();
-    let hour_ago = datetime::minus_seconds(now, 60 * 60);
-    let day_ago = datetime::minus_seconds(now, 24 * 60 * 60);
-    let reserved = client
-        .query_opt(
+    let hour_ago = datetime::minus_seconds(now, SEND_LOG_HOUR_SECS);
+    let day_ago = datetime::minus_seconds(now, SEND_LOG_DAY_SECS);
+    // VEZHA-234: the same statement also reads, from the log as it stood when the statement began
+    // (`prior`: one aggregate row whether or not the key has a row), how many sends each window
+    // counts and the oldest of them, so a refusal can say when the window that tripped lets one
+    // go. No second round trip, and the decision is still the upsert's `WHERE` alone: the CTE only
+    // informs the wait.
+    let row = client
+        .query_one(
             &format!(
-                "INSERT INTO {table} AS s ({key_column}, sent_at, last_sent_at) \
-                 VALUES ($1, ARRAY[$2::timestamptz], $2) \
-                 ON CONFLICT ({key_column}) DO UPDATE \
-                 SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
-                     last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
-                 WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
-                   AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
-                 RETURNING 1"
+                "WITH prior AS ( \
+                   SELECT count(*) FILTER (WHERE t > $3::timestamptz) AS hour_count, \
+                          min(t) FILTER (WHERE t > $3::timestamptz) AS hour_oldest, \
+                          count(*) FILTER (WHERE t > $4::timestamptz) AS day_count, \
+                          min(t) FILTER (WHERE t > $4::timestamptz) AS day_oldest \
+                   FROM {table} AS p CROSS JOIN LATERAL unnest(p.sent_at) AS t \
+                   WHERE p.{key_column} = $1), \
+                 attempt AS ( \
+                   INSERT INTO {table} AS s ({key_column}, sent_at, last_sent_at) \
+                   VALUES ($1, ARRAY[$2::timestamptz], $2) \
+                   ON CONFLICT ({key_column}) DO UPDATE \
+                   SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
+                       last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
+                   WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
+                     AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
+                   RETURNING 1) \
+                 SELECT EXISTS (SELECT 1 FROM attempt) AS reserved, \
+                        prior.hour_count, prior.hour_oldest, prior.day_count, prior.day_oldest \
+                 FROM prior"
             ),
             &[key, &now, &hour_ago, &day_ago, &per_hour, &per_day],
         )
@@ -9791,11 +9859,63 @@ async fn reserve_in_send_log(
     {
         warn!(%e, "failed to purge old verification-mail records");
     }
-    Ok(if reserved.is_some() {
-        SendReservation::Reserved
-    } else {
-        SendReservation::Refused
+    if row.get::<_, bool>("reserved") {
+        return Ok(SendReservation::Reserved);
+    }
+    let hour_count: i64 = row.get("hour_count");
+    let day_count: i64 = row.get("day_count");
+    let hour_oldest: Option<Timestamp> = row.get("hour_oldest");
+    let day_oldest: Option<Timestamp> = row.get("day_oldest");
+    Ok(SendReservation::Refused {
+        retry_after_secs: send_log_retry_after_secs(
+            now,
+            hour_oldest.filter(|_| hour_count >= per_hour),
+            day_oldest.filter(|_| day_count >= per_day),
+            hour_oldest,
+            day_oldest,
+        ),
     })
+}
+
+/// The window of the hourly and of the daily cap, in seconds.
+const SEND_LOG_HOUR_SECS: i64 = 60 * 60;
+const SEND_LOG_DAY_SECS: i64 = 24 * 60 * 60;
+
+/// `Retry-After` of a refused send (VEZHA-234): the seconds until the OLDEST send the window that
+/// tripped counts leaves that window, rounded up, at least 1. `hour_tripped` / `day_tripped` hold
+/// that window's oldest counted send when its cap is reached, else `None`; when both are, the
+/// larger wait wins (a send is admitted only with both windows below their caps). The caps keep a
+/// window at or below its cap, so the oldest send is the one whose leaving frees a place.
+///
+/// Neither tripped (the upsert refused although the snapshot of the same statement counted below
+/// both caps: a concurrent send committed in between): the wait is the shorter of the windows'
+/// oldest sends, so never more than the truth, and 1 s when the log holds nothing older.
+fn send_log_retry_after_secs(
+    now: Timestamp,
+    hour_tripped: Option<Timestamp>,
+    day_tripped: Option<Timestamp>,
+    hour_oldest: Option<Timestamp>,
+    day_oldest: Option<Timestamp>,
+) -> u64 {
+    let wait = |oldest: Timestamp, window_secs: i64| -> u64 {
+        let remaining_ms = window_secs * 1000 - datetime::millis_between(now, oldest);
+        u64::try_from((remaining_ms + 999).div_euclid(1000)).unwrap_or(0)
+    };
+    let tripped = [
+        hour_tripped.map(|oldest| wait(oldest, SEND_LOG_HOUR_SECS)),
+        day_tripped.map(|oldest| wait(oldest, SEND_LOG_DAY_SECS)),
+    ];
+    let secs = tripped.into_iter().flatten().max().unwrap_or_else(|| {
+        [
+            hour_oldest.map(|oldest| wait(oldest, SEND_LOG_HOUR_SECS)),
+            day_oldest.map(|oldest| wait(oldest, SEND_LOG_DAY_SECS)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(1)
+    });
+    secs.max(1)
 }
 
 /// What `take_lifetime_verify_attempt` found.
@@ -10010,12 +10130,13 @@ async fn send_channel_otp(
         .await?;
     match reserve_user_verify_send(client, user_id, now).await {
         Ok(SendReservation::Reserved) => {}
-        Ok(SendReservation::Refused) => {
+        Ok(SendReservation::Refused { retry_after_secs }) => {
             guard.release(client, permit).await;
             return Err(ApiError::too_many_requests(
                 0x0006001C,
                 "too many verification codes requested, try again later",
-            ));
+            )
+            .with_retry_after(retry_after_secs));
         }
         Err(e) => {
             guard.release(client, permit).await;
@@ -10024,13 +10145,14 @@ async fn send_channel_otp(
     }
     match reserve_email_verify_send(client, &email, now).await {
         Ok(SendReservation::Reserved) => {}
-        Ok(SendReservation::Refused) => {
+        Ok(SendReservation::Refused { retry_after_secs }) => {
             refund_user_verify_send(client, user_id, now).await;
             guard.release(client, permit).await;
             return Err(ApiError::too_many_requests(
                 0x00060019,
                 "too many verification codes requested for this address, try again later",
-            ));
+            )
+            .with_retry_after(retry_after_secs));
         }
         Err(e) => {
             // Nothing was recorded for the address, nothing is mailed.
@@ -14923,6 +15045,33 @@ struct MetricsRangeResponse {
     latest: Option<String>,
 }
 
+/// The span of history one server has, as `(earliest, latest)`: the ONE source of both the
+/// `metrics-range` route (what the range picker offers) and the chunk plan of the historical
+/// stream (what the stream delivers), so the picker can never offer a day the stream does not
+/// carry (VEZHA-20). It is the range of the 1-minute aggregate the historical routes read
+/// (`metric_samples_1m`, kept 90 days), not the 7 days of raw samples; the raw table only adds
+/// the freshest edge the aggregate has not materialised yet. LEAST and GREATEST skip a NULL
+/// side, so a server known to only one table reports that table's span and a server with no
+/// data in either gets two NULLs. Always for ONE server (`server_id = $1` on both tables).
+const METRICS_RANGE_SQL: &str = "SELECT \
+         LEAST(agg.earliest, raw.earliest) AS earliest, \
+         GREATEST(agg.latest, raw.latest) AS latest \
+     FROM \
+         (SELECT MIN(bucket) AS earliest, MAX(bucket) AS latest \
+            FROM metric_samples_1m WHERE server_id = $1) agg, \
+         (SELECT MIN(recorded_at) AS earliest, MAX(recorded_at) AS latest \
+            FROM metric_samples WHERE server_id = $1) raw";
+
+async fn load_metrics_range(
+    met_client: &tokio_postgres::Client,
+    server_id: &str,
+) -> Result<(Option<Timestamp>, Option<Timestamp>), tokio_postgres::Error> {
+    let row = met_client
+        .query_one(METRICS_RANGE_SQL, &[&server_id])
+        .await?;
+    Ok((row.get("earliest"), row.get("latest")))
+}
+
 async fn get_metrics_range(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14950,20 +15099,9 @@ async fn get_metrics_range(
     };
     let met_client = met_pool.get().await?;
 
-    let row = met_client
-        .query_one(
-            "SELECT \
-                 MIN(recorded_at) AS earliest, \
-                 MAX(recorded_at) AS latest \
-             FROM metric_samples \
-             WHERE server_id = $1",
-            &[&server_id],
-        )
+    let (earliest, latest) = load_metrics_range(&met_client, &server_id)
         .await
         .map_err(|e| db_error("failed to query metrics range", e))?;
-
-    let earliest: Option<Timestamp> = row.get("earliest");
-    let latest: Option<Timestamp> = row.get("latest");
 
     Ok(Json(MetricsRangeResponse {
         earliest: earliest.map(to_rfc3339),
@@ -15093,9 +15231,9 @@ async fn get_historical_metrics(
 // ── Historical metrics SSE streaming (Splunk-style chunked) ───────
 
 /// The most hourly chunks one historical stream plans: 100 days. The 1-minute aggregate the chunks
-/// read keeps 90 days (its retention policy in `METRICS_SCHEMA_SQL`) and the raw table the range
-/// comes from 7, so in production nothing is cut; the bound stops a database whose retention
-/// was lifted from making one request run for as many hours as the history is old.
+/// read, and the range is planned from, keeps 90 days (its retention policy in
+/// `METRICS_SCHEMA_SQL`), so in production nothing is cut; the bound stops a database whose
+/// retention was lifted from making one request run for as many hours as the history is old.
 const HISTORY_MAX_CHUNKS: i64 = 24 * 100;
 
 /// The hourly chunks `[start, end)` of the historical stream, oldest first and contiguous (each
@@ -15114,6 +15252,87 @@ fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Time
         let chunk_end = datetime::plus_hours(cursor, 1).min(end);
         chunks.push((cursor, chunk_end));
         cursor = chunk_end;
+    }
+    chunks
+}
+
+/// The 400 of a `from` or `to` of the historical stream that is no instant (VEZHA-20; the next
+/// free code of the 0x000E family after `ERR_HISTORY_STREAM_CHUNK`).
+const ERR_HISTORY_STREAM_BOUND: u64 = 0x000E0006;
+
+/// One optional bound of the historical stream: absent or empty = `None`, RFC 3339 or a UTC time
+/// without an offset (the formats `historical-metrics` reads) = the instant, anything else a 400.
+fn parse_history_bound(value: Option<&str>) -> Result<Option<Timestamp>, ApiError> {
+    match value {
+        Some(s) if !s.is_empty() => datetime::parse_rfc3339(s)
+            .or_else(|| datetime::parse_naive_utc(s))
+            .map(Some)
+            .ok_or_else(|| ApiError::bad_request(ERR_HISTORY_STREAM_BOUND, "invalid datetime")),
+        _ => Ok(None),
+    }
+}
+
+/// The start of the minute of `t` (UTC).
+fn floor_to_minute(t: Timestamp) -> Timestamp {
+    let secs = datetime::unix_secs(t);
+    datetime::from_unix(secs - secs.rem_euclid(60), 0).unwrap_or(t)
+}
+
+/// The start of the coarse bucket of `interval` minutes that holds `t`: the hour of `t` plus a
+/// whole number of intervals into it, all in UTC, the expression the chunk query and
+/// `historical-metrics` stamp their buckets with (`date_trunc('hour', bucket, 'UTC') +
+/// (minute / interval) * interval`).
+fn coarse_bucket_start(t: Timestamp, interval: i32) -> Timestamp {
+    let secs = datetime::unix_secs(t);
+    let into_hour = secs.rem_euclid(3600);
+    let intervals = (into_hour / 60) / i64::from(interval.max(1));
+    datetime::from_unix(
+        secs - into_hour + intervals * i64::from(interval.max(1)) * 60,
+        0,
+    )
+    .unwrap_or(t)
+}
+
+/// The hourly chunks of the historical stream of one server (VEZHA-20): the available range
+/// (`earliest`, `latest` of `load_metrics_range`, the same as `metrics-range`) clamped to the
+/// optional window `from` / `to`, which has the semantics of `historical-metrics`: the buckets
+/// with `from <= bucket <= to`. A bound outside the range is clamped to it; no data, a window
+/// outside the range and `from > to` all plan NOTHING (a stream of the `done` event alone, 0 of
+/// 0, the way `historical-metrics` answers an empty window with an empty list). The scale is the
+/// one of the BUCKETS the chunks read (VEZHA-154): a chunk keeps the buckets
+/// `bucket >= chunk_start AND bucket < chunk_end` and a bucket is stamped with its START, so the
+/// grid starts on the coarse bucket that holds the first instant and ends at the END of the
+/// minute of the last one (a bucket stamped exactly at the newest sample, or the only sample of
+/// a server, is inside the range, not on its open end). Every chunk is a whole number of hours
+/// long, so every later boundary is a coarse bucket start as well: no coarse bucket is split
+/// between two chunks (and sent twice). Hours and minutes are taken in UTC, whatever the time
+/// zone of the database session is: in a zone that changes by 30 minutes inside the range
+/// (Australia/Lord_Howe) the zone's hours drift off the grid of fixed 3600 s chunks, so a coarse
+/// bucket of 45 or 60 minutes was cut between two chunks and sent twice (VEZHA-154 QA). Only the
+/// first chunk's lower bound is then moved up to the window's own `from`, so the first coarse
+/// bucket holds only the minutes at or after it.
+fn plan_history_stream(
+    earliest: Option<Timestamp>,
+    latest: Option<Timestamp>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+    interval: i32,
+) -> Vec<(Timestamp, Timestamp)> {
+    let (Some(earliest), Some(latest)) = (earliest, latest) else {
+        return Vec::new();
+    };
+    // the aggregate's buckets are stamped on whole minutes: a raw edge in the middle of a minute
+    // belongs to the bucket that starts at the minute
+    let first = floor_to_minute(earliest);
+    let lo = from.map_or(first, |f| f.max(first));
+    let hi = to.map_or(latest, |t| t.min(latest));
+    if lo > hi {
+        return Vec::new();
+    }
+    let end = datetime::plus_minutes(floor_to_minute(hi), 1);
+    let mut chunks = plan_history_chunks(coarse_bucket_start(lo, interval), end);
+    if let Some(first_chunk) = chunks.first_mut() {
+        first_chunk.0 = first_chunk.0.max(lo);
     }
     chunks
 }
@@ -15161,49 +15380,28 @@ async fn stream_historical_metrics(
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
     require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
 
+    // VEZHA-20: the optional window, read AFTER the gate (another cluster's path is refused like an
+    // unknown server whatever the query says). An empty value is an absent one, as in
+    // `historical-metrics`; a value that is no instant is a 400.
+    let from_dt = parse_history_bound(params.from.as_deref())?;
+    let to_dt = parse_history_bound(params.to.as_deref())?;
+
     let met_pool = state
         .metrics_db
         .as_ref()
         .ok_or_else(|| ApiError::internal(0x000E0003, "no metrics database"))?;
     let met_client = met_pool.get().await?;
 
-    // Query the time range ON THE SCALE OF THE BUCKETS the chunks read (VEZHA-154). A chunk keeps
-    // the buckets `bucket >= chunk_start AND bucket < chunk_end`, and a bucket is stamped with its
-    // START, so the bounds must be bucket bounds too: the lower bound is the coarse bucket (the
-    // expression of the chunk query below) that holds the oldest sample, not the sample's own
-    // time (a first sample at 10:00:30 lives in the bucket stamped 10:00:00, which a bound of
-    // 10:00:30 left out), and the upper bound is the END of the minute of the newest sample (a
-    // bucket stamped exactly at the newest sample, or the only sample of a server, is then inside
-    // the range, not on its open end). The grid starts on a coarse bucket and every chunk is a
-    // whole number of hours long, so every later chunk boundary is a coarse bucket start as well:
-    // no coarse bucket is split between two chunks (and sent twice). Every hour and minute here
-    // is taken in UTC, whatever the time zone of the database session is: `date_trunc('hour', x)`
-    // follows the session zone, and in a zone that changes by 30 minutes inside the range
-    // (Australia/Lord_Howe) the zone's hours drift off the grid of fixed 3600 s chunks, so a
-    // coarse bucket of 45 or 60 minutes was cut between two chunks and sent twice (VEZHA-154 QA).
-    // The chunk query and the historical-metrics route use the same UTC expression, so a
-    // bucket is stamped the same by both.
-    let range_row = met_client
-        .query_one(
-            "SELECT \
-                 date_trunc('hour', MIN(recorded_at), 'UTC') \
-                   + (EXTRACT(MINUTE FROM MIN(recorded_at) AT TIME ZONE 'UTC')::int / $2) \
-                     * ($2 || ' minutes')::interval AS min_ts, \
-                 date_trunc('minute', MAX(recorded_at), 'UTC') + interval '1 minute' AS max_ts \
-             FROM metric_samples WHERE server_id = $1",
-            &[&server_id_str, &interval],
-        )
+    // The span of history to stream is the one `metrics-range` reports (the ONE shared query
+    // `load_metrics_range`: the 1-minute aggregate the chunks read, extended by the freshest raw
+    // samples), clamped by `from`/`to`. It used to be planned from the RAW samples (7 days), so
+    // every day the range picker offers beyond that was never streamed.
+    let (earliest, latest) = load_metrics_range(&met_client, &server_id_str)
         .await
         .map_err(|e| db_error("failed to query time range", e))?;
 
-    let min_ts: Option<Timestamp> = range_row.get("min_ts");
-    let max_ts: Option<Timestamp> = range_row.get("max_ts");
-
-    // Split into 1-hour chunks from oldest to newest (empty if no data)
-    let chunks: Vec<(Timestamp, Timestamp)> = match (min_ts, max_ts) {
-        (Some(min_ts), Some(max_ts)) => plan_history_chunks(min_ts, max_ts),
-        _ => Vec::new(),
-    };
+    // Split into 1-hour chunks from oldest to newest (empty if no data or an empty window)
+    let chunks = plan_history_stream(earliest, latest, from_dt, to_dt, interval);
     let total_chunks = chunks.len();
 
     // Clone the pool for the async stream
@@ -19257,6 +19455,7 @@ async fn upgrade_agent(
                 status: StatusCode::BAD_GATEWAY,
                 code: 0x000D000F,
                 message: e,
+                retry_after: None,
             })?;
     } else if let Some(ref nats) = state.nats_client {
         let payload = serde_json::json!({
@@ -19273,6 +19472,7 @@ async fn upgrade_agent(
             status: StatusCode::BAD_GATEWAY,
             code: 0x000D0010,
             message: "Agent not connected".into(),
+            retry_after: None,
         });
     }
 
@@ -19330,6 +19530,7 @@ fn upgrade_download_base(state: &AppState, headers: &HeaderMap) -> Result<String
         code: ERR_UPGRADE_BASE_URL_UNSET,
         message: "agent upgrade is not available: the server has no PUBLIC_BASE_URL configured"
             .into(),
+        retry_after: None,
     })
 }
 
@@ -19367,6 +19568,7 @@ async fn execute_agent_command(
         status: StatusCode::BAD_GATEWAY,
         code: 0x000D0011,
         message: "Agent not connected".into(),
+        retry_after: None,
     })
 }
 
@@ -19398,11 +19600,13 @@ async fn execute_agent_command_local(
             status: StatusCode::BAD_GATEWAY,
             code: 0x000D0012,
             message: e,
+            retry_after: None,
         }),
         Err(e) if e.contains("timed out") => Err(ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
             code: 0x000D0013,
             message: e,
+            retry_after: None,
         }),
         Err(e) => Err(ApiError::internal(0x000D0008, e)),
     }
@@ -19441,11 +19645,13 @@ async fn execute_command_via_nats(
                 status: StatusCode::BAD_GATEWAY,
                 code: 0x000D0014,
                 message: "Agent not connected".into(),
+                retry_after: None,
             }),
             Err(_) => Err(ApiError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 code: 0x000D0015,
                 message: "Command timed out".into(),
+                retry_after: None,
             }),
         }
     }
@@ -22694,6 +22900,7 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22702,6 +22909,7 @@ impl ApiError {
             status: StatusCode::UNAUTHORIZED,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22710,6 +22918,7 @@ impl ApiError {
             status: StatusCode::FORBIDDEN,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22718,6 +22927,7 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22726,6 +22936,7 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22734,6 +22945,7 @@ impl ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22742,6 +22954,7 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22750,6 +22963,7 @@ impl ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22783,9 +22997,20 @@ const NOT_TRANSIENT_503_CODES: &[u64] =
     &[ERR_UPGRADE_BASE_URL_UNSET, ERR_AGENT_BINARY_NOT_INSTALLED];
 
 impl ApiError {
-    /// The `Retry-After` of this answer in seconds: a transient 503, and the three 429s of the
-    /// platform-wide verification-mail limits (VEZHA-235, `verification_mail_guard`).
+    /// Attaches the wait to send as `Retry-After` (VEZHA-234), at least 1 second.
+    fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs.max(1));
+        self
+    }
+
+    /// The `Retry-After` of this answer in seconds: the wait the answer carries (VEZHA-234: the
+    /// per-address and the per-user verification-mail caps, computed from their send logs), a
+    /// transient 503, and the three 429s of the platform-wide verification-mail limits
+    /// (VEZHA-235, `verification_mail_guard`).
     fn retry_after_secs(&self) -> Option<u64> {
+        if self.retry_after.is_some() {
+            return self.retry_after;
+        }
         if self.status == StatusCode::TOO_MANY_REQUESTS
             && verification_mail_guard::REFUSAL_CODES.contains(&self.code)
         {

@@ -893,7 +893,12 @@ How the runner behaves (details in the `characterization.rs` header):
   VEZHA-194 + 185 of VEZHA-234 over 98086), sha256
   `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`; the recorded line must show
   exactly these (an independent check of the re-record). Never take one side's digest as the
-  result: neither side's pin describes the merged file.
+  result: neither side's pin describes the merged file. DONE by the TL merge (VEZHA-194 with
+  VEZHA-234 on main): the conflict in `swagger_spec.snap` was taken from one side, the case was
+  re-recorded once on the merged tree, the diff was exactly that one digest line, and the pin is now
+  100751 bytes (CR-stripped, LF-normalised), sha256
+  `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`, equal to the figures
+  computed independently from the merged `swagger.json` with `tr -d '\r' | wc -c` and `sha256sum`.
 
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
@@ -2115,8 +2120,47 @@ an agent that is really connected to the hub.
   production aggregate stamps a bucket with `time_bucket('1 minute', recorded_at)`, which on a
   timestamptz is the same UTC minute `date_trunc('minute')` gives, but TimescaleDB itself (real-time
   union of the aggregate with the raw table, refresh lag, compression) is not exercised (VEZHA-31).
-  The raw-sample min/max routes (`metrics-range`, the admin disk usage) only report instants and
-  feed no bucket query; `metrics-range` is not called by the frontend.
+  The admin disk usage reports an instant of the raw samples and feeds no bucket query.
+  `metrics-range` (VEZHA-20) reports the span of the 1-minute aggregate (MIN and MAX bucket of
+  `metric_samples_1m`), extended by the freshest raw sample, and the historical view calls it to bound its
+  range picker; DB tests in the clusters suite (`the_metrics_range_of_a_server_with_30_days_of_buckets_...`,
+  `a_server_with_no_metrics_has_no_range`, `raw_samples_newer_than_the_newest_bucket_...`,
+  `a_server_with_raw_samples_and_no_bucket_yet_...`, `a_server_of_another_cluster_through_this_path_...`)
+  seed the buckets and the raw samples they need.
+
+  VEZHA-31 (dropping TimescaleDB) would supersede the `metric_samples_1m` source of `metrics-range`: the
+  aggregate is a TimescaleDB continuous aggregate, and without it the range would have to be read from
+  whatever table replaces it.
+
+  **Owner note (VEZHA-20 QA found it, the TL review FIXED it).** `historical-metrics-stream` used to plan
+  its hourly chunks from `MIN`/`MAX(recorded_at)` of the RAW `metric_samples` (kept 7 days) and only then
+  read the buckets of `metric_samples_1m` inside those chunks, and it did not read `from`/`to`: the picker
+  offers the whole span of the aggregate (up to 90 days), but a preset or custom day older than the oldest
+  raw sample was never streamed. Now `metrics-range` and the stream take their span from ONE query
+  (`METRICS_RANGE_SQL` / `load_metrics_range`: `MIN`/`MAX(bucket)` of `metric_samples_1m` extended by the
+  raw samples, per server), and the stream clamps it by the optional `from` / `to` query parameters
+  (`plan_history_stream`): RFC 3339 (`Z` or an offset, fractions allowed) or a UTC time without an offset,
+  the formats of `historical-metrics`, with its semantics (the buckets with `from <= bucket <= to`, so the
+  first coarse bucket holds only the minutes from `from` on); absent or empty = the whole available range as
+  before; outside the range = clamped to it; a value that is no instant = 400 `0x000E0006` "invalid
+  datetime" (the next free code of the 0x000E family), read AFTER the cluster gate (another cluster's path is
+  refused like an unknown server whatever the query holds); `from` after `to`, or a window wholly outside
+  the range = an EMPTY stream (the `done` event alone, 0 of 0), the way `historical-metrics` answers an empty
+  window with an empty list. The events are byte for byte what they were; the route is not in
+  `swagger.json`, so the pin is unchanged. The streaming tier's seed (`seed_metrics` of
+  `http_characterization_streaming_tests.rs`) deletes the shared fixture's buckets of 2026-01-01 (suite 2's
+  data, next to raw samples of today): planned from the aggregate they would stretch every stream to the
+  `HISTORY_MAX_CHUNKS` bound and make the snapshots depend on the date. A history of 30 days of buckets
+  with 7 days of raw samples is pinned by `sse_historical_stream_delivers_the_buckets_older_than_the_raw_window`
+  (planned stream: 697 chunks for 29 days and 8 minutes; 2160 at most in production, 90 days).
+  `sse_historical_stream_honours_from_and_to`, `sse_historical_stream_refuses_an_invalid_from_or_to_and_keeps_its_gate`
+  and the plain `the_history_plan_is_the_available_range_clamped_by_the_window` pin the window. The history
+  view sends `from` / `to` as `Date.toISOString()` and keeps its own cut of the buckets as a safety net.
+  QA also pinned that the query of `metrics-range` is per server on both tables
+  (`rows_of_other_servers_never_widen_or_fill_the_range_of_this_one`) and made the view ask for the range
+  again when the server changes under it (a late answer of the server left behind is dropped) and stop
+  listening when it is destroyed.
+
 - **Historical stream: a failed chunk ends the stream (VEZHA-150).** Found by VEZHA-48: a chunk whose
   query failed was logged and sent as an EMPTY chunk (`metrics: []`), the next chunks and `done` followed,
   and the history view drew a silent gap. Now a chunk that cannot be read (its query fails, or the metrics
@@ -2575,8 +2619,8 @@ an agent that is really connected to the hub.
   found that keying the raw text left the cap open to anyone; the TL review folds the quotes of a quoted
   local part, a `+tag`, and for Gmail alone the dots and the `googlemail.com` alias, because the QA measured
   40 mails in 5 s to one mailbox under fresh `victim+N@` spellings; the key only, the stored address and the
-  recipient are untouched; dots elsewhere, `-tag` and sub-domain addressing, and IDN/punycode spellings stay
-  apart, see `PINNED_QUESTIONABLE`), the
+  recipient are untouched; the Unicode spelling of a domain is folded to its punycode form, VEZHA-236 below;
+  dots elsewhere, `-tag` and sub-domain addressing stay apart, see `PINNED_QUESTIONABLE`), the
   `WHERE` of its `ON CONFLICT DO UPDATE` checks both windows on the locked, latest version of the row,
   so exactly the allowance gets through under any number of connections or replicas
   (`forty_connections_record_exactly_three_sends_to_one_address`, the daily twin, and a two-replica live
@@ -2642,6 +2686,41 @@ an agent that is really connected to the hub.
   `a_failed_verification_mail_is_logged_by_domain_not_by_address` (database tier, read from the
   process-wide log capture of `enrolment_otp_tests.rs`; `send_email` logged every recipient address).
   No recorded snapshot changed (no existing case reaches a cap); the refusals are pinned by these tests.
+
+  **Cap key: IDN spellings folded, provider aliases left to the owner (VEZHA-236).** `lettre` validates a
+  Unicode domain with IDNA but keeps the text as written (`Address::domain()` of `a@bücher.example` is the
+  Unicode text), so `a@bücher.example` and `a@xn--bcher-kva.example` used to be two keys. `canonical_mailbox`
+  now takes the domain through `fold_domain`: a domain with a non-ASCII character is converted with
+  `idna::domain_to_ascii` (the `idna` 1.1.0 already in `Cargo.lock` through lettre and url; a direct edge
+  of the backend crate, no new package), so the two spellings, other case, decomposed or full-width
+  forms hash the same; an all-ASCII domain is only lower-cased, exactly as before, so no stored key
+  changes (the digests are pinned from the base code in
+  `the_send_log_keys_of_ascii_addresses_are_unchanged_by_the_idn_folding`; the folding in
+  `the_send_log_key_folds_the_unicode_and_punycode_spellings_of_a_domain`; the refusals and the no-panic
+  cases in `the_send_log_key_of_an_invalid_idn_domain_is_the_old_one_and_never_panics`, all plain). A
+  trailing dot is refused by the `Mailbox` parser and keyed as the text, as before. OWNER DECISION, not
+  done: dots on non-Gmail Google Workspace domains, `-tag` addressing and sub-domain addressing
+  (`a@mail.example` against `a@example`) are the provider's own rules and stay separate keys, bounded by
+  the per-user daily cap of 30; folding them would over-block real mailboxes (`a-b` and `a` are two people
+  at most providers). QA (VEZHA-236): the ASCII keys were also compared with the base code on a
+  wider table (`the_send_log_keys_of_a_wide_ascii_table_are_the_base_keys`: 47 texts, digests captured by
+  running `fac34ccb`, among them underscores, empty labels, IP literals, 63/64-byte labels, a 253-byte
+  domain and 130 labels; the dev's twelve do not reach an underscore domain, a planted `_` to `-` in the
+  ASCII path passes them and fails this one). `fold_domain` uses the same `idna::domain_to_ascii` as
+  `lettre`'s own domain check (`Address::check_domain`), so an address `lettre` refuses is never folded
+  (its key is the base key). What UTS 46 maps onto a plain ASCII domain (`a@ⓐ.example`, a full-width or
+  ligature letter, a soft hyphen) is that ASCII domain for the cap
+  (`the_send_log_key_treats_a_domain_uts46_maps_to_ascii_as_that_domain`): the cap only gets stronger, and a
+  Unicode spelling of a victim's domain spends the victim's allowance exactly as the ASCII address does, so
+  it gives no new reach; the digraph `ǆ` and the German `ß` are letters of their own and stay apart from
+  `dz` and `ss`. The cross-user and cross-channel cap is pinned through the route in
+  `unicode_and_punycode_spellings_share_one_allowance_across_users_and_channels`. The `idna = "1"` edge
+  enables no feature the tree did not already have (`cargo tree -e features -i idna`: alloc,
+  compiled_data, default, std, before and after), and the advisory set of `audit-gate.sh backend` is the
+  same on the base and this lockfile. Merge note: the edit sits in `canonical_mailbox`/`fold_domain`
+  (about line 9630 of `main.rs`) and in the VEZHA-201 paragraph of this file; the `Retry-After` code of
+  VEZHA-214/234 is in `ApiError` (about line 22700 on `vezha234-dev`), far from it; `git merge-tree`
+  of the two branches is clean.
 - **Join and reconnect code attempt limit (VEZHA-165).** The codes the two routes above mint are
   redeemed through the Enrollment service (`grpc_modes.rs`): `JoinWithOtp` against
   `cluster_join_otps` (one row per cluster) and `ReconnectWithOtp` against `server_reconnect_otps` (one
@@ -3035,7 +3114,7 @@ contains a certificate, a key, the test identity secret or a port.
   (15), the mint matrix (11), what an attacker learns from the error messages
   (`enrollment_error_oracle`: wrong code, unknown cluster / server, expired code
   all answer alike), the persisted rows (server, trial licence, consumed legacy
-  OTP row, the unified `otps` row that stays, no audit row), the attempt limit of the
+  OTP row, the unified `otps` row consumed with it, the join and mint audit rows: VEZHA-167), the attempt limit of the
   join and reconnect codes (VEZHA-165, see below), free trial licences without a server limit, two joins with one OTP
   (forced deterministically with two replicas held at their first write by a
   table lock, and the unforced race checked for consistency only), bootstrap
@@ -3924,6 +4003,60 @@ injected at each insert, QA stress tests with `VEZHA166_QA_ROUNDS`, killed conne
 legacy columns, the cluster-deletion lock order) and `grpc_ingress_tests/hello_text_db_tests.rs` (the
 sanitised os and hostname reach the redeem).
 
+### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
+
+The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
+redemption used to delete only the legacy row, so a spent code stayed in `otps`. Now the same single statement
+deletes the unified row too (`otp_type = 'cluster_join'` and the cluster, or `'server_reconnect'` and the server;
+no other row is matched, no transaction is opened), and each successful `JoinWithOtp`, `ReconnectWithOtp` and
+`MintCert` writes ONE `audit_log` row in that statement (`AgentEnroll`, `AgentReconnect`, `AgentCertMint`):
+actor type `Agent` with the server as the actor (`actor_id` is NOT NULL), the server's cluster, resource `Server`,
+and a metadata of exactly `{serverId, clusterId}`, never a code, a token or a secret. The row is read FROM the
+claim, the assignment or the updated server row, so it exists if and only if the redemption (or the store of the
+identity secret) happened: a refused attempt writes none, and a failing audit insert fails the statement (the code
+stays unspent, the secret is not stored and the token comes back, the policy of the audit CTEs of VEZHA-106). The
+agent's hello writes no row. The audit list route shows the rows as they are (the frontend colours unknown actions
+by default, so no label map changed). Tests: `grpc_ingress_tests/enrolment_audit_tests.rs` (a full enrolment, the
+unrelated codes that survive, refusals that write nothing, a planted fault on `audit_log` for each call, a mint whose
+secret cannot be stored) and the re-recorded `enrollment_persisted_rows`, `enrollment_join_matrix` and
+`enrollment_reconnect_matrix` snapshots.
+
+QA (VEZHA-167). Three findings were settled on the branch. (1) The action names are `AgentEnroll`,
+`AgentReconnect` and `AgentCertMint` (the first version had them in the past tense): every action that was
+already written is an imperative or a bare noun (`TerminalOpen`, `JoinOtpGenerate`, `ReconnectOtpGenerate`,
+`ServerMetricsClear`, `CreateAlertRule`, `AcknowledgeIncident`), none is a past tense, and the names of rows
+that exist cannot be changed cheaply later. (2) The audit row's foreign key needs the cluster's row, which a
+cluster deletion locks first before it cascades to the servers and the codes; the reconnect and the mint took
+the code's (or the server's) row first and the cluster's second, so a deletion of the cluster that met one of
+them waited for a lock cycle that Postgres ended after 1 s by aborting one of the two (found by
+`a_reconnect_that_meets_a_cluster_deletion_takes_the_cluster_lock_first_and_no_cycle_forms` and its mint pair;
+the join's claim already locked the cluster first). The reconnect's two deletes and the mint's update now lock
+the cluster's row first (`FOR KEY SHARE` in an uncorrelated sub-select, the trick of the join's claim). (3) An
+audit table that rejects the row (a trigger, a CHECK constraint, a NOT NULL column the insert does not fill)
+answers the one generic database failure and nothing is spent or stored
+(`an_audit_table_that_rejects_the_row_by_constraint_answers_the_uniform_failure`,
+`a_mint_audit_failure_by_constraint_gives_the_token_back_and_stores_no_secret`). The unified delete is tied to
+the claim (`a_join_that_lost_its_code_to_a_new_mint_deletes_no_unified_row_and_writes_no_row`) and eight
+parallel joins with one code make one server and one row. Owner notes: the reconnect redemption is NOT
+claim-gated, and it was not before this ticket (the check only compares; the legacy row was deleted by an
+unconditional `DELETE` afterwards), so parallel reconnects with one code can all succeed, each with its own
+bootstrap token and its own `AgentReconnect` row (the rows are the successes:
+`parallel_reconnects_with_one_code_write_one_row_per_success`); making the reconnect claim-gated like the join
+is a separate change. The agent's hello writes no row.
+
+TL review (VEZHA-167). The lock order of the three statements was checked against the deletions of VEZHA-68:
+cluster, then server, then codes everywhere; a cluster deletion locks the cluster first (the main `DELETE`
+runs before its unused CTE), a server deletion locks the server, deletes the unified `server_reconnect` row and
+reaches the per-table code only by cascade at the end of its statement. The reconnect's two deletes take the
+unified row first and the per-table row second (the executor runs unused data-modifying steps in the REVERSE of
+their order in the text, so `spent_unified`, written second, runs first), so a reconnect that meets a server
+deletion forms no cycle: `a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle` plays the deletion's
+steps one by one and fails when the two steps are swapped (planted). The audit insert inside the redemption's
+statement is accepted as the policy: the agent sees the one fixed database failure, a wrong or expired code is
+refused before any write, and an enrolment that cannot be recorded is not made (the same choice as the audit
+CTEs of the web writes, VEZHA-106). Planted failures run on a copy: the claim condition removed from
+`spent_unified`, and the three audit inserts writing nothing, each fail the tests named for them.
+
 ### Owner standing: the agent side refuses an owner who is out (VEZHA-163)
 
 `JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the agent hello and the 30 s refresh of a live stream used to
@@ -4745,6 +4878,52 @@ dev-dependency feature (a feature, not a crate); it is ALREADY enabled in the no
 build graph by another dependency, so the line only records that the tests rely on
 it. Every await is bounded by `within(what, limit,
 future)`, which panics with what was awaited instead of hanging; ports are ephemeral.
+
+#### A clean close is not a reset; two barriers (VEZHA-157)
+
+The body reader of the harness used to count a read ERROR as the end of the body (`Ok(0) | Err(_)`), so a stream
+that the server tore down with a reset passed every test that expects it to END. `BodyReader::next_piece`,
+`SseStream::next_event`, `read_to_end`, `poll_event`, `read_body` and `http_request` now fail with the I/O error
+(its kind and text, and "not a clean close") when a read fails; EOF (the server's FIN) and the framing's own end are
+the only ends. A test that really expects a reset reads through `next_piece_tolerating_reset`,
+`SseStream::next_event_tolerating_reset` or `read_to_end_tolerating_reset` (a reset, an abort or a broken pipe ends
+the body and is kept for `reset()`; any other error still fails). No test of the tree uses the tolerant helpers
+(none expects a reset); they are proved by the harness's own tests
+(`a_clean_close_ends_the_stream_and_is_no_reset`,
+`a_read_error_is_not_a_clean_close_and_fails_a_test_that_expects_one`,
+`a_test_that_expects_a_reset_reads_it_through_the_named_helper`, a raw server that closes with a FIN or with
+`SO_LINGER` 0); the second of them fails when `fill` is mutated back to `unwrap_or(0)` (an error as EOF). A server
+that resets only AFTER a complete chunked body was delivered is not seen by any test: the framing already says the
+body is over. QA of VEZHA-157 added raw-server tests for the framings the first three tests do not reach: a RST inside
+a sized body (`http_request_fails_on_a_reset_inside_a_sized_body`) and inside a chunked one
+(`read_body_fails_on_a_reset_inside_a_chunked_body`, `poll_event_fails_on_a_reset_inside_a_chunked_body`,
+`the_named_helper_reads_a_reset_inside_a_chunked_body`); each fails when `fill` is mutated back to an error counted
+as EOF. The harness sets no socket read timeout (every wait is a `tokio::time::timeout` or `within`, so a timeout is
+never an I/O error of the reader) and does not retry `Interrupted` (tokio's non-blocking read does not return it in
+practice; a retry in `fill` would be the place if it ever shows up).
+
+The proofs that another agent's tunnel frame is dropped (`tunnel_terminal_drops_data_for_another_session_or_from_another_agent`,
+`tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are_dropped`) put the injected frame and the real
+marker on two gRPC streams, which nothing orders. The barrier is a command round trip through the other agent's
+stream (`the_other_agents_tunnel_frame_was_handled_and_dropped`: the backend reads one stream in order) and the
+hub's own counter of frames for a session of another server, which must have grown by exactly one. The "a session
+that is still authorised is never closed" watchdog test (`tunnel_watchdog_never_closes_a_session_that_is_still_authorised`)
+has a marker for the LAST extra tick: the Owner's terminal on db-01, opened before the first tick and revoked just
+before the fourth, must end (a watchdog that stopped after its first tick used to keep every keeper open and the test
+green).
+
+Not done here, recorded: the 14 900-line streaming test file is not split; `SocketServer` is not folded into the
+stub helper of VEZHA-136 (`src/stub_net.rs`), on purpose, now that VEZHA-136 has landed: it has no accept loop of its
+own (it is `axum::serve(browser_listener(listener), router.into_make_service_with_connect_info())`, the way
+`run_business_api` serves, with the `TCP_NOTSENT_LOWAT` tap of VEZHA-241 and the peer address of VEZHA-209), while
+`stub_net::serve_http` serves a bare router with neither, so folding it would change what the characterization suites
+run against; the `Ingress::start` port race (bind, release, rebind) fails loudly
+and is not fixed (it needs a signature change in production or a `cfg(test)` copy of the server builder); the fake
+agent has no low-level function that opens a stream with an arbitrary `Hello` and returns the raw inbound stream
+(`an_unknown_server_is_not_admitted` still builds it by hand); the two unpinned observations (a `TerminalOpen`
+audit row is written when the agent is offline and the socket closes at once; the server answers a client `Close`
+by dropping the connection with no close frame) stay with VEZHA-142 / VEZHA-147. A body that ends by FIN in the
+middle of a chunk or before its declared length is still read as an end (EOF), not as an error.
 
 ### The fake agent (`src/fake_agent.rs`, VEZHA-48 and VEZHA-49)
 
@@ -6175,6 +6354,78 @@ cluster, so an incident made through the API with the id of a group of ANOTHER c
 never be found clear and stays open until closed by hand (it can only keep ITS OWN incident open: the verdicts of this
 server never hold a foreign rule, so it cannot close anything wrongly). Scoping the read is a one-clause change.
 
+### Retry-After of the per-address and per-user verification-mail caps (VEZHA-234)
+
+The 429 `0x00060019` (per address: 3 an hour, 10 a day) and the 429 `0x0006001C` (per user: 30 a day) of
+`send-otp` carry a `Retry-After` header: the seconds until the OLDEST send the tripped window counts leaves
+it, rounded up, at least 1; when both windows are full, the larger wait (`send_log_retry_after_secs`). The
+number comes from the same statement as the decision: `reserve_in_send_log` reads, in a CTE of the upsert (the
+log as it stood when the statement began), the count and the oldest send of each window, so there is no second
+query; the upsert's own `WHERE` still decides. The body and the codes are unchanged, no other answer gets the
+header, and `ApiError` carries the wait as an optional field (`with_retry_after`; its `Debug` text is unchanged
+without one). The frontend already shows a retry time for these codes when the header is present
+(`channel-list.component.ts`: "Try again after ..."); VEZHA-234 added specs for the two codes. Tests: the plain
+`a_send_cap_refusal_carries_the_wait_it_was_given` and
+`the_wait_of_a_refused_send_is_the_rounded_up_seconds_to_the_oldest_send_leaving_its_window`; database tier:
+`a_refused_address_send_reports_the_exact_wait_of_the_window_that_tripped` and
+`a_refused_user_send_reports_the_exact_wait_of_the_window_that_tripped` (the statement takes `now`, so the
+waits are exact), and, through the route with a seeded log (the route reads the system clock, so the answer is
+checked against the seeded wait less the whole seconds elapsed between two clock readings around the request,
+see the QA notes below),
+`the_address_cap_answers_with_retry_after_for_the_hour_the_day_and_both`,
+`the_user_cap_answers_with_retry_after_for_the_day_and_for_both_windows` and
+`the_other_answers_of_the_verification_routes_carry_no_retry_after`. The 429 of `send-otp` in `swagger.json` says so, so the pin of `snapshots/health_auth/swagger_spec.snap` moved
+deliberately (`VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec`) from 98086 bytes, `50019738...3d4d`, to 98271
+bytes, `8b627daf...cc58`; no other snapshot records these answers. A wait can be off only where a concurrent send
+won between the statement's snapshot and its upsert (then the shorter of the windows' oldest sends is
+reported, never more than the truth).
+
+Not done here (the owner decides, ticket VEZHA-234): options 1, 2 and 4 of the ticket stay open. Option 1
+(auto-verify, or exempt from the caps, the Email channel equal to the account's own login e-mail when the identity
+provider asserts `email_verified`) and the handling of `email_verified` generally, and option 4 (a per-(user,
+address) sub-cap) are policy decisions. Option 2 (an audited platform-admin reset of an address's row in
+`email_verification_sends`) depends on the audit helper of VEZHA-82 and is not built; until it is, an address whose
+allowance a third party used up is open to its owner again only when the window ends, which the header now says.
+
+QA of VEZHA-234 (independent check of the above; findings, tests added, notes for the owner):
+
+- The number was re-derived from the limiter's definitions: a send counts while `t > now - window` (strict), so it
+  leaves the window at `t + window`; the wait is that instant minus `now`, rounded up to whole seconds, at least
+  1. `now` is the app clock that also stamped the rows (`verification_mail.now()`, the clock of the decision and
+  of the rows alike; the database clock is not read), so the rows and the wait share a clock. A row exactly a window
+  old is not counted, and a send is admitted at `now + wait` and refused a millisecond earlier
+  (`a_send_is_admitted_exactly_when_the_reported_wait_has_passed`, added by QA, covers the hour, the day, both and
+  the user log). The per-user cap has the same value (30) for both windows, so when both are full the day's wait is
+  the larger; with several replicas whose clocks differ, a wait is computed by the replica that answers from rows
+  another replica stamped (the cap itself has the same property; the header can then be off by the skew).
+- One statement, one snapshot: the counts and oldest sends are read from the log as it stood at the start of the
+  statement, the upsert's `WHERE` decides on the latest committed row. A concurrent send can therefore make the
+  reported wait too SHORT (the fallback reports the shorter of the windows' oldest sends, the client asks again and
+  is told the rest), never too long, and it cannot admit an extra send. The test
+  `forty_connections_refused_at_the_cap_report_the_true_wait_and_admit_exactly_one` (added by QA) sends from 40
+  connections at once to an address with one place left (hour window, then day window): exactly one is admitted
+  and all 39 refusals report the oldest send's wait; the VEZHA-201 race tests pass unchanged.
+- The route-level tests no longer use a fixed 2 s tolerance (it fails when a loaded host stalls between seeding
+  the log and the request): the log is seeded at a whole second, the clock is read before and after the request,
+  and the header must be `expected - floor(elapsed)` for an elapsed time between the two readings
+  (`assert_wait`).
+- Headers: `ApiError::into_response` inserts (never appends) the header, so a response never carries two; the
+  wait set by `with_retry_after` takes precedence, the VEZHA-235 guard codes and the transient 503s keep their
+  values, and no other 429 producer of the app attaches a wait. The header is read by the browser because the
+  frontend is served from the same origin as the API (nginx proxies `/api/`, the dev server proxies it, and the
+  application has no CORS layer): if the API were ever served cross-origin, `Retry-After` would have to be listed
+  in `Access-Control-Expose-Headers` for this and for the VEZHA-235 guard codes alike. The frontend shows the end of
+  the wait as a date and time ("Try again after <date time>"), not as a duration.
+- Merge with VEZHA-194, which also edits `swagger.json` and re-records the swagger pin: the `swagger.json` hunks
+  do not overlap (VEZHA-234 changes the `send-otp` 429 description, around line 1154; VEZHA-194 the licence
+  assignment paths, around lines 887 to 909) and merge cleanly, but the pin line of
+  `snapshots/health_auth/swagger_spec.snap` (line 7, `<body not recorded: ...>`) is changed by both and WILL
+  conflict, and each pin is wrong for the merged document. Whichever lands second re-records the pin on top
+  (`VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec`); with both changes the served document is 100751 bytes,
+  `77007a05...b383` (computed by QA from a merge of the two `swagger.json` files). The `TESTING.md` hunks of the two
+  tickets are in different places and merge cleanly; the historical table of pins in this file (the row that lists
+  98086 bytes) is a record of an earlier change and is not updated by either.
+
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
 VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts
@@ -6603,6 +6854,53 @@ fixture, `catch_unwind`, the state of licences, assignments, ingest mode and aud
 storable day still issued). The response shape is unchanged and the swagger text of that route lists only
 its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
 VEZHA-94 family).
+
+### Log filter and the Audit button: payloads out of the log, the button for those who may read (VEZHA-207)
+
+`RUST_LOG=debug` made `tokio_postgres` log every statement with its bound parameters (an `INSERT` of an
+audit row, a session or a password hash) and `RUST_LOG=trace` made `tungstenite` log every WebSocket
+message and frame (the terminal bytes of a browser session travel in them). `src/log_filter.rs` now
+builds the filter of `init_tracing`: `RUST_LOG` as before (unset or invalid: `info`), with
+`tokio_postgres=info` and `tungstenite=info` ALWAYS added. **Precedence: ours wins.** A directive of
+`RUST_LOG` for either target or for a module below it (`tokio_postgres::query=debug`, which `EnvFilter`
+would rank above ours) is dropped from the user's text first, so reading a payload takes a code change,
+not an environment variable. The other crates that log at `debug` and `trace` were read and carry no
+payload (`tokio_tungstenite`, `h2`, `hyper`, `tonic`, `async_nats` core, `postgres_protocol`); a new
+dependency that does goes into `PAYLOAD_LOG_TARGETS`. The cases are in `src/log_filter_tests.rs` (plain
+tier): the subscriber `init_tracing` builds is run over events of the two libraries' targets and
+the log is read for the secret (`RUST_LOG=debug`, `trace`, unset, a user directive for the same target,
+a more specific one, an invalid value), plus the directive list and the parser. No route, swagger or
+snapshot changed.
+
+In the frontend the Audit buttons of the cluster page and of the dashboard cards are shown only to a caller
+the backend lets read the audit (`get_audit_by_cluster`: Owner and Admin, a platform admin, a legacy grant
+holder; `AUDIT_READ_ROLES` in `core/utils/server-roles.ts`, `my-role` as for the OTP buttons of VEZHA-227),
+and the audit list shows the server's own 403 text ("Admin or Owner role required to read the audit log")
+instead of an empty status text.
+
+QA of the filter (VEZHA-207), run with the real libraries (a real `tungstenite` WebSocket round trip and a real
+`tokio_postgres` `SELECT $1` against a disposable Postgres, under about 55 `RUST_LOG` values, the old and the
+new filter side by side) found two ways around the pin, both closed in `log_filter.rs` with a test each in
+`log_filter_tests.rs`: (1) `RUST_LOG=tokio_postgres:=trace` (and `tungstenite:=trace`): `EnvFilter` matches a
+directive's target as a PREFIX of the event's target and ranks the longer one first, and `tokio_postgres:` is a
+prefix of every event of the crate and longer than the pin, so it won; the strip now removes the name plus a
+colon too. (2) A directive with a span filter, `RUST_LOG=[handler]=trace` or `my_crate[handler]=trace`: its
+target is matched against the SPAN, and every event inside an entered matching span is then enabled at its
+level whatever the event's target is, so the libraries logged their payloads again when called under an
+application span (the backend opens no such span in production code today, a request layer or `#[instrument]`
+would); every directive with a `[...]` part is now dropped. Left as they are, for the owner: `RUST_LOG=off` or
+`warn` still lets the `info` and above events of the two pinned targets through (the pin is a floor as well as
+a ceiling; those libraries log no payload at `info`); `NATS_URL` is logged at `info` and `warn` as it is
+(`connected to NATS`, `NATS connect failed`), so a password put in the URL when the NATS authentication below
+is done would reach the log: log the host and port only then; the host agent (`agent/`) builds its own filter
+from `RUST_LOG` and links neither `tokio_postgres` nor `tungstenite`, and the `mock-agent` dev tool logs
+`?welcome` at `info`; in the dashboard the new `my-role` request goes once per cluster card beside the
+`stats` request that was already there (no cache, no limit on concurrent requests; fine for tens of
+clusters, to be bounded if a user ever has hundreds).
+
+Still open, not part of this change: NATS has no authentication and no TLS in `stack/stack.yml`, so the
+terminal bytes (`vezha.tunnel.<server>.to-agent.<session>.terminal-data`) cross it in plaintext (an owner
+decision), and the claim about an S3 audit export in the README and DEPLOY is not corrected yet.
 
 ### Prometheus exposition escaping (VEZHA-72)
 

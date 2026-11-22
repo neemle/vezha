@@ -40,8 +40,9 @@ describe('DashboardComponent', () => {
   ];
 
   beforeEach(async () => {
-    clusterServiceSpy = { getAll: vi.fn() };
+    clusterServiceSpy = { getAll: vi.fn(), getMyRole: vi.fn() };
     clusterServiceSpy.getAll.mockReturnValue(of(mockClusters));
+    clusterServiceSpy.getMyRole.mockReturnValue(of({ role: 'Owner', isPlatformAdmin: false }));
     incidentServiceSpy = {
       getClusterStats: vi.fn().mockReturnValue(of({
         totalServers: 0,
@@ -150,5 +151,67 @@ describe('DashboardComponent', () => {
 
     expect(event.stopPropagation).toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'audit']);
+  });
+
+  // VEZHA-207: the Audit button of a cluster card is offered only to a caller the backend lets
+  // read that cluster's audit (`get_audit_by_cluster`: Owner, Admin, platform admin, legacy
+  // grant holder; 403 0x00070005 for a Viewer or Manager). The role is per cluster.
+  describe('Audit button gating (VEZHA-207)', () => {
+    type Answer = { role: string | null; isPlatformAdmin: boolean } | HttpErrorResponse;
+
+    /** One my-role answer per cluster id; renders the dashboard. */
+    function render(answers: Record<string, Answer>): void {
+      clusterServiceSpy.getMyRole.mockImplementation((id: string) => {
+        const answer = answers[id];
+        return answer instanceof HttpErrorResponse ? throwError(() => answer) : of(answer);
+      });
+      component.ngOnInit();
+      fixture.detectChanges();
+    }
+
+    const buttons = (): HTMLElement[] =>
+      Array.from(fixture.nativeElement.querySelectorAll('[data-testid="dashboard-audit-button"]'));
+
+    const role = (r: string | null, isPlatformAdmin = false): Answer => ({ role: r, isPlatformAdmin });
+
+    it('shows the button to an Owner and an Admin, one per cluster', () => {
+      render({ 'cluster-1': role('Owner'), 'cluster-2': role('Admin') });
+      expect(clusterServiceSpy.getMyRole).toHaveBeenCalledWith('cluster-1');
+      expect(clusterServiceSpy.getMyRole).toHaveBeenCalledWith('cluster-2');
+      expect(buttons()).toHaveLength(2);
+    });
+
+    it('hides the button from a Manager and from a Viewer', () => {
+      render({ 'cluster-1': role('Manager'), 'cluster-2': role('Viewer') });
+      expect(component.canReadAudit('cluster-1')).toBe(false);
+      expect(component.canReadAudit('cluster-2')).toBe(false);
+      expect(buttons()).toHaveLength(0);
+    });
+
+    it('decides per cluster: Admin in one, Viewer in the other', () => {
+      render({ 'cluster-1': role('Viewer'), 'cluster-2': role('Admin') });
+      expect(component.canReadAudit('cluster-1')).toBe(false);
+      expect(component.canReadAudit('cluster-2')).toBe(true);
+      expect(buttons()).toHaveLength(1);
+    });
+
+    it('shows the button to a platform admin who is not a member', () => {
+      render({ 'cluster-1': role(null, true), 'cluster-2': role(null, true) });
+      expect(buttons()).toHaveLength(2);
+    });
+
+    it('shows the button to a legacy grant holder (my-role 403) and hides it on other failures', () => {
+      render({
+        'cluster-1': new HttpErrorResponse({ status: 403 }),
+        'cluster-2': new HttpErrorResponse({ status: 500 }),
+      });
+      expect(component.canReadAudit('cluster-1')).toBe(true);
+      expect(component.canReadAudit('cluster-2')).toBe(false);
+      expect(buttons()).toHaveLength(1);
+    });
+
+    it('hides the button of a cluster whose role is not known', () => {
+      expect(component.canReadAudit('cluster-unknown')).toBe(false);
+    });
   });
 });

@@ -56,12 +56,14 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
       update: vi.fn(),
       getMembers: vi.fn(),
       getInvitations: vi.fn(),
+      getMyRole: vi.fn(),
     };
     messageSpy = { success: vi.fn(), error: vi.fn() };
     modalSpy = { confirm: vi.fn() };
     clusterServiceSpy.getById.mockReturnValue(of(mockCluster));
     clusterServiceSpy.getMembers.mockReturnValue(of([]));
     clusterServiceSpy.getInvitations.mockReturnValue(of([]));
+    clusterServiceSpy.getMyRole.mockReturnValue(of({ role: 'Owner', isPlatformAdmin: false }));
 
     await TestBed.configureTestingModule({
       imports: [ClusterDetailComponent, TranslateModule.forRoot()],
@@ -255,6 +257,65 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
       expect(modalSpy.confirm.mock.calls[0][0].nzContent).toBe(
         'Are you sure you want to delete "Production"? This action cannot be undone.',
       );
+    });
+  });
+
+  // VEZHA-207: the Audit button is offered only to a caller the backend lets read the audit
+  // (`get_audit_by_cluster`: Owner, Admin, platform admin, legacy grant holder; 403 0x00070005
+  // for a Viewer or Manager). The server stays the authority; this only keeps the UI from
+  // offering a click into a refusal.
+  describe('Audit button gating (VEZHA-207)', () => {
+    const auditButton = (): HTMLElement | null =>
+      fixture.nativeElement.querySelector('[data-testid="cluster-audit-button"]');
+
+    function render(
+      role: { role: string | null; isPlatformAdmin: boolean } | Error | HttpErrorResponse,
+    ): void {
+      clusterServiceSpy.getMyRole.mockReturnValue(
+        role instanceof Error || role instanceof HttpErrorResponse
+          ? throwError(() => role)
+          : of(role),
+      );
+      component.ngOnInit();
+      fixture.detectChanges();
+    }
+
+    it('shows the button to an Owner', () => {
+      render({ role: 'Owner', isPlatformAdmin: false });
+      expect(clusterServiceSpy.getMyRole).toHaveBeenCalledWith('cluster-1');
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('shows the button to an Admin', () => {
+      render({ role: 'Admin', isPlatformAdmin: false });
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('hides the button from a Manager', () => {
+      render({ role: 'Manager', isPlatformAdmin: false });
+      expect(component.canReadAudit()).toBe(false);
+      expect(auditButton()).toBeNull();
+    });
+
+    it('hides the button from a Viewer', () => {
+      render({ role: 'Viewer', isPlatformAdmin: false });
+      expect(component.canReadAudit()).toBe(false);
+      expect(auditButton()).toBeNull();
+    });
+
+    it('shows the button to a platform admin who is not a member', () => {
+      render({ role: null, isPlatformAdmin: true });
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('shows the button to a legacy grant holder (my-role 403 after the cluster loaded)', () => {
+      render(new HttpErrorResponse({ status: 403 }));
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('hides the button while the role is unknown or cannot be read (fail closed)', () => {
+      render(new HttpErrorResponse({ status: 500 }));
+      expect(auditButton()).toBeNull();
     });
   });
 });

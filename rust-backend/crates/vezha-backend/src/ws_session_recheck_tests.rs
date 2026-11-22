@@ -488,6 +488,7 @@ fn only_a_refusal_of_the_gate_ends_the_session() {
                 status,
                 code,
                 message: String::new(),
+                retry_after: None,
             }),
         )
     };

@@ -3,7 +3,7 @@ Same layout as the join matrix. A reconnect changes no server row and no licence
 
 valid OTP made by the web API route
   -> OK bootstrap=<server>:<32 hex>
-  db: reconnect otp rows 1 -> 0
+  db: reconnect otp rows 1 -> 0 | unified otps rows 1 -> 0 | audit rows 1 -> 2
 
 the same OTP again (it was consumed)
   -> NotFound [0x000C0003] Invalid or expired OTP
@@ -11,11 +11,11 @@ the same OTP again (it was consumed)
 
 valid OTP (seeded)
   -> OK bootstrap=<server>:<32 hex>
-  db: reconnect otp rows 1 -> 0
+  db: reconnect otp rows 1 -> 0 | unified otps rows 1 -> 0 | audit rows 2 -> 3
 
 valid OTP, server id in upper case
   -> OK bootstrap=<server>:<32 hex>
-  db: reconnect otp rows 1 -> 0
+  db: reconnect otp rows 1 -> 0 | unified otps rows 1 -> 0 | audit rows 3 -> 4
 
 wrong OTP
   -> NotFound [0x000C0003] Invalid or expired OTP
@@ -59,4 +59,4 @@ valid OTP, server of a paused platform owner
 
 valid OTP, platform-paused server
   -> OK bootstrap=<server>:<32 hex>
-  db: reconnect otp rows 2 -> 1
+  db: reconnect otp rows 2 -> 1 | unified otps rows 3 -> 2 | audit rows 4 -> 5
