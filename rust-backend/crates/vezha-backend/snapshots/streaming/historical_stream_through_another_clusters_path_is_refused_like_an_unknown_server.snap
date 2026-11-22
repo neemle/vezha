@@ -4,12 +4,10 @@ GET /api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stre
 > database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 > transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
 
-200 OK
-cache-control: no-cache
-content-type: text/event-stream
+404 Not Found
+content-type: application/json
 
-<empty body>
-
-server-sent events the client read (at most 1):
-  1.
-       data (JSON): {"chunk":0,"done":false,"metrics":[{"avg":15.0,"bucket":"<ts>","max":22.0,"metricKey":"cpu.total","min":9.0},{"avg":30.0,"bucket":"<ts>","max":33.0,"metricKey":"cpu.total","min":28.0},{"avg":50.0,"bucket":"<ts>","max":52.0,"metricKey":"cpu.total","min":47.0}],"totalChunks":4}
+{
+  "code": "0x00FF0003",
+  "error": "server not found"
+}
