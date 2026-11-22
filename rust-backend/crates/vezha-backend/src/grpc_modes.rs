@@ -3723,7 +3723,7 @@ impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for ScrubDe
 where
     S: tonic::codegen::Service<
             tonic::codegen::http::Request<B>,
-            Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
         >,
     S::Future: Send + 'static,
     S::Error: 'static,

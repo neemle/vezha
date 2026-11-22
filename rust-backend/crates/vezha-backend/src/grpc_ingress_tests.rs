@@ -4790,6 +4790,9 @@ async fn reset_server_row(world: &World, server: Uuid) {
 
 /// What a hello got: the `Welcome`, or the status that ended the call, or
 /// nothing (the server closed the stream without a message).
+// Same reason as `Inbound` in fake_agent.rs: the generated `Welcome` is large and tonic 0.14's
+// `Status` is small; the enum is test-only.
+#[allow(clippy::large_enum_variant)]
 enum HelloOutcome {
     Welcome(grpc::Welcome),
     Status(tonic::Status),

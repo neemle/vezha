@@ -503,7 +503,7 @@ impl EnrollmentClient {
             client.unary(
                 request,
                 axum::http::uri::PathAndQuery::from_static(path),
-                tonic::codec::ProstCodec::<Req, Resp>::default(),
+                tonic_prost::ProstCodec::<Req, Resp>::default(),
             ),
             || {
                 format!(
@@ -699,6 +699,9 @@ impl tonic::codec::Codec for RawBytesCodec {
 }
 
 /// What a stream gave the test when it looked.
+// tonic 0.14 made `tonic::Status` small while the generated `ServerToAgent` stays large, so clippy
+// now sees the size difference; boxing would only add noise to test-only code.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum Inbound {
     Message(grpc::ServerToAgent),
@@ -1011,7 +1014,7 @@ impl FakeAgent {
             grpc_client.streaming(
                 tonic::Request::new(ReceiverStream::new(outbound)),
                 axum::http::uri::PathAndQuery::from_static("/vezha.v1.AgentControl/AgentStream"),
-                tonic::codec::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
+                tonic_prost::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
             ),
         )
         .await
@@ -1536,7 +1539,7 @@ mod tests {
             .streaming(
                 tonic::Request::new(ReceiverStream::new(rx)),
                 axum::http::uri::PathAndQuery::from_static("/vezha.v1.AgentControl/AgentStream"),
-                tonic::codec::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
+                tonic_prost::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
             )
             .await
             .unwrap();

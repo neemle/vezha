@@ -7196,6 +7196,121 @@ Country database, so for a shipped database the subdivision and city rules of a 
 (continent and country rules do). Which one is meant (ship GeoLite2-City, or decode `geoip2::Country` and
 drop the subdivision and city levels) is the owner's choice and is open; nothing here depends on it.
 
+### Backend on tonic 0.14 / prost 0.14 (VEZHA-192)
+
+**What changed.** The backend workspace moved from tonic 0.12.3 / prost 0.13.5 to tonic 0.14.9 / prost 0.14.6 (the
+agent crate is on its own tonic 0.14 and was not touched; `agent/`, `stack/`, `proto/`, `ci/` and `ci/baselines/` are
+unchanged). The prepared candidate (branch `vezha52-p2-candidate-backend-tonic014`, commit 4f88e917, built on an old
+base) was RE-APPLIED on the tip, not merged: the crate manifests, the two `build.rs` (`tonic-build` ->
+`tonic-prost-build`), `tonic_prost::ProstCodec` in the test-only fake agent, and the two test-only
+`allow(clippy::large_enum_variant)` are the candidate's. Two more edits were needed because the tip has code the
+candidate never saw: `tonic::body::BoxBody` is private in 0.14, the `ScrubDecodeStatus` layer of the Enrollment service
+(VEZHA-176 QA) now names `tonic::body::Body`; and `Status::into_http` needs its body type spelled in two tests
+(`into_http::<()>()`). The tip already had async-nats 0.53, which the candidate also bumped.
+
+**The text of `tonic::Status` (the reason the bump was held).** There was nothing left to map: VEZHA-176 had already
+replaced the answer to an unreadable first message by one fixed text (`[0x000C0007] failed to read first message`,
+the cause in the server log as its gRPC code only), VEZHA-182 did the same for the database and VEZHA-253 made it
+structural (`clippy.toml` denies every text-taking `tonic::Status` constructor; `fixed(code, &'static str)` is the only
+one left). Checked for 0.14.9: its `Status` has exactly the constructors `clippy.toml` already denies
+(`new`, `ok`, the 17 code constructors, `from_error`, `try_from_error`, `with_details`, `with_metadata`,
+`with_details_and_metadata`), no new one. What this ticket added: `upstream_text_guard_tests.rs` (plain tier), a source
+guard over the production code of `grpc_modes.rs`, `grpc_modes/agent_frames.rs`, `fixed_status.rs` and
+`hello_text.rs`: no `from_error`, `try_from_error`, `with_details`, `with_metadata`; the refusal text of a Welcome
+(`rejected_welcome`, `rejected_welcome_with`) is a literal or a constant; and `read_first_message` does nothing with
+the failed status but log `cause.code()` (no `format!`, no `.message()`, no `{:?}`, no details or metadata) and answers
+with the one fixed text. Planted failures: `planted_the_old_debug_text_in_the_first_message_read_is_found` (the old
+`Status::internal(format!("...: {cause:?}"))` restored in the source text is refused) and
+`planted_a_status_made_from_an_error_and_a_run_time_refusal_text_are_found`; the same plant was also made in the real
+file and run (see the report of the ticket). The matrix side is the existing
+`an_undecodable_first_message_gets_one_fixed_text_and_nothing_of_the_decoder` (VEZHA-176) whose list of forbidden
+words now also holds `code:` and `Internal error` (tonic 0.14 spells the `Display` of a status
+`code: 'Internal error', message: "..."`, 0.12 spelled it `status: Internal, message: ...`).
+
+One behaviour that DID change and is not client-visible: tonic 0.14 puts the in-process `source` of a status into its
+`Display` and `Debug` (`..., source: LostConnection`). `grpc_modes::enrolment_retry_tests::nothing_of_the_class_is_in_the_display_or_the_wire_form_of_a_closed_connection_status`
+compared the `Display` of two statuses; it now compares the message and keeps the wire-form checks (the response
+headers and the status a client rebuilds from them have no source). Why it still matters: any code that formatted a
+status into an answer would now also print the source's name.
+
+**The 3 rows of `grpc/handshake_first_message_matrix` (per-row review).** The candidate changed the text of these rows
+because it still returned tonic's text. On the tip they are the fixed text, so on 0.14 nothing is re-recorded: the
+snapshot file is byte-identical (`git diff --stat` on `rust-backend/crates/vezha-backend/snapshots` is empty after the
+DB run). Row by row, each reviewed against the 0.14 behaviour:
+
+1. *first message is not protobuf* (`ff ff ff ff 0f`): the decoder fails (0.14: an invalid wire type); the answer is
+   `STATUS Internal [0x000C0007] failed to read first message`: fixed text, code Internal as before, no decoder words.
+2. *first message is a truncated hello*: an unexpected end of the message; the same status and the same text.
+3. *first message over the 4 MiB decode limit (a 5 MiB hello)*: tonic's length check (`OutOfRange`, "decoded message
+   length too large", unchanged in 0.14); the handler maps every read failure to the same one status, so the row is the
+   same text and code (Internal) as the other two, as recorded before.
+
+No other snapshot changed (`git status` on the snapshot directory is clean after the DB runs listed below).
+
+**Wire compatibility with the deployed agents.** The agent crate cannot be built inside the backend workspace, so the
+bytes are pinned instead. `crates/vezha-backend/wire_fixtures/*.frame.hex` (15 files, a gRPC frame each: one byte of
+compression flag, four bytes of big-endian length, the protobuf message) were RECORDED ON THE TIP BEFORE THE BUMP
+(tonic 0.12.3 / prost 0.13.5, commit 783aaf97) and are committed:
+
+* requests of the agent: `agent_hello`, `agent_telemetry`, `agent_heartbeat`, `agent_command_result`,
+  `enrol_join_with_otp_request`, `enrol_reconnect_with_otp_request`, `enrol_mint_cert_request`;
+* responses of the backend: `server_welcome_admitted` (every field of the Welcome and a metric config),
+  `server_welcome_rejected`, `server_command`, `server_session_evicted`, `enrol_join_with_otp_response`,
+  `enrol_reconnect_with_otp_response`, `enrol_mint_cert_response`;
+* `server_welcome_to_unknown_server_wire`: the DATA bytes the REAL ingress wrote to a raw HTTP/2 socket for the
+  recorded hello (the uniform refusal Welcome, which holds no date and no random value).
+
+Tests (all unchanged between the 0.12 run that recorded and the 0.14 run that compares):
+`wire_compat_tests::the_encoded_frames_are_the_recorded_bytes` (plain: every message encodes, with the 5-byte prefix,
+to the recorded frame, and the recorded frame reads back as the typed message),
+`wire_compat_tests::requests_encoded_by_the_old_build_are_read_by_the_server` (plain: the recorded requests, sent as
+raw message bytes to the real ingress and Enrollment servers, are READ: the hello reaches the database layer, the
+others get the not-a-hello status, the Enrollment requests are not turned away by the decode scrub), and, in the DB
+tier, `grpc_ingress_tests::a_recorded_hello_frame_gets_the_recorded_welcome_frame_from_the_real_server` (the recorded
+hello frame written byte for byte to the socket by `raw_h2`, no tonic client; the response frame must equal the
+recorded one). Re-recording (never needed after the bump; only when a message changes on purpose):
+`VEZHA_WIRE_FIXTURES_RECORD=1 cargo test -p vezha-backend wire_compat` and the same with `recorded_hello_frame --
+--ignored`. Not proved here: a real agent binary on the old tonic against a 0.14 server (the earlier smoke test of
+VEZHA-52 phase 2 did this against the candidate build).
+
+**Cargo.lock.** `cargo fetch` after the manifest edit resolved 14 packages and changed nothing else (no blanket
+`cargo update`): `tonic` 0.12.3 -> 0.14.9, `tonic-build` 0.12.3 -> 0.14.9 (now only behind `tonic-prost-build`), `prost`, `prost-build`, `prost-derive`, `prost-types` 0.13.5 -> 0.14.6, `petgraph` 0.7.1 ->
+0.8.3, `hashbrown` 0.12.3 -> 0.15.5 (via petgraph); added `tonic-prost` 0.14.9, `tonic-prost-build` 0.14.9,
+`prettyplease` 0.3.0, `pulldown-cmark` 0.13.6, `pulldown-cmark-to-cmark` 22.0.3, `foldhash` 0.1.5; removed `axum` 0.7.9,
+`axum-core` 0.4.5, `matchit` 0.7.1, `tower` 0.4.13, `async-stream` and `async-stream-impl` 0.3.6, `indexmap` 1.9.3 (all
+of them dependencies of tonic 0.12 only). `uuid` stays at 1.23.1 (the hold-back of VEZHA-189 is untouched).
+
+**Audit delta** (`scripts/ci/audit-gate.sh`, advisory database of the day of the run; `ci/baselines` not touched):
+backend BEFORE the bump (tip a4144b91): 1 entry, RUSTSEC-2026-0592 `url` (stack overflow in `Url::origin()` on nested
+`blob:` URLs, published after the baselines were taken, so the gate was already red on the tip: baseline 0). backend
+AFTER the bump: the same 1 entry, nothing new and nothing removed (no advisory was open on tonic 0.12 and none is
+on 0.14; the crates that left the tree, axum 0.7, tower 0.4, indexmap 1, matchit 0.7, async-stream, had none either).
+The banned-crates check (chrono) passes. The agent lockfile is untouched; its gate shows 14 entries against a baseline of 4
+(nine `heapless` unsound entries RUSTSEC-2026-0574..0582 and the same `url` one, all published after the baseline), which is
+the state of the tip and not a result of this change. Owner: `url` needs a lockfile update to a fixed release in both lockfiles; it is not part of
+this ticket (a blanket `cargo update` would also release the `uuid` hold-back).
+
+**Owner notes (not done here).** enigo 0.6 (agent, branch `vezha52-p2-candidate-enigo06`) needs a test matrix on real
+Windows, macOS, X11 and Wayland hosts. reqwest 0.13 needs a decision on the TLS provider (aws-lc-rs is a C build;
+ring) and on the trust store (the operating system's against the bundled webpki roots: a runtime image without a CA
+bundle would stop trusting the IdP, Telegram and the agent upgrade server). The `ci/README.md` entry "Held-back
+dependency update: backend tonic 0.12 / prost 0.13" and the comment next to `tonic` in `rust-backend/Cargo.toml`
+describe the state before this ticket; the Cargo.toml comment is rewritten here, the README entry is in `ci/` and is
+left for the owner (this ticket does not edit `ci/`).
+
+**Results** (Docker image `vezha165-live:1`, rust 1.100.0, disposable pg.lite with `max_connections=100`):
+plain tier `cargo test --workspace --locked` 1369 passed, 0 failed (floor 1288; this ticket adds 6 plain tests: 2 in
+`wire_compat_tests`, 4 in `upstream_text_guard_tests`); DB tier, the whole of `grpc_ingress_tests::`,
+`grpc_modes::`, `fake_agent::` and `http_characterization_streaming_tests::` (`--ignored --test-threads 8`): 435 passed,
+0 failed, among them `handshake_first_message_matrix` with NO snapshot change and the new wire test; the swagger
+snapshot (`http_characterization_tests::`, 100751 bytes, sha256 77007a05...) passes unchanged, no route changed;
+`fmt --check` clean; clippy gate: 154 in 24 groups on the bumped tree, the same as on the tip plus this ticket's
+tests before the bump (154 in 24; the orchestrator's number for the tip, 155 in 24, is within the bound). The whole DB tier (22 min) was not run.
+Planted failure in the real source (the old `Status::internal(format!("...: {cause:?}"))` put back into
+`read_first_message`): `the_first_message_read_answers_with_one_fixed_text_and_logs_only_the_code` fails with
+"read_first_message uses `format!`" and `hello_refusal_tests::an_undecodable_first_message_gets_one_fixed_text_and_nothing_of_the_decoder`
+fails on the wire; clippy (`disallowed_methods`) would refuse the constructor as well.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
