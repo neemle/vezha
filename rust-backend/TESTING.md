@@ -4524,6 +4524,59 @@ Two limits of this design are known and accepted (VEZHA-251 TL):
   connection, with the longest legitimate statement measured first).
   The tests are the last four of `pool_cooldown_tests.rs`, over `FaultyPostgres::never_answering_a_query`.
 
+### MintCert: the bootstrap token is spent by a mint, not by an outage (VEZHA-252)
+
+`MintCert` took the token out of the process's store before its database work, so after an outage
+the agent's retry with the same token answered `[0x000C0004] Invalid bootstrap token` instead of
+succeeding and the agent had to be enrolled again (found by the VEZHA-182 QA). The token is now
+TAKEN first (`consume_bootstrap_token`, one write lock: of any number of parallel calls with one
+token exactly one gets it, so exactly one reaches the database) and is put back
+(`restore_bootstrap_token`, compare-and-restore: a vacant slot only, the session unchanged so the
+30 minutes are not extended, nothing when it has expired meanwhile) when, and only when, the
+database work it guards fails: the database being down or timing out (`[0x000C0001]`), the owner
+or server lookup failing (`[0x000C000D]`), the CA seeding failing (`[0x000C0010]`) or the identity
+secret not being stored (`[0x000C0012]`). It stays spent after a mint that succeeded, after the
+answers that say the token cannot be used (the owner is out, `[0x000C0004]`; the server is gone,
+`[0x000C000B]`) and after a signing failure (`[0x000C0011]`: nothing is stored, a retry cannot
+differ). An unknown or expired token never was in the store when the failure path could run, so
+nothing restores it. The texts and codes of every answer are unchanged and there is no new code.
+
+Decisions for the owner:
+
+* Take-then-restore, not peek-then-remove. With a peek, two parallel calls with one token would
+  both pass the check, both rotate `servers.identity_secret`, and the loser's secret would replace
+  the winner's (what MintCert stores and when is VEZHA-181's and was not touched). With a take,
+  the second call is refused while the first is at the database (`[0x000C0004]`, as for any
+  token); if the first fails, the token is back for the retry.
+* A call that is DROPPED before it answers (its caller cancelled or the connection went) gives the
+  token back too, but only while no identity secret could have been stored (QA): a small drop guard
+  (`TakenToken`) puts the token back, with the same compare-and-restore, when the call is dropped
+  during the owner/server lookups, the CA seeding or the signing, and is cleared right before the
+  statement that stores the secret. A call dropped at or after that statement leaves the token
+  spent: whether the secret was stored is not known then (a statement the caller no longer waits
+  for may still commit), and the agent enrols again as before. The put-back runs on a task, so a
+  retry that arrives within microseconds of the drop can still answer `[0x000C0004]`. A signing
+  failure leaves the token spent on purpose: the signing is local and deterministic, and the CA is
+  cached for the life of the process, so a retry could not differ.
+* The store is still the process's memory (VEZHA-168, not touched). With several replicas
+  nothing changes: a token is valid only on the replica that issued it, a mint that reaches
+  another replica is refused (`[0x000C0004]`) without touching the issuing replica's copy, and an
+  outage on the issuing replica now leaves its copy usable instead of burning it. A restart still
+  forgets every token.
+
+The tests are `grpc_modes/mint_token_tests.rs`: plain (a dead endpoint, an endpoint that fails
+every statement, one that holds every statement) for the survival of the token, the refusal of a
+parallel call while one holds the token, never restoring an unknown or expired token, and the
+compare-and-restore store half plus a source pin; and the database tests (`#[ignore]`, through
+`FaultyPostgres::forwarding` and column renames as planted faults) for the reported case end to
+end, sixteen parallel calls with one token (one winner, the stored secret is the winner's), a
+failing persist / owner lookup giving the token back, and a refused token staying spent. QA added
+two plain tests for the drop guard: a call aborted while it waits for the database gives the token
+back with its expiry (twice, then the retry reaches the database), and the guard's own rules (back
+on drop only while no secret could have been stored, never twice, never over a present entry, never
+expired, nothing after a decided spend); the source pin also fixes where the guard is cleared (right
+before the statement that stores the secret).
+
 ### Outbound stubs (VEZHA-47)
 
 Nothing may leave the test process. Each outbound dependency reachable from the
