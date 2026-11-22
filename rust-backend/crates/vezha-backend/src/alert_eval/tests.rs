@@ -1241,6 +1241,23 @@ impl World {
     }
 }
 
+/// The verdicts of a message on which EVERY stored rule was evaluated on its `default` dimension
+/// (an unlabelled metric) and is clear (VEZHA-133): what the tests that exercise only the
+/// notifications of an auto-resolve need. An incident whose rule is gone or whose metadata is
+/// not a rule's is resolved whatever the verdicts say.
+async fn all_rules_clear(w: &World) -> Verdicts {
+    let mut verdicts = Verdicts::default();
+    for row in w
+        .biz
+        .query("SELECT id FROM alert_rules", &[])
+        .await
+        .unwrap()
+    {
+        verdicts.record(row.get("id"), "default", false);
+    }
+    verdicts
+}
+
 fn trigger(rule: &AlertRule, severity: Severity, avg_value: f64) -> RuleTrigger {
     RuleTrigger {
         rule: rule.clone(),
@@ -2050,8 +2067,10 @@ async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while
         )
         .await
         .unwrap();
-    // the group is still triggering (`triggers` holds its rule) ...
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &triggers).await;
+    // the group is still triggering (its rule breaches on this message) ...
+    let mut verdicts = Verdicts::default();
+    verdicts.record(cpu.id, "default", true);
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
     // ... and the incident is closed anyway
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
@@ -2315,9 +2334,12 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
     let short_cooldown = insert(web, "MetricAlert", 40, Some(metadata(quick.id, "load.1m"))).await;
 
     let telemetry = w.telemetry("server_id", 1, &[]);
-    let mut triggers = HashMap::new();
-    triggers.insert(busy.id, trigger(&busy, Severity::Warn, 90.0));
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &triggers).await;
+    // `busy` breaches on this message, the other two rules are evaluated and clear
+    let mut verdicts = Verdicts::default();
+    verdicts.record(busy.id, "default", true);
+    verdicts.record(rule.id, "default", false);
+    verdicts.record(quick.id, "default", false);
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
 
     let ended: Vec<Uuid> = w
         .biz
@@ -2878,12 +2900,12 @@ async fn the_samples_copied_for_an_incident_cover_the_cooldown_but_at_least_sixt
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_still_breaching_incident_is_closed_when_the_window_is_warming_up_after_a_reconnect() {
-    // PINNED: auto-resolve asks only "did THIS message trigger the rule". After
-    // a reconnect (new session) the window needs three samples before it
-    // reports an average, so for two messages nothing triggers although the
-    // metric is still far past the threshold, and an incident older than the
-    // rule's cooldown is closed (and reopened later when the window is warm).
+async fn a_still_breaching_incident_stays_open_while_the_window_is_warming_up_after_a_reconnect() {
+    // RE-RECORDED by VEZHA-133 (VEZHA-47 pinned the opposite: auto-resolve asked only "did THIS
+    // message trigger the rule", so on the first message of a new session, when the window has
+    // no average yet, an incident older than the rule's cooldown was closed and reopened later
+    // when the window was warm). Now an evaluation that is indeterminate resolves nothing; the
+    // whole scenario is in `dev133.rs`.
     let w = world().await;
     let rule = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
@@ -2919,10 +2941,10 @@ async fn a_still_breaching_incident_is_closed_when_the_window_is_warming_up_afte
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
             .await,
-        1,
-        "closed on the first message of the new session"
+        0,
+        "open on the first message of the new session (it was closed before VEZHA-133)"
     );
-    assert_eq!(w.published("vezha.incident.resolved").await.len(), 1);
+    assert!(w.published("vezha.incident.resolved").await.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -3392,3 +3414,5 @@ mod tl110;
 mod worst112;
 // VEZHA-112 QA: edges of the fold, several evaluations, group and auto-resolve
 mod qa112;
+// VEZHA-133: auto-resolve closes an incident only when the condition is positively clear
+mod dev133;
