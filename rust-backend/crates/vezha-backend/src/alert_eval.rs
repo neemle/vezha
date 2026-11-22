@@ -1695,6 +1695,11 @@ async fn resolve_stale_incidents(
         None => return,
     };
 
+    // The metadata text is cast to JSONB only when it is valid JSON (VEZHA-111 TL, as
+    // `incident_visibility` does). `metadata_json` is TEXT and an incident made through the API
+    // can carry any text; a bare cast failed the whole query, so ONE such row stopped the
+    // auto-resolve of every incident of the server. An unreadable row joins nothing: it is an
+    // orphan (`ORPHAN_GRACE_SECS`).
     let active = db
         .query(
             "SELECT i.id, i.metadata_json, i.started_at, \
@@ -1703,10 +1708,13 @@ async fn resolve_stale_incidents(
                     EXTRACT(EPOCH FROM (NOW() - i.started_at))::DOUBLE PRECISION AS age_secs, \
                     ar.id AS rule_id \
              FROM incidents i \
+             CROSS JOIN LATERAL ( \
+                 SELECT CASE WHEN pg_input_is_valid(i.metadata_json, 'jsonb') \
+                             THEN i.metadata_json::JSONB END AS meta) m \
              LEFT JOIN alert_rules ar \
-               ON ar.id::TEXT = (i.metadata_json::JSONB ->> 'rule_id') \
+               ON ar.id::TEXT = (m.meta ->> 'rule_id') \
              LEFT JOIN alert_rule_groups ag \
-               ON ag.id::TEXT = (i.metadata_json::JSONB ->> 'group_id') \
+               ON ag.id::TEXT = (m.meta ->> 'group_id') \
               AND ag.cluster_id = i.cluster_id \
              WHERE i.cluster_id = $1 AND i.server_id = $2 \
              AND i.ended_at IS NULL \

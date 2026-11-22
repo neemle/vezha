@@ -3686,3 +3686,7 @@ mod dev111_parts;
 // VEZHA-111 QA: the rules that leave the group, the group cooldown edited mid-incident, hostile
 // and unreadable metadata, flapping, hostile names
 mod qa111;
+
+// VEZHA-111 TL: one incident with metadata that is not JSON does not stop the auto-resolve of
+// the others (the guarded JSONB cast of the resolve query)
+mod tl111;
