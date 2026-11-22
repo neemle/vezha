@@ -9965,3 +9965,63 @@ async fn a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up()
     .await;
     assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.text());
 }
+
+/// The same pattern created at once in two clusters, by three callers: the key is the cluster, so
+/// each cluster keeps exactly one row and the burst in one cluster never refuses the other's (QA
+/// of VEZHA-135: the race test above uses one cluster).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let body =
+        r#"{"clusterId":"{cluster_id}","cmdlinePattern":"shared-pattern","displayName":"both"}"#;
+    let other_path = "/api/clusters/{other_cluster_id}/process-favorites";
+    let answers = futures_util::future::join_all((0..30).map(|n| {
+        let built = &built;
+        async move {
+            match n % 3 {
+                0 => call(built, Some(Who::Owner), "POST", FAVORITES, Some(body)).await,
+                1 => call(built, Some(Who::Viewer), "POST", FAVORITES, Some(body)).await,
+                _ => call(built, Some(Who::Admin), "POST", other_path, Some(body)).await,
+            }
+        }
+    }))
+    .await;
+    let summary = answers
+        .iter()
+        .map(|a| (a.status, a.text()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|a| a.status == StatusCode::CREATED)
+            .count(),
+        2,
+        "{summary:?}"
+    );
+    assert_eq!(
+        answers
+            .iter()
+            .filter(
+                |a| a.status == StatusCode::CONFLICT && code_of(a).as_deref() == Some("0x000F0006")
+            )
+            .count(),
+        28,
+        "{summary:?}"
+    );
+    for cluster in ["{cluster_id}", "{other_cluster_id}"] {
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM process_favorites \
+                     WHERE cluster_id = '{cluster}' AND cmdline_pattern = 'shared-pattern'"
+                )
+            )
+            .await,
+            "1",
+            "{cluster}"
+        );
+    }
+}

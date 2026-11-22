@@ -3839,7 +3839,9 @@ index and the database refuses a duplicate insert). Plain tier:
 the ones the tests run. QA (VEZHA-135) added to the database tier
 `a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up` (a 6000-byte pattern is created
 once, a burst of a 9000-byte one leaves one row, and a database that already holds a long favourite gets
-the index without a failure or a warning).
+the index without a failure or a warning) and
+`the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each` (thirty concurrent creates of
+one pattern in two clusters by three callers: two 201, twenty-eight identical 409s, one row per cluster).
 
 **Why the index is on the MD5 of the pattern (QA).** The column has no length limit and a btree entry
 cannot exceed about 2.7 kB: a unique index on the raw pattern answered 500 to a create of a long
