@@ -799,3 +799,176 @@ async fn in_memory_empty_and_absent_references_behave_as_before() {
     let bad = w.put(&id, &json!({"targetUserId": ""})).await;
     assert_refused(&bad, INVALID_UUID, "an empty targetUserId is no uuid");
 }
+
+// ---------------------------------------------------------------------------------------------
+// QA of VEZHA-108: more attacks on the database store
+// ---------------------------------------------------------------------------------------------
+
+/// The names of the response headers, sorted.
+fn header_names(response: &HttpResponse) -> Vec<String> {
+    let mut names: Vec<String> = response
+        .headers
+        .keys()
+        .map(|k| k.as_str().to_ascii_lowercase())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The answers for a foreign and an unknown group are the same in status, headers and bytes (not
+/// only the text), on create and on update, and neither carries the id of the group.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_the_group_refusals_are_identical_in_status_headers_and_bytes() {
+    let w = DbWorld::new().await;
+    let unknown = Uuid::new_v4().to_string();
+    let foreign = w.group_b.to_string();
+    let rule = w.created(&[]).await;
+
+    let pairs = [
+        (
+            w.post(&rule_body(&[("groupId", json!(foreign))])).await,
+            w.post(&rule_body(&[("groupId", json!(unknown))])).await,
+        ),
+        (
+            w.put(&rule, &json!({ "groupId": foreign })).await,
+            w.put(&rule, &json!({ "groupId": unknown })).await,
+        ),
+    ];
+    for (a, b) in &pairs {
+        assert_refused(a, GROUP_REFUSAL, "foreign");
+        assert_refused(b, GROUP_REFUSAL, "unknown");
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.body, b.body, "the same body bytes");
+        assert!(
+            a.header("content-type").is_some(),
+            "a refusal has a content type"
+        );
+        assert_eq!(a.header("content-type"), b.header("content-type"));
+        assert_eq!(
+            header_names(a),
+            header_names(b),
+            "the same response headers"
+        );
+        for id in [&foreign, &unknown] {
+            assert!(!a.text().contains(id) && !b.text().contains(id));
+        }
+    }
+}
+
+/// The group id is parsed to a uuid before it is compared: an upper-case spelling of a group of
+/// the rule's cluster is accepted, one of a foreign group is refused like any foreign group.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_the_group_check_compares_uuids_not_spellings() {
+    let w = DbWorld::new().await;
+    let own = w.group_a.to_string().to_ascii_uppercase();
+    let created = w.post(&rule_body(&[("groupId", json!(own))])).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let id = created.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        w.stored(&id).await.0.as_deref(),
+        Some(w.group_a.to_string().as_str())
+    );
+    let foreign = w
+        .post(&rule_body(&[(
+            "groupId",
+            json!(w.group_b.to_string().to_ascii_uppercase()),
+        )]))
+        .await;
+    assert_refused(&foreign, GROUP_REFUSAL, "upper-case foreign group");
+}
+
+/// A platform admin may update another user's rule; the references are still those of the
+/// STORED rule's cluster, whichever cluster the path names.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_a_platform_admin_updating_someone_elses_rule_is_checked_like_anyone() {
+    let w = DbWorld::new().await;
+    let rule = w.created(&[]).await;
+    let token = w.app.stub.mint(&w.fx.platform_admin.token_spec().admin());
+    let put = |path_cluster: Uuid, group: Uuid| {
+        let body = json!({ "groupId": group.to_string() });
+        let path = rule_path(path_cluster, &rule);
+        let (app, token) = (&w.app, token.clone());
+        async move { call(app, Some(&token), "PUT", &path, &body).await }
+    };
+    let foreign = put(w.fx.cluster_id, w.group_b).await;
+    assert_refused(&foreign, GROUP_REFUSAL, "admin: a group of another cluster");
+    let via_b = put(w.cluster_b, w.group_b).await;
+    assert_refused(
+        &via_b,
+        GROUP_REFUSAL,
+        "admin: the path names the group's cluster",
+    );
+    let own = put(w.cluster_b, w.group_a).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.text());
+    assert_eq!(w.stored(&rule).await.0, Some(w.group_a.to_string()));
+}
+
+/// The target of an update is a member of the STORED rule's cluster, not of the cluster the path
+/// names: the owner of cluster B is no member of cluster A.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_an_update_checks_the_target_against_the_stored_rules_cluster() {
+    let w = DbWorld::new().await;
+    let rule = w.created(&[]).await;
+    let response = call(
+        &w.app,
+        Some(&w.owner_token),
+        "PUT",
+        &rule_path(w.cluster_b, &rule),
+        &json!({"targetUserId": w.fx.outsider.id.to_string()}),
+    )
+    .await;
+    assert_refused(
+        &response,
+        TARGET_REFUSAL,
+        "the path names cluster B (whose owner the target is), the rule is A's",
+    );
+}
+
+/// The route and the dispatch give one verdict for every kind of user: the route's answer is the
+/// answer of `alert_eval::target_may_be_notified` that the dispatch asks when the rule fires.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_the_route_and_the_dispatch_agree_on_every_kind_of_target() {
+    let w = DbWorld::new().await;
+    let users = [
+        w.fx.owner.id,
+        w.fx.cluster_admin.id,
+        w.fx.manager.id,
+        w.fx.viewer.id,
+        w.grantee.id,
+        w.fx.platform_admin.id,
+        w.fx.outsider.id,
+        w.fx.blocked.id,
+        w.fx.deleted.id,
+        Uuid::new_v4(),
+    ];
+    let (mut accepted, mut refused) = (0, 0);
+    for user in users {
+        let dispatch = crate::alert_eval::target_may_be_notified(&w.client, w.fx.cluster_id, user)
+            .await
+            .unwrap();
+        let route = w
+            .post(&rule_body(&[("targetUserId", json!(user.to_string()))]))
+            .await;
+        match route.status {
+            StatusCode::CREATED => {
+                assert!(dispatch, "{user}: the route accepts, the dispatch does not");
+                accepted += 1;
+            }
+            StatusCode::BAD_REQUEST => {
+                assert_eq!(code_of(&route), TARGET_REFUSAL);
+                assert!(
+                    !dispatch,
+                    "{user}: the route refuses, the dispatch notifies"
+                );
+                refused += 1;
+            }
+            other => panic!("{user}: {other} {}", route.text()),
+        }
+    }
+    assert!(accepted >= 6 && refused >= 2, "both verdicts are covered");
+}

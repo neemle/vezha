@@ -1642,8 +1642,10 @@ async fn send_notification_requests(
     body: &str,
 ) {
     let recipient = to.recipient();
-    // An explicit target must still be of the cluster (VEZHA-108: the routes do not check it):
-    // a removed member's channels get nothing, and the creator's do not get it instead.
+    // An explicit target must still be of the cluster (the routes check it when a rule is written,
+    // VEZHA-108, with this same function; a member removed since, and a rule stored before that
+    // check, still need it here): a removed member's channels get nothing, and the creator's do
+    // not get it instead.
     if let Some(target) = to.target {
         let allowed = match target_may_be_notified(db, to.cluster, target).await {
             Ok(allowed) => allowed,
