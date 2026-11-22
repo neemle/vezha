@@ -183,8 +183,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and auto-resolve still uses the raw value: VEZHA-113); (3) warn / crit ordering is not validated (crit is checked first, so a reversed pair reports critical early: VEZHA-115). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
     ),
     (
-        "create_alert_rule_accepts_a_group_of_another_cluster / create_alert_rule_accepts_a_group_that_does_not_exist / update_alert_rule_moves_it_into_a_group_it_may_not_see / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_accepts_a_target_user_outside_the_cluster",
-        "a rule's groupId is not checked against the cluster (a group of ANOTHER cluster is accepted: the other cluster's group listing then nests this rule) or against existence (no foreign key on alert_rules.group_id), and targetUserId is not checked to be a member. The evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist is dead: it never fires and nothing reports it. Proven by the snapshots and the evaluator test (VEZHA-108)",
+        "create_alert_rule_refuses_a_group_of_another_cluster / create_alert_rule_refuses_a_group_that_does_not_exist / update_alert_rule_refuses_a_group_of_another_cluster / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_refuses_a_target_user_outside_the_cluster",
+        "FIXED for new input by VEZHA-108 (this entry used to pin the gaps: a rule accepted any groupId, a group of ANOTHER cluster or one that does not exist, and any targetUserId): POST and PUT alert-rules now answer 400 0x00050023 for a groupId that is not a group of the rule's cluster (one answer, the same bytes, for a group of another cluster and for one that does not exist) and 400 0x00050024 for a targetUserId who is not a member of the cluster (owner, member, access-grant holder or platform admin: the dispatch's own check, VEZHA-132), checked after the 401/403/404 gates and the older body checks, before anything is written; PUT checks the target but still does not store it (VEZHA-119). A rule STORED before the check with such a reference is untouched: the evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist still never fires and nothing reports it (TESTING.md has the read-only SQL that finds them)",
     ),
     (
         "alert_eval::tests::a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity",
@@ -997,20 +997,21 @@ fn rule_cases() -> Vec<Case> {
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"below","warnEnabled":true,"warnThreshold":0,"critEnabled":true,"critThreshold":-5,"cooldownSeconds":86400}"#)
             .own_db()
             .probe(P_RULES_A.0, P_RULES_A.1),
-        case("create_alert_rule_accepts_a_group_of_another_cluster", "POST", RULES)
+        case("create_alert_rule_refuses_a_group_of_another_cluster", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"groupId":"{foreign_group_id}"}"#)
             .own_db()
             .probe("rules in groups", "SELECT count(*) FROM alert_rules WHERE group_id = '{foreign_group_id}'"),
-        case("create_alert_rule_accepts_a_group_that_does_not_exist", "POST", RULES)
+        case("create_alert_rule_refuses_a_group_that_does_not_exist", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"groupId":"00000000-0000-0000-0000-000000000000"}"#)
             .own_db()
             .probe(P_RULES_A.0, P_RULES_A.1),
-        case("create_alert_rule_accepts_a_target_user_outside_the_cluster", "POST", RULES)
+        case("create_alert_rule_refuses_a_target_user_outside_the_cluster", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"targetUserId":"{outsider_user_id}"}"#)
-            .own_db(),
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
         case("create_alert_rule_ignores_the_cluster_id_of_the_body", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{other_cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#)
@@ -1082,10 +1083,11 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .json(UPDATE_RULE_BODY)
             .own_db(),
-        case("update_alert_rule_moves_it_into_a_group_it_may_not_see", "PUT", RULE)
+        case("update_alert_rule_refuses_a_group_of_another_cluster", "PUT", RULE)
             .bearer_of(Owner)
             .json(r#"{"groupId":"{foreign_group_id}"}"#)
-            .own_db(),
+            .own_db()
+            .probe(P_GROUPED_RULES.0, P_GROUPED_RULES.1),
         case("update_alert_rule_unknown_rule", "PUT",
             "/api/clusters/{cluster_id}/alert-rules/00000000-0000-0000-0000-000000000000")
             .bearer_of(Owner)
