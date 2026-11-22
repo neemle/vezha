@@ -1404,7 +1404,9 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   id, the 404, the 403 and only then the same body checks, before the first field is written
   (both stores: `alert_rule_validation_tests.rs`, in memory in every `cargo test`, the database
   copies under `--ignored`). Rules stored before the checks are not re-validated. Not checked:
-  the order of the warning and critical thresholds (VEZHA-115) and the `cooldownSeconds` of an
+  the order of the warning and critical thresholds (VEZHA-115: since then refused with
+  `0x00050025`, see "Alert evaluator: sequence 0, the dimension hash, the order of the
+  thresholds") and the `cooldownSeconds` of an
   alert rule GROUP (any integer is stored, the evaluator clamps it to 60 s).
 - **Rule references (VEZHA-108).** POST and PUT of an alert rule answer 400 `0x00050023` for a
   `groupId` that is not a group of the rule's cluster (the group is looked up in
@@ -4140,6 +4142,107 @@ several evaluations:
 - Single-label-set evaluations were compared between the tip and this branch with the same
   inputs (incident rows, events, NATS messages, snapshots, the resolve path, a group): identical
   (a temporary differential test, not kept).
+
+### Alert evaluator: sequence 0, the dimension hash, the order of the thresholds (VEZHA-115)
+
+Three defects found by VEZHA-47, each verified on the integration tip first.
+
+**(A) Sequence 0 (fixed).** The window of a metric (`win:{cluster}:{server}:{metric}:{dim_hash}`, a
+Redis hash) keeps the session id and the sequence of the last sample and starts over when the next
+sample is not its direct successor. The test was `stored_seq > 0 && seq != stored_seq + 1`, so
+while the STORED sequence was 0 no gap was ever seen: a stream that kept sending seq 0 filled the
+window with duplicates and was evaluated on them (the pin `sequence_zero_never_counts_as_a_gap`
+pinned exactly that), and 0 followed by 5 went on. A seq 0 AFTER a run (5..7, then 0) was already a
+restart on the tip (0 is not 8): the report of the ticket (a gap not seen after 5..7) is not
+reproducible, the defect is the stored-0 half. The protocol (`TelemetrySample.seq`): a counter per
+session; the real agent starts at 1 and adds one per tick, the mock agent numbers from 0, so a seq
+of 0 is a restart marker, never a normal value in the middle of a run. Rule now
+(`alert_eval::window_continues`): the window goes on only for the same session AND `seq != 0` AND
+`seq == stored + 1` (checked: a stored `u64::MAX` has no successor and restarts the window, where
+`stored_seq + 1` panicked in a debug build). So: seq 0 first begins a window and 1 continues it
+(the mock agent's 0, 1, 2 keeps its window); seq 0 after a run restarts it; seq 0 repeated
+restarts it every time, so a stream that does not number its samples is never evaluated (it was
+evaluated on duplicates); a gap after a stored 0 restarts it. A restart reports no average until
+the window holds three samples, which is INDETERMINATE for the verdict model of VEZHA-133: it
+fires nothing and resolves nothing (`dev115.rs`: an open incident stays open through the restart
+and closes only when the three samples of the new run are clear). Consequence to know: an agent
+that never sets `seq` (the proto3 default is 0) would raise no alert and close none; the shipped
+agent and the mock agent both number their samples. This is not new for the gRPC path (VEZHA-115
+QA): the ingress (`telemetry_ingest::SequenceGuard`) accepts the first number of a stream and drops
+every later sample whose number is equal or lower, so an always-0 stream already reached the
+evaluator once per stream; only a publisher on the unauthenticated NATS subject can still feed the
+evaluator repeated numbers. A reconnect is a new session id (and the real agent counts from 1
+again), so it restarts the window on the session test alone.
+
+**(B) The dimension hash (NOT changed: OWNER DECISION).** `compute_dim_hash` is `default` for no
+labels, otherwise the first 8 bytes of SHA-256 of `k=v,k=v` (keys sorted) as 16 hex characters:
+64 bits. The value is stored: it is a part of the Redis window key AND the `dim_hash` in the
+metadata of every incident the evaluator opened since VEZHA-110 (matching of resolve, cooldown,
+the cooldown lock name), so a different value orphans both: an open incident whose `dim_hash` no
+longer appears in any message is never resolved by its dimension and a second one opens beside
+it; every window warms up again (three samples, indeterminate meanwhile). Changing it needs a
+compatible path, which exists only as a change of seven call sites (verdict sets, `may_resolve`,
+`incident_holds_cooldown`, the lock name, the window key, the tie-break of the worst breach, the
+metadata of new incidents) and is not made here.
+*Quantified risk.* A collision needs two label sets of the SAME metric on the SAME server (the
+window key has cluster, server and metric; verdicts, cooldown and incidents are per message,
+server and rule). By the birthday bound the chance of at least one collision among n label sets is
+about n^2 / 2^65: n = 100: 2.7e-16; 1 000: 2.7e-14; 10 000: 2.7e-12; 100 000: 2.7e-10; 1 000 000
+(far more than one host has mounts, interfaces or containers): 2.7e-8. (VEZHA-115 QA: the first
+draft of these figures was half of the formula's value, 1.4e-8 for a million; the verdict is
+unchanged.) The test
+`the_dimension_hash_is_sixty_four_bits_of_sha256_or_default_and_a_wider_one_is_an_owner_decision`
+hashes 100 000 label sets with no collision and pins the 16-hex-character format. The effect of
+a collision would be one shared window and one shared incident for two label sets of one host.
+*A second, deterministic collision* is not about the width: the input has no escaping, so
+`{a: "1,b=2"}` and `{a: "1", b: "2"}` hash alike (pinned by
+`crafted_label_values_can_collide_in_the_dimension_hash`). It needs a label key set that the
+agent does not emit for one metric (the agent emits one fixed key set per metric, e.g. `mount`),
+so it can only be produced by an agent that sends crafted labels, and it only merges that agent's
+own series on its own server.
+*Options for the owner:* (1) keep, the risk above is negligible (recommended); (2) widen to 128
+bits (32 hex characters whose first 16 are today's value, so a stored `dim_hash` is a prefix of the
+new one and legacy incidents can match by prefix; new incidents and windows use the wide value;
+the one-off cost is that every window restarts once at the deploy); (3) escape `,`, `=` and `\` in
+keys and values (every label set without those characters hashes exactly as today; sets with them
+change value and their open incidents are orphaned once). Neither is a migration of stored rows;
+both need the call sites above and tests.
+
+**(C) The order of the thresholds (fixed for new input).** The evaluator tests critical first and
+both comparisons include the threshold (`>=` for `Above`, `<=` for `Below`), so a warning
+threshold that is not strictly inside the critical one can never be reported: with `Above`, warn
+over crit or EQUAL to it makes every average that reaches warn already critical. POST and PUT of an
+alert rule therefore answer 400 `0x00050025` (the next free code of the alert module after
+`0x00050024`; text fixed, repeats nothing: "warnThreshold must be below critThreshold for an Above
+rule and above critThreshold for a Below rule when both levels are enabled") when BOTH levels are on
+and warn >= crit (`Above`) or warn <= crit (`Below`); equal values are refused (the warning level
+would be unreachable exactly as when reversed; the sweep test in the evaluator tests proves it for
+both comparators and both spellings). A level that is off is not looked at (its stored threshold is
+ignored by the evaluator); a comparator the evaluator does not know has no order (0x00050020
+refuses it first when it is in the request). On POST the check runs after the older body checks
+(0x0005001F, 0x00050020..22) and before the cluster lookup and the references (0x00050023..24), so
+the order of the gates is unchanged (the token first, then the body, then the cluster). On PUT it
+runs after the 401 / 404 / 403 gates and the older checks, on the rule AS IT WILL BE STORED (an
+absent field keeps its stored value). Valid rules are accepted and stored exactly as before.
+**Rules stored misordered are untouched** (no migration; the evaluator is unchanged, the pin
+`the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered` stays): a PUT that
+leaves comparator, thresholds and switches as stored (the edit form re-sends every field) is not
+refused, so such a rule stays editable in its other fields; any change that leaves the pair
+misordered is refused. Read-only SQL for the operator that lists them:
+
+```sql
+SELECT id, cluster_id, metric_key, comparator, warn_threshold, crit_threshold
+FROM alert_rules
+WHERE warn_enabled AND crit_enabled
+  AND ((comparator IN ('Above', 'above') AND warn_threshold >= crit_threshold)
+    OR (comparator IN ('Below', 'below') AND warn_threshold <= crit_threshold))
+ORDER BY cluster_id, created_at;
+```
+
+Tests: `alert_eval::tests` (`window_continues`, the Redis stub cases, the hash format, the sweep),
+`alert_eval::tests::dev115` (database), `alert_rule_validation_tests::threshold_order` (in memory
+in every `cargo test`, the database copies under `--ignored`). `swagger.json` documents the new
+400 on both routes; the `swagger_spec` digest snapshot is re-recorded for that one change.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 

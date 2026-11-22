@@ -124,9 +124,10 @@ fn a_disabled_level_is_skipped_whatever_its_threshold() {
 
 #[test]
 fn the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered() {
-    // PINNED: nothing validates warn < crit for Above (nor warn > crit for
-    // Below). With the pair reversed, the critical level (checked first) fires
-    // for values that the warning level alone would not report.
+    // PINNED, for a rule STORED misordered (POST and PUT refuse the pair since VEZHA-115, with
+    // `0x00050025`; a stored row is not rewritten and the evaluator is unchanged): with the pair
+    // reversed, the critical level (checked first) fires for values that the warning level alone
+    // would not report.
     let reversed = rule_with("Above", Some(80), Some(50));
     assert_eq!(evaluate_threshold(&reversed, 60.0), Some(Severity::Crit));
     assert_eq!(evaluate_threshold(&reversed, 40.0), None);
@@ -135,6 +136,35 @@ fn the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered(
         evaluate_threshold(&reversed_below, 15.0),
         Some(Severity::Crit)
     );
+}
+
+#[test]
+fn the_warning_level_is_unreachable_when_it_is_not_strictly_inside_the_critical_one() {
+    // VEZHA-115 (C): why POST and PUT refuse EQUAL thresholds as well as reversed ones. Every
+    // average from -200 to 200 in steps of 0.25: (comparator, warn, crit, can the warning level
+    // be reported).
+    let table = [
+        ("Above", 70, 90, true),
+        ("Above", 89, 90, true),
+        ("Above", 90, 90, false),
+        ("Above", 91, 90, false),
+        ("Above", 100, 90, false),
+        ("above", 90, 90, false),
+        ("Below", 30, 10, true),
+        ("Below", 11, 10, true),
+        ("Below", 10, 10, false),
+        ("Below", 9, 10, false),
+        ("Below", 0, 10, false),
+        ("below", 10, 10, false),
+    ];
+    for (comparator, warn, crit, reachable) in table {
+        let rule = rule_with(comparator, Some(warn), Some(crit));
+        let warns = (-800..=800)
+            .map(|step| f64::from(step) * 0.25)
+            .filter(|avg| evaluate_threshold(&rule, *avg) == Some(Severity::Warn))
+            .count();
+        assert_eq!(warns > 0, reachable, "{comparator} warn {warn} crit {crit}");
+    }
 }
 
 #[test]
@@ -852,6 +882,38 @@ fn the_dimension_hash_is_default_for_no_labels_and_a_stable_sha256_prefix_otherw
 }
 
 #[test]
+fn the_dimension_hash_is_sixty_four_bits_of_sha256_or_default_and_a_wider_one_is_an_owner_decision()
+{
+    // VEZHA-115 (B): the stored value is 16 lower-case hex characters = 64 bits (the first 8 bytes
+    // of the digest). It is the key of the Redis windows AND the `dim_hash` of every stored
+    // incident, so a change of its width or text orphans both: this pins the format until the
+    // owner decides (rust-backend/TESTING.md, "VEZHA-115"). `default` can not be a digest.
+    let all: Vec<String> = (0..100_000)
+        .map(|n| compute_dim_hash(&labels(&[("mount", format!("/data/volume-{n}").as_str())])))
+        .collect();
+    for hash in &all {
+        assert_eq!(hash.len(), 16, "{hash}");
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{hash}"
+        );
+    }
+    let distinct: HashSet<&String> = all.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        all.len(),
+        "100 000 distinct label sets: no collision (the chance of one is about 3e-10)"
+    );
+    assert_ne!(compute_dim_hash(&labels(&[])), all[0]);
+    // the same label set, built in another insertion order
+    assert_eq!(
+        compute_dim_hash(&labels(&[("a", "1"), ("b", "2"), ("c", "3")])),
+        compute_dim_hash(&labels(&[("c", "3"), ("a", "1"), ("b", "2")]))
+    );
+}
+
+#[test]
 fn crafted_label_values_can_collide_in_the_dimension_hash() {
     // PINNED: the hash input is `k=v,k=v` with no escaping, so {a: "1,b=2"}
     // and {a: "1", b: "2"} are the same series as far as the window goes.
@@ -962,23 +1024,170 @@ async fn a_gap_a_repeat_or_a_step_back_in_the_sequence_starts_the_window_over() 
     }
 }
 
+// VEZHA-115 (A): sequence 0 is a restart marker, never "no gap". Before, `stored_seq > 0 &&
+// seq != stored_seq + 1` skipped the comparison while the stored sequence was 0, so a stream that
+// kept sending seq 0 filled the window with duplicates (the pin `sequence_zero_never_counts_as_a_gap`,
+// removed: it pinned the defect) and a window whose last sample was 0 never saw a gap after it.
+
+/// Sends `(value, seq)` samples of session `s1` to the window `w` and returns every answer.
+async fn feed_window(
+    redis: &mut redis::aio::ConnectionManager,
+    samples: &[(f64, u64)],
+) -> Vec<Option<f64>> {
+    let mut answers = Vec::new();
+    for (value, seq) in samples {
+        answers.push(
+            update_window_and_get_avg(redis, "w", *value, 10, "s1", *seq)
+                .await
+                .unwrap(),
+        );
+    }
+    answers
+}
+
+/// (what, stored session, stored seq, session, seq, continues): a named type, so the table below
+/// does not add a `clippy::type_complexity` finding to the baseline (VEZHA-115 QA).
+type WindowCase = (
+    &'static str,
+    &'static str,
+    Option<u64>,
+    &'static str,
+    u64,
+    bool,
+);
+
+#[test]
+fn window_continues_only_for_the_direct_successor_of_the_stored_sample_in_the_same_session() {
+    let table: [WindowCase; 14] = [
+        ("the successor", "s1", Some(7), "s1", 8, true),
+        ("the successor of 0", "s1", Some(0), "s1", 1, true),
+        ("a gap", "s1", Some(7), "s1", 9, false),
+        (
+            "a gap after a stored 0 (was not seen)",
+            "s1",
+            Some(0),
+            "s1",
+            5,
+            false,
+        ),
+        ("a repeat", "s1", Some(7), "s1", 7, false),
+        ("a step back", "s1", Some(7), "s1", 3, false),
+        ("0 after a run", "s1", Some(7), "s1", 0, false),
+        ("0 after 0 (was not seen)", "s1", Some(0), "s1", 0, false),
+        ("another session", "s1", Some(7), "s2", 8, false),
+        ("no stored sequence", "s1", None, "s1", 1, false),
+        ("no stored sequence, seq 0", "s1", None, "s1", 0, false),
+        (
+            "the end of the counter, 0",
+            "s1",
+            Some(u64::MAX),
+            "s1",
+            0,
+            false,
+        ),
+        (
+            "the end of the counter, 1",
+            "s1",
+            Some(u64::MAX),
+            "s1",
+            1,
+            false,
+        ),
+        (
+            "the last value after its predecessor",
+            "s1",
+            Some(u64::MAX - 1),
+            "s1",
+            u64::MAX,
+            true,
+        ),
+    ];
+    for (what, stored_session, stored_seq, session, seq, expected) in table {
+        assert_eq!(
+            window_continues(stored_session, stored_seq, session, seq),
+            expected,
+            "{what}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn sequence_zero_never_counts_as_a_gap() {
-    // PINNED: `stored_seq > 0 && seq != stored_seq + 1`: while the stored
-    // sequence is 0 nothing is detected, so a stream that keeps sending seq 0
-    // fills the window with duplicates instead of restarting it.
+async fn sequence_zero_first_begins_a_window_that_the_next_sample_continues() {
+    // the mock agent numbers its samples 0, 1, 2, ...: the window of such a stream is kept
     let stub = RedisStub::start().await;
     let mut redis = redis_connection(&stub).await;
-    let a = update_window_and_get_avg(&mut redis, "w", 10.0, 10, "s1", 0)
-        .await
-        .unwrap();
-    let b = update_window_and_get_avg(&mut redis, "w", 20.0, 10, "s1", 0)
-        .await
-        .unwrap();
-    let c = update_window_and_get_avg(&mut redis, "w", 30.0, 10, "s1", 0)
-        .await
-        .unwrap();
-    assert_eq!((a, b, c), (None, None, Some(20.0)));
+    let answers = feed_window(&mut redis, &[(10.0, 0), (20.0, 1), (60.0, 2)]).await;
+    assert_eq!(answers, [None, None, Some(30.0)]);
+    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+    assert_eq!(stub.hash("w").unwrap()["last_seq"], "2");
+}
+
+#[tokio::test]
+async fn sequence_zero_after_a_run_starts_the_window_over() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let run = feed_window(&mut redis, &[(100.0, 5), (100.0, 6), (100.0, 7)]).await;
+    assert_eq!(run, [None, None, Some(100.0)]);
+    // the counter restarted: the old run's samples are gone, the average waits for three new ones
+    let after = feed_window(&mut redis, &[(1.0, 0), (1.0, 1), (4.0, 2)]).await;
+    assert_eq!(
+        after,
+        [None, None, Some(2.0)],
+        "100.0 never enters the average"
+    );
+    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+}
+
+#[tokio::test]
+async fn sequence_zero_repeated_restarts_the_window_every_time_so_it_never_reports() {
+    // Before: the third 0 reported Some(20.0). A stream that does not number its samples is
+    // indeterminate (VEZHA-133: nothing fires, nothing resolves), not evaluated on duplicates.
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(
+        &mut redis,
+        &[(10.0, 0), (20.0, 0), (30.0, 0), (40.0, 0), (50.0, 0)],
+    )
+    .await;
+    assert_eq!(answers, [None; 5]);
+    let hash = stub.hash("w").unwrap();
+    assert_eq!(
+        hash["count"], "1",
+        "only the newest sample is in the window"
+    );
+    assert_eq!(hash["last_seq"], "0");
+}
+
+#[tokio::test]
+async fn a_gap_after_a_stored_sequence_zero_starts_the_window_over() {
+    // Before: the guard `stored_seq > 0` hid it, the window went on with 100.0 in it
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(100.0, 0), (100.0, 5), (1.0, 6), (1.0, 7)]).await;
+    assert_eq!(
+        answers,
+        [None, None, None, Some(34.0)],
+        "(100 + 1 + 1) / 3 after the restart at 5"
+    );
+    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+}
+
+#[tokio::test]
+async fn a_normal_gap_still_starts_the_window_over_and_the_end_of_the_counter_does_not_panic() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(9.0, 1), (9.0, 2), (9.0, 3), (1.0, 5)]).await;
+    assert_eq!(answers, [None, None, Some(9.0), None]);
+    // the end of the u64 counter: `stored_seq + 1` used to overflow (a panic in a debug build)
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(1.0, u64::MAX), (1.0, 0), (1.0, 1), (1.0, 2)]).await;
+    assert_eq!(answers, [None, None, None, Some(1.0)]);
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(1.0, u64::MAX), (1.0, u64::MAX)]).await;
+    assert_eq!(answers, [None, None]);
+    assert_eq!(stub.hash("w").unwrap()["count"], "1");
 }
 
 #[tokio::test]
@@ -3420,3 +3629,5 @@ mod dev133;
 mod qa133;
 // VEZHA-133 QA: the standard lifecycle's traces (runs unchanged on the tip before the fix)
 mod qa133_lifecycle;
+// VEZHA-115: sequence 0 restarts the window; a restart is indeterminate
+mod dev115;
