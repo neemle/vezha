@@ -753,3 +753,177 @@ async fn the_in_memory_store_lists_the_display_name_given_at_create() {
     let nameless = memory_post(&built, r#"{"type":"Email","email":"mem2@vezha.test"}"#).await;
     assert!(nameless.json()["displayName"].is_null());
 }
+
+/// QA (VEZHA-117): the odd names. A NUL character cannot be stored by Postgres TEXT: create and PUT
+/// both answer 500 with the fixed database code `0x00FF0002` (no text of the name in the answer),
+/// create stores NOTHING (one statement: no row, no name, and no cap slot is used up) and the PUT
+/// leaves the old name. A long name (100 kB), Unicode (emoji, right-to-left, combining marks), CR/LF
+/// and markup are stored as sent and listed back byte for byte by create and by PUT.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_nul_name_leaves_no_row_and_odd_names_round_trip_on_create_and_put() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let seed = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        CHANNELS,
+        Some(r#"{"type":"Email","email":"seed@vezha.test","displayName":"seed name"}"#),
+    )
+    .await;
+    assert_eq!(seed.status, StatusCode::OK, "{}", seed.text());
+    let seed_id = seed.json()["id"].as_str().unwrap().to_string();
+    let rows =
+        || async { scalar(&built, "SELECT count(*)::text FROM notification_channels").await };
+    let before = rows().await;
+
+    let nul = serde_json::json!("qa-nul-marker \u{0} inside").to_string();
+    let create = format!(r#"{{"type":"Email","email":"nul@vezha.test","displayName":{nul}}}"#);
+    let created = call(&built, Some(Who::Owner), "POST", CHANNELS, Some(&create)).await;
+    let put = call(
+        &built,
+        Some(Who::Owner),
+        "PUT",
+        &format!("{CHANNELS}/{seed_id}/display-name"),
+        Some(&format!(r#"{{"displayName":{nul}}}"#)),
+    )
+    .await;
+    for (route, response) in [("create", &created), ("put", &put)] {
+        assert_eq!(
+            (response.status, code_of(response).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF0002")),
+            "{route}: {}",
+            response.text()
+        );
+        assert!(
+            !response.text().contains("qa-nul-marker"),
+            "{route}: the name is repeated in the answer"
+        );
+    }
+    assert_eq!(rows().await, before, "the NUL create stored nothing");
+    assert_eq!(stored_name(&built, &seed_id).await, "seed name");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM notification_channels WHERE display_name LIKE 'qa-nul%'"
+        )
+        .await,
+        "0"
+    );
+    // the failures used up no cap slot: the owner (the fixture world already gave her some
+    // unverified Email channels) is admitted up to exactly ten unverified Email channels
+    let unverified = || async {
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM notification_channels WHERE type = 'Email' \
+             AND verified = false AND user_id = (SELECT user_id FROM notification_channels \
+             WHERE display_name = 'seed name')",
+        )
+        .await
+    };
+    let held: usize = unverified().await.parse().unwrap();
+    let mut fillers = Vec::new();
+    for n in 0..(10 - held) {
+        let request = format!(r#"{{"type":"Email","email":"after-{n}@vezha.test"}}"#);
+        let ok = call(&built, Some(Who::Owner), "POST", CHANNELS, Some(&request)).await;
+        assert_eq!(ok.status, StatusCode::OK, "after {n}: {}", ok.text());
+        fillers.push(ok.json()["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(unverified().await, "10");
+    let over = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        CHANNELS,
+        Some(r#"{"type":"Email","email":"over@vezha.test","displayName":"over"}"#),
+    )
+    .await;
+    assert_eq!(
+        over.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        over.text()
+    );
+
+    // odd but valid names: first by PUT on the seed
+    let long = "x".repeat(100_000);
+    let odd = [
+        long.as_str(),
+        "emoji \u{1F600} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{202E}rtl\u{202C} e\u{301}",
+        "line one\r\nBcc: x@vezha.test\r\nline three <b>&amp;</b> '\";--",
+    ];
+    for (n, name) in odd.iter().enumerate() {
+        let put = call(
+            &built,
+            Some(Who::Owner),
+            "PUT",
+            &format!("{CHANNELS}/{seed_id}/display-name"),
+            Some(&serde_json::json!({ "displayName": name }).to_string()),
+        )
+        .await;
+        assert_eq!(put.status, StatusCode::OK, "put {n}");
+        assert_eq!(put.json()["displayName"], *name, "put {n}: the answer");
+        assert_eq!(
+            same_name_in_row(&built, &seed_id, name).await,
+            "true",
+            "put {n}: the row"
+        );
+        assert_eq!(
+            listed_name(&built, &seed_id).await,
+            *name,
+            "put {n}: the list"
+        );
+    }
+    // then by create: delete the fillers first so the cap has room
+    for id in &fillers {
+        let deleted = call(
+            &built,
+            Some(Who::Owner),
+            "DELETE",
+            &format!("{CHANNELS}/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    }
+    for (n, name) in odd.iter().enumerate() {
+        let request = serde_json::json!({
+            "type": "Email",
+            "email": format!("odd-{n}@vezha.test"),
+            "displayName": name,
+        })
+        .to_string();
+        let created = call(&built, Some(Who::Owner), "POST", CHANNELS, Some(&request)).await;
+        assert_eq!(created.status, StatusCode::OK, "create {n}");
+        assert_eq!(
+            created.json()["displayName"],
+            *name,
+            "create {n}: the answer"
+        );
+        let id = created.json()["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            same_name_in_row(&built, &id, name).await,
+            "true",
+            "create {n}: the row"
+        );
+        assert_eq!(
+            listed_name(&built, &id).await,
+            *name,
+            "create {n}: the list"
+        );
+    }
+}
+
+/// Whether the row holds exactly `name` (compared by the database: `true` / `false`); the test
+/// names hold no NUL and no backslash, so doubling the quote makes a safe SQL literal.
+async fn same_name_in_row(built: &Built, id: &str, name: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT (display_name = '{}')::text FROM notification_channels WHERE id = '{id}'",
+            name.replace('\'', "''")
+        ),
+    )
+    .await
+}

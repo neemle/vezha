@@ -4054,6 +4054,34 @@ INSERT has always accepted still takes a channel), and it is the start-up script
   NUL name (create answers 200 where PUT refuses), and the snapshot case shows `2 -> 2` against the recorded `2 -> 3`; the
   in-memory test passes either way, because that path never used the INSERT.
 
+**QA of VEZHA-117** (independent; branch `vezha117-qa`):
+
+- **Reproduction on the tip**: the tip's `main.rs` with the three new tests and the re-recorded snapshot fails exactly where
+  the defect is (the row holds NULL for the sent name; the NUL create answers 200 where PUT refuses; the snapshot shows
+  `2 -> 2` against `2 -> 3`) and the branch passes them.
+- **Added** (two database-tier tests, each with a planted failure of the INSERT without the `display_name` column):
+  `the_display_name_is_stored_in_every_table_shape_that_has_the_column` (`http_characterization_alerts_tests.rs`: the eight
+  table shapes of `every_table_shape_the_insert_has_always_accepted_still_takes_a_channel` all lack `display_name`, so they never
+  exercised the new column; this one runs sixteen shapes, with and without it, and checks the placeholder numbering: the name
+  lands in the column when there is one, a missing column is no error, the cap, always the last placeholder, still turns the
+  eleventh channel away and a turned-away channel leaves no row and no name) and
+  `a_nul_name_leaves_no_row_and_odd_names_round_trip_on_create_and_put` (`channel_config_route_tests.rs`: a NUL character
+  is `500` with the fixed code `0x00FF0002` on create and on PUT, the answer does not repeat the name, create stores no row and
+  uses up no cap slot, PUT keeps the old name; a 100 kB name, emoji, right-to-left and combining characters, CR/LF and markup
+  are stored and listed back byte for byte by both routes).
+- **Injection safety of the dynamic INSERT**: the only interpolated pieces are constant column names (`display_name`,
+  `verified`, `created_at`, the config column) and the placeholder numbers computed from the length of the parameter list; the
+  name itself is always a bound parameter (`$n::text`).
+- **Consumers of the stored name** (read, nothing changed): the list route and PUT answer it as JSON; `notify.rs` and the alert
+  evaluation never read `notification_channels.display_name` (their channel query selects id, user, type, verified and
+  config only), so no mail subject, mail body or Telegram message prints it: a stored name is not an injection vector there.
+  The Angular channel list prints it as an interpolation (`{{ channel.displayName || channel.type }}`, escaped by Angular) and in
+  the alert-rule picker as an `nzLabel` text: `''` and `null` render alike (`||`). The create form sends the alias untrimmed
+  and with no length limit (the edit dialog trims): **owner note** a whitespace-only alias typed at create is now stored (it
+  used to be dropped) and shows a blank card title; trimming it in the form would be the one-line fix (frontend, not part of
+  this ticket). **Owner note** there is still no length limit on a display name beyond the 2 MiB request body (a 100 kB name
+  round-trips).
+
 ### How the template / clone scheme works
 
 1. A **template database** `vezha_tpl_<hash>` is built once per server. `<hash>` is
