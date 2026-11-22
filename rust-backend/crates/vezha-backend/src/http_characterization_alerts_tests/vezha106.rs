@@ -349,9 +349,8 @@ async fn the_row_carries_the_cluster_of_the_object_the_actor_and_a_bounded_detai
 
     // a long group name is cut in the row, whole in the group
     let long_name = "n".repeat(200);
-    let body = format!(
-        r#"{{"clusterId":"{{cluster_id}}","name":"{long_name}","cooldownSeconds":60}}"#
-    );
+    let body =
+        format!(r#"{{"clusterId":"{{cluster_id}}","name":"{long_name}","cooldownSeconds":60}}"#);
     let before = total_rows(&built).await;
     let created = call(&built, Some(Who::Manager), "POST", GROUPS, Some(&body)).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
