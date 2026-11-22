@@ -3551,6 +3551,22 @@ alone. Snapshot: `clusters_servers/update_server_empty_alias_clears_it` flipped 
 `"alias": null` under VEZHA-169 (the pin is gone from `PINNED_QUESTIONABLE`); nothing flips here. No
 swagger text changed.
 
+VEZHA-71 (text only, no counts): `PUT .../servers/{id}` and `PUT .../servers/{id}/pause` answer the
+representation `GET .../servers/{id}` gives, built by one mapper (`server_response_db`: the row, the
+effective licence level of the one resolver, the web-discovery flags of the latest sample). Their
+`UPDATE ... RETURNING` lists now carry `last_ip`, `last_seen_at` and `has_gui`, so the in-memory
+cache row written after the call keeps them too. The additive fields are the only change of the
+snapshots `clusters_servers/update_server_as_owner` and `pause_server_as_owner` (`lastIp`
+`203.0.113.10`, `hasGui` `false`, `effectiveLicenseLevel` `Total`) and of the three other PUT cases
+that answer web-01 (`update_server_empty_body_changes_nothing`,
+`update_server_name_and_alias_lose_control_and_bidi_characters`,
+`update_server_oversized_name_and_alias_are_cut_to_253_bytes`), re-recorded deliberately (the diff
+is those three lines per file and nothing else); their `PINNED_QUESTIONABLE` entry is gone. Two database tests pin it (PUT and pause equal the GET for
+owner, cluster Admin and platform admin, on a server that has the fields and one that has none;
+the cache row keeps them). The frontend replaces its server state with the PUT answer
+(`server-detail.component.ts`, alias save) and ignores the pause answer (reloads the list), so
+the change only restores what that state lost. No swagger text changed.
+
 QA additions (text only, no counts): `update_server` runs ONE statement per call, chosen by the
 body, never two in a row: the set-null statement (`$1..$3`) when the alias is to be cleared, the
 `COALESCE($4, alias)` statement otherwise, so there is no half-applied update to worry about (a
