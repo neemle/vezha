@@ -732,6 +732,84 @@ How the runner behaves (details in the `characterization.rs` header):
   cluster owner although the platform admin is no member of that cluster; and without a business
   database a server of the in-memory store is cleared (204, no audit row) and only it. Orphaned
   samples of a deleted server can no longer be cleared through this route (404).
+
+  VEZHA-82 (slice A), THE AUDIT OF THE SERVER-SCOPED PLATFORM-ADMIN WRITES. Every successful write
+  of a platform admin that changes ONE server's state writes exactly one `audit_log` row under the
+  server's own cluster (the cluster stored on the server's row; `resource_type` `Server`,
+  `resource_id` the server, the admin as the actor, the caller's address, metadata of ids and fixed
+  values only), in the same ONE statement as the write (a data-modifying CTE, the shape of the alert
+  writes of VEZHA-106: no `BEGIN` on the shared connection, the row exists if and only if the write
+  changed a row, and a failing audit insert fails the write with the 500 and nothing written).
+  Nothing is written for a refused, unknown, invalid or failed call (refusals are logged by
+  `log_role_refusal`, VEZHA-226, never as rows). The routes and their actions (enumerated from the
+  platform-admin handlers; the other `require_admin` handlers change a customer, a user, a licence
+  by id or the platform, not one server): `PUT servers/{id}/block` `ServerBlock` (metadata `{}`);
+  `PUT servers/{id}/unblock` `ServerUnblock` (`{}`); `PUT servers/{id}/ip-stick-mode`
+  `ServerIpStickModeSet` (`{"enabled": <bool>}`); `POST servers/{id}/issue-license` `LicenseIssue`
+  (`license_id`, `level`, `assignment_id`); `POST /api/clusters/{c}/servers/{id}/license-assignments`
+  `LicenseAssign` (`license_id`, `assignment_id`; written only when the caller is a platform admin,
+  the attach of a cluster owner or Admin writes no row, as before); `POST servers/{id}/clear-metrics`
+  `ServerMetricsClear` (VEZHA-90, a best-effort row of `audit_server_write`, unchanged). A repeated
+  block of a blocked server is a successful write and writes a row each time. The actions are
+  free text in the column and the list route returns them verbatim: no enum, whitelist or filter
+  needed a change, the swagger file documents no action enum (digest unchanged), and the frontend's
+  audit list keeps its colour map with a default for any other action. Snapshots: `issue_license_ok`
+  and `block_server_ok` record `audit_log rows 3 -> 4` (deliberately re-recorded, only that line);
+  the tests are in `http_characterization_admin_tests/vezha82.rs`
+  (`block_and_unblock_write_one_row_each_under_the_servers_cluster`,
+  `the_ip_stick_mode_write_leaves_one_row_with_the_new_value_only`,
+  `the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment`,
+  `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`,
+  `refused_unknown_invalid_and_failed_calls_leave_no_row`,
+  `a_failing_audit_insert_fails_the_write_and_nothing_is_written`, and the plain
+  `each_server_write_is_one_statement_with_its_audit_row_in_it`).
+
+  OWNER NOTE (VEZHA-82 slice B and VEZHA-194 item 2): the platform-level admin writes that have no
+  cluster stay unaudited: customer block / unblock / delete, create licence (and pause / unpause /
+  cancel / delete of a licence by id, user licence / pause / ip-policy, geo blocks) and the role
+  change. `audit_log.cluster_id` is NOT NULL, so recording them needs an owner design choice: a
+  separate platform audit table, or a nullable `cluster_id` (a migration, and the cluster audit
+  list would then have to exclude those rows). Of VEZHA-194 item 2 the `LicenseAssign` row of a
+  platform admin's attach is done here; the audit row for the attach of a cluster owner or Admin
+  and one for a REFUSED attach (a refusal is a log line, VEZHA-226) are not.
+
+  VEZHA-82 QA notes (owner notes, no change made). (1) A platform admin also passes the gates of
+  the cluster-scoped server routes (`PUT .../servers/{id}`, `.../pause`, `DELETE .../servers/{id}`,
+  `.../upgrade`, `.../services/{name}/{action}`): those writes are unaudited for EVERY caller (owner,
+  Admin and platform admin alike; `the_cluster_pause_route_writes_no_row_for_anyone` pins the
+  pause), a general audit-coverage gap that is not specific to platform admins and was left alone
+  (the terminal, VNC, exec, container, integrity and reconnect-code writes are audited for a
+  platform admin through their existing rows, the admin as the actor). (2) The platform-level
+  licence writes by id (pause / unpause / cancel / delete) change what the servers a licence is
+  attached to may do, yet have no cluster of their own; slice B should decide whether they also
+  leave one row per affected server's cluster. (3) The audit list shows a cluster's owner and Admins
+  the platform admin's e-mail and address as the actor and `ip` of these rows (the list returns
+  them for every row); that is the point of the audit, but it is a disclosure to customers to have
+  decided. (4) A block of an already blocked server (and an unblock of one that is not) is a
+  successful write and leaves a row, the metadata does not say whether the state changed: truthful
+  about the admin's action, noisy by one row per retry; recording the previous value in the
+  metadata would settle it. (5) `servers.cluster_id` is NOT NULL (pinned by
+  `a_server_always_has_a_cluster_so_the_audit_row_never_meets_a_null`), so the audit CTEs never
+  meet a NULL; the audit list has no `action` filter (`?action=` is ignored, pinned by
+  `the_audit_list_returns_the_new_actions_and_ignores_an_action_filter`).
+
+  VEZHA-82 TL decisions on the QA notes. (a) Repeated block / unblock: kept as is (a row per
+  successful write, metadata unchanged). Recording the previous value in the statement would need
+  the old row read under a row lock (`FOR UPDATE`) to be right under concurrent writers; that is
+  not cheap or safe enough for a pinned audit shape, and the row is truthful about the admin's
+  action. (b) The attach of an owner or Admin stays unaudited (the slice covers platform-admin
+  writes; the rest of VEZHA-194 item 2). (c) A failing audit insert fails the write with the 500
+  and writes nothing: kept (the convention of VEZHA-106, atomic; the best-effort
+  `audit_server_write` of the agent-command rows is the other convention and stays for those). The
+  insert cannot realistically violate a constraint here (the actor has no foreign key, the cluster
+  is the server's own, NOT NULL and the target of the cluster foreign key, the address is a parsed
+  `IpAddr` or NULL). (d) Disclosure: accepted, consistent
+  with the existing list. The audit list already returns the actor's e-mail and the address of
+  every row of a cluster to its owners and Admins, including the rows whose actor is a platform
+  admin (`ServerMetricsClear` since VEZHA-90; the terminal, VNC, exec, container, integrity and
+  reconnect-code rows), so the new rows reveal nothing the list does not already show. Masking
+  platform-admin actors as a generic 'Platform administrator' would change the list route for
+  every such row: a product decision for the owner (with slice B), not made here.
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give
@@ -946,8 +1024,8 @@ How the runner behaves (details in the `characterization.rs` header):
   ("durationMonths must be between 0 and 1200") does not apply as worded, and `0x0008003B` ("end
   date is out of range") is about start + duration: dates more than 1200 months apart (up to
   `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
-  wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
-  (no audit row, no other server, licence or assignment touched).
+  wording. `the_issue_writes_one_audit_row_and_touches_no_other_server_or_licence` pins the rest
+  (one audit row since VEZHA-82, no other server, licence or assignment touched).
 - `POST .../license-assignments` (VEZHA-67, `assign_license_to_server`). The route used to
   deactivate the server's current assignments and then insert the new one in two statements: a
   platform admin, who is exempt from the licence-ownership rule of VEZHA-73, could post an unknown
