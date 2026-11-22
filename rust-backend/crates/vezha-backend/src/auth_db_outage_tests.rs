@@ -261,6 +261,16 @@ async fn a_configuration_503_carries_no_retry_after_and_the_transient_ones_do() 
         response.headers().get("retry-after").is_none(),
         "a retry changes nothing until an operator sets PUBLIC_BASE_URL"
     );
+    // VEZHA-74: the upgrade whose agent binary is not installed is the second of them
+    let not_installed = ApiError::service_unavailable(ERR_AGENT_BINARY_NOT_INSTALLED, "x");
+    assert_eq!(not_installed.retry_after_secs(), None);
+    assert!(
+        not_installed
+            .into_response()
+            .headers()
+            .get("retry-after")
+            .is_none()
+    );
     for transient in [
         ApiError::pool_unavailable(),
         account_status_unavailable(),

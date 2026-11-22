@@ -89,8 +89,9 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, build_memory_app,
-    call, case, code_of, matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app,
+    build_database_app_in_zone, build_memory_app, call, case, code_of, matrix,
+    read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
     write_matrix as own_write_matrix,
 };
 use super::cluster_fixture;
@@ -3603,6 +3604,58 @@ async fn every_boundary_of_a_licence_duration_is_answered_and_none_panics() {
         (before.parse::<usize>().unwrap() + valid.len()).to_string(),
         "one row per accepted licence"
     );
+}
+
+/// VEZHA-101: a licence created without a start date (the field absent, or `null`) starts TOMORROW
+/// in UTC: the day after the database's today (VEZHA-180), and the database of this test runs in
+/// UTC, so that is the UTC date. The expected day is read from the database clock before and after
+/// the call and either is accepted (a run across UTC midnight cannot flake); the stored row and the
+/// end date agree. No snapshot: the date moves every day, the assertion pins the rule instead.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_without_a_start_date_starts_tomorrow_in_utc() {
+    assert_clean_environment();
+    let built =
+        build_database_app_in_zone(&SUITE, Env::Plain, &TestDirs::create(), Some("UTC")).await;
+    let utc_tomorrow = || {
+        scalar(
+            &built,
+            "SELECT ((now() AT TIME ZONE 'UTC')::date + 1)::text",
+        )
+    };
+    for body in [
+        r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12}"#,
+        r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12,"startDate":null}"#,
+    ] {
+        let before = utc_tomorrow().await;
+        let created = call(&built, Some(Who::Admin), "POST", LICENSES, Some(body)).await;
+        let after = utc_tomorrow().await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{body}: {}",
+            created.text()
+        );
+        let json = created.json();
+        let start = json["startDate"].as_str().expect("the start date");
+        assert!(
+            start == before || start == after,
+            "{body}: the start must be tomorrow in UTC ({before} or {after}), got {start}"
+        );
+        let id = json["id"].as_str().expect("the id");
+        let stored = scalar(
+            &built,
+            &format!("SELECT start_date::text FROM licenses WHERE id = '{id}'"),
+        )
+        .await;
+        assert_eq!(stored, start, "{body}: the stored start date");
+        let end = scalar(
+            &built,
+            &format!("SELECT (DATE '{start}' + interval '12 months')::date::text"),
+        )
+        .await;
+        assert_eq!(json["endDate"], end.as_str(), "{body}: the end date");
+    }
 }
 
 /// VEZHA-79 (QA): the start date is the other input of the end-date arithmetic. Every form of it

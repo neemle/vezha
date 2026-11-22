@@ -1437,13 +1437,19 @@ mod tests {
         let user = owner.id;
         let cluster = Uuid::new_v4();
         let server = Uuid::new_v4();
+        let license = Uuid::new_v4();
         // seen before (a legacy server in service): since VEZHA-158 a bare-id hello for a server
         // with no secret that was never seen is refused
         client
             .batch_execute(&format!(
                 "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{cluster}', '{user}', 'c', 300);
                  INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode, last_seen_at)
-                   VALUES ('{server}', '{cluster}', 's', 's.test', 'linux', '', false, 'Active', true, TIMESTAMPTZ '2000-01-01');"
+                   VALUES ('{server}', '{cluster}', 's', 's.test', 'linux', '', false, 'Active', true, TIMESTAMPTZ '2000-01-01');
+                 -- licensed (VEZHA-160: the hub drops the telemetry of a stream that is not Active, and an unlicensed one is not)
+                 INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id)
+                   VALUES ('{license}', '{user}', 'Total', '2020-01-01', 12, '2099-12-31', '{user}');
+                 INSERT INTO server_license_assignments (id, server_id, license_id, activates_at)
+                   VALUES (gen_random_uuid(), '{server}', '{license}', '2020-01-01');"
             ))
             .await
             .expect("seed");
@@ -1461,6 +1467,12 @@ mod tests {
         assert_eq!(
             agent.welcome.admission,
             grpc::AdmissionStatus::Admitted as i32
+        );
+        assert_eq!(
+            agent.welcome.ingest_mode,
+            grpc::IngestMode::Active as i32,
+            "{:?}",
+            agent.welcome
         );
         within("the hub to register the agent", STEP, async {
             while !app.state.agent_hub.is_online(server).await {
