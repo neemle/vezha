@@ -184,13 +184,27 @@ async fn read_until_closed(ws: &mut WsClient, what: &str) -> (Vec<WsEvent>, WsEv
 
 /// The close the browser must be told: a normal close (1000) with a reason that is fixed text.
 fn assert_normal_close(end: &WsEvent, what: &str) {
+    assert_close_with_reason(end, STREAM_END_REASON, what);
+}
+
+/// The reason of the close after the end of the agent's STREAM: the frontend reconnects on it.
+const STREAM_END_REASON: &str = "the agent's connection ended";
+/// The reason of the close after the agent reported the SESSION over (VEZHA-147): the frontend
+/// does NOT reconnect on it (a shell that exited must not respawn in a loop). Spelled out here
+/// (not read from the constant) so that a change of the wire text is a visible test change; the
+/// frontend spec pins the same text (`SESSION_ENDED_CLOSE_REASON`).
+const SESSION_END_REASON: &str = "the session ended";
+
+/// The close of a session the agent ended: a normal close (1000) with the DISTINCT fixed reason.
+fn assert_session_ended_close(end: &WsEvent, what: &str) {
+    assert_close_with_reason(end, SESSION_END_REASON, what);
+}
+
+fn assert_close_with_reason(end: &WsEvent, expected: &str, what: &str) {
     match end {
         WsEvent::Close(Some((code, reason))) => {
             assert_eq!(*code, 1000, "{what}: a normal close");
-            assert_eq!(
-                reason, "the agent's connection ended",
-                "{what}: the fixed reason"
-            );
+            assert_eq!(reason, expected, "{what}: the fixed reason");
         }
         other => panic!("{what}: expected a normal close frame, got {other:?}"),
     }
@@ -359,7 +373,7 @@ async fn a_local_exited_frame_relays_its_payload_then_closes_the_socket() {
             ],
             "{kind:?}: the traffic before and the exited frame's payload, nothing else"
         );
-        assert_normal_close(&end, &format!("{kind:?}"));
+        assert_session_ended_close(&end, &format!("{kind:?}"));
         rig.relays_ended(1).await;
         rig.assert_nothing_left(&format!("{kind:?}")).await;
         assert!(
@@ -384,7 +398,7 @@ async fn a_local_exited_frame_without_payload_closes_the_socket_and_relays_no_em
             vec![WsEvent::Binary(b"output".to_vec())],
             "{kind:?}: no empty message"
         );
-        assert_normal_close(&end, &format!("{kind:?}"));
+        assert_session_ended_close(&end, &format!("{kind:?}"));
         rig.relays_ended(1).await;
         rig.assert_nothing_left(&format!("{kind:?}")).await;
     }
@@ -635,7 +649,7 @@ async fn a_relayed_exited_frame_relays_its_payload_then_closes_the_socket() {
             ],
             "{kind:?}"
         );
-        assert_normal_close(&end, &format!("{kind:?}"));
+        assert_session_ended_close(&end, &format!("{kind:?}"));
         rig.relays_ended(1).await;
         rig.assert_released(&format!("{kind:?}")).await;
     }
@@ -651,7 +665,7 @@ async fn a_relayed_exited_frame_without_payload_publishes_no_empty_message_and_c
         rig.agent_sends(kind.frame(&session, b"", EXITED)).await;
         let (data, end) = read_until_closed(&mut ws, &format!("{kind:?}")).await;
         assert_eq!(data, vec![WsEvent::Binary(b"output".to_vec())], "{kind:?}");
-        assert_normal_close(&end, &format!("{kind:?}"));
+        assert_session_ended_close(&end, &format!("{kind:?}"));
         rig.relays_ended(1).await;
         rig.assert_released(&format!("{kind:?}")).await;
         let out = rig.out_of(&session);
@@ -745,7 +759,7 @@ async fn a_storm_of_exited_frames_releases_every_session_once_and_touches_no_oth
     for (kind, ws, _) in open.iter_mut().filter(|(kind, _, _)| !kind.is_vnc()) {
         let (data, end) = read_until_closed(ws, &format!("{kind:?} of the storm")).await;
         assert!(data.is_empty(), "{kind:?}: {data:?}");
-        assert_normal_close(&end, &format!("{kind:?} of the storm"));
+        assert_session_ended_close(&end, &format!("{kind:?} of the storm"));
     }
     rig.relays_ended(16).await;
     let counts = rig.hub.live_session_counts().await;
@@ -766,7 +780,7 @@ async fn a_storm_of_exited_frames_releases_every_session_once_and_touches_no_oth
     for (kind, ws, session) in open.iter_mut().filter(|(kind, _, _)| kind.is_vnc()) {
         rig.agent_sends(kind.frame(session, b"", EXITED)).await;
         let (_, end) = read_until_closed(ws, "a VNC session after the storm").await;
-        assert_normal_close(&end, "a VNC session after the storm");
+        assert_session_ended_close(&end, "a VNC session after the storm");
     }
     rig.relays_ended(24).await;
     rig.assert_nothing_left("after the storm").await;
@@ -787,7 +801,7 @@ async fn a_repeated_exited_frame_of_a_relayed_session_publishes_one_closed_messa
         rig.agent_sends(kind.frame(&session, b"late", DATA)).await;
         let (data, end) = read_until_closed(&mut ws, &format!("{kind:?}")).await;
         assert!(data.is_empty(), "{kind:?}: {data:?}");
-        assert_normal_close(&end, &format!("{kind:?}"));
+        assert_session_ended_close(&end, &format!("{kind:?}"));
         rig.relays_ended(1).await;
         rig.assert_released(&format!("{kind:?}")).await;
         // the closed message goes out from a task of the hub: let the batches finish

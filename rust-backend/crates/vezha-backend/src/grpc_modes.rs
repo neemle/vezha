@@ -327,6 +327,22 @@ const NATS_SESSIONS_PER_SERVER_MAX: usize = 512;
 /// ignored whatever `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` says.
 pub(crate) const TUNNEL_OUT_CLOSED_KIND: &str = "closed";
 
+/// The subject kind of the message that says the agent reported the SESSION over (VEZHA-147: an
+/// exited terminal or docker exec, a stopped VNC capture), as opposed to `closed` (the agent's
+/// stream ended): `vezha.tunnel-out.<session>.ended.<server id>`, an EMPTY body, published by the
+/// node that holds the agent's stream, after the final payload. The browser ends the relay with
+/// the close reason [`SESSION_ENDED_CLOSE_REASON`] instead of the stream-end one, and the
+/// frontend does NOT reconnect on it (a shell that exited must not respawn in a loop), while it
+/// does on any other close. A browser node of the previous version has no kind of that name: it
+/// forwards the message as one empty binary frame (a no-op for a terminal, VNC and exec client)
+/// and keeps its old behaviour for this case (the silence watchdog ends the relay after about
+/// 209 s). Like `closed`, honoured ONLY with the owner token of the session's server.
+pub(crate) const TUNNEL_OUT_ENDED_KIND: &str = "ended";
+
+/// The reason of the close frame of a session the agent reported over (VEZHA-147). The frontend
+/// matches it (`SESSION_ENDED_CLOSE_REASON` in `websocket.service.ts`): change both together.
+pub(crate) const SESSION_ENDED_CLOSE_REASON: &str = "the session ended";
+
 /// The longest the publishing of the `closed` messages of one swept stream may take altogether
 /// (VEZHA-240): a wedged NATS connection (a full client buffer) must not hold a task for good. The
 /// batch is published by a detached task, so this bounds that task, not the stream's cleanup or a
@@ -574,6 +590,12 @@ fn log_session_id(session_id: &str) -> String {
 struct StallSignal {
     closed: AtomicBool,
     wake: Notify,
+    /// VEZHA-147: set by [`AgentHub::end_session_of_agent`], just before the entry's sender goes,
+    /// when the agent reported the SESSION over (as opposed to its stream ending): the relay then
+    /// closes the browser's socket with [`SESSION_ENDED_CLOSE_REASON`], which the frontend does
+    /// not reconnect on. Carried here because every holder of the entry already shares this
+    /// struct; nothing but the relay reads it.
+    session_over: AtomicBool,
 }
 
 impl StallSignal {
@@ -610,6 +632,9 @@ pub(crate) enum TunnelOutVerdict {
     Payload,
     /// The agent's stream ended (VEZHA-240), said by the node that held it: end the relay.
     Closed,
+    /// The agent reported the session over (VEZHA-147): end the relay, with the reason that tells
+    /// the browser not to reconnect.
+    Ended,
 }
 
 /// Counts one batch of `closed` messages as in flight until the task that publishes it ends (or is
@@ -636,11 +661,11 @@ async fn publish_closed_batch(
     published: &AtomicU64,
     server_id: Uuid,
     sessions: Vec<String>,
+    kind: &'static str,
 ) {
     let outcome = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND, async {
         for session_id in sessions.iter().take(NATS_SESSIONS_PER_SERVER_MAX) {
-            let subject =
-                format!("vezha.tunnel-out.{session_id}.{TUNNEL_OUT_CLOSED_KIND}.{server_id}");
+            let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
             if nats.publish(subject, Vec::new().into()).await.is_err() {
                 return false;
             }
@@ -1677,6 +1702,19 @@ impl AgentHub {
         server_id: Uuid,
         sessions: Vec<String>,
     ) {
+        self.publish_end_message(nats, server_id, sessions, TUNNEL_OUT_CLOSED_KIND);
+    }
+
+    /// [`AgentHub::publish_closed`] with the message kind named: `closed` (the stream ended) or
+    /// `ended` (the agent reported the session over, VEZHA-147; the same record, count, bound and
+    /// batch accounting).
+    fn publish_end_message(
+        &self,
+        nats: &Option<async_nats::Client>,
+        server_id: Uuid,
+        sessions: Vec<String>,
+        kind: &'static str,
+    ) {
         let Some(nats) = nats else { return };
         if sessions.is_empty() {
             return;
@@ -1686,7 +1724,7 @@ impl AgentHub {
         let in_flight = ClosedBatchInFlight::start(&self.tunnel_relay.closed_batches_in_flight);
         tokio::spawn(async move {
             let _in_flight = in_flight;
-            publish_closed_batch(&nats, &published, server_id, sessions).await;
+            publish_closed_batch(&nats, &published, server_id, sessions, kind).await;
         });
     }
 
@@ -2401,7 +2439,8 @@ impl AgentHub {
         payload_len: usize,
     ) -> TunnelOutVerdict {
         let (kind, owner) = split_tunnel_out_subject(subject, session_id);
-        if kind == TUNNEL_OUT_CLOSED_KIND && owner.is_none() {
+        // (VEZHA-147: an `ended` message closes as well, so it needs its owner just the same)
+        if (kind == TUNNEL_OUT_CLOSED_KIND || kind == TUNNEL_OUT_ENDED_KIND) && owner.is_none() {
             let counters = &self.tunnel_relay;
             let total = counters
                 .out_closed_unattributed_ignored
@@ -2419,6 +2458,8 @@ impl AgentHub {
             TunnelOutVerdict::Refused
         } else if kind == TUNNEL_OUT_CLOSED_KIND {
             TunnelOutVerdict::Closed
+        } else if kind == TUNNEL_OUT_ENDED_KIND {
+            TunnelOutVerdict::Ended
         } else {
             TunnelOutVerdict::Payload
         }
@@ -2639,7 +2680,9 @@ impl AgentHub {
     /// entry is removed (its sender goes, so the relay reads the bytes still queued, then a closed
     /// channel; the flag is set first, so it sends no stop to an agent that ended the session
     /// itself), a NATS-relayed session of this agent leaves the record and its browser node is told
-    /// with a `closed` message ([`AgentHub::publish_closed`], the message of VEZHA-240). Only the
+    /// with an `ended` message ([`TUNNEL_OUT_ENDED_KIND`], published like the `closed` message of
+    /// VEZHA-240, but telling the browser not to reconnect), a local one sets its `session_over`
+    /// flag the same way for its own relay. Only the
     /// agent the session was opened for may end it. Returns whether a session of this agent was
     /// found. Called AFTER the frame's final payload was relayed (the agent's frames are handled
     /// one at a time, so the order holds), with no lock held.
@@ -2657,7 +2700,10 @@ impl AgentHub {
                 .is_some_and(|tunnel| tunnel.server_id == from_server_id)
                 && let Some(tunnel) = tunnels.remove(session_id)
             {
-                // before the sender goes, as in `close_tunnels_where`
+                // before the sender goes, as in `close_tunnels_where`; the second flag says it
+                // was the agent's session that ended, not its stream (read-only for the
+                // generation, the sweep and the live counts: only the relay reads it)
+                tunnel.stall.session_over.store(true, Ordering::SeqCst);
                 tunnel.stream_ended.store(true, Ordering::SeqCst);
                 found = true;
             }
@@ -2674,7 +2720,14 @@ impl AgentHub {
             }
         };
         if relayed {
-            self.publish_closed(nats, from_server_id, vec![session_id.to_string()]);
+            // the `ended` message, not `closed`: the browser must not reconnect to a shell that
+            // exited (VEZHA-147), while it does after the end of the agent's stream
+            self.publish_end_message(
+                nats,
+                from_server_id,
+                vec![session_id.to_string()],
+                TUNNEL_OUT_ENDED_KIND,
+            );
             found = true;
         }
         found
@@ -2894,6 +2947,15 @@ impl TunnelGuard {
     /// told ([`TunnelGuard::stalled`] wakes the relay that is stuck sending to it).
     pub fn closed_for_stall(&self) -> bool {
         self.stall.closed.load(Ordering::SeqCst)
+    }
+
+    /// True when the hub closed this tunnel because the AGENT reported the session over
+    /// (VEZHA-147: an exited terminal or docker exec, a stopped VNC capture), not because its
+    /// stream ended. The relay then tells the browser [`SESSION_ENDED_CLOSE_REASON`] (no
+    /// reconnect) instead of the stream-end reason. Read after the relay loop has ended: the hub
+    /// sets it before it drops the sender that ends the loop.
+    pub fn agent_ended_session(&self) -> bool {
+        self.stall.session_over.load(Ordering::SeqCst)
     }
 
     /// Resolves when the hub closes this tunnel because its consumer stopped reading

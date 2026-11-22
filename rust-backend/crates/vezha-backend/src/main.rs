@@ -19337,8 +19337,9 @@ async fn run_terminal_local_with_audit(
             tell_stalled_browser(socket).await;
         } else if agent_side_over {
             // (VEZHA-147) a normal close frame, as for a relayed tunnel (VEZHA-240); the bytes
-            // queued before the channel closed were relayed above
-            tell_browser_agent_gone(socket).await;
+            // queued before the channel closed were relayed above. The reason tells a session
+            // the agent ended (no reconnect) from an ended stream (reconnect).
+            tell_browser_agent_side_over(socket, tunnel_guard.agent_ended_session()).await;
         }
     }
     // The stream that owned the session ended (the hub closed the tunnel, VEZHA-199): the
@@ -19409,6 +19410,12 @@ async fn run_terminal_nats_with_audit(
                             // VEZHA-240: the node that held the agent's stream says it ended
                             grpc_modes::TunnelOutVerdict::Closed => {
                                 tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            // VEZHA-147: the agent reported the session over: the close
+                            // reason the frontend does not reconnect on
+                            grpc_modes::TunnelOutVerdict::Ended => {
+                                tell_browser_session_ended(socket).await;
                                 break;
                             }
                             grpc_modes::TunnelOutVerdict::Payload => {}
@@ -19648,7 +19655,7 @@ async fn relay_local_loop(
     if tunnel_guard.closed_for_stall() {
         tell_stalled_browser(socket).await;
     } else if agent_side_over {
-        tell_browser_agent_gone(socket).await;
+        tell_browser_agent_side_over(socket, tunnel_guard.agent_ended_session()).await;
     }
 }
 
@@ -19718,9 +19725,30 @@ const AGENT_GONE_CLOSE_REASON: &str = "the agent's connection ended";
 /// frame, bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
 /// cleanup as for a stop and drops the socket).
 async fn tell_browser_agent_gone(socket: &mut WebSocket) {
+    tell_browser_close(socket, AGENT_GONE_CLOSE_REASON).await;
+}
+
+/// The same close frame with the reason of a session the AGENT reported over (VEZHA-147): the
+/// frontend reconnects after any other close, never after this one (a shell that exited must not
+/// respawn in a loop).
+async fn tell_browser_session_ended(socket: &mut WebSocket) {
+    tell_browser_close(socket, grpc_modes::SESSION_ENDED_CLOSE_REASON).await;
+}
+
+/// The close frame of a local tunnel whose channel the hub closed (VEZHA-147): the session-ended
+/// one when the agent reported the session over, the stream-end one otherwise.
+async fn tell_browser_agent_side_over(socket: &mut WebSocket, session_ended: bool) {
+    if session_ended {
+        tell_browser_session_ended(socket).await;
+    } else {
+        tell_browser_agent_gone(socket).await;
+    }
+}
+
+async fn tell_browser_close(socket: &mut WebSocket, reason: &'static str) {
     let frame = axum::extract::ws::CloseFrame {
         code: AGENT_GONE_CLOSE_CODE,
-        reason: AGENT_GONE_CLOSE_REASON.into(),
+        reason: reason.into(),
     };
     let _ = tokio::time::timeout(
         STALLED_TUNNEL_CLOSE_WAIT,
@@ -19873,6 +19901,12 @@ async fn relay_nats_loop(
                             // VEZHA-240: see run_terminal_nats_with_audit
                             grpc_modes::TunnelOutVerdict::Closed => {
                                 tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            // VEZHA-147: the agent reported the session over: the close
+                            // reason the frontend does not reconnect on
+                            grpc_modes::TunnelOutVerdict::Ended => {
+                                tell_browser_session_ended(socket).await;
                                 break;
                             }
                             grpc_modes::TunnelOutVerdict::Payload => {}
