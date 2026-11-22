@@ -161,7 +161,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody / the_eleventh_unverified_email_channel_of_a_user_is_refused / twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day (dedicated tests; was a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard)",
-        "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity was usable as a spam relay by anyone who can register accounts (VEZHA-235 bounds the total: a global daily ceiling, a per-source and a per-recipient-domain budget in `verification_mail_guard`; registration itself is still the owner's to harden); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
+        "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, and any other alias a mail provider offers (the Unicode and the punycode spelling of a domain are ONE address since VEZHA-236: `fold_domain` takes the Unicode spelling to its punycode form in the key); one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity was usable as a spam relay by anyone who can register accounts (VEZHA-235 bounds the total: a global daily ceiling, a per-source and a per-recipient-domain budget in `verification_mail_guard`; registration itself is still the owner's to harden); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
         "a_refused_mail_leaves_no_code_and_does_not_block_the_next_send (dedicated test, was a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_stores_no_code (was send_otp_to_an_address_that_does_not_parse_still_stores_the_code)",
@@ -5865,6 +5865,561 @@ fn the_send_log_key_folds_case_display_names_quotes_plus_tags_and_gmail_dots_onl
     // text that is no mailbox is never mailed: kept as it stands, never folded into a mailbox
     assert_ne!(key("victim+1"), plain);
     assert_eq!(key("not an address"), key(" NOT an Address "));
+}
+
+/// VEZHA-236: the keys of ASCII addresses are byte for byte the keys the code had BEFORE the IDN
+/// folding (the expected digests were captured from the base code, and are the SHA-256 of the
+/// folded text), so every hash already stored in `email_verification_sends` stays valid. A
+/// trailing dot, a plus tag, Gmail dots, a sub-domain and `xn--` labels (valid or not) are
+/// exactly as they were.
+#[test]
+fn the_send_log_keys_of_ascii_addresses_are_unchanged_by_the_idn_folding() {
+    let key = super::email_verify_address_key;
+    for (address, expected) in [
+        (
+            "person@vezha.test",
+            "99b7da6d3352423d902cb4f612e1d3d4b4dc3503c3133446caa1aa2599ee8c39",
+        ),
+        (
+            " Person+Tag@VEZHA.Test\t",
+            "99b7da6d3352423d902cb4f612e1d3d4b4dc3503c3133446caa1aa2599ee8c39",
+        ),
+        (
+            "victim@vezha.test",
+            "f2935e12d9363e6bcfb5b28de750e0bad9f7828d0a34125c8131e2888234c9d4",
+        ),
+        (
+            "pe.rson@vezha.test",
+            "5d8c83a3a5396351a6962c3b0925ac3b1d6e10457411e9092dfe68c165c836a4",
+        ),
+        (
+            "a@sub.vezha.test",
+            "57997aece392d124e2a3ab6cf3c7d677ec79124af6b48423c2d058d358198900",
+        ),
+        (
+            "a@x.test.",
+            "09e0eb7f359dea78846b996d87ec71d7b9e86ebb11280de1cd6dc7282d3ad188",
+        ),
+        (
+            "a@gmail.com",
+            "75f4499b59200d38f057e967e297590ab2ebaad09283ddcb3e66ffb1f1a9f395",
+        ),
+        (
+            "A.b@GoogleMail.com",
+            "86ca2ad27318696b41cfc650acfad97bb32194c43e119e465a16359ea74c7105",
+        ),
+        (
+            "a@xn--bcher-kva.example",
+            "ef83345aeee63349b2221a7e1975c381d7a61548502fcbd0cdb06eaca1a15801",
+        ),
+        (
+            "A@XN--BCHER-KVA.Example",
+            "ef83345aeee63349b2221a7e1975c381d7a61548502fcbd0cdb06eaca1a15801",
+        ),
+        (
+            "a@xn--bcher-kva.example.",
+            "6f5008cfbb7fc53d579c8abc73132350e9c7416432d4455795e6740731d808f4",
+        ),
+        // an `xn--` label that is not valid punycode is ASCII: kept as it stands (never folded
+        // into another domain, never a panic)
+        (
+            "a@xn--bcher.example",
+            "eeea5729454ce223cd8659023f6424a11a66e4a71bf8a7ee93eff956919beeb0",
+        ),
+    ] {
+        assert_eq!(key(address), expected, "{address:?}");
+    }
+}
+
+/// VEZHA-236 QA: a wider table than the dev's twelve, every digest captured by RUNNING the BASE code
+/// (`fac34ccb`, before the IDN folding) on the same text: plus tags, quoted and unquotable local
+/// parts, display names, brackets, IP-literal and single-label domains, underscores, hyphens and
+/// empty labels, trailing dots, texts that are no mailbox, the Gmail alias, 63/64-byte labels, a
+/// 253-byte domain and 130 labels. Whether `Mailbox` accepts a text or refuses it, the key is the
+/// base key.
+#[test]
+fn the_send_log_keys_of_a_wide_ascii_table_are_the_base_keys() {
+    let key = super::email_verify_address_key;
+    let l63 = "a".repeat(63);
+    let l64 = "a".repeat(64);
+    let dom253 = format!("{l63}.{l63}.{l63}.{}", "a".repeat(61));
+    let many = vec!["a"; 130].join(".");
+    let wide: Vec<(String, &str)> = vec![
+        (
+            format!("a@{l63}.example"),
+            "82d21a29b6f5bdda3147ac02e4840060c040a331fde6d93a90ef0595122ebc32",
+        ),
+        (
+            format!("A@{}.EXAMPLE", l63.to_uppercase()),
+            "82d21a29b6f5bdda3147ac02e4840060c040a331fde6d93a90ef0595122ebc32",
+        ),
+        (
+            format!("a@{l64}.example"),
+            "308ca6dca98ffea33fe40e9e0bd671c8fe85c2d3f36d09dd1778462deb885f1e",
+        ),
+        (
+            format!("a@{dom253}"),
+            "272711c51aa4eeaefba0a63237045a90a2297fb1be0932b3a2bb5f7614d9b546",
+        ),
+        (
+            format!("a@{many}"),
+            "2e382e25ca904799b50bd8a2e1e51c46f825a2c75160440a4ef3323f5c473e9e",
+        ),
+    ];
+    for (address, expected) in &wide {
+        assert_eq!(key(address), *expected, "{:.40}...", address);
+    }
+    for (address, expected) in [
+        (
+            "a.b.c+tag@gmail.com",
+            "48ddb93f0b30c475423fe177832912c5bcdce3cc72872f8051627967ef278e08",
+        ),
+        (
+            "a@xn--bcher.example",
+            "eeea5729454ce223cd8659023f6424a11a66e4a71bf8a7ee93eff956919beeb0",
+        ),
+        (
+            "a@xn--.example",
+            "cbd58dc0237e570be0d319698b1b3ba8fa16a52146b1592de89e692bf1b1dad0",
+        ),
+        (
+            "Name <a@x.test>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"Name Q\" <A@X.TEST>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"a\"@x.test",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"a b\"@x.test",
+            "a2f418fcf4cdec024dff14ea49175bc0dd1b96d492a8c5aa190f1e86a0c16d73",
+        ),
+        (
+            "\"a+b\"@x.test",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"a\\\"b\"@x.test",
+            "6a4c8599606661a294162e9f0fd9a79c44e76d6d6d9f9126a773337986ff4571",
+        ),
+        (
+            "+a@x.test",
+            "f4f452ca34d44b03df260bde40bfaa2483bb4f8fa137a4bb260f70a5f1c5caa6",
+        ),
+        (
+            "a+@x.test",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "a@[127.0.0.1]",
+            "a39e1b246d90095f7e8269bf4bf6e20f96f3abe29cdbaf69c0bb7d51867daf39",
+        ),
+        (
+            "A@[IPv6:::1]",
+            "7c2024aa6abde9ee7b00235a46ef754eef54b68668b8fd1727e4f136b564524f",
+        ),
+        (
+            "a@localhost",
+            "9d3fd119004615d0dbda17baef620540c62501962cf444388b775773a589117f",
+        ),
+        (
+            "A@LOCALHOST",
+            "9d3fd119004615d0dbda17baef620540c62501962cf444388b775773a589117f",
+        ),
+        (
+            "a@b",
+            "7508d8b5018ea640b85269861a101203f0c26900555268e930025dac844b0f35",
+        ),
+        (
+            "a@x_y.test",
+            "12619616d20ae797e7dd3d63c05719e5c514b252c959079cccefcdd2f057d230",
+        ),
+        (
+            "a@-x.test",
+            "9929ea9e92a5f11569cb25e681cf5980394a875d6ab608e5ba65112bd5936039",
+        ),
+        (
+            "a@x-.test",
+            "aa784d2d4318c4ec9c31e4400181b79c0fce80f713ccfd96a9a87c12b598234a",
+        ),
+        (
+            "a@x..test",
+            "883219e63d24508d25283a9e5dfc5a7aa49b7cc158230012ee9a83b6571c628b",
+        ),
+        (
+            "a@.x.test",
+            "839b88961b0c335b3a68503e9d405ddeb16a5ba7ab0c8b40ccd6570cf0fd8c4b",
+        ),
+        (
+            "a@x.test..",
+            "35eabcbb160d00a5e7caef69a6a86376f854bf4bb45667084909c27acea4d0e3",
+        ),
+        (
+            "  a@x.test  ",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "a\n@x.test",
+            "32ed8c249e40e5280eeca16bbadcd01b68a1bf8c82e34ff520e4a166912c107c",
+        ),
+        (
+            "a@x.test\n",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            "not an address",
+            "f8121aab13d54c46a7450875d829bad124290ef43721080fa35b8111c19a4a9d",
+        ),
+        (
+            "a@@x.test",
+            "c8f2259507553ba0db7e4792118b4831afed338566d971e68b3aec38938fcd8f",
+        ),
+        (
+            "a b@x.test",
+            "a2f418fcf4cdec024dff14ea49175bc0dd1b96d492a8c5aa190f1e86a0c16d73",
+        ),
+        (
+            "a(comment)@x.test",
+            "ab45e7594f8c27b92cab8033565b77cb8e5f35abfbb68fb01dec670e7e52236d",
+        ),
+        (
+            "<a@x.test>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "Name<a@x.test>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "a@x.test, b@y.test",
+            "8faa625df1f75a510638c20ac1fc5bc75d3c054778fd10acd40cc4242fc8b0b5",
+        ),
+        (
+            "a.b@GMAIL.COM",
+            "86ca2ad27318696b41cfc650acfad97bb32194c43e119e465a16359ea74c7105",
+        ),
+        (
+            "a@GOOGLEMAIL.COM.",
+            "2991596043f5b29115a7b5f5b10e51a649f0c799170f3e5704137b2a5490468c",
+        ),
+        (
+            "a@mail.example",
+            "a0b4729af601ef5e56bbd00a479759829f3e075f83254384d29838d0df35cbf6",
+        ),
+        (
+            "a@example",
+            "c7a46d9b72b6ae7a7ad6a56a62deccc546365354d351f7489718ac82530dbcc8",
+        ),
+        (
+            "a-b@example.com",
+            "29728d50f93d4ebec7874d4c93696269865821c12271a95df859ec64776636d0",
+        ),
+        (
+            "a@1.2.3.4",
+            "6ce0863f71ed3062073577fc39d034fc65d73b731b6c326c8457b37539a671e8",
+        ),
+        (
+            "a@0x7f.1",
+            "c0b49fc45a2b53bba534558e5c0f9fd6b315f7a27dc0d53d89cc07621931d936",
+        ),
+        (
+            "a@xn--a-ecp.ru",
+            "adc006d5e780e2a519ef970c9582c048686a7e9286d50d1b235881294859213d",
+        ),
+        (
+            "a@xn--80ak6aa92e.com",
+            "223f9b81e4a5e5972f7463423043f1e2878994082578e261dfba530fe66eda72",
+        ),
+    ] {
+        assert_eq!(key(address), expected, "{address:?}");
+    }
+}
+
+/// VEZHA-236 QA: what UTS 46 maps is ONE domain for the cap, and the cap only gets stronger by it:
+/// a circled, full-width or ligature spelling of a plain domain (the mapping is the one lettre
+/// validates the address with, `idna::domain_to_ascii`) shares that domain's allowance, so a
+/// Unicode spelling gives an attacker no more than the plain ASCII address does, and spelling a
+/// victim's domain that way spends the victim's cap exactly as the ASCII address would. Gmail's
+/// dot and alias folding apply to the folded domain. Whatever the parser refuses is not folded
+/// (its keys are the base keys, see the tests above).
+#[test]
+fn the_send_log_key_treats_a_domain_uts46_maps_to_ascii_as_that_domain() {
+    let key = super::email_verify_address_key;
+    for (mapped, plain) in [
+        ("a@\u{24d0}.example", "a@a.example"),
+        ("a@\u{ff21}.example", "a@a.example"),
+        ("a@\u{fb01}.example", "a@fi.example"),
+        ("a@\u{2167}.example", "a@viii.example"),
+        // the digraph dz (U+01C6) is a letter of its own in UTS 46 (valid, not mapped): only its
+        // capital form folds into it, and it is not the two letters d and z
+        ("a@\u{1c4}.example", "a@\u{1c6}.example"),
+        ("a@x\u{ad}.example", "a@x.example"),
+        // the folded domain is a Gmail domain: the dots and the alias fold as for ASCII
+        ("a.b@\u{ff47}mail.com", "ab@gmail.com"),
+        ("A.B@\u{ff47}oogle\u{ff4d}ail.com", "ab@gmail.com"),
+    ] {
+        assert_eq!(key(mapped), key(plain), "{mapped:?} is {plain:?}");
+    }
+    // the Greek final sigma and the German sharp s stay themselves (non-transitional), and fold with
+    // their own punycode, not with the ASCII look-alike
+    assert_ne!(key("a@fa\u{df}.de"), key("a@fass.de"));
+    assert_ne!(key("a@\u{1c6}.example"), key("a@dz.example"));
+    assert_ne!(
+        key("a@\u{3b2}\u{3ac}\u{3c2}.gr"),
+        key("a@\u{3b2}\u{3ac}\u{3c3}.gr")
+    );
+    // a homoglyph (Cyrillic a) is another domain, folded to its punycode
+    assert_ne!(key("a@\u{430}pple.com"), key("a@apple.com"));
+    assert_eq!(key("a@\u{430}pple.com"), key("a@xn--pple-43d.com"));
+}
+
+/// VEZHA-236: the Unicode and the punycode spelling of one domain are ONE address for the cap (the
+/// QA of VEZHA-201 found them as two keys: lettre validates an IDN domain but keeps the text as
+/// written). Case, composed and decomposed forms, full-width characters and a display name or a
+/// +tag around it fold the same way; another domain, another local part and the dotted spelling stay
+/// apart.
+#[test]
+fn the_send_log_key_folds_the_unicode_and_punycode_spellings_of_a_domain() {
+    let key = super::email_verify_address_key;
+    let punycode = key("a@xn--bcher-kva.example");
+    for same in [
+        "a@b\u{fc}cher.example",
+        "A@B\u{dc}CHER.Example",
+        "a@bu\u{308}cher.example",
+        "Name <a+tag@b\u{fc}cher.example>",
+        "\"a\"@b\u{fc}cher.example",
+        " a@b\u{fc}cher.example\n",
+        "a@B\u{fc}cher.EXAMPLE",
+        "a@xn--bcher-KVA.example",
+        // full-width letters and the ideographic full stop are the same domain to UTS 46
+        "a@b\u{fc}cher\u{3002}example",
+        "a@\u{ff42}\u{fc}cher.example",
+    ] {
+        assert_eq!(key(same), punycode, "{same:?} is the same domain");
+    }
+    // the very same key as the ASCII text of the folded mailbox (nothing else is hashed)
+    {
+        use sha2::Digest;
+        assert_eq!(
+            punycode,
+            hex::encode(sha2::Sha256::digest(b"a@xn--bcher-kva.example"))
+        );
+    }
+    // the German sharp s is kept (non-transitional processing), and folds with its punycode form
+    assert_eq!(
+        key("a@fa\u{df}.de"),
+        key("a@xn--fa-hia.de"),
+        "sharp s is its own letter"
+    );
+    assert_ne!(key("a@fa\u{df}.de"), key("a@fass.de"));
+    // a trailing dot: the mailbox parser refuses it (`InvalidInput`), so such a text is never
+    // mailed and is keyed as it stands (the lower-cased text, as before): another address than
+    // the dotless domain, in either spelling, and not folded (nothing to protect: no mail goes out)
+    {
+        use sha2::Digest;
+        assert!(
+            "a@b\u{fc}cher.example."
+                .parse::<lettre::message::Mailbox>()
+                .is_err()
+        );
+        assert_eq!(
+            key("a@B\u{dc}cher.example."),
+            hex::encode(sha2::Sha256::digest("a@b\u{fc}cher.example.".as_bytes()))
+        );
+        assert_ne!(key("a@b\u{fc}cher.example."), punycode);
+        assert_ne!(key("a@xn--bcher-kva.example."), punycode);
+    }
+    // everything else stays apart
+    for other in [
+        "b@b\u{fc}cher.example",
+        "a@b\u{fc}cher.example.test",
+        "a@sub.b\u{fc}cher.example",
+        "a@bucher.example",
+        "a@b\u{fc}cher.example2",
+        "a@b\u{f6}cher.example",
+    ] {
+        assert_ne!(key(other), punycode, "{other:?} is another address");
+    }
+    // Unicode in the local part is not folded (only the domain has an ASCII form)
+    assert_ne!(key("\u{fc}@bu.example"), key("u@bu.example"));
+    // the Gmail alias folding is unchanged and still applies
+    assert_eq!(key("p.erson@gmail.com"), key("person@googlemail.com"));
+}
+
+/// VEZHA-236: a domain IDNA refuses, a label that is too long, an empty label and a trailing dot
+/// never panic and are keyed exactly as before (the lower-cased text when the text is no mailbox,
+/// the lower-cased mailbox otherwise): the refusals of the channel route are not this key's.
+#[test]
+fn the_send_log_key_of_an_invalid_idn_domain_is_the_old_one_and_never_panics() {
+    use sha2::Digest;
+    let key = super::email_verify_address_key;
+    let long_label = "\u{fc}".repeat(70);
+    let ascii_long = "a".repeat(70);
+    let many = (0..130).map(|_| "\u{fc}").collect::<Vec<_>>().join(".");
+    for text in [
+        "a@\u{fc}.".to_string(),
+        "a@.\u{fc}".to_string(),
+        "a@\u{fc}..example".to_string(),
+        "a@xn--.example".to_string(),
+        "a@xn--\u{fc}.example".to_string(),
+        "a@\u{200d}.example".to_string(),
+        "a@-\u{fc}.example".to_string(),
+        "a@\u{fc}".to_string(),
+        "a@@\u{fc}.example".to_string(),
+        "a@\u{fffd}.example".to_string(),
+        "a@\u{202e}.example".to_string(),
+        format!("a@{long_label}.example"),
+        format!("a@{ascii_long}.example"),
+        format!("a@{many}"),
+        "@\u{fc}.example".to_string(),
+        "\u{fc}".to_string(),
+        "".to_string(),
+    ] {
+        let hash = key(&text);
+        assert_eq!(hash.len(), 64, "{text:?}");
+        // a text the mailbox parser refuses is keyed as the trimmed lower-cased text, as it was
+        if text.parse::<lettre::message::Mailbox>().is_err() {
+            assert_eq!(
+                hash,
+                hex::encode(sha2::Sha256::digest(text.trim().to_lowercase().as_bytes())),
+                "{text:?} is no mailbox: the key is its lower-cased text"
+            );
+        }
+    }
+    // a refused IDN is never folded into a valid domain's key
+    assert_ne!(key("a@xn--.example"), key("a@.example"));
+    assert_ne!(key(&format!("a@{long_label}.example")), key("a@example"));
+}
+
+/// VEZHA-236: through the route and the database, the Unicode, the punycode, the upper-case and
+/// the decomposed spellings of one domain share ONE row of the send log and ONE allowance of three
+/// mails an hour (a send counts when it is attempted, so the count does not depend on whether the
+/// SMTP stub takes a Unicode recipient).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn unicode_and_punycode_spellings_of_one_domain_share_one_address_cap() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let spellings = [
+        "idn@xn--bcher-kva.example",
+        "idn@b\u{fc}cher.example",
+        "IDN@B\u{dc}CHER.Example",
+        "Name <idn@bu\u{308}cher.example>",
+        "idn+x@XN--bcher-kva.example",
+    ];
+    for (n, address) in spellings.iter().enumerate() {
+        add_email_channel(&built, n as u32 + 1, "owner_user_id", address).await;
+    }
+    let mut answers = Vec::new();
+    for n in 1..=spellings.len() as u32 {
+        answers.push(send_to(&built, Who::Owner, &channel_uuid(n)).await);
+    }
+    let capped = answers.iter().filter(|a| is_address_capped(a)).count();
+    assert_eq!(
+        capped,
+        2,
+        "the first three spellings are attempted, the other two are refused by the one cap: {:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    assert!(
+        answers[3..].iter().all(is_address_capped),
+        "the fourth and fifth are the capped ones"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "1",
+        "one domain, one mailbox, one row"
+    );
+}
+
+/// VEZHA-236 QA: the folded domain is ONE allowance for different USERS and for the fixture
+/// channels too (the cap belongs to the address, not to the spelling or to whoever types it): the
+/// owner's punycode channel, the viewer's Unicode channel and the owner's decomposed channel are
+/// three attempts, the fourth spelling (by anyone) is refused; a domain that only looks alike (another
+/// letter, another label) has its own allowance. A domain UTS 46 maps onto a plain ASCII one (a
+/// circled letter) is that ASCII domain for the cap: it can only strengthen the cap, and it gives
+/// its user no more than the ASCII address does.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn unicode_and_punycode_spellings_share_one_allowance_across_users_and_channels() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET config_json = '{\"email\":\"Shared@B\u{dc}cher.Example\"}' \
+         WHERE id = '{viewer_channel_id}'",
+    )
+    .await;
+    add_email_channel(&built, 1, "owner_user_id", "shared@xn--bcher-kva.example").await;
+    add_email_channel(&built, 2, "owner_user_id", "shared@bu\u{308}cher.example").await;
+    add_email_channel(&built, 3, "owner_user_id", "shared@\u{24d0}.example").await;
+    add_email_channel(&built, 4, "owner_user_id", "shared@a.example").await;
+    add_email_channel(&built, 5, "owner_user_id", "shared@b\u{f6}cher.example").await;
+    add_email_channel(&built, 6, "owner_user_id", "shared@b\u{fc}cher.example2").await;
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+
+    let first = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    let second = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    let third = send_to(&built, Who::Owner, &channel_uuid(2)).await;
+    for (n, answer) in [&first, &second, &third].into_iter().enumerate() {
+        assert!(
+            !is_address_capped(answer),
+            "attempt {} is not capped: {}",
+            n + 1,
+            answer.text()
+        );
+    }
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+    let fourth = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert!(is_address_capped(&fourth), "{}", fourth.text());
+    skip_resend_guard(&built, Uuid::parse_str(&channel_uuid(1)).expect("a uuid")).await;
+    let fifth = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    assert!(is_address_capped(&fifth), "{}", fifth.text());
+
+    // the look-alikes have allowances of their own: another letter, another top label, and the two
+    // ASCII spellings of the circled letter share a third one
+    for n in [5, 6] {
+        let sent = send_to(&built, Who::Owner, &channel_uuid(n)).await;
+        assert!(!is_address_capped(&sent), "channel {n}: {}", sent.text());
+    }
+    let circled = send_to(&built, Who::Owner, &channel_uuid(3)).await;
+    assert!(!is_address_capped(&circled), "{}", circled.text());
+    let plain = send_to(&built, Who::Owner, &channel_uuid(4)).await;
+    assert!(
+        !is_address_capped(&plain),
+        "second attempt of that one: {}",
+        plain.text()
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "4",
+        "bücher.example, böcher.example, bücher.example2 and a.example: one row each"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT sum(cardinality(sent_at))::text FROM email_verification_sends"
+        )
+        .await,
+        "7",
+        "3 on the shared domain, 1 + 1 + 2 on the others"
+    );
 }
 
 /// TL review: the plus-tag bypass the QA measured (40 mails to one mailbox in 5 s under fresh
