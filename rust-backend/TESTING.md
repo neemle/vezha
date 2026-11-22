@@ -1159,9 +1159,9 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   is cast, so one malformed row hides itself and cannot fail the list (PostgreSQL 16 or later;
   the pinned image is 18). The predicate is `IncidentVisibility::ManagerScope` in
   `src/incident_visibility.rs`, the only place; Viewer, Admin, Owner and platform admin are
-  unchanged. Owner notes, not changed here: a Manager can still acknowledge any non-global
-  incident of the cluster by id (VEZHA-124); a Manager targeted by one rule sees that rule's
-  incidents on every server of the cluster, which is the rule's own reach.
+  unchanged. Owner note, not changed here: a Manager targeted by one rule sees that rule's
+  incidents on every server of the cluster, which is the rule's own reach. (A Manager could
+  still acknowledge any non-global incident of the cluster by id; fixed by VEZHA-124, below.)
 
   QA of VEZHA-122 (text only; the first two are owner notes, not changed here):
   - *Group incidents, the alternative.* A group (`alert_rule_groups`) has no target column, the
@@ -1208,6 +1208,69 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
     evaluator itself writes none; `unwrap_or_default` of its own serialisation would write an empty
     text) fails that query for the whole server on every telemetry batch; left alone as outside this
     ticket (`alert_eval.rs` is out of its scope).
+- **Acknowledging an incident (VEZHA-124).** `POST .../incidents/{id}/acknowledge` (database
+  only) answers, in this order: 404 `0x00040016` unknown cluster, 403 `0x00040017` no access,
+  404 `0x00040018` unknown incident (or one of another cluster), 403 `0x00040019` a Viewer,
+  403 `0x0004001A` a Manager of a global incident (the role gates), then the visibility of the
+  list: an incident the list hides from the caller (a non-global incident that no rule of the
+  cluster targeting the Manager opened, VEZHA-122; Admin, Owner and platform admin see all)
+  answers as an unknown id, 404 `0x00040018`, the same bytes (`ensure_incident_visible`, the
+  predicate of the list and the by-id reads). The write is ONE statement, `ACKNOWLEDGE_INCIDENT_SQL`
+  (a `WITH` of the guarded `UPDATE ... WHERE acknowledged_at IS NULL` and the event and audit
+  inserts that read from it; no transaction, the precedent is `ISSUE_LICENSE_SQL`), so the first
+  acknowledge sets the acknowledger and time and writes exactly one incident event (kind
+  `Acknowledged`, the evaluator's PascalCase naming next to `AlertTriggered`,
+  `GroupAlertTriggered` and `AutoResolved`; the message is `Acknowledged by <user id>`) and one
+  `AcknowledgeIncident` audit row; every later call (the same or another user, sequential or
+  parallel, from one backend or several) answers the same 200 body (the first acknowledger and
+  time) and writes nothing. The events route lists the new event after the evaluator's, with the
+  existing four fields; an incident acknowledged before this change has no event and gets none.
+  No NATS message is published: no event kind of the evaluator is published by the event (the
+  evaluator publishes `vezha.incident.started` / `resolved` itself). Notes, not changed here:
+  - *Owner decision: an ENDED incident is still acknowledged.* An incident is ended when
+    `ended_at` is set (the evaluator's `AutoResolved` sets it and `resolve_stale_incidents` marks
+    nothing else; there is no status column), whichever user or evaluator ended it. The web UI's
+    incident list shows the Acknowledge button on every unacknowledged incident, ended ones
+    included (`isNew`), and its click handler has no error branch, so a refusal (a new 409) would
+    be a button that does nothing on every click. The answer is kept as it was (200, the end
+    untouched); refusing it needs the button hidden for an ended incident first (frontend) and
+    then one guard `AND ended_at IS NULL` plus a code in the statement.
+  - *The audit row is now part of the statement.* It used to be written by a second statement
+    whose failure was only counted (`audit_write_failures`); now a failing audit insert fails the
+    acknowledge with the 500 of a database error and acknowledges nothing (nothing writes to
+    `audit_log` that can fail here: no foreign key but the cluster the handler just read).
+  - *Role gates before the incident's existence for a Viewer.* The incident is loaded before the
+    Viewer gate, so a Viewer gets 403 for an incident id that exists (hidden or not) and 404 for
+    one that does not: an id probe, as before (ids are random UUIDs). Closing it means moving the
+    Viewer gate before the load, which changes the unknown-id answer of a Viewer.
+  - *The visibility check and the write are two statements*, as the by-id reads and their
+    answer are: a Manager de-targeted between them still acknowledges that one incident.
+  Planted failures (run once, not kept): the visibility call removed fails the three
+  Manager tests (`a_manager_acknowledges_what_a_rule_of_theirs_opened...`,
+  `the_manager_acknowledges_exactly_the_incidents_the_list_shows_them` and the plain
+  `the_acknowledge_is_one_statement...`); the audit insert reading from the incident instead of
+  from `acked` (an unconditional row) fails the second-acknowledge, both parallel tests and the
+  plain test.
+
+  QA of VEZHA-124 (three tests, text only otherwise; the first is an owner note, not changed here):
+  - *The audit failure policy differs from VEZHA-214.* Every other audit row of the backend is
+    written by `write_audit_log`, whose failure is only counted and never fails the call; the
+    acknowledge is now the one route whose audit row is part of an atomic statement, so a failing
+    audit insert answers 500 `0x00FF0002` (the database's text is not shown) and acknowledges
+    nothing (no event, no row, the caller can retry), and the failure is logged by `db_error` but
+    not counted in `audit_write_failures`. The alternative (the audit row from a second statement)
+    cannot give "exactly one audit row" without a transaction, which the shared connection does not
+    allow. Pinned by `a_failing_audit_insert_fails_the_acknowledge_and_acknowledges_nothing`.
+  - *The hidden answer is the unknown-id answer in every header*, not only the content type that
+    `wire_bytes` compares: `a_hidden_incident_answers_the_acknowledge_with_every_header_of_an_unknown_id`.
+  - *An ended incident acknowledged later lists its event after the `AutoResolved` one* (the events
+    route orders by `created_at`) and keeps its end:
+    `acknowledging_an_ended_incident_lists_its_event_after_the_resolution`.
+  - *Planted failures of the QA* (run once, not kept): the event insert not reading from `acked`
+    fails the second-acknowledge test, both parallel tests and the events-route test; the
+    visibility check moved AFTER the write fails only
+    `a_manager_acknowledges_what_a_rule_of_theirs_opened...` (its `a refusal writes nothing`
+    assertion; the by-id consistency test checks the answer, not the footprint).
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
@@ -1694,9 +1757,10 @@ an agent that is really connected to the hub.
   (VEZHA-219, `current_authority`: no extra query, and a token that gave no verdict, `Unknown` or
   `NoClaim`, never lowered that flag, so it cannot lower this path either). The fake agent's
   sample now carries three processes (`fake_agent::sample_process_entries`: nginx, a backup job with
-  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so every live-telemetry
-  snapshot shows `processEntries`: `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
-  are the five roles side by side. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
+  `--password=S3CR3T-CMDLINE-VALUE`, a kernel thread with no executable), so the live-telemetry
+  snapshots of a stream that asks for the processes show `processEntries` (since VEZHA-152 only
+  such a stream does, see the next entry): `live_telemetry_command_lines_as_{viewer,manager,cluster_admin,owner,platform_admin}`
+  are the five roles side by side, on `?includeProcesses=true`. Dedicated tests: `telemetry_redaction_tests.rs` (plain: the
   builder, the shared sample, every section combination, the DTO keys, the level),
   `live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only` (real tables),
   `live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone`,
@@ -1727,6 +1791,37 @@ an agent that is really connected to the hub.
   Tests: `a_favourite_pattern_with_arguments_is_shown_below_admin_as_its_executable` (plain table),
   `a_favourite_stored_with_a_command_line_is_shown_whole_to_admins_and_as_its_executable_to_the_rest`
   (the route against the real tables, five callers).
+- **Process sections of the live-telemetry stream follow `includeProcesses` (VEZHA-152).**
+  `GET .../servers/{id}/live-telemetry` always put `processGroups` and `processEntries` in every
+  event, with the process data of the sample, whatever `includeProcesses` said (the flag only
+  registered the viewer so the agent's process collector was switched on; the VEZHA-48 snapshots
+  showed the keys, and since VEZHA-215 the fake agent's three processes showed the data too).
+  `build_telemetry_dto` now gates both on the flag (`TelemetrySections.processes`) exactly as it
+  gates services and containers. *Shape decision: the keys are ABSENT, not empty arrays,* when the
+  stream did not ask: the DTO fields are `Option` with `skip_serializing_if` like every other
+  optional section, so the whole family behaves one way, and an empty array would still tell a
+  client "the server has no processes" when it was never asked. The only consumer, the Processes
+  page (`process-list.component.ts`), opens `?includeProcesses=true` and already guards
+  `if (data.processEntries)`; the live view, the containers page and the historical view read other
+  fields, so no frontend change was needed. When the stream DID ask, the two keys are always there
+  (an empty array for a sample without processes: the key answers the flag, not the data) and the
+  event is byte for byte what it was (same names, order, values; the VEZHA-215 redaction is
+  unchanged). The flags are fixed when the stream opens (the SSE route has no subscribe message),
+  so a stream cannot be toggled; two streams of one server each follow their own flag. Nothing else
+  in the event changed (the freshness rules and the per-node counters are other code). Snapshots
+  re-recorded because they pinned the defect (the body lost the two keys, the request is as
+  before): `live_telemetry_viewer_first_two_events`,
+  `live_telemetry_default_flags_omit_services_and_containers`,
+  `live_telemetry_authenticated_by_the_auth_cookie`, `live_telemetry_ignores_the_cluster_of_the_path`;
+  the five `live_telemetry_command_lines_as_*` cases now ask `?includeProcesses=true` (the body is
+  the one recorded before, the request line changed), so they still pin the redaction. Tests:
+  `telemetry_redaction_tests.rs` (plain: no key and no datum for any combination of the other flags
+  and either level, the rest of the event unchanged and in the same order; the byte-exact event of
+  a stream that asked; empty arrays for an empty sample),
+  `live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role`
+  and `live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag` (real
+  tables, a sample with a process group and three entries). A change that puts the sections back
+  into every event fails all of them.
 - **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
   (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
   logs route are checked AFTER the role and membership check of each route and before anything goes
@@ -3222,6 +3317,50 @@ terminals, one closed, count 0 with one still open).
   `activeVncSessions` of the customer list are still the constants `false` and 0 (those handlers are not part
   of this slice; the hub has the per-server count, `live_session_counts_of`).
 
+### The dashboard WebSocket takes no token in the URL (VEZHA-143, also VEZHA-99)
+
+`GET /api/platform-admin/dashboard` used to accept the access token as `?token=`, although the terminal / VNC /
+docker-exec tunnels and the SSE streams had dropped it (TASK-039-D) and answer 401 to it. Found by VEZHA-48 over a
+real loopback socket, and the observed confirmation of VEZHA-99 (found by reading the code): one fix covers both.
+The dashboard now reads its credential with `extract_bearer_token`, the function every tunnel and stream already
+uses (the `Authorization: Bearer` header, else the `auth_token` cookie), and no longer reads the query string at
+all (`DashboardTokenQuery` and `extract_dashboard_token` are gone; the `token` query parameter is removed from the
+route's entry in `swagger.json`). The frontend needed no change: `WebSocketService.buildUrl` has built URLs without a
+token since TASK-039-D and the browser sends the `auth_token` cookie on the same-origin upgrade.
+
+* A request whose token is only in the query is a request with no credential: 401, code `0x0008000A`, text
+  `missing bearer token` (the dashboard's own answer to no credential, recorded by `dashboard_anonymous`; the
+  tunnels answer 401 with their own codes and the text `missing token`), nothing upgraded. That holds for a valid
+  platform admin's token, a non-admin's, a garbage, a blank and an expired one, and the answer carries no token.
+* The header or the cookie of a valid platform admin is let in (first snapshot read); a non-admin gets 403
+  `0x0008000B`, an invalid or expired token 401; a valid admin token in the query rescues no invalid header or
+  cookie, and a garbage token in the query does not refuse a valid header.
+* Proof, over a real loopback socket (database tier):
+  `the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard` (the refusal, equal to the
+  anonymous answer, no echo) and
+  `the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides` (the
+  accepted and refused credentials). The first was red on a build of the previous tip (the query token upgraded) and
+  green on the fix; the snapshots needed no re-recording (the refusal answer was already the pinned one).
+* The token never reaches a log line: the dashboard handler does not touch the query. There is NO request-line
+  logger in the process (no tower-http trace layer; the only `request.uri().path()` is in `csrf_guard`, which reads
+  the path to decide and logs nothing), so the first version of this sentence ("the code that logs a request line
+  logs the path") named code that does not exist. QA proved the outcome instead:
+  `a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line` captures every level (TRACE) of every crate on
+  the test thread during two query-token upgrades (a platform admin's token and a non-admin's) and asserts neither
+  the token nor any 16-character-or-longer segment of it appears (a canary line proves the capture is attached);
+  planted failure: a `warn!` of the request URI in the handler fails it. The access log of the reverse proxy in
+  front of the process (outside this repository, `stack/` configures none) is a different log: a client that still
+  sends `?token=` would have it recorded there.
+* Owner notes (not changed here, outside the dashboard socket): the `token` field of `LiveTelemetryQuery`,
+  `HistoricalMetricsStreamQuery` and `StreamingTokenQuery` is deserialised and then ignored by
+  `extract_streaming_token` (dead, harmless); `swagger.json` still documents `?token=` ("Authenticate via ?token=
+  query parameter" and a `token` query parameter) on the live-telemetry SSE stream and the docker-exec, terminal
+  and VNC tunnels, which refuse it: the documentation is stale for those four routes (fixing it re-records the
+  `swagger_spec` pin). No other handler reads a credential from the query string (every `Query<..>` extractor of
+  `main.rs` was read; the other two `HashMap` queries read only `tail` and `from` / `to`); the frontend builds no
+  `?token=` URL (`WebSocketService.buildUrl`, the `EventSource` calls) and nothing in `scripts/`, `tests/`, `ci/`,
+  `stack/`, `docker/` or `agent/` uses `?token=` against the backend.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
@@ -4178,6 +4317,63 @@ database tier for the stored rows and the end-to-end channel), and the VEZHA-47 
   parser). (2) A leading no-break space, zero-width characters and a bidi override in an address stay accepted (the sender reads
   them; refusing them is a policy of its own). (3) The deviation from the ticket text (the type is stored as `Email` /
   `Telegram`, not lower case) is accepted: every consumer compares with the capitalised spelling.
+
+#### The display name given at create is stored (VEZHA-117)
+
+`POST /api/notifications/channels` used to echo the `displayName` it was sent in its answer and drop it: the INSERT of
+`insert_notification_channel` had no `display_name` column, so the row and the next list had NULL and only `PUT .../display-name`
+stored a name (VEZHA-47 pinned it as `channels with a display name: 2 -> 2`). The same INSERT (no extra statement) now stores
+it; the column is added to the statement the way `verified` and `created_at` are, only when the table has it (every shape the
+INSERT has always accepted still takes a channel), and it is the start-up script's `display_name TEXT NULL` (no migration).
+
+- **Validation is PUT display-name's, which is the extractor's alone**: the name must be a JSON string (a number, boolean, array
+  or object is the extractor's 422, before authorisation, as for PUT); there is no length, trim or character rule in either
+  route, so none was added to create: a name with blanks or a control character is stored as sent, and so is an empty one
+  (`""`: the answer already showed `""`, the row and the list now hold it, as PUT stores it). `null` or an absent field means no
+  name: NULL in the row, `null` in the answer and the list, as before. A NUL character (`\u0000`) cannot be stored by Postgres
+  TEXT and is refused by both routes alike (the same status and code, a database error rather than a validation answer) (`an_invalid_display_name_is_refused_like_put_and_nothing_is_stored`).
+- **Unchanged**: the answer's shape (the stored value is the one bound, shown by the answer, the row and the list), authorisation
+  first, the VEZHA-127 validation order and codes (`0x00060001..03`, `0x00060021..23`, all decided before the display name is
+  looked at), the per-user cap of unverified Email channels (a turned-away channel leaves no name behind), the in-memory path (it
+  already stored the name). `swagger.json` documents the field as `displayName` (nullable string) in both request and answer and
+  says nothing about storing it, so it is unchanged.
+- **Snapshot re-recorded** (one line, reviewed): `create_channel_email_builds_the_config_from_the_address` shows
+  `channels with a display name: 2 -> 3` (was `2 -> 2`); its status, headers and body are byte-identical, and so is every other
+  snapshot. The `PINNED_QUESTIONABLE` entry that pinned the defect now reads FIXED.
+- **Tests** (`src/channel_config_route_tests.rs`): `a_display_name_given_at_create_is_stored_and_listed` and
+  `an_invalid_display_name_is_refused_like_put_and_nothing_is_stored` (database tier), and
+  `the_in_memory_store_lists_the_display_name_given_at_create` (plain). Planted failure (the INSERT without the `display_name`
+  column, which is also what the tip did): the first test fails at the row (NULL for the sent name), the second fails at the
+  NUL name (create answers 200 where PUT refuses), and the snapshot case shows `2 -> 2` against the recorded `2 -> 3`; the
+  in-memory test passes either way, because that path never used the INSERT.
+
+**QA of VEZHA-117** (independent; branch `vezha117-qa`):
+
+- **Reproduction on the tip**: the tip's `main.rs` with the three new tests and the re-recorded snapshot fails exactly where
+  the defect is (the row holds NULL for the sent name; the NUL create answers 200 where PUT refuses; the snapshot shows
+  `2 -> 2` against `2 -> 3`) and the branch passes them.
+- **Added** (two database-tier tests, each with a planted failure of the INSERT without the `display_name` column):
+  `the_display_name_is_stored_in_every_table_shape_that_has_the_column` (`http_characterization_alerts_tests.rs`: the eight
+  table shapes of `every_table_shape_the_insert_has_always_accepted_still_takes_a_channel` all lack `display_name`, so they never
+  exercised the new column; this one runs sixteen shapes, with and without it, and checks the placeholder numbering: the name
+  lands in the column when there is one, a missing column is no error, the cap, always the last placeholder, still turns the
+  eleventh channel away and a turned-away channel leaves no row and no name) and
+  `a_nul_name_leaves_no_row_and_odd_names_round_trip_on_create_and_put` (`channel_config_route_tests.rs`: a NUL character
+  is `500` with the fixed code `0x00FF0002` on create and on PUT, the answer does not repeat the name, create stores no row and
+  uses up no cap slot, PUT keeps the old name; a 100 kB name, emoji, right-to-left and combining characters, CR/LF and markup
+  are stored and listed back byte for byte by both routes).
+- **Injection safety of the dynamic INSERT**: the only interpolated pieces are constant column names (`display_name`,
+  `verified`, `created_at`, the config column) and the placeholder numbers computed from the length of the parameter list; the
+  name itself is always a bound parameter (`$n::text`).
+- **Consumers of the stored name** (read, nothing changed): the list route and PUT answer it as JSON; `notify.rs` and the alert
+  evaluation never read `notification_channels.display_name` (their channel query selects id, user, type, verified and
+  config only), so no mail subject, mail body or Telegram message prints it: a stored name is not an injection vector there.
+  The Angular channel list prints it as an interpolation (`{{ channel.displayName || channel.type }}`, escaped by Angular) and in
+  the alert-rule picker as an `nzLabel` text: `''` and `null` render alike (`||`). The create form sends the alias untrimmed
+  and with no length limit (the edit dialog trims): **owner note** a whitespace-only alias typed at create is now stored (it
+  used to be dropped) and shows a blank card title; trimming it in the form would be the one-line fix (frontend, not part of
+  this ticket). **Owner note** there is still no length limit on a display name beyond the 2 MiB request body (a 100 kB name
+  round-trips).
 
 ### How the template / clone scheme works
 
