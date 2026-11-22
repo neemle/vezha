@@ -773,6 +773,40 @@ How the runner behaves (details in the `characterization.rs` header):
   licence and changes nothing else; the VEZHA-162 resolver sees the new licence and no longer the
   replaced one; a non-admin gets the same bytes whatever the body; and a plain-tier test reads
   that the issue is one statement run once, after the refusals.
+  VEZHA-85 QA added three DB tests and recorded what the statement does NOT do (owner
+  decisions, nothing below is changed): (1) TWO BACKEND REPLICAS. The statement is atomic and,
+  on one backend's shared connection, serial; two sessions are not: READ COMMITTED takes the
+  snapshot when a statement starts, the second waits on the server row the first locked, and
+  when it goes on it still does not see the first's new assignment, so BOTH stay active. An
+  advisory lock inside the statement (`pg_advisory_xact_lock` in the first step) was tried and
+  changes nothing (the snapshot is older than the lock; the test below stayed green with it).
+  Closing it needs a lock taken BEFORE the statement (a second statement: on the shared
+  connection that is a session lock that a cancelled request would leak) or a database
+  guarantee: a partial unique index on `server_license_assignments (server_id) WHERE
+  deactivated_at IS NULL` (a migration, which also needs the servers that already hold two,
+  VEZHA-86, cleaned first; the loser would then get a 500 and nothing written).
+  `a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap`
+  pins it with two sessions, deterministically (the first runs the route's statement in an open
+  transaction, the route waits on the row, the first commits) and flips when a guard lands.
+  (2) A FUTURE START DATE. The issue deactivates, today, EVERY assignment of the server that is
+  not deactivated (the ones in force AND the ones still pending, which is what
+  `assign_license_to_server` does and says), and the new assignment activates on the licence's
+  start date. A start date in the future therefore leaves the server with NO licence until that
+  day, and an ignored server is switched to 'Active' anyway (both as `assign_license_to_server`
+  leaves a gap; before this ticket the issue kept the old assignment, which was the double
+  active one). Options for the owner: (a) keep this (the new licence replaces the old at once,
+  simple, what the pin `a_future_start_replaces_every_current_and_pending_assignment_today`
+  records); (b) deactivate the old assignments only when the start date is today or past, and
+  otherwise keep them until the start (then the server holds two non-deactivated assignments
+  for a while and `deactivated_at IS NULL` no longer means "the one"); (c) set the old
+  assignments' `deactivated_at` to the start date (needs the resolver to read the date:
+  `licence_resolver::in_force` only asks whether it is set). (3) DURATION. The request has no
+  `durationMonths` (it is computed from the two dates), so the create route's `0x0008003A`
+  ("durationMonths must be between 0 and 1200") does not apply as worded, and `0x0008003B` ("end
+  date is out of range") is about start + duration: dates more than 1200 months apart (up to
+  `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
+  wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
+  (no audit row, no other server, licence or assignment touched).
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only

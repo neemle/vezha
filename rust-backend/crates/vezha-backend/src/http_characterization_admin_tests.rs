@@ -5271,3 +5271,279 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
         );
     }
 }
+
+// ---- VEZHA-85 QA: the limits of the one-statement issue ----
+
+/// The limit of the one-statement issue that a single database session cannot show: two
+/// sessions (two backend replicas, each with its own connection) issuing for one server. The
+/// pool of ONE backend shares one connection, so its statements queue and each sees the last
+/// one's rows; a second backend's statement does not. It is READ COMMITTED: the second statement
+/// takes its snapshot when it STARTS, then waits for the server row the first one locked, and
+/// when it goes on it has the first statement's lock but not its rows: it cannot deactivate an
+/// assignment it never saw, so both new assignments stay active.
+///
+/// The first session runs the statement of the route in an open transaction (what a replica's
+/// statement is, between its lock and its commit); the real route is the second and waits on the
+/// server row; the first commits. An advisory lock taken INSIDE the statement (the guard the
+/// ticket considered: `pg_advisory_xact_lock` in the first step) was tried on this test and
+/// changes nothing: the snapshot is already taken when the lock is. What closes it is a lock
+/// taken BEFORE the statement (a second statement: not possible on the shared connection without
+/// a session lock that a cancelled request would leak) or a database guarantee (a partial unique
+/// index on the active assignments of a server, which needs a migration and a clean-up of the
+/// servers that already hold two: VEZHA-86). This test pins the gap as it is, so that adding
+/// either guard flips it on purpose.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap()
+{
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let fixture = built.fixture.as_ref().unwrap();
+    let (web, owner, admin) = (
+        fixture.id("server_id"),
+        fixture.id("owner_user_id"),
+        fixture.id("platform_admin_user_id"),
+    );
+    let first = connect_postgres(&url, "vezha85-session-first")
+        .await
+        .unwrap();
+    first.batch_execute("BEGIN").await.unwrap();
+    let start = crate::datetime::parse_day("2020-01-01").unwrap();
+    let end = crate::datetime::parse_day("2120-01-01").unwrap();
+    first
+        .query_opt(
+            crate::ISSUE_LICENSE_SQL,
+            &[
+                &web,
+                &Uuid::new_v4(),
+                &owner,
+                &"Level720",
+                &start,
+                &1200_i32,
+                &end,
+                &admin,
+                &Uuid::new_v4(),
+            ],
+        )
+        .await
+        .expect("the first session's statement")
+        .expect("a row: the server exists");
+
+    let second = issue(&built, ISSUE_LICENSE, "Total", "2020-01-01", "2120-01-01");
+    let commit_first = async {
+        let probe = connect_postgres(&url, "vezha85-session-probe")
+            .await
+            .unwrap();
+        let mut waiting = 0_i64;
+        for _ in 0..200 {
+            waiting = probe
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                       AND query LIKE 'WITH locked AS%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            waiting, 1,
+            "the route's statement must be waiting for the row the first session holds"
+        );
+        first.batch_execute("COMMIT").await.unwrap();
+    };
+    let (second, ()) = futures_util::future::join(second, commit_first).await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.text());
+    assert_eq!(
+        active_of(&built, "server_id").await,
+        "2",
+        "KNOWN GAP: both statements' assignments are active (one backend alone leaves one)"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments \
+             WHERE server_id = '{server_id}' AND deactivated_at = CURRENT_DATE"
+        )
+        .await,
+        "2",
+        "the two assignments the server held before were deactivated by the first statement"
+    );
+}
+
+/// What the issue leaves behind besides the licence and the assignment: no audit row (it never
+/// wrote one), no other server touched, no other licence changed, no other assignment of another
+/// server changed. Ingestion is activated for the issued server only.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let audit = "SELECT count(*)::text FROM audit_log";
+    let servers = "SELECT string_agg(id::text || ':' || ingest_mode, ',' ORDER BY id) \
+                   FROM servers WHERE id <> '{server_id}'";
+    let licences = "SELECT coalesce(string_agg(row_to_json(l)::text, ',' ORDER BY l.id), '') \
+                    FROM licenses l";
+    let assignments = "SELECT string_agg(id::text || ':' || coalesce(deactivated_at::text, '-'), \
+                       ',' ORDER BY id) FROM server_license_assignments \
+                       WHERE server_id <> '{server_id}'";
+    let (audit_before, servers_before, licences_before, assignments_before) = (
+        scalar(&built, audit).await,
+        scalar(&built, servers).await,
+        scalar(&built, licences).await,
+        scalar(&built, assignments).await,
+    );
+    assert!(
+        servers_before.contains(":Ignore"),
+        "the other servers include one that is ignored (the one an issue must not switch on): {servers_before}"
+    );
+    let ok = issue(
+        &built,
+        ISSUE_LICENSE,
+        "Level360",
+        "2020-01-01",
+        "2120-01-01",
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
+    let new_id = ok.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(scalar(&built, audit).await, audit_before, "no audit row");
+    assert_eq!(
+        scalar(&built, servers).await,
+        servers_before,
+        "other servers"
+    );
+    assert_eq!(
+        scalar(&built, assignments).await,
+        assignments_before,
+        "other servers' assignments"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT coalesce(string_agg(row_to_json(l)::text, ',' ORDER BY l.id), '') \
+                 FROM licenses l WHERE l.id <> '{new_id}'"
+            )
+        )
+        .await,
+        licences_before,
+        "every licence that existed is unchanged"
+    );
+    assert_ne!(
+        scalar(&built, licences).await,
+        licences_before,
+        "and one is new"
+    );
+}
+
+/// A START DATE IN THE FUTURE, pinned (an owner decision, see TESTING.md): the issue replaces
+/// ALL of the server's assignments that are not deactivated, today: the ones in force AND the
+/// ones still pending (`assign_license_to_server` does the same: "Deactivate existing pending
+/// assignments", `deactivated_at IS NULL`), and the new assignment activates on the licence's
+/// start date. With a start date in the future the server holds NO licence until then, and
+/// ingestion of an ignored server is switched to 'Active' all the same (as it always was).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_future_start_replaces_every_current_and_pending_assignment_today() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let (web, db_server) = (fixture.id("server_id"), fixture.id("db_server_id"));
+    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha85-future")
+        .await
+        .unwrap();
+    // an assignment of web-01 that is still pending (it begins in 30 days)
+    probe
+        .batch_execute(&format!(
+            "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+             SELECT gen_random_uuid(), '{web}', license_id, CURRENT_DATE + 30 \
+             FROM server_license_assignments WHERE server_id = '{web}' LIMIT 1"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(active_of(&built, "server_id").await, "3");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments \
+             WHERE server_id = '{server_id}' AND deactivated_at IS NULL \
+               AND activates_at > CURRENT_DATE"
+        )
+        .await,
+        "1",
+        "one of them is pending"
+    );
+    let licence_of = |server: Uuid| {
+        let probe = &probe;
+        async move {
+            crate::grpc_modes::load_licence_of_server(probe, server)
+                .await
+                .expect("load the licence of the server")
+                .licence
+        }
+    };
+    assert!(licence_of(web).await.is_some(), "licensed before");
+
+    let future = issue(
+        &built,
+        ISSUE_LICENSE,
+        "Level720",
+        "2999-01-01",
+        "3000-01-01",
+    )
+    .await;
+    assert_eq!(future.status, StatusCode::CREATED, "{}", future.text());
+    assert_eq!(future.json()["startDate"], "2999-01-01");
+    assert_eq!(active_of(&built, "server_id").await, "1");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments \
+             WHERE server_id = '{server_id}' AND deactivated_at = CURRENT_DATE"
+        )
+        .await,
+        "3",
+        "the two in force AND the pending one are deactivated today"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT activates_at::text FROM server_license_assignments \
+             WHERE server_id = '{server_id}' AND deactivated_at IS NULL"
+        )
+        .await,
+        "2999-01-01"
+    );
+    assert!(
+        licence_of(web).await.is_none(),
+        "OWNER DECISION: until the start date the server holds no licence"
+    );
+
+    // an ignored server is activated although its licence has not begun
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT ingest_mode FROM servers WHERE id = '{db_server_id}'"
+        )
+        .await,
+        "Ignore"
+    );
+    let on_db = issue(&built, ISSUE_DB_SERVER, "Total", "2999-01-01", "3000-01-01").await;
+    assert_eq!(on_db.status, StatusCode::CREATED, "{}", on_db.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT ingest_mode FROM servers WHERE id = '{db_server_id}'"
+        )
+        .await,
+        "Active"
+    );
+    assert!(licence_of(db_server).await.is_none());
+}
