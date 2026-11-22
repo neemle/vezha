@@ -19781,8 +19781,10 @@ const AGENT_GONE_CLOSE_CODE: u16 = 1000;
 /// The reason of that close frame.
 const AGENT_GONE_CLOSE_REASON: &str = "the agent's connection ended";
 
-/// Tells the browser of a tunnel whose agent side is over (a NATS-relayed tunnel whose stream ended, VEZHA-240; any tunnel whose channel the hub closed or whose session the agent reported over, VEZHA-147), with a normal close
-/// frame, bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
+/// Tells the browser of a tunnel whose agent's STREAM ended (a NATS-relayed tunnel, VEZHA-240; a
+/// local tunnel whose channel the hub closed, VEZHA-147) with a normal close frame and the reason
+/// the frontend reconnects on; a session the agent ended has its own reason
+/// ([`tell_browser_session_ended`]). Bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
 /// cleanup as for a stop and drops the socket).
 async fn tell_browser_agent_gone(socket: &mut WebSocket) {
     tell_browser_close(socket, AGENT_GONE_CLOSE_REASON).await;

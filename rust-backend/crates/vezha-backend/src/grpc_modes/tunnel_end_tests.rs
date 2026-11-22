@@ -836,7 +836,8 @@ async fn a_repeated_exited_frame_of_a_relayed_session_publishes_one_ended_messag
 /// reconnects after the second and not after the first. (The paths themselves are pinned above;
 /// this is the pair side by side, and the wire text the frontend matches.)
 #[tokio::test]
-async fn a_session_end_and_a_stream_end_close_with_distinct_reasons_on_the_local_and_the_nats_path() {
+async fn a_session_end_and_a_stream_end_close_with_distinct_reasons_on_the_local_and_the_nats_path()
+{
     assert_ne!(SESSION_END_REASON, STREAM_END_REASON);
     assert_eq!(SESSION_ENDED_CLOSE_REASON, SESSION_END_REASON);
     for kind in KINDS {
@@ -857,31 +858,43 @@ async fn a_session_end_and_a_stream_end_close_with_distinct_reasons_on_the_local
         assert_normal_close(&stream_end, &format!("{kind:?} local stream"));
 
         // relayed: the node of the agent publishes `ended` for the exit and `closed` for the stream
+        // (one rig each: the `open` of a rig finds the first start message of its kind)
         let mut rig = relayed().await;
         let (mut by_exit, session_a) = rig.open(kind).await;
-        let (mut by_stream, session_b) = rig.open(kind).await;
         rig.agent_sends(kind.frame(&session_a, b"", EXITED)).await;
         let (_, exit_end) =
             read_until_closed(&mut by_exit, &format!("{kind:?} relayed exit")).await;
-        rig.ingress.end_agent(&rig.agent).await;
+        assert_session_ended_close(&exit_end, &format!("{kind:?} relayed exit"));
+        let mut rig_b = relayed().await;
+        let (mut by_stream, session_b) = rig_b.open(kind).await;
+        rig_b.ingress.end_agent(&rig_b.agent).await;
         let (_, stream_end) =
             read_until_closed(&mut by_stream, &format!("{kind:?} relayed stream")).await;
-        assert_session_ended_close(&exit_end, &format!("{kind:?} relayed exit"));
         assert_normal_close(&stream_end, &format!("{kind:?} relayed stream"));
-        within("the end messages to be published", STEP, async {
-            while rig.ingress.hub.closed_batches_in_flight() > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        let tokens = |session: &str| -> Vec<String> {
-            rig.out_of(session)
+        for r in [&rig, &rig_b] {
+            within("the end messages to be published", STEP, async {
+                while r.ingress.hub.closed_batches_in_flight() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+        }
+        let tokens = |r: &Relayed, session: &str| -> Vec<String> {
+            r.out_of(session)
                 .into_iter()
                 .map(|(token, _)| token)
                 .collect()
         };
-        assert_eq!(tokens(&session_a), vec!["ended".to_string()], "{kind:?}");
-        assert_eq!(tokens(&session_b), vec!["closed".to_string()], "{kind:?}");
+        assert_eq!(
+            tokens(&rig, &session_a),
+            vec!["ended".to_string()],
+            "{kind:?}"
+        );
+        assert_eq!(
+            tokens(&rig_b, &session_b),
+            vec!["closed".to_string()],
+            "{kind:?}"
+        );
     }
 }
 
@@ -909,7 +922,10 @@ fn an_ended_message_needs_the_sessions_owner_like_a_closed_one() {
         "no owner: ignored"
     );
     assert_eq!(
-        classify(format!("vezha.tunnel-out.{session}.ended.{}", Uuid::new_v4())),
+        classify(format!(
+            "vezha.tunnel-out.{session}.ended.{}",
+            Uuid::new_v4()
+        )),
         TunnelOutVerdict::Refused,
         "another server's"
     );
