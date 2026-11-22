@@ -1,9 +1,12 @@
 /**
  * The four 429 answers the email-verification abuse caps give (backend
  * VEZHA-201, `rust-backend/.../main.rs`). The backend sends them as the body
- * `{ "error": "<english text>", "code": "0x000600NN" }` with status 429 and,
- * today, NO `Retry-After` header and no retry field in the body: a retry time
- * is shown only when the header is really there (see the component).
+ * `{ "error": "<english text>", "code": "0x000600NN" }` with status 429. Since VEZHA-234
+ * `0x00060019` (address) and `0x0006001C` (user, a day) carry a `Retry-After` header: whole
+ * seconds until the oldest counted send leaves the window that tripped (the larger wait when
+ * both windows are full). `0x0006001A` and `0x0006001B` carry none, and no answer has a retry
+ * field in the body: a retry time is shown only when the header is really there (see the
+ * component).
  */
 export interface VerificationLimit {
   /** i18n key of the message for this code. */
