@@ -2545,12 +2545,20 @@ impl AgentHub {
     }
 
     /// Records the ingest mode gate of the stream `generation` of `sid` (VEZHA-160), replacing
-    /// the one of an older stream of the same server.
+    /// the one of an older stream of the same server. A gate is never replaced by the one of an
+    /// OLDER generation (VEZHA-160 QA): `register_relaying` awaits after it hands the generation
+    /// out, so the task of an older stream can come here after the newer stream has bound its
+    /// own, and the newer stream would be left with no gate (it reads as Active, whatever the
+    /// policy it is told).
     fn bind_ingest_gate(&self, sid: Uuid, generation: StreamGeneration, gate: Arc<IngestGate>) {
-        self.ingest_gates
+        let mut gates = self
+            .ingest_gates
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(sid, (generation, gate));
+            .unwrap_or_else(PoisonError::into_inner);
+        if gates.get(&sid).is_some_and(|(g, _)| *g > generation) {
+            return;
+        }
+        gates.insert(sid, (generation, gate));
     }
 
     /// Forgets the gate of the stream `generation` of `sid` when it is still the recorded one (a
@@ -2584,6 +2592,16 @@ impl AgentHub {
     /// shares the counts (the `/metrics` registry is built with one).
     pub(crate) fn ingest_mode_drops(&self) -> crate::metrics::IngestModeDrops {
         self.ingest_mode_drops.clone()
+    }
+
+    /// TEST ONLY: how many streams have a recorded ingest gate (VEZHA-160 QA: none is left once the
+    /// streams are gone).
+    #[cfg(test)]
+    pub(crate) fn ingest_gates_len(&self) -> usize {
+        self.ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// TEST ONLY: what the telemetry ingress validation dropped so far (VEZHA-172).
@@ -6539,3 +6557,6 @@ mod command_waiter_tests;
 
 #[cfg(test)]
 mod mint_token_tests;
+
+#[cfg(test)]
+mod ingest_gate_binding_tests;

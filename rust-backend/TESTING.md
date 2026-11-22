@@ -3669,6 +3669,26 @@ two reasons and stored again after the refresh that says Active), `src/ingest_ga
 reason mapping), `handshake_policy_refresh` (re-recorded: the paused stream's telemetry is dropped and stored
 again after the resume).
 
+QA of VEZHA-160 (owner notes and what was added). What the hub drops is exactly what it already tells:
+`resolve_server_policy` says Ignore for a server with NO licence in force (reason licence expired, which
+covers "never licensed", "ends yesterday", "assignment not begun" and "assignment deactivated"), so such a
+server's telemetry is no longer stored either; a joined server is not in that state, because
+`JoinWithOtp` issues the 30-day Total trial in the same statement as the server (proved end to end by
+`a_freshly_joined_server_is_stored_from_its_first_sample`). **Owner decision, not changed here:** the
+user route that assigns a licence to a server (`assign_license_to_server`) deactivates the server's current
+assignments with `deactivated_at = CURRENT_DATE` and activates the new one on `CURRENT_DATE + 1` (the
+server-issue route does the same release with the start date of its request, so a future start leaves the same
+gap); a server that is re-licensed that way is told Ignore (licence reason) until the new assignment begins,
+and since VEZHA-160 the hub holds the agent to it instead of trusting it (the agent already stopped on it).
+The last sample the hub held before the mode changed stays as the server's latest until the stream ends (a
+refresh that says Ignore does not clear it). QA added: the gate of a stream is
+never replaced by the gate of an OLDER generation (`register_relaying` awaits after it hands the generation
+out, so the task of an older stream could bind its gate after the newer stream had bound its own, leaving
+the newer stream with no gate, read as Active whatever its policy said); `ingest_gate_binding_tests.rs`
+(plain: bind order, superseded stream, removal, no leak) and, in `ingest_mode_tests.rs` (database tier), the
+no-licence server that is stored after a licence is assigned, the freshly joined server, and the reconnect
+that starts from the mode of its own Welcome.
+
 ### Hello refusals: one fixed text, one uniform answer (VEZHA-176)
 
 Two things an unauthenticated peer used to be told by the AgentControl handshake.
