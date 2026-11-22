@@ -152,6 +152,9 @@ mod platform_admin_error_mapping_tests;
 mod platform_admin_race_qa_tests;
 #[cfg(test)]
 mod pool_backoff_tests;
+mod prom_text;
+#[cfg(test)]
+mod prom_text_tests;
 mod proto;
 #[cfg(test)]
 mod raw_h2;
@@ -12831,13 +12834,10 @@ async fn get_prometheus_user_metrics(
                 let value: f64 = row.get("metric_value");
                 let ts_ms: i64 = row.get("ts_ms");
 
-                let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+                let prom_key = prom_text::exposed_metric_name(&metric_key);
 
                 if !seen_keys.contains(&prom_key) {
-                    out.push_str(&format!(
-                        "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                        prom_key, metric_key, prom_key,
-                    ));
+                    out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                     seen_keys.insert(prom_key.clone());
                 }
 
@@ -12847,9 +12847,9 @@ async fn get_prometheus_user_metrics(
                     .unwrap_or_else(|| (server_id.clone(), "unknown".to_string()));
 
                 let mut label_parts = vec![
-                    format!("server_id=\"{}\"", server_id),
-                    format!("server=\"{}\"", display_name.replace('"', "\\\"")),
-                    format!("cluster=\"{}\"", cluster_name.replace('"', "\\\"")),
+                    prom_text::label_pair("server_id", &server_id),
+                    prom_text::label_pair("server", &display_name),
+                    prom_text::label_pair("cluster", &cluster_name),
                 ];
 
                 if !labels_json.is_empty() {
@@ -12859,13 +12859,10 @@ async fn get_prometheus_user_metrics(
                     {
                         let mut sorted: Vec<_> = labels.into_iter().collect();
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for (k, v) in sorted {
-                            label_parts.push(format!(
-                                "{}=\"{}\"",
-                                k.replace(['.', '-'], "_"),
-                                v.replace('"', "\\\""),
-                            ));
-                        }
+                        label_parts.extend(prom_text::agent_label_pairs(
+                            &prom_text::ROUTE_LABELS,
+                            sorted,
+                        ));
                     }
                 }
 
@@ -12950,8 +12947,8 @@ async fn get_prometheus_server_metrics(
 
         let mut out = String::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let esc_display = display.replace('"', "\\\"");
-        let esc_cluster = cluster_name.replace('"', "\\\"");
+        let server_label = prom_text::label_pair("server", &display);
+        let cluster_label = prom_text::label_pair("cluster", &cluster_name);
 
         for row in &metric_rows {
             let metric_key: String = row.get("metric_key");
@@ -12959,20 +12956,17 @@ async fn get_prometheus_server_metrics(
             let value: f64 = row.get("metric_value");
             let ts_ms: i64 = row.get("ts_ms");
 
-            let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+            let prom_key = prom_text::exposed_metric_name(&metric_key);
 
             if !seen_keys.contains(&prom_key) {
-                out.push_str(&format!(
-                    "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                    prom_key, metric_key, prom_key,
-                ));
+                out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                 seen_keys.insert(prom_key.clone());
             }
 
             let mut label_parts = vec![
-                format!("server_id=\"{}\"", sid),
-                format!("server=\"{}\"", esc_display),
-                format!("cluster=\"{}\"", esc_cluster),
+                prom_text::label_pair("server_id", &sid),
+                server_label.clone(),
+                cluster_label.clone(),
             ];
 
             if !labels_json.is_empty() {
@@ -12981,13 +12975,10 @@ async fn get_prometheus_server_metrics(
                 {
                     let mut sorted: Vec<_> = labels.into_iter().collect();
                     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (k, v) in sorted {
-                        label_parts.push(format!(
-                            "{}=\"{}\"",
-                            k.replace(['.', '-'], "_"),
-                            v.replace('"', "\\\""),
-                        ));
-                    }
+                    label_parts.extend(prom_text::agent_label_pairs(
+                        &prom_text::ROUTE_LABELS,
+                        sorted,
+                    ));
                 }
             }
 
