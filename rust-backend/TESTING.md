@@ -4510,6 +4510,35 @@ request would be exact but changes the published JSON and that golden: left as a
 Core NATS is not persistent: a request published while the worker is down is lost (code reading only).
 The dead-letter write is one extra pooled connection at the end of a failed delivery.
 
+**QA of VEZHA-116 (decisions and what stays).** DECISION parse versus ids: the worker keeps PARSING
+the `Incident ID:` line (the golden stays), because the incident id is used for ONE thing, the
+`incident_id` column of a record that no route reads, so a wrong value can mislead an operator but
+cannot grant, hide or change anything; the parse takes the LAST such line, which is the evaluator's own
+(every text a user controls, the server and the group name, comes before it, the link after it is built
+from ids), so a name that carries a line break and a forged `Incident ID:` line cannot name another
+incident (`a_user_text_cannot_put_another_incident_into_the_dead_letter`). Ids in the request would be
+exact and are the better long-term shape, with one golden re-recorded and the same change in the
+consumer; not needed for this ticket. DUPLICATES: a retry follows an attempt that FAILED as the worker
+saw it, and the worker cannot see everything: a relay that accepted the message and dropped the
+connection (or answered after the 20 s outer bound), or a Telegram request that timed out client side
+after Telegram had processed it, makes the retry a second copy. At-least-once on the transient classes
+is the price of not losing the notification; at most 3 copies. A relay that stays silent costs 20 s per
+attempt (3 attempts and the 1 s and 4 s waits: about 65 s) before the delivery is dead-lettered.
+SHUTDOWN: when the worker's subscription ends, the deliveries in flight get one attempt bound (20 s);
+a delivery still waiting in a backoff then is dropped with its task (no permit leaks, pinned by
+`a_delivery_dropped_while_it_waits_gives_back_its_slot_and_its_place_in_the_waiting_set`), and leaves NO
+dead letter and no log line: the same loss as a request published while the worker is down. A TLS
+handshake that is cut by the peer is classed `smtp_setup` (permanent) by lettre's predicates, so it is
+not retried. A Telegram status that is not 2xx, 429 or 5xx (including 408 and 3xx) is permanent. The
+dead letter table is pruned by id on every insert (`OFFSET 1000`, the primary key): two inserts that
+race (two worker processes) can leave it above 1000 rows by the number of racing inserts until the next
+one, never more. The first start of several services after an upgrade runs `CREATE TABLE IF NOT EXISTS`
+in each of them; like every other table of the schema it is not under an advisory lock, a service whose
+statement loses the race fails its start and is restarted by the stack (code reading only). The mail stub has a 451 mode now
+(`MailMode::TryLater`), so the SMTP 4xx class is proven on lettre's own error type. OWNER: leaving
+`INCIDENT_LINK_BASE_URL: ${VEZHA_INCIDENT_LINK_BASE_URL}` uncommented with the variable unset or empty
+is safe (a blank value is the default).
+
 **The incident link host.** `INCIDENT_LINK_BASE_URL` (the name in `stack.env` is
 `VEZHA_INCIDENT_LINK_BASE_URL`, like `PUBLIC_BASE_URL` / `VEZHA_PUBLIC_BASE_URL`), read by the alert
 evaluator process at start (`notify/incident_link.rs`, `run_aux_mode`) with the same lookup function
