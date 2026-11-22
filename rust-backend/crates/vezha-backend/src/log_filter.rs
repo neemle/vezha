@@ -36,8 +36,11 @@
 //! `EnvFilter::try_from_default_env` did), an unset one is `info`, and an empty one is what
 //! `EnvFilter` makes of an empty text.
 //!
-//! What a directive scoped by a span alone (`[span{field=value}]=trace`, no target) could do to a
-//! pinned target is not handled: neither library opens spans.
+//! A directive with a span or field filter (`[span{field=value}]=trace`, `target[span]=trace`) is
+//! dropped too, whatever its target: it enables EVERY event inside a matching span, so a pinned
+//! library called under an application span would log its payload again (found by VEZHA-207 QA
+//! with the real libraries; the backend opens no span around such calls today, a request or
+//! `#[instrument]` layer would).
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::Directive;
@@ -83,23 +86,41 @@ pub fn pinned_directives() -> Vec<Directive> {
         .collect()
 }
 
-/// `rust_log` without the directives that name a pinned target or a module below one.
+/// `rust_log` without the directives that could lift the pin: those that name a pinned target or
+/// a module below one, and those with a span or field filter at all.
 /// A directive is `target[span{fields}]=level`; a bare level (`debug`) has no target and stays.
+///
+/// A span directive (`[span]=trace`, `my_crate[span]=trace`) is dropped whatever its target
+/// (VEZHA-207 QA): its target is matched against the SPAN, and every event inside an entered
+/// span that matches is enabled at the directive's level, whatever the target of the EVENT is,
+/// so a pinned library called under an application span (a handler, a request) would log its
+/// payload again. The cost is that a span-scoped `RUST_LOG` directive cannot be used at all.
 pub fn strip_pinned_directives(rust_log: &str) -> String {
     split_directives(rust_log)
         .into_iter()
-        .filter(|directive| !names_pinned_target(directive))
+        .filter(|directive| !has_span_or_field_filter(directive) && !names_pinned_target(directive))
         .collect::<Vec<_>>()
         .join(",")
 }
 
+/// `target[span{fields}]=level`: the part in brackets is a span and/or field filter.
+fn has_span_or_field_filter(directive: &str) -> bool {
+    directive.contains('[')
+}
+
+/// A target that outranks the pin or equals it: `EnvFilter` matches a directive's target as a
+/// PREFIX of the event's target and ranks the longer one first, so besides the name and the
+/// modules below it (`tokio_postgres::query`) the name plus a colon (`tokio_postgres:`, a prefix
+/// of every one of those events and longer than the pin) must go too. `tokio_postgres_extra` is
+/// another crate (no event of the pinned ones starts with it) and stays; a SHORTER prefix
+/// (`tokio`) ranks below the pin and stays.
 fn names_pinned_target(directive: &str) -> bool {
     let target = directive_target(directive);
     PAYLOAD_LOG_TARGETS.iter().any(|pinned| {
         target == *pinned
             || target
                 .strip_prefix(pinned)
-                .is_some_and(|rest| rest.starts_with("::"))
+                .is_some_and(|rest| rest.starts_with(':'))
     })
 }
 

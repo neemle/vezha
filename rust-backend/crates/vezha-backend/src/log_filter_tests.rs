@@ -235,3 +235,88 @@ fn the_strip_removes_only_pinned_targets_and_what_is_below_them() {
         "tokio_postgres_rustls=trace,tungstenite_extras=debug"
     );
 }
+
+// ---- VEZHA-207 QA: two ways around the pin found with the real libraries ----
+
+#[test]
+fn a_target_that_is_a_longer_prefix_of_the_pinned_events_does_not_win() {
+    // `EnvFilter` matches a target as a prefix of the event's target and ranks the longer one
+    // first: `tokio_postgres:` is a prefix of `tokio_postgres::query` and longer than the pin
+    for rust_log in [
+        "tokio_postgres:=trace",
+        "tungstenite:=trace",
+        "tokio_postgres:=trace,tungstenite:=trace",
+        "debug,tokio_postgres:=debug",
+        "tungstenite:protocol=trace",
+    ] {
+        let (subscriber, buffer) = subscriber_for(Some(rust_log));
+        tracing::dispatcher::with_default(&subscriber, || {
+            emit_probes!();
+        });
+        assert_no_payload(&buffer.text(), rust_log);
+    }
+}
+
+#[test]
+fn a_span_scoped_user_directive_does_not_win() {
+    // a directive with a span filter enables EVERY event inside a matching span, whatever the
+    // target of the event: the span is the application's, the events the libraries'
+    for rust_log in [
+        "[handler]=trace",
+        "[handler]=debug,trace",
+        "trace,[handler]=trace",
+        "vezha_backend[handler]=trace",
+        "vezha_backend::log_filter_tests[handler]=trace",
+        "[handler]",
+        "tokio[handler]=trace",
+        "[handler{x=1}]=trace",
+        "[{x}]=trace",
+    ] {
+        let (subscriber, buffer) = subscriber_for(Some(rust_log));
+        tracing::dispatcher::with_default(&subscriber, || {
+            let span = tracing::info_span!("handler", x = 1);
+            let _entered = span.enter();
+            emit_probes!();
+        });
+        assert_no_payload(&buffer.text(), rust_log);
+    }
+}
+
+#[test]
+fn the_strip_handles_the_edge_cases_of_directive_syntax() {
+    // a colon after the name: a longer prefix of the pinned events
+    assert_eq!(
+        strip_pinned_directives("tokio_postgres:=trace,info"),
+        "info"
+    );
+    assert_eq!(strip_pinned_directives("tungstenite:protocol=trace"), "");
+    // a span or field filter goes whatever its target; a comma inside it does not split
+    assert_eq!(
+        strip_pinned_directives("info,[handler{a=1,b=2}]=trace,debug"),
+        "info,debug"
+    );
+    assert_eq!(
+        strip_pinned_directives("warn,vezha_backend[handler]=trace"),
+        "warn"
+    );
+    assert_eq!(strip_pinned_directives("[{x}]=trace"), "");
+    // what stays: the global level (with or without a target), shorter prefixes, other crates
+    assert_eq!(strip_pinned_directives("=debug"), "=debug");
+    assert_eq!(strip_pinned_directives("tokio=trace"), "tokio=trace");
+    assert_eq!(strip_pinned_directives("tung=trace"), "tung=trace");
+    assert_eq!(
+        strip_pinned_directives("tokio_postgres_extra=debug,tungstenite_x=trace"),
+        "tokio_postgres_extra=debug,tungstenite_x=trace"
+    );
+    // targets are case-sensitive in `EnvFilter`: another target, which no event has
+    assert_eq!(
+        strip_pinned_directives("TOKIO_POSTGRES=trace"),
+        "TOKIO_POSTGRES=trace"
+    );
+    // whitespace is not valid for `EnvFilter` (the whole value falls back to `info` before the
+    // strip), and the strip still names the target after trimming it
+    assert_eq!(
+        strip_pinned_directives("tokio_postgres =trace,info"),
+        "info"
+    );
+}

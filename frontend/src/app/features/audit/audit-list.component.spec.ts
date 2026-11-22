@@ -145,6 +145,56 @@ describe('AuditListComponent', { timeout: CASE_TIMEOUT_MS }, () => {
     expect(component.errorMessage()).toBe('Failed to load audit log: Forbidden');
   });
 
+  // VEZHA-207 QA: the server's text only, never the raw body, and never as markup.
+  it('should show the message only, not the raw JSON body, of an {error, code} answer', () => {
+    const httpError = new HttpErrorResponse({
+      status: 403,
+      statusText: 'Forbidden',
+      error: { error: 'Admin or Owner role required to read the audit log', code: '0x00070005' },
+    });
+    auditServiceSpy.getByCluster.mockReturnValue(throwError(() => httpError));
+
+    component.ngOnInit();
+    fixture.detectChanges();
+
+    const text: string = fixture.nativeElement.querySelector('.error-message').textContent;
+    expect(text.trim()).toBe(
+      'Failed to load audit log: Admin or Owner role required to read the audit log',
+    );
+    expect(text).not.toContain('0x00070005');
+    expect(text).not.toContain('{');
+  });
+
+  it('should render a server message with markup as text, not as elements', () => {
+    const httpError = new HttpErrorResponse({
+      status: 403,
+      statusText: 'Forbidden',
+      error: { error: '<img src=x onerror=alert(1)><b>bold</b>' },
+    });
+    auditServiceSpy.getByCluster.mockReturnValue(throwError(() => httpError));
+
+    component.ngOnInit();
+    fixture.detectChanges();
+
+    const box: HTMLElement = fixture.nativeElement.querySelector('.error-message');
+    expect(box.querySelector('img')).toBeNull();
+    expect(box.querySelector('b')).toBeNull();
+    expect(box.textContent).toContain('<img src=x onerror=alert(1)><b>bold</b>');
+  });
+
+  it('should fall back to the status text when the body is an HTML or text page (a proxy error)', () => {
+    const httpError = new HttpErrorResponse({
+      status: 502,
+      statusText: 'Bad Gateway',
+      error: '<html><body>502 Bad Gateway</body></html>',
+    });
+    auditServiceSpy.getByCluster.mockReturnValue(throwError(() => httpError));
+
+    component.ngOnInit();
+
+    expect(component.errorMessage()).toBe('Failed to load audit log: Bad Gateway');
+  });
+
   it('should handle loading error with generic error', () => {
     auditServiceSpy.getByCluster.mockReturnValue(throwError(() => new Error('fail')));
 

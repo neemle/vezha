@@ -6442,6 +6442,26 @@ holder; `AUDIT_READ_ROLES` in `core/utils/server-roles.ts`, `my-role` as for the
 and the audit list shows the server's own 403 text ("Admin or Owner role required to read the audit log")
 instead of an empty status text.
 
+QA of the filter (VEZHA-207), run with the real libraries (a real `tungstenite` WebSocket round trip and a real
+`tokio_postgres` `SELECT $1` against a disposable Postgres, under about 55 `RUST_LOG` values, the old and the
+new filter side by side) found two ways around the pin, both closed in `log_filter.rs` with a test each in
+`log_filter_tests.rs`: (1) `RUST_LOG=tokio_postgres:=trace` (and `tungstenite:=trace`): `EnvFilter` matches a
+directive's target as a PREFIX of the event's target and ranks the longer one first, and `tokio_postgres:` is a
+prefix of every event of the crate and longer than the pin, so it won; the strip now removes the name plus a
+colon too. (2) A directive with a span filter, `RUST_LOG=[handler]=trace` or `my_crate[handler]=trace`: its
+target is matched against the SPAN, and every event inside an entered matching span is then enabled at its
+level whatever the event's target is, so the libraries logged their payloads again when called under an
+application span (the backend opens no such span in production code today, a request layer or `#[instrument]`
+would); every directive with a `[...]` part is now dropped. Left as they are, for the owner: `RUST_LOG=off` or
+`warn` still lets the `info` and above events of the two pinned targets through (the pin is a floor as well as
+a ceiling; those libraries log no payload at `info`); `NATS_URL` is logged at `info` and `warn` as it is
+(`connected to NATS`, `NATS connect failed`), so a password put in the URL when the NATS authentication below
+is done would reach the log: log the host and port only then; the host agent (`agent/`) builds its own filter
+from `RUST_LOG` and links neither `tokio_postgres` nor `tungstenite`, and the `mock-agent` dev tool logs
+`?welcome` at `info`; in the dashboard the new `my-role` request goes once per cluster card beside the
+`stats` request that was already there (no cache, no limit on concurrent requests; fine for tens of
+clusters, to be bounded if a user ever has hundreds).
+
 Still open, not part of this change: NATS has no authentication and no TLS in `stack/stack.yml`, so the
 terminal bytes (`vezha.tunnel.<server>.to-agent.<session>.terminal-data`) cross it in plaintext (an owner
 decision), and the claim about an S3 audit export in the README and DEPLOY is not corrected yet.
