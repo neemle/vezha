@@ -746,9 +746,9 @@ async fn concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_
 }
 
 /// The platform-admin dashboard socket (`stream_admin_dashboard`, the most privileged
-/// upgrade, which also takes `?token=`): a verified admin gets the upgrade; the same admin
-/// whose role cannot be verified is refused before the upgrade (403), by the bearer and by
-/// the query form alike, and the stored flag stays.
+/// upgrade, which takes no `?token=` since VEZHA-143): a verified admin gets the upgrade; the
+/// same admin whose role cannot be verified is refused before the upgrade (403) by the bearer
+/// form (the query form is a missing credential, 401), and the stored flag stays.
 #[tokio::test]
 async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
     let app = TestApp::in_memory().await;
@@ -769,25 +769,43 @@ async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
     socket.send_close(1000, "premise done").await;
 
     app.stub.set_jwks_mode(JwksMode::Status(500));
-    let by_query = format!("{DASHBOARD_ROUTE}?token={token}");
-    for (how, path, headers) in [
-        ("bearer", DASHBOARD_ROUTE, bearer_header(&token)),
-        ("?token=", by_query.as_str(), Vec::new()),
-    ] {
+    expire_jwks_cache(&app).await;
+    let WsOutcome::Refused(response) =
+        ws_connect(server.addr(), DASHBOARD_ROUTE, &bearer_header(&token)).await
+    else {
+        panic!("an admin whose role could not be verified got the dashboard socket");
+    };
+    assert_eq!(
+        (
+            response.status,
+            response.json()["code"].as_str().map(String::from)
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            Some(ERR_DASHBOARD_NOT_ADMIN.to_string())
+        ),
+        "bearer"
+    );
+    // VEZHA-143: the query form is no credential at all, so it is the missing-credential 401
+    // (the gate is never reached), whether or not the role could be verified
+    for verifiable in [false, true] {
+        if verifiable {
+            app.stub.set_jwks_mode(JwksMode::Serve);
+        }
         expire_jwks_cache(&app).await;
-        let WsOutcome::Refused(response) = ws_connect(server.addr(), path, &headers).await else {
-            panic!("{how}: an admin whose role could not be verified got the dashboard socket");
+        let by_query = format!("{DASHBOARD_ROUTE}?token={token}");
+        let WsOutcome::Refused(response) = ws_connect(server.addr(), &by_query, &[]).await else {
+            panic!(
+                "a token in the query string got the dashboard socket (verifiable: {verifiable})"
+            );
         };
         assert_eq!(
             (
                 response.status,
                 response.json()["code"].as_str().map(String::from)
             ),
-            (
-                StatusCode::FORBIDDEN,
-                Some(ERR_DASHBOARD_NOT_ADMIN.to_string())
-            ),
-            "{how}"
+            (StatusCode::UNAUTHORIZED, Some("0x0008000A".to_string())),
+            "?token= (verifiable: {verifiable})"
         );
     }
     assert_eq!(
@@ -1502,4 +1520,48 @@ async fn db_a_burst_of_requests_during_an_outage_never_writes_the_flag() {
         "{answers:?}"
     );
     assert!(stored_admin_flag(&app, admin.id).await);
+}
+
+/// VEZHA-239 (QA): the 5-minute Keycloak reconciliation warns about a Vezha user the identity
+/// provider no longer knows. The line names the account by id and by the DOMAIN of its address
+/// (the tenant), never by the address: before, `%email` wrote every such user's mailbox into the
+/// log. The identity provider is the stub answering 404 for every user.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_keycloak_sync_warning_names_the_id_and_the_domain_never_the_address() {
+    let logs = capture_warnings();
+    let (app, fx) = seeded_app().await;
+    app.stub.set_admin_mode(AdminMode::UsersStatus(404));
+    sync_keycloak_users_once(&app.state)
+        .await
+        .expect("the sync runs");
+    let text = logs.text();
+    for user in [
+        &fx.platform_admin,
+        &fx.owner,
+        &fx.viewer,
+        &fx.outsider,
+        &fx.blocked,
+    ] {
+        let id = user.id.to_string();
+        let ours: Vec<&str> = text.lines().filter(|line| line.contains(&id)).collect();
+        assert_eq!(ours.len(), 1, "one warning for {}: {ours:?}", user.email);
+        let line = ours[0];
+        assert!(line.contains("WARN"), "{line}");
+        assert!(
+            line.contains("not in Keycloak"),
+            "the message is kept: {line}"
+        );
+        assert!(
+            line.contains("email_domain=vezha.test"),
+            "the domain is kept: {line}"
+        );
+        let local = user.email.split('@').next().unwrap();
+        assert!(
+            !line.contains(&user.email) && !line.contains(&format!("{local}@")),
+            "the address reached the log: {line}"
+        );
+    }
+    // the soft-deleted user is not checked at all
+    assert!(!text.contains(&fx.deleted.id.to_string()), "{text}");
 }

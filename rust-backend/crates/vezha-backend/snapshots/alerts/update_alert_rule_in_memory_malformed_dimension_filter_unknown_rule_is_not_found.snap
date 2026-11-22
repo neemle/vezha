@@ -1,0 +1,11 @@
+PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
+> auth: bearer token of a valid user
+> body: {"dimensionFilterJson":"mount=/"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00050007",
+  "error": "alert rule not found"
+}

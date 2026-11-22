@@ -1,4 +1,4 @@
-import { Component, inject, signal, OnInit, input } from '@angular/core';
+import { Component, computed, inject, signal, OnInit, input } from '@angular/core';
 import { Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
@@ -27,6 +27,13 @@ import {
 } from '../../core/models/cluster.model';
 import { CHART_GROUPS, DEFAULT_CHART_IDS } from '../../core/models/chart-groups';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import {
+  AUDIT_READ_ROLES,
+  MyRole,
+  isGrantHolderAnswer,
+  roleAllows,
+} from '../../core/utils/server-roles';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 @Component({
   selector: 'app-cluster-detail',
@@ -70,8 +77,28 @@ export class ClusterDetailComponent implements OnInit {
 
   readonly chartGroups = CHART_GROUPS;
 
-  // Monitored metrics (system collectors)
-  readonly ALL_COLLECTORS = ['cpu', 'memory', 'disk_io', 'network', 'filesystem', 'ssl'];
+  /** The caller's role in this cluster (`my-role`), null while it loads and when it cannot be
+   *  read, so the Audit button stays hidden (fail closed) until it is known (VEZHA-207). The
+   *  backend stays the authority (`get_audit_by_cluster`: 403 for a Viewer or Manager). */
+  private readonly myRole = signal<MyRole | null>(null);
+  /** `my-role` answered 403 although the cluster itself loaded: only a legacy access-grant
+   *  holder, whom the backend ranks as Owner, gets that answer. */
+  private readonly myRoleForbidden = signal(false);
+
+  /** The Audit button: Owner, Admin, platform admin, grant holder. */
+  readonly canReadAudit = computed(() =>
+    roleAllows(
+      this.myRole(),
+      AUDIT_READ_ROLES,
+      this.myRoleForbidden() && this.cluster() !== null,
+    ),
+  );
+
+  // Monitored metrics (system collectors). The ids are the names the backend maps to the
+  // agent's collection features (`web_stats` is feature 16: the access-log tailer and the
+  // Stream Web collector). One list: the default of a cluster that never saved its metrics
+  // (`enabledCollectors` null = everything) is derived from it, so the two cannot drift apart
+  // again (VEZHA-155: `web_stats` was missing, and saving the list switched the web collectors off).
   readonly collectorOptions = [
     { id: 'cpu', label: 'CPU' },
     { id: 'memory', label: 'Memory' },
@@ -79,7 +106,9 @@ export class ClusterDetailComponent implements OnInit {
     { id: 'network', label: 'Network' },
     { id: 'filesystem', label: 'Filesystem' },
     { id: 'ssl', label: 'SSL Certificates' },
+    { id: 'web_stats', label: 'Web Stats' },
   ];
+  readonly ALL_COLLECTORS = this.collectorOptions.map((item) => item.id);
   readonly enabledCollectorSet = signal<Set<string>>(new Set(this.ALL_COLLECTORS));
   readonly savingCollectors = signal(false);
 
@@ -90,6 +119,7 @@ export class ClusterDetailComponent implements OnInit {
 
   ngOnInit(): void {
     this.loadCluster();
+    this.loadMyRole();
     this.loadMembers();
     this.loadInvitations();
   }
@@ -220,7 +250,7 @@ export class ClusterDetailComponent implements OnInit {
 
     this.modal.confirm({
       nzTitle: 'Delete Cluster',
-      nzContent: `Are you sure you want to delete "${c.name}"? This action cannot be undone.`,
+      nzContent: `Are you sure you want to delete "${escapeHtml(c.name)}"? This action cannot be undone.`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => {
@@ -331,6 +361,19 @@ export class ClusterDetailComponent implements OnInit {
         } else {
           this.errorMessage.set('Failed to load cluster.');
         }
+      },
+    });
+  }
+
+  private loadMyRole(): void {
+    this.clusterService.getMyRole(this.id()).subscribe({
+      next: (result) => {
+        this.myRoleForbidden.set(false);
+        this.myRole.set(result);
+      },
+      error: (err: unknown) => {
+        this.myRole.set(null);
+        this.myRoleForbidden.set(isGrantHolderAnswer(err));
       },
     });
   }

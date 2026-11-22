@@ -12,7 +12,7 @@ content-type: text/event-stream
 
 server-sent events the client read (at most 1):
   1.
-       data (JSON): {"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.used_pct","labels":{},"value":40.0}],"processEntries":[],"processGroups":[],"seq":7,"timestamp":"<ts>"}
+       data (JSON): {"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.used_pct","labels":{},"value":40.0}],"seq":7,"timestamp":"<ts>"}
 
 messages the agent received over its gRPC stream during the call:
   (none)

@@ -1,0 +1,15 @@
+PUT /api/platform-admin/users/{deleted_user_id}/license
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
+> body: {"licenseExpiresAt":"<ts>","licenseLevel":"Level360"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00080016",
+  "error": "user not found"
+}
+
+database rows, before -> after the call:
+  deleted users: 1 -> 1

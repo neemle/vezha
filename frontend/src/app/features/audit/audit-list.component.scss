@@ -2,10 +2,15 @@
   width: 100%;
 }
 
+// A typed command can be long (the terminal audit stores up to 8 KiB per row, VEZHA-156) and has
+// no spaces to break at: wrap it inside the cell so one row never widens the table.
+// `overflow-wrap: anywhere` (unlike `break-word`) also lowers the cell's minimum width.
 .cmd {
   font-family: 'Courier New', monospace;
   font-size: 13px;
   background: rgba(0, 0, 0, 0.15);
   padding: 2px 6px;
   border-radius: 3px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

@@ -54,6 +54,7 @@ fn rule_with(comparator: &str, warn: Option<i32>, crit: Option<i32>) -> AlertRul
         crit_threshold: crit.unwrap_or(0),
         cooldown_seconds: 300,
         channels_json: None,
+        target_user_id: None,
         group_id: None,
     }
 }
@@ -123,9 +124,10 @@ fn a_disabled_level_is_skipped_whatever_its_threshold() {
 
 #[test]
 fn the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered() {
-    // PINNED: nothing validates warn < crit for Above (nor warn > crit for
-    // Below). With the pair reversed, the critical level (checked first) fires
-    // for values that the warning level alone would not report.
+    // PINNED, for a rule STORED misordered (POST and PUT refuse the pair since VEZHA-115, with
+    // `0x00050025`; a stored row is not rewritten and the evaluator is unchanged): with the pair
+    // reversed, the critical level (checked first) fires for values that the warning level alone
+    // would not report.
     let reversed = rule_with("Above", Some(80), Some(50));
     assert_eq!(evaluate_threshold(&reversed, 60.0), Some(Severity::Crit));
     assert_eq!(evaluate_threshold(&reversed, 40.0), None);
@@ -134,6 +136,35 @@ fn the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered(
         evaluate_threshold(&reversed_below, 15.0),
         Some(Severity::Crit)
     );
+}
+
+#[test]
+fn the_warning_level_is_unreachable_when_it_is_not_strictly_inside_the_critical_one() {
+    // VEZHA-115 (C): why POST and PUT refuse EQUAL thresholds as well as reversed ones. Every
+    // average from -200 to 200 in steps of 0.25: (comparator, warn, crit, can the warning level
+    // be reported).
+    let table = [
+        ("Above", 70, 90, true),
+        ("Above", 89, 90, true),
+        ("Above", 90, 90, false),
+        ("Above", 91, 90, false),
+        ("Above", 100, 90, false),
+        ("above", 90, 90, false),
+        ("Below", 30, 10, true),
+        ("Below", 11, 10, true),
+        ("Below", 10, 10, false),
+        ("Below", 9, 10, false),
+        ("Below", 0, 10, false),
+        ("below", 10, 10, false),
+    ];
+    for (comparator, warn, crit, reachable) in table {
+        let rule = rule_with(comparator, Some(warn), Some(crit));
+        let warns = (-800..=800)
+            .map(|step| f64::from(step) * 0.25)
+            .filter(|avg| evaluate_threshold(&rule, *avg) == Some(Severity::Warn))
+            .count();
+        assert_eq!(warns > 0, reachable, "{comparator} warn {warn} crit {crit}");
+    }
 }
 
 #[test]
@@ -152,8 +183,9 @@ fn only_four_spellings_of_the_comparator_mean_anything() {
             "{spelling}"
         );
     }
-    // PINNED: the API stores any comparator text; every other spelling (the
-    // fixture's own '>' included) silently never fires.
+    // PINNED: every other spelling (the fixture's own '>' included) silently never
+    // fires. Since VEZHA-107 the API refuses them on create and update, but rows stored
+    // before that (and rows written by hand) can still hold one.
     for spelling in [
         "ABOVE", "BELOW", ">", ">=", "<", "gt", "", " Above", "Above ",
     ] {
@@ -170,6 +202,50 @@ fn only_four_spellings_of_the_comparator_mean_anything() {
             None,
             "{spelling:?}"
         );
+    }
+}
+
+/// VEZHA-107: the API validators and the evaluator read ONE list. Every spelling in it fires in
+/// the direction it names and `Comparator::parse` agrees; nothing outside it does either.
+#[test]
+fn the_comparator_constants_are_what_the_evaluator_fires_on() {
+    for spelling in ABOVE_SPELLINGS {
+        assert_eq!(
+            Comparator::parse(spelling),
+            Some(Comparator::Above),
+            "{spelling}"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 10.0),
+            Some(Severity::Warn),
+            "{spelling}: at the threshold"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 9.0),
+            None,
+            "{spelling}: below the threshold"
+        );
+    }
+    for spelling in BELOW_SPELLINGS {
+        assert_eq!(
+            Comparator::parse(spelling),
+            Some(Comparator::Below),
+            "{spelling}"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 10.0),
+            Some(Severity::Warn),
+            "{spelling}: at the threshold"
+        );
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 11.0),
+            None,
+            "{spelling}: above the threshold"
+        );
+    }
+    assert_eq!(Comparator::spellings(), "Above, above, Below, below");
+    for other in ["ABOVE", "Below ", ">", "", "gt"] {
+        assert_eq!(Comparator::parse(other), None, "{other:?}");
     }
 }
 
@@ -211,18 +287,142 @@ fn the_severity_is_shown_as_warning_or_critical() {
 }
 
 #[test]
-fn the_incident_metadata_json_has_four_fields_in_a_fixed_order() {
+fn the_incident_metadata_json_has_five_fields_in_a_fixed_order() {
+    // VEZHA-110 added `dim_hash` (the dimension is part of the cooldown key) as the fifth
     let json = serde_json::to_string(&IncidentMetadata {
         rule_id: "r".to_string(),
         metric_key: "cpu.total".to_string(),
         avg_value: 97.25,
         threshold: 95,
+        dim_hash: "default".to_string(),
     })
     .unwrap();
     assert_eq!(
         json,
-        r#"{"rule_id":"r","metric_key":"cpu.total","avg_value":97.25,"threshold":95}"#
+        r#"{"rule_id":"r","metric_key":"cpu.total","avg_value":97.25,"threshold":95,"dim_hash":"default"}"#
     );
+}
+
+#[test]
+fn a_group_incident_stores_its_group_its_rules_and_their_metrics() {
+    // RE-RECORDED by VEZHA-111 (was `a_group_incident_stores_only_its_group_id`, the pin
+    // `{"group_id":"g"}`): the group id (the cooldown key and the join to the group's cooldown),
+    // the rules whose breach opened it (its condition, and the mark of an incident that auto-resolve
+    // follows to the group) and their metrics (the samples copied for it). Still no `rule_id`:
+    // a group incident is not a rule's.
+    let json = serde_json::to_string(&GroupIncidentMetadata {
+        group_id: "g".to_string(),
+        rule_ids: vec!["r1".to_string(), "r2".to_string()],
+        metric_keys: vec!["cpu.total".to_string()],
+    })
+    .unwrap();
+    assert_eq!(
+        json,
+        r#"{"group_id":"g","rule_ids":["r1","r2"],"metric_keys":["cpu.total"]}"#
+    );
+}
+
+/// The cooldown key table of VEZHA-110: which stored incident holds which key. Before the
+/// change every row of the table with a MetricAlert incident of the server was `true`.
+#[test]
+fn an_incident_holds_the_cooldown_of_its_own_rule_and_dimension_and_of_nothing_else() {
+    let rule = Uuid::new_v4();
+    let other_rule = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let other_group = Uuid::new_v4();
+    let stored = |rule: Uuid, dim: Option<&str>| {
+        let dim = dim
+            .map(|d| format!(r#","dim_hash":"{d}""#))
+            .unwrap_or_default();
+        format!(r#"{{"rule_id":"{rule}","metric_key":"m","avg_value":1.0,"threshold":1{dim}}}"#)
+    };
+    let group_meta = |g: Uuid| format!(r#"{{"group_id":"{g}"}}"#);
+    let rule_key = |rule_id: Uuid, dim_hash| CooldownKey::Rule { rule_id, dim_hash };
+    let group_key = |group_id: Uuid| CooldownKey::Group { group_id };
+
+    #[allow(clippy::type_complexity)]
+    let table: Vec<(&str, Option<String>, CooldownKey<'_>, bool)> = vec![
+        (
+            "same rule, same dimension",
+            Some(stored(rule, Some("d1"))),
+            rule_key(rule, "d1"),
+            true,
+        ),
+        (
+            "same rule, other dimension",
+            Some(stored(rule, Some("d1"))),
+            rule_key(rule, "d2"),
+            false,
+        ),
+        (
+            "other rule, same dimension",
+            Some(stored(other_rule, Some("d1"))),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "same rule, no dimension recorded (stored before VEZHA-110)",
+            Some(stored(rule, None)),
+            rule_key(rule, "d1"),
+            true,
+        ),
+        (
+            "other rule, no dimension recorded",
+            Some(stored(other_rule, None)),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "default dimension, same rule",
+            Some(stored(rule, Some("default"))),
+            rule_key(rule, "default"),
+            true,
+        ),
+        ("no metadata", None, rule_key(rule, "d1"), false),
+        (
+            "metadata that is not JSON",
+            Some("not json".to_string()),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "a group incident does not hold a rule",
+            Some(group_meta(group)),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "same group",
+            Some(group_meta(group)),
+            group_key(group),
+            true,
+        ),
+        (
+            "other group",
+            Some(group_meta(other_group)),
+            group_key(group),
+            false,
+        ),
+        (
+            "a rule incident does not hold a group",
+            Some(stored(rule, Some("d1"))),
+            group_key(group),
+            false,
+        ),
+        (
+            "a group incident stored before VEZHA-110 (no metadata) holds no group",
+            None,
+            group_key(group),
+            false,
+        ),
+    ];
+    for (case, metadata, key, holds) in table {
+        assert_eq!(
+            incident_holds_cooldown(metadata.as_deref(), &key),
+            holds,
+            "{case}"
+        );
+    }
 }
 
 fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -234,35 +434,35 @@ fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[test]
 fn without_a_filter_every_label_set_matches() {
-    assert!(matches_dimension_filter(None, &labels(&[])));
-    assert!(matches_dimension_filter(None, &labels(&[("mount", "/")])));
+    assert!(matches(None, &labels(&[])));
+    assert!(matches(None, &labels(&[("mount", "/")])));
 }
 
 #[test]
 fn a_filter_needs_every_one_of_its_keys_to_match_exactly() {
     let both = Some(r#"{"mount":"/","fstype":"ext4"}"#);
-    assert!(matches_dimension_filter(
+    assert!(matches(
         both,
         &labels(&[("mount", "/"), ("fstype", "ext4")])
     ));
     // extra labels on the metric are ignored
-    assert!(matches_dimension_filter(
+    assert!(matches(
         both,
         &labels(&[("mount", "/"), ("fstype", "ext4"), ("device", "sda1")])
     ));
     // a missing key, a different value, or no labels at all do not match
-    assert!(!matches_dimension_filter(both, &labels(&[("mount", "/")])));
-    assert!(!matches_dimension_filter(
+    assert!(!matches(both, &labels(&[("mount", "/")])));
+    assert!(!matches(
         both,
         &labels(&[("mount", "/data"), ("fstype", "ext4")])
     ));
-    assert!(!matches_dimension_filter(both, &labels(&[])));
+    assert!(!matches(both, &labels(&[])));
     // exact, case-sensitive, no wildcard
-    assert!(!matches_dimension_filter(
+    assert!(!matches(
         Some(r#"{"mount":"/"}"#),
         &labels(&[("Mount", "/")])
     ));
-    assert!(!matches_dimension_filter(
+    assert!(!matches(
         Some(r#"{"mount":"/da*"}"#),
         &labels(&[("mount", "/data")])
     ));
@@ -270,29 +470,402 @@ fn a_filter_needs_every_one_of_its_keys_to_match_exactly() {
 
 #[test]
 fn an_empty_filter_object_matches_everything() {
-    assert!(matches_dimension_filter(Some("{}"), &labels(&[])));
-    assert!(matches_dimension_filter(Some("{}"), &labels(&[("a", "b")])));
+    assert!(matches(Some("{}"), &labels(&[])));
+    assert!(matches(Some("{}"), &labels(&[("a", "b")])));
 }
 
+/// The filter call of the tests: one fixed rule id, so that the pure tables do
+/// not care about the once-per-rule log.
+fn matches(filter: Option<&str>, labels: &HashMap<String, String>) -> bool {
+    matches_dimension_filter(Uuid::new_v4(), filter, labels)
+}
+
+/// VEZHA-109 regression table: every VALID spelling of a filter, with the answer it
+/// had before the fail-closed change. It ran against the unfixed tip first and must
+/// stay green unchanged: the fix touches only what does not parse.
 #[test]
-fn a_filter_that_is_not_a_string_map_matches_everything() {
-    // PINNED: the filter fails OPEN. Invalid JSON, a non-object, and an object
-    // with a non-string value all deserialize to an error and the rule then
-    // applies to every label set instead of none.
+fn valid_filters_are_parsed_exactly_as_before() {
+    // (filter, labels, expected)
+    type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], bool);
+    let table: &[Row] = &[
+        // exact match, one key
+        (r#"{"mount":"/"}"#, &[("mount", "/")], true),
+        (r#"{"mount":"/"}"#, &[("mount", "/data")], false),
+        (r#"{"mount":"/"}"#, &[("device", "/")], false),
+        (r#"{"mount":"/"}"#, &[], false),
+        (r#"{"mount":"/"}"#, &[("Mount", "/")], false),
+        (r#"{"mount":"/"}"#, &[("mount", "/ ")], false),
+        // several keys: all must match, extra labels are ignored
+        (
+            r#"{"mount":"/","fstype":"ext4"}"#,
+            &[("mount", "/"), ("fstype", "ext4")],
+            true,
+        ),
+        (
+            r#"{"mount":"/","fstype":"ext4"}"#,
+            &[("mount", "/"), ("fstype", "ext4"), ("device", "sda1")],
+            true,
+        ),
+        (r#"{"mount":"/","fstype":"ext4"}"#, &[("mount", "/")], false),
+        (
+            r#"{"mount":"/","fstype":"ext4"}"#,
+            &[("mount", "/"), ("fstype", "xfs")],
+            false,
+        ),
+        // the empty object is the contract for "no restriction"
+        ("{}", &[], true),
+        ("{}", &[("a", "b")], true),
+        (" { } ", &[("a", "b")], true),
+        // whitespace around and inside the JSON text is JSON whitespace
+        (" {\"mount\" : \"/\"}\n", &[("mount", "/")], true),
+        (
+            "{\n  \"mount\": \"/\",\n  \"fstype\": \"ext4\"\n}",
+            &[("mount", "/"), ("fstype", "ext4")],
+            true,
+        ),
+        // no wildcard, no prefix, no case folding
+        (r#"{"mount":"/da*"}"#, &[("mount", "/data")], false),
+        (r#"{"mount":"/da"}"#, &[("mount", "/data")], false),
+        (r#"{"mount":"/DATA"}"#, &[("mount", "/data")], false),
+        // spaces inside a value are part of it
+        (
+            r#"{"mount":"/mnt/my disk"}"#,
+            &[("mount", "/mnt/my disk")],
+            true,
+        ),
+        (
+            r#"{"mount":"/mnt/my disk"}"#,
+            &[("mount", "/mnt/my_disk")],
+            false,
+        ),
+        // unicode, escapes
+        (r#"{"точка":"/дані"}"#, &[("точка", "/дані")], true),
+        (r#"{"точка":"/дані"}"#, &[("точка", "/data")], false),
+        (r#"{"mount":"C:\\data"}"#, &[("mount", "C:\\data")], true),
+        (r#"{"a":"x\u0041"}"#, &[("a", "xA")], true),
+        // an empty value and an empty key parse; they match only a label that has them
+        (r#"{"mount":""}"#, &[("mount", "")], true),
+        (r#"{"mount":""}"#, &[("mount", "/")], false),
+        (r#"{"":"x"}"#, &[("", "x")], true),
+        (r#"{"":"x"}"#, &[("mount", "x")], false),
+        // a repeated key parses: the LAST one wins
+        (r#"{"a":"1","a":"2"}"#, &[("a", "2")], true),
+        (r#"{"a":"1","a":"2"}"#, &[("a", "1")], false),
+        // the SSL form the UI builds
+        (
+            r#"{"subject":"example.com"}"#,
+            &[("subject", "example.com"), ("port", "443")],
+            true,
+        ),
+    ];
+    for (filter, pairs, expected) in table {
+        assert_eq!(
+            matches(Some(filter), &labels(pairs)),
+            *expected,
+            "{filter:?} against {pairs:?}"
+        );
+    }
+}
+
+/// VEZHA-109: an unparsable filter matches NOTHING (it used to match everything).
+#[test]
+fn a_filter_that_does_not_parse_matches_no_label_set() {
     for broken in [
         "not json",
         "",
+        " ",
         "[]",
         r#"["mount","/"]"#,
         "null",
+        "true",
+        "1",
+        r#""mount=/""#,
+        "mount=/",
         r#"{"core": 1}"#,
         r#"{"core": null}"#,
         r#"{"core": ["a"]}"#,
+        r#"{"core": {"a":"b"}}"#,
+        r#"{"core": true}"#,
         r#"{"mount":"/"#,
+        "{broken",
+        "{\"mount\":\"/\"}}",
+        "{\"mount\":\"/\"} trailing",
+        "{'mount':'/'}",
+        "{\"mount\":\"/\",}",
+        "\0",
+        "{\"mount\":\"/\0",
     ] {
+        for set in [
+            labels(&[]),
+            labels(&[("mount", "/data")]),
+            labels(&[("mount", "/")]),
+        ] {
+            assert!(
+                !matches(Some(broken), &set),
+                "{broken:?} must fail closed, matched {set:?}"
+            );
+        }
+    }
+}
+
+/// The warnings of the whole test process, read through the PROCESS-WIDE capture of
+/// `enrolment_otp_tests` (installed once). A capture scoped to the thread
+/// (`tracing::subscriber::set_default`) loses events when another test, on another thread, reaches
+/// the same `warn!` call site at the same time (VEZHA-165 found that flake; the first version of
+/// the tests here failed 5 runs in 12 of the plain tier for it). A test reads only the lines that
+/// name ITS rule id, a UUID no other test uses.
+struct Log;
+
+fn capture_warnings() -> Log {
+    crate::enrolment_otp_tests::capture_warnings();
+    Log
+}
+
+impl Log {
+    fn text(&self) -> String {
+        crate::enrolment_otp_tests::capture_warnings().text()
+    }
+    /// The warning lines that name `rule_id`.
+    fn lines_about(&self, rule_id: Uuid) -> Vec<String> {
+        let id = rule_id.to_string();
+        self.text()
+            .lines()
+            .filter(|line| line.contains(&id))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// VEZHA-109: a rule whose filter does not parse is logged ONCE per rule id however many
+/// samples it sees, a second rule gets its own line, and nothing user-supplied (the filter
+/// text, a label value) is in the line.
+#[test]
+fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
+    let log = capture_warnings();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let secret_labels = labels(&[("mount", "label-value-secret")]);
+    for _ in 0..500 {
+        assert!(!matches_dimension_filter(
+            first,
+            Some("{broken filter-text-secret"),
+            &secret_labels
+        ));
+    }
+    assert_eq!(log.lines_about(first).len(), 1, "{}", log.text());
+    assert!(log.lines_about(first)[0].contains("malformed dimension filter"));
+    assert_eq!(log.lines_about(second).len(), 0);
+
+    assert!(!matches_dimension_filter(
+        second,
+        Some("[]"),
+        &secret_labels
+    ));
+    assert!(!matches_dimension_filter(
+        second,
+        Some("[]"),
+        &secret_labels
+    ));
+    assert_eq!(log.lines_about(second).len(), 1, "{}", log.text());
+    assert_eq!(log.lines_about(first).len(), 1);
+
+    let text = [log.lines_about(first), log.lines_about(second)]
+        .concat()
+        .join("\n");
+    assert!(!text.contains("label-value-secret"), "{text}");
+    assert!(!text.contains("filter-text-secret"), "{text}");
+}
+
+/// A valid filter, a missing one and the empty object never log.
+#[test]
+fn valid_filters_are_never_logged() {
+    let log = capture_warnings();
+    let id = Uuid::new_v4();
+    for filter in [
+        None,
+        Some("{}"),
+        Some(r#"{"mount":"/"}"#),
+        Some(r#"{"mount":""}"#),
+    ] {
+        matches_dimension_filter(id, filter, &labels(&[("mount", "/")]));
+    }
+    assert_eq!(log.lines_about(id), Vec::<String>::new());
+}
+
+/// The once-per-rule memory is bounded: past the cap a new rule id is not remembered, one
+/// overflow line is allowed, and an id remembered before still counts as seen.
+#[test]
+fn the_memory_of_logged_filters_is_bounded() {
+    let mut reported = std::collections::HashSet::new();
+    let mut overflowed = false;
+    let ids: Vec<Uuid> = (0..MAX_REPORTED_MALFORMED_FILTERS + 5)
+        .map(|_| Uuid::new_v4())
+        .collect();
+    for id in &ids[..MAX_REPORTED_MALFORMED_FILTERS] {
+        assert_eq!(
+            track_malformed_filter(&mut reported, &mut overflowed, *id),
+            MalformedFilterReport::First
+        );
+        assert_eq!(
+            track_malformed_filter(&mut reported, &mut overflowed, *id),
+            MalformedFilterReport::Seen
+        );
+    }
+    assert_eq!(
+        track_malformed_filter(
+            &mut reported,
+            &mut overflowed,
+            ids[MAX_REPORTED_MALFORMED_FILTERS]
+        ),
+        MalformedFilterReport::Overflow
+    );
+    for id in &ids[MAX_REPORTED_MALFORMED_FILTERS..] {
+        assert_eq!(
+            track_malformed_filter(&mut reported, &mut overflowed, *id),
+            MalformedFilterReport::OverflowSeen
+        );
+    }
+    assert_eq!(
+        track_malformed_filter(&mut reported, &mut overflowed, ids[0]),
+        MalformedFilterReport::Seen
+    );
+    assert_eq!(reported.len(), MAX_REPORTED_MALFORMED_FILTERS);
+}
+
+/// The filters the routes accept. Each also parses in the evaluator, and an accepted filter
+/// that selects something does so exactly as the regression table above says.
+#[test]
+fn validate_dimension_filter_accepts_the_valid_forms() {
+    let long_value = format!(r#"{{"cmdline":"{}"}}"#, "x".repeat(MAX_FILTER_VALUE_BYTES));
+    let long_key = format!(r#"{{"{}":"v"}}"#, "k".repeat(MAX_FILTER_KEY_BYTES));
+    let sixteen = format!(
+        "{{{}}}",
+        (0..MAX_FILTER_KEYS)
+            .map(|i| format!(r#""k{i}":"v{i}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for ok in [
+        "{}",
+        " {} ",
+        r#"{"mount":"/"}"#,
+        r#"{"mount":"/","fstype":"ext4"}"#,
+        " {\"mount\" : \"/\"}\n",
+        "{\n  \"mount\": \"/\",\n  \"fstype\": \"ext4\"\n}",
+        r#"{"mount":"/mnt/my disk"}"#,
+        r#"{"mount":" padded value "}"#,
+        r#"{"точка":"/дані"}"#,
+        r#"{"subject":"例え.jp"}"#,
+        r#"{"mount":"C:\\data"}"#,
+        r#"{"a":"x\u0041"}"#,
+        r#"{"cmdline":"/usr/sbin/mysqld"}"#,
+        r#"{"subject":"example.com"}"#,
+        long_value.as_str(),
+        long_key.as_str(),
+        sixteen.as_str(),
+    ] {
+        assert_eq!(validate_dimension_filter(ok), Ok(()), "{ok:?}");
         assert!(
-            matches_dimension_filter(Some(broken), &labels(&[("mount", "/data")])),
-            "{broken:?} must fail open"
+            serde_json::from_str::<HashMap<String, String>>(ok).is_ok(),
+            "{ok:?} must parse in the evaluator"
+        );
+    }
+}
+
+#[test]
+fn validate_dimension_filter_rejects_the_malformed_forms() {
+    let too_long_value = format!(
+        r#"{{"cmdline":"{}"}}"#,
+        "x".repeat(MAX_FILTER_VALUE_BYTES + 1)
+    );
+    let too_long_key = format!(r#"{{"{}":"v"}}"#, "k".repeat(MAX_FILTER_KEY_BYTES + 1));
+    let too_many = format!(
+        "{{{}}}",
+        (0..=MAX_FILTER_KEYS)
+            .map(|i| format!(r#""k{i}":"v{i}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let very_long = format!(r#"{{"mount":"{}"}}"#, "a".repeat(MAX_FILTER_JSON_BYTES));
+    let table: Vec<(&str, &str)> = vec![
+        // not a string map
+        ("", "must be a JSON object"),
+        (" ", "must be a JSON object"),
+        ("not json", "must be a JSON object"),
+        ("mount=/", "must be a JSON object"),
+        ("mount=/,fstype=ext4", "must be a JSON object"),
+        ("[]", "must be a JSON object"),
+        (r#"["mount","/"]"#, "must be a JSON object"),
+        ("null", "must be a JSON object"),
+        ("true", "must be a JSON object"),
+        ("1", "must be a JSON object"),
+        (r#""mount=/""#, "must be a JSON object"),
+        (r#"{"core": 1}"#, "must be a JSON object"),
+        (r#"{"core": null}"#, "must be a JSON object"),
+        (r#"{"core": ["a"]}"#, "must be a JSON object"),
+        (r#"{"core": {"a":"b"}}"#, "must be a JSON object"),
+        (r#"{"mount":"/"#, "must be a JSON object"),
+        ("{broken", "must be a JSON object"),
+        (r#"{"mount":"/"} trailing"#, "must be a JSON object"),
+        (r#"{"mount":"/",}"#, "must be a JSON object"),
+        ("{'mount':'/'}", "must be a JSON object"),
+        ("\0", "must be a JSON object"),
+        // empty key, empty value, whitespace
+        (r#"{"":"x"}"#, "empty key"),
+        (r#"{" ":"x"}"#, "empty key"),
+        (r#"{"\t":"x"}"#, "empty key"),
+        (r#"{"mount":""}"#, "empty value"),
+        (r#"{"mount":"   "}"#, "empty value"),
+        (r#"{"mount":"\n"}"#, "empty value"),
+        (r#"{" mount":"/"}"#, "leading or trailing whitespace"),
+        (r#"{"mount ":"/"}"#, "leading or trailing whitespace"),
+        // repeated key, even with the same value
+        (r#"{"a":"1","a":"2"}"#, "repeats a key"),
+        (r#"{"a":"1","a":"1"}"#, "repeats a key"),
+        // NUL and other control characters, in a key or a value
+        (r#"{"mount":"/\u0000"}"#, "control character"),
+        (r#"{"mo\u0000unt":"/"}"#, "control character"),
+        (r#"{"mount":"/\u001b[31m"}"#, "control character"),
+        (r#"{"mount":"a\nb"}"#, "control character"),
+        // size
+        (too_long_value.as_str(), "too long"),
+        (too_long_key.as_str(), "too long"),
+        (too_many.as_str(), "too many keys"),
+        (very_long.as_str(), "too long"),
+    ];
+    for (bad, reason) in table {
+        let err = validate_dimension_filter(bad)
+            .expect_err(&format!("{:?} must be rejected", &bad[..bad.len().min(60)]));
+        assert!(
+            err.contains(reason),
+            "{:?}: expected {reason:?}, got {err:?}",
+            &bad[..bad.len().min(60)]
+        );
+    }
+}
+
+/// What the routes reject the evaluator never selects with: a rejected filter is either
+/// unparsable (matches nothing) or, when it parses (empty key and so on), can match only a
+/// label set that spells the same odd key and value, never "everything".
+#[test]
+fn a_filter_the_routes_reject_never_selects_an_unrelated_label_set() {
+    let unrelated = labels(&[("mount", "/data"), ("device", "sda1")]);
+    for bad in [
+        r#"{"":"x"}"#,
+        r#"{" ":"x"}"#,
+        r#"{"mount":""}"#,
+        r#"{"mount":"   "}"#,
+        r#"{" mount":"/data"}"#,
+        r#"{"a":"1","a":"2"}"#,
+        r#"{"mount":"/\u0000"}"#,
+        "",
+        "mount=/",
+        "[]",
+    ] {
+        assert!(validate_dimension_filter(bad).is_err(), "{bad:?}");
+        assert!(
+            !matches(Some(bad), &unrelated),
+            "{bad:?} selected an unrelated label set"
         );
     }
 }
@@ -314,6 +887,38 @@ fn the_dimension_hash_is_default_for_no_labels_and_a_stable_sha256_prefix_otherw
     assert_ne!(
         compute_dim_hash(&labels(&[("mount", "/")])),
         compute_dim_hash(&labels(&[("mount", "/data")]))
+    );
+}
+
+#[test]
+fn the_dimension_hash_is_sixty_four_bits_of_sha256_or_default_and_a_wider_one_is_an_owner_decision()
+{
+    // VEZHA-115 (B): the stored value is 16 lower-case hex characters = 64 bits (the first 8 bytes
+    // of the digest). It is the key of the Redis windows AND the `dim_hash` of every stored
+    // incident, so a change of its width or text orphans both: this pins the format until the
+    // owner decides (rust-backend/TESTING.md, "VEZHA-115"). `default` can not be a digest.
+    let all: Vec<String> = (0..100_000)
+        .map(|n| compute_dim_hash(&labels(&[("mount", format!("/data/volume-{n}").as_str())])))
+        .collect();
+    for hash in &all {
+        assert_eq!(hash.len(), 16, "{hash}");
+        assert!(
+            hash.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{hash}"
+        );
+    }
+    let distinct: HashSet<&String> = all.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        all.len(),
+        "100 000 distinct label sets: no collision (the chance of one is about 3e-10)"
+    );
+    assert_ne!(compute_dim_hash(&labels(&[])), all[0]);
+    // the same label set, built in another insertion order
+    assert_eq!(
+        compute_dim_hash(&labels(&[("a", "1"), ("b", "2"), ("c", "3")])),
+        compute_dim_hash(&labels(&[("c", "3"), ("a", "1"), ("b", "2")]))
     );
 }
 
@@ -428,23 +1033,170 @@ async fn a_gap_a_repeat_or_a_step_back_in_the_sequence_starts_the_window_over() 
     }
 }
 
+// VEZHA-115 (A): sequence 0 is a restart marker, never "no gap". Before, `stored_seq > 0 &&
+// seq != stored_seq + 1` skipped the comparison while the stored sequence was 0, so a stream that
+// kept sending seq 0 filled the window with duplicates (the pin `sequence_zero_never_counts_as_a_gap`,
+// removed: it pinned the defect) and a window whose last sample was 0 never saw a gap after it.
+
+/// Sends `(value, seq)` samples of session `s1` to the window `w` and returns every answer.
+async fn feed_window(
+    redis: &mut redis::aio::ConnectionManager,
+    samples: &[(f64, u64)],
+) -> Vec<Option<f64>> {
+    let mut answers = Vec::new();
+    for (value, seq) in samples {
+        answers.push(
+            update_window_and_get_avg(redis, "w", *value, 10, "s1", *seq)
+                .await
+                .unwrap(),
+        );
+    }
+    answers
+}
+
+/// (what, stored session, stored seq, session, seq, continues): a named type, so the table below
+/// does not add a `clippy::type_complexity` finding to the baseline (VEZHA-115 QA).
+type WindowCase = (
+    &'static str,
+    &'static str,
+    Option<u64>,
+    &'static str,
+    u64,
+    bool,
+);
+
+#[test]
+fn window_continues_only_for_the_direct_successor_of_the_stored_sample_in_the_same_session() {
+    let table: [WindowCase; 14] = [
+        ("the successor", "s1", Some(7), "s1", 8, true),
+        ("the successor of 0", "s1", Some(0), "s1", 1, true),
+        ("a gap", "s1", Some(7), "s1", 9, false),
+        (
+            "a gap after a stored 0 (was not seen)",
+            "s1",
+            Some(0),
+            "s1",
+            5,
+            false,
+        ),
+        ("a repeat", "s1", Some(7), "s1", 7, false),
+        ("a step back", "s1", Some(7), "s1", 3, false),
+        ("0 after a run", "s1", Some(7), "s1", 0, false),
+        ("0 after 0 (was not seen)", "s1", Some(0), "s1", 0, false),
+        ("another session", "s1", Some(7), "s2", 8, false),
+        ("no stored sequence", "s1", None, "s1", 1, false),
+        ("no stored sequence, seq 0", "s1", None, "s1", 0, false),
+        (
+            "the end of the counter, 0",
+            "s1",
+            Some(u64::MAX),
+            "s1",
+            0,
+            false,
+        ),
+        (
+            "the end of the counter, 1",
+            "s1",
+            Some(u64::MAX),
+            "s1",
+            1,
+            false,
+        ),
+        (
+            "the last value after its predecessor",
+            "s1",
+            Some(u64::MAX - 1),
+            "s1",
+            u64::MAX,
+            true,
+        ),
+    ];
+    for (what, stored_session, stored_seq, session, seq, expected) in table {
+        assert_eq!(
+            window_continues(stored_session, stored_seq, session, seq),
+            expected,
+            "{what}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn sequence_zero_never_counts_as_a_gap() {
-    // PINNED: `stored_seq > 0 && seq != stored_seq + 1`: while the stored
-    // sequence is 0 nothing is detected, so a stream that keeps sending seq 0
-    // fills the window with duplicates instead of restarting it.
+async fn sequence_zero_first_begins_a_window_that_the_next_sample_continues() {
+    // the mock agent numbers its samples 0, 1, 2, ...: the window of such a stream is kept
     let stub = RedisStub::start().await;
     let mut redis = redis_connection(&stub).await;
-    let a = update_window_and_get_avg(&mut redis, "w", 10.0, 10, "s1", 0)
-        .await
-        .unwrap();
-    let b = update_window_and_get_avg(&mut redis, "w", 20.0, 10, "s1", 0)
-        .await
-        .unwrap();
-    let c = update_window_and_get_avg(&mut redis, "w", 30.0, 10, "s1", 0)
-        .await
-        .unwrap();
-    assert_eq!((a, b, c), (None, None, Some(20.0)));
+    let answers = feed_window(&mut redis, &[(10.0, 0), (20.0, 1), (60.0, 2)]).await;
+    assert_eq!(answers, [None, None, Some(30.0)]);
+    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+    assert_eq!(stub.hash("w").unwrap()["last_seq"], "2");
+}
+
+#[tokio::test]
+async fn sequence_zero_after_a_run_starts_the_window_over() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let run = feed_window(&mut redis, &[(100.0, 5), (100.0, 6), (100.0, 7)]).await;
+    assert_eq!(run, [None, None, Some(100.0)]);
+    // the counter restarted: the old run's samples are gone, the average waits for three new ones
+    let after = feed_window(&mut redis, &[(1.0, 0), (1.0, 1), (4.0, 2)]).await;
+    assert_eq!(
+        after,
+        [None, None, Some(2.0)],
+        "100.0 never enters the average"
+    );
+    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+}
+
+#[tokio::test]
+async fn sequence_zero_repeated_restarts_the_window_every_time_so_it_never_reports() {
+    // Before: the third 0 reported Some(20.0). A stream that does not number its samples is
+    // indeterminate (VEZHA-133: nothing fires, nothing resolves), not evaluated on duplicates.
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(
+        &mut redis,
+        &[(10.0, 0), (20.0, 0), (30.0, 0), (40.0, 0), (50.0, 0)],
+    )
+    .await;
+    assert_eq!(answers, [None; 5]);
+    let hash = stub.hash("w").unwrap();
+    assert_eq!(
+        hash["count"], "1",
+        "only the newest sample is in the window"
+    );
+    assert_eq!(hash["last_seq"], "0");
+}
+
+#[tokio::test]
+async fn a_gap_after_a_stored_sequence_zero_starts_the_window_over() {
+    // Before: the guard `stored_seq > 0` hid it, the window went on with 100.0 in it
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(100.0, 0), (100.0, 5), (1.0, 6), (1.0, 7)]).await;
+    assert_eq!(
+        answers,
+        [None, None, None, Some(34.0)],
+        "(100 + 1 + 1) / 3 after the restart at 5"
+    );
+    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+}
+
+#[tokio::test]
+async fn a_normal_gap_still_starts_the_window_over_and_the_end_of_the_counter_does_not_panic() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(9.0, 1), (9.0, 2), (9.0, 3), (1.0, 5)]).await;
+    assert_eq!(answers, [None, None, Some(9.0), None]);
+    // the end of the u64 counter: `stored_seq + 1` used to overflow (a panic in a debug build)
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(1.0, u64::MAX), (1.0, 0), (1.0, 1), (1.0, 2)]).await;
+    assert_eq!(answers, [None, None, None, Some(1.0)]);
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let answers = feed_window(&mut redis, &[(1.0, u64::MAX), (1.0, u64::MAX)]).await;
+    assert_eq!(answers, [None, None]);
+    assert_eq!(stub.hash("w").unwrap()["count"], "1");
 }
 
 #[tokio::test]
@@ -635,6 +1387,7 @@ impl World {
             crit_threshold: crit.unwrap_or(0),
             cooldown_seconds: cooldown,
             channels_json: None,
+            target_user_id: None,
             group_id,
         };
         self.biz
@@ -706,11 +1459,29 @@ impl World {
     }
 }
 
+/// The verdicts of a message on which EVERY stored rule was evaluated on its `default` dimension
+/// (an unlabelled metric) and is clear (VEZHA-133): what the tests that exercise only the
+/// notifications of an auto-resolve need. An incident whose rule is gone or whose metadata is
+/// not a rule's is resolved whatever the verdicts say.
+async fn all_rules_clear(w: &World) -> Verdicts {
+    let mut verdicts = Verdicts::default();
+    for row in w
+        .biz
+        .query("SELECT id FROM alert_rules", &[])
+        .await
+        .unwrap()
+    {
+        verdicts.record(row.get("id"), "default", false);
+    }
+    verdicts
+}
+
 fn trigger(rule: &AlertRule, severity: Severity, avg_value: f64) -> RuleTrigger {
     RuleTrigger {
         rule: rule.clone(),
         severity,
         avg_value,
+        dim_hash: "default".to_string(),
     }
 }
 
@@ -743,6 +1514,7 @@ async fn firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messa
         w.id("cluster_id"),
         Severity::Crit,
         97.25,
+        "default",
     )
     .await;
 
@@ -777,7 +1549,7 @@ async fn firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messa
         metadata,
         serde_json::json!({
             "rule_id": rule.id.to_string(), "metric_key": "cpu.total",
-            "avg_value": 97.25, "threshold": 95
+            "avg_value": 97.25, "threshold": 95, "dim_hash": "default"
         })
     );
 
@@ -882,6 +1654,7 @@ async fn a_warning_stores_the_warning_threshold_and_the_alias_names_the_server()
         w.id("cluster_id"),
         Severity::Warn,
         82.0,
+        "default",
     )
     .await;
     let row = w
@@ -906,15 +1679,49 @@ async fn a_warning_stores_the_warning_threshold_and_the_alias_names_the_server()
     );
 }
 
+/// One firing of `rule` on `server` for the dimension `dim` (a warning at 90).
+async fn fire(w: &World, rule: &AlertRule, server: Uuid, dim: &str) {
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        rule,
+        server,
+        w.id("cluster_id"),
+        Severity::Warn,
+        90.0,
+        dim,
+    )
+    .await;
+}
+
+async fn fire_both(w: &World, a: &AlertRule, b: &AlertRule, server: Uuid) {
+    fire(w, a, server, "default").await;
+    fire(w, b, server, "default").await;
+}
+
+/// How many incidents of the (rule, dimension) are stored.
+async fn incidents_of(w: &World, rule: &AlertRule, dim: &str) -> i64 {
+    w.biz
+        .query_one(
+            "SELECT count(*) FROM incidents
+             WHERE metadata_json::JSONB ->> 'rule_id' = $1 AND metadata_json::JSONB ->> 'dim_hash' = $2",
+            &[&rule.id.to_string(), &dim],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown() {
-    // PINNED: the cooldown guard looks for ANY MetricAlert incident of the
-    // (cluster, server) started inside the window; it is not per rule, and the
-    // window is the cooldown of the rule that is about to fire (at least 60 s).
+async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_cooldown() {
+    // VEZHA-110 (this was PINNED as a defect: the guard looked for ANY MetricAlert incident of
+    // the (cluster, server), so the memory rule below was silenced by the CPU incident). Now the
+    // guard is per (server, rule, dimension); the window is still the cooldown of the rule that
+    // is about to fire (at least 60 s).
     let w = world().await;
     let web = w.id("server_id");
-    let cluster = w.id("cluster_id");
     let cpu = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
@@ -922,60 +1729,34 @@ async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_coo
         .rule("mem.used_pct", "Above", Some(80), None, 300, None)
         .await;
 
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &cpu,
-        web,
-        cluster,
-        Severity::Warn,
-        90.0,
-    )
-    .await;
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &mem,
-        web,
-        cluster,
-        Severity::Crit,
-        99.0,
-    )
-    .await;
+    fire(&w, &cpu, web, "default").await;
+    fire(&w, &mem, web, "default").await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        1,
-        "the memory rule was silenced"
+        2,
+        "the memory rule is not hidden by the CPU incident"
     );
-    assert_eq!(w.published("vezha.incident.started").await.len(), 1);
+    assert_eq!(w.published("vezha.incident.started").await.len(), 2);
+    assert_eq!(incidents_of(&w, &cpu, "default").await, 1);
+    assert_eq!(incidents_of(&w, &mem, "default").await, 1);
 
-    // the same rule, 299 s later: still inside its 300 s window
+    // both rules again, 299 s later: each is inside its own 300 s window, nothing new
     let count = w
         .inside_the_edge(
             std::time::Duration::from_millis(900),
             "UPDATE incidents SET started_at = NOW() - interval '299 seconds'",
-            || {
-                fire_incident(
-                    &w.biz,
-                    &w.met,
-                    &w.client,
-                    &cpu,
-                    web,
-                    cluster,
-                    Severity::Warn,
-                    90.0,
-                )
-            },
+            || fire_both(&w, &cpu, &mem, web),
             "SELECT count(*) FROM incidents",
-            1,
-            "DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at, id LIMIT 1)",
+            2,
+            "DELETE FROM incidents WHERE id NOT IN (SELECT id FROM incidents ORDER BY started_at, id LIMIT 2)",
         )
         .await;
-    assert_eq!(count, 1);
+    assert_eq!(
+        count, 2,
+        "the same rule inside its cooldown does not re-fire"
+    );
 
-    // 301 s later: outside it
+    // 301 s later: outside both, each fires again
     w.biz
         .execute(
             "UPDATE incidents SET started_at = NOW() - interval '301 seconds'",
@@ -983,32 +1764,316 @@ async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_coo
         )
         .await
         .unwrap();
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &cpu,
-        web,
-        cluster,
-        Severity::Warn,
-        90.0,
-    )
-    .await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    fire_both(&w, &cpu, &mem, web).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        4,
+        "after its cooldown a rule fires again"
+    );
+    assert_eq!(incidents_of(&w, &cpu, "default").await, 2);
+    assert_eq!(incidents_of(&w, &mem, "default").await, 2);
 
     // another server is not affected
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &cpu,
-        w.id("db_server_id"),
-        cluster,
-        Severity::Warn,
-        90.0,
+    fire(&w, &cpu, w.id("db_server_id"), "default").await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 5);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn each_rule_is_held_back_for_the_window_of_its_own_cooldown() {
+    // VEZHA-110: 200 s after both incidents the 300 s rule is still silent and the 120 s rule
+    // fires again (the other rule's incident neither extends nor shortens a window).
+    let w = world().await;
+    let web = w.id("server_id");
+    let slow = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let quick = w
+        .rule("mem.used_pct", "Above", Some(80), None, 120, None)
+        .await;
+    fire_both(&w, &slow, &quick, web).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '200 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    fire_both(&w, &slow, &quick, web).await;
+    assert_eq!(incidents_of(&w, &slow, "default").await, 1, "300 s window");
+    assert_eq!(incidents_of(&w, &quick, "default").await, 2, "120 s window");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_dimensions_of_one_rule_each_have_their_own_cooldown() {
+    // VEZHA-110: the dimension (the hash of the label set) is part of the key.
+    let w = world().await;
+    let web = w.id("server_id");
+    let rule = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let root = compute_dim_hash(&labels(&[("mount", "/")]));
+    let data = compute_dim_hash(&labels(&[("mount", "/data")]));
+
+    fire(&w, &rule, web, &root).await;
+    fire(&w, &rule, web, &data).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    assert_eq!(incidents_of(&w, &rule, &root).await, 1);
+    assert_eq!(incidents_of(&w, &rule, &data).await, 1);
+
+    // each again inside the cooldown: silent
+    fire(&w, &rule, web, &root).await;
+    fire(&w, &rule, web, &data).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+
+    // only the dimension past its cooldown fires
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'
+             WHERE metadata_json::JSONB ->> 'dim_hash' = $1",
+            &[&root],
+        )
+        .await
+        .unwrap();
+    fire(&w, &rule, web, &root).await;
+    fire(&w, &rule, web, &data).await;
+    assert_eq!(incidents_of(&w, &rule, &root).await, 2);
+    assert_eq!(incidents_of(&w, &rule, &data).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has_its_own_cooldown()
+{
+    // PINNED (unchanged by VEZHA-110): `triggers` is keyed by rule id, so of the label sets of a
+    // rule that breach in ONE message only the worst one fires (VEZHA-112; it was the last one
+    // before, see the "worst breaching one" test). Here both are critical at 99, an exact tie, so
+    // the smaller dimension hash fires. Over several messages each label set is its own key: that
+    // one fires from the first messages, the other the first time it is the only breaching one,
+    // and neither repeats inside the cooldown.
+    let w = world().await;
+    let rule = w
+        .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
+        .await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let rules = std::slice::from_ref(&rule);
+    let both = [
+        ("disk.used_pct", &[("mount", "/")][..], 99.0),
+        ("disk.used_pct", &[("mount", "/data")][..], 99.0),
+    ];
+    for seq in 1..=3u64 {
+        let telemetry = w.telemetry("server_id", seq, &both);
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, rules)
+            .await
+            .unwrap();
+    }
+    let root = compute_dim_hash(&labels(&[("mount", "/")]));
+    let data = compute_dim_hash(&labels(&[("mount", "/data")]));
+    // the tie goes to the smaller hash; `rest` is the index in `both` of the other label set
+    let (rest, first_hash, rest_hash) = if root < data {
+        (1, &root, &data)
+    } else {
+        (0, &data, &root)
+    };
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    assert_eq!(
+        incidents_of(&w, &rule, first_hash).await,
+        1,
+        "the smaller hash of the tie"
+    );
+
+    // the other label set alone: its own key, so it fires; and then it is silent
+    for seq in 4..=6u64 {
+        let telemetry = w.telemetry("server_id", seq, &both[rest..=rest]);
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    assert_eq!(incidents_of(&w, &rule, rest_hash).await, 1);
+    assert_eq!(incidents_of(&w, &rule, first_hash).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn through_evaluate_two_breaching_rules_of_one_server_both_open_an_incident() {
+    // the whole evaluation (windows, thresholds, firing) with the two rules of the ticket
+    let w = world().await;
+    let cpu = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let disk = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let rules = [cpu.clone(), disk.clone()];
+    for seq in 1..=4u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[
+                ("cpu.total", &[], 95.0),
+                ("disk.used_pct", &[("mount", "/")], 91.0),
+            ],
+        );
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        2,
+        "one incident per rule, none repeated while the cooldown runs"
+    );
+    assert_eq!(incidents_of(&w, &cpu, "default").await, 1);
+    assert_eq!(
+        incidents_of(&w, &disk, &compute_dim_hash(&labels(&[("mount", "/")]))).await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_group() {
+    // VEZHA-110: the key of a group incident is (server, group id); the group id is stored in
+    // the incident's metadata (VEZHA-111 adds the rules and their metrics to it).
+    let w = world().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let mut groups = Vec::new();
+    for name in ["first", "second"] {
+        let id = Uuid::new_v4();
+        w.biz
+            .execute(
+                "INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds)
+                 VALUES ($1, $2, $3, $4, 300)",
+                &[&id, &w.id("owner_user_id"), &cluster, &name],
+            )
+            .await
+            .unwrap();
+        groups.push(id);
+    }
+    let in_first = w
+        .rule("cpu.total", "Above", Some(80), None, 300, Some(groups[0]))
+        .await;
+    let in_second = w
+        .rule(
+            "mem.used_pct",
+            "Above",
+            Some(80),
+            None,
+            300,
+            Some(groups[1]),
+        )
+        .await;
+    let alone = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let all = [in_first.clone(), in_second.clone(), alone.clone()];
+    let telemetry = w.telemetry("server_id", 1, &[]);
+    let mut triggers = HashMap::new();
+    triggers.insert(in_first.id, trigger(&in_first, Severity::Warn, 90.0));
+    triggers.insert(in_second.id, trigger(&in_second, Severity::Warn, 90.0));
+
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        2,
+        "the second group is not hidden by the first"
+    );
+    let mut stored: Vec<String> = w
+        .biz
+        .query("SELECT metadata_json FROM incidents", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    stored.sort();
+    // RE-RECORDED by VEZHA-111 (was the group id alone): the group, its rule and the rule's metric
+    let mut expected: Vec<String> = [(groups[0], &in_first), (groups[1], &in_second)]
+        .iter()
+        .map(|(g, rule)| {
+            format!(
+                r#"{{"group_id":"{g}","rule_ids":["{}"],"metric_keys":["{}"]}}"#,
+                rule.id, rule.metric_key
+            )
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(stored, expected);
+
+    // the same groups again inside their cooldown: silent
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+
+    // a standalone rule on the same server is not held back by the group incidents
+    fire(&w, &alone, web, "default").await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+
+    // and a group is not held back by a standalone incident
+    w.biz
+        .execute(
+            "DELETE FROM incidents WHERE metadata_json LIKE '%group_id%'",
+            &[],
+        )
+        .await
+        .unwrap();
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_incident_stored_before_the_dimension_was_recorded_holds_every_dimension_of_its_rule() {
+    // VEZHA-110 upgrade path: an open incident from before this change has no `dim_hash`; it
+    // keeps holding its rule (as the per-server guard did, so no extra alert), and only its rule.
+    let w = world().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let rule = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let other = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    w.biz
+        .execute(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global,
+                                    started_at, metadata_json)
+             VALUES (gen_random_uuid(), $1, $2, 't', 'MetricAlert', 'Warning', false, NOW(), $3)",
+            &[
+                &cluster,
+                &web,
+                &format!(
+                    r#"{{"rule_id":"{}","metric_key":"disk.used_pct","avg_value":90.0,"threshold":80}}"#,
+                    rule.id
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    fire(
+        &w,
+        &rule,
+        web,
+        &compute_dim_hash(&labels(&[("mount", "/")])),
     )
     .await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+    fire(
+        &w,
+        &rule,
+        web,
+        &compute_dim_hash(&labels(&[("mount", "/data")])),
+    )
+    .await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    fire(&w, &other, web, "default").await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
 }
 
 #[tokio::test]
@@ -1036,6 +2101,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
         cluster,
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     assert_eq!(
@@ -1058,6 +2124,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
                     cluster,
                     Severity::Warn,
                     90.0,
+                    "default",
                 )
             },
             "SELECT count(*) FROM incidents WHERE type = 'MetricAlert'",
@@ -1080,6 +2147,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
         cluster,
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     assert_eq!(
@@ -1125,12 +2193,12 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     // only one of the two triggered: nothing
     let mut triggers = HashMap::new();
     triggers.insert(cpu.id, trigger(&cpu, Severity::Crit, 99.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
 
     // both triggered: one incident, the worst severity
     triggers.insert(mem.id, trigger(&mem, Severity::Warn, 85.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     let row = w
         .biz
         .query_one(
@@ -1147,10 +2215,18 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     assert_eq!(row.get::<_, String>("type"), "MetricAlert");
     assert_eq!(row.get::<_, String>("severity"), "Critical");
     assert_eq!(row.get::<_, Uuid>("server_id"), web);
+    let mut rule_ids = [cpu.id.to_string(), mem.id.to_string()];
+    rule_ids.sort();
+    let metadata: serde_json::Value =
+        serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
     assert_eq!(
-        row.get::<_, Option<String>>("metadata_json"),
-        None,
-        "PINNED: a group incident carries no metadata (no rule id, no metric key)"
+        metadata,
+        serde_json::json!({
+            "group_id": group.to_string(),
+            "rule_ids": rule_ids,
+            "metric_keys": ["cpu.total", "mem.used_pct"],
+        }),
+        "RE-RECORDED by VEZHA-111 (was PINNED: a group incident carries only its group id)"
     );
     let event = w
         .biz
@@ -1163,33 +2239,50 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
         "Alert group 'cpu and memory' triggered"
     );
 
-    // its notifications name the SERVER BY ID (a single incident does by name)
+    // its notifications name the server by its NAME, as a single incident does (RE-RECORDED by
+    // VEZHA-111: they named it by id)
+    let name: String = w
+        .biz
+        .query_one(
+            "SELECT COALESCE(NULLIF(alias, ''), name) FROM servers WHERE id = $1",
+            &[&web],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_ne!(name, web.to_string());
     let requests = w.published("vezha.notification.request").await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].json()["subject"], "Alert Group: cpu and memory");
     assert_eq!(
         requests[0].json()["body"],
         format!(
-            "Server {web}: all conditions in 'cpu and memory' met (Critical)\nIncident ID: {incident_id}\n\n\
+            "Server {name}: all conditions in 'cpu and memory' met (Critical)\nIncident ID: {incident_id}\n\n\
              View incident: https://app.vezha.io/clusters/{cluster}/incidents/{incident_id}"
         )
     );
-    // and no `vezha.incident.started` is published for a group incident
-    assert!(w.published("vezha.incident.started").await.is_empty());
+    // and `vezha.incident.started` is published once for a group incident (RE-RECORDED by
+    // VEZHA-111: none was)
+    let started = w.published("vezha.incident.started").await;
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].json()["incident_id"], incident_id.to_string());
 
     // the group cooldown applies: a second evaluation adds nothing
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers()
-{
-    // PINNED: a group incident has no rule id in its metadata, so the
-    // auto-resolve query joins no rule (cooldown defaults to 300 s) and
-    // `still_triggering` is always false: 300 s after it started it is closed
-    // although every rule of the group keeps breaching.
+async fn a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_300_seconds_even_while_it_still_triggers()
+ {
+    // RE-RECORDED by VEZHA-111 (was `a_group_incident_is_auto_resolved_after_the_default_cooldown_
+    // even_while_it_still_triggers`, which pinned this for EVERY group incident). PINNED, for an
+    // incident ALREADY STORED before VEZHA-111 (its metadata is the group id alone: no backfill,
+    // no direct database change outside a migration): it has no rule id and no rule ids of a
+    // group, so the auto-resolve query joins no rule, it keeps the orphan grace (300 s) and is
+    // closed 300 s after it started although every rule of the group keeps breaching. An
+    // incident written now follows its group instead (`dev111`).
     let w = world().await;
     let cluster = w.id("cluster_id");
     let group = Uuid::new_v4();
@@ -1208,22 +2301,27 @@ async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while
     let telemetry = w.telemetry("server_id", 1, &[]);
     let mut triggers = HashMap::new();
     triggers.insert(cpu.id, trigger(&cpu, Severity::Warn, 90.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NULL")
             .await,
         1
     );
 
+    // the row as it was stored before VEZHA-111 (a TEST database: the fixture stands in for the
+    // old row, which production keeps as it is)
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'",
-            &[],
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds',
+                    metadata_json = $1",
+            &[&format!(r#"{{"group_id":"{group}"}}"#)],
         )
         .await
         .unwrap();
-    // the group is still triggering (`triggers` holds its rule) ...
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &triggers).await;
+    // the group is still triggering (its rule breaches on this message) ...
+    let mut verdicts = Verdicts::default();
+    verdicts.record(cpu.id, "default", true);
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
     // ... and the incident is closed anyway
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
@@ -1231,7 +2329,7 @@ async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while
         1
     );
     // the next evaluation fires a NEW incident (the old one left the cooldown window)
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
 }
 
@@ -1275,10 +2373,10 @@ async fn a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_the_worst() {
-    // PINNED: `triggers` is keyed by rule id and each breaching metric point
-    // overwrites the previous one, so with `/` at 99 (critical) and `/data` at
-    // 85 (warning) the incident is a WARNING at 85.
+async fn a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last() {
+    // VEZHA-112 (was PINNED as last-wins by VEZHA-47): `triggers` is keyed by rule id and the
+    // worst breach is kept whatever the order, so with `/` at 99 (critical) and `/data` at
+    // 85 (warning) the incident is a CRITICAL at 99.
     let w = world().await;
     let rule = w
         .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
@@ -1310,10 +2408,10 @@ async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_t
         .query_one("SELECT severity, metadata_json FROM incidents", &[])
         .await
         .unwrap();
-    assert_eq!(row.get::<_, String>("severity"), "Warning");
+    assert_eq!(row.get::<_, String>("severity"), "Critical");
     let metadata: serde_json::Value =
         serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
-    assert_eq!(metadata["avg_value"], 85.0);
+    assert_eq!(metadata["avg_value"], 99.0);
     // each label set has its own window in Redis
     assert_eq!(
         stub.hash_keys().len(),
@@ -1325,8 +2423,12 @@ async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_t
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_all() {
+async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_none() {
+    let log = capture_warnings();
     let w = world().await;
+    // a rule with no channel to notify is a warning of its own since VEZHA-132; the owner has
+    // channels here so that the only line about the rule is the filter's
+    w.channels().await;
     let mut filtered = w
         .rule("disk.used_pct", "Above", Some(80), None, 300, None)
         .await;
@@ -1356,13 +2458,54 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_al
         "`/` is not `/data`"
     );
 
-    // the same data against a filter that does not parse: the rule fires
+    assert_eq!(log.lines_about(filtered.id).len(), 0);
+
+    // the same data against a STORED filter that does not parse (VEZHA-109: fail closed): no
+    // label set fires, and the rule is reported once however many samples it sees
     filtered.dimension_filter_json = Some("{broken".to_string());
-    for seq in 4..=6u64 {
+    for seq in 4..=9u64 {
         let telemetry = w.telemetry(
             "server_id",
             seq,
-            &[("disk.used_pct", &[("mount", "/")], 99.0)],
+            &[
+                ("disk.used_pct", &[("mount", "/")], 99.0),
+                ("disk.used_pct", &[("mount", "/data")], 99.0),
+            ],
+        );
+        evaluate(
+            &w.biz,
+            &w.met,
+            &mut redis,
+            &w.client,
+            &telemetry,
+            std::slice::from_ref(&filtered),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        0,
+        "a malformed filter matches no label set"
+    );
+    let lines = log.lines_about(filtered.id);
+    assert_eq!(
+        lines.len(),
+        1,
+        "once per rule id, not per sample: {lines:?}"
+    );
+    assert!(lines[0].contains(&filtered.id.to_string()), "{lines:?}");
+
+    // the same rule with a valid filter fires on the label set it names
+    filtered.dimension_filter_json = Some(r#"{"mount":"/data"}"#.to_string());
+    for seq in 10..=12u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[
+                ("disk.used_pct", &[("mount", "/")], 99.0),
+                ("disk.used_pct", &[("mount", "/data")], 99.0),
+            ],
         );
         evaluate(
             &w.biz,
@@ -1376,6 +2519,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_al
         .unwrap();
     }
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    assert_eq!(log.lines_about(filtered.id).len(), 1);
 }
 
 #[tokio::test]
@@ -1438,12 +2582,18 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
     let no_metadata = insert(web, "MetricAlert", 3600, None).await;
     let other_server = insert(w.id("db_server_id"), "MetricAlert", 3600, None).await;
     let other_type = insert(web, "Maintenance", 3600, None).await;
+    // VEZHA-113: a raw cooldown of 30 s is a 60 s window for resolving as it is for firing
     let short_cooldown = insert(web, "MetricAlert", 40, Some(metadata(quick.id, "load.1m"))).await;
+    let short_cooldown_past =
+        insert(web, "MetricAlert", 70, Some(metadata(quick.id, "load.1m"))).await;
 
     let telemetry = w.telemetry("server_id", 1, &[]);
-    let mut triggers = HashMap::new();
-    triggers.insert(busy.id, trigger(&busy, Severity::Warn, 90.0));
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &triggers).await;
+    // `busy` breaches on this message, the other two rules are evaluated and clear
+    let mut verdicts = Verdicts::default();
+    verdicts.record(busy.id, "default", true);
+    verdicts.record(rule.id, "default", false);
+    verdicts.record(quick.id, "default", false);
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &verdicts).await;
 
     let ended: Vec<Uuid> = w
         .biz
@@ -1453,16 +2603,23 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
         .iter()
         .map(|r| r.get("id"))
         .collect();
-    let mut expected = vec![old_clear, rule_deleted, no_metadata, short_cooldown];
+    let mut expected = vec![old_clear, rule_deleted, no_metadata, short_cooldown_past];
     expected.sort();
     let mut ended_sorted = ended.clone();
     ended_sorted.sort();
     assert_eq!(
         ended_sorted, expected,
         "closed: old and clear, rule deleted (300 s default), no metadata (300 s default), and a \
-         40 s old incident of a rule whose raw cooldown is 30 s (firing clamps to 60 s, resolving does not)"
+         70 s old incident of a rule whose raw cooldown is 30 s (the window is 60 s for firing and \
+         for resolving, VEZHA-113)"
     );
-    for untouched in [young, still_triggering, other_server, other_type] {
+    for untouched in [
+        young,
+        still_triggering,
+        other_server,
+        other_type,
+        short_cooldown,
+    ] {
         assert!(!ended.contains(&untouched), "{untouched} must stay open");
     }
 
@@ -1739,56 +2896,37 @@ async fn metrics_are_written_in_one_batch_with_empty_text_for_no_labels() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time() {
+async fn rules_are_cached_per_cluster_and_a_write_that_was_not_announced_waits_for_the_ttl() {
+    // VEZHA-114: the cache is a map per cluster (it was one slot: another cluster evicted the
+    // entry); the TTL edges and the invalidation are in `tests/dev114.rs` and `rule_cache/tests.rs`
     let w = world().await;
     let cluster = w.id("cluster_id");
     let first = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
-    let mut cache = None;
-    let loaded = load_rules_cached(&w.biz, cluster, &mut cache).await;
+    let cache = rule_cache::RuleCache::new();
+    let loaded = load_rules_cached_in(&cache, &w.biz, cluster).await;
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, first.id);
     assert_eq!(loaded[0].cooldown_seconds, 300);
 
-    // a rule added or removed inside the window is not seen (PINNED: up to 30 s of stale rules)
+    // a rule added inside the window is not seen unless the write announced itself
     w.rule("mem.used_pct", "Above", Some(80), None, 300, None)
         .await;
-    assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        1
-    );
+    assert_eq!(load_rules_cached_in(&cache, &w.biz, cluster).await.len(), 1);
 
-    // the cache holds ONE cluster: asking for another replaces it ...
+    // another cluster no longer evicts the entry: going back is still the cached one
     let other = w.id("other_cluster_id");
-    assert!(
-        load_rules_cached(&w.biz, other, &mut cache)
-            .await
-            .is_empty()
-    );
-    // ... so going back reloads, and now sees both rules
+    assert!(load_rules_cached_in(&cache, &w.biz, other).await.is_empty());
     assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        2
+        load_rules_cached_in(&cache, &w.biz, cluster).await.len(),
+        1,
+        "served from the cache, not reloaded"
     );
 
-    // an entry 29.5 s old is still served, one 30.5 s old is refetched
-    w.rule("net.rx", "Above", Some(80), None, 300, None).await;
-    if let Some((_, fetched_at, _)) = cache.as_mut() {
-        *fetched_at = minus_millis(datetime::now(), 29_500);
-    }
-    assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        2,
-        "29.5 s: still the cached two"
-    );
-    if let Some((_, fetched_at, _)) = cache.as_mut() {
-        *fetched_at = minus_millis(datetime::now(), 30_500);
-    }
-    assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        3
-    );
+    // announced (what the write handlers do): seen at once
+    cache.invalidate(cluster);
+    assert_eq!(load_rules_cached_in(&cache, &w.biz, cluster).await.len(), 2);
 }
 
 #[tokio::test]
@@ -1872,6 +3010,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         cluster,
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     for (age, expected) in [("59.5", 1), ("60.5", 2)] {
@@ -1891,6 +3030,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
                         cluster,
                         Severity::Warn,
                         90.0,
+                        "default",
                     )
                 },
                 "SELECT count(*) FROM incidents",
@@ -1910,6 +3050,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
                 cluster,
                 Severity::Warn,
                 90.0,
+                "default",
             )
             .await;
             w.count("SELECT count(*) FROM incidents").await
@@ -1937,7 +3078,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     let telemetry = w.telemetry("server_id", 1, &[]);
     let mut triggers = HashMap::new();
     triggers.insert(in_group.id, trigger(&in_group, Severity::Warn, 90.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
     w.biz
         .execute(
@@ -1946,7 +3087,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         )
         .await
         .unwrap();
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         1,
@@ -1959,7 +3100,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         )
         .await
         .unwrap();
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         2,
@@ -1985,6 +3126,7 @@ async fn the_samples_copied_for_an_incident_cover_the_cooldown_but_at_least_sixt
         w.id("cluster_id"),
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     let copied: Vec<f64> = w
@@ -2000,12 +3142,12 @@ async fn the_samples_copied_for_an_incident_cover_the_cooldown_but_at_least_sixt
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_still_breaching_incident_is_closed_when_the_window_is_warming_up_after_a_reconnect() {
-    // PINNED: auto-resolve asks only "did THIS message trigger the rule". After
-    // a reconnect (new session) the window needs three samples before it
-    // reports an average, so for two messages nothing triggers although the
-    // metric is still far past the threshold, and an incident older than the
-    // rule's cooldown is closed (and reopened later when the window is warm).
+async fn a_still_breaching_incident_stays_open_while_the_window_is_warming_up_after_a_reconnect() {
+    // RE-RECORDED by VEZHA-133 (VEZHA-47 pinned the opposite: auto-resolve asked only "did THIS
+    // message trigger the rule", so on the first message of a new session, when the window has
+    // no average yet, an incident older than the rule's cooldown was closed and reopened later
+    // when the window was warm). Now an evaluation that is indeterminate resolves nothing; the
+    // whole scenario is in `dev133.rs`.
     let w = world().await;
     let rule = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
@@ -2041,8 +3183,510 @@ async fn a_still_breaching_incident_is_closed_when_the_window_is_warming_up_afte
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
             .await,
-        1,
-        "closed on the first message of the new session"
+        0,
+        "open on the first message of the new session (it was closed before VEZHA-133)"
     );
-    assert_eq!(w.published("vezha.incident.resolved").await.len(), 1);
+    assert!(w.published("vezha.incident.resolved").await.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// VEZHA-109 QA: validator against evaluator, what the alert-rule form can send,
+// a rule that is fixed after it was logged, group and SSL rules
+// ---------------------------------------------------------------------------
+
+/// A deterministic xorshift generator, so the corpus below is the same on every run.
+struct Corpus(u64);
+
+impl Corpus {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<'a>(&mut self, pool: &'a [String]) -> &'a str {
+        &pool[self.below(pool.len())]
+    }
+}
+
+/// A generated filter text: mostly objects built from awkward keys and values (so that many are
+/// valid, many are rejected by one rule of the validator but still parse in the evaluator, and
+/// many do not parse at all), the rest random token soup.
+fn generated_filter(rng: &mut Corpus) -> String {
+    let keys: Vec<String> = [
+        "a",
+        "b",
+        "mount",
+        "iface",
+        "",
+        " ",
+        " a",
+        "a ",
+        "\\t",
+        "\\u0000",
+        "\\u007f",
+        "\\u0085",
+        "a\\u0000b",
+        "é",
+        "x y",
+        "\\ud800",
+        "a",
+        "a",
+    ]
+    .iter()
+    .map(|k| format!("\"{k}\""))
+    .chain([
+        format!("\"{}\"", "k".repeat(129)),
+        format!("\"{}\"", "k".repeat(128)),
+    ])
+    .collect();
+    let values: Vec<String> = [
+        "\"1\"",
+        "\"/data\"",
+        "\"\"",
+        "\"  \"",
+        "\" p \"",
+        "\"\\n\"",
+        "\"\\u001b[0m\"",
+        "\"é\"",
+        "\"x y\"",
+        "\"\\ud800\"",
+        "1",
+        "null",
+        "true",
+        "[\"a\"]",
+        "{}",
+        "\"1\"",
+        "\"2\"",
+    ]
+    .iter()
+    .map(|v| (*v).to_string())
+    .chain([
+        format!("\"{}\"", "v".repeat(1025)),
+        format!("\"{}\"", "v".repeat(1024)),
+    ])
+    .collect();
+    let spaces = ["", " ", "\n", "\t", "  "];
+    if rng.below(5) == 0 {
+        let tokens = [
+            "{", "}", "[", "]", ",", ":", "\"", "a", "1", " ", "\\", "null", "\"a\"", "mount=/",
+            "\u{0}", "'",
+        ];
+        return (0..rng.below(12))
+            .map(|_| tokens[rng.below(tokens.len())])
+            .collect();
+    }
+    let pairs = rng.below(19);
+    let mut text = String::new();
+    if rng.below(12) == 0 {
+        text.push_str(["x", " ", "\n", "[", "\u{feff}"][rng.below(5)]);
+    }
+    text.push_str(spaces[rng.below(spaces.len())]);
+    text.push('{');
+    for i in 0..pairs {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(spaces[rng.below(spaces.len())]);
+        text.push_str(rng.pick(&keys));
+        text.push_str(spaces[rng.below(spaces.len())]);
+        text.push(':');
+        text.push_str(spaces[rng.below(spaces.len())]);
+        text.push_str(rng.pick(&values));
+    }
+    if rng.below(15) == 0 {
+        text.push(',');
+    }
+    if rng.below(40) != 0 {
+        text.push('}');
+    }
+    text.push_str(spaces[rng.below(spaces.len())]);
+    if rng.below(30) == 0 {
+        text.push_str(" trailing");
+    }
+    text
+}
+
+/// The validator and the evaluator never disagree about what a filter means:
+///
+/// * accepted: the evaluator parses it to the same pairs, and selects exactly the label sets that
+///   hold every pair;
+/// * rejected and not parsable: the evaluator selects nothing;
+/// * rejected but parsable (a repeated key, an empty value, a size limit): the evaluator keeps
+///   treating it as it always did, so such a filter that is already stored does not go quiet.
+#[test]
+fn the_validator_and_the_evaluator_agree_on_a_generated_corpus() {
+    let id = Uuid::new_v4(); // one id: a corpus of broken filters must not fill the log memory
+    let mut rng = Corpus(0x9E37_79B9_7F4A_7C15);
+    let (mut accepted, mut rejected_parsable, mut unparsable) = (0, 0, 0);
+    let mut reasons = std::collections::BTreeSet::new();
+    for _ in 0..40_000 {
+        let text = generated_filter(&mut rng);
+        let verdict = validate_dimension_filter(&text);
+        let evaluator = serde_json::from_str::<HashMap<String, String>>(&text).ok();
+        if let Err(reason) = &verdict {
+            reasons.insert(*reason);
+        }
+        match (&verdict, &evaluator) {
+            (Ok(()), Some(map)) => {
+                accepted += 1;
+                let FilterPairs(pairs) =
+                    serde_json::from_str(&text).expect("an accepted filter parses");
+                assert_eq!(
+                    pairs.len(),
+                    map.len(),
+                    "accepted with a repeated key: {text:?}"
+                );
+                assert!(matches_dimension_filter(id, Some(&text), map), "{text:?}");
+                let mut extra = map.clone();
+                extra.insert("zz-other".to_string(), "x".to_string());
+                assert!(
+                    matches_dimension_filter(id, Some(&text), &extra),
+                    "{text:?}"
+                );
+                if !map.is_empty() {
+                    assert!(
+                        !matches_dimension_filter(id, Some(&text), &HashMap::new()),
+                        "{text:?}"
+                    );
+                    for key in map.keys() {
+                        let mut changed = map.clone();
+                        changed.insert(key.clone(), format!("{}!", map[key]));
+                        assert!(
+                            !matches_dimension_filter(id, Some(&text), &changed),
+                            "{text:?}"
+                        );
+                        let mut missing = map.clone();
+                        missing.remove(key);
+                        assert!(
+                            !matches_dimension_filter(id, Some(&text), &missing),
+                            "{text:?}"
+                        );
+                    }
+                }
+            }
+            (Ok(()), None) => {
+                panic!("accepted by the routes, not parsed by the evaluator: {text:?}")
+            }
+            (Err(_), None) => {
+                unparsable += 1;
+                for set in [
+                    HashMap::new(),
+                    labels(&[("a", "1")]),
+                    labels(&[("mount", "/data"), ("iface", "eth0")]),
+                ] {
+                    assert!(!matches_dimension_filter(id, Some(&text), &set), "{text:?}");
+                }
+            }
+            (Err(_), Some(map)) => {
+                rejected_parsable += 1;
+                assert!(!map.is_empty(), "`{{}}` is valid: {text:?}");
+                assert!(matches_dimension_filter(id, Some(&text), map), "{text:?}");
+                assert!(
+                    !matches_dimension_filter(id, Some(&text), &HashMap::new()),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+    // the corpus is not vacuous: every branch and every reason of the validator was reached
+    assert!(accepted > 500, "accepted {accepted}");
+    assert!(
+        rejected_parsable > 2_000,
+        "rejected but parsable {rejected_parsable}"
+    );
+    assert!(unparsable > 2_000, "unparsable {unparsable}");
+    for reason in [
+        "is too long",
+        "must be a JSON object of string keys to string values",
+        "has too many keys",
+        "has an empty key",
+        "has a key with leading or trailing whitespace",
+        "has an empty value",
+        "has a control character in a key or value",
+        "has a key or value that is too long",
+        "repeats a key",
+    ] {
+        assert!(
+            reasons.contains(reason),
+            "never produced: {reason}; saw {reasons:?}"
+        );
+    }
+}
+
+/// Every filter the alert-rule form (frontend alert-rule-list.component.ts) can put in
+/// `dimensionFilterJson`: the text typed into the process-metric field as it is, the
+/// `JSON.stringify({ cmdline })` of a `proc.x::pattern` key, the `JSON.stringify({ subject })` of
+/// an SSL rule, and nothing at all for an empty field (the form sends `undefined`, never `""`).
+#[test]
+fn every_filter_the_alert_rule_form_can_send_is_judged_as_documented() {
+    let id = Uuid::new_v4();
+    // the placeholders of the field, typed as is
+    for (typed, pairs) in [
+        (r#"{"mount":"/"}"#, ("mount", "/")),
+        (r#"{"iface":"eth0"}"#, ("iface", "eth0")),
+        (r#"{"device":"sda"}"#, ("device", "sda")),
+        (r#"{"core":"0"}"#, ("core", "0")),
+        (r#"{"vhost":"example.com"}"#, ("vhost", "example.com")),
+        (r#"{"exe":"/usr/sbin/mysqld"}"#, ("exe", "/usr/sbin/mysqld")),
+        (
+            r#"{"cmdline":"/usr/sbin/mysqld"}"#,
+            ("cmdline", "/usr/sbin/mysqld"),
+        ),
+        // a value typed with blanks around it is a value with blanks: it is accepted and the
+        // evaluator compares it as typed (so it selects only a label that has the same blanks)
+        (
+            r#"{"exe":" /usr/sbin/mysqld "}"#,
+            ("exe", " /usr/sbin/mysqld "),
+        ),
+    ] {
+        assert_eq!(validate_dimension_filter(typed), Ok(()), "{typed}");
+        assert!(
+            matches_dimension_filter(id, Some(typed), &labels(&[pairs])),
+            "{typed}"
+        );
+    }
+    assert!(!matches_dimension_filter(
+        id,
+        Some(r#"{"exe":" /usr/sbin/mysqld "}"#),
+        &labels(&[("exe", "/usr/sbin/mysqld")])
+    ));
+    // a pattern after `::` and an SSL subject are wrapped by JSON.stringify, so they are always
+    // well-formed JSON; what remains is the value rules
+    let long_ok = "x".repeat(MAX_FILTER_VALUE_BYTES);
+    let long_bad = "x".repeat(MAX_FILTER_VALUE_BYTES + 1);
+    for field in ["cmdline", "subject"] {
+        for ok in [
+            "/usr/sbin/mysqld",
+            "nginx: master process /usr/sbin/nginx",
+            "C:\\Program Files\\app.exe",
+            "a \"quoted\" arg",
+            "/дані/ünï",
+            "日本語 😀",
+            "*.example.com",
+            " leading",
+            "trailing ",
+            "a  b",
+            long_ok.as_str(),
+        ] {
+            let text = serde_json::json!({ field: ok }).to_string();
+            assert_eq!(validate_dimension_filter(&text), Ok(()), "{text}");
+            assert!(
+                matches_dimension_filter(id, Some(&text), &labels(&[(field, ok)])),
+                "{text}"
+            );
+        }
+        // rejected on purpose; the typed text of a user who pasted a tab or a line break
+        for bad in [
+            " ",
+            "   ",
+            "\t",
+            "a\tb",
+            "line one\nline two",
+            "\u{7f}",
+            "\u{85}",
+            long_bad.as_str(),
+        ] {
+            let text = serde_json::json!({ field: bad }).to_string();
+            assert!(validate_dimension_filter(&text).is_err(), "{text}");
+        }
+    }
+    // JSON.stringify writes a lone surrogate as an escape that does not parse: the evaluator could
+    // not read it (it used to select everything), the route now says so
+    let lone = r#"{"cmdline":"\ud800"}"#;
+    assert!(validate_dimension_filter(lone).is_err());
+    assert!(!matches_dimension_filter(
+        id,
+        Some(lone),
+        &labels(&[("cmdline", "x")])
+    ));
+    // free text typed into the process field that is not JSON
+    for typed in [
+        "exe=nginx",
+        "/usr/sbin/mysqld",
+        "nginx",
+        "{'exe':'x'}",
+        r#"{"exe":}"#,
+        "{exe:nginx}",
+    ] {
+        assert!(validate_dimension_filter(typed).is_err(), "{typed}");
+    }
+}
+
+/// PINNED (decided acceptable in QA): the once-per-rule memory never forgets a rule id, so a rule
+/// that is fixed and then broken AGAIN under the same id is silent the second time. That needs a
+/// write to the database that bypasses the routes (they reject a malformed filter), and a restart
+/// of the evaluator logs it again.
+#[test]
+fn a_rule_fixed_after_it_was_logged_selects_again_and_a_later_break_is_not_logged_twice() {
+    let log = capture_warnings();
+    let id = Uuid::new_v4();
+    let set = labels(&[("mount", "/data")]);
+    assert!(!matches_dimension_filter(id, Some("mount=/data"), &set));
+    assert_eq!(log.lines_about(id).len(), 1);
+    assert!(matches_dimension_filter(
+        id,
+        Some(r#"{"mount":"/data"}"#),
+        &set
+    ));
+    assert!(!matches_dimension_filter(id, Some("mount=/data"), &set));
+    assert!(!matches_dimension_filter(id, Some("mount=/data"), &set));
+    assert_eq!(log.lines_about(id).len(), 1, "{}", log.text());
+}
+
+/// Group and SSL rules go through the same filter: a group never fires while one of its rules has a
+/// malformed filter, an SSL rule with one selects no certificate, both are named once in the log
+/// (rule id only, no filter text, no subject) and both fire as soon as the filter is valid.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until_fixed() {
+    let log = capture_warnings();
+    let w = world().await;
+    // see the first test of the filter logs: the owner has channels, so that the only lines
+    // about a rule are the filter's (VEZHA-132 warns about an incident with no channel)
+    w.channels().await;
+    let group = Uuid::new_v4();
+    w.biz
+        .execute(
+            "INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds)
+             VALUES ($1, $2, $3, 'cpu and disk', 300)",
+            &[&group, &w.id("owner_user_id"), &w.id("cluster_id")],
+        )
+        .await
+        .unwrap();
+    let cpu = w
+        .rule("cpu.total", "Above", Some(80), None, 300, Some(group))
+        .await;
+    let mut disk = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, Some(group))
+        .await;
+    disk.dimension_filter_json = Some("mount=/data".to_string());
+    let mut ssl = w
+        .rule("ssl.days_left", "Below", Some(30), None, 300, None)
+        .await;
+    ssl.dimension_filter_json = Some("subject:secret.example.com".to_string());
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    fn run(w: &World, seq: u64) -> TelemetryAccepted {
+        w.telemetry(
+            "server_id",
+            seq,
+            &[
+                ("cpu.total", &[], 99.0),
+                ("disk.used_pct", &[("mount", "/")], 99.0),
+                ("disk.used_pct", &[("mount", "/data")], 99.0),
+                ("disk.used_pct", &[("mount", "/var")], 99.0),
+                ("ssl.days_left", &[("subject", "secret.example.com")], 5.0),
+                ("ssl.days_left", &[("subject", "other.example.com")], 5.0),
+            ],
+        )
+    }
+
+    // the group has a rule that selects nothing, the SSL rule too: no incident however long
+    let rules = [cpu.clone(), disk.clone(), ssl.clone()];
+    for seq in 1..=6u64 {
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
+    let lines = [log.lines_about(disk.id), log.lines_about(ssl.id)];
+    assert_eq!((lines[0].len(), lines[1].len()), (1, 1), "{lines:?}");
+    let text = lines.concat().join("\n");
+    assert!(
+        !text.contains("secret.example.com") && !text.contains("/data"),
+        "{text}"
+    );
+
+    // the group's rule is fixed: the group fires (its other rule was breaching all along)
+    disk.dimension_filter_json = Some(r#"{"mount":"/data"}"#.to_string());
+    let rules = [cpu.clone(), disk.clone(), ssl.clone()];
+    for seq in 7..=9u64 {
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE title LIKE 'Alert group%'")
+            .await,
+        1
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        1,
+        "the SSL rule is still broken"
+    );
+
+    // the SSL rule is fixed (the group incident is moved out of the cooldown): it fires
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '1 day'",
+            &[],
+        )
+        .await
+        .unwrap();
+    ssl.dimension_filter_json = Some(r#"{"subject":"secret.example.com"}"#.to_string());
+    let rules = [ssl.clone()];
+    for seq in 10..=12u64 {
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    assert_eq!(
+        log.lines_about(disk.id).len() + log.lines_about(ssl.id).len(),
+        2,
+        "no new line once fixed"
+    );
+}
+
+// VEZHA-132 developer tests
+mod dev132;
+// VEZHA-132 independent QA
+mod qa132;
+// VEZHA-110 independent QA
+mod qa110;
+mod qa110_real_run;
+// VEZHA-110 tech lead review
+mod tl110;
+// VEZHA-112: the worst breach of a rule's label sets decides the incident
+mod worst112;
+// VEZHA-112 QA: edges of the fold, several evaluations, group and auto-resolve
+mod qa112;
+// VEZHA-133: auto-resolve closes an incident only when the condition is positively clear
+mod dev133;
+// VEZHA-133 independent QA: filters, legacy incidents, comparators, servers, notices
+mod qa133;
+// VEZHA-133 QA: the standard lifecycle's traces (runs unchanged on the tip before the fix)
+mod qa133_lifecycle;
+// VEZHA-115: sequence 0 restarts the window; a restart is indeterminate
+mod dev115;
+// VEZHA-114: the rule cache (bounded per-cluster map, invalidation by the writers)
+mod dev114;
+// VEZHA-114 QA: the cross-process invalidation (NATS announcement, evaluator-side watcher)
+mod qa114;
+// VEZHA-116: the host of the incident link is configured
+mod dev116;
+
+// VEZHA-113: one effective cooldown for firing and auto-resolve, one orphan lifetime
+mod dev113;
+
+// VEZHA-113 QA: the edges of the window and the proof that valid traffic is untouched
+mod qa113;
+
+// VEZHA-111: a group incident is written, published, named and resolved like a rule incident
+mod dev111;
+
+// VEZHA-111: the parts of it and the guards against a second copy of the rule path
+mod dev111_parts;
+
+// VEZHA-111 QA: the rules that leave the group, the group cooldown edited mid-incident, hostile
+// and unreadable metadata, flapping, hostile names
+mod qa111;
+
+// VEZHA-111 TL: one incident with metadata that is not JSON does not stop the auto-resolve of
+// the others (the guarded JSONB cast of the resolve query)
+mod tl111;

@@ -6,10 +6,16 @@
   } @else if (server()) {
     <div class="page-header">
       <h1>{{ 'terminal.title' | translate }} {{ server()!.name || server()!.hostname }}</h1>
-      <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+      <nz-tag [nzColor]="revoked() ? 'red' : connected() ? 'green' : 'orange'">
         {{ connected() ? ('terminal.connected' | translate) : ('terminal.disconnected' | translate) }}
       </nz-tag>
     </div>
+    @if (revoked()) {
+      <div class="error-message" role="alert">
+        <strong>{{ 'accessRevoked.title' | translate }}</strong>
+        {{ 'accessRevoked.hint' | translate }}
+      </div>
+    }
     <nz-card class="terminal-card">
       <div class="terminal-container" #terminalContainer></div>
     </nz-card>

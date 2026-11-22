@@ -28,15 +28,20 @@
 //! records every delivered message ([`SmtpStub::messages`]) and every
 //! connection ([`SmtpStub::connections`]). [`MailMode`] makes it refuse the
 //! recipient, refuse the message body, refuse the login, or drop the
-//! connection right after the greeting.
+//! connection right after the greeting, or [`MailMode::Hang`]: accept the connection and never
+//! answer it (VEZHA-134). The stub also counts the connections that are open at the same time
+//! ([`SmtpStub::open_connections`], [`SmtpStub::peak_open_connections`]): a connection is open
+//! until the client closes it or the stub ends the dialogue.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 use crate::ApiError;
+use crate::stub_net::{StubTask, accept_loop, bind_loopback};
 
 /// How the stub answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,12 +50,21 @@ pub(crate) enum MailMode {
     Accept,
     /// Answers `550` to `RCPT TO` (an unknown mailbox).
     RefuseRecipient,
+    /// Answers `550` to `RCPT TO` in the way a real relay does (VEZHA-239): three lines that
+    /// QUOTE the address (as sent, in capitals, and without its `+tag` under another domain),
+    /// the last one with an escape sequence, a bell and a bidirectional override in it.
+    RefuseRecipientQuoting,
     /// Answers `554` after `DATA` (a transaction failure).
     RefuseMessage,
+    /// Answers `451` to `RCPT TO` (a temporary local error: a 4xx reply, which can pass; VEZHA-116 QA).
+    TryLater,
     /// Answers `535` to `AUTH`.
     RefuseLogin,
     /// Accepts the TCP connection and closes it without a greeting.
     Drop,
+    /// Accepts the TCP connection and never says a word (no greeting), like a relay that
+    /// stopped responding; the connection is held until the client closes it.
+    Hang,
 }
 
 /// One delivered message, as the server received it.
@@ -106,19 +120,37 @@ pub(crate) struct MailConnection {
 struct Inner {
     mode: Mutex<MailMode>,
     messages: Mutex<Vec<MailMessage>>,
+    /// Messages whose DATA the server read and then refused (554): never delivered, kept so a test
+    /// can tell what was offered (VEZHA-103: the code of a refused verification mail).
+    refused: Mutex<Vec<MailMessage>>,
     connections: Mutex<Vec<MailConnection>>,
+    /// Connections open right now, and the most there ever were at once.
+    open: AtomicUsize,
+    peak_open: AtomicUsize,
+}
+
+/// Counts one open connection for as long as it lives.
+struct OpenGuard(Arc<Inner>);
+
+impl OpenGuard {
+    fn new(inner: &Arc<Inner>) -> OpenGuard {
+        let now = inner.open.fetch_add(1, Ordering::SeqCst) + 1;
+        inner.peak_open.fetch_max(now, Ordering::SeqCst);
+        OpenGuard(inner.clone())
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct SmtpStub {
     inner: Arc<Inner>,
     port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for SmtpStub {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    // Held for its drop: aborts the accept loop.
+    _task: StubTask,
 }
 
 /// The `#[cfg(test)]` seam of `send_email` (see the module comment): `host`
@@ -152,12 +184,20 @@ fn decode_b64(text: &str) -> String {
 
 async fn serve(inner: Arc<Inner>, stream: TcpStream) {
     let mode = *inner.mode.lock().unwrap();
+    let _open = OpenGuard::new(&inner);
     let index = {
         let mut connections = inner.connections.lock().unwrap();
         connections.push(MailConnection::default());
         connections.len() - 1
     };
     if mode == MailMode::Drop {
+        return;
+    }
+    if mode == MailMode::Hang {
+        // never answer; end only when the client hangs up
+        let (mut read, _write) = stream.into_split();
+        let mut sink = [0u8; 512];
+        while matches!(tokio::io::AsyncReadExt::read(&mut read, &mut sink).await, Ok(n) if n > 0) {}
         return;
     }
     let (read, mut write) = stream.into_split();
@@ -230,8 +270,23 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
                 "250 ok\r\n".to_string()
             }
             "RCPT" => {
-                if mode == MailMode::RefuseRecipient {
+                if mode == MailMode::TryLater {
+                    "451 4.3.0 temporary local problem, try later\r\n".to_string()
+                } else if mode == MailMode::RefuseRecipient {
                     "550 5.1.1 no such mailbox\r\n".to_string()
+                } else if mode == MailMode::RefuseRecipientQuoting {
+                    let sent = command
+                        .split_once(':')
+                        .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                        .unwrap_or_default();
+                    let local = sent.split('@').next().unwrap_or("");
+                    let untagged = local.split('+').next().unwrap_or("");
+                    format!(
+                        "550-5.1.1 <{sent}>: Recipient address rejected: User unknown\r\n\
+                         550-5.1.1 retry {} or {sent}.\r\n\
+                         550 5.1.1 alias {untagged}@alias.example \u{1b}[31mred\u{7}\u{202e}end\r\n",
+                        sent.to_uppercase()
+                    )
                 } else {
                     rcpt_to.push(
                         command
@@ -264,6 +319,11 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
                     data.push_str("\r\n");
                 }
                 if mode == MailMode::RefuseMessage {
+                    inner.refused.lock().unwrap().push(MailMessage {
+                        mail_from: mail_from.clone(),
+                        rcpt_to: rcpt_to.clone(),
+                        data: data.trim_end_matches("\r\n").to_string(),
+                    });
                     "554 5.3.0 transaction failed\r\n".to_string()
                 } else {
                     inner.messages.lock().unwrap().push(MailMessage {
@@ -289,22 +349,25 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
 
 impl SmtpStub {
     pub(crate) async fn start() -> SmtpStub {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the SMTP stub on a loopback port");
-        let port = listener.local_addr().unwrap().port();
+        let (listener, addr) = bind_loopback("SMTP").await;
+        let port = addr.port();
         let inner = Arc::new(Inner {
             mode: Mutex::new(MailMode::Accept),
             messages: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
+            open: AtomicUsize::new(0),
+            peak_open: AtomicUsize::new(0),
         });
         let accept_inner = inner.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(accept_inner.clone(), stream));
-            }
+        let task = accept_loop(listener, move |stream| {
+            tokio::spawn(serve(accept_inner.clone(), stream));
         });
-        SmtpStub { inner, port, task }
+        SmtpStub {
+            inner,
+            port,
+            _task: task,
+        }
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -324,8 +387,23 @@ impl SmtpStub {
         self.inner.messages.lock().unwrap().clone()
     }
 
+    /// The messages the server read and refused after `DATA` (`MailMode::RefuseMessage`).
+    pub(crate) fn refused_messages(&self) -> Vec<MailMessage> {
+        self.inner.refused.lock().unwrap().clone()
+    }
+
     pub(crate) fn connections(&self) -> Vec<MailConnection> {
         self.inner.connections.lock().unwrap().clone()
+    }
+
+    /// Connections open right now.
+    pub(crate) fn open_connections(&self) -> usize {
+        self.inner.open.load(Ordering::SeqCst)
+    }
+
+    /// The most connections that were ever open at the same time.
+    pub(crate) fn peak_open_connections(&self) -> usize {
+        self.inner.peak_open.load(Ordering::SeqCst)
     }
 }
 

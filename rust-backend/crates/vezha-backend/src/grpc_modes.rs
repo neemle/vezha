@@ -16,7 +16,27 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::datetime::{self, Day, Timestamp};
+pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
+use crate::fixed_status::fixed;
+use crate::hello_text::{
+    AGENT_VERSION_MAX_BYTES, HOSTNAME_MAX_BYTES, OTHER_TEXT_MAX_BYTES, sanitize_hello_text,
+    stored_hello_text,
+};
+use crate::ingest_gate::IngestGate;
+use crate::ingress_guard::StreamPermit;
+pub(crate) use crate::ingress_guard::{IngressGuard, IngressLimits};
+use crate::licence_resolver::{
+    Assignment, EffectiveLicence, nearest_expiry, resolve_effective_licence, unknown_level_count,
+};
 use crate::proto::v1 as grpc;
+#[cfg(test)]
+use crate::telemetry_ingest::TelemetryIngestStats;
+use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
+
+mod agent_frames;
+#[cfg(test)]
+pub(crate) use agent_frames::AgentFrameStats;
+use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
 
@@ -25,6 +45,10 @@ pub struct ViewerCounts {
     pub processes: AtomicU32,
     pub containers: AtomicU32,
     pub services: AtomicU32,
+    /// Viewers of the web collectors: `includeWebStats` and `includeStreamWeb` of the
+    /// live-telemetry route both register here (VEZHA-155), because the agent runs the
+    /// access-log tailer and the Stream Web collector behind its one `WebStats` switch.
+    pub web_stats: AtomicU32,
 }
 
 impl ViewerCounts {
@@ -33,6 +57,7 @@ impl ViewerCounts {
             processes: AtomicU32::new(0),
             containers: AtomicU32::new(0),
             services: AtomicU32::new(0),
+            web_stats: AtomicU32::new(0),
         }
     }
 }
@@ -116,6 +141,34 @@ pub(crate) const AGENT_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 /// with the message), because that is what the server is now: dropped from the hub.
 pub(crate) const AGENT_STUCK_ERROR: &str =
     "Agent not connected: it stopped reading its stream and the stream was dropped";
+/// The longest ONE publish to NATS may hold an agent's inbound loop (VEZHA-171): the loop awaits
+/// `nats.publish` for the telemetry it accepted and for the tunnel frames of a NATS-relayed
+/// session, and the client's command queue (2048 slots) is full when the connection is wedged or
+/// down for long, so an unbounded publish would stop every agent's telemetry, command results and
+/// stream-end cleanup behind it, not one tunnel's. A publish that does not finish within this is
+/// dropped (counted, one warn) and the loops then publish nothing to NATS (dropped and counted, no
+/// wait) for a pause, after which ONE publish probes the connection: it resumes the publishing if
+/// the probe goes through, and each probe that times out doubles the pause (1, 2, 4 bounds, then
+/// [`PUBLISH_PAUSE_MAX_FACTOR`] bounds): without the pause every message would cost the loop one
+/// bound in turn, and a short blip costs the telemetry of one bound only. Lowered per hub by
+/// tests (`AgentHub::set_nats_publish_bound`).
+pub(crate) const NATS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+/// The same bound for the `SET` of the telemetry sample into Redis, which the agent's loop awaits
+/// right before the NATS publish (VEZHA-171): the connection manager has no response timeout, so a
+/// Redis that accepted the command and never answers would hold the loop for good. Lowered per
+/// hub by tests (`AgentHub::set_redis_publish_bound`); it has the same pause as the NATS one.
+pub(crate) const REDIS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+/// The longest pause, in bounds, after publishes timed out one after the other (a fully wedged
+/// server costs a loop at most one bound in five).
+const PUBLISH_PAUSE_MAX_FACTOR: u32 = 4;
+/// The text of the hub error for a command whose waiter was dropped AFTER the command was sent
+/// (`AgentHub::await_result`). The backend maps it, like `Send to agent failed` (the command
+/// never left), to 500 `0x000D0008`; the audit of the integrity writes (VEZHA-211 QA) tells the
+/// two apart by this text, so both sides use the constant.
+pub(crate) const COMMAND_WAITER_DROPPED: &str = "Command waiter dropped";
+/// One in-flight command: the server it was sent to, the generation of the stream it went to
+/// (VEZHA-248) and the sender its result is delivered through.
+type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
@@ -159,6 +212,409 @@ struct TunnelEntry {
     /// replaces the stream that runs the session, the hub sends it to the OLD stream before it
     /// lets the old stream's channel go (the replaced live agent would keep the shell otherwise).
     stop_cmd: Option<i32>,
+    /// What the session is (derived from `stop_cmd`, VEZHA-149): the dashboard counts the live
+    /// sessions per kind from this registry, so a session is counted exactly while its entry is
+    /// here (a close removes only its own entry, a sweep removes the entries it closes).
+    kind: TunnelKind,
+}
+
+/// The kind of a browser tunnel session, as far as the dashboard counters tell them apart
+/// (VEZHA-149).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TunnelKind {
+    /// A terminal (the stop command `TerminalStop`): counted as `activeTerminalSessions`.
+    Terminal,
+    /// A VNC session (`VncStop`): counted as `activeVncSessions`.
+    Vnc,
+    /// A docker-exec session (`DockerExecStop`): a shell in a container, counted by neither
+    /// dashboard field (it never was).
+    DockerExec,
+    /// Registered without a stop command (the tests that do not look at stops): not counted.
+    Other,
+}
+
+impl TunnelKind {
+    /// The kind of the session the command `stop_cmd` stops.
+    pub(crate) fn from_stop_cmd(stop_cmd: Option<i32>) -> Self {
+        match stop_cmd {
+            Some(cmd) if cmd == grpc::CommandType::TerminalStop as i32 => Self::Terminal,
+            Some(cmd) if cmd == grpc::CommandType::VncStop as i32 => Self::Vnc,
+            Some(cmd) if cmd == grpc::CommandType::DockerExecStop as i32 => Self::DockerExec,
+            _ => Self::Other,
+        }
+    }
+
+    /// The kind of the session a NATS `stop-*` message (`stop-terminal`, `stop-vnc`,
+    /// `stop-docker-exec`) stops.
+    pub(crate) fn from_nats_stop_kind(stop_kind: &str) -> Self {
+        match stop_kind {
+            "stop-terminal" => Self::Terminal,
+            "stop-vnc" => Self::Vnc,
+            "stop-docker-exec" => Self::DockerExec,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The live browser sessions of one server, or of every server, by kind (VEZHA-149). Each is the
+/// number of registry entries of that kind, so it is never negative and is 0 when nothing is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveSessionCounts {
+    pub(crate) terminals: i64,
+    pub(crate) vnc: i64,
+    pub(crate) docker_exec: i64,
+}
+
+impl LiveSessionCounts {
+    fn add(&mut self, kind: TunnelKind) {
+        match kind {
+            TunnelKind::Terminal => self.terminals += 1,
+            TunnelKind::Vnc => self.vnc += 1,
+            TunnelKind::DockerExec => self.docker_exec += 1,
+            TunnelKind::Other => {}
+        }
+    }
+}
+
+/// One session whose browser socket is on this node while the agent's stream is on another
+/// (relayed over NATS), as [`AgentHub::track_remote_session`] records it (VEZHA-149).
+struct RemoteSession {
+    server_id: Uuid,
+    kind: TunnelKind,
+}
+
+/// RAII record of a NATS-relayed browser session (VEZHA-149): the session is counted from
+/// [`AgentHub::track_remote_session`] until this is dropped, whichever way the relay ends
+/// (a close, an error, a panic, the `closed` message of an ended stream, the watchdog dropping
+/// the future).
+pub(crate) struct RemoteSessionGuard {
+    sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,
+    id: u64,
+}
+
+impl Drop for RemoteSessionGuard {
+    fn drop(&mut self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// One tunnel session a browser on another node opened over NATS for an agent connected to this
+/// node (VEZHA-174), as [`AgentHub::nats_sessions`] keeps it.
+struct NatsSession {
+    /// The server the start message named: only this agent may feed the session.
+    server_id: Uuid,
+    /// The generation of the stream the session was started on (swept with it).
+    generation: StreamGeneration,
+}
+
+/// What [`AgentHub::record_nats_session`] decided about a start message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NatsSessionRecord {
+    /// The session is recorded for the server (a repeated start of the same pair is too).
+    Recorded,
+    /// No stream is registered for the server: there is nothing to run the session on.
+    Offline,
+    /// The session id is already recorded for ANOTHER server: it is not taken over.
+    Conflict,
+    /// The session id is not a token a subject can carry (empty, long, or other characters than
+    /// `[A-Za-z0-9_-]`): the browser side uses UUIDs.
+    Invalid,
+    /// The server already has [`NATS_SESSIONS_PER_SERVER_MAX`] sessions recorded (stale ones of a
+    /// browser node that crashed without a stop, or a start flood): no further one is recorded
+    /// until one is stopped or the stream ends.
+    LimitReached,
+}
+
+/// What the agent-to-NATS direction does with one tunnel frame an agent sent
+/// ([`AgentHub::route_agent_tunnel_frame`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelFrameRoute {
+    /// A session a browser on another node opened for THIS agent: publish it on NATS.
+    Publish,
+    /// A session of this node's own hub (its browser socket is here): the hub path decides
+    /// (it checks the owner itself) and nothing is published.
+    HubOnly,
+    /// The frame names a session that is not this agent's, or no session at all: dropped.
+    Refused,
+}
+
+/// The longest session id a NATS tunnel start is recorded for (a UUID is 36).
+const NATS_SESSION_ID_MAX: usize = 128;
+
+/// The most NATS tunnel sessions recorded for one server at a time (VEZHA-174 TL). The record
+/// lives until the session's stop or the stream's end, so a browser node that crashes without a
+/// stop (or a hostile NATS publisher, VEZHA-210) would otherwise grow it for as long as the
+/// agent's stream lives. A person opens a handful of terminals / VNC / exec sessions per server;
+/// this is far above that, and small enough that a flood holds some tens of KiB per agent.
+const NATS_SESSIONS_PER_SERVER_MAX: usize = 512;
+
+/// The `<kind>` token of the message that tells the browser node of a NATS tunnel session that the
+/// agent's stream ended (VEZHA-240): `vezha.tunnel-out.<session>.closed.<server id>`, with an EMPTY
+/// body. Only the node that holds the agent's stream publishes it, once per session it recorded.
+/// The browser node's `vezha.tunnel-out.<session>.>` subscription receives it with the data
+/// frames; a browser node of the previous version forwards it as one empty binary frame (a no-op
+/// for a terminal, VNC and exec client) and keeps its old behaviour (the silence watchdog gives up
+/// after about 209 s). Closing is destructive, so the consumer honours it ONLY with the owner token
+/// of the session's server ([`AgentHub::classify_tunnel_out`]): a `closed` without an owner is
+/// ignored whatever `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` says.
+pub(crate) const TUNNEL_OUT_CLOSED_KIND: &str = "closed";
+
+/// The subject kind of the message that says the agent reported the SESSION over (VEZHA-147: an
+/// exited terminal or docker exec, a stopped VNC capture), as opposed to `closed` (the agent's
+/// stream ended): `vezha.tunnel-out.<session>.ended.<server id>`, an EMPTY body, published by the
+/// node that holds the agent's stream, after the final payload. The browser ends the relay with
+/// the close reason [`SESSION_ENDED_CLOSE_REASON`] instead of the stream-end one, and the
+/// frontend does NOT reconnect on it (a shell that exited must not respawn in a loop), while it
+/// does on any other close. A browser node of the previous version has no kind of that name: it
+/// forwards the message as one empty binary frame (a no-op for a terminal, VNC and exec client)
+/// and keeps its old behaviour for this case (the silence watchdog ends the relay after about
+/// 209 s). Like `closed`, honoured ONLY with the owner token of the session's server.
+pub(crate) const TUNNEL_OUT_ENDED_KIND: &str = "ended";
+
+/// The reason of the close frame of a session the agent reported over (VEZHA-147). The frontend
+/// matches it (`SESSION_ENDED_CLOSE_REASON` in `websocket.service.ts`): change both together.
+pub(crate) const SESSION_ENDED_CLOSE_REASON: &str = "the session ended";
+
+/// The longest the publishing of the `closed` messages of one swept stream may take altogether
+/// (VEZHA-240): a wedged NATS connection (a full client buffer) must not hold a task for good. The
+/// batch is published by a detached task, so this bounds that task, not the stream's cleanup or a
+/// replacing registration (neither waits for NATS at all).
+const TUNNEL_CLOSED_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+
+/// The least time between two warn lines of one kind of refusal (VEZHA-174 QA).
+const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
+
+/// Lets one warn line per [`REFUSAL_LOG_INTERVAL_MS`] through for a kind of refusal: a hostile
+/// agent (or NATS publisher) that sends a refused frame per packet would otherwise write a log
+/// line per packet. The counters still count every refusal; the line says how many lines the
+/// gate held back since the previous one.
+struct RefusalLogGate {
+    origin: std::time::Instant,
+    /// Milliseconds since `origin` of the last line let through; `u64::MAX` before the first.
+    last_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl Default for RefusalLogGate {
+    fn default() -> Self {
+        RefusalLogGate {
+            origin: std::time::Instant::now(),
+            last_ms: AtomicU64::new(u64::MAX),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+}
+
+impl RefusalLogGate {
+    /// `Some(lines held back since the last line)` when a line may be written now, else `None`.
+    fn permit(&self, now: std::time::Instant) -> Option<u64> {
+        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        let due = last == u64::MAX || now_ms >= last.saturating_add(REFUSAL_LOG_INTERVAL_MS);
+        if due
+            && self
+                .last_ms
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Some(self.suppressed.swap(0, Ordering::Relaxed));
+        }
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+/// Counters of the NATS tunnel ownership checks (VEZHA-174). Process-lifetime, per hub.
+#[derive(Default)]
+struct TunnelRelayCounters {
+    /// Gates of the warn lines: frames naming another server's session, refused starts, and the
+    /// consumer's refusals.
+    log_foreign: RefusalLogGate,
+    log_start: RefusalLogGate,
+    log_out: RefusalLogGate,
+    published: AtomicU64,
+    refused_foreign: AtomicU64,
+    refused_unknown: AtomicU64,
+    start_refused: AtomicU64,
+    out_wrong_owner: AtomicU64,
+    out_malformed: AtomicU64,
+    out_unattributed_refused: AtomicU64,
+    out_legacy_accepted: AtomicU64,
+    /// `closed` messages published when a stream ended or was replaced (VEZHA-240). Shared with
+    /// the detached task that publishes a batch ([`AgentHub::publish_closed`]).
+    closed_published: Arc<AtomicU64>,
+    /// How many of those batches are still being published (a detached task each).
+    closed_batches_in_flight: Arc<AtomicU64>,
+    /// `closed` messages the consumer dropped for naming no owner.
+    out_closed_unattributed_ignored: AtomicU64,
+    /// Tunnels the hub closed because their consumer stopped reading for the whole bound of
+    /// [`TUNNEL_SEND_TIMEOUT`] (VEZHA-241, counted by VEZHA-171). One per tunnel actually
+    /// removed: a late timeout that finds its entry gone or replaced counts nothing.
+    stalled_closed: AtomicU64,
+    /// NATS publishes of the agents' inbound loops that were given up (VEZHA-171): the one that
+    /// waited the whole [`NATS_PUBLISH_BOUND`] and the ones skipped while the publishes are paused.
+    nats_publish_dropped: AtomicU64,
+    /// The same for the telemetry `SET` into Redis (VEZHA-171), see [`REDIS_PUBLISH_BOUND`].
+    redis_publish_dropped: AtomicU64,
+}
+
+/// What a [`PublishGate`] remembers between publishes.
+#[derive(Default)]
+struct PublishPause {
+    /// Until when the publishes are skipped (set by a timeout, and by a probe for its own run).
+    until: Option<tokio::time::Instant>,
+    /// How many publishes timed out one after the other; 0 means the server is believed healthy.
+    streak: u32,
+}
+
+/// The bound and the pause of one kind of publish of the agents' inbound loops (VEZHA-171): NATS
+/// and the Redis `SET` of the telemetry each have one, shared by every agent loop of the hub.
+struct PublishGate {
+    /// The bound of one publish, in milliseconds (lowered by tests only).
+    bound_ms: AtomicU64,
+    pause: Mutex<PublishPause>,
+}
+
+impl PublishGate {
+    fn new(bound: StdDuration) -> Self {
+        Self {
+            bound_ms: AtomicU64::new(u64::try_from(bound.as_millis()).unwrap_or(u64::MAX)),
+            pause: Mutex::new(PublishPause::default()),
+        }
+    }
+
+    /// Runs one publish under the bound; `publish` resolves to whether the server took the
+    /// message. A publish that does not finish within the bound is cancelled (the message is not
+    /// sent), counted in `dropped` and logged with the running total, and the publishes of every
+    /// loop are skipped (counted, no wait) for a pause of one bound, which doubles with each
+    /// timeout in a row up to [`PUBLISH_PAUSE_MAX_FACTOR`] bounds. The first publish after a pause
+    /// is the probe (the others stay skipped for as long as it may take, one bound): a probe the
+    /// server takes ends the pause streak, so a server that recovered loses the messages of one
+    /// pause, not of the longest one. Returns whether the message was published.
+    async fn run(
+        &self,
+        dropped: &AtomicU64,
+        what: &'static str,
+        publish: impl Future<Output = bool>,
+    ) -> bool {
+        let bound = StdDuration::from_millis(self.bound_ms.load(Ordering::Relaxed));
+        let mut probing = false;
+        {
+            let mut pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = tokio::time::Instant::now();
+            if pause.until.is_some_and(|until| now < until) {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if pause.streak > 0 {
+                pause.until = Some(now + bound);
+                probing = true;
+            }
+        }
+        if let Ok(published) = tokio::time::timeout(bound, publish).await {
+            if published && probing {
+                *self.pause.lock().unwrap_or_else(PoisonError::into_inner) =
+                    PublishPause::default();
+            }
+            return published;
+        }
+        let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        let pause_for = {
+            let mut pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+            pause.streak = pause.streak.saturating_add(1);
+            let factor = (1u32 << (pause.streak - 1).min(8)).min(PUBLISH_PAUSE_MAX_FACTOR);
+            let pause_for = bound.saturating_mul(factor);
+            pause.until = Some(tokio::time::Instant::now() + pause_for);
+            pause_for
+        };
+        warn!(
+            what,
+            total,
+            bound_ms = bound.as_millis() as u64,
+            pause_ms = pause_for.as_millis() as u64,
+            "a publish held the agent stream for the whole bound (the server is wedged or down); \
+             it is dropped and these publishes of the agent streams pause",
+        );
+        false
+    }
+}
+
+/// A reading of [`TunnelRelayCounters`] (TEST ONLY: in production the running total is in the
+/// log line of every refusal).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TunnelRelayStats {
+    /// Frames published on `vezha.tunnel-out.*` (the sessions this agent owns).
+    pub published: u64,
+    /// Frames dropped before NATS: the session is recorded for another server.
+    pub refused_foreign: u64,
+    /// Frames dropped before NATS: no node session and no hub tunnel of that id (a session that
+    /// never existed, one that was just stopped, or an id that is no session id at all).
+    pub refused_unknown: u64,
+    /// Start messages not acted on: the session id belongs to another server, is no valid id, or
+    /// the server is at its cap of recorded sessions.
+    pub start_refused: u64,
+    /// Messages the consumer dropped: they name an owner other than the session's server.
+    pub out_wrong_owner: u64,
+    /// Messages the consumer dropped: a subject that is not `<kind>` or `<kind>.<server id>`.
+    pub out_malformed: u64,
+    /// Messages the consumer dropped: no owner named, and the switch that requires one is on.
+    pub out_unattributed_refused: u64,
+    /// Messages the consumer relayed although they named no owner (an older ingress node).
+    pub out_legacy_accepted: u64,
+    /// `closed` messages published at a stream's end or replacement (VEZHA-240).
+    pub closed_published: u64,
+    /// `closed` messages the consumer ignored: they named no owner (VEZHA-240).
+    pub out_closed_unattributed_ignored: u64,
+    /// Tunnels closed because their consumer stopped reading for the whole send bound
+    /// (VEZHA-171).
+    pub stalled_closed: u64,
+    /// NATS publishes of the agent loops given up: timed out, or skipped while paused
+    /// (VEZHA-171).
+    pub nats_publish_dropped: u64,
+    /// Telemetry `SET`s into Redis given up the same way (VEZHA-171).
+    pub redis_publish_dropped: u64,
+}
+
+/// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER=1` (or `true`): refuse `vezha.tunnel-out.*` messages that name
+/// no owner. Off by default so that a rolling upgrade, in which an older ingress node still
+/// publishes `vezha.tunnel-out.<session>.<kind>`, keeps working; switch it on when every ingress
+/// node is upgraded.
+fn tunnel_out_requires_owner_from_env() -> bool {
+    tunnel_out_requires_owner_from(
+        std::env::var("VEZHA_TUNNEL_OUT_REQUIRE_OWNER")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The value of the switch (see [`tunnel_out_requires_owner_from_env`]): only `1` and `true`
+/// (any case, surrounding blanks ignored) switch it on.
+fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+/// Splits a `vezha.tunnel-out.<session>.<kind>[.<owner>]` subject into its kind and its owner
+/// token (the rest after the kind, whatever it holds). A subject of another shape yields an empty
+/// kind (and no owner), which [`AgentHub::admit_tunnel_out`] counts as malformed.
+fn split_tunnel_out_subject<'a>(subject: &'a str, session_id: &str) -> (&'a str, Option<&'a str>) {
+    let rest = subject
+        .strip_prefix("vezha.tunnel-out.")
+        .and_then(|rest| rest.strip_prefix(session_id))
+        .and_then(|rest| rest.strip_prefix('.'));
+    match rest.map(|rest| rest.split_once('.')) {
+        Some(Some((kind, owner))) => (kind, Some(owner)),
+        Some(None) => (rest.unwrap_or_default(), None),
+        None => ("", None),
+    }
+}
+
+/// The most of a session id a log line shows (an agent names it: it is bounded and quoted).
+fn log_session_id(session_id: &str) -> String {
+    session_id.chars().take(64).collect()
 }
 
 /// How the hub tells the relay of a tunnel that it closed the tunnel because the browser stopped
@@ -169,6 +625,12 @@ struct TunnelEntry {
 struct StallSignal {
     closed: AtomicBool,
     wake: Notify,
+    /// VEZHA-147: set by [`AgentHub::end_session_of_agent`], just before the entry's sender goes,
+    /// when the agent reported the SESSION over (as opposed to its stream ending): the relay then
+    /// closes the browser's socket with [`SESSION_ENDED_CLOSE_REASON`], which the frontend does
+    /// not reconnect on. Carried here because every holder of the entry already shares this
+    /// struct; nothing but the relay reads it.
+    session_over: AtomicBool,
 }
 
 impl StallSignal {
@@ -184,6 +646,84 @@ struct ClosedTunnel {
     session_id: String,
     generation: StreamGeneration,
     stop_cmd: Option<i32>,
+}
+
+/// What a sweep of a stream's sessions removed ([`AgentHub::close_tunnels_where`]).
+struct SweptTunnels {
+    /// The tunnels whose browser socket is on this node (their relay loops end).
+    closed: Vec<ClosedTunnel>,
+    /// The NATS-relayed sessions (VEZHA-174 record) of the same streams: the browser node of each
+    /// is told with a `closed` message ([`AgentHub::publish_closed`]). At most
+    /// [`NATS_SESSIONS_PER_SERVER_MAX`] of one server.
+    nats_sessions: Vec<String>,
+}
+
+/// What a consumer of `vezha.tunnel-out.*` does with one message ([`AgentHub::classify_tunnel_out`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelOutVerdict {
+    /// Not the session's agent's (wrong or malformed owner), or an owner-less `closed`: dropped.
+    Refused,
+    /// A payload frame of the agent: relay it to the browser.
+    Payload,
+    /// The agent's stream ended (VEZHA-240), said by the node that held it: end the relay.
+    Closed,
+    /// The agent reported the session over (VEZHA-147): end the relay, with the reason that tells
+    /// the browser not to reconnect.
+    Ended,
+}
+
+/// Counts one batch of `closed` messages as in flight until the task that publishes it ends (or is
+/// dropped unstarted with the runtime).
+struct ClosedBatchInFlight(Arc<AtomicU64>);
+
+impl ClosedBatchInFlight {
+    fn start(counter: &Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for ClosedBatchInFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The body of the task [`AgentHub::publish_closed`] spawns: publishes the `closed` message of each
+/// session, at most [`NATS_SESSIONS_PER_SERVER_MAX`], all within [`TUNNEL_CLOSED_PUBLISH_BOUND`].
+async fn publish_closed_batch(
+    nats: &async_nats::Client,
+    published: &AtomicU64,
+    server_id: Uuid,
+    sessions: Vec<String>,
+    kind: &'static str,
+) {
+    let outcome = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND, async {
+        for session_id in sessions.iter().take(NATS_SESSIONS_PER_SERVER_MAX) {
+            let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
+            if nats.publish(subject, Vec::new().into()).await.is_err() {
+                return false;
+            }
+            published.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    })
+    .await;
+    match outcome {
+        Ok(true) => {}
+        // (VEZHA-240 QA: a failed publish was silent; the other way to lose messages is logged)
+        Ok(false) => warn!(
+            %server_id, sessions = sessions.len(),
+            "publishing the closed messages of an ended agent stream failed (NATS connection \
+             closed); the browser nodes of the rest give up on their own",
+        ),
+        Err(_) => warn!(
+            %server_id, sessions = sessions.len(),
+            bound_secs = TUNNEL_CLOSED_PUBLISH_BOUND.as_secs(),
+            "publishing the closed messages of an ended agent stream took too long; the \
+             browser nodes of the rest give up on their own",
+        ),
+    }
 }
 
 /// Eviction times of the flap breaker: per server, the times of its evictions inside the window.
@@ -346,13 +886,24 @@ pub struct AgentHub {
     /// `connections` write lock is held, so generations follow registration order.
     next_generation: AtomicU64,
     latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,
-    /// command_id → (server_id_the_command_was_sent_to, oneshot::Sender)
-    /// (TASK-039-B). The server_id is captured at send time and verified
+    /// command_id → (server_id_the_command_was_sent_to, generation_of_the_stream_it_went_to,
+    /// oneshot::Sender) (TASK-039-B). The server_id is captured at send time and verified
     /// when a CommandResult comes back: deliver only if the inbound
     /// agent's authenticated server_id matches. Without scope-keying,
     /// any agent that observed or guessed another server's
     /// (random-UUIDv4) command_id could poison its result.
-    command_waiters: RwLock<HashMap<String, (Uuid, oneshot::Sender<grpc::CommandResult>)>>,
+    ///
+    /// The generation (VEZHA-248) is what ends the wait with the stream: a command can only be
+    /// answered by the stream it was sent to, so the end of that stream, its eviction and its
+    /// replacement ([`AgentHub::deregister_relaying`], [`AgentHub::register_relaying`]) drop the
+    /// senders of ITS generation and the caller is told [`COMMAND_WAITER_DROPPED`] at once
+    /// instead of waiting for its 30 s. A waiter of a newer generation of the same server is
+    /// never touched (generation compare, not server id). The entry is inserted under the
+    /// `connections` READ lock that the generation is read from (`connections` ->
+    /// `command_waiters`; nothing takes them the other way round), so a registration that
+    /// replaces the stream either finds the entry in its sweep, which runs after `connections`
+    /// is released, or is seen by the sender as the newer generation.
+    command_waiters: RwLock<HashMap<String, CommandWaiter>>,
     /// session_id → [`TunnelEntry`] (the server the session was opened for, the generation
     /// of the stream that owns it, the sender). Same scope-key rationale as
     /// `command_waiters`. Wrapped in `Arc` so a `TunnelGuard` can clear the entry on Drop
@@ -372,11 +923,53 @@ pub struct AgentHub {
     /// insert, so a registration replacing the stream cannot slip between the generation check
     /// and the write). The sweep of a generation's tunnels runs AFTER `connections` is released,
     /// never inside it (that would be `connections` -> `tunnel_senders`, the inverted order).
+    /// `command_waiters` comes after `connections` ([`AgentHub::send_command`] inserts its waiter
+    /// under the `connections` read lock) and is dropped from only after `connections` is
+    /// released ([`AgentHub::fail_command_waiters`]); it is never held with `tunnel_senders`.
     /// The flap breaker (`eviction_log`) is a plain `std::sync::Mutex`, a LEAF: nothing is
     /// awaited and no other lock is taken while it is held. NO lock is held while a message is
     /// sent to a replaced stream (`AgentHub::notify_replaced_stream`: `try_send`, and a spawned
     /// bounded send when the channel is full).
     tunnel_senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
+    /// The tunnel sessions a browser on ANOTHER node opened for an agent connected here, over
+    /// NATS (VEZHA-174): session_id -> [`NatsSession`] (the server the `vezha.tunnel.*.start-*`
+    /// message named, and the generation of the stream the start went to). It is what the
+    /// agent-to-NATS direction checks before it publishes on `vezha.tunnel-out.*`
+    /// ([`AgentHub::route_agent_tunnel_frame`]); `tunnel_senders` only knows the sessions whose
+    /// browser socket is on THIS node.
+    ///
+    /// Recorded when the consumer of `vezha.tunnel.<server>.>` handles a start, removed by the
+    /// matching stop, and swept with the stream's tunnels when the stream ends or is replaced
+    /// ([`AgentHub::close_tunnels_where`]). Same lock level as `tunnel_senders`: never held
+    /// together with it; `connections` is read under it only to take the generation (the order
+    /// of `tunnel_senders` -> `connections`).
+    nats_sessions: RwLock<HashMap<String, NatsSession>>,
+    /// The sessions whose browser socket is on THIS node while the agent's stream is on another,
+    /// relayed over NATS (VEZHA-149): they have no entry in `tunnel_senders` (the node forwards
+    /// bytes), so the dashboard counters would miss every session of a deployment that splits the
+    /// browser node from the ingress node. A plain `std::sync::Mutex`, a LEAF: nothing is awaited
+    /// and no other lock is taken while it is held ([`RemoteSessionGuard`] removes its own entry).
+    remote_sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,
+    /// The ids of the entries of `remote_sessions`.
+    next_remote_session: AtomicU64,
+    /// What the NATS tunnel ownership checks did (VEZHA-174), for tests and operators.
+    tunnel_relay: TunnelRelayCounters,
+    /// What the ingress validation of agent telemetry dropped (VEZHA-172), process-lifetime.
+    telemetry_ingest: TelemetryIngestCounters,
+    /// The telemetry samples dropped because their stream was not Active (VEZHA-160), shared with
+    /// the `/metrics` registry of the process.
+    ingest_mode_drops: crate::metrics::IngestModeDrops,
+    /// The recorded ingest mode of the stream that owns each server (VEZHA-160). A server with no
+    /// entry, or an entry of another generation, is Active (the streams the hub tests register
+    /// by hand). Held only for a lookup, never across an await.
+    ingest_gates: std::sync::Mutex<HashMap<Uuid, (StreamGeneration, Arc<IngestGate>)>>,
+    /// The frames of the agent streams that nothing consumes, the `last_seen_at` refreshes and
+    /// the streams ended by an unreadable message (VEZHA-173), process-lifetime. An `Arc`: the
+    /// refresh of a stream is a detached task that counts its own outcome.
+    agent_frames: Arc<AgentFrameCounters>,
+    /// Whether the consumer of `vezha.tunnel-out.*` refuses messages that name no owner (the
+    /// subject of an older ingress node): see [`AgentHub::admit_tunnel_out`].
+    tunnel_out_requires_owner: AtomicBool,
     /// Tracks which servers have an active NATS relay.
     nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
     /// Cached license days-until-expiry per server (updated by policy loop).
@@ -401,6 +994,11 @@ pub struct AgentHub {
     /// The bound of the wait for room in an AGENT's channel, in milliseconds (VEZHA-200):
     /// [`AGENT_SEND_TIMEOUT`], lowered by tests only.
     agent_send_timeout_ms: AtomicU64,
+    /// The bound and the pause of the NATS publishes of the agents' inbound loops (VEZHA-171):
+    /// [`NATS_PUBLISH_BOUND`], lowered by tests only.
+    nats_publish_gate: PublishGate,
+    /// The same for the telemetry `SET` into Redis: [`REDIS_PUBLISH_BOUND`].
+    redis_publish_gate: PublishGate,
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
     stream_cleanups: AtomicU64,
@@ -412,6 +1010,47 @@ pub struct AgentHub {
     /// parks here until the test notifies it (see [`AgentHub::gate_stores`]).
     #[cfg(test)]
     store_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// TEST ONLY (VEZHA-247): the armed gates of the tunnel steps ([`AgentHub::gate_tunnel_step`]).
+    #[cfg(test)]
+    tunnel_gates: Mutex<Vec<(TunnelStep, Arc<TunnelGate>)>>,
+}
+
+/// TEST ONLY (VEZHA-247): the await points of a tunnel's life where a test can park the hub to
+/// run the steps of a race one at a time ([`AgentHub::gate_tunnel_step`]).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelStep {
+    /// `register_tunnel_with_stop`: the `tunnel_senders` write lock is held, the generation is
+    /// not read yet.
+    BeforeGenerationRead,
+    /// `register_tunnel_with_stop`: the generation is read (`connections` released), the entry
+    /// is not inserted yet.
+    AfterGenerationRead,
+    /// `fire_command_on_tunnel`: the generation matched and the sender is taken, nothing is
+    /// sent yet (no lock is held).
+    BeforeStartSend,
+}
+
+/// TEST ONLY (VEZHA-247): a one-shot gate. The hub parks at the armed step until `release`;
+/// `reached` completes once it is parked (both are permits, so the order of the calls is free).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TunnelGate {
+    reached: Notify,
+    release: Notify,
+}
+
+#[cfg(test)]
+impl TunnelGate {
+    /// Completes when the hub is parked at the gate.
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the parked hub (or the next one to arrive) go on.
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// On-demand collection settings received from business-api via NATS.
@@ -434,6 +1073,15 @@ impl AgentHub {
             latest_telemetry: RwLock::new(HashMap::new()),
             command_waiters: RwLock::new(HashMap::new()),
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
+            nats_sessions: RwLock::new(HashMap::new()),
+            remote_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_remote_session: AtomicU64::new(0),
+            tunnel_relay: TunnelRelayCounters::default(),
+            telemetry_ingest: TelemetryIngestCounters::default(),
+            ingest_mode_drops: Default::default(),
+            ingest_gates: std::sync::Mutex::new(HashMap::new()),
+            agent_frames: Arc::new(AgentFrameCounters::default()),
+            tunnel_out_requires_owner: AtomicBool::new(tunnel_out_requires_owner_from_env()),
             nats_relays: RwLock::new(HashMap::new()),
             license_days: RwLock::new(HashMap::new()),
             viewer_counts: RwLock::new(HashMap::new()),
@@ -448,12 +1096,16 @@ impl AgentHub {
             agent_send_timeout_ms: AtomicU64::new(
                 u64::try_from(AGENT_SEND_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             ),
+            nats_publish_gate: PublishGate::new(NATS_PUBLISH_BOUND),
+            redis_publish_gate: PublishGate::new(REDIS_PUBLISH_BOUND),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
             #[cfg(test)]
             panic_on_telemetry: AtomicBool::new(false),
             #[cfg(test)]
             store_gate: Mutex::new(None),
+            #[cfg(test)]
+            tunnel_gates: Mutex::new(Vec::new()),
         })
     }
 
@@ -471,7 +1123,8 @@ impl AgentHub {
             .clone()
     }
 
-    /// Increment viewer count for a feature. Returns the new count.
+    /// Increment viewer count for a feature (`processes`, `containers`, `services` or
+    /// `web_stats`; any other name registers nothing and returns 0). Returns the new count.
     pub async fn increment_viewers(
         self: &Arc<Self>,
         server_id: Uuid,
@@ -482,6 +1135,7 @@ impl AgentHub {
             "processes" => &counts.processes,
             "containers" => &counts.containers,
             "services" => &counts.services,
+            "web_stats" => &counts.web_stats,
             _ => return 0,
         };
         let new_val = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -509,6 +1163,7 @@ impl AgentHub {
             "processes" => &counts.processes,
             "containers" => &counts.containers,
             "services" => &counts.services,
+            "web_stats" => &counts.web_stats,
             _ => return,
         };
         let prev = counter.fetch_sub(1, Ordering::Relaxed);
@@ -608,6 +1263,16 @@ impl AgentHub {
         {
             active.push(grpc::CollectionFeature::Services as i32);
         }
+        // The web collectors (access-log tailer + Stream Web) are a system collector the cluster
+        // policy may list, and also follow the viewers of `includeWebStats` / `includeStreamWeb`
+        // (VEZHA-155): on while a viewer holds them, off after the last one, unless the cluster
+        // runs them anyway (then they are already in the list: never twice).
+        let web_stats = grpc::CollectionFeature::WebStats as i32;
+        let web_viewers = counts.web_stats.load(Ordering::Relaxed) > 0
+            || remote_cfg.active_features.contains(&web_stats);
+        if web_viewers && !active.contains(&web_stats) {
+            active.push(web_stats);
+        }
 
         let local_proc = counts.processes.load(Ordering::Relaxed) > 0;
         let proc_limit = if local_proc {
@@ -639,8 +1304,14 @@ impl AgentHub {
             // No direct connection — relay via NATS (business-api mode)
             let nats_guard = self.nats_for_config.read().await;
             if let Some(ref nats) = *nats_guard {
+                // The ingress node ignores the system collectors of this message (it has the
+                // cluster policy itself) and reads only the on-demand ones. This node has no
+                // cluster policy, so its default list always names the web collectors: they
+                // travel in a field of their own, true only while a viewer of THIS node holds
+                // them (VEZHA-155). A node without the field (an older one) reads as no viewer.
                 let payload = serde_json::json!({
                     "active_collectors": active,
+                    "web_stats_viewers": counts.web_stats.load(Ordering::Relaxed) > 0,
                     "process_entry_limit": proc_limit,
                 });
                 let subject = format!("vezha.config.{server_id}");
@@ -737,7 +1408,24 @@ impl AgentHub {
     /// streams are noticed to be dead (VEZHA-199, see [`AgentHub::close_tunnels_where`]): a
     /// replaced stream is superseded, nothing can reach its sessions any more. This takes
     /// the `tunnel_senders` write lock after `connections` is released (lock order).
+    ///
+    /// (Without a NATS client: tests only; the stream task of the service calls
+    /// [`AgentHub::register_relaying`] with the node's client, VEZHA-240.)
+    #[cfg(test)]
     pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamRegistration {
+        self.register_relaying(server_id, tx, &None).await
+    }
+
+    /// [`AgentHub::register`] for a node with a NATS client (VEZHA-240): the NATS-relayed sessions
+    /// of the streams this registration replaces are swept with their tunnels, and the browser node
+    /// of each is told with a `closed` message ([`AgentHub::publish_closed`]), after every lock is
+    /// released. Only the sessions of OLDER generations: the new stream's are never closed.
+    pub(crate) async fn register_relaying(
+        &self,
+        server_id: Uuid,
+        tx: AgentTx,
+        nats: &Option<async_nats::Client>,
+    ) -> StreamRegistration {
         let cancel = tokio_util::sync::CancellationToken::new();
         let (generation, replaced) = {
             let mut conns = self.connections.write().await;
@@ -754,6 +1442,11 @@ impl AgentHub {
             );
             (generation, replaced)
         };
+        // The commands in flight on the stream just replaced can no longer be answered the way
+        // the caller expects (VEZHA-248): fail them now (a newer generation's are not touched).
+        if let Some(old) = &replaced {
+            self.fail_command_waiters(server_id, old.generation).await;
+        }
         // `connections` is released: the flap breaker is a leaf `std` mutex (nothing awaited or
         // locked inside), and the sweep takes `tunnel_senders` (lock order). The stream this
         // registration replaced is superseded: the agent opened a newer one, so it stopped the
@@ -766,7 +1459,10 @@ impl AgentHub {
         // after it read this generation (it reads under the registry's write lock, this sweep
         // needs the same lock).
         let verdict = self.flap_verdict(server_id, replaced.is_some());
-        let closed = self
+        let SweptTunnels {
+            closed,
+            nats_sessions: relayed,
+        } = self
             .close_tunnels_where(server_id, |recorded| recorded < generation)
             .await;
         let closed_tunnels = closed.len();
@@ -827,6 +1523,8 @@ impl AgentHub {
             ),
             None => info!(%server_id, generation, closed_tunnels, "agent registered in hub"),
         }
+        // the browser nodes of the replaced stream's NATS sessions (no hub lock is held here)
+        self.publish_closed(nats, server_id, relayed);
         StreamRegistration { generation, cancel }
     }
 
@@ -907,25 +1605,48 @@ impl AgentHub {
     /// already stopped the sessions.
     ///
     /// Everything else the hub keeps per server (license days, cluster collectors,
-    /// remote on-demand config, viewer counts, the NATS relay and the command waiters)
-    /// is not removed at stream end, with or without this check.
+    /// remote on-demand config, viewer counts and the NATS relay) is not removed at stream end,
+    /// with or without this check. The command waiters of THIS generation are: each caller is
+    /// told [`COMMAND_WAITER_DROPPED`] at once (VEZHA-248).
+    ///
+    /// (Without a NATS client: tests only; the stream task of the service calls
+    /// [`AgentHub::deregister_relaying`] with the node's client, VEZHA-240.)
+    #[cfg(test)]
     pub async fn deregister_if_current(
         &self,
         server_id: Uuid,
         generation: StreamGeneration,
     ) -> bool {
-        let removed = self.end_registration(server_id, generation).await;
+        self.deregister_relaying(server_id, generation, &None).await
+    }
+
+    /// [`AgentHub::deregister_if_current`] for a node with a NATS client (VEZHA-240): the
+    /// NATS-relayed sessions of THIS generation end with the stream, and the browser node of each
+    /// is told with a `closed` message ([`AgentHub::publish_closed`]), after every lock is
+    /// released, whether or not the stream still owned the registration.
+    pub(crate) async fn deregister_relaying(
+        &self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+        nats: &Option<async_nats::Client>,
+    ) -> bool {
+        let removed = self.end_registration(server_id, generation, nats).await;
         #[cfg(test)]
         self.stream_cleanups.fetch_add(1, Ordering::SeqCst);
         removed
     }
 
-    /// The whole of [`AgentHub::deregister_if_current`] except the test counter of finished
+    /// The whole of [`AgentHub::deregister_relaying`] except the test counter of finished
     /// stream cleanups: the stream's own cleanup and the drop of a stuck stream by a caller
     /// (VEZHA-200, [`AgentHub::evict_stuck_stream`]) both end a registration this way, and either
     /// may run first or twice (generation-checked, so a second run changes nothing the first did
     /// not already change: the sweeps find nothing, the refused streams were settled).
-    async fn end_registration(&self, server_id: Uuid, generation: StreamGeneration) -> bool {
+    async fn end_registration(
+        &self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+        nats: &Option<async_nats::Client>,
+    ) -> bool {
         let removed = {
             let mut conns = self.connections.write().await;
             if conns
@@ -941,10 +1662,15 @@ impl AgentHub {
                 false
             }
         };
+        // The commands in flight on THIS stream end with it, whether or not it still owned the
+        // registration (VEZHA-248): its callers are told at once, not after 30 s.
+        self.fail_command_waiters(server_id, generation).await;
         // `connections` is released here: the sweep takes `tunnel_senders` (lock order). No stop
         // is sent for the sessions of these tunnels: the stream that ran them has ended (and a
         // replaced stream's were stopped by the registration that replaced it).
-        let closed_tunnels = self.close_tunnels_of(server_id, generation).await.len();
+        let swept = self.close_tunnels_of(server_id, generation).await;
+        let closed_tunnels = swept.closed.len();
+        self.publish_closed(nats, server_id, swept.nats_sessions);
         // The streams the flap breaker refused to evict are still open and routable to nobody.
         // When the stream that OWNED the server ends there is nobody left to own it: tell them,
         // so each reconnects as a first registration (the real agent: after its fixed 5 s) and
@@ -993,13 +1719,14 @@ impl AgentHub {
     /// socket sees its channel closed (after the bytes already queued) and ends. Tunnels
     /// of other generations and of other servers stay. Returns the tunnels that were closed.
     ///
-    /// Takes the `tunnel_senders` write lock only; the caller must not hold `connections`
-    /// or `latest_telemetry` (lock order, see `tunnel_senders`).
+    /// Takes the `tunnel_senders` write lock, then (after releasing it) the `nats_sessions` write
+    /// lock to sweep the NATS sessions of the same streams (VEZHA-174); the caller must not hold
+    /// `connections` or `latest_telemetry` (lock order, see `tunnel_senders`).
     async fn close_tunnels_of(
         &self,
         server_id: Uuid,
         generation: StreamGeneration,
-    ) -> Vec<ClosedTunnel> {
+    ) -> SweptTunnels {
         self.close_tunnels_where(server_id, |recorded| recorded == generation)
             .await
     }
@@ -1012,7 +1739,7 @@ impl AgentHub {
         &self,
         server_id: Uuid,
         closes: impl Fn(StreamGeneration) -> bool,
-    ) -> Vec<ClosedTunnel> {
+    ) -> SweptTunnels {
         let mut closed = Vec::new();
         self.tunnel_senders
             .write()
@@ -1032,7 +1759,80 @@ impl AgentHub {
                     true
                 }
             });
-        closed
+        // The NATS sessions of the same streams go with them (VEZHA-174): the agent stopped
+        // those sessions when its stream ended (or was replaced), so frames that still name
+        // them are not its own any more. Not part of `closed`: no browser socket of this node
+        // waits on them, and nothing is sent to the agent for them. Their ids are returned so
+        // that the caller tells each browser node, over NATS, that the stream is gone
+        // (VEZHA-240), after every lock is released.
+        let mut nats_sessions = Vec::new();
+        self.nats_sessions
+            .write()
+            .await
+            .retain(|session_id, session| {
+                if session.server_id == server_id && closes(session.generation) {
+                    nats_sessions.push(session_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        SweptTunnels {
+            closed,
+            nats_sessions,
+        }
+    }
+
+    /// Tells the browser node of each NATS-relayed session in `sessions` (swept at the end or the
+    /// replacement of `server_id`'s stream) that the agent's stream is gone (VEZHA-240): one empty
+    /// message on `vezha.tunnel-out.<session>.closed.<server id>` per session, so that its relay
+    /// ends at once instead of after the silence watchdog gave up (about 209 s). Best effort and
+    /// bounded: called with NO hub lock held and AFTER the sweep forgot the sessions, it hands the
+    /// batch to a detached task and returns at once, so neither the stream's cleanup nor a
+    /// registration that replaces a stream (and so the agent's Welcome) ever waits for NATS. The
+    /// task publishes at most [`NATS_SESSIONS_PER_SERVER_MAX`] messages (the cap of the record)
+    /// within [`TUNNEL_CLOSED_PUBLISH_BOUND`]; a publish that fails stops the batch (the
+    /// connection is down: the browser node resubscribes and gives up as before); a batch given up
+    /// is logged. Without a NATS client nothing is published (a single-node deployment has no
+    /// relayed sessions). Must run inside the tokio runtime.
+    fn publish_closed(
+        &self,
+        nats: &Option<async_nats::Client>,
+        server_id: Uuid,
+        sessions: Vec<String>,
+    ) {
+        self.publish_end_message(nats, server_id, sessions, TUNNEL_OUT_CLOSED_KIND);
+    }
+
+    /// [`AgentHub::publish_closed`] with the message kind named: `closed` (the stream ended) or
+    /// `ended` (the agent reported the session over, VEZHA-147; the same record, count, bound and
+    /// batch accounting).
+    fn publish_end_message(
+        &self,
+        nats: &Option<async_nats::Client>,
+        server_id: Uuid,
+        sessions: Vec<String>,
+        kind: &'static str,
+    ) {
+        let Some(nats) = nats else { return };
+        if sessions.is_empty() {
+            return;
+        }
+        let nats = nats.clone();
+        let published = self.tunnel_relay.closed_published.clone();
+        let in_flight = ClosedBatchInFlight::start(&self.tunnel_relay.closed_batches_in_flight);
+        tokio::spawn(async move {
+            let _in_flight = in_flight;
+            publish_closed_batch(&nats, &published, server_id, sessions, kind).await;
+        });
+    }
+
+    /// TEST ONLY (VEZHA-240): how many batches of `closed` messages are still being published.
+    #[cfg(test)]
+    pub(crate) fn closed_batches_in_flight(&self) -> u64 {
+        self.tunnel_relay
+            .closed_batches_in_flight
+            .load(Ordering::Acquire)
     }
 
     /// TEST ONLY (VEZHA-175): how many servers the flap breaker holds eviction times for.
@@ -1077,11 +1877,79 @@ impl AgentHub {
         Self::with_flap_limit(max)
     }
 
+    /// The live browser sessions of every server on this node by kind (VEZHA-149), what the
+    /// dashboard shows: the tunnels of the registry (a session is counted while its entry is
+    /// there, so one close takes ONE session off, and a stream that ends or is replaced takes
+    /// the entries it closes off) plus the sessions relayed over NATS whose browser socket is on
+    /// this node ([`AgentHub::track_remote_session`]). A session is in one of the two, so none is
+    /// counted twice.
+    pub(crate) async fn live_session_counts(&self) -> LiveSessionCounts {
+        self.count_live_sessions(None).await
+    }
+
+    /// [`AgentHub::live_session_counts`] of one server (the platform-admin server list reads it,
+    /// VEZHA-93; it was compiled for tests only before).
+    pub(crate) async fn live_session_counts_of(&self, server_id: Uuid) -> LiveSessionCounts {
+        self.count_live_sessions(Some(server_id)).await
+    }
+
+    async fn count_live_sessions(&self, only: Option<Uuid>) -> LiveSessionCounts {
+        let mut counts = LiveSessionCounts::default();
+        for tunnel in self.tunnel_senders.read().await.values() {
+            if only.is_none_or(|server_id| tunnel.server_id == server_id) {
+                counts.add(tunnel.kind);
+            }
+        }
+        for session in self
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            if only.is_none_or(|server_id| session.server_id == server_id) {
+                counts.add(session.kind);
+            }
+        }
+        counts
+    }
+
+    /// Records a session relayed over NATS (the browser socket is on this node, the agent's
+    /// stream on another) for the dashboard counters, until the returned guard is dropped
+    /// (VEZHA-149).
+    pub(crate) fn track_remote_session(
+        &self,
+        server_id: Uuid,
+        kind: TunnelKind,
+    ) -> RemoteSessionGuard {
+        let id = self.next_remote_session.fetch_add(1, Ordering::Relaxed);
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, RemoteSession { server_id, kind });
+        RemoteSessionGuard {
+            sessions: self.remote_sessions.clone(),
+            id,
+        }
+    }
+
     /// TEST ONLY (VEZHA-199): how many tunnels the hub holds (a leak shows as a count that
     /// does not return to zero).
     #[cfg(test)]
     pub(crate) async fn tunnel_count(&self) -> usize {
         self.tunnel_senders.read().await.len()
+    }
+
+    /// TEST ONLY (VEZHA-247): the session id and the recorded generation of every tunnel the hub
+    /// holds (the same registry [`AgentHub::tunnel_count`] counts), so that a test can name the
+    /// tunnel that is late or left behind instead of only counting.
+    #[cfg(test)]
+    pub(crate) async fn tunnel_sessions(&self) -> Vec<(String, StreamGeneration)> {
+        self.tunnel_senders
+            .read()
+            .await
+            .iter()
+            .map(|(session, entry)| (session.clone(), entry.generation))
+            .collect()
     }
 
     /// TEST ONLY (VEZHA-199): the generation `server_id` is registered with right now.
@@ -1186,6 +2054,37 @@ impl AgentHub {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// TEST ONLY (VEZHA-247): arms a one-shot gate at `step`: the next tunnel step that gets there
+    /// parks until the returned gate is released (that step consumes the arming).
+    #[cfg(test)]
+    pub(crate) fn gate_tunnel_step(&self, step: TunnelStep) -> Arc<TunnelGate> {
+        let gate = Arc::new(TunnelGate::default());
+        self.tunnel_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((step, gate.clone()));
+        gate
+    }
+
+    /// TEST ONLY (VEZHA-247): the park of [`AgentHub::gate_tunnel_step`] (no lock is held across it).
+    #[cfg(test)]
+    async fn pass_tunnel_gate(&self, step: TunnelStep) {
+        let gate = {
+            let mut gates = self
+                .tunnel_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates
+                .iter()
+                .position(|(armed, _)| *armed == step)
+                .map(|at| gates.remove(at).1)
+        };
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
     pub async fn latest_telemetry(&self, sid: Uuid) -> Option<grpc::TelemetrySample> {
         self.latest_telemetry.read().await.get(&sid).cloned()
     }
@@ -1200,17 +2099,31 @@ impl AgentHub {
         let (tx, rx) = oneshot::channel();
         // Scope-key: bind the waiter to the server_id we're sending the
         // command to. `deliver_command_result` rejects results whose
-        // inbound agent doesn't match.
-        self.command_waiters
-            .write()
-            .await
-            .insert(command_id.clone(), (server_id, tx));
+        // inbound agent doesn't match. It is also bound to the generation of the stream the
+        // command goes to (VEZHA-248), read under the same `connections` lock as the sender,
+        // so the end of that stream drops it (`fail_command_waiters`).
+        let (generation, agent_tx) = {
+            let conns = self.connections.read().await;
+            let registration = conns
+                .get(&server_id)
+                .ok_or_else(|| "Agent not connected".to_string())?;
+            self.command_waiters
+                .write()
+                .await
+                .insert(command_id.clone(), (server_id, registration.generation, tx));
+            (registration.generation, registration.tx.clone())
+        };
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: command_id.clone(),
             command_type: cmd_type,
             params,
         });
-        if let Err(e) = self.send_payload(server_id, payload).await {
+        // (a full channel makes this wait for at most the bound of `send_bounded`: a stuck agent
+        // fails the caller and loses its registration, which also fails this command's waiter)
+        if let Err(e) = self
+            .send_to_agent(server_id, generation, &agent_tx, payload)
+            .await
+        {
             self.command_waiters.write().await.remove(&command_id);
             return Err(e);
         }
@@ -1259,6 +2172,8 @@ impl AgentHub {
             .filter(|registration| registration.generation == generation)
             .map(|registration| registration.tx.clone())
             .ok_or_else(|| "The agent stream that owns the tunnel has ended".to_string())?;
+        #[cfg(test)]
+        self.pass_tunnel_gate(TunnelStep::BeforeStartSend).await;
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: Uuid::new_v4().to_string(),
             command_type: cmd_type,
@@ -1283,6 +2198,7 @@ impl AgentHub {
         data: Vec<u8>,
         action: i32,
     ) -> Result<(), String> {
+        check_tunnel_frame_size(data.len())?;
         let td = grpc::TerminalData {
             session_id: session_id.to_string(),
             data,
@@ -1299,6 +2215,7 @@ impl AgentHub {
         data: Vec<u8>,
         action: i32,
     ) -> Result<(), String> {
+        check_tunnel_frame_size(data.len())?;
         let vd = grpc::VncData {
             session_id: session_id.to_string(),
             data,
@@ -1360,6 +2277,9 @@ impl AgentHub {
         {
             // order: tunnel_senders, then connections
             let mut tunnels = self.tunnel_senders.write().await;
+            #[cfg(test)]
+            self.pass_tunnel_gate(TunnelStep::BeforeGenerationRead)
+                .await;
             let generation = self
                 .connections
                 .read()
@@ -1371,7 +2291,10 @@ impl AgentHub {
             // nothing can run between the two). It gives the stress test of VEZHA-199 a window
             // to hit if the read and the insert were ever split across two lock holds.
             #[cfg(test)]
-            tokio::task::yield_now().await;
+            {
+                tokio::task::yield_now().await;
+                self.pass_tunnel_gate(TunnelStep::AfterGenerationRead).await;
+            }
             recorded = generation;
             match generation {
                 Some(generation) => {
@@ -1384,6 +2307,7 @@ impl AgentHub {
                             stream_ended: stream_ended.clone(),
                             stall: stall.clone(),
                             stop_cmd,
+                            kind: TunnelKind::from_stop_cmd(stop_cmd),
                         },
                     );
                 }
@@ -1406,6 +2330,375 @@ impl AgentHub {
         }
     }
 
+    /// Records the tunnel session a `vezha.tunnel.<server>.to-agent.<session>.start-*` message
+    /// opened for `server_id` (VEZHA-174), so that the agent-to-NATS direction can tell the
+    /// agent's own session from one it only names ([`AgentHub::route_agent_tunnel_frame`]).
+    /// The generation is read and the entry inserted under one hold of the `nats_sessions`
+    /// write lock (then `connections` read), as [`AgentHub::register_tunnel_with_stop`] does,
+    /// so a stream that ends meanwhile either has its sweep take this entry or is not the
+    /// generation recorded. A session id already recorded for another server is not taken over.
+    pub(crate) async fn record_nats_session(
+        &self,
+        server_id: Uuid,
+        session_id: &str,
+    ) -> NatsSessionRecord {
+        let usable = !session_id.is_empty()
+            && session_id.len() <= NATS_SESSION_ID_MAX
+            && session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !usable {
+            return NatsSessionRecord::Invalid;
+        }
+        let mut sessions = self.nats_sessions.write().await;
+        match sessions.get(session_id) {
+            Some(session) if session.server_id != server_id => {
+                return NatsSessionRecord::Conflict;
+            }
+            // a repeated start of a recorded pair is never refused by the cap (it is not a new
+            // session); anything else is counted per server. A start is rare (a person opened a
+            // session), so the scan under the lock costs nothing on the frame path.
+            Some(_) => {}
+            None => {
+                let open = sessions
+                    .values()
+                    .filter(|session| session.server_id == server_id)
+                    .count();
+                if open >= NATS_SESSIONS_PER_SERVER_MAX {
+                    return NatsSessionRecord::LimitReached;
+                }
+            }
+        }
+        let generation = self
+            .connections
+            .read()
+            .await
+            .get(&server_id)
+            .map(|registration| registration.generation);
+        let Some(generation) = generation else {
+            return NatsSessionRecord::Offline;
+        };
+        sessions.insert(
+            session_id.to_string(),
+            NatsSession {
+                server_id,
+                generation,
+            },
+        );
+        NatsSessionRecord::Recorded
+    }
+
+    /// Forgets the NATS tunnel session `session_id` of `server_id` (its stop message). Another
+    /// server's entry of that id is left alone.
+    pub(crate) async fn forget_nats_session(&self, server_id: Uuid, session_id: &str) {
+        let mut sessions = self.nats_sessions.write().await;
+        if sessions
+            .get(session_id)
+            .is_some_and(|session| session.server_id == server_id)
+        {
+            sessions.remove(session_id);
+        }
+    }
+
+    /// TEST ONLY (VEZHA-174): how many NATS tunnel sessions the hub records (a leak shows as a
+    /// count that does not return to zero).
+    #[cfg(test)]
+    pub(crate) async fn nats_session_count(&self) -> usize {
+        self.nats_sessions.read().await.len()
+    }
+
+    /// Decides what happens to a tunnel frame the agent behind `from_server_id` sent for
+    /// `session_id` when NATS is on (VEZHA-174): published on `vezha.tunnel-out.*` only if the
+    /// session is one a browser on another node opened for THIS agent. The hub path
+    /// ([`AgentHub::deliver_tunnel_data`]) checks the owner of its own sessions; this is the same
+    /// check for the sessions of the NATS path, which the hub never saw. A refused frame is
+    /// counted and logged WITHOUT its payload (the session id is bounded and quoted: the agent
+    /// names it). The frame must also come from the STREAM the session was started on
+    /// (`from_generation`, VEZHA-249): a refused duplicate stream of the same server id, or a
+    /// replaced one that is still open, is dropped and counted, never published.
+    pub(crate) async fn route_agent_tunnel_frame(
+        &self,
+        session_id: &str,
+        from_server_id: Uuid,
+        from_generation: StreamGeneration,
+        kind: &str,
+        payload_len: usize,
+    ) -> TunnelFrameRoute {
+        let recorded = self
+            .nats_sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|session| (session.server_id, session.generation));
+        match recorded {
+            Some((owner, generation))
+                if owner == from_server_id && generation == from_generation =>
+            {
+                return TunnelFrameRoute::Publish;
+            }
+            Some((owner, generation)) if owner == from_server_id => {
+                if let Some(suppressed) = self.agent_frames.note_stale_generation_tunnel_frame() {
+                    warn!(
+                        %from_server_id, from_generation, session_generation = generation,
+                        kind, payload_len, suppressed,
+                        session_id = ?log_session_id(session_id),
+                        "tunnel frame from a stream that does not own the session; not published on NATS",
+                    );
+                }
+                return TunnelFrameRoute::Refused;
+            }
+            Some((owner, _)) => {
+                let total = self
+                    .tunnel_relay
+                    .refused_foreign
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if let Some(suppressed) = self
+                    .tunnel_relay
+                    .log_foreign
+                    .permit(std::time::Instant::now())
+                {
+                    warn!(
+                        %from_server_id, owner = %owner, kind, payload_len, total, suppressed,
+                        session_id = ?log_session_id(session_id),
+                        "tunnel frame names a session of another server; not published on NATS",
+                    );
+                }
+                return TunnelFrameRoute::Refused;
+            }
+            None => {}
+        }
+        if self.tunnel_senders.read().await.contains_key(session_id) {
+            return TunnelFrameRoute::HubOnly;
+        }
+        let total = self
+            .tunnel_relay
+            .refused_unknown
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        debug!(
+            %from_server_id, kind, payload_len, total,
+            session_id = ?log_session_id(session_id),
+            "tunnel frame names no session opened for this agent; not published on NATS",
+        );
+        TunnelFrameRoute::Refused
+    }
+
+    /// The consumer side (VEZHA-174): should the browser node of the NATS tunnel session
+    /// `session_id`, opened for `expected_server`, relay this `vezha.tunnel-out.*` message to its
+    /// socket? The node knows which server it opened the session for (the id it put in the start
+    /// message); the ingress node names the agent the frame came from in the subject,
+    /// `vezha.tunnel-out.<session>.<kind>.<server id>`, so a message whose owner is another
+    /// server, or whose subject has another shape, is dropped (counted, logged without its
+    /// payload).
+    ///
+    /// A subject WITHOUT an owner, `vezha.tunnel-out.<session>.<kind>` (an ingress node of the
+    /// previous version, or a test publisher), is relayed and counted as legacy unless
+    /// [`AgentHub::set_tunnel_out_requires_owner`] (`VEZHA_TUNNEL_OUT_REQUIRE_OWNER`) is on.
+    /// Who may publish on NATS at all is VEZHA-210's question: the owner in the subject is as
+    /// forgeable as any other part of an unauthenticated message.
+    pub(crate) fn admit_tunnel_out(
+        &self,
+        subject: &str,
+        session_id: &str,
+        expected_server: Uuid,
+        payload_len: usize,
+    ) -> bool {
+        let (kind, owner) = split_tunnel_out_subject(subject, session_id);
+        let counters = &self.tunnel_relay;
+        let malformed = kind.is_empty() || owner.is_some_and(|o| o.is_empty() || o.contains('.'));
+        if malformed {
+            let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                warn!(
+                    %expected_server, payload_len, total, suppressed,
+                    "tunnel-out message with a malformed subject; not relayed to the browser",
+                );
+            }
+            return false;
+        }
+        let Some(owner) = owner else {
+            if self.tunnel_out_requires_owner.load(Ordering::Relaxed) {
+                let total = counters
+                    .out_unattributed_refused
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, payload_len, total, suppressed,
+                        "tunnel-out message names no owner and owners are required; not relayed to the browser",
+                    );
+                }
+                return false;
+            }
+            counters.out_legacy_accepted.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        match Uuid::parse_str(owner) {
+            Ok(owner_id) if owner_id == expected_server => true,
+            Ok(owner_id) => {
+                let total = counters.out_wrong_owner.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, claimed_owner = %owner_id, payload_len, total, suppressed,
+                        "tunnel-out message names another server than the session's; not relayed to the browser",
+                    );
+                }
+                false
+            }
+            Err(_) => {
+                let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                    warn!(
+                        %expected_server, payload_len, total, suppressed,
+                        "tunnel-out message names an owner that is not a server id; not relayed to the browser",
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// What the browser node does with one `vezha.tunnel-out.<session>.>` message (VEZHA-174,
+    /// VEZHA-240): [`AgentHub::admit_tunnel_out`] decides whether the sender is the session's
+    /// agent, and only an ADMITTED message of kind `closed` ([`TUNNEL_OUT_CLOSED_KIND`]) means that
+    /// its stream ended. A `closed` message that names NO owner is ignored whatever the switch
+    /// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` says: a payload frame without an owner is only a frame
+    /// of an older ingress node (and an older node never publishes `closed`), but closing is
+    /// destructive, so nothing that cannot say who it is may close a session. A `closed` of another
+    /// owner is refused (and counted) by the owner gate like any frame. The body is not read: a
+    /// `closed` message is never a payload.
+    pub(crate) fn classify_tunnel_out(
+        &self,
+        subject: &str,
+        session_id: &str,
+        expected_server: Uuid,
+        payload_len: usize,
+    ) -> TunnelOutVerdict {
+        let (kind, owner) = split_tunnel_out_subject(subject, session_id);
+        // (VEZHA-147: an `ended` message closes as well, so it needs its owner just the same)
+        if (kind == TUNNEL_OUT_CLOSED_KIND || kind == TUNNEL_OUT_ENDED_KIND) && owner.is_none() {
+            let counters = &self.tunnel_relay;
+            let total = counters
+                .out_closed_unattributed_ignored
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                warn!(
+                    %expected_server, payload_len, total, suppressed,
+                    "tunnel-out closed message names no owner; ignored (closing needs the owner)",
+                );
+            }
+            return TunnelOutVerdict::Refused;
+        }
+        if !self.admit_tunnel_out(subject, session_id, expected_server, payload_len) {
+            TunnelOutVerdict::Refused
+        } else if kind == TUNNEL_OUT_CLOSED_KIND {
+            TunnelOutVerdict::Closed
+        } else if kind == TUNNEL_OUT_ENDED_KIND {
+            TunnelOutVerdict::Ended
+        } else {
+            TunnelOutVerdict::Payload
+        }
+    }
+
+    /// TEST ONLY: requires (or stops requiring) an owner in `vezha.tunnel-out.*` subjects
+    /// ([`AgentHub::admit_tunnel_out`]; production reads `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` once).
+    #[cfg(test)]
+    pub(crate) fn set_tunnel_out_requires_owner(&self, required: bool) {
+        self.tunnel_out_requires_owner
+            .store(required, Ordering::Relaxed);
+    }
+
+    /// TEST ONLY: what the NATS tunnel ownership checks did so far (VEZHA-174).
+    #[cfg(test)]
+    pub(crate) fn tunnel_relay_stats(&self) -> TunnelRelayStats {
+        let c = &self.tunnel_relay;
+        TunnelRelayStats {
+            published: c.published.load(Ordering::Relaxed),
+            refused_foreign: c.refused_foreign.load(Ordering::Relaxed),
+            refused_unknown: c.refused_unknown.load(Ordering::Relaxed),
+            start_refused: c.start_refused.load(Ordering::Relaxed),
+            out_wrong_owner: c.out_wrong_owner.load(Ordering::Relaxed),
+            out_malformed: c.out_malformed.load(Ordering::Relaxed),
+            out_unattributed_refused: c.out_unattributed_refused.load(Ordering::Relaxed),
+            out_legacy_accepted: c.out_legacy_accepted.load(Ordering::Relaxed),
+            closed_published: c.closed_published.load(Ordering::Relaxed),
+            out_closed_unattributed_ignored: c
+                .out_closed_unattributed_ignored
+                .load(Ordering::Relaxed),
+            stalled_closed: c.stalled_closed.load(Ordering::Relaxed),
+            nats_publish_dropped: c.nats_publish_dropped.load(Ordering::Relaxed),
+            redis_publish_dropped: c.redis_publish_dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Records the ingest mode gate of the stream `generation` of `sid` (VEZHA-160), replacing
+    /// the one of an older stream of the same server. A gate is never replaced by the one of an
+    /// OLDER generation (VEZHA-160 QA): `register_relaying` awaits after it hands the generation
+    /// out, so the task of an older stream can come here after the newer stream has bound its
+    /// own, and the newer stream would be left with no gate (it reads as Active, whatever the
+    /// policy it is told).
+    fn bind_ingest_gate(&self, sid: Uuid, generation: StreamGeneration, gate: Arc<IngestGate>) {
+        let mut gates = self
+            .ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gates.get(&sid).is_some_and(|(g, _)| *g > generation) {
+            return;
+        }
+        gates.insert(sid, (generation, gate));
+    }
+
+    /// Forgets the gate of the stream `generation` of `sid` when it is still the recorded one (a
+    /// newer stream's gate stays).
+    fn unbind_ingest_gate(&self, sid: Uuid, generation: StreamGeneration) {
+        let mut gates = self
+            .ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gates.get(&sid).is_some_and(|(g, _)| *g == generation) {
+            gates.remove(&sid);
+        }
+    }
+
+    /// Why the telemetry of the stream `generation` of `sid` must be dropped, `None` while the
+    /// mode the hub recorded for it is Active (or none is recorded).
+    fn ingest_drop_reason(
+        &self,
+        sid: Uuid,
+        generation: StreamGeneration,
+    ) -> Option<crate::metrics::IngestDropReason> {
+        self.ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&sid)
+            .filter(|(g, _)| *g == generation)
+            .and_then(|(_, gate)| gate.dropping())
+    }
+
+    /// The counter of the telemetry dropped for a stream that is not Active (VEZHA-160); a clone
+    /// shares the counts (the `/metrics` registry is built with one).
+    pub(crate) fn ingest_mode_drops(&self) -> crate::metrics::IngestModeDrops {
+        self.ingest_mode_drops.clone()
+    }
+
+    /// TEST ONLY: how many streams have a recorded ingest gate (VEZHA-160 QA: none is left once the
+    /// streams are gone).
+    #[cfg(test)]
+    pub(crate) fn ingest_gates_len(&self) -> usize {
+        self.ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// TEST ONLY: what the telemetry ingress validation dropped so far (VEZHA-172).
+    #[cfg(test)]
+    pub(crate) fn telemetry_ingest_stats(&self) -> TelemetryIngestStats {
+        self.telemetry_ingest.stats()
+    }
+
     async fn send_payload(
         &self,
         server_id: Uuid,
@@ -1415,12 +2708,24 @@ impl AgentHub {
             .sender_of(server_id)
             .await
             .ok_or_else(|| "Agent not connected".to_string())?;
+        self.send_to_agent(server_id, generation, &tx, payload)
+            .await
+    }
+
+    /// Sends `payload` on the channel of the agent stream `generation` of `server_id`. The
+    /// `connections` lock is not held here: a full channel makes this wait, for at most the bound
+    /// of `send_bounded`.
+    async fn send_to_agent(
+        &self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+        tx: &AgentTx,
+        payload: grpc::server_to_agent::Payload,
+    ) -> Result<(), String> {
         let msg = grpc::ServerToAgent {
             payload: Some(payload),
         };
-        // the `connections` lock is not held here: a full channel makes this wait, for at most
-        // the bound of `send_bounded`
-        self.send_bounded(server_id, generation, &tx, Ok(msg)).await
+        self.send_bounded(server_id, generation, tx, Ok(msg)).await
     }
 
     /// The ONE way a message goes into an agent's outbound channel from a caller that is not the
@@ -1557,7 +2862,11 @@ impl AgentHub {
              agent answers the transport's pings and has stopped reading its stream)",
         );
         cancel.cancel();
-        self.end_registration(server_id, generation).await;
+        // the node's NATS client (when it has one) so that the browser node of a NATS-relayed
+        // session of this stream is told it closed (VEZHA-240), as by the stream's own cleanup;
+        // read with no other hub lock held
+        let nats = self.nats_for_config.read().await.clone();
+        self.end_registration(server_id, generation, &nats).await;
     }
 
     /// The outbound sender of the stream `server_id` is registered with, and its generation,
@@ -1574,6 +2883,20 @@ impl AgentHub {
             .map(|registration| (registration.generation, registration.tx.clone()))
     }
 
+    /// Drops the senders of the command waiters that were registered for stream `generation` of
+    /// `server_id` (VEZHA-248): each caller gets [`COMMAND_WAITER_DROPPED`] from
+    /// [`AgentHub::await_result`] at once. Called when that stream ended, was evicted or was
+    /// replaced, after `connections` is released. Only that generation: the waiters of a newer
+    /// stream of the same server, and of other servers, stay. A result that arrives later finds
+    /// no entry and is counted as one nobody waits for. Returns how many were dropped.
+    async fn fail_command_waiters(&self, server_id: Uuid, generation: StreamGeneration) -> usize {
+        let mut waiters = self.command_waiters.write().await;
+        let before = waiters.len();
+        waiters
+            .retain(|_, (server, recorded, _)| !(*server == server_id && *recorded == generation));
+        before - waiters.len()
+    }
+
     async fn await_result(
         &self,
         command_id: &str,
@@ -1583,7 +2906,7 @@ impl AgentHub {
         self.command_waiters.write().await.remove(command_id);
         match res {
             Ok(Ok(r)) => Ok(r),
-            Ok(Err(_)) => Err("Command waiter dropped".to_string()),
+            Ok(Err(_)) => Err(COMMAND_WAITER_DROPPED.to_string()),
             Err(_) => Err("Command timed out".to_string()),
         }
     }
@@ -1604,19 +2927,23 @@ impl AgentHub {
     ) {
         let mut waiters = self.command_waiters.write().await;
         match waiters.get(command_id) {
-            Some((expected, _)) if *expected == from_server_id => {
-                if let Some((_, tx)) = waiters.remove(command_id) {
+            Some((expected, _, _)) if *expected == from_server_id => {
+                if let Some((_, _, tx)) = waiters.remove(command_id) {
                     let _ = tx.send(result);
                 }
             }
-            Some((expected, _)) => {
-                warn!(
-                    %command_id, %from_server_id, expected = %expected,
-                    "command_result from wrong server_id; dropping",
-                );
+            Some((expected, _, _)) => {
+                // counted, and one line a second (QA of VEZHA-173)
+                if let Some(suppressed) = self.agent_frames.note_wrong_server_command_result() {
+                    warn!(
+                        %command_id, %from_server_id, expected = %expected, suppressed,
+                        "command_result from wrong server_id; dropping",
+                    );
+                }
             }
             None => {
-                // Either timed out / cancelled, or never registered — silent drop.
+                // Either timed out / cancelled, or never registered: dropped, COUNTED (VEZHA-173)
+                self.agent_frames.note_unmatched_command_result();
             }
         }
     }
@@ -1643,11 +2970,18 @@ impl AgentHub {
     /// did has not had one frame read for the whole bound. That is the very test the frame that
     /// waited failed. Without it every stalled tunnel of an agent would cost its stream one
     /// bound in turn (4 stalled browsers: 16 s before the agent's other traffic moved).
-    pub(crate) async fn deliver_tunnel_data(
+    ///
+    /// THE STREAM MUST OWN THE SESSION (VEZHA-249): `from_generation` is the generation of the
+    /// stream the frame came in on and must equal the one the tunnel was registered for. A
+    /// refused duplicate stream of the same server id (the flap breaker left it open) passes the
+    /// server check and would otherwise feed a session it was never given; its frame is dropped
+    /// and counted ([`AgentFrameCounters::note_stale_generation_tunnel_frame`]).
+    pub(crate) async fn deliver_tunnel_data_from(
         &self,
         session_id: &str,
         data: Vec<u8>,
         from_server_id: Uuid,
+        from_generation: StreamGeneration,
     ) {
         // The sender is cloned and the read lock released BEFORE the send waits for room
         // (VEZHA-199 QA): the end of a stream sweeps `tunnel_senders` under the WRITE lock
@@ -1660,17 +2994,38 @@ impl AgentHub {
         let target = {
             let tunnels = self.tunnel_senders.read().await;
             match tunnels.get(session_id) {
-                Some(tunnel) if tunnel.server_id == from_server_id => {
+                Some(tunnel)
+                    if tunnel.server_id == from_server_id
+                        && tunnel.generation == from_generation =>
+                {
                     Some(TunnelHandle::of(session_id, tunnel))
                 }
-                Some(tunnel) => {
-                    warn!(
-                        %session_id, %from_server_id, expected = %tunnel.server_id,
-                        "tunnel_data from wrong server_id; dropping",
-                    );
+                Some(tunnel) if tunnel.server_id == from_server_id => {
+                    if let Some(suppressed) = self.agent_frames.note_stale_generation_tunnel_frame()
+                    {
+                        warn!(
+                            %session_id, %from_server_id, from_generation,
+                            session_generation = tunnel.generation, suppressed,
+                            "tunnel_data from a stream that does not own the session; dropping",
+                        );
+                    }
                     None
                 }
-                None => None,
+                Some(tunnel) => {
+                    // counted, and one line a second (QA of VEZHA-173)
+                    if let Some(suppressed) = self.agent_frames.note_wrong_server_tunnel_frame() {
+                        warn!(
+                            %session_id, %from_server_id, expected = %tunnel.server_id, suppressed,
+                            "tunnel_data from wrong server_id; dropping",
+                        );
+                    }
+                    None
+                }
+                None => {
+                    // no session of that id: dropped, COUNTED (VEZHA-173)
+                    self.agent_frames.note_unrouted_tunnel_frame();
+                    None
+                }
             }
         };
         let Some(target) = target else { return };
@@ -1701,6 +3056,84 @@ impl AgentHub {
                 }
             }
         }
+    }
+
+    /// TEST ONLY: [`AgentHub::deliver_tunnel_data_from`] as the stream that CURRENTLY owns
+    /// `from_server_id` (the generation the tests' tunnels are registered with). The streams'
+    /// read loops never use it: they pass their own generation.
+    #[cfg(test)]
+    pub(crate) async fn deliver_tunnel_data(
+        &self,
+        session_id: &str,
+        data: Vec<u8>,
+        from_server_id: Uuid,
+    ) {
+        let generation = self
+            .connections
+            .read()
+            .await
+            .get(&from_server_id)
+            .map_or(0, |registration| registration.generation);
+        self.deliver_tunnel_data_from(session_id, data, from_server_id, generation)
+            .await;
+    }
+
+    /// The agent reported the session `session_id` over (VEZHA-147: an exited terminal or docker
+    /// exec, a stopped VNC capture): the browser's socket must close, so the session ends here
+    /// the way a sweep ends the session of an ended stream, for this one entry. A local tunnel's
+    /// entry is removed (its sender goes, so the relay reads the bytes still queued, then a closed
+    /// channel; the flag is set first, so it sends no stop to an agent that ended the session
+    /// itself), a NATS-relayed session of this agent leaves the record and its browser node is told
+    /// with an `ended` message ([`TUNNEL_OUT_ENDED_KIND`], published like the `closed` message of
+    /// VEZHA-240, but telling the browser not to reconnect), a local one sets its `session_over`
+    /// flag the same way for its own relay. Only the
+    /// agent the session was opened for may end it. Returns whether a session of this agent was
+    /// found. Called AFTER the frame's final payload was relayed (the agent's frames are handled
+    /// one at a time, so the order holds), with no lock held.
+    pub(crate) async fn end_session_of_agent(
+        &self,
+        session_id: &str,
+        from_server_id: Uuid,
+        from_generation: StreamGeneration,
+        nats: &Option<async_nats::Client>,
+    ) -> bool {
+        let mut found = false;
+        {
+            let mut tunnels = self.tunnel_senders.write().await;
+            if tunnels.get(session_id).is_some_and(|tunnel| {
+                tunnel.server_id == from_server_id && tunnel.generation == from_generation
+            }) && let Some(tunnel) = tunnels.remove(session_id)
+            {
+                // before the sender goes, as in `close_tunnels_where`; the second flag says it
+                // was the agent's session that ended, not its stream (read-only for the
+                // generation, the sweep and the live counts: only the relay reads it)
+                tunnel.stall.session_over.store(true, Ordering::SeqCst);
+                tunnel.stream_ended.store(true, Ordering::SeqCst);
+                found = true;
+            }
+        }
+        let relayed = {
+            let mut sessions = self.nats_sessions.write().await;
+            if sessions.get(session_id).is_some_and(|session| {
+                session.server_id == from_server_id && session.generation == from_generation
+            }) {
+                sessions.remove(session_id).is_some()
+            } else {
+                false
+            }
+        };
+        if relayed {
+            // the `ended` message, not `closed`: the browser must not reconnect to a shell that
+            // exited (VEZHA-147), while it does after the end of the agent's stream
+            self.publish_end_message(
+                nats,
+                from_server_id,
+                vec![session_id.to_string()],
+                TUNNEL_OUT_ENDED_KIND,
+            );
+            found = true;
+        }
+        found
     }
 
     /// The other tunnels of the stream `target` runs on that hold at least one frame right now,
@@ -1738,6 +3171,48 @@ impl AgentHub {
         self.tunnel_send_timeout_ms.store(millis, Ordering::Relaxed);
     }
 
+    /// Runs one NATS publish of an agent's inbound loop with the bound and the pause of
+    /// [`PublishGate::run`] (VEZHA-171): `publish` resolves to whether the client took the message
+    /// (the client's send is cancel safe, a cancelled one queues nothing).
+    async fn publish_to_nats_bounded(
+        &self,
+        what: &'static str,
+        publish: impl Future<Output = bool>,
+    ) -> bool {
+        self.nats_publish_gate
+            .run(&self.tunnel_relay.nats_publish_dropped, what, publish)
+            .await
+    }
+
+    /// The `SET` of a telemetry sample into Redis, bounded the same way (VEZHA-171).
+    async fn publish_to_redis_bounded(&self, publish: impl Future<Output = bool>) -> bool {
+        self.redis_publish_gate
+            .run(
+                &self.tunnel_relay.redis_publish_dropped,
+                "telemetry to Redis",
+                publish,
+            )
+            .await
+    }
+
+    /// TEST ONLY (VEZHA-171): the bound of one NATS publish of an agent's inbound loop.
+    #[cfg(test)]
+    pub(crate) fn set_nats_publish_bound(&self, bound: StdDuration) {
+        let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+        self.nats_publish_gate
+            .bound_ms
+            .store(millis, Ordering::Relaxed);
+    }
+
+    /// TEST ONLY (VEZHA-171): the bound of one telemetry `SET` into Redis.
+    #[cfg(test)]
+    pub(crate) fn set_redis_publish_bound(&self, bound: StdDuration) {
+        let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+        self.redis_publish_gate
+            .bound_ms
+            .store(millis, Ordering::Relaxed);
+    }
+
     /// Closes the ONE tunnel whose consumer stopped reading (VEZHA-241): its entry is removed
     /// (only if it is still the entry the stalled send was made on: a session id registered
     /// again, or a tunnel already swept by the end of its stream, is left alone) and the flag of
@@ -1769,8 +3244,15 @@ impl AgentHub {
             stalled.stall.signal();
             tunnels.remove(&stalled.session_id);
         }
+        // counted once per tunnel actually removed (VEZHA-171); the running total is in the line
+        let total = self
+            .tunnel_relay
+            .stalled_closed
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         warn!(
             %server_id, session_id = %stalled.session_id, generation = stalled.generation,
+            total,
             timeout_ms = self.tunnel_send_timeout_ms.load(Ordering::Relaxed),
             "tunnel closed: its consumer did not read for the whole bound while its channel was full",
         );
@@ -1806,31 +3288,62 @@ impl AgentHub {
 /// does not outlive it: the server would otherwise show online, with a sender whose receiver is
 /// gone, until the agent registered again.
 ///
-/// Idempotent by generation like the cleanup itself ([`AgentHub::deregister_if_current`]): it runs
+/// Idempotent by generation like the cleanup itself ([`AgentHub::deregister_relaying`]): it runs
 /// at most once per guard, and a registration that a newer stream or a stuck-agent drop
 /// ([`AgentHub::evict_stuck_stream`]) already ended is not touched twice in any way that matters.
 pub(crate) struct StreamCleanup {
-    hub: Option<Arc<AgentHub>>,
+    /// `None` once the cleanup was taken (by [`StreamCleanup::run`] or by `Drop`).
+    parts: Option<CleanupParts>,
+}
+
+/// What the cleanup of one stream needs and owns: the stream's slot in the ingress guard goes
+/// back with it, LAST (after the registration is gone), on every way out.
+struct CleanupParts {
+    hub: Arc<AgentHub>,
+    nats: Option<async_nats::Client>,
     server_id: Uuid,
     generation: StreamGeneration,
+    permit: StreamPermit,
+}
+
+impl CleanupParts {
+    /// The cleanup of the stream: the registration (and sample, tunnels, waiters of THIS
+    /// generation), the ingest gate, then the slot.
+    async fn run(self) -> bool {
+        let removed = self
+            .hub
+            .deregister_relaying(self.server_id, self.generation, &self.nats)
+            .await;
+        self.hub.unbind_ingest_gate(self.server_id, self.generation);
+        // the slot of the stream goes back last, after its registration is gone
+        drop(self.permit);
+        removed
+    }
 }
 
 impl StreamCleanup {
-    pub(crate) fn new(hub: Arc<AgentHub>, server_id: Uuid, generation: StreamGeneration) -> Self {
+    pub(crate) fn new(
+        hub: Arc<AgentHub>,
+        nats: Option<async_nats::Client>,
+        server_id: Uuid,
+        generation: StreamGeneration,
+        permit: StreamPermit,
+    ) -> Self {
         Self {
-            hub: Some(hub),
-            server_id,
-            generation,
+            parts: Some(CleanupParts {
+                hub,
+                nats,
+                server_id,
+                generation,
+                permit,
+            }),
         }
     }
 
     /// The normal end of the stream: the cleanup, awaited; the guard is spent.
     pub(crate) async fn run(mut self) -> bool {
-        match self.hub.take() {
-            Some(hub) => {
-                hub.deregister_if_current(self.server_id, self.generation)
-                    .await
-            }
+        match self.parts.take() {
+            Some(parts) => parts.run().await,
             None => false,
         }
     }
@@ -1838,8 +3351,10 @@ impl StreamCleanup {
 
 impl Drop for StreamCleanup {
     fn drop(&mut self) {
-        let Some(hub) = self.hub.take() else { return };
-        let (server_id, generation) = (self.server_id, self.generation);
+        let Some(parts) = self.parts.take() else {
+            return;
+        };
+        let (server_id, generation) = (parts.server_id, parts.generation);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 warn!(
@@ -1848,7 +3363,7 @@ impl Drop for StreamCleanup {
                      dropped): the drop guard runs it",
                 );
                 runtime.spawn(async move {
-                    hub.deregister_if_current(server_id, generation).await;
+                    parts.run().await;
                 });
             }
             // no runtime left (the process is shutting down): nothing outlives it
@@ -1929,6 +3444,15 @@ impl TunnelGuard {
         self.stall.closed.load(Ordering::SeqCst)
     }
 
+    /// True when the hub closed this tunnel because the AGENT reported the session over
+    /// (VEZHA-147: an exited terminal or docker exec, a stopped VNC capture), not because its
+    /// stream ended. The relay then tells the browser [`SESSION_ENDED_CLOSE_REASON`] (no
+    /// reconnect) instead of the stream-end reason. Read after the relay loop has ended: the hub
+    /// sets it before it drops the sender that ends the loop.
+    pub fn agent_ended_session(&self) -> bool {
+        self.stall.session_over.load(Ordering::SeqCst)
+    }
+
     /// Resolves when the hub closes this tunnel because its consumer stopped reading
     /// (VEZHA-241), at once if it already has (the wake is kept). The relay races its
     /// `socket.send` against this: a send to a browser whose window is closed would otherwise
@@ -1993,7 +3517,6 @@ impl Drop for TunnelGuard {
 #[derive(Clone)]
 pub struct GrpcRuntimeState {
     business_db: crate::PgPool,
-    bootstrap_tokens: Arc<RwLock<HashMap<String, BootstrapSession>>>,
     pub agent_hub: Arc<AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     redis_conn: Option<redis::aio::ConnectionManager>,
@@ -2004,6 +3527,70 @@ pub struct GrpcRuntimeState {
     /// across concurrent enrollers without taking a global lock on
     /// the steady-state path.
     ca: Arc<tokio::sync::OnceCell<Arc<crate::ca::CaMaterial>>>,
+    /// The lock-out protection of the enrolment codes (VEZHA-230): the cooldown of a locked
+    /// code and the per-peer failure limit. The defaults until `with_enrolment_guard`.
+    enrolment_guard: Arc<EnrolmentGuard>,
+    /// The hello deadline and the per-peer stream limits of the agent ingress (VEZHA-170). The
+    /// defaults until `with_ingress_guard`.
+    ingress_guard: Arc<IngressGuard>,
+    /// How long the database part of an unauthenticated enrolment call may take in all
+    /// (`ENROLMENT_DB_CALL_TIMEOUT`, VEZHA-251).
+    db_call_limit: StdDuration,
+    /// The nonces of the hellos whose identity proof verified (VEZHA-159): per process, like the
+    /// hub; one hello is admitted once per window.
+    hello_replay: Arc<crate::nonce_cache::ReplayGuard>,
+}
+
+/// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
+/// QA): a connection that is up and was answered at startup but whose every statement stalls (a
+/// database or network that drops packets: the socket stays open, `is_closed()` stays false)
+/// used to hold such a call for as long as the caller waited (10-40 s and more were seen), the
+/// pool's connect bounds being of no help once a connection exists. Every statement of these
+/// calls is one keyed statement answered in milliseconds (the CA's first seeding is the
+/// longest); 15 s is far above that (the agent has no bound of its own on these calls). A server-side
+/// `SET statement_timeout` was NOT used: the connection is the one shared request connection of
+/// the whole backend (audit exports, reports and aggregates run on it, and a bound for those is
+/// not this ticket's to choose), and a server that has stopped answering never enforces it. When
+/// the bound runs out the call ends with the same fixed `Internal` text as any other database
+/// failure, and the connection it was waiting on is not handed out again (`PgPool::mark_stalled`),
+/// so the next call reconnects. The owner may change it here (one place).
+#[cfg(not(test))]
+const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+/// No shorter than the connect bound in a test process (CPU load of the database tier); the
+/// bound is tested with its own value (`GrpcRuntimeState::with_db_call_limit`) and the production
+/// value is pinned by a source check.
+#[cfg(test)]
+const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
+/// The body of [`GrpcRuntimeState::within_db_bound`], on any pool and with any bound: the 30 s
+/// policy refresh of a live agent stream uses it too (VEZHA-173 TL: a tick whose statements are
+/// swallowed ends at the bound, the stream goes on). Out of time the step's future is dropped,
+/// the connection it last used is condemned and the answer is the fixed `Internal` text.
+async fn within_db_bound_on<T>(
+    pool: &crate::PgPool,
+    limit: StdDuration,
+    step: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bounded = crate::TICK_CONNECTION.scope(asked.clone(), step);
+    match tokio::time::timeout(limit, bounded).await {
+        Ok(answer) => answer,
+        Err(_elapsed) => {
+            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            if asked != 0 && pool.mark_stalled(asked) {
+                error!(
+                    bound = ?limit,
+                    "grpc: the database did not answer a bounded statement (an enrolment call or a policy refresh) within its bound; the connection is replaced"
+                );
+            } else {
+                debug!(
+                    bound = ?limit,
+                    "grpc: bounded database step out of time (connection already condemned or none handed out)"
+                );
+            }
+            Err(fixed(Code::Internal, "[0x000C0001] database unavailable"))
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2020,15 +3607,62 @@ impl GrpcRuntimeState {
         redis_conn: Option<redis::aio::ConnectionManager>,
         nats_client: Option<async_nats::Client>,
     ) -> Self {
+        let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(redis_conn.clone()));
         Self {
             business_db,
-            bootstrap_tokens: Arc::new(RwLock::new(HashMap::new())),
             agent_hub,
             geoip_reader,
             redis_conn,
             nats_client,
             ca: Arc::new(tokio::sync::OnceCell::new()),
+            enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
+            ingress_guard: Arc::new(IngressGuard::new(IngressLimits::default(), 0)),
+            db_call_limit: ENROLMENT_DB_CALL_TIMEOUT,
+            hello_replay,
         }
+    }
+
+    /// TEST-ONLY: this runtime with a bound of its own for the database part of an
+    /// unauthenticated enrolment call (VEZHA-251).
+    #[cfg(test)]
+    pub(crate) fn with_db_call_limit(mut self, limit: StdDuration) -> Self {
+        self.db_call_limit = limit;
+        self
+    }
+
+    /// Runs the database part of an unauthenticated enrolment call (`step`) for at most
+    /// `ENROLMENT_DB_CALL_TIMEOUT` (VEZHA-251 QA). Out of time, the call ends with the fixed
+    /// `Internal` text of every database failure, the step's future is dropped (every statement
+    /// of these calls is one atomic statement, none leaves a transaction open on the shared
+    /// connection) and the connection the step last used is not handed out again
+    /// (`PgPool::mark_stalled`; nothing is condemned when the step never got one, and a
+    /// connection that has been replaced since is not blamed). One `ERROR` per stalled
+    /// connection, not one per call.
+    async fn within_db_bound<T>(
+        &self,
+        step: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        within_db_bound_on(&self.business_db, self.db_call_limit, step).await
+    }
+
+    /// This runtime with the given ingress protection (`MODE=ingress` builds it from the
+    /// environment; the tests from literals).
+    pub(crate) fn with_ingress_guard(mut self, guard: Arc<IngressGuard>) -> Self {
+        self.ingress_guard = guard;
+        self
+    }
+
+    /// The memory of the hello nonces (VEZHA-159).
+    #[cfg(test)]
+    pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {
+        &self.hello_replay
+    }
+
+    /// This runtime with the given enrolment lock-out protection (`MODE=enrollment` builds it
+    /// from the environment; the tests from literals).
+    pub(crate) fn with_enrolment_guard(mut self, guard: Arc<EnrolmentGuard>) -> Self {
+        self.enrolment_guard = guard;
+        self
     }
 
     /// Get (or initialise on first call) the cached internal CA.
@@ -2042,7 +3676,7 @@ impl GrpcRuntimeState {
                     .map(Arc::new)
                     .map_err(|e| {
                         error!(?e, "ensure_ca_credentials failed");
-                        Status::internal("[0x000C0010] CA initialisation failed")
+                        fixed(Code::Internal, "[0x000C0010] CA initialisation failed")
                     })
             })
             .await
@@ -2055,46 +3689,272 @@ impl GrpcRuntimeState {
     /// gets a FIXED text: the pool's error is logged here and never put in the status (VEZHA-182;
     /// the `Debug` of the error used to be the answer). Same pattern as `db_status`.
     async fn db(&self) -> Result<crate::PgConn, Status> {
-        self.business_db.get().await.map_err(|err| {
-            error!(?err, "grpc: business database unavailable");
-            Status::internal("[0x000C0001] database unavailable")
-        })
-    }
-
-    async fn issue_bootstrap_token(&self, server_id: Uuid) -> String {
-        let token = format!("{}:{}", server_id, Uuid::new_v4().as_simple());
-        let session = BootstrapSession {
-            server_id,
-            expires_at: datetime::plus_minutes(datetime::now(), 30),
-        };
-
-        self.bootstrap_tokens
-            .write()
+        self.business_db
+            .get_as(crate::CallerClass::Unauthenticated)
             .await
-            .insert(token.clone(), session);
-        token
+            .map_err(|err| {
+                // One line per hold-off window with the count of those held back (VEZHA-251): a
+                // database that does not answer turns every call away, and each used to log.
+                match self.business_db.admit_unavailable_log() {
+                    Some(0) => error!(?err, "grpc: business database unavailable"),
+                    Some(held_back) => {
+                        error!(?err, held_back, "grpc: business database unavailable");
+                    }
+                    None => {}
+                }
+                fixed(Code::Internal, "[0x000C0001] database unavailable")
+            })
     }
 
-    /// TEST ONLY (VEZHA-49): moves every outstanding bootstrap token `by` closer
-    /// to its expiry, because the token lifetime is read from the wall clock and
-    /// not from the tokio clock. Compiled only for tests; no production caller.
+    /// Issues a bootstrap token for `server_id` and stores ONLY its SHA-256 (VEZHA-168): one
+    /// statement that inserts the row (`expires_at` is the DATABASE's `now()` plus
+    /// `BOOTSTRAP_TOKEN_TTL_MINUTES`) and deletes the server's expired rows. The token itself is
+    /// returned to the caller and is nowhere else (not in the table, not in a log). A failing
+    /// statement is the fixed database failure; the callers are the bounded enrolment calls
+    /// (`within_db_bound`), which already own the time limit.
+    async fn issue_bootstrap_token(&self, server_id: Uuid) -> Result<String, Status> {
+        let token = format!("{}:{}", server_id, Uuid::new_v4().as_simple());
+        let hash = bootstrap_token_hash(&token);
+        let db = self.db().await?;
+        db.execute(
+            "WITH cleanup AS ( \
+               DELETE FROM bootstrap_tokens WHERE server_id = $2 AND expires_at <= now() \
+               RETURNING 1 \
+             ) \
+             INSERT INTO bootstrap_tokens (token_hash, server_id, expires_at) \
+             VALUES ($1, $2, now() + make_interval(mins => $3))",
+            &[&hash, &server_id, &BOOTSTRAP_TOKEN_TTL_MINUTES],
+        )
+        .await
+        .map_err(db_status)?;
+        Ok(token)
+    }
+
+    /// TEST ONLY (VEZHA-49): moves every outstanding bootstrap token `by` closer to its expiry,
+    /// because the lifetime is read from the database clock (VEZHA-168: the rows are rewritten).
+    /// Compiled only for tests; no production caller.
     #[cfg(test)]
     pub(crate) async fn age_bootstrap_tokens(&self, by: StdDuration) {
-        for session in self.bootstrap_tokens.write().await.values_mut() {
-            session.expires_at = datetime::test_support::minus_duration(session.expires_at, by);
-        }
+        let db = self.db().await.expect("a connection to age the tokens");
+        db.execute(
+            "UPDATE bootstrap_tokens SET expires_at = expires_at - make_interval(secs => $1)",
+            &[&(by.as_secs_f64())],
+        )
+        .await
+        .expect("age the bootstrap tokens");
     }
 
-    async fn consume_bootstrap_token(&self, token: &str) -> Option<Uuid> {
-        let mut tokens = self.bootstrap_tokens.write().await;
-        let session = tokens.remove(token)?;
-        if session.expires_at <= datetime::now() {
-            return None;
-        }
+    /// TAKES the token: ONE statement, `DELETE ... WHERE token_hash AND server_id AND expires_at >
+    /// now() RETURNING`, so of any number of calls (on this process or any other replica) that
+    /// present it at once exactly one gets the session, and the expiry is the database's clock
+    /// (VEZHA-168). That call, and only it, may [`GrpcRuntimeState::restore_bootstrap_token`] it
+    /// when the database work it guards fails (VEZHA-252). An unknown, mistyped, other server's or
+    /// expired token is `None` (an expired row is left to the next issue for its server and to the
+    /// cascade of the server's deletion). A token that is not even of the form the issue makes
+    /// (`<server id>:<secret>`) is refused without touching the database. A database failure is
+    /// the fixed status: the statement either ran (the token is spent, as when its answer is lost)
+    /// or did not (the token is untouched).
+    async fn consume_bootstrap_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<BootstrapSession>, Status> {
+        let Some(server_id) = bootstrap_token_server(token) else {
+            return Ok(None);
+        };
+        let hash = bootstrap_token_hash(token);
+        self.within_db_bound(async {
+            let db = self.db().await?;
+            let row = db
+                .query_opt(
+                    "DELETE FROM bootstrap_tokens \
+                     WHERE token_hash = $1 AND server_id = $2 AND expires_at > now() \
+                     RETURNING server_id, expires_at",
+                    &[&hash, &server_id],
+                )
+                .await
+                .map_err(db_status)?;
+            Ok(row.map(|row| BootstrapSession {
+                server_id: row.get("server_id"),
+                expires_at: row.get("expires_at"),
+            }))
+        })
+        .await
+    }
 
-        Some(session.server_id)
+    /// Puts back a token that [`GrpcRuntimeState::consume_bootstrap_token`] took and whose use
+    /// failed on the database (VEZHA-252: an outage must not cost the agent its token). ONE
+    /// statement, compare-and-restore: the row comes back with its ORIGINAL `expires_at` (the
+    /// lifetime is not extended), only while that is still in the future by the database's clock
+    /// (an expired token is not resurrected), and a row that is present is never overwritten
+    /// (`ON CONFLICT DO NOTHING`; the taker is the only one that can hold this token). Best
+    /// effort, as it always was: when the database is still down the token stays spent, and the
+    /// agent enrols again. Run by the failure path of `MintCert` and, on a task, by the drop guard
+    /// ([`TakenToken`]).
+    async fn restore_bootstrap_token(&self, token: &str, session: &BootstrapSession) {
+        let hash = bootstrap_token_hash(token);
+        let restored = self
+            .within_db_bound(async {
+                let db = self.db().await?;
+                db.execute(
+                    "INSERT INTO bootstrap_tokens (token_hash, server_id, expires_at) \
+                     SELECT $1, $2, $3::timestamptz WHERE $3::timestamptz > now() \
+                     ON CONFLICT (token_hash) DO NOTHING",
+                    &[&hash, &session.server_id, &session.expires_at],
+                )
+                .await
+                .map_err(db_status)
+            })
+            .await;
+        if let Err(err) = restored {
+            warn!(
+                server_id = %session.server_id,
+                code = ?err.code(),
+                "grpc: a bootstrap token could not be given back (database failure); it stays spent",
+            );
+        }
     }
 }
+
+/// The lifetime of a bootstrap token, in minutes (unchanged by VEZHA-168; counted on the database
+/// clock now).
+const BOOTSTRAP_TOKEN_TTL_MINUTES: i32 = 30;
+
+/// TEST ONLY: a token of the form the issue makes that was never issued (no row), for the tests of
+/// a database that is down: the take is the first thing that fails there.
+#[cfg(test)]
+pub(crate) fn unissued_bootstrap_token() -> String {
+    format!("{}:{}", Uuid::new_v4(), Uuid::new_v4().as_simple())
+}
+
+/// What the table stores of a bootstrap token: its SHA-256 (VEZHA-168). The token is 128 random
+/// bits behind the server id, so a plain hash needs no salt; a read of the table (a backup, a
+/// replica, an operator) yields nothing that can be presented to `MintCert`.
+fn bootstrap_token_hash(token: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+/// The server id a token names (`<server id>:<secret>`, the form `issue_bootstrap_token` makes):
+/// the take is keyed by it, so a token that does not carry one cannot be valid.
+fn bootstrap_token_server(token: &str) -> Option<Uuid> {
+    let (server, _secret) = token.split_once(':')?;
+    Uuid::parse_str(server).ok()
+}
+
+/// The bootstrap token a `MintCert` took (VEZHA-252). While `on_drop` is set, a call that is
+/// DROPPED (its caller went away, the connection was lost) puts the token back: it has not
+/// reached the statement that stores the identity secret, so nothing was handed out and nothing
+/// stored. The call clears it before that statement (`secret_may_be_stored`): from then on a drop
+/// leaves the token spent, because whether the secret was stored is not known. The put-back is
+/// the same compare-and-restore as for a failed call (absent row, original expiry), on a task
+/// (a drop cannot wait for the database).
+struct TakenToken {
+    state: GrpcRuntimeState,
+    token: String,
+    session: Option<BootstrapSession>,
+    on_drop: bool,
+}
+
+impl TakenToken {
+    fn secret_may_be_stored(&mut self) {
+        self.on_drop = false;
+    }
+
+    /// The token stays spent (a mint, or an answer that says it cannot be used).
+    fn spent(&mut self) {
+        self.session = None;
+    }
+
+    /// The call failed on the database: the token goes back now, and only once.
+    async fn give_back(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.state
+                .restore_bootstrap_token(&self.token, &session)
+                .await;
+        }
+    }
+}
+
+impl Drop for TakenToken {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take().filter(|_| self.on_drop) else {
+            return;
+        };
+        let (state, token) = (self.state.clone(), std::mem::take(&mut self.token));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { state.restore_bootstrap_token(&token, &session).await });
+        }
+    }
+}
+
+/// What becomes of the bootstrap token of a `MintCert` that failed after it took the token
+/// (VEZHA-252).
+enum TokenFate {
+    /// The failure is the database's (or the CA's seeding in it): the token goes back, the
+    /// agent retries with it.
+    Restored,
+    /// The answer says the token cannot be used (its owner is out, its server is gone) or the
+    /// certificate could not be signed: the token stays spent, as it always did.
+    Spent,
+}
+
+/// The largest message the `AgentControl` service DECODES from an agent, in bytes of one gRPC
+/// message (VEZHA-148). It is the same 4 MiB tonic applied silently before; it is written down
+/// because it is a decision, and because it binds BEFORE any identity exists: the hello is read
+/// under it, so every unauthenticated stream can make the hub buffer this much (at most
+/// `MAX_UNAUTHENTICATED_STREAMS_PER_PEER` streams per peer, `ingress_guard.rs`). That is the
+/// reason it is not raised.
+///
+/// Why it is enough: the largest message an agent sends on purpose is below 3 MiB. The agent caps
+/// its own answers: a forensic or integrity report chunk is read at most 2 MiB and sent as base64
+/// (2 MiB * 4 / 3 = 2.67 MiB plus a JSON envelope of about 100 bytes); a docker log answer is cut
+/// to `DOCKER_LOGS_MAX_OUTPUT_BYTES` (3 MiB, `agent/src/process/docker.rs`) since this ticket;
+/// a terminal read is 4 KiB, a VNC frame 50 to 150 KB, a telemetry sample is bounded by the TOPN
+/// of process groups (tens of KB), and the backend drops a sample of more than
+/// `MAX_METRICS_PER_SAMPLE` metrics anyway.
+///
+/// What a message over it does is fixed by tonic and cannot be survived: the length is checked
+/// when the 5-byte frame header is read, before one byte of the body is buffered, and the read
+/// fails with `OutOfRange`; `Streaming` yields that error once and then ends, because the
+/// framing of the call is lost. The stream therefore ends, with the status `[0x000C0018]` and
+/// the counter `unreadable_frames` (VEZHA-173): see `run_agent_loop`. An agent older than this
+/// ticket that answers a docker log request with more than 4 MiB is told that status and
+/// reconnects, as before.
+pub(crate) const AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The largest message the `AgentControl` service ENCODES for an agent, in bytes. 4 MiB is the
+/// limit every deployed agent decodes with (tonic's default; the agent sets none), so nothing
+/// larger can ever be read by one: with no limit here the hub would write a message (up to the
+/// 64 MiB a browser frame may be) that ends the AGENT's stream when it reads it. With it, tonic
+/// refuses the message when it is encoded, before it is written. Everything the backend sends on
+/// purpose is far below it (a command is a few parameters; a policy or a configuration, a few
+/// KB), and the only message of free size, the tunnel frame, is checked BEFORE it is queued
+/// ([`TUNNEL_FRAME_MAX_BYTES`]) so that this limit stays a backstop.
+pub(crate) const AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The room kept for the message around the bytes of a tunnel frame (the session id, the action,
+/// the oneof tags and the length prefixes): a session id is a UUID, so 4 KiB is generous.
+const TUNNEL_FRAME_ENVELOPE_BYTES: usize = 4 * 1024;
+
+/// The most bytes of one terminal or VNC frame the hub sends to an agent in ONE message
+/// (VEZHA-148). A browser frame is forwarded as one gRPC message and axum accepts 64 MiB: a frame
+/// over this could only end the agent's stream (the agent decodes 4 MiB at most). Keystrokes,
+/// pastes and RFB input are far smaller. The sender gets an error, the tunnel session ends as
+/// for any failed send, and the agent's stream is untouched.
+pub(crate) const TUNNEL_FRAME_MAX_BYTES: usize =
+    AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE - TUNNEL_FRAME_ENVELOPE_BYTES;
+
+/// The `Enrollment` service DECODES requests of at most this many bytes (VEZHA-148). It is
+/// called before any identity exists, so the limit is what an anonymous caller can make the
+/// process buffer per call; tonic's 4 MiB was never needed. A request is a code, a UUID and four
+/// short texts that the backend itself cuts to 253 bytes and fewer; the tests send a 100 000-byte
+/// text, so the limit is 1 MiB, not 64 KiB. An over-limit request is answered by `OutOfRange`
+/// and the fixed text of [`scrub_decode_status`].
+pub(crate) const ENROLLMENT_MAX_DECODING_MESSAGE_SIZE: usize = 1024 * 1024;
+
+/// The `Enrollment` service ENCODES responses of at most this many bytes: the largest is the
+/// certificate answer (three PEM documents, a few KB).
+pub(crate) const ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE: usize = 1024 * 1024;
 
 pub async fn run_enrollment_server<F>(
     bind_addr: SocketAddr,
@@ -2108,10 +3968,88 @@ where
     info!(%bind_addr, "enrollment mode started");
 
     tonic::transport::Server::builder()
-        .add_service(grpc::enrollment_server::EnrollmentServer::new(service))
+        .add_service(ScrubDecodeStatus(
+            grpc::enrollment_server::EnrollmentServer::new(service)
+                .max_decoding_message_size(ENROLLMENT_MAX_DECODING_MESSAGE_SIZE)
+                .max_encoding_message_size(ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE),
+        ))
         .serve_with_shutdown(bind_addr, shutdown)
         .await
         .context("enrollment gRPC server terminated with error")
+}
+
+/// The one text an unauthenticated caller of a unary Enrollment method is told when its request
+/// cannot be read (VEZHA-176 QA).
+const UNREADABLE_REQUEST_TEXT: &str = "[0x000C0017] request could not be read";
+
+/// tonic decodes the request of a unary method BEFORE the handler runs, and answers a request it
+/// cannot decode with its own status: `failed to decode Protobuf message: JoinWithOtpRequest.otp:
+/// invalid string value ...` (the message type, the field, the decoder's words) or `decoded
+/// message length too large: found N bytes, the limit is: 4194304 bytes`. The Enrollment methods
+/// are called before any identity exists, so that text is the same class of leak as the first
+/// message of the agent stream ([`read_first_message`]): it says nothing to an agent and
+/// describes the build. This layer keeps the gRPC code of such an answer and replaces its text
+/// with [`UNREADABLE_REQUEST_TEXT`]. A refusal our own handlers make is never touched: none of
+/// their texts starts with tonic's words.
+fn scrub_decode_status<B>(mut response: axum::http::Response<B>) -> axum::http::Response<B> {
+    let headers = response.headers_mut();
+    let is_decode_failure = match (
+        headers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        headers.get("grpc-message").and_then(|v| v.to_str().ok()),
+    ) {
+        (Some("13"), Some(message)) => message
+            .replace("%20", " ")
+            .starts_with("failed to decode Protobuf message"),
+        (Some("11"), Some(message)) => message
+            .replace("%20", " ")
+            .contains("decoded message length too large"),
+        _ => false,
+    };
+    if is_decode_failure {
+        warn!("enrolment: a request could not be read (undecodable or over the size limit)");
+        // (spaces percent-encoded, as `grpc-message` carries them)
+        if let Ok(text) =
+            axum::http::HeaderValue::from_str(&UNREADABLE_REQUEST_TEXT.replace(' ', "%20"))
+        {
+            headers.insert("grpc-message", text);
+        }
+    }
+    response
+}
+
+/// The Enrollment service with [`scrub_decode_status`] applied to every response (a thin wrapper
+/// built on tonic's own re-exports: no new dependency).
+#[derive(Clone)]
+struct ScrubDecodeStatus<S>(S);
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for ScrubDecodeStatus<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for ScrubDecodeStatus<S>
+where
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
+        >,
+    S::Future: Send + 'static,
+    S::Error: 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut tonic::codegen::Context<'_>,
+    ) -> tonic::codegen::Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        let future = self.0.call(request);
+        Box::pin(async move { future.await.map(scrub_decode_status) })
+    }
 }
 
 pub async fn run_ingress_server<F>(
@@ -2141,7 +4079,11 @@ where
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
         .initial_stream_window_size(4 * 1024 * 1024)
         .initial_connection_window_size(8 * 1024 * 1024)
-        .add_service(grpc::agent_control_server::AgentControlServer::new(service))
+        .add_service(
+            grpc::agent_control_server::AgentControlServer::new(service)
+                .max_decoding_message_size(AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE)
+                .max_encoding_message_size(AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE),
+        )
         .serve_with_shutdown(bind_addr, shutdown)
         .await
         .context("ingress gRPC server terminated with error")
@@ -2153,40 +4095,91 @@ struct EnrollmentGrpcService {
 }
 
 impl EnrollmentGrpcService {
+    /// The failure-limit key of the caller of `request` (VEZHA-230): its TCP peer and the
+    /// metadata it sent decide, through `TRUSTED_PROXY_COUNT` (`client_ip.rs`); `None` when the
+    /// callers cannot be told apart and the per-peer limit must not apply.
+    fn peer_key<T>(&self, request: &Request<T>) -> Option<String> {
+        let guard = &self.state.enrolment_guard;
+        let headers = request.metadata().clone().into_headers();
+        guard.peer_key(&headers, request.remote_addr(), guard.now().1)
+    }
+
+    /// `peer` is the failure-limit key of the caller (`EnrolmentGuard::peer_key`), `None` when it
+    /// cannot be told apart.
     async fn do_join_with_otp(
         &self,
         payload: &grpc::JoinWithOtpRequest,
+        peer: Option<&str>,
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
-        let cluster_id = parse_uuid(&payload.cluster_id, "cluster_id")?;
+        let cluster_id = parse_uuid(&payload.cluster_id, "[0x000C000C] invalid cluster_id")?;
+        // A peer that has used up its failures is refused here, BEFORE any code is touched
+        // (VEZHA-230): its guesses take no attempt from the stored code, so a flood from one
+        // address cannot lock the code of a cluster whose id it knows. The answer is the one of
+        // every other refusal.
+        let guard = &self.state.enrolment_guard;
+        let (now, now_instant) = guard.now();
+        if guard.peer_throttled(peer, now_instant) {
+            return Err(fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP"));
+        }
         // The code check is the ONLY step that is run again after a closed connection (VEZHA-231):
         // it is one statement that takes the attempt, so a statement that never ran took none.
         // Nothing after it is retried, whatever the error was: the attempt is counted once the
-        // right code is compared, and `create_server_record` has no undo (a retry that came after
-        // it validated the same code again and made a SECOND server).
+        // right code is compared, and the redeem below spends the code (a retry that came after
+        // a first redeem validated the same code again and made a SECOND server, VEZHA-231).
         let this = self;
         let otp = payload.otp.as_str();
+        let cooldown = guard.limits().lock_cooldown_seconds;
         let valid = retry_once_if_closed(&self.state.business_db, "join_with_otp", || async move {
             let db = this.state.db().await?;
-            validate_join_otp(&db, cluster_id, otp).await
+            // the owner gate (VEZHA-163): before the code is touched; false answers as a wrong code
+            if !cluster_owner_may_run_agents(&db, cluster_id).await? {
+                return Ok(false);
+            }
+            validate_join_otp(&db, cluster_id, otp, now, cooldown).await
         })
         .await?;
         if !valid {
-            return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
+            // counted once per request (the retry above is inside the check, not around this)
+            guard.record_peer_failure(peer, now_instant);
+            return Err(fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP"));
         }
 
         let db = self.state.db().await?;
         let (cluster_name, owner_id) = fetch_cluster_info(&db, cluster_id).await?;
-        let hostname = non_empty_or(payload.hostname.clone(), "unknown");
+        // The client's text is bounded and cleaned only now, once the code is accepted, and never
+        // logged (VEZHA-169): a hostname with nothing left takes the default name.
+        let hostname = non_empty_or(
+            sanitize_hello_text(&payload.hostname, HOSTNAME_MAX_BYTES),
+            "unknown",
+        );
+        let os = sanitize_hello_text(&payload.os, OTHER_TEXT_MAX_BYTES);
         let server_id = Uuid::new_v4();
-        create_server_record(&db, server_id, cluster_id, &hostname, payload.os.as_str()).await?;
-        consume_join_otp(&db, cluster_id).await?;
-
-        if let Err(err) = issue_trial_license(&db, server_id, owner_id).await {
-            warn!(%server_id, ?err, "failed to issue trial license");
+        // VEZHA-166: the code is spent, the server created and its trial licence issued by ONE
+        // statement, so exactly one of any number of joins with one code wins, and a join that
+        // fails anywhere leaves no server, no licence and the code unspent. The code check above
+        // only compared; a join that lost the race to spend the code is answered, and counted
+        // against the peer, exactly like a used code.
+        let redeemed = redeem_join_otp(
+            &db,
+            JoinRedeem {
+                cluster_id,
+                otp,
+                now,
+                server_id,
+                owner_id,
+                hostname: &hostname,
+                // the sanitised value computed above (VEZHA-169), never the request's text
+                os: &os,
+            },
+        )
+        .await?;
+        if !redeemed {
+            guard.record_peer_failure(peer, now_instant);
+            return Err(fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP"));
         }
 
         drop(db);
-        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await;
+        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await?;
         let response = grpc::JoinWithOtpResponse {
             server_id: server_id.to_string(),
             bootstrap_token,
@@ -2199,22 +4192,35 @@ impl EnrollmentGrpcService {
     async fn do_reconnect_with_otp(
         &self,
         payload: &grpc::ReconnectWithOtpRequest,
+        peer: Option<&str>,
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
-        let server_id = parse_uuid(&payload.server_id, "server_id")?;
+        let server_id = parse_uuid(&payload.server_id, "[0x000C000C] invalid server_id")?;
+        // As in `do_join_with_otp`: a throttled peer is refused before any code is touched.
+        let guard = &self.state.enrolment_guard;
+        let (now, now_instant) = guard.now();
+        if guard.peer_throttled(peer, now_instant) {
+            return Err(fixed(Code::NotFound, "[0x000C0003] Invalid or expired OTP"));
+        }
         // As in `do_join_with_otp`: only the code check is run again after a closed connection.
         let this = self;
         let otp = payload.reconnect_otp.as_str();
+        let cooldown = guard.limits().lock_cooldown_seconds;
         let valid = retry_once_if_closed(
             &self.state.business_db,
             "reconnect_with_otp",
             || async move {
                 let db = this.state.db().await?;
-                validate_reconnect_otp(&db, server_id, otp).await
+                // the owner gate (VEZHA-163): before the code is touched; false answers as a wrong code
+                if !server_owner_may_run_agents(&db, server_id).await? {
+                    return Ok(false);
+                }
+                validate_reconnect_otp(&db, server_id, otp, now, cooldown).await
             },
         )
         .await?;
         if !valid {
-            return Err(Status::not_found("[0x000C0003] Invalid or expired OTP"));
+            guard.record_peer_failure(peer, now_instant);
+            return Err(fixed(Code::NotFound, "[0x000C0003] Invalid or expired OTP"));
         }
 
         let db = self.state.db().await?;
@@ -2222,7 +4228,7 @@ impl EnrollmentGrpcService {
         consume_reconnect_otp(&db, server_id).await?;
 
         drop(db);
-        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await;
+        let bootstrap_token = self.state.issue_bootstrap_token(server_id).await?;
         Ok(Response::new(grpc::ReconnectWithOtpResponse {
             bootstrap_token,
         }))
@@ -2237,16 +4243,22 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
         // The one retry after a closed connection is inside `do_join_with_otp`, around the code
         // check only (VEZHA-231); a whole-request retry made a second server.
+        let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_join_with_otp(&payload).await
+        self.state
+            .within_db_bound(self.do_join_with_otp(&payload, peer.as_deref()))
+            .await
     }
 
     async fn reconnect_with_otp(
         &self,
         request: Request<grpc::ReconnectWithOtpRequest>,
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
+        let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_reconnect_with_otp(&payload).await
+        self.state
+            .within_db_bound(self.do_reconnect_with_otp(&payload, peer.as_deref()))
+            .await
     }
 
     async fn mint_cert(
@@ -2254,76 +4266,168 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         request: Request<grpc::MintCertRequest>,
     ) -> Result<Response<grpc::MintCertResponse>, Status> {
         let payload = request.into_inner();
-        let Some(server_id) = self
-            .state
-            .consume_bootstrap_token(payload.bootstrap_token.as_str())
-            .await
-        else {
-            return Err(Status::unauthenticated(
+        let token = payload.bootstrap_token.as_str();
+        // The token is TAKEN here (single use under concurrency: one taker, whatever the number
+        // of parallel calls) and goes back only when the database work below fails
+        // (VEZHA-252): an outage used to cost the agent its token, and the retry answered
+        // `[0x000C0004]`. A successful mint, and every answer that says the token cannot be
+        // used, leaves it spent. A call that is dropped before it answers (its caller went) gives
+        // it back only while no identity secret could have been stored (`TakenToken`).
+        let Some(session) = self.state.consume_bootstrap_token(token).await? else {
+            return Err(fixed(
+                Code::Unauthenticated,
                 "[0x000C0004] Invalid bootstrap token",
             ));
         };
-
-        // Confirm the server still exists (the bootstrap window may
-        // outlive an admin-side delete). Holding the DB guard across
-        // the CA path is fine — `ensure_ca_credentials` uses its own
-        // connection.
-        {
-            let db = self.state.db().await?;
-            ensure_server_exists(&db, server_id).await?;
-        }
-
-        // TASK-039-A — sign with the internal CA stored in DB,
-        // replacing the previous DEV constants. `ca()` is cached
-        // process-wide; first call seeds the row.
-        let ca = self.state.ca().await?;
-        let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
-            error!(%server_id, ?e, "agent cert mint failed");
-            Status::internal("[0x000C0011] cert minting failed")
-        })?;
-
-        // TASK-039-A residual — generate and persist a fresh 32-byte
-        // HMAC secret. Returned to the agent in the response so it
-        // can sign every Hello with it. Rotated on every mint_cert.
-        let identity_secret: [u8; 32] = {
-            use rand::RngCore;
-            let mut buf = [0u8; 32];
-            rand::rng().fill_bytes(&mut buf);
-            buf
+        let server_id = session.server_id;
+        let mut taken = TakenToken {
+            state: (*self.state).clone(),
+            token: token.to_string(),
+            session: Some(session),
+            on_drop: true,
         };
-        {
-            let db = self.state.db().await?;
-            db.execute(
-                "UPDATE servers SET identity_secret = $2 WHERE id = $1",
-                &[&server_id, &(&identity_secret[..])],
-            )
-            .await
-            .map_err(|err| {
-                error!(%server_id, ?err, "persist identity secret");
-                Status::internal("[0x000C0012] persist identity secret")
+
+        let minted = async {
+            // Confirm the server still exists (the bootstrap window may
+            // outlive an admin-side delete). Holding the DB guard across
+            // the CA path is fine — `ensure_ca_credentials` uses its own
+            // connection.
+            // (each database step of this call is bounded, `within_db_bound`: VEZHA-251 QA)
+            let refusal = self
+                .state
+                .within_db_bound(async {
+                    let db = self.state.db().await?;
+                    // the owner gate (VEZHA-163): a token issued while the owner was in good
+                    // standing (it lives 30 minutes) mints nothing once the owner is out. The
+                    // caller is told what it is told for any token that cannot be used (the
+                    // token is spent either way), never the owner's state; a failing lookup
+                    // fails closed (and gives the token back: VEZHA-252).
+                    if !server_owner_may_run_agents(&db, server_id).await? {
+                        return Ok(Some(fixed(
+                            Code::Unauthenticated,
+                            "[0x000C0004] Invalid bootstrap token",
+                        )));
+                    }
+                    match ensure_server_exists(&db, server_id).await {
+                        Ok(()) => Ok(None),
+                        // the server is gone: the token cannot be used (a failing lookup is
+                        // `Internal`, never `NotFound`)
+                        Err(gone) if gone.code() == Code::NotFound => Ok(Some(gone)),
+                        Err(err) => Err(err),
+                    }
+                })
+                .await
+                .map_err(|err| (err, TokenFate::Restored))?;
+            if let Some(refusal) = refusal {
+                return Err((refusal, TokenFate::Spent));
+            }
+
+            // TASK-039-A — sign with the internal CA stored in DB,
+            // replacing the previous DEV constants. `ca()` is cached
+            // process-wide; first call seeds the row.
+            let ca = self
+                .state
+                .within_db_bound(self.state.ca())
+                .await
+                .map_err(|err| (err, TokenFate::Restored))?;
+            let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
+                error!(%server_id, ?e, "agent cert mint failed");
+                (
+                    fixed(Code::Internal, "[0x000C0011] cert minting failed"),
+                    TokenFate::Spent,
+                )
             })?;
-        }
-        let identity_secret_hex = identity_secret
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
 
-        let response = grpc::MintCertResponse {
-            client_cert_pem: minted.cert_pem.into_bytes(),
-            client_key_pem: minted.key_pem.into_bytes(),
-            ca_chain_pem: ca.cert_pem.clone().into_bytes(),
-            not_before: Some(prost_types::Timestamp {
-                seconds: minted.not_before.unix_timestamp(),
-                nanos: minted.not_before.nanosecond() as i32,
-            }),
-            not_after: Some(prost_types::Timestamp {
-                seconds: minted.not_after.unix_timestamp(),
-                nanos: minted.not_after.nanosecond() as i32,
-            }),
-            serial: minted.serial_hex,
-            identity_secret_hex,
-        };
-        Ok(Response::new(response))
+            // TASK-039-A residual — generate and persist a fresh 32-byte
+            // HMAC secret. Returned to the agent in the response so it
+            // can sign every Hello with it. Rotated on every mint_cert.
+            let identity_secret: [u8; 32] = {
+                use rand::RngCore;
+                let mut buf = [0u8; 32];
+                rand::rng().fill_bytes(&mut buf);
+                buf
+            };
+            taken.secret_may_be_stored();
+            self.state
+                .within_db_bound(async {
+                    let db = self.state.db().await?;
+                    // ONE statement: the secret is stored and the `AgentCertMint` row is
+                    // written from the updated row (VEZHA-167), so the row exists if and only
+                    // if the secret was stored; the actor is the server (`actor_type`
+                    // 'Agent', `actor_id` is NOT NULL), the metadata its two ids and never
+                    // the secret. A failing audit insert fails the statement: the secret is
+                    // not stored and the token comes back (the same `[0x000C0012]` as a
+                    // failing update). `$1` the server, `$2` the secret. The update locks the
+                    // server's cluster FIRST (an uncorrelated InitPlan, `FOR KEY SHARE`): the
+                    // audit row's foreign key needs that row and a cluster deletion holds it
+                    // while its cascade waits for the server's row (VEZHA-167 QA).
+                    db.query_one(
+                        "WITH upd AS ( \
+                           UPDATE servers SET identity_secret = $2 WHERE id = $1 \
+                             AND (SELECT id FROM clusters \
+                                  WHERE id = (SELECT cluster_id FROM servers WHERE id = $1) \
+                                  FOR KEY SHARE) IS NOT NULL \
+                           RETURNING id, cluster_id \
+                         ), audit AS ( \
+                           INSERT INTO audit_log \
+                             (id, cluster_id, actor_type, actor_id, action, resource_type, \
+                              resource_id, metadata) \
+                           SELECT gen_random_uuid(), upd.cluster_id, 'Agent', upd.id, \
+                                  'AgentCertMint', 'Server', upd.id, \
+                                  jsonb_build_object('serverId', upd.id::text, \
+                                                     'clusterId', upd.cluster_id::text) \
+                           FROM upd \
+                           RETURNING id \
+                         ) \
+                         SELECT count(*)::bigint AS written FROM audit",
+                        &[&server_id, &(&identity_secret[..])],
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| {
+                        error!(%server_id, ?err, "persist identity secret");
+                        fixed(Code::Internal, "[0x000C0012] persist identity secret")
+                    })
+                })
+                .await
+                .map_err(|err| (err, TokenFate::Restored))?;
+            let identity_secret_hex = identity_secret
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+
+            Ok::<_, (Status, TokenFate)>(grpc::MintCertResponse {
+                client_cert_pem: minted.cert_pem.into_bytes(),
+                client_key_pem: minted.key_pem.into_bytes(),
+                ca_chain_pem: ca.cert_pem.clone().into_bytes(),
+                not_before: Some(prost_types::Timestamp {
+                    seconds: minted.not_before.unix_timestamp(),
+                    nanos: minted.not_before.nanosecond() as i32,
+                }),
+                not_after: Some(prost_types::Timestamp {
+                    seconds: minted.not_after.unix_timestamp(),
+                    nanos: minted.not_after.nanosecond() as i32,
+                }),
+                serial: minted.serial_hex,
+                identity_secret_hex,
+            })
+        }
+        .await;
+
+        match minted {
+            Ok(response) => {
+                taken.spent();
+                Ok(Response::new(response))
+            }
+            Err((status, TokenFate::Spent)) => {
+                taken.spent();
+                Err(status)
+            }
+            Err((status, TokenFate::Restored)) => {
+                taken.give_back().await;
+                Err(status)
+            }
+        }
     }
 }
 
@@ -2349,6 +4453,15 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // metadata entry set by the ingress — first value in the
         // left-to-right chain is the original client.
         let forwarded_ip = extract_forwarded_ip(request.metadata());
+        // VEZHA-170: the slot of this stream in the per-peer limits (`ingress_guard.rs`). The
+        // permit is the stream's life: every way out of this handler (the `?`s, a handler dropped
+        // by tonic) releases it, and the two paths that outlive the handler (the registered
+        // stream's task, the linger of a rejected one) take it with them.
+        let ingress = self.state.ingress_guard.clone();
+        let peer_key = ingress.peer_key(request.metadata(), request.remote_addr());
+        let mut permit = ingress
+            .admit(peer_key.clone())
+            .map_err(|refusal| refusal.status())?;
         let mut inbound = request.into_inner();
         // Outbound channel: server → agent. Carries EVERYTHING the backend
         // sends to a given agent — Commands (Start/StopTerminal,
@@ -2374,13 +4487,33 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // v1.11.x — the fix matches the buffer ladder used elsewhere
         // (agent outbound mpsc 2048, backend tunnel 2048).
         let (tx, rx) = mpsc::channel(2048);
-        let first = read_first_message(&mut inbound).await?;
+        // The hello is waited for at most `hello_timeout` (VEZHA-170): a stream that says
+        // nothing is ended with a status instead of being held for ever. The deadline is ONE
+        // instant for the whole of the handshake (the whole first message, however slowly its
+        // bytes come, and the admission below), so a client that dribbles the hello byte by byte
+        // or a database that does not answer cannot hold the slot for longer.
+        let deadline = tokio::time::Instant::now() + ingress.limits().hello_timeout;
+        let first = match tokio::time::timeout_at(deadline, read_first_message(&mut inbound)).await
+        {
+            Ok(first) => first?,
+            Err(_) => {
+                ingress.note_hello_timeout(peer_key.as_deref());
+                return Err(fixed(
+                    Code::DeadlineExceeded,
+                    "[0x000C0013] no hello received in time",
+                ));
+            }
+        };
         let Some(first_message) = first else {
             return Ok(wrap_stream(rx));
         };
         let hello = extract_hello(first_message)?;
         let geo_ip = effective_ip_for_geo(&hello, peer_ip, forwarded_ip);
-        let (server_id, admitted) = {
+        // The admission (a pooled connection and the queries behind the hello) is under the same
+        // deadline: a database that does not answer ends the stream with the deadline status
+        // instead of holding an unauthenticated slot. Dropping the admission mid-way changes
+        // nothing in this process (it only reads and best-effort updates `servers.last_seen_at`).
+        let admission = async {
             let db = self.state.db().await?;
             resolve_admission(
                 &db,
@@ -2388,13 +4521,41 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 peer_ip,
                 forwarded_ip,
                 self.state.geoip_reader.as_deref(),
+                &self.state.hello_replay,
             )
-            .await?
+            .await
         };
+        let (server_id, admitted) = match tokio::time::timeout_at(deadline, admission).await {
+            Ok(admission) => admission?,
+            Err(_) => {
+                ingress.note_hello_timeout(peer_key.as_deref());
+                return Err(fixed(
+                    Code::DeadlineExceeded,
+                    "[0x000C0013] hello not admitted in time",
+                ));
+            }
+        };
+        if let Some(sid) = server_id {
+            // Admitted: the stream now counts against the peer's total, not its unauthenticated
+            // streams. An agent reconnecting after a drop the server has not noticed yet (its old
+            // stream is still registered) replaces that stream below, which frees a slot, so it is
+            // let through whatever the count (`ingress_guard.rs`).
+            let replaces_live = self.state.agent_hub.is_online(sid).await;
+            permit
+                .authenticate(replaces_live)
+                .map_err(|refusal| refusal.status())?;
+        }
+        // VEZHA-160: the ingest mode this stream is TOLD in the Welcome is the one the hub enforces
+        // (`IngestGate`); the policy refresh moves it with every PolicyUpdate it sends.
+        let ingest_gate = Arc::new(IngestGate::from_policy(
+            admitted.ingest_mode,
+            &admitted.ignore_reasons,
+        ));
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
             let hub = self.state.agent_hub.clone();
             let db_pool = self.state.business_db.clone();
+            let db_call_limit = self.state.db_call_limit;
             let geo = self.state.geoip_reader.clone();
             let redis = self.state.redis_conn.clone();
             let nats = self.state.nats_client.clone();
@@ -2406,14 +4567,21 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             // its cleanup, and a reset call just ends the stream it reads.
             let (registered_tx, registered_rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
-                let registration = hub.register(sid, tx.clone()).await;
+                let registration = hub.register_relaying(sid, tx.clone(), &nats).await;
                 let generation = registration.generation;
                 // From here the registration is cleaned up even when this task panics or is
-                // dropped (VEZHA-200); the normal end below runs it explicitly.
-                let cleanup = StreamCleanup::new(hub.clone(), sid, generation);
+                // dropped (VEZHA-200); the normal end below runs it explicitly. The guard also
+                // unbinds the ingest gate and gives the stream's slot back, last, as the end
+                // always did.
+                let cleanup =
+                    StreamCleanup::new(hub.clone(), nats.clone(), sid, generation, permit);
+                // (VEZHA-160: before the first frame is read, so none is judged by an older mode)
+                hub.bind_ingest_gate(sid, generation, ingest_gate.clone());
                 // ends this stream's read loop when a newer stream evicts it (VEZHA-175) or when
                 // a send to it found its channel full for the whole bound (VEZHA-200)
                 let evicted = registration.cancel;
+                // the policy refresh ends the stream through the same token when the owner is out
+                let owner_out = evicted.clone();
                 // Ensure a long-lived NATS relay exists for this server
                 // (survives agent reconnects)
                 hub.ensure_nats_relay(sid, nats.clone()).await;
@@ -2422,10 +4590,12 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let policy_tx = tx.clone();
                 let policy_db = db_pool.clone();
                 let policy_hub = hub.clone();
+                let policy_db_limit = db_call_limit;
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let cancel_clone = cancel.clone();
                 // the policy loop ends with this task even when it unwinds (VEZHA-200)
                 let _policy_stop = cancel.clone().drop_guard();
+                let policy_gate = ingest_gate.clone();
                 let policy_task = tokio::spawn(async move {
                     run_policy_loop(
                         &policy_db,
@@ -2436,6 +4606,9 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                         geo.as_deref(),
                         &policy_tx,
                         cancel_clone,
+                        owner_out,
+                        policy_db_limit,
+                        &policy_gate,
                     )
                     .await;
                 });
@@ -2449,6 +4622,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                     tx,
                     redis,
                     nats_for_loop,
+                    db_pool,
                 )
                 .await;
                 cancel.cancel();
@@ -2464,21 +4638,54 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             // commands then find a routable server)
             registered_rx
                 .await
-                .map_err(|_| Status::internal("agent registration did not complete"))?;
+                .map_err(|_| fixed(Code::Internal, "agent registration did not complete"))?;
         } else {
-            hold_stream_open(tx, inbound);
+            // a rejected hello: the reason is already queued; the stream is closed after the
+            // bounded linger, not held open (VEZHA-170)
+            close_rejected_stream(tx, inbound, permit, ingress);
         }
         Ok(wrap_stream(rx))
     }
 }
 
+/// Bounds the refusal warning of [`check_tunnel_frame_size`]: one line per window for the whole
+/// process (VEZHA-148 TL).
+static TUNNEL_FRAME_REFUSED_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+const TUNNEL_FRAME_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+
+/// Refuses a tunnel frame the agent could not read ([`TUNNEL_FRAME_MAX_BYTES`]). Nothing is
+/// queued and the content is never logged (it is the user's keystrokes or input), only its size.
+fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
+    if len > TUNNEL_FRAME_MAX_BYTES {
+        // The NATS path and the resize-shaped frames of the WebSocket path ignore the error and
+        // keep the session open, so a sender could make this one line per frame: one line per
+        // window for the whole process, counting what it held back (the `WarnThrottle` of
+        // VEZHA-213, as in `owner_gate`).
+        if let Some(held_back) = TUNNEL_FRAME_REFUSED_WARN
+            .admit(std::time::Instant::now(), TUNNEL_FRAME_REFUSED_WARN_WINDOW)
+        {
+            warn!(
+                bytes = len,
+                limit = TUNNEL_FRAME_MAX_BYTES,
+                similar_refusals_held_back = held_back,
+                "tunnel frame for an agent refused: it is larger than one agent message may be"
+            );
+        }
+        return Err(format!(
+            "Tunnel frame too large: {len} bytes, at most {TUNNEL_FRAME_MAX_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
 fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
     let Some(payload) = message.payload else {
-        return Err(Status::invalid_argument("[0x000C0005] missing payload"));
+        return Err(fixed(Code::InvalidArgument, "[0x000C0005] missing payload"));
     };
     match payload {
         grpc::agent_to_server::Payload::Hello(hello) => Ok(hello),
-        _ => Err(Status::invalid_argument(
+        _ => Err(fixed(
+            Code::InvalidArgument,
             "[0x000C0006] first message must be hello payload",
         )),
     }
@@ -2487,10 +4694,17 @@ fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
 async fn read_first_message(
     inbound: &mut tonic::Streaming<grpc::AgentToServer>,
 ) -> Result<Option<grpc::AgentToServer>, Status> {
-    inbound
-        .message()
-        .await
-        .map_err(|e| Status::internal(format!("[0x000C0007] failed to read first message: {e}")))
+    inbound.message().await.map_err(|cause| {
+        // The peer is not authenticated yet. What it gets is one fixed text (VEZHA-176): the
+        // tonic status of a decode failure carries the decoder's own words, the size it found and
+        // the limit, which say nothing to an agent and a lot about the build. The server log gets
+        // the gRPC code of the failure only: the decoder's text holds values the peer chose.
+        warn!(
+            grpc_code = ?cause.code(),
+            "agent stream: the first message could not be read (undecodable, over the size limit or cut off)"
+        );
+        fixed(Code::Internal, "[0x000C0007] failed to read first message")
+    })
 }
 
 /// Derive the effective IP for geo-blocking: prefer the agent's
@@ -2548,36 +4762,70 @@ async fn resolve_admission(
     peer_ip: Option<IpAddr>,
     forwarded_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    replay: &crate::nonce_cache::ReplayGuard,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
         return Ok((None, rejected_welcome("Invalid server_id")));
     };
-    if !server_exists(db, server_id).await? {
-        return Ok((None, rejected_welcome("Server not found")));
-    }
 
     // TASK-039-A residual — verify the agent's HMAC over the Hello
     // payload. If the server has a secret recorded (it ran
     // mint_cert at least once on a v0.8.24+ agent), the HMAC is
     // mandatory. Otherwise (legacy agent, no secret stored yet),
-    // we accept the Hello unverified for backward compat — the
-    // agent will get a secret on its next cert renewal.
-    if !verify_hello_identity(db, server_id, hello).await? {
-        warn!(%server_id, "rejecting Hello: identity HMAC missing or invalid");
-        return Ok((None, rejected_welcome("Identity proof required")));
+    // we accept the Hello unverified for backward compat, but only
+    // when the server has been seen before (VEZHA-158: a never-seen,
+    // secret-less server is refused like an unknown one).
+    //
+    // VEZHA-176: this is ALSO the lookup of the server (one query, whether the id exists or
+    // not), and every way of failing it is one answer: the peer is not told whether the id
+    // exists or which part of the proof was wrong. The real cause is logged, with the id only.
+    let identity = verify_hello_identity(db, server_id, hello).await?;
+    if let HelloIdentity::Refused(cause) = identity {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            cause,
+        );
+        return Ok((None, identity_refusal()));
+    }
+    // VEZHA-159: a proof is good ONCE. The nonce of a proof that verified is remembered, and a
+    // second hello with the same (server, nonce) is refused with the answer of a wrong proof
+    // (it must not be told apart). A legacy hello proved nothing and remembers nothing. This
+    // comes BEFORE the owner gate below: a replayed capture must not learn "cluster disabled"
+    // (that answer is only for a hello whose proof is still fresh).
+    if matches!(identity, HelloIdentity::Proven)
+        && replay
+            .admit(
+                server_id,
+                &hello.identity_nonce_hex,
+                hello.identity_timestamp,
+            )
+            .await
+            .is_err()
+    {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            IdentityCause::Replayed,
+        );
+        return Ok((None, identity_refusal()));
+    }
+    // the owner gate (VEZHA-163): before anything is written for this hello
+    if !server_owner_may_run_agents(db, server_id).await? {
+        return Ok((None, cluster_disabled_welcome()));
     }
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
-    let agent_ver: Option<&str> = if hello.agent_version.is_empty() {
-        None
-    } else {
-        Some(&hello.agent_version)
-    };
-    let arch: Option<&str> = if hello.arch.is_empty() {
-        None
-    } else {
-        Some(&hello.arch)
-    };
+    //
+    // The client's text is bounded and cleaned here, AFTER the HMAC above was checked over the
+    // raw signed bytes, and never logged (VEZHA-169); nothing left means "not sent".
+    let agent_ver: Option<String> =
+        stored_hello_text(&hello.agent_version, AGENT_VERSION_MAX_BYTES);
+    let arch: Option<String> = stored_hello_text(&hello.arch, OTHER_TEXT_MAX_BYTES);
     // `last_ip` — prefer the agent's self-reported public IP over the
     // raw gRPC peer (the peer is the ingress proxy in hosted deploys).
     let record_ip: Option<String> = effective_ip_for_record(hello, peer_ip, forwarded_ip);
@@ -2631,7 +4879,7 @@ async fn send_welcome(
     };
     tx.send(Ok(msg))
         .await
-        .map_err(|_| Status::internal("[0x000C0008] send failed"))
+        .map_err(|_| fixed(Code::Internal, "[0x000C0008] send failed"))
 }
 
 fn wrap_stream(
@@ -2640,17 +4888,32 @@ fn wrap_stream(
     Response::new(Box::pin(ReceiverStream::new(rx)))
 }
 
-fn hold_stream_open(
+/// Keeps the stream of a REJECTED hello open for the linger (`IngressLimits::reject_linger`, a few
+/// seconds) so the rejected `Welcome` that is queued reaches the agent, reads and drops whatever the
+/// agent sends meanwhile, and then closes it (the response ends cleanly: the agent already handles
+/// the end of a stream). It ends sooner when the agent closes its side first. Before VEZHA-170 this
+/// held the stream open for as long as the client cared to (40 of 40 after an hour of stream time).
+/// The permit is released with the task, on every way out.
+fn close_rejected_stream(
     tx: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
+    permit: StreamPermit,
+    ingress: Arc<IngressGuard>,
 ) {
+    let linger = ingress.limits().reject_linger;
     tokio::spawn(async move {
+        let _permit = permit;
         let _hold = tx;
-        loop {
-            match inbound.message().await {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+        let drain = async {
+            loop {
+                match inbound.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
             }
+        };
+        if tokio::time::timeout(linger, drain).await.is_err() {
+            ingress.note_reject_closed_by_linger();
         }
     });
 }
@@ -2669,25 +4932,50 @@ async fn run_agent_loop(
     generation: StreamGeneration,
     evicted: tokio_util::sync::CancellationToken,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
-    _hold: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
+    to_agent: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     redis: Option<redis::aio::ConnectionManager>,
     nats: Option<async_nats::Client>,
+    pool: crate::PgPool,
 ) {
+    // The validation state of THIS stream (VEZHA-172): a reconnect is a new stream and starts
+    // with a full bucket and no sequence expectation.
+    let mut ingest = StreamIngest::new(tokio::time::Instant::now());
+    // The presence refresh of THIS stream (VEZHA-173): `servers.last_seen_at` moves at most once
+    // per window while accepted telemetry or heartbeats arrive; never awaited here.
+    let mut last_seen = LastSeenRefresher::new(pool, server_id, hub.agent_frames.clone());
     loop {
         let message = tokio::select! {
             biased;
             _ = evicted.cancelled() => {
-                info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                info!(%server_id, generation, "agent stream cancelled (evicted by a newer stream, or its owner is out): read loop ends");
                 break;
             }
             message = inbound.message() => message,
         };
         match message {
-            Ok(Some(msg)) => {
+            Ok(Some(mut msg)) => {
+                // A telemetry frame that fails the ingress rules is dropped here, counted and
+                // logged; the stream itself is never closed for it.
+                if let Some(grpc::agent_to_server::Payload::Telemetry(sample)) =
+                    msg.payload.as_mut()
+                    && !screen_telemetry(hub, server_id, generation, sample, &mut ingest)
+                {
+                    continue;
+                }
+                // an accepted sample or a heartbeat: the agent is alive (VEZHA-173)
+                if matches!(
+                    msg.payload,
+                    Some(
+                        grpc::agent_to_server::Payload::Telemetry(_)
+                            | grpc::agent_to_server::Payload::Heartbeat(_)
+                    )
+                ) {
+                    last_seen.alive();
+                }
                 tokio::select! {
                     biased;
                     _ = evicted.cancelled() => {
-                        info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                        info!(%server_id, generation, "agent stream cancelled (evicted by a newer stream, or its owner is out): read loop ends");
                         break;
                     }
                     _ = handle_agent_message(hub, server_id, generation, msg, &redis, &nats) => {}
@@ -2695,11 +4983,58 @@ async fn run_agent_loop(
             }
             Ok(None) => break,
             Err(err) => {
-                warn!(?err, %server_id, "agent stream read failed");
+                // A message that cannot be read in the middle of the stream (not protobuf, cut
+                // off, over the size limit): the agent is told one fixed status instead of an
+                // end with no reason (VEZHA-173, the style of VEZHA-176). The cause goes to the
+                // log as the gRPC code only: the decoder's text carries values the peer chose.
+                // A connection that FAILED (a reset, a broken pipe) is not a message that cannot
+                // be read: it is counted apart and the stream ends as it always did, with no
+                // status. `try_send`: an agent that stopped reading (a full channel) is not
+                // waited for.
+                if hub
+                    .agent_frames
+                    .note_read_failure(server_id, generation, &err)
+                {
+                    let _ = to_agent.try_send(Err(fixed(
+                        Code::Internal,
+                        "[0x000C0018] agent message could not be read",
+                    )));
+                }
                 break;
             }
         }
     }
+}
+
+/// Runs the ingress rules of VEZHA-172 ([`crate::telemetry_ingest`]) on one telemetry sample of a
+/// stream: rate, then sequence, then the content (non-finite values and the reserved `license.*`
+/// names are removed from the sample in place). Returns `false` when the whole frame is dropped.
+/// The drop is counted in the hub's counters and written to the log as numbers only (never a
+/// metric name or value: both are agent-controlled), at most one line per window per stream.
+/// Whatever the answer, the stream stays open.
+fn screen_telemetry(
+    hub: &AgentHub,
+    server_id: Uuid,
+    generation: StreamGeneration,
+    sample: &mut grpc::TelemetrySample,
+    ingest: &mut StreamIngest,
+) -> bool {
+    let (admission, log) = ingest.admit(sample, tokio::time::Instant::now(), &hub.telemetry_ingest);
+    if let Some(dropped) = log {
+        warn!(
+            %server_id,
+            generation,
+            rate_limited = dropped.rate_limited,
+            duplicate_seq = dropped.duplicate,
+            replayed_seq = dropped.replayed,
+            non_finite_values = dropped.non_finite,
+            reserved_license_metrics = dropped.reserved,
+            malformed_entries = dropped.malformed,
+            over_limit_entries = dropped.over_limit,
+            "agent telemetry dropped at ingress since the last line of this stream (counts only)"
+        );
+    }
+    admission == Admission::Accept
 }
 
 async fn handle_agent_message(
@@ -2710,7 +5045,13 @@ async fn handle_agent_message(
     redis: &Option<redis::aio::ConnectionManager>,
     nats: &Option<async_nats::Client>,
 ) {
-    let Some(payload) = msg.payload else { return };
+    // No catch-all arm below (VEZHA-173): a frame kind added to the proto must be decided here,
+    // and one nothing uses is COUNTED, never silently dropped.
+    let Some(payload) = msg.payload else {
+        hub.agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::Empty);
+        return;
+    };
     match payload {
         grpc::agent_to_server::Payload::Telemetry(mut sample) => {
             // TEST ONLY (VEZHA-200): the planted panic of the stream task
@@ -2718,6 +5059,17 @@ async fn handle_agent_message(
             if hub.panic_on_telemetry.load(Ordering::SeqCst) {
                 panic!("planted panic in the agent stream task (VEZHA-200 test)");
             }
+            // VEZHA-160: a stream whose ingest mode is not Active (paused, unlicensed, ignored,
+            // geo-blocked: the mode it was told at the hello or at the last refresh) neither
+            // stores nor publishes its telemetry, whatever its agent does; the drop is counted.
+            // Heartbeats, events and command results of the stream do not come through here.
+            if let Some(reason) = hub.ingest_drop_reason(server_id, generation) {
+                hub.ingest_mode_drops.record(reason);
+                return;
+            }
+            // The sample was screened by `screen_telemetry` in the read loop: whatever licence
+            // metric the agent reported is already gone (VEZHA-172), so this one, computed by
+            // the backend, is the only `license.*` the sample carries.
             // Inject cached license metric into the telemetry
             if let Some(days) = hub.get_license_days(server_id).await {
                 sample.metrics.push(grpc::MetricPoint {
@@ -2730,8 +5082,8 @@ async fn handle_agent_message(
                 .store_telemetry(server_id, generation, sample.clone())
                 .await
             {
-                publish_telemetry_to_redis(redis, server_id, &sample).await;
-                publish_telemetry_to_nats(nats, server_id, &sample).await;
+                publish_telemetry_to_redis(hub, redis, server_id, &sample).await;
+                publish_telemetry_to_nats(hub, nats, server_id, &sample).await;
             }
         }
         grpc::agent_to_server::Payload::CommandResult(result) => {
@@ -2741,21 +5093,87 @@ async fn handle_agent_message(
             // result is coming from the agent the command was sent to.
             hub.deliver_command_result(&cid, result, server_id).await;
         }
+        // VEZHA-147: the frame that says the session is over (`Exited` of a terminal or a docker
+        // exec; `Stopped` of a VNC capture, the end of the session its agent started) relays the
+        // payload it carries, if any, and then ends the session so that the browser's socket
+        // closes. A VNC `Error` is only a notice (the agent keeps the session), so it is traffic.
         grpc::agent_to_server::Payload::TerminalData(td) => {
-            relay_tunnel_to_nats(nats, &td.session_id, "terminal", &td.data).await;
-            hub.deliver_tunnel_data(&td.session_id, td.data, server_id)
-                .await;
+            let over = td.action == grpc::TerminalAction::Exited as i32;
+            relay_agent_tunnel_frame(
+                hub,
+                nats,
+                (server_id, generation),
+                &td.session_id,
+                "terminal",
+                td.data,
+                over,
+            )
+            .await;
         }
         grpc::agent_to_server::Payload::VncData(vd) => {
-            relay_tunnel_to_nats(nats, &vd.session_id, "vnc", &vd.data).await;
-            hub.deliver_tunnel_data(&vd.session_id, vd.data, server_id)
-                .await;
+            let over = vd.action == grpc::VncAction::Stopped as i32;
+            relay_agent_tunnel_frame(
+                hub,
+                nats,
+                (server_id, generation),
+                &vd.session_id,
+                "vnc",
+                vd.data,
+                over,
+            )
+            .await;
         }
-        _ => {}
+        // The heartbeat refreshed `last_seen_at` in the read loop (`LastSeenRefresher`); the
+        // product has no store or view for it, nor for the two event kinds (see `agent_frames`).
+        grpc::agent_to_server::Payload::Heartbeat(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::Heartbeat),
+        grpc::agent_to_server::Payload::UserSessionEvent(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::UserSession),
+        grpc::agent_to_server::Payload::RemovableStorageEvent(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::RemovableStorage),
+        // the stream's Hello was read before this loop: nothing a later one says is used
+        grpc::agent_to_server::Payload::Hello(_) => hub
+            .agent_frames
+            .note_unconsumed(server_id, UnconsumedFrame::RepeatedHello),
+    }
+}
+
+/// One `TerminalData` / `VncData` frame of an agent: relayed to the NATS browser nodes and to the
+/// local tunnel of the session, as before. `session_over` (the frame is the agent's `Exited` /
+/// `Stopped`, VEZHA-147): the payload is relayed only when there is one (an empty message is no
+/// traffic: the browser got an empty message and a socket that stayed open), then the session
+/// ends ([`AgentHub::end_session_of_agent`]). A frame that ends nothing and relays nothing is
+/// still counted as one that named no session, as every frame was.
+async fn relay_agent_tunnel_frame(
+    hub: &AgentHub,
+    nats: &Option<async_nats::Client>,
+    (server_id, generation): (Uuid, StreamGeneration),
+    session_id: &str,
+    kind: &str,
+    data: Vec<u8>,
+    session_over: bool,
+) {
+    let silent_end = session_over && data.is_empty();
+    if !silent_end {
+        relay_tunnel_to_nats(hub, nats, (server_id, generation), session_id, kind, &data).await;
+        hub.deliver_tunnel_data_from(session_id, data, server_id, generation)
+            .await;
+    }
+    if session_over
+        && !hub
+            .end_session_of_agent(session_id, server_id, generation, nats)
+            .await
+        && silent_end
+    {
+        hub.agent_frames.note_unrouted_tunnel_frame();
     }
 }
 
 async fn publish_telemetry_to_redis(
+    hub: &AgentHub,
     redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
     sample: &grpc::TelemetrySample,
@@ -2765,21 +5183,31 @@ async fn publish_telemetry_to_redis(
     let key = format!("vezha:telemetry:{server_id}");
     let bytes = sample.encode_to_vec();
     let mut conn = conn.clone();
-    let result: Result<(), redis::RedisError> = redis::cmd("SET")
-        .arg(&key)
-        .arg(&bytes)
-        .arg("EX")
-        .arg(30_u32)
-        .query_async(&mut conn)
-        .await;
-    if let Err(e) = result {
-        warn!(%e, %server_id, "failed to publish telemetry to Redis");
-    }
+    // bounded (VEZHA-171): the connection manager has no response timeout, and a Redis that never
+    // answers must not hold the agent's loop; the sample is stored in the hub whatever Redis does
+    hub.publish_to_redis_bounded(async {
+        let result: Result<(), redis::RedisError> = redis::cmd("SET")
+            .arg(&key)
+            .arg(&bytes)
+            .arg("EX")
+            .arg(30_u32)
+            .query_async(&mut conn)
+            .await;
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(%e, %server_id, "failed to publish telemetry to Redis");
+                false
+            }
+        }
+    })
+    .await;
 }
 
 /// Publish telemetry to NATS for the AlertEvaluator to consume.
 /// Serialises the protobuf sample as JSON with server_id and session metadata.
 async fn publish_telemetry_to_nats(
+    hub: &AgentHub,
     nats: &Option<async_nats::Client>,
     server_id: Uuid,
     sample: &grpc::TelemetrySample,
@@ -2803,18 +5231,49 @@ async fn publish_telemetry_to_nats(
         "metrics": metrics,
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let _ = nats.publish("vezha.telemetry.accepted", bytes.into()).await;
+    // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop, the sample is stored
+    hub.publish_to_nats_bounded("telemetry", async {
+        nats.publish("vezha.telemetry.accepted", bytes.into())
+            .await
+            .is_ok()
+    })
+    .await;
 }
 
+/// Publishes a tunnel frame of the agent behind `server_id` for the browser node of the session,
+/// on `vezha.tunnel-out.<session>.<kind>.<server id>` (VEZHA-174), but only for a session that
+/// browser node opened for THIS agent ([`AgentHub::route_agent_tunnel_frame`]): a session id
+/// the agent merely names (another agent's, one that does not exist, one with dots or
+/// wildcards in it) publishes nothing. The server id is the authenticated identity of the
+/// stream, never a field of the frame. The browser node's `vezha.tunnel-out.<session>.>`
+/// subscription also matches the older `<session>.<kind>` subject, so the extra token needs no
+/// change of subscription (rolling upgrade).
 async fn relay_tunnel_to_nats(
+    hub: &AgentHub,
     nats: &Option<async_nats::Client>,
+    (server_id, generation): (Uuid, StreamGeneration),
     session_id: &str,
     kind: &str,
     data: &[u8],
 ) {
     let Some(nats) = nats else { return };
-    let subject = format!("vezha.tunnel-out.{session_id}.{kind}");
-    let _ = nats.publish(subject, data.to_vec().into()).await;
+    if hub
+        .route_agent_tunnel_frame(session_id, server_id, generation, kind, data.len())
+        .await
+        != TunnelFrameRoute::Publish
+    {
+        return;
+    }
+    let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
+    // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop; the frame is dropped
+    if hub
+        .publish_to_nats_bounded("tunnel frame", async {
+            nats.publish(subject, data.to_vec().into()).await.is_ok()
+        })
+        .await
+    {
+        hub.tunnel_relay.published.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Runs in ingress mode: listens for command and tunnel requests from
@@ -2935,12 +5394,21 @@ async fn run_nats_config_sub(
                     // merges it instead of overwriting with zeros.
                     {
                         // Extract on-demand features (Processes=1, Containers=2, Services=3)
-                        let on_demand_features: Vec<i32> = active.iter()
+                        let mut on_demand_features: Vec<i32> = active.iter()
                             .filter(|&&f| f == grpc::CollectionFeature::Processes as i32
                                 || f == grpc::CollectionFeature::Containers as i32
                                 || f == grpc::CollectionFeature::Services as i32)
                             .copied()
                             .collect();
+                        // The web collectors (WebStats=16) are a system collector in the list
+                        // above, so a viewer of them has a field of its own (VEZHA-155).
+                        if payload
+                            .get("web_stats_viewers")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            on_demand_features.push(grpc::CollectionFeature::WebStats as i32);
+                        }
                         let mut remote = hub.remote_on_demand.write().await;
                         remote.insert(server_id, RemoteOnDemand {
                             process_entry_limit: proc_limit,
@@ -3071,6 +5539,36 @@ async fn dispatch_tunnel_command(
         };
         params.insert("container_id".to_string(), cid.to_string());
     }
+    // The session the browser node names is the one this agent may feed from now on, and only
+    // until its stop (VEZHA-174): the agent-to-NATS direction publishes frames of recorded
+    // sessions only. Nothing is started for a session that cannot be recorded.
+    if matches!(cmd, 3 | 8 | 16) {
+        match hub.record_nats_session(server_id, session_id).await {
+            NatsSessionRecord::Recorded => {}
+            // no stream here (a relay that outlived its agent, or the agent is on another
+            // node): the start would have reached nobody, as before
+            NatsSessionRecord::Offline => return,
+            record => {
+                let total = hub
+                    .tunnel_relay
+                    .start_refused
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if let Some(suppressed) =
+                    hub.tunnel_relay.log_start.permit(std::time::Instant::now())
+                {
+                    warn!(
+                        %server_id, kind, ?record, total, suppressed,
+                        session_id = ?log_session_id(session_id),
+                        "dropped a tunnel start: its session cannot be recorded for this agent"
+                    );
+                }
+                return;
+            }
+        }
+    } else {
+        hub.forget_nats_session(server_id, session_id).await;
+    }
     let _ = hub.fire_command(server_id, cmd, params).await;
 }
 
@@ -3083,6 +5581,10 @@ struct ServerPolicy {
     effective_ip: String,
     pinned_ip: String,
     enabled_collectors: Vec<String>,
+    /// The standing of the server's owner, read by the same statement (VEZHA-163: the 30 s
+    /// refresh of a live stream judges the owner with the row it reads anyway, not with a second
+    /// query per stream).
+    owner: crate::owner_standing::OwnerStanding,
 }
 
 async fn resolve_server_policy(
@@ -3093,18 +5595,23 @@ async fn resolve_server_policy(
 ) -> Result<ServerPolicy, Status> {
     let row = db
         .query_opt(
-            "SELECT s.cluster_id, s.platform_paused, \
-                    COALESCE(s.pinned_ip, '') AS pinned_ip, \
-                    s.ingest_mode, c.owner_id, \
-                    c.enabled_collectors_json \
-             FROM servers s \
-             JOIN clusters c ON c.id = s.cluster_id \
-             WHERE s.id = $1",
+            &format!(
+                "SELECT s.cluster_id, s.platform_paused, \
+                        COALESCE(s.pinned_ip, '') AS pinned_ip, \
+                        s.ingest_mode, c.owner_id, \
+                        c.enabled_collectors_json, {} \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 LEFT JOIN app_users u ON u.id = c.owner_id \
+                 WHERE s.id = $1",
+                crate::owner_standing::COLUMNS
+            ),
             &[&server_id],
         )
         .await
         .map_err(db_status)?
-        .ok_or_else(|| Status::not_found("[0x000C0009] Server not found"))?;
+        .ok_or_else(|| fixed(Code::NotFound, "[0x000C0009] Server not found"))?;
+    let owner = crate::owner_standing::standing_of(&row);
 
     let owner_id: Uuid = row.get("owner_id");
     let platform_paused: bool = row.get("platform_paused");
@@ -3119,7 +5626,15 @@ async fn resolve_server_policy(
     let mut mode = 1i32; // Active
     let mut reasons: Vec<i32> = Vec::new();
 
-    let (eff_license, expires) = resolve_license(db, server_id).await?;
+    // The licence is resolved only for an owner who may run agents (VEZHA-163 + VEZHA-162): the
+    // hello has refused an owner who is out before it gets here, and the 30 s refresh ends the
+    // stream for one right after this call, sending and caching nothing; so for an owner who is
+    // out the licence is not read at all (no query, no unknown-level warning for that owner).
+    let (eff_license, expires) = if owner.state.may_run_agents() {
+        resolve_license(db, server_id, owner_id).await?
+    } else {
+        (0, None)
+    };
     if eff_license == 0 {
         mode = 2;
         reasons.push(1); // LicenseExpired
@@ -3160,40 +5675,130 @@ async fn resolve_server_policy(
         effective_ip,
         pinned_ip,
         enabled_collectors,
+        owner,
     })
 }
 
-async fn resolve_license(
+/// The owners whose unknown licence level has been warned about (VEZHA-162): the policy is
+/// resolved again every 30 s per server, and one bad row must not fill the log.
+static UNKNOWN_LEVEL_WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<Uuid>>> =
+    std::sync::OnceLock::new();
+
+/// An upper bound on the owners remembered, so that the set cannot grow without limit.
+const UNKNOWN_LEVEL_WARNED_MAX: usize = 4096;
+
+/// True the first time `owner_id` is seen (and while there is room to remember it).
+fn first_unknown_level_warning(owner_id: Uuid) -> bool {
+    let mut seen = UNKNOWN_LEVEL_WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    seen.len() < UNKNOWN_LEVEL_WARNED_MAX && seen.insert(owner_id)
+}
+
+/// The licence a server holds today, as the ONE loader every licence answer uses (VEZHA-162):
+/// the handshake and the 30 s refresh (`resolve_license`), the licence-days metrics
+/// (`compute_license_days`, the alert evaluator's `license.days_until_expiry`) and the HTTP
+/// side's effective level (`try_effective_license_level`: the displayed level and the Total
+/// gate). All the assignments of the server come in one statement, in a deterministic order,
+/// together with the database's own `CURRENT_DATE` (VEZHA-180).
+pub(crate) struct LicenceOfServer {
+    /// The database's today (the date the licence was judged by); `None` when the server has no
+    /// assignment at all.
+    pub(crate) judged_on: Option<Day>,
+    pub(crate) licence: Option<EffectiveLicence>,
+    /// The nearest last day among the licences that count (see `nearest_expiry`).
+    pub(crate) nearest_end: Option<Day>,
+    /// Assignments that would licence but for a level nobody knows (see `unknown_level_count`).
+    pub(crate) unknown_levels: usize,
+}
+
+impl LicenceOfServer {
+    /// Days to the nearest last day among the licences that count, `-1` when none (the
+    /// licence-days metrics: as before VEZHA-162 the nearest end counts, not the winner's, but
+    /// only licences that licence the server today are counted).
+    pub(crate) fn days_for_metric(&self) -> f64 {
+        match (self.judged_on, self.nearest_end) {
+            (Some(db_date), Some(end)) => datetime::days_between(end, db_date) as f64,
+            _ => -1.0,
+        }
+    }
+}
+
+pub(crate) async fn load_licence_of_server(
     db: &Client,
     server_id: Uuid,
-) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
-    let row = db
-        .query_opt(
-            "SELECT l.level, l.end_date \
+) -> Result<LicenceOfServer, tokio_postgres::Error> {
+    let rows = db
+        .query(
+            "SELECT CURRENT_DATE AS db_date, l.level, l.start_date, l.end_date, l.is_active, \
+                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
+                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
              FROM server_license_assignments sla \
              JOIN licenses l ON l.id = sla.license_id \
              WHERE sla.server_id = $1 \
-               AND sla.deactivated_at IS NULL \
-               AND l.is_active = true \
-               AND l.deleted_at IS NULL \
-               AND l.start_date <= CURRENT_DATE \
-               AND l.end_date >= CURRENT_DATE \
-             ORDER BY sla.activates_at DESC LIMIT 1",
+             ORDER BY sla.activates_at DESC, sla.created_at DESC, sla.id",
             &[&server_id],
         )
+        .await?;
+    let Some(first) = rows.first() else {
+        return Ok(LicenceOfServer {
+            judged_on: None,
+            nearest_end: None,
+            licence: None,
+            unknown_levels: 0,
+        });
+    };
+    let db_date: Day = first.get("db_date");
+    let assignments: Vec<Assignment> = rows
+        .iter()
+        .map(|r| Assignment {
+            level: r.get("level"),
+            start_date: r.get("start_date"),
+            end_date: r.get("end_date"),
+            is_active: r.get("is_active"),
+            paused: r.get("paused"),
+            deleted: r.get("deleted"),
+            activates_at: r.get("activates_at"),
+            deactivated: r.get("deactivated"),
+        })
+        .collect();
+    Ok(LicenceOfServer {
+        judged_on: Some(db_date),
+        licence: resolve_effective_licence(&assignments, db_date),
+        nearest_end: nearest_expiry(&assignments, db_date),
+        unknown_levels: unknown_level_count(&assignments, db_date),
+    })
+}
+
+/// The licence the Welcome and the policy refresh tell the agent: `(level, expiry)`, `(0, None)`
+/// when the server holds none. ALL the assignments of the server are loaded in one statement,
+/// together with the database's own `CURRENT_DATE` (VEZHA-180), and judged by
+/// `resolve_effective_licence`: paused, not-yet-active and expired licences do not licence, the
+/// highest level wins, an unknown level licenses nothing (VEZHA-162).
+async fn resolve_license(
+    db: &Client,
+    server_id: Uuid,
+    owner_id: Uuid,
+) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
+    let held = load_licence_of_server(db, server_id)
         .await
         .map_err(db_status)?;
-    let Some(r) = row else { return Ok((0, None)) };
-    let level: String = r.get("level");
-    let end: Day = r.get("end_date");
-    let eff = match level.as_str() {
-        "360" => 1,
-        "720" => 2,
-        "Total" => 3,
-        _ => 0,
-    };
-    let ts = datetime::end_of_day(end);
-    Ok((eff, Some(to_prost_timestamp(ts))))
+    if held.unknown_levels > 0 && first_unknown_level_warning(owner_id) {
+        warn!(
+            %server_id,
+            %owner_id,
+            unknown = held.unknown_levels,
+            "licence assignment with a level the platform does not know licenses nothing",
+        );
+    }
+    Ok(match held.licence {
+        Some(licence) => (
+            licence.level.proto(),
+            Some(to_prost_timestamp(datetime::end_of_day(licence.expires_on))),
+        ),
+        None => (0, None),
+    })
 }
 
 async fn check_geo_blocks(
@@ -3306,6 +5911,7 @@ async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_policy_loop(
     pool: &crate::PgPool,
     hub: &AgentHub,
@@ -3315,6 +5921,9 @@ async fn run_policy_loop(
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     tx: &AgentTx,
     cancel: tokio_util::sync::CancellationToken,
+    owner_out: tokio_util::sync::CancellationToken,
+    db_call_limit: StdDuration,
+    ingest_gate: &IngestGate,
 ) {
     let mut interval = tokio::time::interval(StdDuration::from_secs(30));
     interval.tick().await; // skip first immediate tick
@@ -3323,23 +5932,52 @@ async fn run_policy_loop(
             _ = interval.tick() => {}
             _ = cancel.cancelled() => break,
         }
-        let db = match pool.get().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(%server_id, ?e, "policy loop: db unavailable");
-                continue;
+        // The database steps of a tick are bounded (`within_db_bound_on`, VEZHA-173 TL): a
+        // database that swallows every statement left this loop, and with it the stream's
+        // cleanup (`policy_task.await`: the agent stayed registered after it had left), waiting
+        // for ever. Out of time the TICK ends (the connection is condemned, the fixed `Internal`
+        // is logged once per connection by the helper), the stream and the loop go on.
+        let stepped = within_db_bound_on(pool, db_call_limit, async {
+            let db = match pool.get().await {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(%server_id, ?e, "policy loop: db unavailable");
+                    return Err(fixed(Code::Internal, "[0x000C0001] database unavailable"));
+                }
+            };
+            // (the policy statement also reads the owner's standing: no second query per stream)
+            match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
+                Ok(p) => Ok((db, p)),
+                Err(e) => {
+                    warn!(%server_id, ?e, "policy refresh failed");
+                    Err(e)
+                }
             }
+        })
+        .await;
+        let Ok((db, policy)) = stepped else {
+            continue;
         };
-        let policy = match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(%server_id, ?e, "policy refresh failed");
-                continue;
-            }
-        };
+        // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
+        // paused since the hello ends this stream at its next refresh (the agent reconnects and
+        // its hello is refused until the owner is restored). Only a read that says the owner is
+        // out ends it; a refresh that fails (above) keeps the stream, as it always did (a blip
+        // of the database must not drop every connected agent: a NEW stream, which needs the
+        // answer, fails closed in the hello). Nothing is sent or cached for an owner who is out.
+        if !owner_gate(Some(policy.owner), "server", server_id) {
+            owner_out.cancel();
+            break;
+        }
 
         // Cache license days for live-view injection
-        let days = compute_license_days(&db, server_id).await;
+        // (bounded too; out of time the tick ends before anything is cached or sent)
+        let Ok(days) = within_db_bound_on(pool, db_call_limit, async {
+            Ok(compute_license_days(&db, server_id).await)
+        })
+        .await
+        else {
+            continue;
+        };
         hub.set_license_days(server_id, days).await;
 
         // Update cluster-level enabled collectors and push config if changed
@@ -3347,6 +5985,9 @@ async fn run_policy_loop(
             .await;
         hub.push_collection_config(server_id).await;
 
+        // VEZHA-160: the hub enforces the mode it tells (an Ignore stream is stored again at the
+        // first refresh that says Active, on the same stream)
+        ingest_gate.set(policy.ingest_mode, &policy.ignore_reasons);
         let update = grpc::PolicyUpdate {
             ingest_mode: policy.ingest_mode,
             ignore_reasons: policy.ignore_reasons,
@@ -3381,38 +6022,96 @@ pub(crate) async fn send_policy_update(
     }
 }
 
-/// Days from the database's today to the nearest end date of the server's open licences,
-/// -1 when it has none (or the query fails). The day count is made BY THE DATABASE in the same
-/// statement that filters on `CURRENT_DATE` (VEZHA-180): `resolve_license` and every other
-/// licence check compare dates with the database's `CURRENT_DATE`, so counting from the
-/// application's UTC date made the count disagree with them by a day for hours every day
-/// whenever the database's time zone is not UTC.
+/// Days from the database's today to the last day of the licence the server holds (the one the
+/// handshake tells: `resolve_license`), -1 when it holds none (or the query fails). Since
+/// VEZHA-162 the count goes through the same loader and the same resolver as the handshake, so
+/// a paused, not-yet-active, deleted or unknown-level licence is no longer counted, and the
+/// expiry is the winner's, not the nearest of all. The date is the database's `CURRENT_DATE`
+/// of the same statement (VEZHA-180), so the count cannot disagree with the licence check by a
+/// day when the database's time zone is not UTC.
 pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
-    match db
-        .query_opt(
-            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = TRUE \
-             AND l.end_date >= CURRENT_DATE",
-            &[&server_id],
-        )
-        .await
-    {
-        Ok(Some(row)) => {
-            let days: Option<i32> = row.get("days");
-            days.map_or(-1.0, f64::from)
-        }
-        _ => -1.0,
+    match load_licence_of_server(db, server_id).await {
+        Ok(held) => held.days_for_metric(),
+        Err(_) => -1.0,
     }
 }
 
+/// The owner gate of the agent side (VEZHA-163): ONE question, asked by every way in (the join,
+/// the reconnect, the hello) and by the 30 s refresh of a live stream. `None` means the id names
+/// no cluster or server: there is no owner to judge, and the caller's own check answers as it
+/// always did. Only an `Active` owner (`owner_standing::OwnerState::may_run_agents`) lets an
+/// agent through; the state is read from the database every time (nothing is cached), so an
+/// owner who is restored is let through by the next call.
+///
+/// The reason a caller sees is never the state: join and reconnect answer like a wrong code (the
+/// caller is not authenticated as the owner, so the answer must not tell a blocked owner from a
+/// mistyped code), the hello answers `CLUSTER_DISABLED` without the cause. The state goes to the
+/// log only.
+fn owner_gate(
+    standing: Option<crate::owner_standing::OwnerStanding>,
+    what: &str,
+    id: Uuid,
+) -> bool {
+    match standing {
+        None => true,
+        Some(standing) if standing.state.may_run_agents() => true,
+        Some(standing) => {
+            // An owner who is out has every agent retrying every few seconds (and a human's
+            // joins): one line per window, counting what it held back (the `WarnThrottle` of
+            // VEZHA-213), not one line per refusal.
+            if let Some(held_back) =
+                OWNER_REFUSED_WARN.admit(std::time::Instant::now(), OWNER_REFUSED_WARN_WINDOW)
+            {
+                warn!(
+                    %id,
+                    what,
+                    owner_state = standing.state.label(),
+                    similar_refusals_held_back = held_back,
+                    "owner may not run agents: refused"
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Bounds the refusal warning of [`owner_gate`]: one line per window for the whole process.
+static OWNER_REFUSED_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+const OWNER_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+
+/// [`owner_gate`] for a cluster (join). A failing lookup is the database failure of every other
+/// failing statement (fail closed: the caller stops, nothing is created).
+async fn cluster_owner_may_run_agents(db: &Client, cluster_id: Uuid) -> Result<bool, Status> {
+    let standing = crate::owner_standing::read_owner_of_cluster(db, cluster_id)
+        .await
+        .map_err(db_status)?;
+    Ok(owner_gate(standing, "cluster", cluster_id))
+}
+
+/// [`owner_gate`] for a server (reconnect, hello, and the refresh of a live stream).
+async fn server_owner_may_run_agents(db: &Client, server_id: Uuid) -> Result<bool, Status> {
+    let standing = crate::owner_standing::read_owner_of_server(db, server_id)
+        .await
+        .map_err(db_status)?;
+    Ok(owner_gate(standing, "server", server_id))
+}
+
+/// The hello of a server whose owner may not run agents: the existing `CLUSTER_DISABLED` reason,
+/// and a text that does not say which state the owner is in.
+fn cluster_disabled_welcome() -> grpc::Welcome {
+    let mut welcome = rejected_welcome("Cluster disabled");
+    welcome.rejection_reason = grpc::RejectionReason::ClusterDisabled as i32;
+    welcome
+}
+
 fn rejected_welcome(message: &str) -> grpc::Welcome {
+    rejected_welcome_with(grpc::RejectionReason::ServerNotFound, message)
+}
+
+fn rejected_welcome_with(reason: grpc::RejectionReason, message: &str) -> grpc::Welcome {
     grpc::Welcome {
         admission: 2,
-        rejection_reason: 2,
+        rejection_reason: reason as i32,
         rejection_message: message.to_string(),
         ingest_mode: 0,
         ignore_reasons: Vec::new(),
@@ -3429,10 +6128,12 @@ fn rejected_welcome(message: &str) -> grpc::Welcome {
 /// emailed channel code of VEZHA-102 (`EMAIL_VERIFY_MAX_ATTEMPTS`). Once a stored code has
 /// been compared this many times it is locked: every later attempt is refused, the right code
 /// included, until the mint routes (`generate_join_otp` / `generate_reconnect_otp`) store a
-/// NEW code, which resets the count. A product parameter, still to be confirmed by the
-/// owner: raising it makes the 6-digit code easier to walk (each stored code gives a guesser
-/// this many chances in 900 000), lowering it makes a mistyped code, or an agent that
-/// retries after a network error, costlier.
+/// NEW code, which resets the count, or `ENROLMENT_LOCK_COOLDOWN_SECONDS` (default 60) have
+/// passed since the guess that used it up (VEZHA-230: the lock expires by itself, so knowing
+/// an id is no longer enough to keep a code locked for good). A product parameter, still to
+/// be confirmed by the owner: raising it makes the 6-digit code easier to walk (each stored
+/// code gives a guesser this many chances in 900 000 per cooldown), lowering it makes a
+/// mistyped code, or an agent that retries after a network error, costlier.
 pub(crate) const ENROLMENT_OTP_MAX_ATTEMPTS: i32 = 5;
 
 /// The two enrolment code kinds. Each lives in its own legacy table, keyed by the thing it
@@ -3450,16 +6151,33 @@ impl EnrolmentOtp {
     /// connections or replicas (a read followed by a write would let every parallel guess
     /// see the old count). An expired code, a locked code and a missing row all return no
     /// row, and nothing is ever inserted here.
+    ///
+    /// The lock expires by itself (VEZHA-230): `last_attempt_at` is the time of the last
+    /// counted guess, a code with `attempts >= N` is locked until `$4` seconds after it, and the
+    /// first guess after that starts the count again (`attempts` becomes 1, the SET reads the
+    /// row as it was before the statement). A refused guess changes nothing, so it cannot renew
+    /// a lock. A used-up row with no `last_attempt_at` (locked by a build older than this
+    /// column) is treated as expired: the cost of the upgrade is one early unlock. Parameters:
+    /// `$1` subject, `$2` now (the application's clock, as for `expires_at`), `$3` the limit,
+    /// `$4` the cooldown in seconds.
     fn take_attempt_sql(self) -> &'static str {
         match self {
             EnrolmentOtp::Join => {
-                "UPDATE cluster_join_otps SET attempts = attempts + 1 \
-                 WHERE cluster_id = $1 AND expires_at > $2 AND attempts < $3 \
+                "UPDATE cluster_join_otps \
+                 SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END, \
+                     last_attempt_at = $2 \
+                 WHERE cluster_id = $1 AND expires_at > $2 \
+                   AND (attempts < $3 OR last_attempt_at IS NULL \
+                        OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2) \
                  RETURNING otp, attempts"
             }
             EnrolmentOtp::Reconnect => {
-                "UPDATE server_reconnect_otps SET attempts = attempts + 1 \
-                 WHERE server_id = $1 AND expires_at > $2 AND attempts < $3 \
+                "UPDATE server_reconnect_otps \
+                 SET attempts = CASE WHEN attempts >= $3 THEN 1 ELSE attempts + 1 END, \
+                     last_attempt_at = $2 \
+                 WHERE server_id = $1 AND expires_at > $2 \
+                   AND (attempts < $3 OR last_attempt_at IS NULL \
+                        OR last_attempt_at + $4::BIGINT * interval '1 second' <= $2) \
                  RETURNING otp, attempts"
             }
         }
@@ -3481,17 +6199,24 @@ pub(crate) enum EnrolmentAttempt {
 /// a server id for a reconnect code). Every attempt, right or wrong, takes one; an attempt
 /// that is refused takes none. Whether the code is used up is decided here, in the
 /// statement, before any comparison, so a lock-out is answered the same way for the right
-/// code and for a wrong one.
+/// code and for a wrong one. `now` is the application's clock (the caller reads it once per
+/// request; tests pass their own), `cooldown_seconds` how long a used-up code stays locked.
 pub(crate) async fn take_enrolment_otp_attempt(
     client: &Client,
     kind: EnrolmentOtp,
     subject: Uuid,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<EnrolmentAttempt, Status> {
-    let now = datetime::now();
     let row = client
         .query_opt(
             kind.take_attempt_sql(),
-            &[&subject, &now, &ENROLMENT_OTP_MAX_ATTEMPTS],
+            &[
+                &subject,
+                &now,
+                &ENROLMENT_OTP_MAX_ATTEMPTS,
+                &cooldown_seconds,
+            ],
         )
         .await
         .map_err(db_status)?;
@@ -3508,9 +6233,11 @@ async fn validate_enrolment_otp(
     kind: EnrolmentOtp,
     subject: Uuid,
     otp: &str,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<bool, Status> {
     let EnrolmentAttempt::Compare(saved_otp, attempts) =
-        take_enrolment_otp_attempt(client, kind, subject).await?
+        take_enrolment_otp_attempt(client, kind, subject, now, cooldown_seconds).await?
     else {
         return Ok(false);
     };
@@ -3523,7 +6250,8 @@ async fn validate_enrolment_otp(
             kind = ?kind,
             subject = %subject,
             attempts,
-            "enrolment code used up by wrong guesses; it is locked until a new code is made"
+            cooldown_seconds,
+            "enrolment code used up by wrong guesses; it is locked until the cooldown ends or a new code is made"
         );
     }
     Ok(right)
@@ -3533,16 +6261,36 @@ pub(crate) async fn validate_join_otp(
     client: &Client,
     cluster_id: Uuid,
     otp: &str,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<bool, Status> {
-    validate_enrolment_otp(client, EnrolmentOtp::Join, cluster_id, otp).await
+    validate_enrolment_otp(
+        client,
+        EnrolmentOtp::Join,
+        cluster_id,
+        otp,
+        now,
+        cooldown_seconds,
+    )
+    .await
 }
 
 pub(crate) async fn validate_reconnect_otp(
     client: &Client,
     server_id: Uuid,
     otp: &str,
+    now: Timestamp,
+    cooldown_seconds: i64,
 ) -> Result<bool, Status> {
-    validate_enrolment_otp(client, EnrolmentOtp::Reconnect, server_id, otp).await
+    validate_enrolment_otp(
+        client,
+        EnrolmentOtp::Reconnect,
+        server_id,
+        otp,
+        now,
+        cooldown_seconds,
+    )
+    .await
 }
 
 async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String, Uuid), Status> {
@@ -3554,104 +6302,213 @@ async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String
         .await
         .map_err(db_status)?;
     let Some(record) = row else {
-        return Err(Status::not_found("[0x000C000A] Cluster not found"));
+        return Err(fixed(Code::NotFound, "[0x000C000A] Cluster not found"));
     };
     Ok((record.get("name"), record.get("owner_id")))
 }
 
-pub(crate) async fn issue_trial_license(
-    client: &Client,
+/// What `redeem_join_otp` needs to spend a join code and create the server it enrols.
+struct JoinRedeem<'a> {
+    cluster_id: Uuid,
+    /// The code the caller sent (already compared with the stored one by the code check).
+    otp: &'a str,
+    /// The application's clock of the request, the one the code check expired the code with.
+    now: Timestamp,
     server_id: Uuid,
+    /// The cluster owner, customer and creator of the trial licence.
     owner_id: Uuid,
-) -> Result<(), Status> {
-    let license_id = Uuid::new_v4();
-    let assignment_id = Uuid::new_v4();
-
-    // ONE statement, and the dates come from the database (VEZHA-180): every licence check
-    // (`resolve_license`, `compute_license_days`, the alert evaluator, the web API) compares
-    // with the database's `CURRENT_DATE`, so a trial that starts and ends on the application's
-    // UTC date is "not yet started" (the agent is told to ignore) or one day off whenever the
-    // database's time zone is not UTC. `CURRENT_DATE` is fixed for a statement, so the licence
-    // and its assignment get the same day (two statements could straddle midnight), and the
-    // pair is written or not written together.
-    client
-        .execute(
-            "WITH new_license AS ( \
-               INSERT INTO licenses \
-                 (id, customer_id, level, start_date, duration_months, \
-                  end_date, created_by_user_id) \
-               VALUES ($1, $2, 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, $2) \
-               RETURNING id \
-             ) \
-             INSERT INTO server_license_assignments \
-               (id, server_id, license_id, activates_at) \
-             SELECT $3, $4, id, CURRENT_DATE FROM new_license",
-            &[&license_id, &owner_id, &assignment_id, &server_id],
-        )
-        .await
-        .map_err(db_status)?;
-
-    info!(%server_id, %license_id, "issued 30-day trial license");
-    Ok(())
+    hostname: &'a str,
+    os: &'a str,
 }
 
-async fn create_server_record(
-    client: &Client,
-    server_id: Uuid,
-    cluster_id: Uuid,
-    hostname: &str,
-    os: &str,
-) -> Result<(), Status> {
-    let full_insert = client
-        .execute(
-            "INSERT INTO servers \
-             (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())",
+/// The statement of `redeem_join_otp`. Parameters: `$1` cluster, `$2` the code, `$3` now, `$4`
+/// server id, `$5` hostname, `$6` owner, `$7` licence id, `$8` assignment id, and, for the full
+/// column list only, `$9` os.
+///
+/// ONE statement, so the whole join is one atomic unit without a transaction (the pool's single
+/// connection is shared by every task, a `BEGIN` on it would capture their statements, VEZHA-166):
+///
+/// * `claimed` is `DELETE ... RETURNING` of the stored code, matched on the code itself and on
+///   its expiry. Concurrent redeems of one code queue on the row lock; the ones that come second
+///   re-read the row after the first committed, find it gone and claim nothing, through any
+///   number of connections or replicas. A code that was replaced by a new mint in the meantime
+///   does not match the old text and is not claimed.
+/// * the cluster's row is locked (`FOR KEY SHARE`, the lock the server's foreign key takes anyway)
+///   BEFORE the code's row, the order of a cluster deletion (the cluster row first, then the
+///   cascade to its code): the sub-select is an uncorrelated InitPlan, evaluated before the
+///   DELETE reads its first row. With the opposite order a join and a deletion of the same
+///   cluster waited for each other and Postgres ended the cycle after 1 s by aborting one side
+///   (the join with the generic failure). A cluster that is gone (or deleted while the join
+///   waited) locks nothing, claims nothing and is answered like a used code.
+/// * every later step reads FROM the one before it, so with nothing claimed nothing is inserted,
+///   and an error in any step (the server row, the licence, its assignment) undoes the claim
+///   with it: the code stays usable and no half-created server is left.
+/// * `spent_unified` deletes the unified `otps` row of the cluster (`cluster_join`, the one the
+///   web route writes next to the legacy row) in the same statement, and only for a claimed code
+///   (VEZHA-167): a spent code is gone from both tables, and a refused attempt touches neither.
+///   Other `otps` rows (another type, another subject) are not matched.
+/// * `audit` writes the ONE `AgentEnroll` row of the join (VEZHA-167), read FROM the claim and
+///   the assignment: it exists if and only if the join happened, with the server as the actor
+///   (`actor_type = 'Agent'`, `actor_id` is NOT NULL) and the cluster; the metadata is the two
+///   ids, never the code. A failing audit insert fails the statement (nothing is written, the
+///   code stays usable), the policy of the audit CTEs of the web writes (VEZHA-106).
+///
+/// The one row returned (the assignment's id) exists if and only if the code was claimed.
+fn redeem_join_otp_sql(full_columns: bool) -> String {
+    // The trial's dates come from the database, never from the application's clock (VEZHA-180:
+    // every licence check compares with the database's `CURRENT_DATE`, so a trial dated by the
+    // application is "not yet started" or a day off whenever the database's zone is not UTC).
+    // `CURRENT_DATE` is fixed for a statement: the licence and its assignment get the same day.
+    let server_insert = if full_columns {
+        "INSERT INTO servers \
+           (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, created_at) \
+         SELECT $4::uuid, cluster_id, $5::text, $5::text, $9::text, '', FALSE, 'Active', NOW() \
+         FROM claimed"
+    } else {
+        // a database from before those columns (see `is_undefined_column`)
+        "INSERT INTO servers (id, cluster_id, name, created_at) \
+         SELECT $4::uuid, cluster_id, $5::text, NOW() FROM claimed"
+    };
+    format!(
+        "WITH claimed AS ( \
+           DELETE FROM cluster_join_otps \
+           WHERE cluster_id = (SELECT id FROM clusters WHERE id = $1 FOR KEY SHARE) \
+             AND otp = $2 AND expires_at > $3 \
+           RETURNING cluster_id \
+         ), new_server AS ( \
+           {server_insert} \
+           RETURNING id \
+         ), new_license AS ( \
+           INSERT INTO licenses \
+             (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
+           SELECT $7::uuid, $6::uuid, 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, $6::uuid \
+           FROM new_server \
+           RETURNING id \
+         ), new_assignment AS ( \
+           INSERT INTO server_license_assignments \
+             (id, server_id, license_id, activates_at) \
+           SELECT $8::uuid, new_server.id, new_license.id, CURRENT_DATE \
+           FROM new_server, new_license \
+           RETURNING id \
+         ), spent_unified AS ( \
+           DELETE FROM otps \
+           WHERE otp_type = 'cluster_join' \
+             AND subject_id IN (SELECT cluster_id FROM claimed) \
+           RETURNING subject_id \
+         ), audit AS ( \
+           INSERT INTO audit_log \
+             (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata) \
+           SELECT gen_random_uuid(), claimed.cluster_id, 'Agent', new_server.id, 'AgentEnroll', \
+                  'Server', new_server.id, \
+                  jsonb_build_object('serverId', new_server.id::text, \
+                                     'clusterId', claimed.cluster_id::text) \
+           FROM claimed, new_server, new_assignment \
+           RETURNING id \
+         ) \
+         SELECT id FROM new_assignment"
+    )
+}
+
+/// Spends the stored join code of the cluster and creates the server, its trial licence and the
+/// licence's assignment, all or nothing (VEZHA-166). `Ok(true)`: this call spent the code and
+/// the three rows exist. `Ok(false)`: this call did not (the code was spent by a join that was
+/// faster, replaced by a new one, or expired since the check): nothing was written. `Err`: a
+/// statement error; nothing was written and the code is as it was, so a later join with it works.
+///
+/// An error whose cause is a lost connection leaves it unknown whether the statement ran (the
+/// server may have committed it before the answer was lost): like every step after the code
+/// check it is NOT run again (VEZHA-231), the caller gets the failure and the agent's own retry
+/// finds either the server's code spent or still stored.
+async fn redeem_join_otp(client: &Client, join: JoinRedeem<'_>) -> Result<bool, Status> {
+    let license_id = Uuid::new_v4();
+    let assignment_id = Uuid::new_v4();
+    let full = client
+        .query_opt(
+            redeem_join_otp_sql(true).as_str(),
             &[
-                &server_id,
-                &cluster_id,
-                &hostname,
-                &hostname,
-                &os,
-                &"",
-                &false,
-                &"Active",
+                &join.cluster_id,
+                &join.otp,
+                &join.now,
+                &join.server_id,
+                &join.hostname,
+                &join.owner_id,
+                &license_id,
+                &assignment_id,
+                &join.os,
             ],
         )
         .await;
-    match full_insert {
-        Ok(_) => Ok(()),
-        Err(err) if is_undefined_column(&err) => {
-            client
-                .execute(
-                    "INSERT INTO servers (id, cluster_id, name, created_at) VALUES ($1, $2, $3, NOW())",
-                    &[&server_id, &cluster_id, &hostname],
-                )
-                .await
-                .map_err(db_status)?;
-            Ok(())
-        }
-        Err(err) => Err(db_status(err)),
+    let row = match full {
+        Ok(row) => row,
+        Err(err) if is_undefined_column(&err) => client
+            .query_opt(
+                redeem_join_otp_sql(false).as_str(),
+                &[
+                    &join.cluster_id,
+                    &join.otp,
+                    &join.now,
+                    &join.server_id,
+                    &join.hostname,
+                    &join.owner_id,
+                    &license_id,
+                    &assignment_id,
+                ],
+            )
+            .await
+            .map_err(db_status)?,
+        Err(err) => return Err(db_status(err)),
+    };
+    if row.is_some() {
+        info!(server_id = %join.server_id, %license_id, "issued 30-day trial license");
     }
+    Ok(row.is_some())
 }
 
-async fn consume_join_otp(client: &Client, cluster_id: Uuid) -> Result<(), Status> {
-    client
-        .execute(
-            "DELETE FROM cluster_join_otps WHERE cluster_id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(db_status)?;
-    Ok(())
-}
+/// The reconnect redemption (VEZHA-167): ONE statement that spends the stored code of the
+/// server (the legacy row), deletes the unified `otps` row of the same code (`server_reconnect`
+/// for this server; no other row is matched) and writes the one `AgentReconnect` row, read
+/// FROM the server's own row (so none is written for a server that is gone). The actor is the
+/// server (`actor_type = 'Agent'`, `actor_id` is NOT NULL); the metadata is the two ids and
+/// never the code. No transaction: the pool's single connection is shared (VEZHA-166). A failing
+/// statement leaves the codes as they were and the caller fails. `$1` the server.
+///
+/// The audit row has a foreign key to the cluster, so the statement needs the cluster's row; a
+/// deletion of the cluster locks it first and cascades to the server and its codes. Both deletes
+/// therefore lock the cluster's row (`FOR KEY SHARE`, an uncorrelated InitPlan evaluated before
+/// the first row is touched) BEFORE the code's row, the order of the deletion, as the join's
+/// claim does: with the opposite order the two waited for each other and Postgres ended the
+/// cycle after 1 s by aborting one side (VEZHA-167 QA, `a_reconnect_that_meets_a_cluster_deletion...`).
+///
+/// The order of the two deletes among themselves matters too, and it is the REVERSE of the text:
+/// the executor runs data-modifying steps that nothing reads in the opposite order of their
+/// definition, so `spent_unified` takes the unified row before `consumed` takes the per-table
+/// row, the order of `DELETE_SERVER_SQL` (the unified row first, the per-table row by cascade at
+/// the end); a swap of the two would form a lock cycle with a server deletion (VEZHA-167 TL,
+/// `a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle`).
+const CONSUME_RECONNECT_OTP_SQL: &str = "\
+WITH consumed AS ( \
+  DELETE FROM server_reconnect_otps WHERE server_id = $1 \
+    AND (SELECT id FROM clusters \
+         WHERE id = (SELECT cluster_id FROM servers WHERE id = $1) FOR KEY SHARE) IS NOT NULL \
+  RETURNING server_id \
+), spent_unified AS ( \
+  DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1 \
+    AND (SELECT id FROM clusters \
+         WHERE id = (SELECT cluster_id FROM servers WHERE id = $1) FOR KEY SHARE) IS NOT NULL \
+  RETURNING subject_id \
+), audit AS ( \
+  INSERT INTO audit_log \
+    (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata) \
+  SELECT gen_random_uuid(), s.cluster_id, 'Agent', s.id, 'AgentReconnect', 'Server', s.id, \
+         jsonb_build_object('serverId', s.id::text, 'clusterId', s.cluster_id::text) \
+  FROM servers s WHERE s.id = $1 \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
 
 async fn consume_reconnect_otp(client: &Client, server_id: Uuid) -> Result<(), Status> {
     client
-        .execute(
-            "DELETE FROM server_reconnect_otps WHERE server_id = $1",
-            &[&server_id],
-        )
+        .query_one(CONSUME_RECONNECT_OTP_SQL, &[&server_id])
         .await
         .map_err(db_status)?;
     Ok(())
@@ -3659,7 +6516,7 @@ async fn consume_reconnect_otp(client: &Client, server_id: Uuid) -> Result<(), S
 
 async fn ensure_server_exists(client: &Client, server_id: Uuid) -> Result<(), Status> {
     if !server_exists(client, server_id).await? {
-        return Err(Status::not_found("[0x000C000B] Server not found"));
+        return Err(fixed(Code::NotFound, "[0x000C000B] Server not found"));
     }
     Ok(())
 }
@@ -3675,70 +6532,326 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 /// TASK-039-A residual — verify the Hello's HMAC against the
 /// server's stored identity secret.
 ///
-/// Returns `Ok(true)` to accept the Hello, `Ok(false)` to reject:
-///   * No secret stored yet → legacy agent, accept (transitional).
-///   * Secret stored, no HMAC fields on the Hello → reject.
-///   * Secret stored, HMAC mismatches → reject.
-///   * Secret stored, timestamp outside ±120 s of now → reject.
-///   * All present and matching → accept.
+///   * No such server → refused (cause `UnknownServer`), after the SAME single query and the
+///     SAME proof computation as a server that exists (VEZHA-176, see [`check_identity_proof`]).
+///   * Server without a secret that HAS been seen (`last_seen_at` is set: it connected before, so
+///     it is a legacy server in service) → [`HelloIdentity::Legacy`], accepted (transitional; no
+///     proof is looked at).
+///   * Server without a secret that was NEVER seen (`last_seen_at IS NULL`: enrolled, but MintCert
+///     never completed, or a legacy row that never connected) → refused (cause
+///     `NoSecretNeverSeen`), after the same single query and the same proof computation as an
+///     unknown server, so the answer and its work are those of any other refusal (VEZHA-158).
+///     Nothing sets `last_seen_at` before the first hello (the hello itself, after this check,
+///     and the presence refresh of a stream that already passed it, are the only writers).
+///   * Secret stored, no HMAC fields on the Hello → refused.
+///   * Secret stored, HMAC mismatches → refused.
+///   * Secret stored, timestamp outside ±120 s of now → refused.
+///   * All present and matching → [`HelloIdentity::Proven`] (the one case whose nonce is
+///     remembered by the caller, VEZHA-159: a proof is good once).
+///
+/// The caller answers every refusal with [`identity_refusal`], whatever the cause: the cause is
+/// for the server log only.
 ///
 /// Bubbles `Err(Status)` only on DB-access failures.
-async fn verify_hello_identity(
+pub(crate) async fn verify_hello_identity(
     db: &Client,
     server_id: Uuid,
     hello: &grpc::Hello,
-) -> Result<bool, Status> {
+) -> Result<HelloIdentity, Status> {
     let row = db
         .query_opt(
-            "SELECT identity_secret FROM servers WHERE id = $1",
+            "SELECT identity_secret, last_seen_at IS NOT NULL AS seen FROM servers WHERE id = $1",
             &[&server_id],
         )
         .await
         .map_err(db_status)?;
-    let secret: Option<Vec<u8>> = row.and_then(|r| r.get("identity_secret"));
-    let Some(secret) = secret else {
-        // Legacy path — no secret yet; accept until the agent mints
-        // its next cert. Phase 2 will flip this to "reject if older
-        // than the rollout grace window".
-        return Ok(true);
+    let mut never_seen_without_secret = false;
+    let (key, known): (Vec<u8>, bool) = match row {
+        // no such server: the proof is checked against a fixed key, so that this branch does the
+        // work of the others (a proof that fails whatever it says)
+        None => (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false),
+        Some(row) => match row.get::<_, Option<Vec<u8>>>("identity_secret") {
+            Some(secret) => (secret, true),
+            None if row.get::<_, bool>("seen") => {
+                // Legacy path: no secret, but the server has connected before (a legacy server in
+                // service). Accepted until the reject-all cutover (VEZHA-158 slice B, owner-gated,
+                // see rust-backend/TESTING.md).
+                return Ok(HelloIdentity::Legacy);
+            }
+            None => {
+                // VEZHA-158: no secret and never seen, so there is nothing a bare id may open:
+                // checked like an unknown server (the fixed key, the same work, the same answer);
+                // only the cause in the log tells it apart.
+                never_seen_without_secret = true;
+                (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false)
+            }
+        },
     };
-
-    if hello.identity_hmac_hex.is_empty()
-        || hello.identity_nonce_hex.is_empty()
-        || hello.identity_timestamp == 0
-    {
-        return Ok(false);
+    // VEZHA-159 TL: the proof's MAC runs over the session id and the nonce BEFORE anything is
+    // verified, and both are the peer's strings (up to the 4 MiB message limit: ~166 ms of HMAC
+    // in a debug build, per unauthenticated hello). A real agent sends a UUID, 32 hex characters
+    // and 64 hex characters, so a field over the cap is not one: refused like every other
+    // unproven hello, whether or not the id is a server (the cap does not depend on `known`).
+    if identity_fields_too_long(hello) {
+        return Ok(HelloIdentity::Refused(IdentityCause::FieldTooLong));
     }
-
-    // Replay window: ±120 s. Agent and backend should be NTP-synced;
-    // 2 minutes is generous for clock skew without giving attackers
-    // a useful window for capture-and-replay.
-    let now_unix = datetime::unix_now();
-    if (now_unix - hello.identity_timestamp).abs() > 120 {
-        return Ok(false);
+    match check_identity_proof(&key, known, server_id, hello, datetime::unix_now()) {
+        Ok(()) => Ok(HelloIdentity::Proven),
+        Err(IdentityCause::UnknownServer) if never_seen_without_secret => {
+            Ok(HelloIdentity::Refused(IdentityCause::NoSecretNeverSeen))
+        }
+        Err(cause) => Ok(HelloIdentity::Refused(cause)),
     }
+}
+
+/// Logs the real cause of a refused hello, with the server id and nothing the peer chose.
+///
+/// A hello for an id that is NOT a server is the one refusal an unauthenticated peer can repeat
+/// without knowing anything (a stranger needs no id, no secret, no certificate), and it is a line
+/// this ticket added: the refusals of a real server keep one line each, as before, because the
+/// operator reads from them which agent has the wrong secret or clock. So the line of an unknown
+/// id is bounded like the other warnings an outsider can provoke (the [`crate::WarnThrottle`] of
+/// VEZHA-213, as in [`owner_gate`]): one line per window for the whole process, counting what it
+/// held back.
+fn log_identity_refusal(
+    unknown_server_throttle: &crate::WarnThrottle,
+    now: std::time::Instant,
+    window: StdDuration,
+    server_id: Uuid,
+    cause: IdentityCause,
+) {
+    // a hello for an id that is not a server, or for a server that never finished its enrolment
+    // (VEZHA-158), is repeatable by a peer that knows nothing but an id: both are bounded
+    let held_back = if matches!(
+        cause,
+        IdentityCause::UnknownServer | IdentityCause::NoSecretNeverSeen
+    ) {
+        match unknown_server_throttle.admit(now, window) {
+            Some(held_back) => held_back,
+            None => return,
+        }
+    } else {
+        0
+    };
+    warn!(
+        %server_id,
+        cause = cause.as_log(),
+        similar_refusals_held_back = held_back,
+        "rejecting Hello: identity not proven"
+    );
+}
+
+/// Bounds the log line of a hello for an id that is not a server: one per window, for the whole
+/// process.
+static UNKNOWN_SERVER_HELLO_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+#[cfg(not(test))]
+const UNKNOWN_SERVER_HELLO_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+/// No window in a test process: the tests of the suites share one process and one log, and the
+/// ones that read the line of their own hello must not depend on which test spoke first. The
+/// throttle itself is tested through [`log_identity_refusal`] with its own throttle and window.
+#[cfg(test)]
+const UNKNOWN_SERVER_HELLO_WARN_WINDOW: StdDuration = StdDuration::ZERO;
+
+/// The key the proof of a hello for an id that is not a server is computed against (VEZHA-176).
+/// Fixed, not secret: it only has to make that branch spend the time of the others.
+pub(crate) const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-proof-key-1";
+
+/// The window of the proof's timestamp around the server's clock, in seconds. Agent and backend
+/// should be NTP-synced; 2 minutes is generous for clock skew without giving attackers a useful
+/// window for capture-and-replay: the nonce of a proof that verified is remembered for this window
+/// plus a margin (VEZHA-159, `nonce_cache`), so a hello replayed inside the window is refused with
+/// the answer of a wrong proof (pinned by `handshake_identity_matrix`). The memory is per process
+/// unless Redis is configured.
+const IDENTITY_PROOF_WINDOW_SECS: u64 = 120;
+
+/// The longest session id, nonce or proof (in bytes) a hello may carry for its identity proof to
+/// be looked at at all (VEZHA-159 TL). The agent sends a UUID (36), 32 hex characters (the 16
+/// random bytes of the nonce) and 64 hex characters (the HMAC-SHA256); this is eight times the
+/// longest of them. The reason it exists: the MAC is computed over these strings before the proof
+/// is verified, and they may be megabytes.
+pub(crate) const IDENTITY_FIELD_MAX_BYTES: usize = 256;
+
+fn identity_fields_too_long(hello: &grpc::Hello) -> bool {
+    hello.session_id.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_nonce_hex.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_hmac_hex.len() > IDENTITY_FIELD_MAX_BYTES
+}
+
+/// What the identity check of a hello came to.
+pub(crate) enum HelloIdentity {
+    /// The server has a secret and the hello proved it.
+    Proven,
+    /// The server has no secret (a legacy agent): admitted without a proof.
+    Legacy,
+    /// Not proven; the cause is for the log, never for the peer.
+    Refused(IdentityCause),
+}
+
+/// Why a hello did not prove an identity. NEVER put on the wire: [`identity_refusal`] is the one
+/// answer for all of them (VEZHA-176).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityCause {
+    /// The proof verified, but its nonce was already used inside the window (VEZHA-159).
+    Replayed,
+    /// The session id, the nonce or the proof is longer than [`IDENTITY_FIELD_MAX_BYTES`].
+    FieldTooLong,
+    UnknownServer,
+    /// The server exists but has no identity secret and was never seen (VEZHA-158): it did not
+    /// finish its enrolment (no MintCert), so a bare id is no identity. Answered as an unknown
+    /// server; the cause only tells the operator's log apart.
+    NoSecretNeverSeen,
+    ProofMissing,
+    TimestampOutsideWindow,
+    ProofNotHex,
+    ProofMismatch,
+}
+
+impl IdentityCause {
+    /// A fixed word for the server log (no value of the peer).
+    fn as_log(self) -> &'static str {
+        match self {
+            Self::Replayed => "nonce already used (replay)",
+            Self::FieldTooLong => "session id, nonce or proof too long",
+            Self::UnknownServer => "unknown server",
+            Self::NoSecretNeverSeen => {
+                "no identity secret and never seen (enrolment not completed)"
+            }
+            Self::ProofMissing => "proof fields missing",
+            Self::TimestampOutsideWindow => "timestamp outside the window",
+            Self::ProofNotHex => "proof is not hex",
+            Self::ProofMismatch => "proof does not match",
+        }
+    }
+}
+
+/// The proof check of a hello against `key`, with NO early exit: the timestamp, the encoding of the
+/// proof and the HMAC are all computed whatever the first of them says, and the comparison is
+/// `constant_time_eq`. A server that does not exist is checked against a fixed dummy key
+/// (`known == false`) and fails after the same work as a wrong proof, so the time of the answer
+/// does not tell the cases apart (VEZHA-176; no sleeps). The cause reported is the first that
+/// applies, in the order of the checks: unknown, missing fields, timestamp, encoding, mismatch.
+fn check_identity_proof(
+    key: &[u8],
+    known: bool,
+    server_id: Uuid,
+    hello: &grpc::Hello,
+    now_unix: i64,
+) -> Result<(), IdentityCause> {
+    let fields_present = !hello.identity_hmac_hex.is_empty()
+        && !hello.identity_nonce_hex.is_empty()
+        && hello.identity_timestamp != 0;
+    let in_window = now_unix.abs_diff(hello.identity_timestamp) <= IDENTITY_PROOF_WINDOW_SECS;
 
     let payload = format!(
         "identity_v1|{server_id}|{}|{}|{}",
         hello.session_id, hello.identity_nonce_hex, hello.identity_timestamp,
     );
+    let expected = identity_mac(key, payload.as_bytes());
+    let provided = hex::decode(&hello.identity_hmac_hex);
+    // the comparison is made on EVERY branch (an empty slice stands in for a proof that is not
+    // hex, for a key the HMAC refused), and its result is combined with `&`, not `&&`: nothing
+    // short-circuits it away (the structural guard of `hello_refusal_tests` counts the calls)
+    let equal = identity_compare(
+        expected.as_deref().unwrap_or_default(),
+        provided.as_deref().unwrap_or_default(),
+    );
+    let matches = equal & expected.is_some() & provided.is_ok();
 
-    use hmac::{Hmac, Mac};
-    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&secret) {
-        Ok(m) => m,
-        Err(_) => return Ok(false),
-    };
-    mac.update(payload.as_bytes());
-
-    let Ok(provided) = hex::decode(&hello.identity_hmac_hex) else {
-        return Ok(false);
-    };
-    Ok(mac.verify_slice(&provided).is_ok())
+    if !known {
+        Err(IdentityCause::UnknownServer)
+    } else if !fields_present {
+        Err(IdentityCause::ProofMissing)
+    } else if !in_window {
+        Err(IdentityCause::TimestampOutsideWindow)
+    } else if provided.is_err() {
+        Err(IdentityCause::ProofNotHex)
+    } else if !matches {
+        Err(IdentityCause::ProofMismatch)
+    } else {
+        Ok(())
+    }
 }
 
-fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(value)
-        .map_err(|_| Status::invalid_argument(format!("[0x000C000C] invalid {field_name}")))
+/// The HMAC of the proof's payload under `key` (None only for a key the HMAC refuses, which
+/// HMAC-SHA256 does not do for any length). The ONE place the proof's MAC is computed: every
+/// branch of [`check_identity_proof`] calls it exactly once.
+fn identity_mac(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    proof_work::record_mac(key);
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).ok()?;
+    mac.update(payload);
+    Some(mac.finalize().into_bytes().to_vec())
+}
+
+/// The ONE comparison of a computed proof with the one the peer sent (constant time in the
+/// content); every branch of [`check_identity_proof`] calls it exactly once.
+fn identity_compare(expected: &[u8], provided: &[u8]) -> bool {
+    #[cfg(test)]
+    proof_work::record_compare();
+    crate::constant_time_eq(expected, provided)
+}
+
+/// Test seam (VEZHA-176 QA): counts, per thread, the proof computations and comparisons of
+/// [`check_identity_proof`] and remembers the key of the last computation, so that a test can
+/// assert that every refusal branch did the work and used a key, instead of reading the source.
+#[cfg(test)]
+pub(crate) mod proof_work {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct ProofWork {
+        pub(crate) macs: u32,
+        pub(crate) compares: u32,
+        pub(crate) last_key: Vec<u8>,
+    }
+
+    thread_local! {
+        static WORK: RefCell<ProofWork> = RefCell::new(ProofWork::default());
+    }
+
+    pub(super) fn record_mac(key: &[u8]) {
+        WORK.with(|w| {
+            let mut w = w.borrow_mut();
+            w.macs += 1;
+            w.last_key = key.to_vec();
+        });
+    }
+
+    pub(super) fn record_compare() {
+        WORK.with(|w| w.borrow_mut().compares += 1);
+    }
+
+    /// The work done on this thread since the last call (and resets it).
+    pub(crate) fn take() -> ProofWork {
+        WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
+    }
+}
+
+/// The ONE answer to a hello whose identity was not proven (VEZHA-176): an unknown server id, a
+/// server with a secret and a missing, stale, future, malformed or wrong proof. Same reason, same
+/// text, byte for byte, so that an unauthenticated peer learns nothing about which server ids
+/// exist or what part of the proof was wrong; the cause is in the server log with the server id.
+///
+/// The reason is `INVALID_CERT`, the one of the four existing reasons that does not say "no such
+/// server" (`SERVER_NOT_FOUND`, what every refusal used to say, told the peer exactly that) and
+/// that is true of every case: the hello's proof is what failed. The real agent does not branch on
+/// the reason (`agent/src/grpc/stream.rs` logs `{reason:?} - {message}` and retries), so what
+/// makes the answer actionable for an agent whose secret is stale is the TEXT: it names the
+/// server id, the identity secret and the clock, and the way out (re-enrol).
+fn identity_refusal() -> grpc::Welcome {
+    rejected_welcome_with(grpc::RejectionReason::InvalidCert, IDENTITY_REFUSAL_TEXT)
+}
+
+/// The text of [`identity_refusal`]. A server-side code (`0x000C0016`) ties the line the agent
+/// logs to the operator's side.
+const IDENTITY_REFUSAL_TEXT: &str = "[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
+
+/// `refusal` is the whole answer text (`[0x000C000C] invalid <field>`): it names the request FIELD,
+/// a constant of the call site, never the value (VEZHA-253: the text is a `&'static str`, so a
+/// value cannot be interpolated into it).
+fn parse_uuid(value: &str, refusal: &'static str) -> Result<Uuid, Status> {
+    Uuid::parse_str(value).map_err(|_| fixed(Code::InvalidArgument, refusal))
 }
 
 fn to_prost_timestamp(timestamp: Timestamp) -> prost_types::Timestamp {
@@ -3765,8 +6878,8 @@ fn parse_env_i32(key: &str, default_value: i32) -> i32 {
 }
 
 fn db_status(err: tokio_postgres::Error) -> Status {
-    error!(?err, "grpc database operation failed");
-    let mut status = Status::internal("[0x000C000D] database operation failed");
+    error!(error = %crate::error_chain(&err), "grpc database operation failed");
+    let mut status = fixed(Code::Internal, "[0x000C000D] database operation failed");
     // The class is decided HERE, where the driver's error is still typed (VEZHA-231). The text
     // is one fixed text for every database failure (VEZHA-182) and says nothing about the class;
     // the marker travels in the status's in-process `source`, which tonic never puts on the wire.
@@ -3869,7 +6982,8 @@ where
                 what,
                 "database connection was closed, retrying this step once"
             );
-            pool.force_reconnect().await;
+            pool.force_reconnect_as(crate::CallerClass::Unauthenticated)
+                .await;
             step().await
         }
         other => other,
@@ -4007,4 +7121,43 @@ mod db_outage_tests;
 mod enrolment_retry_tests;
 
 #[cfg(test)]
+mod pool_cooldown_tests;
+
+#[cfg(test)]
 mod tunnel_consumer_tests;
+
+#[cfg(test)]
+mod tunnel_closed_tests;
+
+#[cfg(test)]
+mod tunnel_end_tests;
+
+#[cfg(test)]
+mod tunnel_generation_tests;
+
+#[cfg(test)]
+mod tunnel_out_ownership_tests;
+
+#[cfg(test)]
+pub(crate) mod tunnel_out_qa_tests;
+
+#[cfg(test)]
+mod agent_frames_tests;
+
+#[cfg(test)]
+mod hello_refusal_tests;
+
+#[cfg(test)]
+mod policy_loop_bound_tests;
+
+#[cfg(test)]
+mod message_limits_tests;
+
+#[cfg(test)]
+mod command_waiter_tests;
+
+#[cfg(test)]
+mod mint_token_tests;
+
+#[cfg(test)]
+mod ingest_gate_binding_tests;

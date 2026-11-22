@@ -1,0 +1,15 @@
+PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"comparator":">","metricKey":"mem.used_pct"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x00050020",
+  "error": "comparator must be one of: Above, above, Below, below"
+}
+
+database rows, before -> after the call:
+  alert rules: 5 -> 5

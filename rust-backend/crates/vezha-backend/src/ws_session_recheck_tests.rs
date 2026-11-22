@@ -219,6 +219,9 @@ trait World {
     fn auth(&self, who: Who) -> AuthContext;
     fn server(&self) -> Uuid;
     async fn apply(&self, change: Change);
+    /// Makes the stored rows say what `auth` says (VEZHA-215: a tick of a stream that shows full
+    /// command lines asks the stored platform-admin flag again). Nothing to do without a database.
+    async fn store_the_platform_admin_flag(&self) {}
 }
 
 async fn verdicts<W: World>(world: &W, who: Who) -> Verdicts {
@@ -228,7 +231,11 @@ async fn verdicts<W: World>(world: &W, who: Who) -> Verdicts {
         server_id,
         auth: auth.clone(),
     };
-    let member = SessionRecheck::ServerAccess { server_id, auth };
+    let member = SessionRecheck::ServerAccess {
+        server_id,
+        auth,
+        full_command_lines: None,
+    };
     (
         session_tick(world.state(), user_id, &remote).await,
         session_tick(world.state(), user_id, &member).await,
@@ -481,6 +488,7 @@ fn only_a_refusal_of_the_gate_ends_the_session() {
                 status,
                 code,
                 message: String::new(),
+                retry_after: None,
             }),
         )
     };
@@ -515,9 +523,9 @@ fn only_a_refusal_of_the_gate_ends_the_session() {
         KEEP
     );
     assert_eq!(
-        answer(StatusCode::INTERNAL_SERVER_ERROR, 0x0009_0001),
+        answer(StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001),
         KEEP,
-        "pool cannot connect"
+        "pool cannot connect (a 503 since VEZHA-214)"
     );
     assert_eq!(
         answer(StatusCode::INTERNAL_SERVER_ERROR, 0x0003_0023),
@@ -579,7 +587,13 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
         let err = has_cluster_membership_with(&state, cluster, &auth, LookupFailure::Surface)
             .await
             .expect_err("the watchdog is told the lookup failed");
-        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR, "{round}");
+        // a failed statement is the lookup's own 500; no connection is the pool's 503 (VEZHA-214)
+        let expected = if round == "no connection" {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        assert_eq!(err.status, expected, "{round}");
         assert!(!is_access_refusal(&err), "{round}: not a refusal");
     }
     assert_eq!(
@@ -614,6 +628,7 @@ async fn a_tick_that_cannot_read_the_status_keeps_every_kind_of_session() {
         SessionRecheck::ServerAccess {
             server_id: server,
             auth: auth.clone(),
+            full_command_lines: None,
         },
         // a captured platform admin: the flag is not read, so nothing is decided either
         SessionRecheck::RemoteControl {
@@ -623,6 +638,7 @@ async fn a_tick_that_cannot_read_the_status_keeps_every_kind_of_session() {
         SessionRecheck::ServerAccess {
             server_id: server,
             auth: platform,
+            full_command_lines: None,
         },
     ] {
         assert_eq!(session_tick(&state, user, &recheck).await, KEEP);
@@ -644,6 +660,7 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
     let member = |who| SessionRecheck::ServerAccess {
         server_id: world.server,
         auth: world.auth(who),
+        full_command_lines: None,
     };
     // (name, task): two authorised sessions that must survive and four that will be revoked
     let spawn_ws = |recheck: SessionRecheck, who: Who| {
@@ -794,6 +811,7 @@ fn rechecks(user: Uuid, server: Uuid) -> [SessionRecheck; 3] {
         SessionRecheck::ServerAccess {
             server_id: server,
             auth,
+            full_command_lines: None,
         },
     ]
 }
@@ -1011,7 +1029,7 @@ async fn sessions_that_wait_on_the_same_stalled_connection_log_one_warning() {
 /// first tick could never do.
 #[tokio::test]
 async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_next() {
-    for kind in [Kind::Tunnel, Kind::Stream] {
+    for kind in [Kind::Tunnel, Kind::Stream, Kind::StreamWithCommandLines] {
         let fake = FaultyPostgres::never_answering_a_query().await;
         let (state, user, server) = state_on(&fake).await;
         let state = Arc::new(state);
@@ -1029,13 +1047,10 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
                 },
                 std::future::pending::<()>(),
             )),
-            Kind::Stream => tokio::spawn(session_watchdog(
+            Kind::Stream | Kind::StreamWithCommandLines => tokio::spawn(session_watchdog(
                 state.clone(),
                 user,
-                SessionRecheck::ServerAccess {
-                    server_id: server,
-                    auth,
-                },
+                stream_recheck(kind, server, auth),
             )),
         };
         // let the watchdog create its interval before the clock moves
@@ -1506,6 +1521,14 @@ impl World for DatabaseWorld {
         self.server
     }
 
+    async fn store_the_platform_admin_flag(&self) {
+        self.sql(&format!(
+            "UPDATE app_users SET is_admin = true WHERE id = '{}'",
+            self.user(Who::Platform)
+        ))
+        .await;
+    }
+
     async fn apply(&self, change: Change) {
         let (cluster, server) = (self.cluster, self.server);
         match change {
@@ -1599,7 +1622,7 @@ async fn db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree() {
                 let admitted = reject_if_blocked_or_deleted(world.state(), &user)
                     .await
                     .is_ok()
-                    && require_server_cluster_admin_db(&world.client, world.server(), &auth)
+                    && require_server_cluster_admin_db(&world.client, None, world.server(), &auth)
                         .await
                         .is_ok();
                 let recheck = SessionRecheck::RemoteControl {
@@ -1655,6 +1678,19 @@ async fn db_a_gate_whose_lookup_fails_keeps_the_session_and_the_next_tick_decide
 enum Kind {
     Tunnel,
     Stream,
+    /// The stream that STARTED with full process command lines (VEZHA-215): its tick asks the
+    /// role ladder as well, a removed member must end it all the same.
+    StreamWithCommandLines,
+}
+
+/// The re-check a `Kind::Stream*` runs.
+fn stream_recheck(kind: Kind, server: Uuid, auth: AuthContext) -> SessionRecheck {
+    SessionRecheck::ServerAccess {
+        server_id: server,
+        auth,
+        full_command_lines: matches!(kind, Kind::StreamWithCommandLines)
+            .then(|| Arc::new(AtomicBool::new(true))),
+    }
 }
 
 async fn outage_then_revocation(kind: Kind) {
@@ -1681,13 +1717,10 @@ async fn outage_then_revocation(kind: Kind) {
             },
             std::future::pending::<()>(),
         )),
-        Kind::Stream => tokio::spawn(session_watchdog(
+        Kind::Stream | Kind::StreamWithCommandLines => tokio::spawn(session_watchdog(
             app.state.clone(),
             user,
-            SessionRecheck::ServerAccess {
-                server_id: server,
-                auth,
-            },
+            stream_recheck(kind, server, auth),
         )),
     };
     // let the watchdog create its interval before the clock moves
@@ -1718,7 +1751,7 @@ async fn outage_then_revocation(kind: Kind) {
     tokio::time::sleep(StdDuration::from_millis(200)).await;
     assert!(
         !task.is_finished(),
-        "{kind:?}: the outage lasts, so does the session (no bound: VEZHA-214)"
+        "{kind:?}: the outage lasts, so does the session (2 unanswered ticks, below the limit: VEZHA-214)"
     );
 
     // the database is back: the next tick sees the removal
@@ -1773,13 +1806,10 @@ async fn blackhole_then_revocation(kind: Kind) {
             },
             std::future::pending::<()>(),
         )),
-        Kind::Stream => tokio::spawn(session_watchdog(
+        Kind::Stream | Kind::StreamWithCommandLines => tokio::spawn(session_watchdog(
             app.state.clone(),
             user,
-            SessionRecheck::ServerAccess {
-                server_id: server,
-                auth,
-            },
+            stream_recheck(kind, server, auth),
         )),
     };
     // let the watchdog create its interval before the clock moves
@@ -1827,7 +1857,7 @@ async fn blackhole_then_revocation(kind: Kind) {
     tokio::time::sleep(StdDuration::from_millis(200)).await;
     assert!(
         !task.is_finished(),
-        "{kind:?}: the outage lasts, so does the session (no bound: VEZHA-214)"
+        "{kind:?}: the outage lasts, so does the session (2 unanswered ticks, below the limit: VEZHA-214)"
     );
 
     // the network is back: the next tick can reach the database and closes the revoked session
@@ -1850,6 +1880,149 @@ async fn db_a_blackhole_cannot_hold_a_removed_admins_tunnel_past_the_first_tick_
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_blackhole_cannot_hold_a_removed_members_stream_past_the_first_tick_that_can_ask() {
     blackhole_then_revocation(Kind::Stream).await;
+}
+
+/// VEZHA-214 against the real database: the bound on the unanswered ticks, with the limit at 3.
+/// A cut database; a member's (Viewer's) stream and its count: two unanswered ticks, an answered
+/// one (the database is back: the member is still a member, so the session is kept and the count
+/// is RESET), two more unanswered ones (4 in all, but not 3 in a row: still open), and the third
+/// in a row ends it. Five administrators' sessions (the Admin's tunnel, the Admin's stream with
+/// full command lines, a platform admin's dashboard socket and stream, an Admin member's
+/// tunnel) are open throughout, through the answered tick too.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_unanswered_ticks_end_a_members_session_at_the_limit_an_answer_resets_and_admins_stay() {
+    let (db, _client, users, _cluster, _other, server) = DatabaseWorld::seed(false).await;
+    let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
+    let app = TestApp::builder()
+        .database_through(db, endpoint.url())
+        .build()
+        .await;
+    let pool = app.state.business_db.clone().unwrap();
+    let mut state = (*app.state).clone();
+    state.session_unanswered_tick_limit = 3;
+    let state = Arc::new(state);
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    let auth = |name: &str, is_admin: bool| AuthContext {
+        user_id: users[name],
+        is_admin,
+    };
+    let viewer = users["viewer"];
+    let member_stream = tokio::spawn(session_watchdog(
+        state.clone(),
+        viewer,
+        stream_recheck(Kind::Stream, server, auth("viewer", false)),
+    ));
+    let admins = vec![
+        (
+            "admin tunnel",
+            tokio::spawn(run_ws_with_session_watchdog(
+                state.clone(),
+                users["admin"],
+                SessionRecheck::RemoteControl {
+                    server_id: server,
+                    auth: auth("admin", false),
+                },
+                std::future::pending::<()>(),
+            )),
+        ),
+        (
+            "admin stream with command lines",
+            tokio::spawn(session_watchdog(
+                state.clone(),
+                users["admin"],
+                stream_recheck(Kind::StreamWithCommandLines, server, auth("admin", false)),
+            )),
+        ),
+        (
+            "platform dashboard",
+            tokio::spawn(run_ws_with_session_watchdog(
+                state.clone(),
+                users["platform"],
+                SessionRecheck::PlatformAdmin,
+                std::future::pending::<()>(),
+            )),
+        ),
+        (
+            "platform stream",
+            tokio::spawn(session_watchdog(
+                state.clone(),
+                users["platform"],
+                stream_recheck(Kind::Stream, server, auth("platform", true)),
+            )),
+        ),
+        (
+            "owner tunnel",
+            tokio::spawn(run_ws_with_session_watchdog(
+                state.clone(),
+                users["owner"],
+                SessionRecheck::RemoteControl {
+                    server_id: server,
+                    auth: auth("owner", false),
+                },
+                std::future::pending::<()>(),
+            )),
+        ),
+    ];
+    // let the watchdogs create their intervals before the clock moves
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    // a tick that gets through (each of the six sessions asks) and one that cannot
+    let tick = || async {
+        let_the_watchdog_run().await;
+        tokio::time::sleep(StdDuration::from_millis(500)).await;
+    };
+    endpoint.cut();
+    wait_until_closed(&pool).await;
+    tick().await;
+    tick().await;
+    assert!(!member_stream.is_finished(), "2 unanswered ticks: kept");
+
+    endpoint.restore();
+    tick().await;
+    assert!(
+        !member_stream.is_finished(),
+        "the database answered: the member is still a member, the session stays"
+    );
+
+    endpoint.cut();
+    wait_until_closed(&pool).await;
+    tick().await;
+    tick().await;
+    assert!(
+        !member_stream.is_finished(),
+        "2 unanswered ticks after an answered one: the count was reset, not 4 in a row"
+    );
+    tick().await;
+    assert!(
+        member_stream.is_finished(),
+        "the 3rd unanswered tick in a row ends the member's session"
+    );
+    let log = log.text();
+    assert!(
+        log.contains("SESSION_UNANSWERED_TICK_LIMIT")
+            && log.contains(&viewer.to_string())
+            && log.contains("unanswered_ticks=3"),
+        "the end is logged: {log}"
+    );
+
+    // the outage goes on, far past the limit: the administrators' sessions stay
+    for _ in 0..4 {
+        tick().await;
+    }
+    for (name, task) in &admins {
+        assert!(!task.is_finished(), "{name}: exempt from the bound");
+    }
+    // and they are still decided by a tick that can ask: the database is back, the sessions
+    // are all still authorised
+    endpoint.restore();
+    tick().await;
+    for (name, task) in &admins {
+        assert!(!task.is_finished(), "{name}: still authorised, still open");
+    }
+    for (_, task) in admins {
+        task.abort();
+    }
 }
 
 /// The tick itself, on the pool the application uses, through a network that drops packets: the
@@ -1877,6 +2050,7 @@ async fn db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_con
             SessionRecheck::ServerAccess {
                 server_id: server,
                 auth,
+                full_command_lines: None,
             }
         } else {
             SessionRecheck::RemoteControl {
@@ -1964,6 +2138,311 @@ async fn db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_con
         .await,
         KEEP
     );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_an_outage_keeps_a_removed_members_command_line_stream_until_a_tick_can_ask_again() {
+    outage_then_revocation(Kind::StreamWithCommandLines).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_blackhole_cannot_hold_a_removed_members_command_line_stream_past_the_first_tick_that_can_ask()
+ {
+    blackhole_then_revocation(Kind::StreamWithCommandLines).await;
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-215: the command-line flag of a live-telemetry stream at the tick
+// ---------------------------------------------------------------------------
+
+/// One tick of a stream with the shared command-line `flag` (true: it started with full process
+/// command lines): the verdict, and the flag after it.
+async fn lines_tick<W: World>(
+    world: &W,
+    who: Who,
+    flag: &Arc<AtomicBool>,
+) -> (SessionVerdict, bool) {
+    let auth = world.auth(who);
+    let verdict = session_tick(
+        world.state(),
+        auth.user_id,
+        &SessionRecheck::ServerAccess {
+            server_id: world.server(),
+            auth,
+            full_command_lines: Some(flag.clone()),
+        },
+    )
+    .await;
+    (verdict, flag.load(AtomicOrdering::SeqCst))
+}
+
+/// What the tick does to the flag of a live-telemetry stream, for every kind of caller and every
+/// change of the world between two ticks: a caller who stays an Admin, an Owner, a platform
+/// admin or a grant holder keeps it; one who drops below Admin keeps the STREAM (a member) but
+/// loses the lines; a flag that is down never goes up (a promotion shows at the next stream); a
+/// caller who loses the membership, the account or the server ends the stream, as ever. Both
+/// storage paths. `(change, caller, started with full lines, verdict, flag after)`.
+async fn command_line_flag_table<W: World, F: std::future::Future<Output = W>>(
+    make: impl Fn() -> F,
+    database: bool,
+    grants_table: bool,
+) {
+    let mut cases: Vec<(Change, Who, bool, SessionVerdict, bool)> = vec![
+        (Change::None, Who::Owner, true, KEEP, true),
+        (Change::None, Who::Admin, true, KEEP, true),
+        (Change::None, Who::Platform, true, KEEP, true),
+        (Change::None, Who::Manager, false, KEEP, false),
+        (Change::None, Who::Viewer, false, KEEP, false),
+        (
+            Change::SetRole(Who::Admin, "Manager"),
+            Who::Admin,
+            true,
+            KEEP,
+            false,
+        ),
+        (
+            Change::SetRole(Who::Admin, "Viewer"),
+            Who::Admin,
+            true,
+            KEEP,
+            false,
+        ),
+        (
+            Change::SetRole(Who::Admin, "Viewer"),
+            Who::Owner,
+            true,
+            KEEP,
+            true,
+        ),
+        (
+            Change::SetRole(Who::Viewer, "Admin"),
+            Who::Viewer,
+            false,
+            KEEP,
+            false,
+        ),
+        (
+            Change::SetRole(Who::Manager, "Admin"),
+            Who::Manager,
+            false,
+            KEEP,
+            false,
+        ),
+        (
+            Change::RemoveMember(Who::Admin),
+            Who::Admin,
+            true,
+            END,
+            true,
+        ),
+        (
+            Change::RemoveMember(Who::Viewer),
+            Who::Viewer,
+            false,
+            END,
+            false,
+        ),
+        (Change::DeleteServer, Who::Owner, true, END, true),
+        (
+            Change::MoveServerToTheOtherCluster,
+            Who::Admin,
+            true,
+            END,
+            true,
+        ),
+        (
+            Change::MoveServerToTheOtherCluster,
+            Who::Platform,
+            true,
+            KEEP,
+            true,
+        ),
+    ];
+    if database {
+        cases.push((Change::Block(Who::Admin), Who::Admin, true, END, true));
+        cases.push((Change::Delete(Who::Owner), Who::Owner, true, END, true));
+    }
+    if database && grants_table {
+        cases.push((Change::None, Who::GrantOnly, true, KEEP, true));
+        cases.push((
+            Change::DeleteGrant(Who::GrantOnly),
+            Who::GrantOnly,
+            true,
+            END,
+            true,
+        ));
+    }
+    for (change, who, started_full, verdict, flag_after) in cases {
+        let world = make().await;
+        world.store_the_platform_admin_flag().await;
+        world.apply(change).await;
+        let flag = Arc::new(AtomicBool::new(started_full));
+        for tick in 1..=3 {
+            assert_eq!(
+                lines_tick(&world, who, &flag).await,
+                (verdict, flag_after),
+                "{change:?}: {who:?} (started with full lines: {started_full}) at tick {tick}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_tick_lowers_the_command_line_flag_of_a_demoted_caller_from_the_store() {
+    command_line_flag_table(MemoryWorld::new, false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_tick_lowers_the_command_line_flag_of_a_demoted_caller_with_the_grants_table() {
+    command_line_flag_table(|| DatabaseWorld::new(true), true, true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_tick_lowers_the_command_line_flag_of_a_demoted_caller_without_the_grants_table() {
+    command_line_flag_table(|| DatabaseWorld::new(false), true, false).await;
+}
+
+/// The platform-admin flag of a stream's upgrade is a snapshot: a platform admin who is also a
+/// Viewer member loses the lines (not the stream) when the stored flag goes, and one who is
+/// no member at all loses the stream; a flag that is down is not raised by the flag coming back.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_platform_admin_who_lost_the_role_loses_the_command_lines_at_the_next_tick() {
+    let world = DatabaseWorld::new(false).await;
+    world.store_the_platform_admin_flag().await;
+    let platform = world.user(Who::Platform);
+    world
+        .sql(&format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ('{}', '{platform}', 'Viewer')",
+            world.cluster
+        ))
+        .await;
+    let flag = Arc::new(AtomicBool::new(true));
+    assert_eq!(lines_tick(&world, Who::Platform, &flag).await, (KEEP, true));
+    world
+        .sql(&format!(
+            "UPDATE app_users SET is_admin = false WHERE id = '{platform}'"
+        ))
+        .await;
+    assert_eq!(
+        lines_tick(&world, Who::Platform, &flag).await,
+        (KEEP, false),
+        "a member who lost the platform role keeps the stream, not the lines"
+    );
+    world.store_the_platform_admin_flag().await;
+    assert_eq!(
+        lines_tick(&world, Who::Platform, &flag).await,
+        (KEEP, false),
+        "a flag that is down does not come back"
+    );
+    // no member row: the platform role was the only access
+    world
+        .sql(&format!(
+            "DELETE FROM cluster_members WHERE user_id = '{platform}'; \
+             UPDATE app_users SET is_admin = false WHERE id = '{platform}'"
+        ))
+        .await;
+    let lines = Arc::new(AtomicBool::new(true));
+    assert_eq!(lines_tick(&world, Who::Platform, &lines).await, (END, true));
+}
+
+/// A gate that cannot be ASKED does not lower the flag either: the status lookup passes and one
+/// table of the gate is unreadable (the failing statement in the middle of a tick), the stream
+/// keeps stream and lines for Admin, Owner and platform admin alike; with the table back the next
+/// tick decides from the rows (a demotion lowers the flag).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_gate_whose_lookup_fails_keeps_the_command_lines_and_the_next_tick_decides() {
+    let world = DatabaseWorld::new(false).await;
+    world.store_the_platform_admin_flag().await;
+    for table in ["cluster_members", "clusters", "servers"] {
+        world
+            .sql(&format!("ALTER TABLE {table} RENAME TO {table}_broken"))
+            .await;
+        for who in [Who::Admin, Who::Owner, Who::Platform] {
+            let flag = Arc::new(AtomicBool::new(true));
+            assert_eq!(
+                lines_tick(&world, who, &flag).await,
+                (KEEP, true),
+                "{table} unreadable, {who:?}"
+            );
+        }
+        world
+            .sql(&format!("ALTER TABLE {table}_broken RENAME TO {table}"))
+            .await;
+    }
+    world.apply(Change::SetRole(Who::Admin, "Viewer")).await;
+    let flag = Arc::new(AtomicBool::new(true));
+    assert_eq!(lines_tick(&world, Who::Admin, &flag).await, (KEEP, false));
+}
+
+/// The decision for a tick that cannot ask (the database is down): the stream keeps its lines as
+/// it was, like every other session keeps what it has (VEZHA-96, VEZHA-139). The tick that can
+/// ask again lowers the flag of the Admin who was demoted meanwhile, and the stream stays.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_tick_that_cannot_ask_keeps_the_command_lines_and_the_next_one_that_can_lowers_them() {
+    let (db, client, users, cluster, _other, server) = DatabaseWorld::seed(false).await;
+    let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
+    let app = TestApp::builder()
+        .database_through(db, endpoint.url())
+        .build()
+        .await;
+    let admin = users["admin"];
+    let flag = Arc::new(AtomicBool::new(true));
+    let task = tokio::spawn(session_watchdog(
+        app.state.clone(),
+        admin,
+        SessionRecheck::ServerAccess {
+            server_id: server,
+            auth: AuthContext {
+                user_id: admin,
+                is_admin: false,
+            },
+            full_command_lines: Some(flag.clone()),
+        },
+    ));
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    // the Admin is demoted WHILE the database cannot be reached
+    endpoint.cut();
+    wait_until_closed(&app.state.business_db.clone().unwrap()).await;
+    client
+        .batch_execute(&format!(
+            "UPDATE cluster_members SET role = 'Viewer' WHERE cluster_id = '{cluster}' AND user_id = '{admin}'"
+        ))
+        .await
+        .unwrap();
+    let attempts = endpoint.accepted();
+    let_the_watchdog_run().await;
+    wait_until(
+        || endpoint.accepted() > attempts,
+        "the tick to try the database",
+    )
+    .await;
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "an outage at a tick must not end the stream"
+    );
+    assert!(
+        flag.load(AtomicOrdering::SeqCst),
+        "a tick that could not ask keeps the flag (decision of VEZHA-215 QA)"
+    );
+
+    endpoint.restore();
+    let_the_watchdog_run().await;
+    wait_until(
+        || !flag.load(AtomicOrdering::SeqCst),
+        "the tick that can ask to lower the flag of the demoted Admin",
+    )
+    .await;
+    assert!(!task.is_finished(), "a demotion does not end the stream");
+    task.abort();
 }
 
 /// Moves the clock past the 60 s re-authentication interval without waiting (the watchdog's

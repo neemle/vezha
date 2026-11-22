@@ -1,0 +1,146 @@
+//! The 30 s policy refresh of a live agent stream against a database that swallows every
+//! statement (VEZHA-173 TL; QA's leftover observation: "a stream whose DB is blackholed may never
+//! deregister after the agent left").
+//!
+//! The stream's cleanup waits for the policy loop (`policy_task.await`), and the loop's database
+//! steps had no bound, so a connection that is up and never answers held the loop, and with it the
+//! registration of an agent that had gone, for as long as the database stayed silent. The steps of
+//! a tick now run under `within_db_bound_on` (the helper of the VEZHA-251 enrolment bound): out of
+//! time the TICK ends, the connection that did not answer is condemned, and the loop goes on to the
+//! next tick. The database is the fake of `db_fault_harness`, so the test is in every `cargo test`.
+
+use super::*;
+use crate::PgPool;
+use crate::db_fault_harness::FaultyPostgres;
+
+/// The bound of a tick's database steps in this test (production: 15 s).
+const BOUND: StdDuration = StdDuration::from_millis(400);
+
+/// The runtime's clock moved by `by` and resumed at once: the interval of the loop fires, real I/O
+/// goes on (the pattern of `agent_frames_tests::jump_clock`).
+async fn jump_clock(by: StdDuration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+}
+
+async fn poll_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Statements that are swallowed end the TICK at the bound and nothing else: the connection that
+/// did not answer is replaced, the next tick runs (it reaches the database again), the loop does
+/// not end by itself and ends at once when its stream does (the cleanup that waits for it is not
+/// held). Planted failure: without the bound the first tick never returns, the cancelled loop
+/// does not finish and the last assertion fails.
+#[tokio::test]
+async fn a_policy_tick_on_a_database_that_never_answers_ends_at_the_bound_and_the_loop_goes_on() {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let pool = PgPool::new(fake.url(), "vezha173").await.unwrap();
+    let hub = AgentHub::new();
+    let (tx, _agent_side) = mpsc::channel::<Result<grpc::ServerToAgent, Status>>(8);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let owner_out = tokio_util::sync::CancellationToken::new();
+    let server = Uuid::new_v4();
+    let accepted = fake.accepted();
+
+    let policy_loop = tokio::spawn({
+        let (pool, hub, cancel, owner_out) =
+            (pool.clone(), hub.clone(), cancel.clone(), owner_out.clone());
+        async move {
+            run_policy_loop(
+                &pool,
+                &hub,
+                server,
+                1,
+                None,
+                None,
+                &tx,
+                cancel,
+                owner_out,
+                BOUND,
+                &IngestGate::from_policy(1, &[]),
+            )
+            .await;
+        }
+    });
+    // the loop has skipped its immediate first tick and waits for the 30 s one
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+
+    // tick 1: the policy statement reaches the dead end and is given up at the bound
+    jump_clock(StdDuration::from_secs(31)).await;
+    poll_until("the policy statement to reach the dead end", || {
+        fake.swallowed() >= 1
+    })
+    .await;
+    tokio::time::sleep(BOUND + StdDuration::from_millis(1200)).await;
+    assert!(
+        !policy_loop.is_finished(),
+        "a tick out of time ends the tick, not the loop"
+    );
+    assert!(
+        !owner_out.is_cancelled(),
+        "no verdict was read: no owner is out"
+    );
+
+    // the connection that did not answer is condemned: the next caller gets a new one
+    let fresh = pool.get().await.expect("a new connection is made");
+    assert_eq!(fake.accepted(), accepted + 1, "one new connection");
+    drop(fresh);
+
+    // tick 2 runs: the loop asks the database again (the swallowed count moves)
+    let swallowed = fake.swallowed();
+    jump_clock(StdDuration::from_secs(31)).await;
+    poll_until("the next tick to reach the database", || {
+        fake.swallowed() > swallowed
+    })
+    .await;
+    tokio::time::sleep(BOUND + StdDuration::from_millis(1200)).await;
+    assert!(!policy_loop.is_finished(), "still running after two ticks");
+
+    // the stream ends: the loop ends at once and the cleanup that awaits it is not held
+    cancel.cancel();
+    tokio::time::timeout(StdDuration::from_secs(5), policy_loop)
+        .await
+        .expect("the loop ends when its stream does (an unbounded tick would still be waiting)")
+        .expect("the loop did not panic");
+}
+
+/// The production wiring is where the ticket put it (a source check: nothing in a test run would
+/// notice a bound that was left out of a step): both database steps of the loop go through the
+/// helper and the loop is given the runtime's own bound.
+#[test]
+fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit() {
+    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let start = grpc.find("async fn run_policy_loop(").expect("the loop");
+    let end = grpc[start..]
+        .find("pub(crate) async fn compute_license_days(")
+        .expect("the end of the loop")
+        + start;
+    let body = &grpc[start..end];
+    assert_eq!(
+        body.matches("within_db_bound_on(pool, db_call_limit")
+            .count(),
+        2,
+        "the policy statement and the licence days are bounded"
+    );
+    assert!(
+        body.find("resolve_server_policy(").unwrap() < body.find("compute_license_days(").unwrap()
+    );
+    assert!(
+        grpc.contains("let db_call_limit = self.state.db_call_limit;")
+            && grpc.contains("policy_db_limit,\n"),
+        "the loop is started with the runtime's limit"
+    );
+}

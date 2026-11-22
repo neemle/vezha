@@ -1,0 +1,13 @@
+GET /api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stream
+> auth: bearer token of a cluster owner
+> metrics database: a plain-Postgres stand-in for TimescaleDB with the cluster fixture's samples plus three hours of history for web-01 (an hour-aligned oldest sample and five 1-minute buckets in its first two hours, see seed_metrics)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00FF0003",
+  "error": "server not found"
+}

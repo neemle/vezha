@@ -9,6 +9,14 @@
         <p>{{ 'integrity.licenseHint' | translate }}</p>
       </nz-card>
     </div>
+  } @else if (roleError()) {
+    <div class="error-card" data-testid="integrity-role-required">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>{{ 'integrity.roleRequired' | translate }}</h2>
+        <p>{{ 'integrity.roleHint' | translate }}</p>
+      </nz-card>
+    </div>
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
@@ -16,10 +24,12 @@
       <h1>
         {{ 'integrity.title' | translate }} — {{ server()!.alias || server()!.name || server()!.hostname }}
       </h1>
-      <button nz-button nzType="primary" (click)="openNewWatch()">
-        <span nz-icon nzType="plus"></span>
-        {{ 'integrity.addWatch' | translate }}
-      </button>
+      @if (canManage()) {
+        <button nz-button nzType="primary" data-testid="integrity-add-watch" (click)="openNewWatch()">
+          <span nz-icon nzType="plus"></span>
+          {{ 'integrity.addWatch' | translate }}
+        </button>
+      }
     </div>
 
     @if (watches().length === 0) {
@@ -80,30 +90,34 @@
             </div>
 
             <div class="watch-actions">
-              <button nz-button nzSize="small" (click)="openEditWatch(w)">
-                <span nz-icon nzType="edit"></span>
-                {{ 'integrity.editWatch' | translate }}
-              </button>
-              <button nz-button nzSize="small" (click)="confirmResetBaseline(w)">
-                <span nz-icon nzType="reload"></span>
-                {{ 'integrity.resetBaseline' | translate }}
-              </button>
-              <button nz-button nzSize="small" nzDanger (click)="confirmDeleteWatch(w)">
-                <span nz-icon nzType="delete"></span>
-                {{ 'integrity.removeWatch' | translate }}
-              </button>
-              <button nz-button nzSize="small"
-                [nzLoading]="(uiFor(w.id)?.runningSnapshot ?? false) || (uiFor(w.id)?.buildingBaseline ?? false)"
-                [disabled]="(uiFor(w.id)?.runningSnapshot ?? false) || (uiFor(w.id)?.buildingBaseline ?? false)"
-                [title]="uiFor(w.id)?.buildingBaseline ? ('integrity.baselineInProgress' | translate) : ''"
-                (click)="runSnapshotNow(w)">
-                <span nz-icon nzType="thunderbolt"></span>
-                @if (uiFor(w.id)?.buildingBaseline) {
-                  {{ 'integrity.baselineBuilding' | translate }}
-                } @else {
-                  {{ 'integrity.snapshotNow' | translate }}
-                }
-              </button>
+              @if (canAdminister()) {
+                <button nz-button nzSize="small" data-testid="integrity-edit-watch" (click)="openEditWatch(w)">
+                  <span nz-icon nzType="edit"></span>
+                  {{ 'integrity.editWatch' | translate }}
+                </button>
+                <button nz-button nzSize="small" data-testid="integrity-reset-baseline" (click)="confirmResetBaseline(w)">
+                  <span nz-icon nzType="reload"></span>
+                  {{ 'integrity.resetBaseline' | translate }}
+                </button>
+                <button nz-button nzSize="small" nzDanger data-testid="integrity-delete-watch" (click)="confirmDeleteWatch(w)">
+                  <span nz-icon nzType="delete"></span>
+                  {{ 'integrity.removeWatch' | translate }}
+                </button>
+              }
+              @if (canManage()) {
+                <button nz-button nzSize="small" data-testid="integrity-snapshot-now"
+                  [nzLoading]="(uiFor(w.id)?.runningSnapshot ?? false) || (uiFor(w.id)?.buildingBaseline ?? false)"
+                  [disabled]="(uiFor(w.id)?.runningSnapshot ?? false) || (uiFor(w.id)?.buildingBaseline ?? false)"
+                  [title]="uiFor(w.id)?.buildingBaseline ? ('integrity.baselineInProgress' | translate) : ''"
+                  (click)="runSnapshotNow(w)">
+                  <span nz-icon nzType="thunderbolt"></span>
+                  @if (uiFor(w.id)?.buildingBaseline) {
+                    {{ 'integrity.baselineBuilding' | translate }}
+                  } @else {
+                    {{ 'integrity.snapshotNow' | translate }}
+                  }
+                </button>
+              }
             </div>
 
             <h3 class="section-h">{{ 'integrity.snapshots' | translate }}</h3>
@@ -150,23 +164,25 @@
                   }
                 </tbody>
               </nz-table>
-              <div class="diff-actions">
-                <button nz-button nzType="primary"
-                  [nzLoading]="uiFor(w.id)?.diffBusy ?? false"
-                  [disabled]="(uiFor(w.id)?.diffBusy ?? false) || !uiFor(w.id)?.fromTs || !uiFor(w.id)?.toTs"
-                  (click)="generateDiff(w)">
-                  <span nz-icon nzType="diff"></span>
-                  @if (uiFor(w.id)?.diffStage === 'starting') {
-                    {{ 'integrity.diffStarting' | translate }}
-                  } @else if (uiFor(w.id)?.diffStage === 'running') {
-                    {{ 'integrity.diffRunning' | translate }}
-                  } @else if (uiFor(w.id)?.diffStage === 'downloading') {
-                    {{ 'integrity.diffDownloading' | translate }}
-                  } @else {
-                    {{ 'integrity.generateDiff' | translate }}
-                  }
-                </button>
-              </div>
+              @if (canManage()) {
+                <div class="diff-actions">
+                  <button nz-button nzType="primary" data-testid="integrity-generate-diff"
+                    [nzLoading]="uiFor(w.id)?.diffBusy ?? false"
+                    [disabled]="(uiFor(w.id)?.diffBusy ?? false) || !uiFor(w.id)?.fromTs || !uiFor(w.id)?.toTs"
+                    (click)="generateDiff(w)">
+                    <span nz-icon nzType="diff"></span>
+                    @if (uiFor(w.id)?.diffStage === 'starting') {
+                      {{ 'integrity.diffStarting' | translate }}
+                    } @else if (uiFor(w.id)?.diffStage === 'running') {
+                      {{ 'integrity.diffRunning' | translate }}
+                    } @else if (uiFor(w.id)?.diffStage === 'downloading') {
+                      {{ 'integrity.diffDownloading' | translate }}
+                    } @else {
+                      {{ 'integrity.generateDiff' | translate }}
+                    }
+                  </button>
+                </div>
+              }
             }
 
             @if (uiFor(w.id)?.diff; as d) {

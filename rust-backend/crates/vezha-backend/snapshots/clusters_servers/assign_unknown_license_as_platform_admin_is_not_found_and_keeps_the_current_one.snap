@@ -1,0 +1,16 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"licenseId":"<uuid-1>"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00080039",
+  "error": "license not found"
+}
+
+database rows, before -> after the call:
+  license assignments of server web: 1 -> 1
+  ACTIVE assignments of server web: 1 -> 1

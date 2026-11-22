@@ -18,7 +18,6 @@
 use std::panic::AssertUnwindSafe;
 
 use axum::http::StatusCode;
-use futures_util::FutureExt;
 
 use super::characterization::{
     Env, TestDirs, Who, assert_clean_environment, build_database_app, build_database_app_in_zone,
@@ -93,7 +92,7 @@ const FROM_UNIX: &[(i64, u32, Option<&str>)] = &[
     (-8334601228801_i64, 0_u32, None),
 ];
 
-/// `add_months(date, n)`; `None` = the call panics (VEZHA-79).
+/// `add_months(date, n)`; `None` = out of range (the call panicked until VEZHA-130).
 const ADD_MONTHS: &[(i32, u32, u32, u32, Option<&str>)] = &[
     (2020, 1, 31, 1_u32, Some("2020-02-29")),
     (2021, 1, 31, 1_u32, Some("2021-02-28")),
@@ -463,23 +462,18 @@ fn rfc3339_output_of_extreme_years_carries_a_sign() {
 }
 
 #[test]
-fn add_months_matches_the_golden_table_and_panics_exactly_where_chrono_does() {
+fn add_months_matches_the_golden_table_and_is_none_exactly_where_chrono_panics() {
+    // VEZHA-130: the out-of-range rows used to panic; they answer `None` now, never a panic.
     for (y, m, d, months, expected) in ADD_MONTHS {
         let start = ymd(*y, *m, *d);
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            datetime::day_to_string(datetime::add_months(start, *months))
+            datetime::add_months(start, *months).map(datetime::day_to_string)
         }));
-        match expected {
-            Some(text) => assert_eq!(
-                outcome.as_deref().ok(),
-                Some(*text),
-                "{y}-{m}-{d} + {months} months"
-            ),
-            None => assert!(
-                outcome.is_err(),
-                "{y}-{m}-{d} + {months} months must panic, got {outcome:?}"
-            ),
-        }
+        assert_eq!(
+            outcome.as_ref().ok().map(|o| o.as_deref()),
+            Some(*expected),
+            "{y}-{m}-{d} + {months} months (None = out of range, never a panic)"
+        );
     }
 }
 
@@ -506,7 +500,7 @@ fn add_months_clamps_to_the_end_of_the_month_and_knows_leap_years() {
     ];
     for ((y, m, d), months, expected) in cases {
         assert_eq!(
-            datetime::day_to_string(datetime::add_months(ymd(y, m, d), months)),
+            datetime::day_to_string(datetime::add_months(ymd(y, m, d), months).unwrap()),
             expected,
             "{y}-{m}-{d} + {months}"
         );
@@ -1218,10 +1212,11 @@ async fn a_licence_created_by_the_api_reports_its_dates_in_the_pinned_formats() 
         (1, "2020-1-31"),
         (12, "2020-02-29"),
         (1200, "2020-01-01"),
-        // a licence that ends after the year 9999 prints a signed year
-        (100_000, "2020-01-01"),
+        // a licence that ends after the year 9999 prints a signed year (the duration is
+        // limited to 1200 months since VEZHA-130, so a far end date comes from the start date)
+        (1200, "9950-05-01"),
         // the last month chrono can represent: December of the year 262142
-        (3_121_475, "2020-01-01"),
+        (11, "+262142-01-31"),
     ] {
         let created = call(
             &built,
@@ -1254,31 +1249,35 @@ async fn a_licence_created_by_the_api_reports_its_dates_in_the_pinned_formats() 
         (1, "2020-01-31", "2020-02-29"),
         (12, "2020-02-29", "2021-02-28"),
         (1200, "2020-01-01", "2120-01-01"),
-        (100_000, "2020-01-01", "+10353-05-01"),
-        (3_121_475, "2020-01-01", "+262142-12-01"),
+        (1200, "9950-05-01", "+10050-05-01"),
+        (11, "+262142-01-31", "+262142-12-31"),
     ];
     for ((months, start, end, created_at), (m, s, e)) in seen.iter().zip(expected) {
         assert_eq!((*months, start.as_str(), end.as_str()), (m, s, e));
         shape(created_at);
     }
-    // One month more is past the last representable date: the handler panics (VEZHA-79).
-    let outcome = AssertUnwindSafe(call(
+    // One month more is past the last representable date: a 400, never a panic (VEZHA-130).
+    let refused = call(
         &built,
         Some(Who::Admin),
         "POST",
         "/api/platform-admin/licenses",
-        Some(&create(3_121_476, "2020-01-01")),
-    ))
-    .catch_unwind()
-    .await;
-    assert!(outcome.is_err(), "3,121,476 months must panic the handler");
-    // A year 10353 end date is a valid `date` for Postgres and reads back.
-    let ends: String = scalar(
-        &built,
-        "SELECT end_date::text FROM licenses WHERE duration_months = 100000",
+        Some(&create(12, "+262142-01-31")),
     )
     .await;
-    assert_eq!(ends, "10353-05-01");
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    // A year 10050 end date is a valid `date` for Postgres and reads back.
+    let ends: String = scalar(
+        &built,
+        "SELECT end_date::text FROM licenses WHERE duration_months = 1200 AND start_date = DATE '9950-05-01'",
+    )
+    .await;
+    assert_eq!(ends, "10050-05-01");
 }
 
 #[tokio::test]

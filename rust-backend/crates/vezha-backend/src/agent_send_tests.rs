@@ -26,9 +26,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::grpc_modes::{
-    AGENT_SEND_TIMEOUT, AGENT_STUCK_ERROR, AgentHub, StreamCleanup, StreamRegistration,
-    TunnelGuard, send_policy_update,
+    AGENT_SEND_TIMEOUT, AGENT_STUCK_ERROR, AgentHub, IngressGuard, IngressLimits, StreamCleanup,
+    StreamRegistration, TunnelGuard, send_policy_update,
 };
+use crate::ingress_guard::StreamPermit;
 use crate::proto::v1 as grpc;
 
 type Msg = Result<grpc::ServerToAgent, tonic::Status>;
@@ -40,6 +41,15 @@ async fn settle() {
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
+}
+
+/// The ingress guard of a test, and a slot of one stream of it.
+fn a_guard() -> Arc<IngressGuard> {
+    Arc::new(IngressGuard::new(IngressLimits::default(), 0))
+}
+
+fn a_permit() -> StreamPermit {
+    a_guard().admit(None).expect("a slot")
 }
 
 fn filler() -> Msg {
@@ -160,10 +170,7 @@ fn spawn_send(s: &Stuck, kind: Kind) -> JoinHandle<Result<(), String>> {
                 .map(|_| ()),
             Kind::Terminal => hub.send_terminal_data(server, "t", vec![1], 1).await,
             Kind::Vnc => hub.send_vnc_data(server, "t", vec![1], 2).await,
-            Kind::TunnelStart => {
-                hub.fire_command_on_tunnel(&tunnel, 8, HashMap::new())
-                    .await
-            }
+            Kind::TunnelStart => hub.fire_command_on_tunnel(&tunnel, 8, HashMap::new()).await,
             Kind::ConfigPush => {
                 hub.increment_viewers(server, "services").await;
                 Ok(())
@@ -219,7 +226,10 @@ async fn a_send_to_a_stuck_agent_fails_at_the_bound_and_drops_its_stream(kind: K
 
     let call = spawn_send(&s, kind);
     settle().await;
-    assert!(!call.is_finished(), "{kind:?}: found room in a full channel");
+    assert!(
+        !call.is_finished(),
+        "{kind:?}: found room in a full channel"
+    );
 
     // just inside the bound: still waiting, nothing dropped
     tokio::time::advance(AGENT_SEND_TIMEOUT - Duration::from_secs(1)).await;
@@ -232,7 +242,10 @@ async fn a_send_to_a_stuck_agent_fails_at_the_bound_and_drops_its_stream(kind: K
     // past it: the caller fails and the stream is dropped
     tokio::time::advance(Duration::from_secs(2)).await;
     settle().await;
-    assert!(call.is_finished(), "{kind:?}: still waiting after the bound");
+    assert!(
+        call.is_finished(),
+        "{kind:?}: still waiting after the bound"
+    );
     let result = call.await.expect("the call task panicked");
     if reports_failure(kind) {
         assert_eq!(result, Err(AGENT_STUCK_ERROR.to_string()), "{kind:?}");
@@ -529,7 +542,13 @@ async fn a_stream_task_that_panics_still_deregisters_through_the_drop_guard() {
         let hub = hub.clone();
         tokio::spawn(async move {
             let registration = hub.register(server, tx).await;
-            let _cleanup = StreamCleanup::new(hub.clone(), server, registration.generation);
+            let _cleanup = StreamCleanup::new(
+                hub.clone(),
+                None,
+                server,
+                registration.generation,
+                a_permit(),
+            );
             assert!(
                 hub.store_telemetry(server, registration.generation, sample(server, 1))
                     .await
@@ -563,7 +582,13 @@ async fn a_panicking_stream_task_that_a_newer_stream_replaced_leaves_the_newer_r
         let hub = hub.clone();
         tokio::spawn(async move {
             let registration = hub.register(server, tx).await;
-            let _cleanup = StreamCleanup::new(hub.clone(), server, registration.generation);
+            let _cleanup = StreamCleanup::new(
+                hub.clone(),
+                None,
+                server,
+                registration.generation,
+                a_permit(),
+            );
             let _ = registered_tx.send(());
             let _ = go_rx.await;
             panic!("planted panic in an old stream task");
@@ -575,7 +600,10 @@ async fn a_panicking_stream_task_that_a_newer_stream_replaced_leaves_the_newer_r
     go_tx.send(()).expect("the old task waits");
     assert!(task.await.expect_err("panicked").is_panic());
     wait_for_cleanups(&hub, 1).await;
-    assert!(hub.is_online(server).await, "the old guard removed the newer registration");
+    assert!(
+        hub.is_online(server).await,
+        "the old guard removed the newer registration"
+    );
     assert!(!newer.cancel.is_cancelled());
     assert_eq!(seq_of(&hub, server).await, Some(5));
 }
@@ -586,15 +614,78 @@ async fn the_normal_end_runs_the_cleanup_once_and_the_spent_guard_does_nothing_m
     let server = Uuid::new_v4();
     let (registration, _rx) = open(&hub, server).await;
     store(&hub, server, 1).await;
-    let cleanup = StreamCleanup::new(hub.clone(), server, registration.generation);
+    let cleanup = StreamCleanup::new(
+        hub.clone(),
+        None,
+        server,
+        registration.generation,
+        a_permit(),
+    );
     assert!(cleanup.run().await, "the stream owned the registration");
     assert_eq!(hub.stream_cleanups(), 1);
     assert!(!hub.is_online(server).await);
     // a newer registration made after the end is not touched by anything the guard left behind
     let (_newer, _newer_rx) = open(&hub, server).await;
     settle().await;
-    assert_eq!(hub.stream_cleanups(), 1, "the spent guard ran a second cleanup");
+    assert_eq!(
+        hub.stream_cleanups(),
+        1,
+        "the spent guard ran a second cleanup"
+    );
     assert!(hub.is_online(server).await);
+}
+
+#[tokio::test]
+async fn the_slot_of_the_stream_goes_back_last_on_the_normal_end_and_on_a_panic() {
+    // the permit moved into the guard: the cleanup gives it back after the registration is gone
+    let ingress = a_guard();
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+
+    // the normal end
+    let (registration, _rx) = open(&hub, server).await;
+    let permit = ingress.admit(Some("peer".to_string())).expect("a slot");
+    assert_eq!(ingress.peer_streams("peer").0, 1);
+    let cleanup = StreamCleanup::new(hub.clone(), None, server, registration.generation, permit);
+    assert_eq!(
+        ingress.peer_streams("peer").0,
+        1,
+        "the guard keeps the slot"
+    );
+    cleanup.run().await;
+    assert!(!hub.is_online(server).await);
+    assert_eq!(
+        ingress.peer_streams("peer"),
+        (0, 0),
+        "the slot did not go back"
+    );
+
+    // a panic
+    let (tx, _rx2) = mpsc::channel(16);
+    let permit = ingress.admit(Some("peer".to_string())).expect("a slot");
+    let task = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let registration = hub.register(server, tx).await;
+            let _cleanup =
+                StreamCleanup::new(hub.clone(), None, server, registration.generation, permit);
+            panic!("planted panic in the stream task");
+        })
+    };
+    assert!(task.await.expect_err("panicked").is_panic());
+    wait_for_cleanups(&hub, 2).await;
+    assert!(!hub.is_online(server).await);
+    // the slot goes back with the cleanup task the guard spawned, right after the registration
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        while ingress.peer_streams("peer") != (0, 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "the slot of the panicked stream never went back"
+    );
 }
 
 #[tokio::test]
@@ -604,8 +695,10 @@ async fn a_guard_dropped_before_its_stream_ended_runs_the_cleanup_exactly_once()
     let (registration, _rx) = open(&hub, server).await;
     drop(StreamCleanup::new(
         hub.clone(),
+        None,
         server,
         registration.generation,
+        a_permit(),
     ));
     wait_for_cleanups(&hub, 1).await;
     settle().await;
@@ -617,7 +710,13 @@ async fn a_guard_dropped_before_its_stream_ended_runs_the_cleanup_exactly_once()
 fn a_guard_dropped_with_no_runtime_left_does_nothing_and_does_not_panic() {
     let hub = AgentHub::new();
     // no runtime on this thread: the process is shutting down, nothing outlives it
-    drop(StreamCleanup::new(hub.clone(), Uuid::new_v4(), 1));
+    drop(StreamCleanup::new(
+        hub.clone(),
+        None,
+        Uuid::new_v4(),
+        1,
+        a_permit(),
+    ));
     assert_eq!(hub.stream_cleanups(), 0);
 }
 
@@ -676,7 +775,7 @@ fn no_caller_waits_unbounded_for_room_in_an_agents_channel() {
     );
     // the callers that use the hub's bounded path
     for caller in [
-        "self.send_bounded(server_id, generation, &tx, Ok(msg)).await",
+        "self.send_bounded(server_id, generation, tx, Ok(msg)).await",
         ".send_bounded(server_id, generation, &tx, Ok(config_update))",
         "hub.send_bounded(server_id, generation, tx, Ok(msg))",
     ] {
@@ -688,11 +787,11 @@ fn no_caller_waits_unbounded_for_room_in_an_agents_channel() {
 fn the_stream_task_makes_its_drop_guard_before_anything_that_can_panic() {
     let source = code_only(production_source());
     let task = source
-        .split("let registration = hub.register(sid, tx.clone()).await;")
+        .split("let registration = hub.register_relaying(sid, tx.clone(), &nats).await;")
         .nth(1)
         .expect("the stream task");
     let guard = task
-        .find("StreamCleanup::new(hub.clone(), sid, generation)")
+        .find("StreamCleanup::new(hub.clone(), nats.clone(), sid, generation, permit)")
         .expect("the guard");
     let loop_start = task.find("run_agent_loop(").expect("the loop");
     assert!(
@@ -704,7 +803,7 @@ fn the_stream_task_makes_its_drop_guard_before_anything_that_can_panic() {
         "the normal end no longer runs the cleanup through the guard"
     );
     assert!(
-        !task.contains("hub.deregister_if_current(sid, generation)"),
+        !task.contains("hub.deregister_relaying(sid, generation, &nats)"),
         "the stream task deregisters by hand again: a panic would skip it"
     );
 }

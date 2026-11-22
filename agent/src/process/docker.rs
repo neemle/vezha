@@ -233,7 +233,40 @@ pub(super) async fn docker_logs_at(
     tail: u32,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let path = container_logs_path(id, tail)?;
-    docker_get(socket, &path).await
+    let logs = docker_get(socket, &path).await?;
+    Ok(cap_log_output(logs, DOCKER_LOGS_MAX_OUTPUT_BYTES))
+}
+
+/// The most bytes of a container log answer the agent puts in ONE `CommandResult` (VEZHA-148).
+///
+/// `tail` caps the NUMBER of lines (`MAX_LOG_TAIL`, 10 000), not their length, so 10 000 long
+/// lines made an answer over 4 MiB: the backend's gRPC server refuses a message over 4 MiB and
+/// ends the agent's whole stream for it (a log read took the agent offline). The answer is one
+/// message (the log command has no chunk protocol), so it is cut here, to the MOST RECENT bytes,
+/// at 3 MiB: under the 4 MiB limit of every backend, old and new, with room for the envelope,
+/// and above the 2.67 MiB of the largest forensic chunk. A cut answer starts with a one-line
+/// notice. The wire format is unchanged.
+pub(super) const DOCKER_LOGS_MAX_OUTPUT_BYTES: usize = 3 * 1024 * 1024;
+
+/// `text` unchanged when it is at most `max` bytes; otherwise a notice line followed by the end
+/// of `text`, starting at a line boundary when there is one, `max` bytes in all at the most.
+pub(super) fn cap_log_output(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let notice = format!("[vezha-agent: log output cut to its most recent {max} bytes]\n");
+    let keep = max.saturating_sub(notice.len());
+    let mut start = text.len() - keep;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    // begin on a whole line when the kept part has a line break (and something after it)
+    if let Some(newline) = text[start..].find('\n') {
+        if start + newline + 1 < text.len() {
+            start += newline + 1;
+        }
+    }
+    format!("{notice}{}", &text[start..])
 }
 
 /// The Docker API path of a container action. Pure: no socket, no I/O.

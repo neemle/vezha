@@ -155,8 +155,71 @@ The login / register / refresh limit keys an IPv6 client on its **/64 prefix** (
 whole /64 and could otherwise take a new address for every request); IPv4 clients are keyed on the
 address. The audit log always stores the full address.
 
-The agents' gRPC services (`enrollment`, `ingress`) are not covered by this setting; they read
-the forwarded header on their own (geo-blocking of agents).
+The `ingress` gRPC service is not covered by this setting; it reads the forwarded header on its own
+(geo-blocking of agents). The `enrollment` service reads `TRUSTED_PROXY_COUNT` for the per-peer limit
+below (VEZHA-230).
+
+### Enrolment code lock-out: `ENROLMENT_*` (VEZHA-230)
+
+A join or reconnect code takes 5 guesses and is then locked (VEZHA-165). The lock used to last until an
+Admin minted a new code, so anyone who knew a cluster or server id could keep the outstanding code
+locked. Two settings of the `enrollment` service take that away; the numbers are **defaults the owner
+may change** (the arithmetic is in `rust-backend/TESTING.md`, "Enrolment code lock-out"):
+
+| Variable | Default | Description |
+|---|---|---|
+| `ENROLMENT_LOCK_COOLDOWN_SECONDS` | `60` | A used-up code unlocks itself this many seconds after the guess that used it up, and its count starts again (5 guesses per cooldown: about 50 over the 10 minutes a code lives, 5.6e-5 per code on 6 digits, against 5.6e-6 with the permanent lock; a value above 600 is the old "locked until the next code is minted"). Whole number 1-86400. While locked the right code is refused exactly like a wrong one. |
+| `ENROLMENT_PEER_FAILURE_LIMIT` | `20` | Failed join/reconnect requests one client address may make per window; after that the address is refused with the same answer WITHOUT touching any code (its flood cannot burn the legitimate code's guesses). `0` turns the per-peer limit off. Whole number 0-1000000. An IPv6 client counts as its /64. |
+| `ENROLMENT_PEER_FAILURE_WINDOW_SECONDS` | `600` | The window of the per-peer limit (fixed window). Whole number 1-86400. |
+
+A value that is not a whole number in range stops the `enrollment` service at start (it names the
+variable). The start log has one line with the values in force.
+
+**Who a "peer" is, behind Traefik.** The limit keys on the client address, which is decided by
+`TRUSTED_PROXY_COUNT` exactly as for the HTTP API (above). Behind Traefik every request reaches the
+service from Traefik's address, so with the count unset **the callers cannot be told apart**; a shared
+bucket would let one attacker use up the allowance of every customer, so the backend then applies **no
+per-peer limit** to a request that carries `X-Forwarded-For` (it logs a warning once every 10 minutes
+and one at start) and only the per-code cooldown protects the codes. To get the per-peer limit set the
+count for `enrollment` as well (a commented line in `stack.yml`, service `enrollment`, and the
+`VEZHA_TRUSTED_PROXY_COUNT` of `stack.env`; Traefik facing the clients directly = `1`). If you set it,
+the `enrollment` port must be reachable only through the proxy, as for `business-api`. On a direct
+deployment (no proxy) the TCP peer is used and nothing needs setting; a caller that adds an
+`X-Forwarded-For` header of its own then escapes the per-peer limit (the cooldown still holds).
+One address can keep a code locked for at most 4 cooldowns (240 s) per window; several addresses can
+still lock a code for its whole life; longer codes or binding the code to the agent are VEZHA-179 and
+VEZHA-233.
+
+**Schema.** The cooldown needs one column, `last_attempt_at TIMESTAMPTZ NULL` (no default), on
+`cluster_join_otps` and `server_reconnect_otps`. It is added by the schema script that every mode runs
+at start (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, additive, safe to run again, there is no
+separate migration step and no data to fill); nothing is run by hand on the database. A code that an
+older image locked has no timestamp and counts as expired (it unlocks at the first guess after the
+update).
+
+### Tunnel ownership over NATS: `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` (optional, after a rolling upgrade)
+
+A terminal / VNC / docker-exec session whose browser socket is on another node than the agent's
+stream travels over NATS. Since VEZHA-174 the ingress node publishes agent output only for a
+session a browser node opened for **that** agent, on
+`vezha.tunnel-out.<session>.<kind>.<server id>`, and the browser node relays only messages that
+name the agent it opened the session for. No proto, HTTP or subscription change.
+
+| Variable | Default | Description |
+|---|---|---|
+| `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` | off | Read once at start by the node that holds the browser socket (`business-api`). `1` or `true` (any case): refuse `vezha.tunnel-out.<session>.<kind>` messages that name no owner. Anything else (including `yes`, `on`) leaves it off. |
+
+Why it is off by default: during a rolling upgrade an ingress node of the previous version still
+publishes the owner-less form, and a refusing browser node would blank the terminals fed by it.
+Owner-less messages are relayed and counted while the switch is off. Procedure: upgrade every
+node, then uncomment the variable in `stack.env` **and** the matching line of `business-api` in
+`stack.yml` (both are commented out in this repository; nothing changes until you decide), and
+redeploy `business-api`.
+
+Not covered: NATS itself has no authentication (VEZHA-210). Anything that can publish on NATS can
+still forge the owner token, start a session for any agent, or use the owner-less form while the
+switch is off; the checks stop an authenticated **agent** feeding another agent's session, not a
+hostile NATS client. Refusals are logged without payload, at most one line per second per kind.
 
 ### Defaults (usually fine as-is)
 
@@ -262,6 +325,11 @@ The general flow is:
      --endpoint https://<VEZHA_GRPC_HOST> \
      --ingress-endpoint https://<VEZHA_GRPC_HOST>
    ```
+   A code lives 10 minutes. A wrong, expired and locked code are refused alike (`NotFound`,
+   `[0x000C0002] Invalid or expired OTP` for a join, `[0x000C0003]` for a reconnect; the server
+   never says which). The agent adds the line `Invalid or expired code: ask an Admin for a new
+   one [0x000C0002]` (the reason code stays in it, for support): get a new code from the Servers
+   page (an Admin or Owner), do not retry the old one.
 3. **Install as a system service** and start:
    ```bash
    sudo vezha-agent install
@@ -391,6 +459,123 @@ To update Vezha to a new version:
    right code on a locked row. A code that an old `business-api` replica minted over a locked
    one stays locked (its mint does not reset the count): once the update is finished, ask an
    Admin to generate a new code.
+
+   **Process favourites saved with a command line (VEZHA-215).** Before this release the Processes
+   page saved the FULL command line of the process as the pattern of a favourite
+   (`process_favorites.cmdline_pattern`, shared by the cluster and listed to every member), and a
+   command line often carries a credential. The page now saves the executable only, and the list
+   route shows a member below Admin only the first word of a pattern that looks like a command line
+   with arguments. The ROWS saved earlier are not changed by the update. The statement below is
+   REVIEWED AND NOT RUN by anyone: running it is the owner's decision (it changes stored data, so it
+   is no migration of this release). Run step 1 first and read the rows, then step 2 inside a
+   transaction, check the count and COMMIT (or ROLLBACK):
+
+   ```sql
+   -- step 1 (read only): the rows that carry arguments (same test as the list route)
+   SELECT id, cluster_id, user_id, display_name, cmdline_pattern
+     FROM process_favorites
+    WHERE cmdline_pattern ~ '^\s*/\S*\s+\S'
+       OR cmdline_pattern ~ '\s(-|\S*[=@]|\S*://)';
+
+   -- step 2: keep the executable (the first word), drop the arguments
+   BEGIN;
+   UPDATE process_favorites
+      SET cmdline_pattern = substring(btrim(cmdline_pattern) from '^\S+')
+    WHERE cmdline_pattern ~ '^\s*/\S*\s+\S'
+       OR cmdline_pattern ~ '\s(-|\S*[=@]|\S*://)';
+   -- check the reported row count against step 1, then COMMIT; (or ROLLBACK;)
+   ```
+
+   Limits: a secret passed as a bare positional argument (`login hunter2`) matches neither test:
+   read the whole table once (`SELECT cmdline_pattern FROM process_favorites WHERE cmdline_pattern ~ '\s'`)
+   and fix such rows by hand. A pattern that was copied into an alert rule (`alert_rules.metric_key`
+   is `<metric>::<pattern>`) stays in that rule: check `SELECT id, metric_key FROM alert_rules WHERE
+   metric_key LIKE '%::%'` for the same rows. A database backup taken before the update holds the old
+   patterns until it is rotated out.
+
+   **Lock-out cooldown (VEZHA-230).** The image that adds the `last_attempt_at` column (the first
+   start of any mode adds it) also makes a lock expire after `ENROLMENT_LOCK_COOLDOWN_SECONDS`. An
+   OLD `enrollment` replica running beside a new one does not write the column and still refuses a
+   locked code until it is minted over, so update `vezha_enrollment` first and all at once, as
+   above. Nothing else has to be done on the database.
+
+---
+
+## Proposed one-off cleanup: orphaned email verification codes (VEZHA-239)
+
+**Status: PROPOSAL for the owner. Nothing here has been run, and no migration file was added
+(that is the owner's decision; per the house rule, no direct database mutation outside
+migrations: run it only if the owner approves it as a one-off, or turn it into a migration).**
+
+Before VEZHA-201 the delete-channel route removed the `notification_channels` row but never the
+channel's `otps` row (`otp_type = 'email_verify'`, `subject_id` = the channel id), so every email
+channel that was added, mailed and deleted left a row behind (about 186 bytes each; the
+backend re-reads `otps` into memory at start). A hard delete of a channel's owner row cascades to
+the channels the same way, without touching `otps`. The current image removes the row together
+with the channel; this cleans up what is already there.
+
+What the rows are: one-time codes with a 10-minute life. An orphan can never be redeemed (its
+channel is gone), so deleting it is safe. It is irreversible (the code is not kept anywhere
+else), which does not matter for a code nobody can use. Only `email_verify` rows whose channel
+id is not in `notification_channels` are touched; join codes, reconnect codes and the rows of
+channels that still exist are not. The backend's in-memory copy of an orphan stays until the
+next restart of the process (inert: nothing reads it, no channel has that id).
+
+Run both against the **business** database (`VEZHA_BUSINESS_DB`, the `postgres` service), for
+example `docker exec -it <postgres container> psql -U "$VEZHA_POSTGRES_USER" "$VEZHA_BUSINESS_DB"`.
+Neither statement selects the `otp` column: never print a code.
+
+**1. Detection (read-only).** Note the `orphans` number.
+
+```sql
+SELECT count(*)                                  AS orphans,
+       count(*) FILTER (WHERE o.expires_at > now()) AS not_yet_expired,
+       min(o.created_at)                         AS oldest,
+       max(o.created_at)                         AS newest
+FROM otps o
+WHERE o.otp_type = 'email_verify'
+  AND NOT EXISTS (SELECT 1 FROM notification_channels c WHERE c.id = o.subject_id);
+```
+
+`oldest` should predate the VEZHA-201 release and `newest` should not move after it. If `newest`
+keeps moving, an old image replica is still running (see "Updating"); finish the update first.
+
+**2. Deletion (one transaction, row-count checked).** Put the `orphans` number of step 1 into the
+`SET LOCAL` line. If the number of rows the statement finds differs from it, the statement raises an
+error and nothing is deleted (a `COMMIT` of an aborted transaction is a rollback).
+
+```sql
+BEGIN;
+SET LOCAL vezha.expected_orphans = '<the orphans number from step 1>';
+DO $$
+DECLARE
+    expected bigint := current_setting('vezha.expected_orphans')::bigint;
+    deleted  bigint;
+BEGIN
+    WITH gone AS (
+        DELETE FROM otps o
+        WHERE o.otp_type = 'email_verify'
+          AND NOT EXISTS (SELECT 1 FROM notification_channels c WHERE c.id = o.subject_id)
+        RETURNING 1
+    )
+    SELECT count(*) INTO deleted FROM gone;
+    IF deleted <> expected THEN
+        RAISE EXCEPTION 'deleted % orphaned email_verify codes, expected %: nothing is changed',
+            deleted, expected;
+    END IF;
+    RAISE NOTICE 'deleted % orphaned email_verify codes', deleted;
+END $$;
+-- Look at the NOTICE, then re-run the detection query: orphans must be 0.
+COMMIT;   -- or ROLLBACK; to leave everything as it was
+```
+
+**Rollback.** Before `COMMIT`: `ROLLBACK;`. After it there is nothing to restore and nothing that
+needs restoring: the codes were single-use, expired within 10 minutes of being sent, and belonged to
+channels that no longer exist. Running step 2 again after the commit finds 0 rows (set the number
+to 0).
+
+**Not covered here.** Expired codes of channels that still exist stay until the owner of the
+channel asks for a new code (that replaces the row); they are bounded by one row per channel.
 
 ---
 

@@ -2,7 +2,7 @@
 //!
 //! `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request again whenever it failed with
 //! `is_transient_closed`, which matched the fixed text of `db_status`, i.e. ANY database error. A
-//! failure after `create_server_record` (the redeem's DELETE refused, a statement that errors) made
+//! failure after the server record was created (the redeem's DELETE refused, a statement that errors) made
 //! the retry validate the same code again and create a SECOND server, and a retry after a counted
 //! right code took a second attempt. Now the class is decided at the source (`db_status`, where the
 //! driver's error is typed: a closed or reset connection or not), travels as the marker
@@ -59,7 +59,7 @@ async fn statement_error() -> tokio_postgres::Error {
 
 /// The response headers a status becomes on the wire (what the caller can see).
 fn wire_headers(status: Status) -> Vec<String> {
-    let response = status.into_http();
+    let response = status.into_http::<()>();
     let mut names: Vec<String> = response
         .headers()
         .iter()
@@ -110,10 +110,10 @@ async fn a_statement_error_the_bare_text_and_a_pool_refusal_are_not_a_closed_con
     );
 
     // the text of `db_status` without the marker used to be the whole test
-    assert!(!is_transient_closed(&Status::internal(FIXED)));
+    assert!(!is_transient_closed(&fixed(Code::Internal, FIXED)));
 
     // the marker only counts on the code `db_status` uses
-    let mut wrong_code = Status::not_found("[0x000C000A] Cluster not found");
+    let mut wrong_code = fixed(Code::NotFound, "[0x000C000A] Cluster not found");
     wrong_code.set_source(Arc::new(LostConnection));
     assert!(!is_transient_closed(&wrong_code));
 
@@ -265,8 +265,8 @@ async fn a_step_is_run_again_once_after_a_closed_connection_and_never_otherwise(
     let (fake, pool, closed) = closed_connection().await;
     let closed = db_status(closed);
     let statement = db_status(statement_error().await);
-    let pool_refusal = Status::internal("[0x000C0001] database unavailable");
-    let not_found = Status::not_found("[0x000C0002] Invalid or expired OTP");
+    let pool_refusal = fixed(Code::Internal, "[0x000C0001] database unavailable");
+    let not_found = fixed(Code::NotFound, "[0x000C0002] Invalid or expired OTP");
 
     // outcomes[n] is the answer of the n-th run of the step
     async fn run(pool: &PgPool, outcomes: &[Result<u32, Status>]) -> (Result<u32, Status>, usize) {
@@ -369,20 +369,24 @@ fn the_retry_wraps_the_code_check_and_nothing_that_writes() {
     );
     assert_eq!(join.matches("retry_once_if_closed(").count(), 1, "{join}");
     let retry = position(join, "retry_once_if_closed(");
-    for later in [
-        "fetch_cluster_info(",
-        "create_server_record(",
-        "consume_join_otp(",
-    ] {
+    for later in ["fetch_cluster_info(", "redeem_join_otp("] {
         assert!(
             retry < position(join, later),
             "the retry is before `{later}`, never around or after it"
         );
     }
-    assert!(
-        position(join, "create_server_record(") < position(join, "consume_join_otp("),
-        "the order of the redeem"
-    );
+    // VEZHA-166: the code is spent and the server and its licence are created by the ONE
+    // statement of `redeem_join_otp`; the separate steps are gone and must not come back
+    for gone in [
+        "create_server_record(",
+        "consume_join_otp(",
+        "issue_trial_license(",
+    ] {
+        assert!(
+            !source.contains(gone),
+            "`{gone}` was split into steps that the race could interleave (VEZHA-166)"
+        );
+    }
 
     let reconnect = between(
         &source,
@@ -419,7 +423,7 @@ fn the_retry_wraps_the_code_check_and_nothing_that_writes() {
     }
 
     assert_eq!(
-        source.matches("force_reconnect(").count(),
+        source.matches("force_reconnect_as(").count(),
         1,
         "the pool is force-reconnected by the one retry helper only"
     );
@@ -485,13 +489,16 @@ async fn a_pool_that_cannot_reconnect_is_answered_at_once_and_the_enrolment_runs
     let (fake, service) = enrolment_service_over_a_dead_database().await;
     let before = fake.accepted();
     let refused = service
-        .do_join_with_otp(&grpc::JoinWithOtpRequest {
-            otp: "222222".to_string(),
-            cluster_id: Uuid::new_v4().to_string(),
-            hostname: "h".to_string(),
-            os: "linux".to_string(),
-            ..Default::default()
-        })
+        .do_join_with_otp(
+            &grpc::JoinWithOtpRequest {
+                otp: "222222".to_string(),
+                cluster_id: Uuid::new_v4().to_string(),
+                hostname: "h".to_string(),
+                os: "linux".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect_err("the database is gone");
     assert_eq!(refused.code(), Code::Internal);
@@ -508,10 +515,13 @@ async fn a_pool_that_cannot_reconnect_is_answered_at_once_and_the_enrolment_runs
 
     let before = fake.accepted();
     let refused = service
-        .do_reconnect_with_otp(&grpc::ReconnectWithOtpRequest {
-            server_id: Uuid::new_v4().to_string(),
-            reconnect_otp: "111111".to_string(),
-        })
+        .do_reconnect_with_otp(
+            &grpc::ReconnectWithOtpRequest {
+                server_id: Uuid::new_v4().to_string(),
+                reconnect_otp: "111111".to_string(),
+            },
+            None,
+        )
         .await
         .expect_err("the database is gone");
     assert_eq!(refused.message(), "[0x000C0001] database unavailable");
@@ -538,7 +548,7 @@ async fn a_closed_connection_whose_reconnect_fails_ends_with_the_refusal_of_the_
         let at = calls.fetch_add(1, Ordering::SeqCst);
         let outcome = match at {
             0 => Err(closed.clone()),
-            1 => Err(Status::internal("[0x000C0001] database unavailable")),
+            1 => Err(fixed(Code::Internal, "[0x000C0001] database unavailable")),
             _ => panic!("run {at} of the step was not expected"),
         };
         async move { outcome }
@@ -593,22 +603,27 @@ async fn nothing_of_the_class_is_in_the_display_or_the_wire_form_of_a_closed_con
     let closed = db_status(closed);
     let other = db_status(statement_error().await);
     assert!(is_transient_closed(&closed) && !is_transient_closed(&other));
+    // VEZHA-192: tonic 0.14 puts the in-process `source` into the `Display` of a status
+    // (`..., source: LostConnection`), tonic 0.12 did not. The `Display` is not what the caller
+    // gets (the wire form below is: code, message, details, metadata), so the text of the
+    // status is what is compared now (and `fixed(..)` takes a `&'static str`, so a status is
+    // never formatted into an answer).
     assert_eq!(
-        format!("{closed}"),
-        format!("{other}"),
-        "the Display is the same for both"
+        closed.message(),
+        other.message(),
+        "the message is the same for both"
     );
     for word in ["LostConnection", "closed or reset", "lost", "marker"] {
         assert!(
-            !format!("{closed}").contains(word),
-            "`{word}` in the Display: {closed}"
+            !closed.message().contains(word),
+            "`{word}` in the message: {closed}"
         );
         for line in wire_headers(closed.clone()) {
             assert!(!line.contains(word), "`{word}` in a header: {line}");
         }
     }
     // the client side: the status built from the response headers
-    let response = closed.clone().into_http();
+    let response = closed.clone().into_http::<()>();
     let seen = Status::from_header_map(response.headers()).expect("a gRPC status in the headers");
     assert_eq!(seen.code(), Code::Internal);
     assert_eq!(seen.message(), FIXED);

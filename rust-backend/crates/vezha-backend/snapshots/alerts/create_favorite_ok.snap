@@ -17,4 +17,4 @@ content-type: application/json
 
 database rows, before -> after the call:
   process favorites: 4 -> 5
-  audit_log rows: 3 -> 3
+  audit_log rows: 3 -> 4

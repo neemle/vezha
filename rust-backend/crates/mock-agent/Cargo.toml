@@ -17,6 +17,7 @@ prost-types = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
+tonic-prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 hmac = { workspace = true }
@@ -27,4 +28,4 @@ uuid = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = "3.1.0"
-tonic-build = "0.12.3"
+tonic-prost-build = "0.14.9"

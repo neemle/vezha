@@ -15,7 +15,7 @@ content-type: application/json
   "isGlobal": false,
   "metadataJson": "{\"rule_id\":\"<rule-viewer>\",\"metric_key\":\"disk.used_pct\",\"avg_value\":97.5,\"threshold\":90}",
   "serverId": "<server-db>",
-  "serverName": null,
+  "serverName": "primary db",
   "severity": "Critical",
   "startedAt": "<ts>",
   "type": "MetricAlert"

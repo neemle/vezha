@@ -17,6 +17,7 @@ import { RelativeTimePipe } from '../../shared/pipes';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Cluster, CreateClusterDto } from '../../core/models/cluster.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 @Component({
   selector: 'app-cluster-list',
@@ -75,7 +76,7 @@ export class ClusterListComponent implements OnInit {
   confirmDelete(cluster: Cluster): void {
     this.modal.confirm({
       nzTitle: 'Delete Cluster',
-      nzContent: `Are you sure you want to delete "${cluster.name}"? This cannot be undone.`,
+      nzContent: `Are you sure you want to delete "${escapeHtml(cluster.name)}"? This cannot be undone.`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => this.deleteCluster(cluster.id),

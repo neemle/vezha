@@ -202,7 +202,7 @@ async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exa
                 let barrier = barrier.clone();
                 tokio::spawn(async move {
                     barrier.wait().await;
-                    take_enrolment_otp_attempt(&client, kind, subject)
+                    take_enrolment_otp_attempt(&client, kind, subject, crate::datetime::now(), 60)
                         .await
                         .map_err(|status| format!("{status:?}"))
                 })
@@ -257,11 +257,11 @@ async fn a_code_is_never_given_out_more_than_five_times_while_a_mint_keeps_reset
         let rearm_sql = match kind {
             EnrolmentOtp::Join => {
                 "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, NOW() + interval '10 minutes') \
-                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0"
+                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL"
             }
             EnrolmentOtp::Reconnect => {
                 "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, NOW() + interval '10 minutes') \
-                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0"
+                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL"
             }
         };
         let admin = connect_postgres(codes.db.url(), "rearm-race-setup")
@@ -277,10 +277,15 @@ async fn a_code_is_never_given_out_more_than_five_times_while_a_mint_keeps_reset
             guessers.push(tokio::spawn(async move {
                 let mut given = Vec::new();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let EnrolmentAttempt::Compare(code, _) =
-                        take_enrolment_otp_attempt(&client, kind, subject)
-                            .await
-                            .expect("the statement runs")
+                    if let EnrolmentAttempt::Compare(code, _) = take_enrolment_otp_attempt(
+                        &client,
+                        kind,
+                        subject,
+                        crate::datetime::now(),
+                        600,
+                    )
+                    .await
+                    .expect("the statement runs")
                     {
                         given.push(code);
                     }
@@ -462,8 +467,12 @@ async fn validate(
     code: &str,
 ) -> bool {
     match kind {
-        EnrolmentOtp::Join => validate_join_otp(client, subject, code).await,
-        EnrolmentOtp::Reconnect => validate_reconnect_otp(client, subject, code).await,
+        EnrolmentOtp::Join => {
+            validate_join_otp(client, subject, code, crate::datetime::now(), 60).await
+        }
+        EnrolmentOtp::Reconnect => {
+            validate_reconnect_otp(client, subject, code, crate::datetime::now(), 60).await
+        }
     }
     .expect("the statement runs")
 }

@@ -1,0 +1,18 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true
+> auth: bearer token of a cluster Admin member
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
+
+200 OK
+cache-control: no-cache
+content-type: text/event-stream
+
+<empty body>
+
+server-sent events the client read (at most 1):
+  1.
+       data (JSON): {"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.used_pct","labels":{},"value":40.0}],"processEntries":[{"cmdline":"nginx: master process /usr/sbin/nginx -g daemon on;","cpuPct":3.5,"exe":"/usr/sbin/nginx","iowaitTicks":0,"name":"nginx","pid":812,"ppid":1,"readBytesSec":0.0,"rssMib":128.0,"startTime":1767000000,"status":"Run","user":"root","virtMib":512.0,"writeBytesSec":1024.0},{"cmdline":"/usr/local/bin/backup --password=S3CR3T-CMDLINE-VALUE --target s3://nightly","cpuPct":3.5,"exe":"/usr/local/bin/backup","iowaitTicks":0,"name":"backup","pid":4242,"ppid":812,"readBytesSec":0.0,"rssMib":128.0,"startTime":1767000000,"status":"Run","user":"svc","virtMib":512.0,"writeBytesSec":1024.0},{"cmdline":"","cpuPct":3.5,"exe":"","iowaitTicks":0,"name":"kthreadd","pid":2,"ppid":0,"readBytesSec":0.0,"rssMib":128.0,"startTime":1767000000,"status":"Run","user":"root","virtMib":512.0,"writeBytesSec":1024.0}],"processGroups":[],"seq":7,"timestamp":"<ts>"}
+
+messages the agent received over its gRPC stream during the call:
+  (none)

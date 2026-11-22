@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,7 +37,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::proto::v1 as grpc;
-use crate::socket_harness::{STEP, within};
+use crate::socket_harness::{
+    LOADED_STEP, NO_PROGRESS, PROGRESS_CAP, STEP, await_with_progress, within,
+};
 
 /// How a fake agent answers the commands the backend sends it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,7 +53,14 @@ pub(crate) enum AgentScript {
     Json,
     /// Never answers (the backend waits for its own 30 s timeout).
     Silent,
+    /// `success` with a log line that carries a secret ([`SECRET_LOG_LINE`]): what a container
+    /// log read must never copy into an audit row (VEZHA-217).
+    Secret,
 }
+
+/// The output of [`AgentScript::Secret`]; its canary words must never show up in an audit row.
+pub(crate) const SECRET_LOG_LINE: &str =
+    "2026-11-21T10:00:00Z app login password=hunter2-CANARY217 token=sk_live_CANARY217";
 
 /// One answer to a command.
 pub(crate) struct Answer {
@@ -79,6 +89,11 @@ pub(crate) fn answer_for(script: AgentScript, command: &grpc::Command) -> Option
             error: String::new(),
         }),
         AgentScript::Silent => None,
+        AgentScript::Secret => Some(Answer {
+            success: true,
+            output: SECRET_LOG_LINE.to_string(),
+            error: String::new(),
+        }),
     }
 }
 
@@ -112,6 +127,9 @@ pub(crate) struct Ingress {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    guard: Arc<crate::grpc_modes::IngressGuard>,
+    /// The runtime the server runs on: what a test reads of it (the hello nonce memory).
+    runtime: Arc<crate::grpc_modes::GrpcRuntimeState>,
 }
 
 /// What the ingress under test is wired to beyond the hub and the database
@@ -126,35 +144,96 @@ pub(crate) struct IngressOptions {
     pub(crate) redis: Option<redis::aio::ConnectionManager>,
 }
 
-/// Binds a free loopback port by binding and releasing a listener (the
-/// servers take an address, not a listener), starts `spawn` on it and waits
-/// until a TCP connect succeeds; retried up to 8 times on a lost port race.
+/// The stop signal a test server is run with: it resolves when the test sends (or drops) its end,
+/// and it tells [`start_on_free_port`] that the server is up. tonic binds the address before it
+/// first polls its stop future (`Server::serve_with_shutdown`), so the first poll proves that
+/// THIS server holds the port: a foreign listener on the same address makes the bind fail and
+/// the future is never polled (VEZHA-183).
+pub(crate) struct Shutdown {
+    rx: oneshot::Receiver<()>,
+    bound: Option<oneshot::Sender<()>>,
+}
+
+impl std::future::Future for Shutdown {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let this = self.get_mut();
+        if let Some(bound) = this.bound.take() {
+            let _ = bound.send(());
+        }
+        std::pin::Pin::new(&mut this.rx).poll(cx).map(|_| ())
+    }
+}
+
+/// A loopback port nobody holds at this moment: a listener is bound and released (the servers
+/// take an address, not a listener). Between the release and the server's own bind another
+/// process may take the port; [`start_on_free_port`] does not trust the port to be ours until
+/// the server says it has bound it.
+fn pick_free_loopback_port() -> SocketAddr {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free loopback port")
+        .local_addr()
+        .expect("its address")
+        .port();
+    ([127, 0, 0, 1], port).into()
+}
+
+/// Starts `spawn` on a free loopback port and returns when the server is KNOWN to hold it.
+///
+/// The servers take an address, not a listener, so a port is picked by binding and releasing a
+/// listener, and the server binds it itself a moment later. That leaves a window in which a
+/// foreign listener (another test's server, any process) can take the port. Counting the server
+/// ready on a successful TCP connect would then count the foreigner as ours; since VEZHA-183 the
+/// server is ready only when its [`Shutdown`] future is first polled (after tonic's bind, see
+/// there). A server whose bind failed has ended its task without ever being polled: the attempt
+/// is retried on a new port, up to 8 times.
 async fn start_on_free_port(
     what: &str,
-    spawn: impl Fn(SocketAddr, oneshot::Receiver<()>) -> JoinHandle<()>,
+    spawn: impl Fn(SocketAddr, Shutdown) -> JoinHandle<()>,
+) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+    start_on_port_from(what, pick_free_loopback_port, spawn).await
+}
+
+/// [`start_on_free_port`] with the port chosen by `pick` (a test hands it, first, a port that a
+/// foreign listener holds).
+async fn start_on_port_from(
+    what: &str,
+    mut pick: impl FnMut() -> SocketAddr,
+    spawn: impl Fn(SocketAddr, Shutdown) -> JoinHandle<()>,
 ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
     for attempt in 1..=8 {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("a free loopback port")
-            .local_addr()
-            .expect("its address")
-            .port();
-        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let addr = pick();
         let (tx, rx) = oneshot::channel::<()>();
-        let task = spawn(addr, rx);
-        // Ready when a TCP connect succeeds; a task that has already ended
-        // lost the port race.
-        let ready = within(&format!("the {what} server to listen"), STEP, async {
-            loop {
-                if task.is_finished() {
-                    return false;
+        let (bound_tx, bound_rx) = oneshot::channel::<()>();
+        let task = spawn(
+            addr,
+            Shutdown {
+                rx,
+                bound: Some(bound_tx),
+            },
+        );
+        // Ready when the server has bound the port; a task that has ended without that lost it.
+        let ready = within(
+            &format!("the {what} server to listen"),
+            LOADED_STEP,
+            async {
+                tokio::pin!(bound_rx);
+                loop {
+                    tokio::select! {
+                        bound = &mut bound_rx => return bound.is_ok(),
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                            if task.is_finished() {
+                                return false;
+                            }
+                        }
+                    }
                 }
-                if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+            },
+        )
         .await;
         if ready {
             return (addr, tx, task);
@@ -178,24 +257,58 @@ impl Ingress {
 
     /// [`Ingress::start`] with a GeoIP reader and / or a NATS client.
     pub(crate) async fn start_with(state: &AppState, options: IngressOptions) -> Ingress {
+        Self::start_guarded(
+            state,
+            options,
+            crate::grpc_modes::IngressLimits::default(),
+            0,
+        )
+        .await
+    }
+
+    /// [`Ingress::start_with`] with the ingress protection (VEZHA-170) set by the test: the
+    /// hello deadline, the linger, the per-peer limits and the `TRUSTED_PROXY_COUNT`.
+    pub(crate) async fn start_guarded(
+        state: &AppState,
+        options: IngressOptions,
+        limits: crate::grpc_modes::IngressLimits,
+        trusted_proxy_count: usize,
+    ) -> Ingress {
         let pool = state
             .business_db
             .clone()
             .expect("the ingress server needs the business database");
-        let runtime = Arc::new(crate::grpc_modes::GrpcRuntimeState::new(
-            pool,
-            state.agent_hub.clone(),
-            options.geoip,
-            options.redis,
-            options.nats,
+        Self::start_on_pool(state, pool, options, limits, trusted_proxy_count).await
+    }
+
+    /// [`Ingress::start_guarded`] on a business pool of the test's own (VEZHA-170 QA: a pool
+    /// that connects through a `db_fault_harness::FaultyPostgres::forwarding` endpoint, so the
+    /// admission of a hello meets a database that does not answer).
+    pub(crate) async fn start_on_pool(
+        state: &AppState,
+        pool: crate::PgPool,
+        options: IngressOptions,
+        limits: crate::grpc_modes::IngressLimits,
+        trusted_proxy_count: usize,
+    ) -> Ingress {
+        let guard = Arc::new(crate::grpc_modes::IngressGuard::new(
+            limits,
+            trusted_proxy_count,
         ));
-        let (addr, tx, task) = start_on_free_port("ingress", |addr, rx| {
+        let runtime = Arc::new(
+            crate::grpc_modes::GrpcRuntimeState::new(
+                pool,
+                state.agent_hub.clone(),
+                options.geoip,
+                options.redis,
+                options.nats,
+            )
+            .with_ingress_guard(guard.clone()),
+        );
+        let (addr, tx, task) = start_on_free_port("ingress", |addr, stop| {
             let runtime = runtime.clone();
             tokio::spawn(async move {
-                let _ = crate::grpc_modes::run_ingress_server(addr, runtime, async move {
-                    let _ = rx.await;
-                })
-                .await;
+                let _ = crate::grpc_modes::run_ingress_server(addr, runtime, stop).await;
             })
         })
         .await;
@@ -203,11 +316,23 @@ impl Ingress {
             addr,
             shutdown: Some(tx),
             task,
+            guard,
+            runtime,
         }
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The ingress protection of this server (VEZHA-170): its counters and its table.
+    pub(crate) fn guard(&self) -> &Arc<crate::grpc_modes::IngressGuard> {
+        &self.guard
+    }
+
+    /// The replay memory of the hello of this server (VEZHA-159).
+    pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {
+        self.runtime.hello_replay()
     }
 
     /// A connected h2c channel to the ingress server.
@@ -247,6 +372,9 @@ pub(crate) struct Enrollment {
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
     runtime: Arc<crate::grpc_modes::GrpcRuntimeState>,
+    /// The calls of this server that have been answered, whoever made them: the progress a
+    /// waiting call watches (see `EnrollmentClient::unary_forwarded`).
+    calls_answered: Arc<AtomicU64>,
 }
 
 impl Enrollment {
@@ -261,20 +389,58 @@ impl Enrollment {
     /// [`Enrollment::start`] on a database pool of the caller's (its own
     /// connection: how a second replica of the service reaches the database).
     pub(crate) async fn start_with_pool(state: &AppState, pool: crate::PgPool) -> Enrollment {
-        let runtime = Arc::new(crate::grpc_modes::GrpcRuntimeState::new(
+        Self::start_with_pool_and_guard(state, pool, None).await
+    }
+
+    /// [`Enrollment::start`] with a lock-out protection of the caller's (VEZHA-230: its limits,
+    /// its `TRUSTED_PROXY_COUNT`, and a clock the test can move), which the caller keeps a
+    /// handle of.
+    pub(crate) async fn start_with_guard(
+        state: &AppState,
+        guard: Arc<crate::grpc_modes::EnrolmentGuard>,
+    ) -> Enrollment {
+        let pool = state
+            .business_db
+            .clone()
+            .expect("the enrollment server needs the business database");
+        Self::start_with_pool_and_guard(state, pool, Some(guard)).await
+    }
+
+    /// A replica on a pool of its own AND a lock-out protection of the caller's (several replicas
+    /// that share one guard, VEZHA-166).
+    pub(crate) async fn start_with_pool_and_guard(
+        state: &AppState,
+        pool: crate::PgPool,
+        guard: Option<Arc<crate::grpc_modes::EnrolmentGuard>>,
+    ) -> Enrollment {
+        let mut runtime = crate::grpc_modes::GrpcRuntimeState::new(
             pool,
             state.agent_hub.clone(),
             None,
             None,
             None,
-        ));
-        let (addr, tx, task) = start_on_free_port("enrollment", |addr, rx| {
+        );
+        // Without a guard of the caller's the server runs as it did when VEZHA-165 pinned it: a
+        // used-up code stays locked (a cooldown of a day) and no peer is limited. The tests that
+        // count thousands of wrong guesses from one loopback address, or lock a code and look
+        // at it later, are about the per-code limit; the lock-out protection of VEZHA-230 has
+        // its own tests (`enrolment_lockout_tests`), which pass their own guard.
+        let guard = guard.unwrap_or_else(|| {
+            Arc::new(crate::grpc_modes::EnrolmentGuard::new(
+                crate::grpc_modes::EnrolmentLimits {
+                    lock_cooldown_seconds: 86_400,
+                    peer_failure_limit: 0,
+                    peer_window_seconds: 600,
+                },
+                0,
+            ))
+        });
+        runtime = runtime.with_enrolment_guard(guard);
+        let runtime = Arc::new(runtime);
+        let (addr, tx, task) = start_on_free_port("enrollment", |addr, stop| {
             let runtime = runtime.clone();
             tokio::spawn(async move {
-                let _ = crate::grpc_modes::run_enrollment_server(addr, runtime, async move {
-                    let _ = rx.await;
-                })
-                .await;
+                let _ = crate::grpc_modes::run_enrollment_server(addr, runtime, stop).await;
             })
         })
         .await;
@@ -283,6 +449,7 @@ impl Enrollment {
             shutdown: Some(tx),
             task,
             runtime,
+            calls_answered: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -310,6 +477,7 @@ impl Enrollment {
     pub(crate) async fn client(&self) -> EnrollmentClient {
         EnrollmentClient {
             channel: connect_channel(self.addr).await,
+            calls_answered: self.calls_answered.clone(),
         }
     }
 }
@@ -329,9 +497,19 @@ impl Drop for Enrollment {
 #[derive(Clone)]
 pub(crate) struct EnrollmentClient {
     channel: Channel,
+    calls_answered: Arc<AtomicU64>,
 }
 
 impl EnrollmentClient {
+    /// A client of an Enrollment service that is already running at `addr` (the real binary of a
+    /// live run, VEZHA-230 QA).
+    pub(crate) async fn connect_to(addr: SocketAddr) -> EnrollmentClient {
+        EnrollmentClient {
+            channel: connect_channel(addr).await,
+            calls_answered: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
     async fn unary<Req, Resp>(
         &self,
         path: &'static str,
@@ -341,21 +519,57 @@ impl EnrollmentClient {
         Req: prost::Message + Send + Sync + 'static,
         Resp: prost::Message + Default + Send + Sync + 'static,
     {
+        self.unary_forwarded(path, request, None).await
+    }
+
+    /// [`Self::unary`] with an `x-forwarded-for` header on the request, as a reverse proxy
+    /// in front of the server would add it (VEZHA-230).
+    async fn unary_forwarded<Req, Resp>(
+        &self,
+        path: &'static str,
+        request: Req,
+        forwarded_for: Option<&str>,
+    ) -> Result<Resp, tonic::Status>
+    where
+        Req: prost::Message + Send + Sync + 'static,
+        Resp: prost::Message + Default + Send + Sync + 'static,
+    {
         let mut client = tonic::client::Grpc::new(self.channel.clone());
-        within("the gRPC client to be ready", STEP, client.ready())
+        within("the gRPC client to be ready", LOADED_STEP, client.ready())
             .await
             .expect("the gRPC client is ready");
-        let response = within(
+        let mut request = tonic::Request::new(request);
+        if let Some(value) = forwarded_for {
+            request
+                .metadata_mut()
+                .insert("x-forwarded-for", value.parse().expect("a header value"));
+        }
+        // Not a fixed 10 s: the server answers its calls one after the other over its one
+        // database connection, so the last of fifty racing joins waits for the other forty-nine
+        // and on a loaded host that took 8-15 s (train 2: `n_way_joins_with_one_code...` failed
+        // with "timed out after 10s waiting for /vezha.v1.Enrollment/JoinWithOtp" at load 70
+        // although every call was answered). The call waits while the server keeps answering
+        // calls, and fails after a minute in which it answered none.
+        let calls_answered = self.calls_answered.clone();
+        let response = await_with_progress(
             path,
-            STEP,
+            NO_PROGRESS,
+            PROGRESS_CAP,
             client.unary(
-                tonic::Request::new(request),
+                request,
                 axum::http::uri::PathAndQuery::from_static(path),
-                tonic::codec::ProstCodec::<Req, Resp>::default(),
+                tonic_prost::ProstCodec::<Req, Resp>::default(),
             ),
+            || {
+                format!(
+                    "{} Enrollment calls answered so far",
+                    calls_answered.load(Ordering::Relaxed)
+                )
+            },
         )
-        .await?;
-        Ok(response.into_inner())
+        .await;
+        self.calls_answered.fetch_add(1, Ordering::Relaxed);
+        Ok(response?.into_inner())
     }
 
     pub(crate) async fn join_with_otp(
@@ -372,6 +586,34 @@ impl EnrollmentClient {
     ) -> Result<grpc::ReconnectWithOtpResponse, tonic::Status> {
         self.unary("/vezha.v1.Enrollment/ReconnectWithOtp", request)
             .await
+    }
+
+    /// `JoinWithOtp` as seen by the server behind a proxy that wrote `forwarded_for`.
+    pub(crate) async fn join_with_otp_via(
+        &self,
+        request: grpc::JoinWithOtpRequest,
+        forwarded_for: &str,
+    ) -> Result<grpc::JoinWithOtpResponse, tonic::Status> {
+        self.unary_forwarded(
+            "/vezha.v1.Enrollment/JoinWithOtp",
+            request,
+            Some(forwarded_for),
+        )
+        .await
+    }
+
+    /// `ReconnectWithOtp` as seen by the server behind a proxy that wrote `forwarded_for`.
+    pub(crate) async fn reconnect_with_otp_via(
+        &self,
+        request: grpc::ReconnectWithOtpRequest,
+        forwarded_for: &str,
+    ) -> Result<grpc::ReconnectWithOtpResponse, tonic::Status> {
+        self.unary_forwarded(
+            "/vezha.v1.Enrollment/ReconnectWithOtp",
+            request,
+            Some(forwarded_for),
+        )
+        .await
     }
 
     pub(crate) async fn mint_cert(
@@ -446,6 +688,10 @@ impl tonic::codec::Decoder for ServerMessageDecoder {
     type Item = grpc::ServerToAgent;
     type Error = tonic::Status;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test double (the fake agent's decoder): its text may name the decode error"
+    )]
     fn decode(
         &mut self,
         src: &mut tonic::codec::DecodeBuf<'_>,
@@ -508,6 +754,9 @@ impl tonic::codec::Codec for RawBytesCodec {
 }
 
 /// What a stream gave the test when it looked.
+// tonic 0.14 made `tonic::Status` small while the generated `ServerToAgent` stays large, so clippy
+// now sees the size difference; boxing would only add noise to test-only code.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum Inbound {
     Message(grpc::ServerToAgent),
@@ -526,9 +775,26 @@ pub(crate) enum Inbound {
 pub(crate) struct OpenStream {
     to_server: Option<mpsc::Sender<Vec<u8>>>,
     inbound: tonic::Streaming<grpc::ServerToAgent>,
+    /// The response headers the server answered the call with (VEZHA-176 QA: compared byte for
+    /// byte across the refusals).
+    headers: tonic::metadata::MetadataMap,
 }
 
 impl OpenStream {
+    /// The response headers of the call.
+    pub(crate) fn headers(&self) -> &tonic::metadata::MetadataMap {
+        &self.headers
+    }
+
+    /// The trailers of the call, once the server ended the stream (`None` before, or when the
+    /// server sent none).
+    pub(crate) async fn trailers(&mut self) -> Option<tonic::metadata::MetadataMap> {
+        match tokio::time::timeout(STEP, self.inbound.trailers()).await {
+            Ok(Ok(trailers)) => trailers,
+            _ => None,
+        }
+    }
+
     /// Opens the stream on `channel`; `first` is queued before the call (the
     /// server answers the call only after its first message, so a stream with
     /// no first message stays pending: poll the returned future by hand).
@@ -615,9 +881,11 @@ impl OpenStream {
                     RawStreamCodec,
                 )
                 .await?;
+            let headers = response.metadata().clone();
             Ok(OpenStream {
                 to_server,
                 inbound: response.into_inner(),
+                headers,
             })
         }
     }
@@ -633,6 +901,18 @@ impl OpenStream {
         within("queueing a message", STEP, tx.send(bytes))
             .await
             .expect("the stream is open");
+    }
+
+    /// Queues one typed message if the call is still open; `false` when the server has already
+    /// ended it (no panic: for a test that sends to a stream that may be gone).
+    pub(crate) async fn try_send(&self, message: grpc::AgentToServer) -> bool {
+        match self.to_server.as_ref() {
+            Some(tx) => tx
+                .send(prost::Message::encode_to_vec(&message))
+                .await
+                .is_ok(),
+            None => false,
+        }
     }
 
     /// Half-closes: the client sends no more (what an agent going away does).
@@ -785,22 +1065,30 @@ impl FakeAgent {
             .send(hello_message(hello))
             .await
             .expect("queue the hello");
-        within("the gRPC client to be ready", STEP, grpc_client.ready())
-            .await
-            .expect("the gRPC client is ready");
+        // Not a fixed 10 s: opening the stream and reading the welcome is database and network work
+        // that scales with the load of the host (VEZHA-142 TL: `service_control_leaves_one_metadata_only_audit_row_each`
+        // timed out once at 10 s inside a 358 s suite run although the server was healthy), so
+        // these are hang detectors (`LOADED_STEP`), not speed assertions.
+        within(
+            "the gRPC client to be ready",
+            LOADED_STEP,
+            grpc_client.ready(),
+        )
+        .await
+        .expect("the gRPC client is ready");
         let response = within(
             "the agent stream to open",
-            STEP,
+            LOADED_STEP,
             grpc_client.streaming(
                 tonic::Request::new(ReceiverStream::new(outbound)),
                 axum::http::uri::PathAndQuery::from_static("/vezha.v1.AgentControl/AgentStream"),
-                tonic::codec::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
+                tonic_prost::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
             ),
         )
         .await
         .expect("open the agent stream");
         let mut inbound = response.into_inner();
-        let first = within("the welcome", STEP, inbound.message())
+        let first = within("the welcome", LOADED_STEP, inbound.message())
             .await
             .expect("read the welcome")
             .expect("the stream ended before the welcome");
@@ -1154,8 +1442,60 @@ pub(crate) fn sample_telemetry(server_id: Uuid) -> grpc::TelemetrySample {
             offender_count: 1,
             worst_error_rate_pct: 40.0,
         }],
+        process_entries: sample_process_entries(),
         ..Default::default()
     }
+}
+
+/// The secret the sample's backup process carries on its command line (VEZHA-215). A test
+/// that must prove a caller never sees a command line searches the whole event for this.
+pub(crate) const COMMAND_LINE_SECRET: &str = "S3CR3T-CMDLINE-VALUE";
+
+/// The full command line of that process: arguments, one of them a credential.
+pub(crate) const SECRET_COMMAND_LINE: &str =
+    "/usr/local/bin/backup --password=S3CR3T-CMDLINE-VALUE --target s3://nightly";
+
+/// The process entries of the sample (VEZHA-215): a service with a plain command line, a
+/// backup job with a secret on its command line, and a kernel thread the agent could read no
+/// executable of (empty `exe` and `cmdline`: the redaction falls back to the name).
+fn sample_process_entries() -> Vec<grpc::ProcessEntry> {
+    let entry = |pid: u32, ppid: u32, name: &str, exe: &str, cmdline: &str, user: &str| {
+        grpc::ProcessEntry {
+            pid,
+            ppid,
+            name: name.to_string(),
+            exe: exe.to_string(),
+            cmdline: cmdline.to_string(),
+            status: "Run".to_string(),
+            user: user.to_string(),
+            cpu_pct: 3.5,
+            rss_mib: 128.0,
+            virt_mib: 512.0,
+            read_bytes_sec: 0.0,
+            write_bytes_sec: 1024.0,
+            start_time: 1_767_000_000,
+            iowait_ticks: 0,
+        }
+    };
+    vec![
+        entry(
+            812,
+            1,
+            "nginx",
+            "/usr/sbin/nginx",
+            "nginx: master process /usr/sbin/nginx -g daemon on;",
+            "root",
+        ),
+        entry(
+            4242,
+            812,
+            "backup",
+            "/usr/local/bin/backup",
+            SECRET_COMMAND_LINE,
+            "svc",
+        ),
+        entry(2, 0, "kthreadd", "", "", "root"),
+    ]
 }
 
 /// Connects a fake agent for `server_id` over a fresh [`Ingress`] and waits until
@@ -1169,11 +1509,15 @@ pub(crate) async fn connect_with_telemetry(
     let ingress = Ingress::start(state).await;
     let agent = FakeAgent::connect(&ingress, server_id, script).await;
     agent.send_telemetry(sample_telemetry(server_id)).await;
-    within("the hub to hold the first telemetry sample", STEP, async {
-        while state.agent_hub.latest_telemetry(server_id).await.is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    within(
+        "the hub to hold the first telemetry sample",
+        LOADED_STEP,
+        async {
+            while state.agent_hub.latest_telemetry(server_id).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
     .await;
     (ingress, agent)
 }
@@ -1183,6 +1527,111 @@ mod tests {
     use super::*;
     use crate::http_harness::TestApp;
     use crate::pg_test_harness::TestDb;
+
+    /// A tiny server that binds `addr` the way tonic does (bind first, then poll the stop future)
+    /// and ends at once when the bind fails.
+    fn bind_then_serve(addr: SocketAddr, stop: Shutdown) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let Ok(listener) = tokio::net::TcpListener::bind(addr).await else {
+                return;
+            };
+            stop.await;
+            drop(listener);
+        })
+    }
+
+    #[tokio::test]
+    async fn a_port_held_by_a_foreign_listener_is_not_counted_as_ours() {
+        // VEZHA-183: the old readiness was "a TCP connect succeeds", which a foreign listener
+        // answers too (its backlog accepts the connection). The server whose bind failed must be
+        // retried on another port, and the foreign port must never be returned.
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").expect("a foreign listener");
+        let foreign_addr = foreign.local_addr().expect("its address");
+        let free = pick_free_loopback_port();
+        let mut picks = vec![free, foreign_addr];
+        let mut asked = 0;
+        let (addr, stop, task) = start_on_port_from(
+            "the test",
+            || {
+                asked += 1;
+                picks.pop().expect("a port")
+            },
+            bind_then_serve,
+        )
+        .await;
+        assert_eq!(asked, 2, "the foreign port was tried first and given up");
+        assert_ne!(
+            addr, foreign_addr,
+            "the foreign listener was counted as ours"
+        );
+        assert_eq!(addr, free);
+        assert!(!task.is_finished(), "our server is the one running");
+        // the foreign listener still holds its port: the server did not take it over
+        assert!(std::net::TcpStream::connect(foreign_addr).is_ok());
+        drop(stop);
+        within("the server to stop", STEP, task)
+            .await
+            .expect("the server task");
+    }
+
+    #[tokio::test]
+    async fn a_free_port_is_returned_with_a_server_that_listens_on_it() {
+        let (addr, stop, task) = start_on_free_port("the test", bind_then_serve).await;
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_ok(),
+            "the returned address answers"
+        );
+        stop.send(())
+            .expect("the server is still waiting for its stop");
+        within("the server to stop", STEP, task)
+            .await
+            .expect("the server task");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "could not bind a loopback port")]
+    async fn eight_foreign_ports_in_a_row_fail_the_start_with_a_message() {
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").expect("a foreign listener");
+        let foreign_addr = foreign.local_addr().expect("its address");
+        let _ = start_on_port_from("the test", || foreign_addr, bind_then_serve).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn servers_started_at_once_each_hold_their_own_port() {
+        // VEZHA-183 QA: the start is what every parallel gRPC test goes through (8 test threads,
+        // each with its own ingress). Twenty-four starts at the same moment pick their ports by
+        // bind-and-release; two picks of one port, or a pick taken by a neighbour's server, must
+        // end in distinct ports, each held by the server that was started on it.
+        let mut starts = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            starts.spawn(async { start_on_free_port("the test", bind_then_serve).await });
+        }
+        let mut servers = Vec::new();
+        while let Some(started) = starts.join_next().await {
+            servers.push(started.expect("a start"));
+        }
+        let mut ports: Vec<u16> = servers.iter().map(|(addr, _, _)| addr.port()).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(
+            ports.len(),
+            24,
+            "two servers were given one port: {ports:?}"
+        );
+        for (addr, _, task) in &servers {
+            assert!(!task.is_finished(), "{addr}: the server is not running");
+            assert!(
+                tokio::net::TcpStream::connect(addr).await.is_ok(),
+                "{addr} does not answer"
+            );
+        }
+        for (_, stop, task) in servers {
+            drop(stop);
+            within("the server to stop", STEP, task)
+                .await
+                .expect("the server task");
+        }
+    }
 
     async fn app_with_server() -> (TestApp, Uuid) {
         let db = TestDb::create().await.expect("create the test database");
@@ -1194,11 +1643,19 @@ mod tests {
         let user = owner.id;
         let cluster = Uuid::new_v4();
         let server = Uuid::new_v4();
+        let license = Uuid::new_v4();
+        // seen before (a legacy server in service): since VEZHA-158 a bare-id hello for a server
+        // with no secret that was never seen is refused
         client
             .batch_execute(&format!(
                 "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{cluster}', '{user}', 'c', 300);
-                 INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode)
-                   VALUES ('{server}', '{cluster}', 's', 's.test', 'linux', '', false, 'Active', true);"
+                 INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode, last_seen_at)
+                   VALUES ('{server}', '{cluster}', 's', 's.test', 'linux', '', false, 'Active', true, TIMESTAMPTZ '2000-01-01');
+                 -- licensed (VEZHA-160: the hub drops the telemetry of a stream that is not Active, and an unlicensed one is not)
+                 INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id)
+                   VALUES ('{license}', '{user}', 'Total', '2020-01-01', 12, '2099-12-31', '{user}');
+                 INSERT INTO server_license_assignments (id, server_id, license_id, activates_at)
+                   VALUES (gen_random_uuid(), '{server}', '{license}', '2020-01-01');"
             ))
             .await
             .expect("seed");
@@ -1216,6 +1673,12 @@ mod tests {
         assert_eq!(
             agent.welcome.admission,
             grpc::AdmissionStatus::Admitted as i32
+        );
+        assert_eq!(
+            agent.welcome.ingest_mode,
+            grpc::IngestMode::Active as i32,
+            "{:?}",
+            agent.welcome
         );
         within("the hub to register the agent", STEP, async {
             while !app.state.agent_hub.is_online(server).await {
@@ -1279,12 +1742,12 @@ mod tests {
             .streaming(
                 tonic::Request::new(ReceiverStream::new(rx)),
                 axum::http::uri::PathAndQuery::from_static("/vezha.v1.AgentControl/AgentStream"),
-                tonic::codec::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
+                tonic_prost::ProstCodec::<grpc::AgentToServer, grpc::ServerToAgent>::default(),
             )
             .await
             .unwrap();
         let mut inbound = response.into_inner();
-        let first = within("the welcome", STEP, inbound.message())
+        let first = within("the welcome", LOADED_STEP, inbound.message())
             .await
             .unwrap()
             .unwrap();
@@ -1292,6 +1755,10 @@ mod tests {
             panic!("not a welcome");
         };
         assert_ne!(welcome.admission, grpc::AdmissionStatus::Admitted as i32);
-        assert_eq!(welcome.rejection_message, "Server not found");
+        assert!(
+            welcome
+                .rejection_message
+                .starts_with("[0x000C0016] identity verification failed")
+        );
     }
 }

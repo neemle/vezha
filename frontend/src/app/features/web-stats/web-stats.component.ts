@@ -18,10 +18,15 @@ import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { DecimalPipe } from '@angular/common';
+import { Subscription } from 'rxjs';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
+import { ClusterService } from '../../core/api/cluster.service';
 import { ServerService } from '../../core/api/server.service';
+import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
+import { MyRole, roleAllows, SERVER_MANAGER_ROLES } from '../../core/utils/server-roles';
+import { getApiErrorMessage } from '../../core/utils/type-guards';
 import {
   ForensicStatusResponse,
   WebForensicReport,
@@ -76,6 +81,7 @@ export class WebStatsComponent implements OnInit, OnDestroy {
   private readonly zone = inject(NgZone);
   private readonly message = inject(NzMessageService);
   private readonly translate = inject(TranslateService);
+  private readonly clusterService = inject(ClusterService);
 
   readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
@@ -84,6 +90,9 @@ export class WebStatsComponent implements OnInit, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly licenseError = signal(false);
+  /** VEZHA-221: the live stream was refused because access to the server was revoked. */
+  readonly accessRevoked = signal(false);
+  private readonly closedStream = new ClosedStreamExplainer();
   readonly connected = signal(false);
   readonly webStats = signal<WebStatsEntry[]>([]);
   readonly reportBusy = signal(false);
@@ -94,13 +103,27 @@ export class WebStatsComponent implements OnInit, OnDestroy {
     () => this.server()?.effectiveLicenseLevel === 'Total',
   );
 
+  /** The caller's role in this cluster (`my-role`): null while it loads and when it cannot be
+   *  read, so the report button stays hidden (fail closed) until it is known (VEZHA-211). */
+  private readonly myRole = signal<MyRole | null>(null);
+  /** Starting a forensic report (a log scan of up to 30 days on the host) and deleting it:
+   *  Owner, Admin or Manager (`verify_server_forensics_write_access`, 0x000B000B). */
+  readonly canRunForensics = computed(() => roleAllows(this.myRole(), SERVER_MANAGER_ROLES));
+  private roleSub: Subscription | null = null;
+
   private eventSource: EventSource | null = null;
 
   ngOnInit(): void {
+    this.roleSub = this.clusterService.getMyRole(this.clusterId()).subscribe({
+      next: (me) => this.myRole.set(me),
+      error: () => this.myRole.set(null),
+    });
     this.loadServer();
   }
 
   ngOnDestroy(): void {
+    this.roleSub?.unsubscribe();
+    this.closedStream.destroy();
     if (this.eventSource) {
       this.eventSource.onopen = null;
       this.eventSource.onmessage = null;
@@ -183,8 +206,12 @@ export class WebStatsComponent implements OnInit, OnDestroy {
       console.error('[web-stats] forensic report failed', err);
       const fallback = this.translate.instant('webStats.errorReportFailed');
       let hint = fallback;
-      if (err instanceof HttpErrorResponse && err.error?.message) {
-        hint = `${fallback}: ${err.error.message}`;
+      if (err instanceof HttpErrorResponse) {
+        // The API answers `{ error, code }` (VEZHA-211: it was read from `error.message`, which
+        // the backend never sends, so a refusal showed only the generic text). A body without a
+        // text keeps the fallback alone.
+        const text = getApiErrorMessage(err.error, '');
+        if (text) hint = `${fallback}: ${text}`;
       } else if (err instanceof Error && err.message) {
         hint = `${fallback}: ${err.message}`;
       }
@@ -447,9 +474,22 @@ export class WebStatsComponent implements OnInit, OnDestroy {
       this.zone.run(() => {
         this.connected.set(false);
         if (this.eventSource?.readyState === EventSource.CLOSED) {
-          this.licenseError.set(true);
+          void this.explainClosedStream();
         }
       });
     };
+  }
+
+  /**
+   * VEZHA-221: the EventSource ended CLOSED. Ask the server's detail route
+   * once whether access was revoked; anything else keeps the licence message.
+   */
+  private async explainClosedStream(): Promise<void> {
+    const verdict = await this.closedStream.explain(this.clusterId(), this.serverId());
+    if (verdict === null) return;
+    this.zone.run(() => {
+      if (verdict === 'revoked') this.accessRevoked.set(true);
+      else this.licenseError.set(true);
+    });
   }
 }

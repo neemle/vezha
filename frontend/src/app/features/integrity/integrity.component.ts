@@ -11,6 +11,7 @@ import { FormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { DecimalPipe } from '@angular/common';
+import { Subscription } from 'rxjs';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzIconModule } from 'ng-zorro-antd/icon';
@@ -25,13 +26,37 @@ import { NzMessageService } from 'ng-zorro-antd/message';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { LocalDatetimePipe } from '../../shared/pipes';
+import { ClusterService } from '../../core/api/cluster.service';
 import { ServerService } from '../../core/api/server.service';
 import { Server } from '../../core/models/server.model';
+import {
+  MyRole,
+  roleAllows,
+  SERVER_ADMIN_ROLES,
+  SERVER_MANAGER_ROLES,
+} from '../../core/utils/server-roles';
+import { getApiErrorMessage } from '../../core/utils/type-guards';
 import {
   IntegrityDiffReport,
   IntegritySnapshot,
   IntegrityWatch,
 } from '../../core/models/integrity.model';
+
+/** The code of the 403 the backend sends when the caller is below the Manager role on a read
+ *  route of the integrity and forensic features (VEZHA-216). The error body is
+ *  `{ error: <text>, code: '0x000B000D' }`. */
+export const INTEGRITY_READ_ROLE_CODE = '0x000B000D';
+
+/** A 403 for the role gate of the integrity read routes. */
+export function isIntegrityRoleRefusal(err: unknown): boolean {
+  if (!(err instanceof HttpErrorResponse) || err.status !== 403) return false;
+  const body: unknown = err.error;
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    (body as Record<string, unknown>)['code'] === INTEGRITY_READ_ROLE_CODE
+  );
+}
 
 const STATUS_POLL_MS = 2000;
 const FETCH_CHUNK_BYTES = 256 * 1024;
@@ -93,6 +118,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   private readonly modal = inject(NzModalService);
   private readonly message = inject(NzMessageService);
   private readonly translate = inject(TranslateService);
+  private readonly clusterService = inject(ClusterService);
 
   readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
@@ -101,6 +127,8 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   readonly loading = signal(true);
   readonly errorMessage = signal('');
   readonly licenseError = signal(false);
+  /** The caller is below the Manager role: the read routes refuse them (VEZHA-216). */
+  readonly roleError = signal(false);
 
   readonly watches = signal<IntegrityWatch[]>([]);
   readonly ui = signal<Record<string, WatchUi>>({});
@@ -111,11 +139,38 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     () => this.server()?.effectiveLicenseLevel === 'Total',
   );
 
+  /** The caller's role in this cluster (`my-role`): null while it loads and when it cannot be
+   *  read, so every gated control is hidden (fail closed) until it is known (VEZHA-211). The
+   *  backend stays the authority; these only keep a Manager from clicking into a 403. The
+   *  lookup does not model a legacy access-grant holder (the backend ranks one as Owner), who
+   *  therefore sees no write controls. */
+  private readonly myRole = signal<MyRole | null>(null);
+
+  /** Create a watch, snapshot now, start a diff: Owner, Admin or Manager
+   *  (`verify_server_forensics_write_access`, 0x000B000B). */
+  readonly canManage = computed(() => roleAllows(this.myRole(), SERVER_MANAGER_ROLES));
+  /** Update or delete a watch, reset a baseline: Owner or Admin (`verify_server_integrity_admin_access`,
+   *  0x000B000E): these can blind the monitoring. */
+  readonly canAdminister = computed(() => roleAllows(this.myRole(), SERVER_ADMIN_ROLES));
+
+  private roleSub: Subscription | null = null;
+
   ngOnInit(): void {
+    this.loadMyRole();
     this.bootstrap();
   }
 
+  private loadMyRole(): void {
+    this.roleSub?.unsubscribe();
+    this.myRole.set(null);
+    this.roleSub = this.clusterService.getMyRole(this.clusterId()).subscribe({
+      next: (me) => this.myRole.set(me),
+      error: () => this.myRole.set(null),
+    });
+  }
+
   ngOnDestroy(): void {
+    this.roleSub?.unsubscribe();
     for (const u of Object.values(this.ui())) {
       if (u.pollTimer !== null) clearInterval(u.pollTimer);
     }
@@ -134,7 +189,11 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       }
       await this.refreshWatches();
     } catch (err) {
-      this.errorMessage.set(this.humanError(err));
+      if (isIntegrityRoleRefusal(err)) {
+        this.roleError.set(true);
+      } else {
+        this.errorMessage.set(this.humanError(err));
+      }
     } finally {
       this.loading.set(false);
     }
@@ -658,7 +717,9 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   }
 
   private humanError(err: unknown): string {
-    if (err instanceof HttpErrorResponse && err.error?.message) return err.error.message;
+    // The backend answers `{ error: <text>, code }`; an HttpErrorResponse is no Error, so
+    // without this it fell through to String(err) and showed "[object Object]".
+    if (err instanceof HttpErrorResponse) return getApiErrorMessage(err.error, err.message);
     if (err instanceof Error) return err.message;
     return String(err);
   }

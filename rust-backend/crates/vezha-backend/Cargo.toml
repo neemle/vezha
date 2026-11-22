@@ -32,19 +32,29 @@ tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
+tonic-prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 lettre = { workspace = true }
+# VEZHA-236: folds the Unicode spelling of a mail domain to its punycode form in the verification
+# cap key (`canonical_mailbox`). The very crate lettre validates a domain with (lettre does not store
+# the punycode form, only checks it), already in Cargo.lock at 1.1.0 with the default features
+# lettre enables: this adds a direct edge from this package, no package to the tree.
+idna = "1"
 prometheus-client = { workspace = true }
 rcgen = { workspace = true }
 time = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = "3.1.0"
-tonic-build = "0.12.3"
+tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
+# TEST ONLY (VEZHA-192 QA): the raw HTTP/2 client of `grpc_wire_probe_tests` (headers, trailers and
+# bytes chosen by the test). Already in Cargo.lock (hyper depends on it), so only this package's
+# dependency list in Cargo.lock grows.
+h2 = "0.4"
 # TEST ONLY (VEZHA-43): `ServiceExt::oneshot` drives the real axum Router in
 # process. Already in Cargo.lock (axum depends on it with `util`).
 tower = { version = "0.5", features = ["util"] }

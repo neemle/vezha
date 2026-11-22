@@ -39,12 +39,26 @@ const STRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs a stress test body, failing with a clear message when it does not finish in time.
 async fn bounded<F: Future<Output = ()>>(test: &str, body: F) {
-    if tokio::time::timeout(STRESS_TIMEOUT, body).await.is_err() {
+    bounded_for(test, STRESS_TIMEOUT, body).await;
+}
+
+/// [`bounded`] with the bound as a parameter.
+async fn bounded_for<F: Future<Output = ()>>(test: &str, limit: Duration, body: F) {
+    if tokio::time::timeout(limit, body).await.is_err() {
         panic!(
-            "{test}: not finished after {STRESS_TIMEOUT:?}: the hub is deadlocked or starved \
+            "{test}: not finished after {limit:?}: the hub is deadlocked or starved \
              (two locks taken in opposite orders, or a lock held across an await)"
         );
     }
+}
+
+/// [`STRESS_TIMEOUT`] for a test whose rounds each wait for an OS thread to be scheduled: the
+/// bound grows as the CPUs available to the process (a cgroup quota counts, `nproc` does not)
+/// fall below 8, so that a 4-CPU container takes twice as long and a single CPU eight times as
+/// long before a starved run is reported as a deadlock (VEZHA-253). 8 CPUs or more: unchanged.
+fn stress_timeout_for_few_cpus() -> Duration {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    STRESS_TIMEOUT * u32::try_from((8 / cpus).max(1)).unwrap_or(8)
 }
 
 /// A new stream of `server`: its registration in the hub and the receiving end of its channel.
@@ -1474,6 +1488,7 @@ async fn a_tunnel_stalled_for_the_whole_bound_is_closed_alone_and_its_session_is
         assert!(!stalled.agent_stream_ended());
         assert_eq!(hub.tunnel_count().await, 3);
         assert_eq!(drain(&mut stream_rx), (vec![], false));
+        assert_eq!(hub.tunnel_relay_stats().stalled_closed, 0);
 
         // past it: the delivery returns, ONLY the stalled tunnel is closed
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1507,6 +1522,119 @@ async fn a_tunnel_stalled_for_the_whole_bound_is_closed_alone_and_its_session_is
         // and the guard of the closed tunnel cleans up without touching them
         drop(stalled);
         assert_eq!(hub.tunnel_count().await, 2);
+        // counted once (VEZHA-171): one tunnel, however many frames found it closed
+        assert_eq!(hub.tunnel_relay_stats().stalled_closed, 1);
+    })
+    .await;
+}
+
+/// The log of the one `warn` of a stalled close, read from the process-wide capture: the lines
+/// that name `session`.
+fn stall_log_about(session: &str) -> Vec<String> {
+    crate::enrolment_otp_tests::capture_warnings()
+        .text()
+        .lines()
+        .filter(|line| line.contains(session))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_close_is_logged_once_with_the_tunnel_id_and_none_of_the_payload() {
+    bounded("a_stalled_close_is_logged_once", async {
+        crate::enrolment_otp_tests::capture_warnings();
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (_generation, _stream_rx) = open_stream(&hub, server).await;
+        // a session id and payloads no other test uses
+        let session = format!("stall-log-{}", Uuid::new_v4());
+        let secret_a = format!("PAYLOAD-A-{}", Uuid::new_v4());
+        let secret_b = format!("PAYLOAD-B-{}", Uuid::new_v4());
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1);
+        let _guard = hub
+            .register_tunnel_with_stop(server, session.clone(), tx, Some(9))
+            .await;
+        hub.deliver_tunnel_data(&session, secret_a.clone().into_bytes(), server)
+            .await;
+        let waiting = deliver_in_the_background(&hub, server, &session, secret_b.into_bytes());
+        settle().await;
+        assert!(
+            stall_log_about(&session).is_empty(),
+            "logged before the bound"
+        );
+
+        tokio::time::advance(TUNNEL_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(waiting.is_finished());
+        // more frames of the closed session: dropped at the door, not logged again
+        for n in 0..5u8 {
+            hub.deliver_tunnel_data(&session, vec![n], server).await;
+        }
+        let lines = stall_log_about(&session);
+        assert_eq!(lines.len(), 1, "one line per tunnel: {lines:?}");
+        let line = &lines[0];
+        assert!(line.contains("tunnel closed"), "{line}");
+        assert!(line.contains(&server.to_string()), "{line}");
+        assert!(
+            !line.contains("PAYLOAD-"),
+            "a byte of the payload is in the log: {line}"
+        );
+        assert_eq!(hub.tunnel_relay_stats().stalled_closed, 1);
+        // what was queued is still the consumer's to read
+        assert_eq!(rx.recv().await, Some(secret_a.into_bytes()));
+        assert_eq!(rx.recv().await, None);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_consumer_that_drains_inside_the_bound_loses_nothing_keeps_order_and_is_not_counted()
+{
+    bounded("a_slow_consumer_that_drains_inside_the_bound", async {
+        const FRAMES: u32 = 120;
+        let hub = AgentHub::new();
+        // the bound is injected: 120 frames at 4 s each would outrun the guard of `bounded`
+        let bound = Duration::from_millis(200);
+        hub.set_tunnel_send_timeout(bound);
+        let server = Uuid::new_v4();
+        let (_generation, mut stream_rx) = open_stream(&hub, server).await;
+        // a channel of 4 slots, a producer that never waits for the consumer (the stream task of
+        // the agent) and a consumer that takes one frame every bound minus 50 ms: the channel is full for
+        // almost the whole run, every wait for room ends 50 ms inside the bound
+        let (guard, mut rx) = open_tunnel_of(&hub, server, "slow", 4, Some(9)).await;
+        let producer = {
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                for n in 0..FRAMES {
+                    hub.deliver_tunnel_data("slow", n.to_be_bytes().to_vec(), server)
+                        .await;
+                }
+            })
+        };
+        let mut seen = Vec::new();
+        while seen.len() < FRAMES as usize {
+            tokio::time::sleep(bound - Duration::from_millis(50)).await;
+            let frame = rx
+                .recv()
+                .await
+                .expect("the tunnel was closed under a reader");
+            seen.push(u32::from_be_bytes(
+                frame.try_into().expect("a frame of 4 bytes"),
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(1), producer)
+            .await
+            .expect("the producer did not finish")
+            .expect("the producer panicked");
+        assert_eq!(
+            seen,
+            (0..FRAMES).collect::<Vec<_>>(),
+            "a frame was lost, doubled or reordered"
+        );
+        assert!(!guard.agent_stream_ended(), "a draining reader was cut off");
+        assert_eq!(hub.tunnel_count().await, 1);
+        assert_eq!(hub.tunnel_relay_stats().stalled_closed, 0);
+        assert_eq!(drain(&mut stream_rx), (vec![], false), "a stop was sent");
     })
     .await;
 }
@@ -1545,6 +1673,7 @@ async fn a_consumer_that_reads_inside_each_bound_keeps_its_tunnel_however_long_i
             "a stop was sent for a consumer that was reading"
         );
         assert_eq!(seen, vec![vec![0], vec![1], vec![2], vec![3]]);
+        assert_eq!(hub.tunnel_relay_stats().stalled_closed, 0);
         // the last frame is delivered when the consumer reads once more
         assert_eq!(rx.recv().await, Some(vec![4]));
         assert_eq!(rx.recv().await, Some(vec![5]));
@@ -1635,6 +1764,8 @@ async fn a_late_timeout_closes_nothing_of_a_newer_tunnel_or_an_ended_stream() {
         assert!(is_closed(&mut foreign_rx));
         // the first stream was not touched by any of this
         assert_eq!(drain(&mut stream_rx), (vec![], false));
+        // a timeout that finds its entry replaced or swept closes, and counts, nothing
+        assert_eq!(hub.tunnel_relay_stats().stalled_closed, 0);
     })
     .await;
 }
@@ -2165,6 +2296,7 @@ async fn n_stalled_tunnels_of_one_agent_are_closed_together_at_one_bound_and_a_c
             TUNNEL_SEND_TIMEOUT,
             "one bound for all three"
         );
+        assert_eq!(hub.tunnel_relay_stats().stalled_closed, 3);
         let (mut stops, _) = drain(&mut stream_rx);
         stops.sort();
         assert_eq!(
@@ -2842,29 +2974,46 @@ async fn command_before_the_sweep_body() {
 /// channel reads closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set() {
-    bounded(
+    bounded_for(
         "a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set",
+        stress_timeout_for_few_cpus(),
         flag_before_close_body(),
     )
     .await;
 }
 
 async fn flag_before_close_body() {
-    const ROUNDS: usize = 3000;
     // Every round spawns an OS thread that spins until the sweep: on a machine that is heavily
-    // oversubscribed (more busy threads than cores) one round can take a whole scheduler quantum and
-    // the 3000 rounds outlast the 60 s bound of `bounded` (VEZHA-175 QA measured 8 of 10 runs under
-    // 144 busy loops, on the base as well). The rounds stop at a wall-clock budget instead, after at
-    // least `MIN_ROUNDS`: slowness only costs detection power (a quiet run still does all 3000),
-    // never a failure.
-    const MIN_ROUNDS: usize = 300;
-    const BUDGET: Duration = Duration::from_secs(25);
+    // oversubscribed (more busy threads than cores) one round can take a whole scheduler quantum
+    // (VEZHA-175 QA: 8 of 10 runs failed under 144 busy loops, on the base as well; VEZHA-253:
+    // a 4-CPU quota plus 48 busy loops, with the rest of the suite running). The rounds stop at a
+    // wall-clock budget, after at least `MIN_ROUNDS`; the bound of the test grows as the CPUs fall
+    // below 8 ([`stress_timeout_for_few_cpus`]); slowness only costs detection power, never a
+    // failure.
+    //
+    // How many rounds are enough: a hub that stores the flag AFTER the sender went (the old order,
+    // planted in `close_tunnels_where`) leaves the spinning receiver a window of a few
+    // nanoseconds per round. Its rate per round depends on how busy the machine is: 149 of 1000
+    // rounds (15 %) on the dev's quiet run, and 30 to 310 of 1000 (3 % to 31 %, median about
+    // 15 %) in 20 consecutive runs on a shared 24-CPU host (VEZHA-253 QA), and the test failed on
+    // its assertion (not on the bound) in all of them and in 3 of 3 runs under a 4-CPU quota with
+    // 48 busy loops (see the VEZHA-253 section of TESTING.md). The chance that n rounds find no
+    // late round is (1 - p)^n. A run that does all `ROUNDS` misses it with a probability of
+    // 0.97^1000 < 1e-13 even at the lowest rate measured; a run cut at `MIN_ROUNDS` = 200 rounds
+    // (only when the budget ran out, that is on a starved machine) misses it with 0.97^200 < 0.3 %
+    // at that lowest rate and with < 1e-14 at the median one. (100 rounds, the first value of
+    // VEZHA-253, would miss it 5 % of the time at the lowest rate measured.)
+    const ROUNDS: usize = 1000;
+    const MIN_ROUNDS: usize = 200;
+    const BUDGET: Duration = Duration::from_secs(20);
     let started = std::time::Instant::now();
     let mut late = 0;
+    let mut rounds = 0;
     for round in 0..ROUNDS {
         if round >= MIN_ROUNDS && started.elapsed() > BUDGET {
             break;
         }
+        rounds += 1;
         let hub = AgentHub::new();
         let server = Uuid::new_v4();
         let (generation, _stream_rx) = open_stream(&hub, server).await;
@@ -2897,7 +3046,7 @@ async fn flag_before_close_body() {
     }
     assert_eq!(
         late, 0,
-        "in {late} of up to {ROUNDS} rounds the receiver read its channel closed before the flag was set"
+        "in {late} of {rounds} rounds the receiver read its channel closed before the flag was set"
     );
 }
 
@@ -4405,4 +4554,591 @@ async fn refused_streams_and_owner_ends_under_concurrency_neither_deadlock_nor_l
         },
     )
     .await;
+}
+
+// ───── viewer presence per on-demand feature (VEZHA-155) ─────
+//
+// `increment_viewers` / `decrement_viewers` keep one count per server and feature, and the
+// collectors the agent is told to run follow them. The live-telemetry route registers `web_stats`
+// for `includeWebStats` and `includeStreamWeb` (the agent's one WebStats switch runs both the
+// access-log tailer and the Stream Web collector). Before VEZHA-155 the hub did not know that
+// feature: the call returned 0 and pushed no config, so a cluster whose policy lists no
+// `web_stats` collector (the cluster page cannot list it) never got the web collectors, however
+// many viewers asked.
+
+/// The collector number of the web collectors in a `ConfigUpdate`.
+const WEB_STATS_FEATURE: i32 = grpc::CollectionFeature::WebStats as i32;
+
+/// The on-demand features a viewer can register, with their collector numbers.
+const ON_DEMAND: [(&str, i32); 4] = [
+    ("processes", grpc::CollectionFeature::Processes as i32),
+    ("containers", grpc::CollectionFeature::Containers as i32),
+    ("services", grpc::CollectionFeature::Services as i32),
+    ("web_stats", WEB_STATS_FEATURE),
+];
+
+/// The `active_collectors` of every `ConfigUpdate` queued for the stream behind `rx`, in order.
+fn config_collectors(rx: &mut Rx) -> Vec<Vec<i32>> {
+    let mut updates = Vec::new();
+    while let Ok(Ok(message)) = rx.try_recv() {
+        if let Some(grpc::server_to_agent::Payload::ConfigUpdate(update)) = message.payload {
+            updates.push(
+                update
+                    .metric_config
+                    .expect("a metric config")
+                    .active_collectors,
+            );
+        }
+    }
+    updates
+}
+
+/// A hub with a connected agent whose cluster policy lists the CPU collector only, so that the
+/// on-demand features are the whole difference between two configs.
+async fn hub_with_a_cpu_only_cluster() -> (Arc<AgentHub>, Uuid, Rx) {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (_generation, rx) = open_stream(&hub, server).await;
+    hub.set_cluster_collectors(server, vec!["cpu".to_string()])
+        .await;
+    (hub, server, rx)
+}
+
+/// Lets the 5 s stop debounce of the paused clock run out.
+async fn past_the_stop_debounce() {
+    tokio::time::sleep(Duration::from_secs(6)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_web_stats_viewer_switches_the_web_collectors_on_with_the_first_and_off_after_the_last() {
+    bounded("a_web_stats_viewer_switches_the_web_collectors", async {
+        let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+        let cpu = grpc::CollectionFeature::Cpu as i32;
+        // the first viewer registers (count 1) and the agent is told at once
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        assert_eq!(
+            config_collectors(&mut rx),
+            vec![vec![cpu, WEB_STATS_FEATURE]]
+        );
+        // a second one registers (count 2) and changes nothing for the agent
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 2);
+        assert!(config_collectors(&mut rx).is_empty());
+        // one leaves: one is left, the collectors stay on, however long that takes
+        hub.decrement_viewers(server, "web_stats").await;
+        past_the_stop_debounce().await;
+        assert!(
+            config_collectors(&mut rx).is_empty(),
+            "a viewer is still there"
+        );
+        // the last one leaves: nothing at once (the debounce), then the web collectors are off
+        hub.decrement_viewers(server, "web_stats").await;
+        assert!(
+            config_collectors(&mut rx).is_empty(),
+            "stopped without the debounce"
+        );
+        past_the_stop_debounce().await;
+        assert_eq!(config_collectors(&mut rx), vec![vec![cpu]]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_web_stats_viewer_that_comes_back_within_the_debounce_keeps_the_collectors_on() {
+    bounded("a_web_stats_viewer_that_comes_back", async {
+        let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        hub.decrement_viewers(server, "web_stats").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // the new viewer cancels the pending stop
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        past_the_stop_debounce().await;
+        let pushed = config_collectors(&mut rx);
+        assert!(!pushed.is_empty(), "no config was pushed at all");
+        for update in pushed {
+            assert!(
+                update.contains(&WEB_STATS_FEATURE),
+                "a stop went out although a viewer was back: {update:?}"
+            );
+        }
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 2);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_on_demand_kind_counts_up_and_back_down_to_zero_and_the_kinds_are_independent() {
+    bounded("every_on_demand_kind_counts_up_and_back_down", async {
+        for (kind, feature) in ON_DEMAND {
+            let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+            for expected in 1..=3 {
+                assert_eq!(
+                    hub.increment_viewers(server, kind).await,
+                    expected,
+                    "{kind}"
+                );
+            }
+            // only the first viewer pushed a config, and it names this kind and no other
+            let pushed = config_collectors(&mut rx);
+            assert_eq!(pushed.len(), 1, "{kind}: {pushed:?}");
+            for (other, other_feature) in ON_DEMAND {
+                assert_eq!(
+                    pushed[0].contains(&other_feature),
+                    other == kind,
+                    "{kind} / {other}: {pushed:?}"
+                );
+            }
+            // the other kinds have no viewer: the first one of each is a first (count 1)
+            for (other, _) in ON_DEMAND.iter().filter(|(other, _)| *other != kind) {
+                assert_eq!(hub.increment_viewers(server, other).await, 1, "{other}");
+                hub.decrement_viewers(server, other).await;
+            }
+            // three leave: the count is back at zero, and the stop reaches the agent
+            for _ in 0..3 {
+                hub.decrement_viewers(server, kind).await;
+            }
+            past_the_stop_debounce().await;
+            let stopped = config_collectors(&mut rx);
+            assert!(
+                stopped.last().is_some_and(|last| !last.contains(&feature)),
+                "{kind}: the collector was not switched off: {stopped:?}"
+            );
+            // symmetric: the next viewer is the first again (a count left above zero would say 2)
+            assert_eq!(hub.increment_viewers(server, kind).await, 1, "{kind}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decrement_without_a_viewer_is_clamped_at_zero_for_every_kind() {
+    bounded("a_decrement_without_a_viewer_is_clamped", async {
+        for (kind, _) in ON_DEMAND {
+            let (hub, server, _rx) = hub_with_a_cpu_only_cluster().await;
+            hub.decrement_viewers(server, kind).await;
+            hub.decrement_viewers(server, kind).await;
+            // a count that wrapped (u32 below zero) would not answer 1
+            assert_eq!(hub.increment_viewers(server, kind).await, 1, "{kind}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kind_the_hub_does_not_know_registers_no_viewer_and_pushes_no_config() {
+    bounded("a_kind_the_hub_does_not_know", async {
+        let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+        assert_eq!(hub.increment_viewers(server, "telepathy").await, 0);
+        hub.decrement_viewers(server, "telepathy").await;
+        past_the_stop_debounce().await;
+        assert!(config_collectors(&mut rx).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_web_stats_viewer_adds_the_web_collectors_once_to_a_cluster_that_already_runs_them() {
+    bounded("a_web_stats_viewer_adds_the_web_collectors_once", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (_generation, mut rx) = open_stream(&hub, server).await;
+        // no cluster policy: every system collector, the web ones included, is on already
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        let pushed = config_collectors(&mut rx);
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(
+            pushed[0]
+                .iter()
+                .filter(|f| **f == WEB_STATS_FEATURE)
+                .count(),
+            1,
+            "listed twice: {:?}",
+            pushed[0]
+        );
+        // and the last viewer leaving does not switch them off (the cluster runs them)
+        hub.decrement_viewers(server, "web_stats").await;
+        past_the_stop_debounce().await;
+        let stopped = config_collectors(&mut rx);
+        assert!(
+            stopped.iter().all(|u| u.contains(&WEB_STATS_FEATURE)),
+            "{stopped:?}"
+        );
+    })
+    .await;
+}
+
+/// VEZHA-155, the browser node's half: a hub that holds no stream of the agent (business-api
+/// mode) relays its config over NATS. The message names the web collectors in its default list
+/// whatever the viewers do, so the viewer travels in `web_stats_viewers`, true only while a
+/// `web_stats` viewer of this node holds them (a viewer of another feature does not set it).
+#[tokio::test]
+async fn a_browser_node_relays_its_web_stats_viewer_in_a_field_of_its_own() {
+    bounded("a_browser_node_relays_its_web_stats_viewer", async {
+        let nats = crate::nats_stub::NatsStub::start().await;
+        let client = async_nats::connect(nats.url()).await.expect("NATS client");
+        let hub = AgentHub::new();
+        hub.set_nats_for_config(client.clone()).await;
+        let server = Uuid::new_v4();
+        let subject = format!("vezha.config.{server}");
+        let relayed = |n: usize| {
+            let nats = &nats;
+            let subject = subject.clone();
+            async move {
+                for _ in 0..500 {
+                    let seen = nats.published_on(&subject);
+                    if seen.len() >= n {
+                        return seen[n - 1].json();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("message {n} on {subject} never reached the NATS server");
+            }
+        };
+        // a viewer of the process list: relayed, with no web viewer
+        assert_eq!(hub.increment_viewers(server, "processes").await, 1);
+        let first = relayed(1).await;
+        assert_eq!(first["web_stats_viewers"], false, "{first}");
+        // a viewer of the web collectors: the field turns true
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        let second = relayed(2).await;
+        assert_eq!(second["web_stats_viewers"], true, "{second}");
+        // the default list names the web collectors either way (why the field exists)
+        for message in [&first, &second] {
+            let listed = message["active_collectors"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .any(|f| f.as_i64() == Some(i64::from(WEB_STATS_FEATURE)));
+            assert!(listed, "{message}");
+        }
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-247: the generation/start logic of a tunnel, one ordering at a time.
+//
+// The streaming characterization test of VEZHA-199 meets these orderings by chance (a real agent,
+// real sockets, CPU load) and it did not notice a planted `==` -> `>=` in the generation filter of
+// `fire_command_on_tunnel`. These tests park the hub at the await points of the race with the
+// gates of `AgentHub::gate_tunnel_step` (no sleeps, no load dependence: every step of the race is
+// ordered by a gate or by awaiting the state the previous step leaves) and assert, for each
+// ordering, the invariants of VEZHA-199: the start command of generation N never reaches a stream
+// of generation N+1, a tunnel of generation N that the newer stream never started is not left
+// open, and a tunnel recorded on the newer generation is started on the newer stream and survives
+// every sweep.
+// ---------------------------------------------------------------------------------------------
+
+use crate::grpc_modes::TunnelStep;
+
+/// Every (command type, session id) waiting in the channel of a stream.
+fn all_commands(rx: &mut Rx) -> Vec<(i32, String)> {
+    let mut found = Vec::new();
+    while let Ok(Ok(message)) = rx.try_recv() {
+        if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload {
+            let session = command
+                .params
+                .get("session_id")
+                .cloned()
+                .unwrap_or_default();
+            found.push((command.command_type, session));
+        }
+    }
+    found
+}
+
+/// The commands of `rx` that start `session` (type 8, the terminal's).
+fn starts_of(rx: &mut Rx, session: &str) -> usize {
+    all_commands(rx)
+        .into_iter()
+        .filter(|command| *command == (8, session.to_string()))
+        .count()
+}
+
+/// Waits (by yielding, not by time) until `server` is registered with `want`: it tells that a
+/// spawned registration or cleanup has made its change to `connections`. The bound only turns a
+/// step that never happens into a failure.
+async fn wait_for_generation(hub: &AgentHub, server: Uuid, want: Option<StreamGeneration>) {
+    for _ in 0..100_000 {
+        if hub.current_generation(server).await == want {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the registration of the server never became {want:?}");
+}
+
+/// A tunnel with the stop command 9 (the terminal's), registered from a task of its own.
+fn spawn_tunnel(
+    hub: &Arc<AgentHub>,
+    server: Uuid,
+    session: &'static str,
+) -> tokio::task::JoinHandle<(TunnelGuard, TunnelRx)> {
+    let hub = hub.clone();
+    tokio::spawn(async move { open_tunnel_with_stop(&hub, server, session, 9).await })
+}
+
+/// A new stream of `server`, registered from a task of its own.
+fn spawn_stream(
+    hub: &Arc<AgentHub>,
+    server: Uuid,
+) -> tokio::task::JoinHandle<(StreamGeneration, Rx)> {
+    let hub = hub.clone();
+    tokio::spawn(async move { open_stream(&hub, server).await })
+}
+
+/// A newer stream registers AFTER a tunnel read its generation and BEFORE it inserted its entry
+/// (the tunnel holds the registry's write lock, so the newer registration's sweep waits for it).
+/// The tunnel is recorded with the older generation, so that sweep must find it: it is closed, no
+/// start reaches the newer stream, and a tunnel opened on the newer stream afterwards is started
+/// there.
+#[tokio::test]
+async fn a_newer_stream_registering_between_the_generation_read_and_the_insert_closes_that_tunnel()
+{
+    bounded("generation read to insert", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (first, mut first_rx) = open_stream(&hub, server).await;
+        let gate = hub.gate_tunnel_step(TunnelStep::AfterGenerationRead);
+        let registering = spawn_tunnel(&hub, server, "old");
+        gate.reached().await; // the tunnel has read `first` and holds the registry's write lock
+        let newer = spawn_stream(&hub, server);
+        wait_for_generation(&hub, server, Some(first + 1)).await;
+        assert!(
+            !newer.is_finished(),
+            "the sweep ran although the tunnel holds the registry"
+        );
+        gate.release();
+        let (guard, mut tunnel_rx) = registering.await.expect("tunnel task");
+        let (second, mut second_rx) = newer.await.expect("stream task");
+        assert_eq!(second, first + 1);
+
+        assert_eq!(
+            guard.generation(),
+            Some(first),
+            "recorded on the older stream"
+        );
+        assert!(
+            guard.agent_stream_ended() && is_closed(&mut tunnel_rx),
+            "a tunnel of the replaced generation is left open"
+        );
+        assert_eq!(
+            hub.tunnel_count().await,
+            0,
+            "the registry keeps a dead tunnel"
+        );
+        assert!(
+            hub.fire_command_on_tunnel(&guard, 8, session_params("old"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            all_commands(&mut second_rx),
+            vec![],
+            "a start reached the newer stream for the tunnel of the older one"
+        );
+
+        let (fresh, _fresh_rx) = open_tunnel(&hub, server, "new").await;
+        assert_eq!(fresh.generation(), Some(second));
+        hub.fire_command_on_tunnel(&fresh, 8, session_params("new"))
+            .await
+            .expect("the newer stream owns the tunnel");
+        assert_eq!(all_commands(&mut second_rx), vec![(8, "new".to_string())]);
+        assert_eq!(
+            starts_of(&mut first_rx, "new"),
+            0,
+            "the start of the newer tunnel went to the older stream"
+        );
+    })
+    .await;
+}
+
+/// A start command is in flight (the generation matched, nothing sent yet) when a newer stream
+/// registers and sweeps the tunnel. The command must not reach the newer stream, and the tunnel
+/// is not left open.
+#[tokio::test]
+async fn a_start_in_flight_when_a_newer_stream_registers_never_reaches_the_newer_stream() {
+    bounded("start in flight", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (first, _first_rx) = open_stream(&hub, server).await;
+        let (guard, mut tunnel_rx) = open_tunnel_with_stop(&hub, server, "term", 9).await;
+        assert_eq!(guard.generation(), Some(first));
+        let gate = hub.gate_tunnel_step(TunnelStep::BeforeStartSend);
+        let guard = Arc::new(guard);
+        let mut firing = {
+            let (hub, guard) = (hub.clone(), guard.clone());
+            tokio::spawn(async move {
+                hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
+                    .await
+            })
+        };
+        // the generation matched, the sender is taken (a start that is refused before the gate fails
+        // the test at once instead of waiting for it)
+        tokio::select! {
+            () = gate.reached() => {}
+            refused = &mut firing => panic!("the start of the current stream was refused: {refused:?}"),
+        }
+        let (second, mut second_rx) = open_stream(&hub, server).await; // replaces and sweeps
+        assert_eq!(second, first + 1);
+        gate.release();
+        let _ = firing.await.expect("start task");
+
+        assert_eq!(
+            all_commands(&mut second_rx),
+            vec![],
+            "a start of generation {first} reached the stream of generation {second}"
+        );
+        assert!(guard.agent_stream_ended() && is_closed(&mut tunnel_rx));
+        assert_eq!(hub.tunnel_count().await, 0);
+        // a start sent after the replacement is refused outright
+        assert!(
+            hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
+                .await
+                .is_err()
+        );
+        assert_eq!(all_commands(&mut second_rx), vec![]);
+    })
+    .await;
+}
+
+/// A tunnel opened on the NEWER stream: it takes the write lock of the registry first (the
+/// generation not read yet), the newer stream registers (its sweep waits for the registry), then
+/// the tunnel reads the newer generation. The sweep that follows (it closes the OLDER generations
+/// only) must keep it, and its start must go to the newer stream and to nobody else.
+#[tokio::test]
+async fn a_tunnel_recorded_on_the_newer_generation_before_the_sweep_survives_and_is_started_there()
+{
+    bounded("tunnel on the newer generation", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (first, mut first_rx) = open_stream(&hub, server).await;
+        let (old, mut old_rx) = open_tunnel_with_stop(&hub, server, "old", 9).await;
+        let gate = hub.gate_tunnel_step(TunnelStep::BeforeGenerationRead);
+        let registering = spawn_tunnel(&hub, server, "young");
+        gate.reached().await; // holds the registry's write lock, has not read the generation
+        let newer = spawn_stream(&hub, server);
+        wait_for_generation(&hub, server, Some(first + 1)).await;
+        assert!(
+            !newer.is_finished(),
+            "the sweep ran although the tunnel holds the registry"
+        );
+        gate.release();
+        let (young, mut young_rx) = registering.await.expect("tunnel task");
+        let (second, mut second_rx) = newer.await.expect("stream task");
+
+        assert_eq!(
+            young.generation(),
+            Some(second),
+            "recorded on the newer stream"
+        );
+        assert!(
+            !young.agent_stream_ended() && is_open(&mut young_rx),
+            "the sweep of the registration closed the tunnel of the stream it created"
+        );
+        assert!(old.agent_stream_ended() && is_closed(&mut old_rx));
+        assert_eq!(
+            hub.tunnel_sessions().await,
+            vec![("young".to_string(), second)]
+        );
+        hub.fire_command_on_tunnel(&young, 8, session_params("young"))
+            .await
+            .expect("the newer stream owns the tunnel");
+        assert_eq!(all_commands(&mut second_rx), vec![(8, "young".to_string())]);
+        assert_eq!(
+            starts_of(&mut first_rx, "young"),
+            0,
+            "the start of the newer tunnel went to the older stream"
+        );
+        // and the old tunnel's start still reaches nobody
+        assert!(
+            hub.fire_command_on_tunnel(&old, 8, session_params("old"))
+                .await
+                .is_err()
+        );
+        assert_eq!(all_commands(&mut second_rx), vec![]);
+    })
+    .await;
+}
+
+/// The cleanup of the old stream and the registration of the newer one run while a tunnel is
+/// being opened, in both orders (the cleanup first: it removes the registration it owned; the
+/// registration first: the cleanup is stale and removes nothing). Both sweeps wait for the
+/// registry, which the new tunnel holds after it took the lock and before it read the generation.
+/// The tunnel then reads the newer generation: neither sweep (`older than the newer stream`,
+/// `equal to the old stream`) may close it, both must have closed the tunnel of the old stream,
+/// and the new tunnel is started on the newer stream.
+#[tokio::test]
+async fn the_cleanup_of_the_old_stream_and_the_registration_of_the_newer_one_keep_the_newer_tunnel()
+{
+    for cleanup_first in [true, false] {
+        bounded("cleanup and registration", async move {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let (first, _first_rx) = open_stream(&hub, server).await;
+            let (old, mut old_rx) = open_tunnel_with_stop(&hub, server, "old", 9).await;
+            let gate = hub.gate_tunnel_step(TunnelStep::BeforeGenerationRead);
+            let registering = spawn_tunnel(&hub, server, "young");
+            gate.reached().await;
+
+            let spawn_cleanup = |hub: &Arc<AgentHub>| {
+                let hub = hub.clone();
+                tokio::spawn(async move { hub.deregister_if_current(server, first).await })
+            };
+            let (cleaned, newer);
+            if cleanup_first {
+                cleaned = spawn_cleanup(&hub);
+                wait_for_generation(&hub, server, None).await; // removed, parked at its sweep
+                newer = spawn_stream(&hub, server);
+                wait_for_generation(&hub, server, Some(first + 1)).await;
+            } else {
+                newer = spawn_stream(&hub, server);
+                wait_for_generation(&hub, server, Some(first + 1)).await;
+                cleaned = spawn_cleanup(&hub); // stale: the registration is the newer one's
+                tokio::task::yield_now().await; // it checked `connections` and parked at its sweep
+            }
+            assert!(
+                !newer.is_finished() && !cleaned.is_finished(),
+                "cleanup_first={cleanup_first}: a sweep ran although the tunnel holds the registry"
+            );
+            gate.release();
+            let (young, mut young_rx) = registering.await.expect("tunnel task");
+            let (second, mut second_rx) = newer.await.expect("stream task");
+            let owned = cleaned.await.expect("cleanup task");
+            assert_eq!(owned, cleanup_first, "cleanup_first={cleanup_first}");
+
+            assert_eq!(
+                young.generation(),
+                Some(second),
+                "cleanup_first={cleanup_first}"
+            );
+            assert!(
+                !young.agent_stream_ended() && is_open(&mut young_rx),
+                "cleanup_first={cleanup_first}: a sweep closed the tunnel of the newer stream"
+            );
+            assert!(
+                old.agent_stream_ended() && is_closed(&mut old_rx),
+                "cleanup_first={cleanup_first}: the old tunnel is left open"
+            );
+            assert_eq!(
+                hub.tunnel_sessions().await,
+                vec![("young".to_string(), second)],
+                "cleanup_first={cleanup_first}"
+            );
+            assert_eq!(hub.current_generation(server).await, Some(second));
+            assert!(
+                hub.fire_command_on_tunnel(&old, 8, session_params("old"))
+                    .await
+                    .is_err()
+            );
+            hub.fire_command_on_tunnel(&young, 8, session_params("young"))
+                .await
+                .expect("the newer stream owns the tunnel");
+            assert_eq!(
+                all_commands(&mut second_rx),
+                vec![(8, "young".to_string())],
+                "cleanup_first={cleanup_first}"
+            );
+        })
+        .await;
+    }
 }

@@ -14,7 +14,7 @@ websocket, as the client saw it:
   the client sent close 1000 "case done"; the server then: the connection was dropped without a close frame (EOF or reset)
 
 database rows, before -> after the call:
-  audit_log rows: 3 -> 3
+  audit rows DockerExecOpen: 0 -> 1
 
 messages the agent received over its gRPC stream during the call:
   command 16 {"container_id":"c0ffee0123","session_id":"<uuid-1>"}

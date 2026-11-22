@@ -25,8 +25,8 @@ vezha.tunnel.<server>.to-agent.<session>.<kind> became, in order:
 
 vezha.config.<server> {active_collectors [1, 10], process_entry_limit 50} -> ConfigUpdate with collectors ["Cpu", "Memory", "DiskIo", "Network", "Filesystem", "Ssl", "WebStats", "Processes"] (the cluster's system collectors, all of them here, plus the on-demand Processes the message asked for)
 
-agent -> NATS: every TerminalData / VncData is published on vezha.tunnel-out.<session>.<kind> whatever session id the AGENT names, with no check that the session was opened for this server (the hub path checks):
-    vezha.tunnel-out.any-session-at-all.terminal <- 6 bytes
-    vezha.tunnel-out.another-session.vnc <- 2 bytes
+agent -> NATS: a TerminalData / VncData is published on vezha.tunnel-out.<session>.<kind>.<server> only for a session a browser node opened for THAT agent (start-terminal / start-vnc on vezha.tunnel.<server>.to-agent.<session>); a session of the other agent, or one nobody opened, is dropped and counted (foreign 2, unknown 2):
+    vezha.tunnel-out.owned-by-a.terminal.<s-total> <- 6 bytes
+    vezha.tunnel-out.owned-by-b.vnc.<s-360> <- 2 bytes
 
 after the agent left, a request on its subject -> {"error":"Agent not connected","output":"","success":false} (the relay stays subscribed)

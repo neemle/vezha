@@ -13,6 +13,7 @@ import { PaginatorComponent, PageEvent } from '../../shared/components';
 import { RelativeTimePipe } from '../../shared/pipes';
 import { AuditService } from '../../core/api/audit.service';
 import { AuditLog } from '../../core/models/audit-log.model';
+import { getApiErrorMessage } from '../../core/utils/type-guards';
 
 @Component({
   selector: 'app-audit-list',
@@ -61,6 +62,15 @@ export class AuditListComponent implements OnInit {
       case 'TerminalClose': return 'default';
       case 'TerminalCommand': return 'green';
       case 'AcknowledgeIncident': return 'orange';
+      // VEZHA-106: the writes of alert rules, rule groups and process favourites
+      case 'CreateAlertRule':
+      case 'CreateAlertRuleGroup':
+      case 'CreateProcessFavorite': return 'green';
+      case 'UpdateAlertRule':
+      case 'UpdateAlertRuleGroup': return 'blue';
+      case 'DeleteAlertRule':
+      case 'DeleteAlertRuleGroup':
+      case 'DeleteProcessFavorite': return 'red';
       default: return 'default';
     }
   }
@@ -81,8 +91,10 @@ export class AuditListComponent implements OnInit {
         error: (err: unknown) => {
           this.loading.set(false);
           if (err instanceof HttpErrorResponse) {
+            // VEZHA-207: the server's own text first (a refusal is a 403 whose body carries its
+            // message, while its statusText is empty over HTTP/2), then the status text.
             this.errorMessage.set(
-              `Failed to load audit log: ${err.statusText}`,
+              `Failed to load audit log: ${getApiErrorMessage(err.error, err.statusText)}`,
             );
           } else {
             this.errorMessage.set('Failed to load audit log.');

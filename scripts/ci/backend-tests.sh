@@ -3,9 +3,9 @@
 #
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
-#   plain  `cargo test --workspace`: every test that needs no database (~500 tests)
+#   plain  `cargo test --workspace`: every test that needs no database (~1288 tests)
 #   db     `cargo test -p vezha-backend -- --ignored --test-threads 8`: the #[ignore]d tier
-#          (~393 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
+#          (~977 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
 #   all    plain, then db
 #
 # Every mode first asserts that no environment switch that changes what the tests record
@@ -17,7 +17,7 @@
 # reach the floor in ci/baselines/test-floor.txt. Higher counts never fail.
 #
 # Every tier is bounded by `timeout` (VEZHA_CI_PLAIN_TIMEOUT, default 1200 s; VEZHA_CI_DB_TIMEOUT,
-# default 1200 s), so a Postgres that accepts connections and never answers cannot hang the
+# default 2400 s: the db tier passed 1100 tests and ran ~22 min on a hosted runner), so a Postgres that accepts connections and never answers cannot hang the
 # job until the CI job limit.
 #
 # Requirements for the db tier (TESTING.md section 2): VEZHA_TEST_DATABASE_URL is an
@@ -80,7 +80,7 @@ export no_proxy="$NO_PROXY"
 log_dir=$(mktemp -d)
 trap 'rm -rf "$log_dir"' EXIT
 
-# floor_of TIER: the committed minimum of passed tests ('plain 205' / 'db 152' lines).
+# floor_of TIER: the committed minimum of passed tests ('plain 1288' / 'db 977' lines).
 floor_of() {
   awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$floor_file"
 }
@@ -92,7 +92,7 @@ check_floor() {
     echo "backend-tests: FAIL: no '${tier} <number>' line in ${floor_file}." >&2
     return 1
   fi
-  # `test result: ok. 205 passed; 0 failed; 152 ignored; ...` once per test binary.
+  # An example line (illustrative numbers): `test result: ok. 205 passed; 0 failed; 152 ignored; ...`, once per test binary.
   results=$(grep -c '^test result:' "$log" || true)
   if [ "$results" -eq 0 ]; then
     echo "backend-tests: FAIL: ${tier} tier printed no 'test result:' line at all: no test ran (the VEZHA-54 failure class)." >&2
@@ -162,7 +162,7 @@ if [ "$mode" = plain ] || [ "$mode" = all ]; then
   run_tier plain "${VEZHA_CI_PLAIN_TIMEOUT:-1200}" cargo test --workspace --locked
 fi
 if [ "$mode" = db ] || [ "$mode" = all ]; then
-  run_tier db "${VEZHA_CI_DB_TIMEOUT:-1200}" cargo test -p vezha-backend --locked -- --ignored --test-threads 8
+  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend --locked -- --ignored --test-threads 8
 fi
 
 # --- snapshot drift ---------------------------------------------------------------------

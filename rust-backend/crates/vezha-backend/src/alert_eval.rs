@@ -3,11 +3,38 @@
 //! Subscribes to `vezha.telemetry.accepted` on NATS, evaluates alert rules
 //! against windowed metric averages, and fires incidents when thresholds
 //! are breached.
+//!
+//! Cooldown (VEZHA-110): an incident silences only the SAME thing for the cooldown, never the
+//! other rules of its server. The key is `(cluster, server, rule id, dimension hash)` for a
+//! standalone rule (`compute_dim_hash` of the label set that breached, stored in the incident's
+//! `metadata_json`) and `(cluster, server, group id)` for an AND-group. The state is the
+//! `incidents` table itself (there is no in-memory map, so a restart changes nothing); the
+//! window stays the cooldown of the rule or group about to fire, at least 60 s
+//! (`effective_cooldown_secs`, VEZHA-113: the ONE definition, used by firing, the metric snapshots
+//! and auto-resolve alike; an incident with no rule to ask, a deleted rule or a group incident,
+//! closes after `ORPHAN_GRACE_SECS`, 300 s). Consequence,
+//! intended: a server with several breaching rules now opens one incident per rule (and, over
+//! several messages, per dimension), so the alert volume for such servers rises.
+//! The check and the insert of one key are serialised across connections (replicas) by an
+//! advisory lock named after the key (`lock_cooldown`), so two replicas that evaluate the same
+//! telemetry open one incident, not two; a lock that cannot be had within five seconds is skipped
+//! (a duplicate is then possible, a missed alert never).
+//! Per message only one dimension of a rule fires (`triggers` is keyed by rule id). When several
+//! label sets of one rule breach in the same message, the WORST breach decides the incident's
+//! level, value and dimension (VEZHA-112), never the iteration order: see `is_worse_breach`
+//! (highest severity, then the largest breach distance, then the smallest dimension hash).
+//!
+//! Auto-resolve (VEZHA-133) closes an incident only when this message POSITIVELY established
+//! that its condition does not breach: the series was evaluated (a window average exists, the
+//! rule's metric and dimension filter matched) and the average is clear of the thresholds. A
+//! message that could not evaluate the series (the window of a new agent session reports nothing
+//! for its first two samples, the message carries no sample of the metric or dimension, ingest
+//! dropped the sample) is INDETERMINATE and resolves nothing: see `Verdicts`.
 
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -34,7 +61,7 @@ pub struct MetricPoint {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)] // cluster_id/channels_json reserved for group-join + delivery
+#[allow(dead_code)] // cluster_id reserved for group-join
 struct AlertRule {
     id: Uuid,
     user_id: Uuid,
@@ -47,12 +74,14 @@ struct AlertRule {
     crit_enabled: bool,
     crit_threshold: i32,
     cooldown_seconds: i32,
+    /// The channel selection of the rule, read by [`parse_channel_selection`] (VEZHA-132).
     channels_json: Option<String>,
+    /// The member the rule is for; the recipient of its notifications (VEZHA-132).
+    target_user_id: Option<Uuid>,
     group_id: Option<Uuid>,
 }
 
 #[derive(Clone)]
-#[allow(dead_code)] // id/channels_json loaded eagerly, used only inside group-cooldown logic
 struct AlertRuleGroup {
     id: Uuid,
     user_id: Uuid,
@@ -80,6 +109,152 @@ struct RuleTrigger {
     rule: AlertRule,
     severity: Severity,
     avg_value: f64,
+    /// `compute_dim_hash` of the label set that breached (the worst breaching one when
+    /// several label sets of the same rule breach in one message, VEZHA-112).
+    dim_hash: String,
+}
+
+impl Severity {
+    /// Critical outranks warning.
+    fn rank(self) -> u8 {
+        match self {
+            Severity::Warn => 0,
+            Severity::Crit => 1,
+        }
+    }
+}
+
+impl RuleTrigger {
+    /// How far the average is past the threshold of the level it reached.
+    fn breach_distance(&self) -> f64 {
+        let threshold = match self.severity {
+            Severity::Crit => self.rule.crit_threshold,
+            Severity::Warn => self.rule.warn_threshold,
+        };
+        (self.avg_value - f64::from(threshold)).abs()
+    }
+}
+
+/// Whether `candidate` is a strictly worse breach of its rule than `held` (VEZHA-112). The
+/// order does not depend on which label set was evaluated first:
+///
+/// 1. the higher severity (critical over warning);
+/// 2. the larger breach distance (the average's distance past the threshold of its level);
+/// 3. the smaller dimension hash, so two label sets that tie on both still give one answer.
+fn is_worse_breach(candidate: &RuleTrigger, held: &RuleTrigger) -> bool {
+    candidate
+        .severity
+        .rank()
+        .cmp(&held.severity.rank())
+        .then_with(|| {
+            candidate
+                .breach_distance()
+                .total_cmp(&held.breach_distance())
+        })
+        .then_with(|| held.dim_hash.cmp(&candidate.dim_hash))
+        .is_gt()
+}
+
+/// Record the breach of a rule, keeping the worst one when the rule already has one.
+fn keep_worst_breach(triggers: &mut HashMap<Uuid, RuleTrigger>, candidate: RuleTrigger) {
+    match triggers.entry(candidate.rule.id) {
+        std::collections::hash_map::Entry::Occupied(mut held) => {
+            if is_worse_breach(&candidate, held.get()) {
+                held.insert(candidate);
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(candidate);
+        }
+    }
+}
+
+/// What one message established about the conditions of the rules (VEZHA-133): the input of
+/// auto-resolve. `triggers` only says which rules breached; a rule that is absent from it may be
+/// clear or may simply not have been evaluated (the window of a new agent session reports no
+/// average for its first two samples, `update_window_and_get_avg`), and auto-resolve must tell
+/// the two apart.
+///
+/// A series (rule, dimension) is
+///
+/// * clear: evaluated on this message (the average exists and the rule's metric and dimension
+///   filter matched) and under every enabled threshold;
+/// * breaching: evaluated and at or past a threshold;
+/// * indeterminate: everything else; it has no entry at all.
+#[derive(Default)]
+struct Verdicts {
+    rules: HashMap<Uuid, RuleVerdict>,
+}
+
+#[derive(Default)]
+struct RuleVerdict {
+    /// Dimension hashes evaluated and breaching.
+    breaching: HashSet<String>,
+    /// Dimension hashes evaluated and not breaching.
+    clear: HashSet<String>,
+}
+
+impl Verdicts {
+    /// The rule's condition was evaluated for this dimension on this message.
+    fn record(&mut self, rule_id: Uuid, dim_hash: &str, breached: bool) {
+        let verdict = self.rules.entry(rule_id).or_default();
+        let side = if breached {
+            &mut verdict.breaching
+        } else {
+            &mut verdict.clear
+        };
+        side.insert(dim_hash.to_string());
+    }
+
+    /// This dimension of the rule was evaluated and does not breach.
+    fn dimension_is_clear(&self, rule_id: Uuid, dim_hash: &str) -> bool {
+        self.rules
+            .get(&rule_id)
+            .is_some_and(|v| v.clear.contains(dim_hash) && !v.breaching.contains(dim_hash))
+    }
+
+    /// The rule was evaluated on at least one dimension and none of them breaches.
+    fn rule_is_clear(&self, rule_id: Uuid) -> bool {
+        self.rules
+            .get(&rule_id)
+            .is_some_and(|v| v.breaching.is_empty() && !v.clear.is_empty())
+    }
+
+    /// The AND-group condition of a group incident is false on this message: at least one of its
+    /// `rules` (still members of the group) was evaluated and does not breach. A group whose rules
+    /// all breach is still triggering; one with a rule this message could not evaluate and no
+    /// rule found clear is indeterminate: either way it stays open (VEZHA-111, as VEZHA-133 for a
+    /// rule). An empty `rules` is decided by the caller (`group_condition_is_clear`).
+    fn group_is_clear(&self, rules: &[Uuid]) -> bool {
+        rules.iter().any(|rule_id| self.rule_is_clear(*rule_id))
+    }
+
+    /// May the incident described by `metadata_json` (of the rule `rule_id`, when the rule still
+    /// exists) be auto-resolved on this message?
+    ///
+    /// * a rule incident: when its dimension (the `dim_hash` of its metadata) is clear; an
+    ///   incident from before VEZHA-110 has no dimension and needs the whole rule clear;
+    /// * an incident with no rule to evaluate (a deleted rule, VEZHA-113; no readable metadata;
+    ///   a group incident stored before VEZHA-111, which carries no rule id): there is no
+    ///   condition to be indeterminate about, so it is resolved once it is past
+    ///   `ORPHAN_GRACE_SECS`. (A group incident of VEZHA-111 or later is decided by
+    ///   `group_is_clear` instead, in `resolve_stale_incidents`.)
+    fn may_resolve(&self, rule_id: Option<Uuid>, metadata_json: Option<&str>) -> bool {
+        let Some(rule_id) = rule_id else {
+            return true;
+        };
+        let dim_hash = metadata_json
+            .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+            .and_then(|m| {
+                m.get("dim_hash")
+                    .and_then(|d| d.as_str())
+                    .map(str::to_owned)
+            });
+        match dim_hash {
+            Some(dim_hash) => self.dimension_is_clear(rule_id, &dim_hash),
+            None => self.rule_is_clear(rule_id),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -88,6 +263,228 @@ struct IncidentMetadata {
     metric_key: String,
     avg_value: f64,
     threshold: i32,
+    /// The dimension of the breach (VEZHA-110): part of the cooldown key.
+    dim_hash: String,
+}
+
+/// Stored on a group incident: the counterpart of [`IncidentMetadata`] for an AND-group, whose
+/// incident has no single rule and no single metric.
+///
+/// * `group_id` (VEZHA-110): the cooldown key, and what auto-resolve joins `alert_rule_groups`
+///   on to read the group's own cooldown (VEZHA-111);
+/// * `rule_ids` (VEZHA-111): the rules whose breach opened the incident, its condition. A group
+///   incident is resolved only when one of them is positively clear (`Verdicts::group_is_clear`),
+///   as a rule incident is resolved only when its rule is. Their presence is also what marks an
+///   incident as written by VEZHA-111 or later: an incident stored before it carries the group id
+///   alone, and keeps the orphan grace (`ORPHAN_GRACE_SECS`) it always had (`GroupIncidentRef`);
+/// * `metric_keys` (VEZHA-111): the distinct metrics of those rules, the series whose samples are
+///   copied for the incident (`copy_group_snapshots`), so its metrics route is not empty.
+#[derive(Serialize)]
+struct GroupIncidentMetadata {
+    group_id: String,
+    rule_ids: Vec<String>,
+    metric_keys: Vec<String>,
+}
+
+/// What auto-resolve reads of the metadata of a group incident written by VEZHA-111 or later.
+#[derive(Debug, PartialEq)]
+struct GroupIncidentRef {
+    group_id: Uuid,
+    rule_ids: Vec<Uuid>,
+    metric_keys: Vec<String>,
+}
+
+impl GroupIncidentRef {
+    /// `None` for anything that is not a VEZHA-111 group incident: no metadata, metadata that is
+    /// not JSON, a rule incident (it has a `rule_id`; whatever else it carries), an incident that
+    /// stores the group id alone (stored before VEZHA-111: no backfill, it keeps the orphan
+    /// grace), or a group id or rule id that is not a UUID.
+    fn parse(metadata_json: Option<&str>) -> Option<Self> {
+        let meta = serde_json::from_str::<serde_json::Value>(metadata_json?).ok()?;
+        if meta.get("rule_id").is_some() {
+            return None;
+        }
+        let group_id = meta.get("group_id")?.as_str()?.parse().ok()?;
+        let rule_ids = meta
+            .get("rule_ids")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str()?.parse().ok())
+            .collect::<Option<Vec<Uuid>>>()?;
+        if rule_ids.is_empty() {
+            return None;
+        }
+        let metric_keys = meta
+            .get("metric_keys")
+            .and_then(|v| v.as_array())
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|k| k.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            group_id,
+            rule_ids,
+            metric_keys,
+        })
+    }
+}
+
+/// What an incident's cooldown is kept per (VEZHA-110). Always within one (cluster, server).
+///
+/// * a standalone rule: the rule and the dimension (label set) that breached;
+/// * a group: the group (its incident has no single rule, and the group is evaluated per
+///   rule trigger, not per dimension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CooldownKey<'a> {
+    Rule { rule_id: Uuid, dim_hash: &'a str },
+    Group { group_id: Uuid },
+}
+
+/// Whether an existing incident, by its `metadata_json`, holds the cooldown of `key`.
+///
+/// * a rule incident holds it for the same rule and the same dimension; an incident written
+///   before VEZHA-110 has no `dim_hash` and holds it for every dimension of its rule (it was
+///   per server before, so this never fires more than the old guard did);
+/// * a group incident holds it for its group only;
+/// * an incident with no metadata, or metadata that is not JSON, of another rule or another
+///   group, holds nothing.
+fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -> bool {
+    let Some(meta) = metadata_json.and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+    else {
+        return false;
+    };
+    let text = |field: &str| meta.get(field).and_then(|v| v.as_str());
+    match key {
+        CooldownKey::Rule { rule_id, dim_hash } => {
+            text("rule_id") == Some(rule_id.to_string().as_str())
+                && text("dim_hash").is_none_or(|d| d == *dim_hash)
+        }
+        CooldownKey::Group { group_id } => text("group_id") == Some(group_id.to_string().as_str()),
+    }
+}
+
+/// The shortest cooldown window the evaluator uses, in seconds (VEZHA-113: the one constant).
+const MIN_COOLDOWN_SECS: i32 = 60;
+
+/// How long an incident that has NO RULE to ask stays open before auto-resolve may close it, in
+/// seconds (VEZHA-113: the orphan grace, kept at the 300 s that was a literal in two places of the
+/// resolve query). No rule means: the rule was deleted, the incident is a group incident (its
+/// metadata carries only the group id, VEZHA-111, so the join finds no rule), or its metadata is
+/// missing or unreadable. It is kept, and not replaced by "close at the next evaluation", because
+/// a group incident takes the same road and closing those at once would shorten the life of every
+/// group incident from 300 s to one message; telling a deleted rule from a group incident would
+/// mean reading the group metadata, which VEZHA-111 owns. The grace is at least
+/// `MIN_COOLDOWN_SECS`, so it is never shorter than any rule's window.
+const ORPHAN_GRACE_SECS: i32 = 300;
+const _: () = assert!(ORPHAN_GRACE_SECS >= MIN_COOLDOWN_SECS);
+
+/// THE effective cooldown of a rule or group, in seconds: what it is configured with, at least
+/// `MIN_COOLDOWN_SECS`. Firing (`fire_incident`, `fire_group_incident`), the window of the metric
+/// snapshots (`copy_metric_snapshots`) and auto-resolve (`resolve_window_secs`) all go through
+/// this function, so an incident closes no earlier than the rule could fire again (VEZHA-113: it
+/// used to close after the RAW value, 10 s for a 10 s cooldown, while firing waited 60 s).
+fn effective_cooldown_secs(configured: i32) -> i32 {
+    configured.max(MIN_COOLDOWN_SECS)
+}
+
+/// How long an open incident must have been running before auto-resolve may close it:
+/// `rule_cooldown` is the cooldown of the incident's rule as stored (`None`: there is no rule,
+/// see `ORPHAN_GRACE_SECS`).
+fn resolve_window_secs(rule_cooldown: Option<i32>) -> i32 {
+    rule_cooldown.map_or(ORPHAN_GRACE_SECS, effective_cooldown_secs)
+}
+
+/// Is an incident that started `age_secs` ago (by the database clock) past its resolve window?
+/// Strictly past, as the `started_at < NOW() - window` of the query it replaces was.
+fn is_past_resolve_window(age_secs: f64, rule_cooldown: Option<i32>) -> bool {
+    age_secs > f64::from(resolve_window_secs(rule_cooldown))
+}
+
+/// Is there a MetricAlert incident of this (cluster, server) started inside the last
+/// `cooldown_secs` that holds the cooldown of `key`? A failed query counts as "no" (as before).
+async fn in_cooldown(
+    db: &PgClient,
+    cluster_id: Uuid,
+    server_id: Uuid,
+    cooldown_secs: i32,
+    key: &CooldownKey<'_>,
+) -> bool {
+    let recent = db
+        .query(
+            "SELECT metadata_json FROM incidents \
+             WHERE cluster_id = $1 AND server_id = $2 \
+             AND type = 'MetricAlert' \
+             AND started_at > NOW() - ($3 || ' seconds')::INTERVAL",
+            &[&cluster_id, &server_id, &cooldown_secs.to_string()],
+        )
+        .await;
+    match recent {
+        Ok(rows) => rows.iter().any(|row| {
+            let meta: Option<String> = row.try_get("metadata_json").ok().flatten();
+            incident_holds_cooldown(meta.as_deref(), key)
+        }),
+        Err(_) => false,
+    }
+}
+
+/// The name of the advisory lock that serialises the check-then-insert of one cooldown key
+/// (VEZHA-110 TL review): the same cluster, server and key on two connections get the same name.
+fn cooldown_lock_name(cluster_id: Uuid, server_id: Uuid, key: &CooldownKey<'_>) -> String {
+    match key {
+        CooldownKey::Rule { rule_id, dim_hash } => {
+            format!("vezha:alert-cooldown:{cluster_id}:{server_id}:rule:{rule_id}:{dim_hash}")
+        }
+        CooldownKey::Group { group_id } => {
+            format!("vezha:alert-cooldown:{cluster_id}:{server_id}:group:{group_id}")
+        }
+    }
+}
+
+/// How long `lock_cooldown` waits for a holder: tries 20 ms apart, five seconds at most (a holder
+/// keeps the lock for two statements, so a longer wait means a stalled connection or a database
+/// that is very slow; one second was too short for the latter in a loaded test run).
+const COOLDOWN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const COOLDOWN_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Takes the advisory lock of a cooldown key, so that the cooldown check and the incident insert
+/// of two replicas (two connections) cannot both pass the check for the same rule and dimension
+/// (VEZHA-110 TL review: without it the same rule fired twice in 30 of 30 concurrent rounds).
+///
+/// It is a SESSION lock, because the database connection of the pool is shared by every task
+/// of the process, so a transaction (and a transaction-scoped lock) cannot be opened on it
+/// without capturing the statements of other tasks. The caller must call `unlock_cooldown` on
+/// every path after a `true`. It never blocks the evaluator for long: a holder that does not let
+/// go within five seconds (a stalled connection) or a failed query returns `false` and the caller
+/// goes on without the lock, as before this fix (a duplicate is possible, never a missed alert).
+async fn lock_cooldown(db: &PgClient, name: &str) -> bool {
+    let give_up_at = std::time::Instant::now() + COOLDOWN_LOCK_WAIT;
+    loop {
+        match db
+            .query_one(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                &[&name],
+            )
+            .await
+        {
+            Ok(row) if row.get::<_, bool>(0) => return true,
+            Ok(_) if std::time::Instant::now() < give_up_at => {
+                tokio::time::sleep(COOLDOWN_LOCK_RETRY).await;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Releases a lock taken by `lock_cooldown` (a failed release is left to the end of the session).
+async fn unlock_cooldown(db: &PgClient, name: &str) {
+    let _ = db
+        .query_one(
+            "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+            &[&name],
+        )
+        .await;
 }
 
 /// Main entry point — runs forever, processing telemetry from NATS.
@@ -98,6 +495,10 @@ pub async fn run(
     nats: async_nats::Client,
 ) {
     info!("AlertEvaluator worker starting");
+
+    // Another process (the API) announces its rule/group writes on NATS: drop that cluster's
+    // cached rules at once (VEZHA-114). Ends with this function.
+    let _rule_changes = watch_rule_changes(nats.clone(), rule_cache::invalidate_cluster);
 
     // Retention is handled by TimescaleDB's native chunk-drop policy
     // configured in METRICS_SCHEMA_SQL (`add_retention_policy`). A
@@ -132,7 +533,6 @@ pub async fn run(
     };
 
     let mut sub = sub;
-    let mut rule_cache: Option<(Uuid, Timestamp, Vec<AlertRule>)> = None;
     // Cluster lookup cache. Capped + cleared periodically so it can't
     // grow unbounded under server churn. The bound is generous (10k
     // entries fits roughly 10k *distinct* servers seen since the last
@@ -211,8 +611,9 @@ pub async fn run(
                 warn!(%e, "failed to write metrics");
             }
 
-            // Load alert rules (cached for 30s per cluster)
-            let rules = load_rules_cached(&business_db, cluster_id, &mut rule_cache).await;
+            // Load alert rules (per-cluster cache: invalidated by the rule/group writers of
+            // this process, 30 s TTL as the upper bound; VEZHA-114)
+            let rules = load_rules_cached(&business_db, cluster_id).await;
 
             if rules.is_empty() {
                 continue;
@@ -251,30 +652,25 @@ pub async fn run(
 }
 
 /// Inject a synthetic `license.days_until_expiry` metric into telemetry.
-/// Computes days remaining from the server's active license assignment end_date. The days are
-/// counted by the database from its own `CURRENT_DATE`, the date the filter above uses and the
-/// one every licence check uses (VEZHA-180): counting from the application's UTC date was a day
-/// off whenever the database's time zone is not UTC.
+/// Computes the days remaining of the licence the server holds, by the same loader and resolver
+/// as the handshake (VEZHA-162: a paused, not-yet-active, deleted or unknown-level licence is
+/// not counted; the metric counts to the nearest end date). The days are counted from the
+/// database's own `CURRENT_DATE`, the date every licence check uses (VEZHA-180): counting from
+/// the application's UTC date was a day off whenever the database's time zone is not UTC.
+/// -1: no active license.
+///
+/// Any `license.*` metric already in the message is removed first (VEZHA-172): the hub adds its
+/// own cached `license.days_until_expiry` to each message, so without this a stored sample had
+/// two identical rows; and the NATS subject has no authentication yet (VEZHA-210), so a publisher
+/// there must not be able to leave its own licence state in the rows or the rule windows. The
+/// value computed here, from the database, is the only one that is stored and evaluated.
 async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted) {
-    let row = db
-        .query_opt(
-            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = TRUE \
-             AND l.end_date >= CURRENT_DATE",
-            &[&telemetry.server_id],
-        )
-        .await;
-
-    let days = match row {
-        Ok(Some(r)) => {
-            let days: Option<i32> = r.get("days");
-            days.map_or(-1.0, f64::from) // -1: no active license
-        }
-        _ => -1.0,
+    telemetry
+        .metrics
+        .retain(|m| !crate::telemetry_ingest::is_reserved_metric_key(&m.metric_key));
+    let days = match crate::grpc_modes::load_licence_of_server(db, telemetry.server_id).await {
+        Ok(held) => held.days_for_metric(),
+        Err(_) => -1.0,
     };
 
     telemetry.metrics.push(MetricPoint {
@@ -367,29 +763,105 @@ async fn write_metrics(
     Ok(())
 }
 
-async fn load_rules_cached(
+/// The rules of a cluster through the cache of this process (see `rule_cache`).
+async fn load_rules_cached(db: &PgClient, cluster_id: Uuid) -> Vec<AlertRule> {
+    load_rules_cached_in(rule_cache::global(), db, cluster_id).await
+}
+
+/// [`load_rules_cached`] on a given cache (the tests use their own).
+async fn load_rules_cached_in(
+    cache: &rule_cache::RuleCache,
     db: &PgClient,
     cluster_id: Uuid,
-    cache: &mut Option<(Uuid, Timestamp, Vec<AlertRule>)>,
 ) -> Vec<AlertRule> {
-    if let Some((cached_id, fetched_at, rules)) = cache.as_ref() {
-        if *cached_id == cluster_id
-            && datetime::millis_between(datetime::now(), *fetched_at) < 30_000
-        {
-            return rules.clone();
-        }
-    }
-
-    match load_rules(db, cluster_id).await {
-        Ok(rules) => {
-            *cache = Some((cluster_id, datetime::now(), rules.clone()));
-            rules
-        }
+    match rule_cache::rules_through(cache, cluster_id, datetime::now, || {
+        load_rules(db, cluster_id)
+    })
+    .await
+    {
+        Ok(rules) => rules,
         Err(e) => {
             warn!(%e, "failed to load alert rules");
             Vec::new()
         }
     }
+}
+
+/// Drops the cached rules of `cluster_id` on this node. The write handlers of alert rules and
+/// groups call it after the write; other nodes keep their entry until the TTL.
+pub(crate) fn invalidate_cached_rules(cluster_id: Uuid) {
+    rule_cache::invalidate_cluster(cluster_id);
+}
+
+/// The NATS subject on which a node that wrote an alert rule or group announces it (VEZHA-114).
+/// The payload is the cluster id as text. The evaluator subscribes and drops the cached rules of
+/// that cluster, so an evaluator that runs as its own process (`MODE=alert-evaluator`) sees the
+/// write at once too. Best effort: without NATS nothing is published, and the TTL stays the bound.
+pub(crate) const RULES_CHANGED_SUBJECT: &str = "vezha.alert_rules.changed";
+
+/// What the write handlers call after the write: drops the cache entry of this process
+/// ([`invalidate_cached_rules`]) and tells the other processes through NATS. A failed publish is
+/// logged and never fails the write (the TTL covers it); `None` (in-memory runs, no `NATS_URL`)
+/// is a no-op beyond the local invalidation.
+pub(crate) async fn announce_rules_changed(nats: Option<&async_nats::Client>, cluster_id: Uuid) {
+    invalidate_cached_rules(cluster_id);
+    if let Some(nats) = nats {
+        // bounded: publish waits for room in the client's queue while NATS is down, and a
+        // handler must not hang on that (the TTL covers a lost announcement)
+        let publish = nats.publish(RULES_CHANGED_SUBJECT, cluster_id.to_string().into());
+        match tokio::time::timeout(std::time::Duration::from_secs(2), publish).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(%e, "alert_eval: could not announce the rule change over NATS"),
+            Err(_) => warn!("alert_eval: announcing the rule change over NATS timed out"),
+        }
+    }
+}
+
+/// Aborts its task when dropped, so the watcher ends with the evaluator.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `on_change` with the cluster id of every [`RULES_CHANGED_SUBJECT`] message (a payload that
+/// is not a cluster id is ignored). async-nats resubscribes on reconnect; a stream that ends is
+/// subscribed again, and when every attempt fails the watcher ends (the TTL is the bound).
+fn watch_rule_changes(
+    nats: async_nats::Client,
+    on_change: impl Fn(Uuid) + Send + 'static,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let mut subscribed = None;
+            for backoff_secs in [1_u64, 2, 5, 10, 30] {
+                match nats.subscribe(RULES_CHANGED_SUBJECT).await {
+                    Ok(s) => {
+                        subscribed = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(%e, backoff_secs, "alert_eval: rule-change subscribe failed, retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    }
+                }
+            }
+            let Some(mut sub) = subscribed else {
+                warn!("alert_eval: rule-change subscribe exhausted retries, the TTL is the bound");
+                return;
+            };
+            while let Some(msg) = sub.next().await {
+                if let Some(cluster) = std::str::from_utf8(&msg.payload)
+                    .ok()
+                    .and_then(|text| Uuid::parse_str(text.trim()).ok())
+                {
+                    on_change(cluster);
+                }
+            }
+        }
+    }))
 }
 
 async fn load_rules(
@@ -402,7 +874,7 @@ async fn load_rules(
                     dimension_filter_json, comparator, \
                     warn_enabled, warn_threshold, \
                     crit_enabled, crit_threshold, \
-                    cooldown_seconds, channels_json, \
+                    cooldown_seconds, channels_json, target_user_id, \
                     group_id \
              FROM alert_rules WHERE cluster_id = $1",
             &[&cluster_id],
@@ -424,6 +896,7 @@ async fn load_rules(
             crit_threshold: r.get("crit_threshold"),
             cooldown_seconds: r.try_get("cooldown_seconds").unwrap_or(300),
             channels_json: r.try_get("channels_json").ok().flatten(),
+            target_user_id: r.try_get("target_user_id").ok().flatten(),
             group_id: r.try_get("group_id").ok().flatten(),
         })
         .collect())
@@ -438,6 +911,7 @@ async fn evaluate(
     rules: &[AlertRule],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut triggers: HashMap<Uuid, RuleTrigger> = HashMap::new();
+    let mut verdicts = Verdicts::default();
     let default_window = 10;
 
     for metric in &telemetry.metrics {
@@ -466,16 +940,23 @@ async fn evaluate(
             if rule.metric_key != metric.metric_key {
                 continue;
             }
-            if !matches_dimension_filter(rule.dimension_filter_json.as_deref(), &metric.labels) {
+            if !matches_dimension_filter(
+                rule.id,
+                rule.dimension_filter_json.as_deref(),
+                &metric.labels,
+            ) {
                 continue;
             }
-            if let Some(severity) = evaluate_threshold(rule, avg) {
-                triggers.insert(
-                    rule.id,
+            let breach = evaluate_threshold(rule, avg);
+            verdicts.record(rule.id, &dim_hash, breach.is_some());
+            if let Some(severity) = breach {
+                keep_worst_breach(
+                    &mut triggers,
                     RuleTrigger {
                         rule: rule.clone(),
                         severity,
                         avg_value: avg,
+                        dim_hash: dim_hash.clone(),
                     },
                 );
             }
@@ -497,17 +978,53 @@ async fn evaluate(
             cid,
             trigger.severity,
             trigger.avg_value,
+            &trigger.dim_hash,
         )
         .await;
     }
 
     // AND-group logic
-    evaluate_groups(db, nats, rules, &triggers, telemetry).await;
+    evaluate_groups(db, metrics_db, nats, rules, &triggers, telemetry).await;
 
-    // Auto-resolve incidents past cooldown that are no longer triggering
-    resolve_stale_incidents(db, metrics_db, nats, telemetry, &triggers).await;
+    // Auto-resolve incidents past cooldown whose condition this message found clear (VEZHA-133:
+    // an indeterminate evaluation resolves nothing)
+    resolve_stale_incidents(db, metrics_db, nats, telemetry, &verdicts).await;
 
     Ok(())
+}
+
+/// Whether the sample `(session_id, seq)` is the direct successor of the one the window of a key
+/// last stored (`stored_session`, `stored_seq`), so the window may go on; `false` means it starts
+/// over, and the warm-up of [`update_window_and_get_avg`] then makes the metric indeterminate for
+/// that message (VEZHA-133: an indeterminate evaluation fires and resolves nothing).
+///
+/// The protocol (`TelemetrySample.seq`): a counter per session that goes up by one for every
+/// tick of the agent, so the successor of `n` is `n + 1` and nothing else. Anything else is a
+/// hole or a restart of the counter, and an average over the samples before it would mix two
+/// runs:
+///
+/// * another session id: the agent reconnected;
+/// * a gap (a sample lost on the way), a repeat or a step back;
+/// * `seq == 0` (VEZHA-115): the counter starting over. It used to be invisible while the STORED
+///   sequence was 0 (`stored_seq > 0 &&` guarded the comparison), so a stream that kept sending 0,
+///   or a window whose last sample was 0 followed by 5, was never reset. Now 0 is a restart marker
+///   in every position: the sample that carries it begins a window, the next one (1) continues
+///   it, and a second 0 begins it again. The mock agent numbers its samples from 0, so its stream
+///   (0, 1, 2, ...) keeps its window; the real agent starts at 1;
+/// * no stored sequence at all: there is no history to continue;
+/// * `stored_seq == u64::MAX`: the counter is a `u64` and does not wrap here (it would take
+///   hundreds of billions of years at one sample a second), so there is no successor and the
+///   window restarts. This is also what keeps the comparison from overflowing (`stored_seq + 1`
+///   panicked in a debug build and wrapped to 0 in a release one).
+fn window_continues(
+    stored_session: &str,
+    stored_seq: Option<u64>,
+    session_id: &str,
+    seq: u64,
+) -> bool {
+    stored_session == session_id
+        && seq != 0
+        && stored_seq.and_then(|stored| stored.checked_add(1)) == Some(seq)
 }
 
 async fn update_window_and_get_avg(
@@ -531,9 +1048,10 @@ async fn update_window_and_get_avg(
         .await?;
 
     let stored_session = vals[4].as_deref().unwrap_or("");
-    let stored_seq: u64 = vals[5].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+    // `None`: the hash never stored a sequence (no history to continue)
+    let stored_seq: Option<u64> = vals[5].as_deref().and_then(|s| s.parse().ok());
 
-    // Reset if session changed or sequence gap
+    // Reset if session changed or sequence gap (see `window_continues`)
     let mut sum: f64 = vals[0]
         .as_deref()
         .and_then(|s| s.parse().ok())
@@ -545,7 +1063,7 @@ async fn update_window_and_get_avg(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let need_reset = stored_session != session_id || (stored_seq > 0 && seq != stored_seq + 1);
+    let need_reset = !window_continues(stored_session, stored_seq, session_id, seq);
 
     if need_reset || ring.len() != window_size {
         ring = vec![0.0; window_size];
@@ -597,9 +1115,51 @@ async fn update_window_and_get_avg(
     Ok(Some(sum / count as f64))
 }
 
+/// The spellings of the comparator that mean "fire when the average is at or above the
+/// threshold" (VEZHA-107). This and [`BELOW_SPELLINGS`] are the ONE list of comparators the
+/// evaluator understands: [`evaluate_threshold`] reads them through [`Comparator::parse`], and
+/// the alert-rule create / update validators (`validate_alert_rule_input` in main.rs) read the
+/// same constants, so a spelling can not be accepted by the API and ignored here, or the other
+/// way round.
+pub(crate) const ABOVE_SPELLINGS: [&str; 2] = ["Above", "above"];
+/// The spellings of the comparator that mean "at or below the threshold" (see
+/// [`ABOVE_SPELLINGS`]).
+pub(crate) const BELOW_SPELLINGS: [&str; 2] = ["Below", "below"];
+
+/// The direction of an alert rule's comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparator {
+    Above,
+    Below,
+}
+
+impl Comparator {
+    /// The comparator a stored or submitted text means; `None` for every other text (matching
+    /// is exact and case sensitive: `ABOVE`, `>` and ` Above` mean nothing).
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        if ABOVE_SPELLINGS.contains(&text) {
+            Some(Self::Above)
+        } else if BELOW_SPELLINGS.contains(&text) {
+            Some(Self::Below)
+        } else {
+            None
+        }
+    }
+
+    /// Every accepted spelling, for error messages.
+    pub(crate) fn spellings() -> String {
+        ABOVE_SPELLINGS
+            .iter()
+            .chain(BELOW_SPELLINGS.iter())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
-    match rule.comparator.as_str() {
-        "Above" | "above" => {
+    match Comparator::parse(rule.comparator.as_str()) {
+        Some(Comparator::Above) => {
             if rule.crit_enabled && avg >= rule.crit_threshold as f64 {
                 Some(Severity::Crit)
             } else if rule.warn_enabled && avg >= rule.warn_threshold as f64 {
@@ -608,7 +1168,7 @@ fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
                 None
             }
         }
-        "Below" | "below" => {
+        Some(Comparator::Below) => {
             if rule.crit_enabled && avg <= rule.crit_threshold as f64 {
                 Some(Severity::Crit)
             } else if rule.warn_enabled && avg <= rule.warn_threshold as f64 {
@@ -617,8 +1177,60 @@ fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
                 None
             }
         }
-        _ => None,
+        None => None,
     }
+}
+
+/// The `vezha.incident.started` event of an incident, rule or group alike (VEZHA-111: one
+/// publisher, so a group incident cannot drift from a rule incident). For a group incident
+/// `metric_key`, `avg_value` and `threshold` are those of its worst breaching rule.
+struct IncidentStarted<'a> {
+    incident_id: Uuid,
+    cluster_id: Uuid,
+    server_id: Uuid,
+    user_id: Uuid,
+    metric_key: &'a str,
+    severity: &'a str,
+    avg_value: f64,
+    threshold: i32,
+}
+
+/// Publish the event to NATS for notification dispatch (a failed publish is not retried, as
+/// before).
+async fn publish_incident_started(nats: &async_nats::Client, started: &IncidentStarted<'_>) {
+    let event = serde_json::json!({
+        "incident_id": started.incident_id,
+        "cluster_id": started.cluster_id,
+        "server_id": started.server_id,
+        "user_id": started.user_id,
+        "metric_key": started.metric_key,
+        "severity": started.severity,
+        "avg_value": started.avg_value,
+        "threshold": started.threshold,
+    });
+    let _ = nats
+        .publish(
+            "vezha.incident.started",
+            serde_json::to_vec(&event).unwrap_or_default().into(),
+        )
+        .await;
+}
+
+/// How the evaluator names a server in what it sends: the alias, else the name, else (the server
+/// row is gone) the id. The same canonical name as the incident DTO's `serverName`
+/// (`INCIDENT_WITH_SERVER_NAME_SQL`, VEZHA-120). One function for the alert, the group alert and
+/// the resolved notice (VEZHA-111: the group alert named the server by id).
+async fn server_display_name(db: &PgClient, server_id: Uuid) -> String {
+    db.query_opt(
+        "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
+         FROM servers WHERE id = $1",
+        &[&server_id],
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|r| r.get::<_, String>("display_name"))
+    .unwrap_or_else(|| server_id.to_string())
 }
 
 async fn fire_incident(
@@ -630,35 +1242,35 @@ async fn fire_incident(
     cluster_id: Uuid,
     severity: Severity,
     avg_value: f64,
+    dim_hash: &str,
 ) {
-    // Cooldown check
-    let cooldown_secs = rule.cooldown_seconds.max(60);
-    let recent = db
-        .query_opt(
-            "SELECT 1 FROM incidents \
-             WHERE cluster_id = $1 AND server_id = $2 \
-             AND type = 'MetricAlert' \
-             AND started_at > NOW() - ($3 || ' seconds')::INTERVAL \
-             LIMIT 1",
-            &[&cluster_id, &server_id, &cooldown_secs.to_string()],
-        )
-        .await;
-    if recent.as_ref().map(|r| r.is_some()).unwrap_or(false) {
+    // Cooldown check: per (server, rule, dimension), not per server (VEZHA-110). The window is
+    // the cooldown of the rule about to fire, at least 60 s (`effective_cooldown_secs`).
+    let cooldown_secs = effective_cooldown_secs(rule.cooldown_seconds);
+    let key = CooldownKey::Rule {
+        rule_id: rule.id,
+        dim_hash,
+    };
+    // The lock covers the check and the insert, so two replicas cannot both open the incident
+    // of one rule and dimension (VEZHA-110 TL review).
+    let lock_name = cooldown_lock_name(cluster_id, server_id, &key);
+    let locked = lock_cooldown(db, &lock_name).await;
+    if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
+        if locked {
+            unlock_cooldown(db, &lock_name).await;
+        }
         return;
     }
 
     let incident_id = Uuid::new_v4();
-    let threshold = if severity == Severity::Crit {
-        rule.crit_threshold
-    } else {
-        rule.warn_threshold
-    };
+    let threshold = threshold_of(rule, severity);
 
     let metadata = serde_json::to_string(&IncidentMetadata {
         rule_id: rule.id.to_string(),
         metric_key: rule.metric_key.clone(),
         avg_value,
         threshold,
+        dim_hash: dim_hash.to_string(),
     })
     .unwrap_or_default();
 
@@ -679,6 +1291,9 @@ async fn fire_incident(
             ],
         )
         .await;
+    if locked {
+        unlock_cooldown(db, &lock_name).await;
+    }
 
     if let Err(e) = result {
         error!(%e, "[0x00050002] failed to create incident");
@@ -705,46 +1320,29 @@ async fn fire_incident(
         "incident created"
     );
 
-    // Publish to NATS for notification dispatch
-    let event = serde_json::json!({
-        "incident_id": incident_id,
-        "cluster_id": cluster_id,
-        "server_id": server_id,
-        "user_id": rule.user_id,
-        "metric_key": rule.metric_key,
-        "severity": severity_str,
-        "avg_value": avg_value,
-        "threshold": threshold,
-    });
-    let _ = nats
-        .publish(
-            "vezha.incident.started",
-            serde_json::to_vec(&event).unwrap_or_default().into(),
-        )
-        .await;
+    publish_incident_started(
+        nats,
+        &IncidentStarted {
+            incident_id,
+            cluster_id,
+            server_id,
+            user_id: rule.user_id,
+            metric_key: &rule.metric_key,
+            severity: &severity_str,
+            avg_value,
+            threshold,
+        },
+    )
+    .await;
 
-    // Resolve server display name
-    let server_display = db
-        .query_opt(
-            "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
-             FROM servers WHERE id = $1",
-            &[&server_id],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.get::<_, String>("display_name"))
-        .unwrap_or_else(|| server_id.to_string());
+    let server_display = server_display_name(db, server_id).await;
 
-    // Request notifications for all user's verified channels
-    let incident_url = format!(
-        "https://app.vezha.io/clusters/{}/incidents/{}",
-        cluster_id, incident_id
-    );
+    // Request notifications for the rule's recipient and channel selection (VEZHA-132)
+    let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
     send_notification_requests(
         db,
         nats,
-        rule.user_id,
+        &NotifyTo::rule(rule),
         &format!("Alert: {} {} threshold", rule.metric_key, severity_str),
         &format!(
             "Server {}: {} avg={:.2}, threshold={}\nIncident ID: {}\n\nView incident: {}",
@@ -774,7 +1372,7 @@ async fn copy_metric_snapshots(
     cooldown_seconds: i32,
 ) {
     // Copy cooldown worth of data (covers before + after incident)
-    let secs = (cooldown_seconds.max(60)) as f64;
+    let secs = f64::from(effective_cooldown_secs(cooldown_seconds));
     let sid = server_id.to_string();
     let rows = metrics_db
         .query(
@@ -821,6 +1419,7 @@ async fn copy_metric_snapshots(
 
 async fn evaluate_groups(
     db: &PgClient,
+    metrics_db: &PgClient,
     nats: &async_nats::Client,
     all_rules: &[AlertRule],
     triggers: &HashMap<Uuid, RuleTrigger>,
@@ -847,18 +1446,22 @@ async fn evaluate_groups(
             None => continue,
         };
 
-        let worst = rules_in_group
+        let breaching: Vec<&RuleTrigger> = rules_in_group
             .iter()
             .filter_map(|r| triggers.get(&r.id))
-            .map(|t| t.severity)
-            .max_by_key(|s| match s {
-                Severity::Warn => 0,
-                Severity::Crit => 1,
-            })
-            .unwrap_or(Severity::Warn);
+            .collect();
 
         let cid = telemetry.cluster_id.unwrap_or_default();
-        fire_group_incident(db, nats, &group, telemetry.server_id, cid, worst).await;
+        fire_group_incident(
+            db,
+            metrics_db,
+            nats,
+            &group,
+            &breaching,
+            telemetry.server_id,
+            cid,
+        )
+        .await;
     }
 }
 
@@ -880,42 +1483,119 @@ async fn load_rule_group(db: &PgClient, group_id: Uuid) -> Option<AlertRuleGroup
     })
 }
 
-async fn fire_group_incident(
-    db: &PgClient,
-    nats: &async_nats::Client,
-    group: &AlertRuleGroup,
+/// The threshold a rule's breach of `severity` was measured against (the one the incident records).
+fn threshold_of(rule: &AlertRule, severity: Severity) -> i32 {
+    if severity == Severity::Crit {
+        rule.crit_threshold
+    } else {
+        rule.warn_threshold
+    }
+}
+
+/// Copy the samples of the metrics of a group incident to the business database, one metric after
+/// the other, through the same function as a rule incident (`copy_metric_snapshots`, VEZHA-111:
+/// the metrics route reads them; before, a group incident had none and the route answered `[]`).
+async fn copy_group_snapshots(
+    biz_db: &PgClient,
+    metrics_db: &PgClient,
+    incident_id: Uuid,
     server_id: Uuid,
-    cluster_id: Uuid,
-    severity: Severity,
+    metric_keys: &[String],
+    cooldown_seconds: i32,
 ) {
-    let cooldown_secs = group.cooldown_seconds.max(60);
-    let recent = db
-        .query_opt(
-            "SELECT 1 FROM incidents \
-             WHERE cluster_id = $1 AND server_id = $2 \
-             AND type = 'MetricAlert' \
-             AND started_at > NOW() - ($3 || ' seconds')::INTERVAL \
-             LIMIT 1",
-            &[&cluster_id, &server_id, &cooldown_secs.to_string()],
+    for metric_key in metric_keys {
+        copy_metric_snapshots(
+            biz_db,
+            metrics_db,
+            incident_id,
+            server_id,
+            metric_key,
+            cooldown_seconds,
         )
         .await;
-    if recent.as_ref().map(|r| r.is_some()).unwrap_or(false) {
+    }
+}
+
+/// Fire the incident of an AND-group whose rules all breach (`breaching`: their triggers on this
+/// message). It is written like a rule incident (`fire_incident`): the same insert, event,
+/// `vezha.incident.started`, server name and metric snapshots; the severity, and the metric,
+/// average and threshold of the event, are those of the worst breach (`is_worse_breach`).
+async fn fire_group_incident(
+    db: &PgClient,
+    metrics_db: &PgClient,
+    nats: &async_nats::Client,
+    group: &AlertRuleGroup,
+    breaching: &[&RuleTrigger],
+    server_id: Uuid,
+    cluster_id: Uuid,
+) {
+    let Some(worst) = breaching.iter().copied().reduce(|held, candidate| {
+        if is_worse_breach(candidate, held) {
+            candidate
+        } else {
+            held
+        }
+    }) else {
+        return;
+    };
+    let severity = worst.severity;
+    // Cooldown check per (server, group) (VEZHA-110); the window is the group's cooldown, at
+    // least 60 s (`effective_cooldown_secs`).
+    let cooldown_secs = effective_cooldown_secs(group.cooldown_seconds);
+    let key = CooldownKey::Group { group_id: group.id };
+    let lock_name = cooldown_lock_name(cluster_id, server_id, &key);
+    let locked = lock_cooldown(db, &lock_name).await;
+    if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
+        if locked {
+            unlock_cooldown(db, &lock_name).await;
+        }
         return;
     }
 
     let incident_id = Uuid::new_v4();
     let severity_str = severity.to_string();
     let title = format!("Alert group '{}' triggered", group.name);
+    let mut rule_ids: Vec<String> = breaching.iter().map(|t| t.rule.id.to_string()).collect();
+    rule_ids.sort();
+    let mut metric_keys: Vec<String> = breaching
+        .iter()
+        .map(|t| t.rule.metric_key.clone())
+        .collect();
+    metric_keys.sort();
+    metric_keys.dedup();
+    let metadata = serde_json::to_string(&GroupIncidentMetadata {
+        group_id: group.id.to_string(),
+        rule_ids,
+        metric_keys: metric_keys.clone(),
+    })
+    .unwrap_or_default();
 
-    let _ = db
+    let result = db
         .execute(
             "INSERT INTO incidents \
              (id, cluster_id, server_id, title, type, severity, \
-              is_global, started_at) \
-             VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW())",
-            &[&incident_id, &cluster_id, &server_id, &title, &severity_str],
+              is_global, started_at, metadata_json) \
+             VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW(), $6)",
+            &[
+                &incident_id,
+                &cluster_id,
+                &server_id,
+                &title,
+                &severity_str,
+                &metadata,
+            ],
         )
         .await;
+    if locked {
+        unlock_cooldown(db, &lock_name).await;
+    }
+
+    // As a rule incident: no event, notice or `incident.started` for an incident that was not
+    // stored (VEZHA-111; the group path used to go on).
+    if let Err(e) = result {
+        error!(%e, "[0x00050002] failed to create incident");
+        return;
+    }
 
     let event_id = Uuid::new_v4();
     let _ = db
@@ -928,21 +1608,79 @@ async fn fire_group_incident(
 
     info!(%incident_id, group = %group.name, "group incident created");
 
-    let incident_url = format!(
-        "https://app.vezha.io/clusters/{}/incidents/{}",
-        cluster_id, incident_id
-    );
+    publish_incident_started(
+        nats,
+        &IncidentStarted {
+            incident_id,
+            cluster_id,
+            server_id,
+            user_id: group.user_id,
+            metric_key: &worst.rule.metric_key,
+            severity: &severity_str,
+            avg_value: worst.avg_value,
+            threshold: threshold_of(&worst.rule, severity),
+        },
+    )
+    .await;
+
+    let server_display = server_display_name(db, server_id).await;
+
+    let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
     send_notification_requests(
         db,
         nats,
-        group.user_id,
+        &NotifyTo::group(group, cluster_id),
         &format!("Alert Group: {}", group.name),
         &format!(
             "Server {}: all conditions in '{}' met ({})\nIncident ID: {}\n\nView incident: {}",
-            server_id, group.name, severity_str, incident_id, incident_url
+            server_display, group.name, severity_str, incident_id, incident_url
         ),
     )
     .await;
+
+    copy_group_snapshots(
+        db,
+        metrics_db,
+        incident_id,
+        server_id,
+        &metric_keys,
+        group.cooldown_seconds,
+    )
+    .await;
+}
+
+/// Is the AND-condition of a group incident (VEZHA-111) known to be false on this message, so it
+/// may close? The condition is its `rule_ids` that still belong to its group:
+///
+/// * none left (the rules were deleted or taken out of the group, or the group itself was
+///   deleted, which detaches its rules): there is no condition to be indeterminate about, and
+///   the incident closes once past its window, as an incident whose rule was deleted does;
+/// * otherwise: when one of them is positively clear on this message (`Verdicts::group_is_clear`).
+///   All of them breaching (the group still triggers) or no verdict (indeterminate) keeps it open.
+///
+/// A failed query keeps it open.
+async fn group_condition_is_clear(
+    db: &PgClient,
+    group: &GroupIncidentRef,
+    verdicts: &Verdicts,
+) -> bool {
+    let members = db
+        .query(
+            "SELECT id FROM alert_rules WHERE group_id = $1 AND id = ANY($2)",
+            &[&group.group_id, &group.rule_ids],
+        )
+        .await;
+    match members {
+        Ok(rows) if rows.is_empty() => true,
+        Ok(rows) => {
+            let rules: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
+            verdicts.group_is_clear(&rules)
+        }
+        Err(e) => {
+            warn!(%e, "failed to read the rules of a group incident for auto-resolve");
+            false
+        }
+    }
 }
 
 async fn resolve_stale_incidents(
@@ -950,27 +1688,37 @@ async fn resolve_stale_incidents(
     metrics_db: &PgClient,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
-    triggers: &HashMap<Uuid, RuleTrigger>,
+    verdicts: &Verdicts,
 ) {
     let cluster_id = match telemetry.cluster_id {
         Some(id) => id,
         None => return,
     };
 
+    // The metadata text is cast to JSONB only when it is valid JSON (VEZHA-111 TL, as
+    // `incident_visibility` does). `metadata_json` is TEXT and an incident made through the API
+    // can carry any text; a bare cast failed the whole query, so ONE such row stopped the
+    // auto-resolve of every incident of the server. An unreadable row joins nothing: it is an
+    // orphan (`ORPHAN_GRACE_SECS`).
     let active = db
         .query(
             "SELECT i.id, i.metadata_json, i.started_at, \
-                    COALESCE(ar.cooldown_seconds, 300) AS cooldown_seconds, \
+                    ar.cooldown_seconds AS rule_cooldown_seconds, \
+                    ag.cooldown_seconds AS group_cooldown_seconds, \
+                    EXTRACT(EPOCH FROM (NOW() - i.started_at))::DOUBLE PRECISION AS age_secs, \
                     ar.id AS rule_id \
              FROM incidents i \
+             CROSS JOIN LATERAL ( \
+                 SELECT CASE WHEN pg_input_is_valid(i.metadata_json, 'jsonb') \
+                             THEN i.metadata_json::JSONB END AS meta) m \
              LEFT JOIN alert_rules ar \
-               ON ar.id::TEXT = (i.metadata_json::JSONB ->> 'rule_id') \
+               ON ar.id::TEXT = (m.meta ->> 'rule_id') \
+             LEFT JOIN alert_rule_groups ag \
+               ON ag.id::TEXT = (m.meta ->> 'group_id') \
+              AND ag.cluster_id = i.cluster_id \
              WHERE i.cluster_id = $1 AND i.server_id = $2 \
              AND i.ended_at IS NULL \
-             AND i.type = 'MetricAlert' \
-             AND i.started_at < NOW() - make_interval(\
-               secs => COALESCE(ar.cooldown_seconds, 300)\
-               ::DOUBLE PRECISION)",
+             AND i.type = 'MetricAlert'",
             &[&cluster_id, &telemetry.server_id],
         )
         .await;
@@ -987,11 +1735,30 @@ async fn resolve_stale_incidents(
         let incident_id: Uuid = row.get("id");
         let rule_id: Option<Uuid> = row.try_get("rule_id").ok().flatten();
 
-        let still_triggering = rule_id
-            .map(|rid| triggers.contains_key(&rid))
-            .unwrap_or(false);
+        // A group incident written by VEZHA-111 or later (rule ids in its metadata); an older one,
+        // a rule incident and anything without readable metadata is `None` and keeps its road.
+        let metadata_json: Option<String> = row.try_get("metadata_json").ok().flatten();
+        let group = GroupIncidentRef::parse(metadata_json.as_deref());
 
-        if still_triggering {
+        // Not before the window of the incident's rule or group (`resolve_window_secs`: the same
+        // effective cooldown as firing; the orphan grace when there is neither, or when the group
+        // row is gone), VEZHA-113, VEZHA-111.
+        let rule_cooldown: Option<i32> = row.try_get("rule_cooldown_seconds").ok().flatten();
+        let group_cooldown: Option<i32> = group
+            .as_ref()
+            .and_then(|_| row.try_get("group_cooldown_seconds").ok().flatten());
+        let age_secs: f64 = row.try_get("age_secs").unwrap_or(0.0);
+        if !is_past_resolve_window(age_secs, rule_cooldown.or(group_cooldown)) {
+            continue;
+        }
+
+        // Only a series this message found clear is resolved (VEZHA-133); a breaching or an
+        // indeterminate one stays open. A group incident: only when its AND-condition is false.
+        let resolvable = match &group {
+            Some(group) => group_condition_is_clear(db, group, verdicts).await,
+            None => verdicts.may_resolve(rule_id, metadata_json.as_deref()),
+        };
+        if !resolvable {
             continue;
         }
 
@@ -1014,6 +1781,19 @@ async fn resolve_stale_incidents(
             .await;
 
         info!(%incident_id, "incident auto-resolved");
+
+        // A group incident: the same post-incident samples, of each metric of its rules
+        if let Some(group) = &group {
+            copy_group_snapshots(
+                db,
+                metrics_db,
+                incident_id,
+                telemetry.server_id,
+                &group.metric_keys,
+                group_cooldown.unwrap_or(ORPHAN_GRACE_SECS),
+            )
+            .await;
+        }
 
         // Copy post-incident metric snapshots (COOLDOWN/2 after resolution)
         if let Some(rule_id) = rule_id {
@@ -1046,7 +1826,7 @@ async fn resolve_stale_incidents(
         if let Some(rule_id) = rule_id {
             if let Ok(Some(rule_row)) = db
                 .query_opt(
-                    "SELECT user_id, metric_key \
+                    "SELECT user_id, metric_key, channels_json, target_user_id \
                      FROM alert_rules WHERE id = $1",
                     &[&rule_id],
                 )
@@ -1054,26 +1834,26 @@ async fn resolve_stale_incidents(
             {
                 let user_id: Uuid = rule_row.get("user_id");
                 let metric_key: String = rule_row.get("metric_key");
-                let server_display = db
-                    .query_opt(
-                        "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
-                         FROM servers WHERE id = $1",
-                        &[&telemetry.server_id],
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get::<_, String>("display_name"))
-                    .unwrap_or_else(|| telemetry.server_id.to_string());
+                // The resolved notice goes where the alert went (VEZHA-132).
+                let channels_json: Option<String> =
+                    rule_row.try_get("channels_json").ok().flatten();
+                let target_user_id: Option<Uuid> =
+                    rule_row.try_get("target_user_id").ok().flatten();
+                let server_display = server_display_name(db, telemetry.server_id).await;
 
-                let incident_url = format!(
-                    "https://app.vezha.io/clusters/{}/incidents/{}",
-                    cluster_id, incident_id
-                );
+                let incident_url =
+                    crate::notify::incident_link::incident_url(cluster_id, incident_id);
                 send_notification_requests(
                     db,
                     nats,
-                    user_id,
+                    &NotifyTo {
+                        source: rule_id,
+                        cluster: cluster_id,
+                        what: "rule",
+                        creator: user_id,
+                        target: target_user_id,
+                        channels_json: channels_json.as_deref(),
+                    },
                     &format!("Resolved: {}", metric_key),
                     &format!(
                         "Server {}: {} returned to normal range\nIncident ID: {}\n\nView incident: {}",
@@ -1086,33 +1866,365 @@ async fn resolve_stale_incidents(
     }
 }
 
+/// Who a rule's or group's notifications are for (VEZHA-132): the creator, the member the rule
+/// targets and the channel selection, with the id of the rule or group for the log lines.
+struct NotifyTo<'a> {
+    source: Uuid,
+    /// The cluster of the incident: an explicit target must still belong to it.
+    cluster: Uuid,
+    /// "rule" or "group", for the log lines.
+    what: &'static str,
+    creator: Uuid,
+    target: Option<Uuid>,
+    channels_json: Option<&'a str>,
+}
+
+impl<'a> NotifyTo<'a> {
+    fn rule(rule: &'a AlertRule) -> Self {
+        NotifyTo {
+            source: rule.id,
+            cluster: rule.cluster_id,
+            what: "rule",
+            creator: rule.user_id,
+            target: rule.target_user_id,
+            channels_json: rule.channels_json.as_deref(),
+        }
+    }
+
+    /// A group has no target: it notifies its creator, through its own selection.
+    fn group(group: &'a AlertRuleGroup, cluster: Uuid) -> Self {
+        NotifyTo {
+            source: group.id,
+            cluster,
+            what: "group",
+            creator: group.user_id,
+            target: None,
+            channels_json: group.channels_json.as_deref(),
+        }
+    }
+
+    /// The target when the rule has one, else the creator.
+    fn recipient(&self) -> Uuid {
+        self.target.unwrap_or(self.creator)
+    }
+}
+
+/// What a `channels_json` asks for (VEZHA-132; the rules are in `TESTING.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChannelSelection {
+    /// No selection: every verified channel of the recipient.
+    All,
+    /// Distinct channel ids in the order listed, and how many entries were ignored (not a uuid,
+    /// or past [`MAX_LISTED_CHANNELS`]).
+    Listed {
+        ids: Vec<Uuid>,
+        invalid_entries: usize,
+    },
+    /// Cannot be a list of channel ids (malformed, not an array, a non-string element, no uuid at
+    /// all). Acts as [`ChannelSelection::All`], counted and logged: it still reaches only the
+    /// recipient's own verified channels.
+    Unusable,
+}
+
+/// The most channel ids of one selection that are looked up; the rest count as ignored entries.
+/// A user holds a handful of channels, so this is a cap on a hostile value, not a policy.
+const MAX_LISTED_CHANNELS: usize = 256;
+
+/// The longest `channels_json` text that is parsed at all (bytes). 256 quoted uuids with
+/// separators are about 10 KB; the routes store the text unchecked, so a longer value is not
+/// parsed (it would be built into a tree first) and is [`ChannelSelection::Unusable`].
+const MAX_SELECTION_BYTES: usize = 64 * 1024;
+
+fn parse_channel_selection(raw: Option<&str>) -> ChannelSelection {
+    let Some(raw) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return ChannelSelection::All;
+    };
+    if raw.len() > MAX_SELECTION_BYTES {
+        return ChannelSelection::Unusable;
+    }
+    let list = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Null) => return ChannelSelection::All,
+        Ok(serde_json::Value::Array(list)) => list,
+        _ => return ChannelSelection::Unusable,
+    };
+    if list.is_empty() {
+        return ChannelSelection::All;
+    }
+    let mut ids: Vec<Uuid> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut invalid_entries = 0;
+    for entry in &list {
+        let Some(text) = entry.as_str() else {
+            return ChannelSelection::Unusable;
+        };
+        match Uuid::parse_str(text.trim()) {
+            Ok(id) if seen.contains(&id) => {}
+            Ok(id) if ids.len() < MAX_LISTED_CHANNELS => {
+                seen.insert(id);
+                ids.push(id);
+            }
+            _ => invalid_entries += 1,
+        }
+    }
+    if ids.is_empty() {
+        ChannelSelection::Unusable
+    } else {
+        ChannelSelection::Listed {
+            ids,
+            invalid_entries,
+        }
+    }
+}
+
+/// A notification channel as the dispatcher reads it. `config_json` (the address) is only ever
+/// read for the recipient's own rows.
+#[derive(Debug, Clone)]
+struct ChannelRow {
+    id: Uuid,
+    owner: Uuid,
+    verified: bool,
+    kind: String,
+    config_json: Option<String>,
+}
+
+/// What a dispatch did not use, and why (no addresses, only counts).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DispatchSkips {
+    /// Listed ids of no channel.
+    unknown: usize,
+    /// Listed ids of a channel that belongs to someone else than the recipient.
+    foreign: usize,
+    /// Listed ids of an unverified channel of the recipient.
+    unverified: usize,
+    /// Entries of the list that were not channel ids.
+    invalid_entries: usize,
+    /// The whole value could not be a list of channel ids.
+    invalid_selection: bool,
+    /// The rule's target is no longer a member of the cluster: nothing is read or sent.
+    non_member: bool,
+}
+
+/// Process-wide totals of what the dispatcher skipped, for the log line and the tests.
+pub(crate) struct DispatchCounters {
+    pub(crate) unknown: std::sync::atomic::AtomicU64,
+    pub(crate) foreign: std::sync::atomic::AtomicU64,
+    pub(crate) unverified: std::sync::atomic::AtomicU64,
+    pub(crate) invalid_entries: std::sync::atomic::AtomicU64,
+    pub(crate) invalid_selection: std::sync::atomic::AtomicU64,
+    /// Dispatches refused because the rule's target is not a member of the cluster any more.
+    pub(crate) non_member: std::sync::atomic::AtomicU64,
+    /// Dispatches that ended with no channel to use.
+    pub(crate) no_channel: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) static DISPATCH_SKIPS: DispatchCounters = DispatchCounters {
+    unknown: std::sync::atomic::AtomicU64::new(0),
+    foreign: std::sync::atomic::AtomicU64::new(0),
+    unverified: std::sync::atomic::AtomicU64::new(0),
+    invalid_entries: std::sync::atomic::AtomicU64::new(0),
+    invalid_selection: std::sync::atomic::AtomicU64::new(0),
+    non_member: std::sync::atomic::AtomicU64::new(0),
+    no_channel: std::sync::atomic::AtomicU64::new(0),
+};
+
+impl DispatchCounters {
+    fn add(&self, skips: &DispatchSkips, no_channel: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.unknown.fetch_add(skips.unknown as u64, Relaxed);
+        self.foreign.fetch_add(skips.foreign as u64, Relaxed);
+        self.unverified.fetch_add(skips.unverified as u64, Relaxed);
+        self.invalid_entries
+            .fetch_add(skips.invalid_entries as u64, Relaxed);
+        self.invalid_selection
+            .fetch_add(u64::from(skips.invalid_selection), Relaxed);
+        self.non_member
+            .fetch_add(u64::from(skips.non_member), Relaxed);
+        self.no_channel.fetch_add(u64::from(no_channel), Relaxed);
+    }
+
+    fn total(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.unknown.load(Relaxed)
+            + self.foreign.load(Relaxed)
+            + self.unverified.load(Relaxed)
+            + self.invalid_entries.load(Relaxed)
+            + self.invalid_selection.load(Relaxed)
+            + self.non_member.load(Relaxed)
+            + self.no_channel.load(Relaxed)
+    }
+}
+
+/// The channels a dispatch may use, and what it skipped (pure; VEZHA-132).
+///
+/// `rows` holds the recipient's channels and the rows of the listed ids, whoever owns them.
+/// A channel is used only when the recipient owns it and it is verified: an id listed for a
+/// channel of someone else is `foreign` and never used, whatever the selection says. A selection
+/// never falls back to other channels of the recipient: a list that matches nothing uses
+/// nothing (only `All`, and `Unusable`, which is not a selection, give the full set).
+fn resolve_recipient_channels<'a>(
+    recipient: Uuid,
+    selection: &ChannelSelection,
+    rows: &'a [ChannelRow],
+) -> (Vec<&'a ChannelRow>, DispatchSkips) {
+    let mut skips = DispatchSkips::default();
+    let used = match selection {
+        ChannelSelection::All | ChannelSelection::Unusable => {
+            skips.invalid_selection = matches!(selection, ChannelSelection::Unusable);
+            rows.iter()
+                .filter(|row| row.owner == recipient && row.verified)
+                .collect()
+        }
+        ChannelSelection::Listed {
+            ids,
+            invalid_entries,
+        } => {
+            skips.invalid_entries = *invalid_entries;
+            let mut used = Vec::new();
+            for id in ids {
+                match rows.iter().find(|row| row.id == *id) {
+                    None => skips.unknown += 1,
+                    Some(row) if row.owner != recipient => skips.foreign += 1,
+                    Some(row) if !row.verified => skips.unverified += 1,
+                    Some(row) => used.push(row),
+                }
+            }
+            used
+        }
+    };
+    (used, skips)
+}
+
+/// The channels of the recipient (`$1`) and the rows of the listed ids (`$2`). `config_json`, the
+/// address, is returned for the recipient's own rows only, so a stranger's configuration never
+/// leaves the database (pinned by a test that runs this very text).
+const RECIPIENT_CHANNELS_SQL: &str = "SELECT id, user_id, type, verified, \
+            CASE WHEN user_id = $1 THEN config_json END AS config_json \
+     FROM notification_channels WHERE user_id = $1 OR id = ANY($2)";
+
+/// Whether `user` still belongs to `cluster`: its owner, a member, a holder of an access grant
+/// (that table is optional in the schema) or a platform admin; the people `has_cluster_access_db`
+/// lets in.
+pub(crate) async fn target_may_be_notified(
+    db: &PgClient,
+    cluster: Uuid,
+    user: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let row = db
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2) \
+                 OR EXISTS (SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2) \
+                 OR EXISTS (SELECT 1 FROM app_users WHERE id = $2 AND is_admin) AS allowed",
+            &[&cluster, &user],
+        )
+        .await?;
+    if row.get::<_, bool>("allowed") {
+        return Ok(true);
+    }
+    match db
+        .query_opt(
+            "SELECT 1 FROM cluster_access_grants WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster, &user],
+        )
+        .await
+    {
+        Ok(grant) => Ok(grant.is_some()),
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 async fn send_notification_requests(
     db: &PgClient,
     nats: &async_nats::Client,
-    user_id: Uuid,
+    to: &NotifyTo<'_>,
     subject: &str,
     body: &str,
 ) {
-    let channels = db
-        .query(
-            "SELECT id, type, config_json FROM notification_channels \
-             WHERE user_id = $1 AND verified = true",
-            &[&user_id],
-        )
+    let recipient = to.recipient();
+    // An explicit target must still be of the cluster (the routes check it when a rule is written,
+    // VEZHA-108, with this same function; a member removed since, and a rule stored before that
+    // check, still need it here): a removed member's channels get nothing, and the creator's do
+    // not get it instead.
+    if let Some(target) = to.target {
+        let allowed = match target_may_be_notified(db, to.cluster, target).await {
+            Ok(allowed) => allowed,
+            Err(e) => {
+                warn!(%e, source = %to.source, "failed to check the target's cluster membership");
+                return;
+            }
+        };
+        if !allowed {
+            let skips = DispatchSkips {
+                non_member: true,
+                ..DispatchSkips::default()
+            };
+            DISPATCH_SKIPS.add(&skips, false);
+            warn!(
+                source = %to.source, kind = to.what, recipient = %recipient, cluster = %to.cluster,
+                skipped_total = DISPATCH_SKIPS.total(),
+                "the rule's target is not a member of the cluster, nothing was sent"
+            );
+            return;
+        }
+    }
+    let selection = parse_channel_selection(to.channels_json);
+    let listed: Vec<Uuid> = match &selection {
+        ChannelSelection::Listed { ids, .. } => ids.clone(),
+        _ => Vec::new(),
+    };
+    // The recipient's channels and the rows of the listed ids; the address is read for the
+    // recipient's own rows only, so a stranger's configuration never leaves the database.
+    let rows = db
+        .query(RECIPIENT_CHANNELS_SQL, &[&recipient, &listed])
         .await;
 
-    let channels = match channels {
+    let rows = match rows {
         Ok(rows) => rows,
-        Err(_) => return,
+        Err(e) => {
+            warn!(%e, source = %to.source, "failed to read the notification channels");
+            return;
+        }
     };
+    let rows: Vec<ChannelRow> = rows
+        .iter()
+        .map(|row| ChannelRow {
+            id: row.get("id"),
+            owner: row.get("user_id"),
+            verified: row.try_get("verified").unwrap_or(false),
+            kind: row.get("type"),
+            config_json: row.try_get("config_json").ok().flatten(),
+        })
+        .collect();
 
-    for row in &channels {
-        let ch_type: String = row.get("type");
-        let config_json: String = row.get("config_json");
+    let (channels, skips) = resolve_recipient_channels(recipient, &selection, &rows);
+    let channels: Vec<(&ChannelRow, &str)> = channels
+        .into_iter()
+        .filter_map(|row| row.config_json.as_deref().map(|config| (row, config)))
+        .collect();
+    let no_channel = channels.is_empty();
+    if no_channel || skips != DispatchSkips::default() {
+        DISPATCH_SKIPS.add(&skips, no_channel);
+        // Counts and ids of users and of the rule or group; never an address or a chat id.
+        warn!(
+            source = %to.source, kind = to.what, recipient = %recipient,
+            used = channels.len(),
+            unknown = skips.unknown, foreign = skips.foreign, unverified = skips.unverified,
+            invalid_entries = skips.invalid_entries,
+            invalid_selection = skips.invalid_selection,
+            skipped_total = DISPATCH_SKIPS.total(),
+            "{}",
+            if no_channel {
+                "no usable notification channel for the incident"
+            } else {
+                "some notification channels were skipped or the channel selection was unusable"
+            }
+        );
+    }
 
+    for (row, config_json) in channels {
         let request = serde_json::json!({
-            "user_id": user_id,
-            "channel_type": ch_type,
+            "user_id": recipient,
+            "channel_type": row.kind,
             "config_json": config_json,
             "subject": subject,
             "body": body,
@@ -1143,18 +2255,176 @@ fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
     hex::encode(&hash[..8])
 }
 
-fn matches_dimension_filter(filter_json: Option<&str>, labels: &HashMap<String, String>) -> bool {
+/// Whether a metric's label set is selected by a rule's dimension filter.
+///
+/// No filter and `{}` select everything. A filter that does not parse as a JSON object of
+/// string keys to string values selects NOTHING (VEZHA-109: it used to select everything,
+/// so a rule meant for one mount or interface alerted on all of them). The create and
+/// update routes reject such a filter ([`validate_dimension_filter`]); one that was stored
+/// before that stays in the table, and its rule goes quiet with a single log line per rule
+/// id per process ([`note_malformed_filter`]).
+fn matches_dimension_filter(
+    rule_id: Uuid,
+    filter_json: Option<&str>,
+    labels: &HashMap<String, String>,
+) -> bool {
     let Some(json) = filter_json else {
         return true;
     };
     let filter: HashMap<String, String> = match serde_json::from_str(json) {
         Ok(f) => f,
-        Err(_) => return true,
+        Err(_) => {
+            note_malformed_filter(rule_id);
+            return false;
+        }
     };
     filter
         .iter()
         .all(|(k, v)| labels.get(k).map(|lv| lv == v).unwrap_or(false))
 }
+
+/// The most rule ids remembered as already logged. A cap, not a policy: a rule table does not
+/// hold this many rules whose filters are all broken, so reaching it means something else is
+/// wrong, and it keeps the set from growing without bound.
+const MAX_REPORTED_MALFORMED_FILTERS: usize = 1024;
+
+/// What [`note_malformed_filter`] decided for one call.
+#[derive(Debug, PartialEq, Eq)]
+enum MalformedFilterReport {
+    /// First time this process sees this rule id: log it.
+    First,
+    /// Already logged.
+    Seen,
+    /// The set is full and this id is new: logged once as an overflow, silent afterwards.
+    Overflow,
+    OverflowSeen,
+}
+
+/// Pure bookkeeping of the once-per-rule-id rule, over a caller-supplied set.
+fn track_malformed_filter(
+    reported: &mut std::collections::HashSet<Uuid>,
+    overflowed: &mut bool,
+    rule_id: Uuid,
+) -> MalformedFilterReport {
+    if reported.contains(&rule_id) {
+        return MalformedFilterReport::Seen;
+    }
+    if reported.len() >= MAX_REPORTED_MALFORMED_FILTERS {
+        return if std::mem::replace(overflowed, true) {
+            MalformedFilterReport::OverflowSeen
+        } else {
+            MalformedFilterReport::Overflow
+        };
+    }
+    reported.insert(rule_id);
+    MalformedFilterReport::First
+}
+
+/// Log, once per rule id for the life of the process, that a rule's filter does not parse and
+/// so selects nothing. Neither the filter text nor any label value is logged (they are user
+/// data); the rule id is enough to find the rule.
+fn note_malformed_filter(rule_id: Uuid) {
+    static REPORTED: std::sync::Mutex<Option<(std::collections::HashSet<Uuid>, bool)>> =
+        std::sync::Mutex::new(None);
+    let verdict = {
+        let mut guard = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        let (reported, overflowed) = guard.get_or_insert_with(Default::default);
+        track_malformed_filter(reported, overflowed, rule_id)
+    };
+    match verdict {
+        MalformedFilterReport::First => warn!(
+            rule_id = %rule_id,
+            "alert rule has a malformed dimension filter: it matches no label set and cannot fire until the filter is fixed"
+        ),
+        MalformedFilterReport::Overflow => warn!(
+            limit = MAX_REPORTED_MALFORMED_FILTERS,
+            "more alert rules with malformed dimension filters than are tracked: further ones are not logged"
+        ),
+        MalformedFilterReport::Seen | MalformedFilterReport::OverflowSeen => {}
+    }
+}
+
+/// The largest filter text, key and value (bytes) and the most keys the routes accept. The
+/// evaluator itself accepts any size; these bound what a client can store.
+const MAX_FILTER_JSON_BYTES: usize = 4096;
+const MAX_FILTER_KEYS: usize = 16;
+const MAX_FILTER_KEY_BYTES: usize = 128;
+const MAX_FILTER_VALUE_BYTES: usize = 1024;
+
+/// The key/value pairs of a filter in document order, so that a repeated key is visible (a
+/// `HashMap` keeps the last one silently).
+struct FilterPairs(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for FilterPairs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PairsVisitor;
+        impl<'de> serde::de::Visitor<'de> for PairsVisitor {
+            type Value = FilterPairs;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object of string keys to string values")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry::<String, String>()? {
+                    pairs.push(pair);
+                }
+                Ok(FilterPairs(pairs))
+            }
+        }
+        deserializer.deserialize_map(PairsVisitor)
+    }
+}
+
+/// Check a `dimensionFilterJson` before it is stored (VEZHA-109). `Ok` means the evaluator
+/// will parse it (it is stricter than the evaluator, never looser); `Err` is a fixed reason
+/// that does not echo the input.
+///
+/// Valid: a JSON object of string keys to string values; `{}` (no restriction) is valid.
+/// Rejected: anything the evaluator would not parse (not JSON, not an object, a non-string
+/// value, trailing text, blank text); a repeated key; an empty or whitespace-padded key; an
+/// empty or whitespace-only value; a control character (NUL among them) in a key or value;
+/// and a filter over the size limits.
+pub(crate) fn validate_dimension_filter(filter_json: &str) -> Result<(), &'static str> {
+    if filter_json.len() > MAX_FILTER_JSON_BYTES {
+        return Err("is too long");
+    }
+    // the evaluator's own parse first: whatever it rejects is rejected here
+    if serde_json::from_str::<HashMap<String, String>>(filter_json).is_err() {
+        return Err("must be a JSON object of string keys to string values");
+    }
+    let FilterPairs(pairs) = serde_json::from_str(filter_json)
+        .map_err(|_| "must be a JSON object of string keys to string values")?;
+    if pairs.len() > MAX_FILTER_KEYS {
+        return Err("has too many keys");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in &pairs {
+        if key.trim().is_empty() {
+            return Err("has an empty key");
+        }
+        if key.trim() != key {
+            return Err("has a key with leading or trailing whitespace");
+        }
+        if value.trim().is_empty() {
+            return Err("has an empty value");
+        }
+        if key.chars().chain(value.chars()).any(char::is_control) {
+            return Err("has a control character in a key or value");
+        }
+        if key.len() > MAX_FILTER_KEY_BYTES || value.len() > MAX_FILTER_VALUE_BYTES {
+            return Err("has a key or value that is too long");
+        }
+        if !seen.insert(key.as_str()) {
+            return Err("repeats a key");
+        }
+    }
+    Ok(())
+}
+
+mod rule_cache;
 
 #[cfg(test)]
 mod tests;

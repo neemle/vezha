@@ -6,6 +6,7 @@ content-type: application/json
 
 [
   {
+    "blockedAt": null,
     "createdAt": "<ts>",
     "effectiveLicenseLevel": "Total",
     "email": "admin@vezha.test",

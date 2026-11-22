@@ -7,8 +7,8 @@ content-type: application/json
 
 [
   {
-    "activeLicenseId": "<license-360>",
-    "activeLicenseLevel": "Level360",
+    "activeLicenseId": null,
+    "activeLicenseLevel": null,
     "activeSshSession": false,
     "activeVncSession": false,
     "alias": null,
@@ -19,7 +19,7 @@ content-type: application/json
     "id": "<server-pending>",
     "ingestMode": "Active",
     "ipStickMode": true,
-    "licenseDaysRemaining": "<days>",
+    "licenseDaysRemaining": null,
     "name": "app-01",
     "os": "linux",
     "ownerEmail": "owner@vezha.test",
