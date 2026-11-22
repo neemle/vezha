@@ -993,8 +993,6 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x00050012, "membership"),
     (0x00050015, "membership"),
     (0x00050018, "membership"),
-    (0x00060013, "channel owner"),
-    (0x0006000C, "channel owner"),
     (0x00070002, "membership: the outsider of the audit route"),
     (0x00070004, "membership: the outsider of the audit route"),
     (0x000A0002, "membership"),
@@ -1007,8 +1005,6 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x0005000C, "ownership of an alert rule"),
     (0x0005001B, "ownership of an alert rule group"),
     (0x0005001E, "ownership of an alert rule group"),
-    (0x00060006, "ownership of a channel"),
-    (0x00060008, "ownership of a channel"),
     (0x000F0009, "ownership of a process favorite"),
     // the platform administrator role: not a cluster or server role (follow-up)
     (0x0008000B, "platform admin"),

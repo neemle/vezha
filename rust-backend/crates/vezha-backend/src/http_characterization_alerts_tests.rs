@@ -73,8 +73,9 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case, code_of,
-    matrix, read_matrix as shared_read_matrix, run_suite, scalar, write_matrix as own_write_matrix,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, build_memory_app,
+    call, case, code_of, matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
+    write_matrix as own_write_matrix,
 };
 use super::cluster_fixture;
 use super::connect_postgres;
@@ -241,8 +242,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "ownership is applied differently per object: a cluster Admin cannot edit or delete anyone else's group, rule or favorite; the cluster OWNER can edit or delete anyone's group and favorite but not anyone's rule; a platform admin can do all three. The Admin role that can acknowledge any incident has less power over groups than a Viewer has over their own. Proven by the snapshots (VEZHA-125)",
     ),
     (
-        "delete_channel_by_a_platform_admin_is_accepted / update_display_name_of_another_users_channel_is_not_found / update_display_name_by_a_platform_admin_is_not_found / delete_channel_of_another_user_is_denied / send_otp_by_a_platform_admin_is_denied_too / verify_otp_for_another_users_channel_is_denied",
-        "channel routes disagree about other people's channels: delete answers 403 (and lets a platform admin delete anyone's), display-name answers 404 and send-otp / verify-otp answer 403 with no admin override. Proven by the snapshots (VEZHA-126)",
+        "delete_channel_by_a_platform_admin_is_accepted / update_display_name_of_another_users_channel_is_not_found / update_display_name_by_a_platform_admin_is_not_found / delete_channel_of_another_user_is_not_found / send_otp_for_another_users_channel_is_not_found / send_otp_by_a_platform_admin_is_not_found / verify_otp_for_another_users_channel_is_not_found",
+        "FIXED by VEZHA-126 (the cases `delete_channel_of_another_user_is_denied`, `send_otp_for_another_users_channel_is_denied`, `send_otp_by_a_platform_admin_is_denied_too` and `verify_otp_for_another_users_channel_is_denied` were re-recorded under new names, 403 -> 404): the four channel routes disagreed about other people's channels (delete 403 with a platform-admin override, display-name 404, send-otp / verify-otp 403 with no override). Now one helper (`require_channel_owner`) answers a channel that exists but belongs to someone else exactly like an unknown id (the route's own 404 code, the same text), for every caller that is not the owner; only delete keeps its platform-admin override. STILL OPEN as an OWNER DECISION: whether a platform admin may send a verification mail or verify a code for a user's channel (see TESTING.md). Proven by the snapshots and the VEZHA-126 tests",
     ),
     // ---- validation and shape ----------------------------------------------
     (
@@ -1751,7 +1752,7 @@ fn channel_cases() -> Vec<Case> {
         .own_db()
         .probe(P_CHANNELS.0, P_CHANNELS.1),
         case(
-            "delete_channel_of_another_user_is_denied",
+            "delete_channel_of_another_user_is_not_found",
             "DELETE",
             CHANNEL,
         )
@@ -1889,7 +1890,7 @@ fn otp_cases() -> Vec<Case> {
         .own_db()
         .probes(&[P_EMAIL_CODES]),
         case(
-            "send_otp_for_another_users_channel_is_denied",
+            "send_otp_for_another_users_channel_is_not_found",
             "POST",
             SEND_OTP,
         )
@@ -1898,7 +1899,7 @@ fn otp_cases() -> Vec<Case> {
         .own_db()
         .probes(&[P_EMAIL_CODES]),
         case(
-            "send_otp_by_a_platform_admin_is_denied_too",
+            "send_otp_by_a_platform_admin_is_not_found",
             "POST",
             SEND_OTP,
         )
@@ -1994,7 +1995,7 @@ fn otp_cases() -> Vec<Case> {
         .own_db()
         .probes(&[P_VERIFIED, P_EMAIL_CODES]),
         case(
-            "verify_otp_for_another_users_channel_is_denied",
+            "verify_otp_for_another_users_channel_is_not_found",
             "POST",
             VERIFY_OTP,
         )
@@ -3119,7 +3120,7 @@ async fn one_channels_lockout_does_not_touch_another_channels_code() {
         let stranger = verify_with(&built, Who::Outsider, VERIFY_OTP, guess).await;
         assert_eq!(
             (stranger.status, code_of(&stranger).as_deref()),
-            (StatusCode::FORBIDDEN, Some("0x00060013"))
+            (StatusCode::NOT_FOUND, Some("0x00060012"))
         );
     }
     assert_eq!(
@@ -4846,7 +4847,7 @@ async fn a_user_is_mailed_for_at_most_the_daily_cap_of_codes_whatever_the_addres
     skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
     let other = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
     assert_eq!(other.status, StatusCode::OK, "{}", other.text());
-    // and cannot use up this user's: a foreign channel is 403 before anything is counted
+    // and cannot use up this user's: a foreign channel is 404 before anything is counted
     let before = scalar(
         &built,
         "SELECT cardinality(sent_at)::text FROM email_verification_user_sends \
@@ -4855,7 +4856,7 @@ async fn a_user_is_mailed_for_at_most_the_daily_cap_of_codes_whatever_the_addres
     .await;
     assert_eq!(before, cap.to_string());
     let foreign = send_to(&built, Who::Viewer, &channel_uuid(cap + 2)).await;
-    assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{}", foreign.text());
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.text());
     assert_eq!(
         scalar(
             &built,
@@ -5409,7 +5410,7 @@ async fn deleting_a_channel_takes_its_stored_code_with_it() {
         None,
     )
     .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text());
     assert_eq!(rows("owner_unverified_channel_id").await, "1");
     assert!(in_memory(owner_channel).await);
 
@@ -5816,7 +5817,8 @@ async fn five_parallel_guesses_with_one_lifetime_attempt_left_compare_exactly_on
     }
 }
 
-/// QA: who can lock what. send-otp and verify-otp answer another user's channel with 403 before
+/// QA: who can lock what. send-otp and verify-otp answer another user's channel with 404 (VEZHA-126: as
+/// an unknown id; it was 403) before
 /// anything is counted: a member can neither burn another member's lifetime attempts (lock the
 /// channel) nor make the platform mail its address through the other member's channel.
 #[tokio::test]
@@ -5833,10 +5835,10 @@ async fn another_users_channel_can_neither_be_locked_nor_mailed() {
     for i in 0..60 {
         let guess = format!("{:06}", 100_000 + i);
         let r = verify_with(&built, Who::Viewer, OWNER_VERIFY, &guess).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "guess {i}: {}", r.text());
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "guess {i}: {}", r.text());
     }
     let sent = send_to(&built, Who::Viewer, "{owner_unverified_channel_id}").await;
-    assert_eq!(sent.status, StatusCode::FORBIDDEN, "{}", sent.text());
+    assert_eq!(sent.status, StatusCode::NOT_FOUND, "{}", sent.text());
     assert_eq!(
         scalar(
             &built,
@@ -5860,6 +5862,321 @@ async fn another_users_channel_can_neither_be_locked_nor_mailed() {
     // and the owner is unaffected
     let owner = verify_with(&built, Who::Owner, OWNER_VERIFY, "123456").await;
     assert_eq!(owner.status, StatusCode::OK, "{}", owner.text());
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-126: one ownership answer for the four routes that take a channel id
+// ---------------------------------------------------------------------------
+
+/// An id no channel has.
+const NO_SUCH_CHANNEL: &str = "00000000-0000-0000-0000-000000000000";
+/// The (unverified, Email) channel of the cluster Owner that every refusal below is aimed at.
+const OWNERS_CHANNEL: &str = "{owner_unverified_channel_id}";
+
+/// Every route of the inventory that takes a channel id: (name, method, path with `{id}`, body, the
+/// route's own code for a channel it does not know).
+const CHANNEL_ID_ROUTES: [(&str, &str, &str, Option<&str>, &str); 4] = [
+    (
+        "delete",
+        "DELETE",
+        "/api/notifications/channels/{id}",
+        None,
+        "0x00060005",
+    ),
+    (
+        "display-name",
+        "PUT",
+        "/api/notifications/channels/{id}/display-name",
+        Some(DISPLAY_NAME_BODY),
+        "0x00060015",
+    ),
+    (
+        "send-otp",
+        "POST",
+        "/api/notifications/channels/{id}/send-otp",
+        None,
+        "0x0006000B",
+    ),
+    (
+        "verify-otp",
+        "POST",
+        "/api/notifications/channels/{id}/verify-otp",
+        Some(r#"{"otp":"123456"}"#),
+        "0x00060012",
+    ),
+];
+
+/// Every caller that is not the owner of the channel: no token, the platform admin, the other
+/// members of the owner's cluster (Admin, Manager, Viewer) and a user with no relation to it.
+const NON_OWNERS: [(Option<Who>, &str); 6] = [
+    (None, "anonymous"),
+    (Some(Who::Admin), "platform admin"),
+    (Some(Who::ClusterAdmin), "cluster Admin"),
+    (Some(Who::Manager), "Manager"),
+    (Some(Who::Viewer), "Viewer"),
+    (Some(Who::Outsider), "outsider"),
+];
+
+/// Status, headers (name, value) and body bytes.
+type FullAnswer = (StatusCode, Vec<(String, Vec<u8>)>, Vec<u8>);
+
+/// Everything a caller can read from an answer: the status, every header (the date aside) and the
+/// body bytes.
+fn full_answer(response: &HttpResponse) -> FullAnswer {
+    let mut headers: Vec<(String, Vec<u8>)> = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.as_str() != "date")
+        .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+        .collect();
+    headers.sort();
+    (response.status, headers, response.body.to_vec())
+}
+
+/// What a refused call must leave alone: the channels, their names, the stored codes, the failure
+/// counts, the send log.
+async fn channel_state(built: &Built) -> String {
+    scalar(
+        built,
+        "SELECT (SELECT count(*) FROM notification_channels)::text || '/' || \
+                (SELECT count(*) FROM notification_channels WHERE display_name IS NOT NULL)::text || '/' || \
+                (SELECT count(*) FROM otps WHERE otp_type = 'email_verify')::text || '/' || \
+                (SELECT coalesce(sum(verify_failures), 0) FROM notification_channels)::text || '/' || \
+                (SELECT count(*) FROM email_verification_sends)::text",
+    )
+    .await
+}
+
+/// (VEZHA-126) Was: delete, send-otp and verify-otp answered a channel of someone else with 403
+/// (a different code each) and display-name with 404, and only delete let the platform admin
+/// through. Now a channel that exists but is not the caller's is answered, byte for byte (status,
+/// headers, body), like an id no channel has, by every caller that is not its owner and on every
+/// route that takes a channel id: there is no way to tell whether a channel id exists. The
+/// anonymous caller is refused (401) first on both. A refusal stores and mails nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_channel_of_someone_else_is_answered_like_an_unknown_id_on_every_channel_route() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let before = channel_state(&built).await;
+    for (route, method, path, body, not_found) in CHANNEL_ID_ROUTES {
+        for (who, label) in NON_OWNERS {
+            // the platform admin's delete is the override, tested on its own below
+            if route == "delete" && who == Some(Who::Admin) {
+                continue;
+            }
+            let foreign = call(
+                &built,
+                who,
+                method,
+                &path.replace("{id}", OWNERS_CHANNEL),
+                body,
+            )
+            .await;
+            let unknown = call(
+                &built,
+                who,
+                method,
+                &path.replace("{id}", NO_SUCH_CHANNEL),
+                body,
+            )
+            .await;
+            assert_eq!(
+                full_answer(&foreign),
+                full_answer(&unknown),
+                "{route} as {label}: someone else's channel and an unknown id are answered differently"
+            );
+            let expected = match who {
+                None => (StatusCode::UNAUTHORIZED, "0x00010023"),
+                Some(_) => (StatusCode::NOT_FOUND, not_found),
+            };
+            assert_eq!(
+                (foreign.status, code_of(&foreign).as_deref()),
+                (expected.0, Some(expected.1)),
+                "{route} as {label}: {}",
+                foreign.text()
+            );
+            if who.is_some() {
+                assert_eq!(
+                    foreign.json()["error"],
+                    "channel not found",
+                    "{route} as {label}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        channel_state(&built).await,
+        before,
+        "a refusal changed a channel, a code, a count or the send log"
+    );
+    assert_eq!(mails(&built), 0, "a refusal mailed something");
+}
+
+/// (VEZHA-126) The owner is answered as before on all four routes, and the platform admin keeps
+/// the override of DELETE only: it deletes anybody's channel, still answers an unknown id 404
+/// `0x00060005`, and a member who is not the owner does not delete it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_owner_is_answered_as_before_and_only_delete_keeps_the_platform_admin_override() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    // (the wrong code never starts with a 0: a mailed code is six digits from 100000)
+    let owner_call = |name: &'static str, body: Option<&'static str>| {
+        let (_, method, path, default_body, _) = *CHANNEL_ID_ROUTES
+            .iter()
+            .find(|route| route.0 == name)
+            .unwrap();
+        (
+            method,
+            path.replace("{id}", OWNERS_CHANNEL),
+            body.or(default_body),
+        )
+    };
+
+    let (method, path, body) = owner_call("display-name", None);
+    let renamed = call(&built, Some(Who::Owner), method, &path, body).await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    assert_eq!(renamed.json()["displayName"], "Renamed");
+
+    let (method, path, body) = owner_call("send-otp", None);
+    let sent = call(&built, Some(Who::Owner), method, &path, body).await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(mails(&built), 1);
+
+    let (method, path, body) = owner_call("verify-otp", Some(r#"{"otp":"000000"}"#));
+    let wrong = call(&built, Some(Who::Owner), method, &path, body).await;
+    assert_eq!(
+        (wrong.status, code_of(&wrong).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x00060014")),
+        "{}",
+        wrong.text()
+    );
+
+    let (method, path, body) = owner_call("delete", None);
+    let deleted = call(&built, Some(Who::Owner), method, &path, body).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    const CHANNEL_ROWS: &str = "SELECT count(*)::text FROM notification_channels WHERE id = '{owner_unverified_channel_id}'";
+    const CODE_ROWS: &str = "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' \
+                             AND subject_id = '{owner_unverified_channel_id}'";
+    assert_eq!(scalar(&built, CHANNEL_ROWS).await, "0");
+    assert_eq!(scalar(&built, CODE_ROWS).await, "0");
+
+    // the platform admin on a fresh database: delete is the override, the rest is not
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let (method, path, body) = owner_call("delete", None);
+    let unknown_path = path.replace(OWNERS_CHANNEL, NO_SUCH_CHANNEL);
+    let unknown = call(&built, Some(Who::Admin), method, &unknown_path, body).await;
+    assert_eq!(
+        (unknown.status, code_of(&unknown).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x00060005")),
+        "an unknown id is a 404 for the platform admin too"
+    );
+    let member = call(&built, Some(Who::Viewer), method, &path, body).await;
+    assert_eq!(member.status, StatusCode::NOT_FOUND, "{}", member.text());
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM notification_channels").await,
+        "7",
+        "a member's delete removed nothing"
+    );
+    let admin = call(&built, Some(Who::Admin), method, &path, body).await;
+    assert_eq!(admin.status, StatusCode::NO_CONTENT, "{}", admin.text());
+    assert_eq!(scalar(&built, CHANNEL_ROWS).await, "0");
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM notification_channels").await,
+        "6"
+    );
+}
+
+/// (VEZHA-126) The development fallback without a database goes through the same helper: someone
+/// else's channel answers like an unknown id (display-name 404 `0x00060016`, delete 404
+/// `0x00060007`; the delete used to be 403 `0x00060008`), the platform admin still deletes
+/// anybody's.
+#[tokio::test]
+async fn without_a_database_a_channel_of_someone_else_answers_like_an_unknown_id() {
+    assert_clean_environment();
+    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    async fn call_as(
+        built: &Built,
+        who: Who,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> HttpResponse {
+        let token = built.app.stub.mint(&token_spec(who, None));
+        let mut request = TestRequest::new(method, path)
+            .client_ip(&next_client_ip())
+            .bearer(&token);
+        if let Some(body) = body {
+            request = request.json_body(body);
+        }
+        built.app.fetch(request).await
+    }
+    async fn create(built: &Built, who: Who) -> String {
+        let created = call_as(
+            built,
+            who,
+            "POST",
+            "/api/notifications/channels",
+            Some(EMAIL_CHANNEL_BODY),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+        created.json()["id"].as_str().expect("an id").to_string()
+    }
+    let unknown_path = format!("/api/notifications/channels/{NO_SUCH_CHANNEL}");
+
+    // a plain user's channel, as the platform admin
+    let id = create(&built, Who::User).await;
+    let path = format!("/api/notifications/channels/{id}");
+    let foreign = call_as(
+        &built,
+        Who::Admin,
+        "PUT",
+        &format!("{path}/display-name"),
+        Some(DISPLAY_NAME_BODY),
+    )
+    .await;
+    let unknown = call_as(
+        &built,
+        Who::Admin,
+        "PUT",
+        &format!("{unknown_path}/display-name"),
+        Some(DISPLAY_NAME_BODY),
+    )
+    .await;
+    assert_eq!(full_answer(&foreign), full_answer(&unknown));
+    assert_eq!(
+        (foreign.status, code_of(&foreign).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x00060016"))
+    );
+    let deleted = call_as(&built, Who::Admin, "DELETE", &path, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+
+    // the platform admin's channel, as the plain user: delete is the unknown-id answer
+    let id = create(&built, Who::Admin).await;
+    let path = format!("/api/notifications/channels/{id}");
+    let foreign = call_as(&built, Who::User, "DELETE", &path, None).await;
+    let unknown = call_as(&built, Who::User, "DELETE", &unknown_path, None).await;
+    assert_eq!(full_answer(&foreign), full_answer(&unknown));
+    assert_eq!(
+        (foreign.status, code_of(&foreign).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x00060007"))
+    );
+    let listed = call_as(
+        &built,
+        Who::Admin,
+        "GET",
+        "/api/notifications/channels",
+        None,
+    )
+    .await;
+    assert_eq!(
+        listed.json().as_array().map(Vec::len),
+        Some(1),
+        "the refused delete removed nothing: {}",
+        listed.text()
+    );
 }
 
 #[tokio::test]
