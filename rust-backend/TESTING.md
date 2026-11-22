@@ -2321,6 +2321,28 @@ contains a certificate, a key, the test identity secret or a port.
   the defined refusal with the cleanup and a reconnect, the encode limit, the Enrollment limit); the agent's are in
   `agent/src/process/docker_logs_cap_tests.rs`.
 
+  VEZHA-148 QA (text only; the code reading behind it): (1) Census: the backend builds exactly two gRPC servers
+  (`tonic::transport::Server::builder()` twice in `grpc_modes.rs`): `AgentControl` (4 MiB both ways) and `Enrollment`
+  (1 MiB both ways); `proto/vezha/v1/live_view.proto` defines a `LiveView` service that no mode of the backend serves
+  (the `live-view` mode name is a process profile only), so no service is left on tonic's defaults. The mock-agent
+  crate and the fake agent are clients. (2) The frame check (`check_tunnel_frame_size`) sits in `send_terminal_data`
+  and `send_vnc_data`, the two functions every terminal, VNC and docker-exec frame goes through: the local WebSocket
+  relay, the resize frames, and the NATS path (`handle_nats_tunnel` -> `dispatch_tunnel_action`, run by the node that
+  holds the agent's stream, so a browser on another node cannot get a frame past it; pinned by
+  `a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing`). The envelope allowance
+  (4 KiB) is about 80 times the real envelope (a UUID session id, three tags and lengths: under 60 bytes), and a
+  test measures it with `encoded_len`. OWNER NOTES (none changed here): (a) a frame refused on the NATS path, or a
+  resize frame refused on the WebSocket path, is dropped with one `warn!` per frame (`check_tunnel_frame_size` has
+  no throttle, unlike the tunnel-start refusals) and the session stays open (those two callers ignore the error; only
+  a data frame ends the session); with the stack's NATS (`max_payload` 1 MiB, not set by `stack.yml`) a NATS frame
+  cannot reach the cap at all, and on the WebSocket path a 4 MiB+ text frame that parses as a resize command would
+  log one line per frame for an Admin/Owner session; (b) the check counts the frame bytes only, not the session id:
+  on the NATS path the id is a subject token the browser node chose (up to about 4 000 bytes within NATS's default
+  control line), which stays inside the 4 KiB allowance, but a deployment that raised both `max_payload` and
+  `max_control_line` could build a message over 4 MiB and end the agent's stream (the encode limit is the backstop);
+  (c) `docker_get` in the agent still collects the whole Docker answer before the 3 MiB cut (agent memory is not
+  bounded for a huge log; the cut protects the stream, not the agent's memory).
+
   `servers.last_seen_at` while an agent is connected (the online count of the cluster statistics falls back to it
   when the metrics database cannot answer): one statement at most per 30 s per STREAM (`LAST_SEEN_REFRESH_INTERVAL`,
   the first one 30 s after the stream began, the hello having written it), started by the first accepted telemetry

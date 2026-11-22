@@ -159,3 +159,53 @@ async fn a_tunnel_frame_over_the_cap_is_refused_and_queues_nothing() {
         .expect("an ordinary frame");
     assert!(agent.try_recv().is_ok());
 }
+
+/// The NATS path (VEZHA-148 QA): a browser on ANOTHER node publishes its frames on
+/// `vezha.tunnel.<server>.to-agent.<session>.<kind>` and the node that holds the agent's stream
+/// forwards them with `dispatch_tunnel_action`. That node checks the size like the local
+/// WebSocket path does (the check is in `send_terminal_data` / `send_vnc_data`, which both paths
+/// call), so a frame over the cap never reaches the agent's stream from a NATS publisher either.
+#[tokio::test]
+async fn a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing() {
+    let (hub, id, mut agent) = connected().await;
+    let session = Uuid::new_v4().to_string();
+    for kind in ["terminal-data", "terminal-resize", "vnc"] {
+        dispatch_tunnel_action(
+            &hub,
+            id,
+            &session,
+            kind,
+            vec![9u8; TUNNEL_FRAME_MAX_BYTES + 1],
+        )
+        .await;
+        assert!(
+            agent.try_recv().is_err(),
+            "{kind}: a frame over the cap was queued for the agent"
+        );
+        dispatch_tunnel_action(
+            &hub,
+            id,
+            &session,
+            kind,
+            vec![9u8; TUNNEL_FRAME_MAX_BYTES],
+        )
+        .await;
+        let Ok(Ok(grpc::ServerToAgent {
+            payload: Some(sent),
+        })) = agent.try_recv()
+        else {
+            panic!("{kind}: the frame at the cap was not queued");
+        };
+        let len = match sent {
+            grpc::server_to_agent::Payload::TerminalData(t) => t.data.len(),
+            grpc::server_to_agent::Payload::VncData(v) => v.data.len(),
+            other => panic!("{kind}: {other:?}"),
+        };
+        assert_eq!(len, TUNNEL_FRAME_MAX_BYTES, "{kind}");
+        assert!(agent.try_recv().is_err(), "{kind}: a second message");
+    }
+    assert!(
+        hub.is_online(id).await,
+        "the refused frames left the agent registered"
+    );
+}
