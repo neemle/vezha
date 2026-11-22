@@ -13,6 +13,41 @@ content-type: application/json
   "createdAt": "<ts>",
   "id": "<group-manager>",
   "name": "renamed group",
-  "rules": [],
+  "rules": [
+    {
+      "channelsJson": "[\"email\"]",
+      "clusterId": "<cluster-a>",
+      "comparator": "Above",
+      "cooldownSeconds": 300,
+      "createdAt": "<ts>",
+      "critEnabled": true,
+      "critThreshold": 95,
+      "dimensionFilterJson": "{\"core\":\"all\"}",
+      "groupId": "<group-manager>",
+      "id": "<rule-owner>",
+      "metricKey": "cpu.total",
+      "targetUserId": null,
+      "userId": "<owner>",
+      "warnEnabled": true,
+      "warnThreshold": 80
+    },
+    {
+      "channelsJson": null,
+      "clusterId": "<cluster-a>",
+      "comparator": "Below",
+      "cooldownSeconds": 120,
+      "createdAt": "<ts>",
+      "critEnabled": false,
+      "critThreshold": 0,
+      "dimensionFilterJson": null,
+      "groupId": "<group-manager>",
+      "id": "<rule-manager>",
+      "metricKey": "mem.used_pct",
+      "targetUserId": "<manager>",
+      "userId": "<manager>",
+      "warnEnabled": true,
+      "warnThreshold": 20
+    }
+  ],
   "userId": "<manager>"
 }
