@@ -5332,6 +5332,233 @@ fn the_send_log_key_folds_case_display_names_quotes_plus_tags_and_gmail_dots_onl
     assert_eq!(key("not an address"), key(" NOT an Address "));
 }
 
+/// VEZHA-236: the keys of ASCII addresses are byte for byte the keys the code had BEFORE the IDN
+/// folding (the expected digests were captured from the base code, and are the SHA-256 of the
+/// folded text), so every hash already stored in `email_verification_sends` stays valid. A
+/// trailing dot, a plus tag, Gmail dots, a sub-domain and `xn--` labels (valid or not) are
+/// exactly as they were.
+#[test]
+fn the_send_log_keys_of_ascii_addresses_are_unchanged_by_the_idn_folding() {
+    let key = super::email_verify_address_key;
+    for (address, expected) in [
+        (
+            "person@vezha.test",
+            "99b7da6d3352423d902cb4f612e1d3d4b4dc3503c3133446caa1aa2599ee8c39",
+        ),
+        (
+            " Person+Tag@VEZHA.Test\t",
+            "99b7da6d3352423d902cb4f612e1d3d4b4dc3503c3133446caa1aa2599ee8c39",
+        ),
+        (
+            "victim@vezha.test",
+            "f2935e12d9363e6bcfb5b28de750e0bad9f7828d0a34125c8131e2888234c9d4",
+        ),
+        (
+            "pe.rson@vezha.test",
+            "5d8c83a3a5396351a6962c3b0925ac3b1d6e10457411e9092dfe68c165c836a4",
+        ),
+        (
+            "a@sub.vezha.test",
+            "57997aece392d124e2a3ab6cf3c7d677ec79124af6b48423c2d058d358198900",
+        ),
+        (
+            "a@x.test.",
+            "09e0eb7f359dea78846b996d87ec71d7b9e86ebb11280de1cd6dc7282d3ad188",
+        ),
+        (
+            "a@gmail.com",
+            "75f4499b59200d38f057e967e297590ab2ebaad09283ddcb3e66ffb1f1a9f395",
+        ),
+        (
+            "A.b@GoogleMail.com",
+            "86ca2ad27318696b41cfc650acfad97bb32194c43e119e465a16359ea74c7105",
+        ),
+        (
+            "a@xn--bcher-kva.example",
+            "ef83345aeee63349b2221a7e1975c381d7a61548502fcbd0cdb06eaca1a15801",
+        ),
+        (
+            "A@XN--BCHER-KVA.Example",
+            "ef83345aeee63349b2221a7e1975c381d7a61548502fcbd0cdb06eaca1a15801",
+        ),
+        (
+            "a@xn--bcher-kva.example.",
+            "6f5008cfbb7fc53d579c8abc73132350e9c7416432d4455795e6740731d808f4",
+        ),
+        // an `xn--` label that is not valid punycode is ASCII: kept as it stands (never folded
+        // into another domain, never a panic)
+        (
+            "a@xn--bcher.example",
+            "eeea5729454ce223cd8659023f6424a11a66e4a71bf8a7ee93eff956919beeb0",
+        ),
+    ] {
+        assert_eq!(key(address), expected, "{address:?}");
+    }
+}
+
+/// VEZHA-236: the Unicode and the punycode spelling of one domain are ONE address for the cap (the
+/// QA of VEZHA-201 found them as two keys: lettre validates an IDN domain but keeps the text as
+/// written). Case, composed and decomposed forms, full-width characters and a display name or a
+/// +tag around it fold the same way; another domain, another local part and the dotted spelling stay
+/// apart.
+#[test]
+fn the_send_log_key_folds_the_unicode_and_punycode_spellings_of_a_domain() {
+    let key = super::email_verify_address_key;
+    let punycode = key("a@xn--bcher-kva.example");
+    for same in [
+        "a@b\u{fc}cher.example",
+        "A@B\u{dc}CHER.Example",
+        "a@bu\u{308}cher.example",
+        "Name <a+tag@b\u{fc}cher.example>",
+        "\"a\"@b\u{fc}cher.example",
+        " a@b\u{fc}cher.example\n",
+        "a@B\u{fc}cher.EXAMPLE",
+        "a@xn--bcher-KVA.example",
+        // full-width letters and the ideographic full stop are the same domain to UTS 46
+        "a@b\u{fc}cher\u{3002}example",
+        "a@\u{ff42}\u{fc}cher.example",
+    ] {
+        assert_eq!(key(same), punycode, "{same:?} is the same domain");
+    }
+    // the very same key as the ASCII text of the folded mailbox (nothing else is hashed)
+    {
+        use sha2::Digest;
+        assert_eq!(
+            punycode,
+            hex::encode(sha2::Sha256::digest(b"a@xn--bcher-kva.example"))
+        );
+    }
+    // the German sharp s is kept (non-transitional processing), and folds with its punycode form
+    assert_eq!(
+        key("a@fa\u{df}.de"),
+        key("a@xn--fa-hia.de"),
+        "sharp s is its own letter"
+    );
+    assert_ne!(key("a@fa\u{df}.de"), key("a@fass.de"));
+    // a trailing dot: the mailbox parser refuses it (`InvalidInput`), so such a text is never
+    // mailed and is keyed as it stands (the lower-cased text, as before): another address than
+    // the dotless domain, in either spelling, and not folded (nothing to protect: no mail goes out)
+    {
+        use sha2::Digest;
+        assert!(
+            "a@b\u{fc}cher.example."
+                .parse::<lettre::message::Mailbox>()
+                .is_err()
+        );
+        assert_eq!(
+            key("a@B\u{dc}cher.example."),
+            hex::encode(sha2::Sha256::digest("a@b\u{fc}cher.example.".as_bytes()))
+        );
+        assert_ne!(key("a@b\u{fc}cher.example."), punycode);
+        assert_ne!(key("a@xn--bcher-kva.example."), punycode);
+    }
+    // everything else stays apart
+    for other in [
+        "b@b\u{fc}cher.example",
+        "a@b\u{fc}cher.example.test",
+        "a@sub.b\u{fc}cher.example",
+        "a@bucher.example",
+        "a@b\u{fc}cher.example2",
+        "a@b\u{f6}cher.example",
+    ] {
+        assert_ne!(key(other), punycode, "{other:?} is another address");
+    }
+    // Unicode in the local part is not folded (only the domain has an ASCII form)
+    assert_ne!(key("\u{fc}@bu.example"), key("u@bu.example"));
+    // the Gmail alias folding is unchanged and still applies
+    assert_eq!(key("p.erson@gmail.com"), key("person@googlemail.com"));
+}
+
+/// VEZHA-236: a domain IDNA refuses, a label that is too long, an empty label and a trailing dot
+/// never panic and are keyed exactly as before (the lower-cased text when the text is no mailbox,
+/// the lower-cased mailbox otherwise): the refusals of the channel route are not this key's.
+#[test]
+fn the_send_log_key_of_an_invalid_idn_domain_is_the_old_one_and_never_panics() {
+    use sha2::Digest;
+    let key = super::email_verify_address_key;
+    let long_label = "\u{fc}".repeat(70);
+    let ascii_long = "a".repeat(70);
+    let many = (0..130).map(|_| "\u{fc}").collect::<Vec<_>>().join(".");
+    for text in [
+        "a@\u{fc}.".to_string(),
+        "a@.\u{fc}".to_string(),
+        "a@\u{fc}..example".to_string(),
+        "a@xn--.example".to_string(),
+        "a@xn--\u{fc}.example".to_string(),
+        "a@\u{200d}.example".to_string(),
+        "a@-\u{fc}.example".to_string(),
+        "a@\u{fc}".to_string(),
+        "a@@\u{fc}.example".to_string(),
+        "a@\u{fffd}.example".to_string(),
+        "a@\u{202e}.example".to_string(),
+        format!("a@{long_label}.example"),
+        format!("a@{ascii_long}.example"),
+        format!("a@{many}"),
+        "@\u{fc}.example".to_string(),
+        "\u{fc}".to_string(),
+        "".to_string(),
+    ] {
+        let hash = key(&text);
+        assert_eq!(hash.len(), 64, "{text:?}");
+        // a text the mailbox parser refuses is keyed as the trimmed lower-cased text, as it was
+        if text.parse::<lettre::message::Mailbox>().is_err() {
+            assert_eq!(
+                hash,
+                hex::encode(sha2::Sha256::digest(text.trim().to_lowercase().as_bytes())),
+                "{text:?} is no mailbox: the key is its lower-cased text"
+            );
+        }
+    }
+    // a refused IDN is never folded into a valid domain's key
+    assert_ne!(key("a@xn--.example"), key("a@.example"));
+    assert_ne!(key(&format!("a@{long_label}.example")), key("a@example"));
+}
+
+/// VEZHA-236: through the route and the database, the Unicode, the punycode, the upper-case and
+/// the decomposed spellings of one domain share ONE row of the send log and ONE allowance of three
+/// mails an hour (a send counts when it is attempted, so the count does not depend on whether the
+/// SMTP stub takes a Unicode recipient).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn unicode_and_punycode_spellings_of_one_domain_share_one_address_cap() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let spellings = [
+        "idn@xn--bcher-kva.example",
+        "idn@b\u{fc}cher.example",
+        "IDN@B\u{dc}CHER.Example",
+        "Name <idn@bu\u{308}cher.example>",
+        "idn+x@XN--bcher-kva.example",
+    ];
+    for (n, address) in spellings.iter().enumerate() {
+        add_email_channel(&built, n as u32 + 1, "owner_user_id", address).await;
+    }
+    let mut answers = Vec::new();
+    for n in 1..=spellings.len() as u32 {
+        answers.push(send_to(&built, Who::Owner, &channel_uuid(n)).await);
+    }
+    let capped = answers.iter().filter(|a| is_address_capped(a)).count();
+    assert_eq!(
+        capped,
+        2,
+        "the first three spellings are attempted, the other two are refused by the one cap: {:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    assert!(
+        answers[3..].iter().all(is_address_capped),
+        "the fourth and fifth are the capped ones"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "1",
+        "one domain, one mailbox, one row"
+    );
+}
+
 /// TL review: the plus-tag bypass the QA measured (40 mails to one mailbox in 5 s under fresh
 /// `victim+N@` spellings) is closed: every spelling of one mailbox, written with a +tag, a display
 /// name, quotes or other case, shares ONE allowance; the mails that did go out went to the same

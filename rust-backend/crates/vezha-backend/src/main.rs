@@ -9624,10 +9624,11 @@ fn email_verify_address_key(address: &str) -> String {
 /// the dots of the local part and the `googlemail.com` alias. Over-folding is harmless (a
 /// verification mail is delayed, never lost; two real mailboxes `a+x@corp` and `a+y@corp` share an
 /// allowance); under-folding is the hole. What is NOT folded, because its meaning belongs to the
-/// provider: dots elsewhere, `-tag` or sub-domain addressing, Unicode and punycode spellings of a
-/// domain; the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those.
+/// provider: dots elsewhere, `-tag` or sub-domain addressing (Workspace dots, an owner decision,
+/// VEZHA-236); the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those. The
+/// Unicode spelling of a domain IS folded to its punycode spelling (`fold_domain`, VEZHA-236).
 fn canonical_mailbox(local: &str, domain: &str) -> String {
-    let mut domain = domain.to_lowercase();
+    let mut domain = fold_domain(domain);
     let mut local = local.to_lowercase();
     let unquoted = local
         .strip_prefix('"')
@@ -9645,6 +9646,28 @@ fn canonical_mailbox(local: &str, domain: &str) -> String {
         local.retain(|c| c != '.');
     }
     format!("{local}@{domain}")
+}
+
+/// The domain of a mailbox as the per-address cap sees it (VEZHA-236): lower case, and a Unicode
+/// domain in its ASCII (punycode) spelling, so `bücher.example` and `xn--bcher-kva.example` are one
+/// domain (lettre validates a domain with IDNA but keeps the text as written, so without this each
+/// spelling of one domain was an address of its own with its own allowance).
+///
+/// An all-ASCII domain is only lower-cased, exactly as before: no stored key of an ASCII address
+/// changes, and an `xn--` label that is not valid punycode stays as it stands (the same key as
+/// today). A trailing dot never gets here: the `Mailbox` parser refuses it, so that text is never
+/// mailed and is keyed as it stands, as before (the key test pins it). Only a
+/// domain with a non-ASCII character goes through IDNA (UTS 46: it folds case, composed and
+/// decomposed forms, full-width characters). The raw text is converted, not the lower-cased one,
+/// because the UTS 46 mapping is the one that knows the final sigma and the like. A domain IDNA
+/// refuses cannot be mailed (lettre refused it too, or `Mailbox` parsing failed and this is never
+/// reached) and keeps the lower-cased text, the key it had before.
+fn fold_domain(domain: &str) -> String {
+    let lower = domain.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    idna::domain_to_ascii(domain).unwrap_or(lower)
 }
 
 /// What `reserve_email_verify_send` decided.
