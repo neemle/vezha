@@ -2911,9 +2911,10 @@ that is ids and names only.
 **On the explicit allow-list (reach an agent, write no row):** the seven reads (`forensic_status`,
 `forensic_fetch`, `integrity_watch_list`, `integrity_watch_get`, `integrity_snapshot_list`,
 `integrity_diff_status`, `integrity_diff_fetch`: nothing changes on the host) and `upgrade_agent`
-(fire-and-forget, 202: the agent never answers, so there is no accepted signal; an Admin-only action
-that replaces the agent binary, so it is the one real gap the guard lists: an owner decision whether to
-record the attempt).
+(fire-and-forget, 202: the route sends with `fire_command` and returns without waiting, so at request
+time there is no accepted signal; the agent does answer later with a `CommandResult` after it has
+verified the download, `agent/src/grpc/stream.rs`, but nothing reads it; an Admin-only action
+that replaces the agent binary, so it is the one real gap the guard lists: see the TL owner notes below).
 
 **What writes nothing (tests per route, suite 5 database tier).** A denied caller (role, membership,
 blocked or deleted user, anonymous: the gate returns first), an unknown server or a server named under
@@ -3005,6 +3006,55 @@ then repaired: nothing was recorded while broken, a row again afterwards), next 
   (256 characters recorded whole; 257 / 600 characters, non-ASCII, a right-to-left override, NUL, a line
   feed, a space, a leading `-` and `/` are refused with 400 before anything is sent or written). The 256
   character cap of `audit_service_name` is therefore a second line of defence that no request can reach.
+
+**TL review (VEZHA-142 TL).** Verdict of the review: the `control_service` row is right (after the agent
+answered `success: true`, behind the `?`-propagated send, once per call, the server's own cluster from
+the role gate, the caller as actor, the stamped client address, `{service_name}` only, a failing insert
+is logged and counted and never fails the call, as in the sibling routes). Decisions on the questions
+the QA left open (an owner can overrule each; nothing was changed in production beyond `control_service`):
+- **`ContainerLogsRead` stays.** The ticket text ("logs stay unaudited") predates VEZHA-217. Container
+  logs commonly carry credentials and personal data, which is why VEZHA-141 made the read Admin-only; a
+  read of that data by an Admin is exactly what an audit trail is for, the row is metadata only (id and
+  tail, never the log, canary-tested), and removing it would undo an integrated, tested behaviour of
+  another ticket. The text of VEZHA-142 should be amended to say logs ARE audited.
+- **504 / unparsable replies on the docker routes: NOT done in this ticket, and recommended as a follow-up.**
+  The ticket names service control as its only production change, and recording `outcome: unknown` for
+  `control_container` / `prune_docker_images` changes VEZHA-217 behaviour that
+  `a_remote_action_that_times_out_writes_no_audit_row` pins (so it needs its own tests, its own DB-tier
+  run and an owner decision on the metadata shape). It is a real gap, not a theoretical one: a container
+  stop or restart can outlast the 30 s wait (Docker's own stop grace plus the start), so a 504 for a
+  container that was in fact restarted leaves no row. Do it for the two writes only (control, prune), by
+  the shape of `run_agent_json_command_audited` / `unknown_outcome_reason`; not for the log read (a read)
+  and not for service control while the agent has no arm for it (`_ => {}` in `agent/src/grpc/stream.rs`:
+  every call is a 504, an `unknown` row per click would describe a command that never ran).
+- **`upgrade_agent` stays on the allow-list for this ticket, but it is a real gap and a follow-up is
+  recommended.** The route replaces the agent binary of a host (Admin-only). Reasons it was not added
+  here: it is outside the ticket's stated production change, it needs a new audit action, a changed
+  snapshot (`upgrade_agent_as_owner` and the upgrade cases of the clusters suite) and a full database
+  tier run, and what is recorded would be the dispatch, not the upgrade (the 202 does not wait). What
+  makes the gap smaller than "arbitrary code": the caller cannot choose the binary or the URL (VEZHA-225:
+  the base URL is configuration), and the agent checks the sha256 and the Ed25519 signature before it
+  swaps itself. The shape of the follow-up: one row `AgentUpgrade` with `{target_version}` after the
+  dispatch (`fire_command` or the relay publish returned `Ok`), written with `audit_server_write` under
+  `server.cluster_id`, moved from `ALLOWED_WITHOUT_ROW` to `AUDITED`. A correction to the earlier text:
+  the agent DOES answer the command (a `CommandResult` after the verification); the route just does not
+  wait for it.
+- **A container start / stop answered by Docker with 304 writes a row, and a `success: true` carrying an
+  error text writes a row: kept** (as the QA noted: the real agent never mixes them, and the row says
+  "an accepted attempt").
+- **Service control is dead code against the real agent today** (no arm for commands 1 / 10 / 11, every
+  call is a 504 and writes nothing). The row is proven against the fake agent and over the NATS relay
+  only; it will first appear in production the day the agent gets the arm. Reading the plain guard
+  `every_audited_handler_writes_its_actions_and_only_after_the_agent_accepted`: the checks are textual
+  (the guard condition, the order, the `?`, one write, no `output` / `error`); they were exercised with
+  planted mutations (a row written whatever the agent said, an action name changed, an unaudited new
+  handler: each fails the plain tier or the database tier).
+- **The fake agent connect waits are load-robust now.** `service_control_leaves_one_metadata_only_audit_row_each`
+  timed out once at 10 s waiting for the fake agent's stream inside a 358 s suite run on a loaded host.
+  The waits of `FakeAgent::connect_on` (client ready, stream open, welcome) and of
+  `connect_with_telemetry` (first telemetry in the hub) used the fixed 10 s `STEP`; they are database
+  and network work that scales with the load, so they use `LOADED_STEP` (60 s, a hang detector) as the
+  other load-sensitive waits of the harness (`fake_agent.rs`). No product code is involved.
 
 ### Server sub-resource routes and the cluster of the path (VEZHA-145)
 

@@ -119,8 +119,9 @@ const ALLOWED_WITHOUT_ROW: &[(&str, &str)] = &[
     ("integrity_diff_fetch", "read: a chunk of the diff"),
     (
         "upgrade_agent",
-        "fire-and-forget (202): the agent never answers, so there is no accepted signal; \
-         the agent replaces itself and reconnects (owner note of VEZHA-142: audit it \
+        "fire-and-forget (202): the route sends with fire_command and does not wait for the \
+         agent's CommandResult, so there is no accepted signal at request time; the agent \
+         replaces itself and reconnects (owner note of VEZHA-142: audit the dispatch \
          separately if the owner wants the attempt recorded)",
     ),
 ];
