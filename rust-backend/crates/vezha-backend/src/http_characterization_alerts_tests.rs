@@ -5605,6 +5605,99 @@ async fn every_table_shape_the_insert_has_always_accepted_still_takes_a_channel(
     }
 }
 
+/// QA (VEZHA-117): the eight table shapes above have no `display_name` column, so they never took
+/// the new column. The statement is built from a column list and numbered placeholders, and the
+/// cap is the LAST placeholder: for every one of the sixteen shapes (the eight above, each with and
+/// without `display_name`) a named Email channel is stored, the name lands in the column when
+/// there is one (and a missing column is no error), the cap still turns the eleventh channel away
+/// and a turned-away channel leaves no name (nor any row) behind.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_display_name_is_stored_in_every_table_shape_that_has_the_column() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "table-shapes-name").await;
+    for (config_column, config_type) in [("config_json", "TEXT"), ("config", "JSONB")] {
+        for has_created_at in [true, false] {
+            for has_verified in [true, false] {
+                for has_display_name in [true, false] {
+                    let shape = format!(
+                        "{config_column} created_at={has_created_at} verified={has_verified} \
+                         display_name={has_display_name}"
+                    );
+                    let mut ddl = format!(
+                        "DROP TABLE IF EXISTS notification_channels CASCADE; \
+                         CREATE TABLE notification_channels (id UUID PRIMARY KEY, \
+                         user_id UUID NOT NULL, type TEXT NOT NULL, \
+                         {config_column} {config_type} NOT NULL"
+                    );
+                    if has_created_at {
+                        ddl.push_str(", created_at TIMESTAMPTZ NOT NULL DEFAULT now()");
+                    }
+                    if has_verified {
+                        ddl.push_str(", verified BOOLEAN NOT NULL DEFAULT FALSE");
+                    }
+                    if has_display_name {
+                        ddl.push_str(", display_name TEXT NULL");
+                    }
+                    ddl.push(')');
+                    client.batch_execute(&ddl).await.expect(&shape);
+                    let user = Uuid::new_v4();
+                    for n in 0..10 {
+                        let mut channel = email_channel_of(user, n);
+                        channel.display_name = Some(format!("name-{n}"));
+                        let outcome = super::insert_notification_channel(&client, &channel)
+                            .await
+                            .map_err(|err| format!("{err:?}"));
+                        assert!(
+                            matches!(outcome, Ok(super::ChannelInsert::Created)),
+                            "{shape}: email {n}"
+                        );
+                        if has_display_name {
+                            let stored: Option<String> = client
+                                .query_one(
+                                    "SELECT display_name FROM notification_channels WHERE id = $1",
+                                    &[&channel.id],
+                                )
+                                .await
+                                .expect(&shape)
+                                .get(0);
+                            assert_eq!(stored, channel.display_name, "{shape}: email {n}");
+                        }
+                    }
+                    let mut eleventh = email_channel_of(user, 10);
+                    eleventh.display_name = Some("name-turned-away".to_string());
+                    let outcome = super::insert_notification_channel(&client, &eleventh)
+                        .await
+                        .map_err(|err| format!("{err:?}"));
+                    assert!(
+                        matches!(outcome, Ok(super::ChannelInsert::CapReached)),
+                        "{shape}: the eleventh"
+                    );
+                    let rows: i64 = client
+                        .query_one("SELECT count(*) FROM notification_channels", &[])
+                        .await
+                        .expect(&shape)
+                        .get(0);
+                    assert_eq!(rows, 10, "{shape}: the turned-away channel left no row");
+                    if has_display_name {
+                        let named: i64 = client
+                            .query_one(
+                                "SELECT count(*) FROM notification_channels \
+                                 WHERE display_name = 'name-turned-away'",
+                                &[],
+                            )
+                            .await
+                            .expect(&shape)
+                            .get(0);
+                        assert_eq!(named, 0, "{shape}: the turned-away name was kept");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// QA: the per-user cap counts the user's own unverified Email channels and nobody else's: ten
 /// channels of one user at an address do not stop another user from adding a channel at the same
 /// address (that is the per-ADDRESS cap's business), and one user at the cap does not stop another
