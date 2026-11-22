@@ -11598,18 +11598,22 @@ async fn admin_block_customer(
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080021, "DB required"));
     };
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let row = client
-        .query_opt(
-            "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
-             WHERE id = $1 AND deleted_at IS NULL \
-             RETURNING id",
-            &[&customer_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to block customer", e))?;
+    // The connection is held for the one statement only and given back BEFORE the Keycloak
+    // calls (VEZHA-97): they can take up to 10 s each, and a share of the pool's connection kept
+    // across them keeps a replaced connection open for that long (see `PgConn`).
+    let row = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        client
+            .query_opt(
+                "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING id",
+                &[&customer_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to block customer", e))?
+    };
     if row.is_none() {
         return Err(ApiError::not_found(0x00080022, "customer not found"));
     }
@@ -11633,18 +11637,20 @@ async fn admin_unblock_customer(
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080023, "DB required"));
     };
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let row = client
-        .query_opt(
-            "UPDATE app_users SET blocked_at = NULL \
-             WHERE id = $1 AND deleted_at IS NULL \
-             RETURNING id",
-            &[&customer_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to unblock customer", e))?;
+    // Given back before the Keycloak calls (VEZHA-97), as in `admin_block_customer`.
+    let row = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        client
+            .query_opt(
+                "UPDATE app_users SET blocked_at = NULL \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING id",
+                &[&customer_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to unblock customer", e))?
+    };
     if row.is_none() {
         return Err(ApiError::not_found(0x00080024, "customer not found"));
     }
@@ -11674,18 +11680,21 @@ async fn admin_delete_customer(
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080026, "DB required"));
     };
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let row = client
-        .query_opt(
-            "UPDATE app_users SET deleted_at = NOW() \
-             WHERE id = $1 AND deleted_at IS NULL \
-             RETURNING id",
-            &[&customer_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to delete customer", e))?;
+    // Given back before the Keycloak calls (VEZHA-97), as in `admin_block_customer`; nothing
+    // after them touches the database (the eviction below is the in-memory store).
+    let row = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        client
+            .query_opt(
+                "UPDATE app_users SET deleted_at = NOW() \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING id",
+                &[&customer_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to delete customer", e))?
+    };
     if row.is_none() {
         return Err(ApiError::not_found(0x00080027, "customer not found"));
     }

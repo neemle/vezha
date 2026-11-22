@@ -96,7 +96,7 @@ use super::characterization::{
 use super::cluster_fixture;
 use super::connect_postgres;
 use super::http_harness::{TestApp, TestRequest, next_client_ip};
-use super::oidc_stub::{AdminMode, SeedUser, TokenSpec};
+use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::TestDb;
 
 const SUITE_NAME: &str = "platform_admin";
@@ -112,7 +112,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; since VEZHA-48 it is owned and recorded by the streaming suite (`snapshots/streaming/`: 401 / 403 over a real socket, the first snapshot, the `?token=` query parameter, the 3 s cadence)",
     ),
     (
-        "tracked, not exercised: pool connection held across two Keycloak calls (VEZHA-97)",
+        "tracked, not exercised: pool connection held across two Keycloak calls (VEZHA-97, fixed: the connection is given back before the first call; proved by the parked-call tests, not by a snapshot)",
         "found by reading the code; they need fault injection or concurrency, so no snapshot backs them (the fail-open blocked/deleted check on a DB error, VEZHA-96, is fixed and proved by `auth_db_outage_tests.rs`; the dashboard accepting the token as ?token=, VEZHA-99, is proved by a test of the streaming suite)",
     ),
     (
@@ -159,7 +159,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a bug --------------------------------------------------
     (
         "delete_customer_keycloak_*_fails_after_the_row_is_tombstoned / block_customer_keycloak_*_fails_after_the_row_is_blocked / unblock_customer_keycloak_*",
-        "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success (VEZHA-80; the pool connection held across both Keycloak calls is VEZHA-97, code reading only)",
+        "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success (VEZHA-80; the pool connection held across both Keycloak calls was VEZHA-97: given back before the first call, proved by the parked-call tests below)",
     ),
     (
         "update_user_license_of_a_deleted_user_still_works / update_user_role_promotes_a_blocked_user",
@@ -1532,6 +1532,23 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::TokenStatus(500))
             .own_db()
             .probes(CUSTOMER_PROBES),
+        // (VEZHA-97 QA) the Keycloak failure modes that block and delete had a case for and
+        // unblock had not; recorded on the tree BEFORE the connection change and unchanged since
+        case("unblock_customer_keycloak_refuses_the_admin_credentials", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(401))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_keycloak_does_not_know_the_user", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::UsersStatus(404))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_keycloak_is_unreachable", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::Unreachable)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
         case("unblock_customer_as_outsider_is_denied", "POST", CUSTOMER_UNBLOCK)
             .bearer_of(Outsider)
             .kc(AdminMode::Ok)
@@ -1588,6 +1605,11 @@ fn customer_cases() -> Vec<Case> {
         case("delete_customer_keycloak_token_endpoint_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)
             .bearer_of(Admin)
             .kc(AdminMode::TokenStatus(500))
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_keycloak_refuses_the_admin_credentials", "DELETE", CUSTOMER)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(401))
             .own_db()
             .probes(&[P_DELETED, P_USERS]),
         case("delete_customer_keycloak_user_call_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)
@@ -3466,6 +3488,200 @@ async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keyclo
             deleted.status,
             deleted.text()
         );
+    }
+}
+
+// ---- VEZHA-97: no pool connection is kept across the Keycloak calls ---------
+
+/// Plain tier: in each of the customer block / unblock / delete handlers the connection is taken
+/// ONCE, inside a block that has closed before the first Keycloak call, and is not taken again
+/// (nothing after Keycloak needs the database: delete's eviction is the in-memory store). Keeping
+/// the binding alive across the calls again (`let _pool_guard = pool.get().await?;` in the body of
+/// the handler) fails here without a database; the behaviour is the DB tests below.
+#[test]
+fn the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call() {
+    let main = include_str!("main.rs").replace("\r\n", "\n");
+    for (handler, next) in [
+        (
+            "async fn admin_block_customer(",
+            "async fn admin_unblock_customer(",
+        ),
+        (
+            "async fn admin_unblock_customer(",
+            "async fn admin_delete_customer(",
+        ),
+        ("async fn admin_delete_customer(", "struct ServerDiskUsage"),
+    ] {
+        let from = main
+            .find(handler)
+            .unwrap_or_else(|| panic!("{handler} moved or renamed: point this guard at it"));
+        let rest = &main[from..];
+        let body = &rest[..rest
+            .find(next)
+            .unwrap_or_else(|| panic!("{next} no longer follows {handler}"))];
+        assert!(
+            !body.contains("_pool_guard"),
+            "{handler}: a binding that lives to the end of the handler"
+        );
+        assert_eq!(
+            body.matches("pool.get()").count(),
+            1,
+            "{handler}: one connection, for the one UPDATE, and none after Keycloak"
+        );
+        let keycloak = body
+            .find("get_keycloak_admin_token(")
+            .unwrap_or_else(|| panic!("{handler}: the Keycloak admin token call"));
+        let taken = body.find("pool.get()").unwrap();
+        assert!(taken < keycloak, "{handler}: the row is written first");
+        let depth: i32 = body[taken..keycloak]
+            .chars()
+            .map(|c| match c {
+                '{' => 1,
+                '}' => -1,
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            depth < 0,
+            "{handler}: the scope that holds the connection is still open at the first Keycloak call"
+        );
+    }
+}
+
+/// Runs `method route` as the platform admin with the stub's Keycloak call of `point` PARKED
+/// (arrived, recorded, unanswered), and proves, while it is parked:
+///
+/// * the handler's UPDATE is done and the Keycloak calls are those of the handler so far (the
+///   order of effects: database, then Keycloak);
+/// * another request that needs the database (the customer list) is served promptly;
+/// * the handler keeps no share of the pool's connection: when the pool replaces its connection
+///   meanwhile, the old one is released at once (a handler that kept its `PgConn` would keep it
+///   open until Keycloak answered, up to 20 s);
+///
+/// and after the release: the answer, the row and the Keycloak traffic are those of an
+/// unparked call.
+async fn keycloak_call_parked_pins_no_connection(
+    method: &str,
+    route: &str,
+    point: AdminHoldPoint,
+    effect_sql: &str,
+    expected_calls: [&str; 2],
+) {
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let hold = built.app.stub.hold_admin_call(point);
+    let request = call(&built, Some(Who::Admin), method, route, None);
+    let parked = async {
+        hold.reached().await;
+        let label = format!("{method} {route}, {point:?} call parked");
+        let calls = keycloak_calls(&built);
+        let so_far = match point {
+            AdminHoldPoint::Token => 1,
+            AdminHoldPoint::User => 2,
+        };
+        assert_eq!(
+            calls,
+            expected_calls[..so_far].to_vec(),
+            "{label}: Keycloak calls so far"
+        );
+        assert_eq!(
+            scalar(&built, effect_sql).await,
+            "true",
+            "{label}: the row was written before Keycloak was asked"
+        );
+
+        let listed = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            call(&built, Some(Who::Admin), "GET", CUSTOMERS, None),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{label}: the customer list was not served within 3 s"));
+        assert_eq!(listed.status, StatusCode::OK, "{label}: {}", listed.text());
+
+        let pool = built
+            .app
+            .state
+            .business_db
+            .as_ref()
+            .expect("a database app");
+        let old = {
+            let current = pool.raw().read().await;
+            std::sync::Arc::downgrade(&*current)
+        };
+        pool.force_reconnect().await;
+        let mut released = false;
+        for _ in 0..60 {
+            if old.strong_count() == 0 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            released,
+            "{label}: the connection the pool replaced is still held (by the parked handler)"
+        );
+        hold.release();
+    };
+    let (answer, ()) = tokio::join!(request, parked);
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.text());
+    assert_eq!(answer.text(), "", "the body of an unparked call");
+    assert_eq!(
+        keycloak_calls(&built),
+        expected_calls.to_vec(),
+        "Keycloak calls of the whole request"
+    );
+    assert_eq!(
+        scalar(&built, effect_sql).await,
+        "true",
+        "the row after the request"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_block_parked_in_keycloak_holds_no_connection_and_the_database_stays_usable() {
+    assert_clean_environment();
+    for point in [AdminHoldPoint::Token, AdminHoldPoint::User] {
+        keycloak_call_parked_pins_no_connection(
+            "POST",
+            CUSTOMER_BLOCK,
+            point,
+            "SELECT (blocked_at IS NOT NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+            ["POST token", "PUT <user>"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_unblock_parked_in_keycloak_holds_no_connection_and_the_database_stays_usable() {
+    assert_clean_environment();
+    for point in [AdminHoldPoint::Token, AdminHoldPoint::User] {
+        keycloak_call_parked_pins_no_connection(
+            "POST",
+            CUSTOMER_UNBLOCK,
+            point,
+            "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{blocked_user_id}'",
+            ["POST token", "PUT <user>"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_delete_parked_in_keycloak_holds_no_connection_and_the_database_stays_usable() {
+    assert_clean_environment();
+    for point in [AdminHoldPoint::Token, AdminHoldPoint::User] {
+        keycloak_call_parked_pins_no_connection(
+            "DELETE",
+            CUSTOMER,
+            point,
+            "SELECT (deleted_at IS NOT NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+            ["POST token", "DELETE <user>"],
+        )
+        .await;
     }
 }
 
