@@ -912,6 +912,32 @@ How the runner behaves (details in the `characterization.rs` header):
   `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
   wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
   (no audit row, no other server, licence or assignment touched).
+- `POST .../license-assignments` (VEZHA-67, `assign_license_to_server`). The route used to
+  deactivate the server's current assignments and then insert the new one in two statements: a
+  platform admin, who is exempt from the licence-ownership rule of VEZHA-73, could post an unknown
+  licence id, the insert failed with a 500 and the server was left with no active assignment
+  (`ACTIVE 1 -> 0`). It is now ONE statement (`ASSIGN_LICENSE_SQL`, a `WITH` in the manner of
+  `ISSUE_LICENSE_SQL`, no `BEGIN` on the shared connection): the new assignment is inserted FROM
+  the licence's row, so an unknown id inserts nothing and answers 404 `0x00080039` "license not
+  found" (the answer owners and Admins already got) with nothing written, and the current
+  assignments are closed only when the insert produced its row; a failure of either step undoes
+  the other. Response and swagger are unchanged. The snapshot case
+  `assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one` (500, ACTIVE
+  `1 -> 0`) became `assign_unknown_license_as_platform_admin_is_not_found_and_keeps_the_current_one`
+  (404 `0x00080039`, ACTIVE `1 -> 1`). Tests: the plain test
+  `the_assignment_is_one_statement_and_the_handler_has_no_second_write`; the database tests
+  `a_platform_admin_with_an_unknown_licence_is_not_found_and_changes_nothing` and
+  `a_failing_insert_or_a_failing_close_leaves_the_current_assignment_active` (a trigger raising on
+  the insert, then one raising on the close, for an owner, an Admin and a platform admin: the 500,
+  every assignment row byte for byte as before; with the triggers gone the call works). NOT fixed
+  here, recorded for the owners (no code, no audit rows: VEZHA-82 / VEZHA-194): (1) THE RACE
+  ACROSS REPLICAS. Like the issue, the statement is atomic but two backend sessions are not
+  serialised: both can insert and both new assignments stay active. Closing it needs a partial
+  unique index on `server_license_assignments (server_id) WHERE deactivated_at IS NULL`, a
+  migration that first needs the servers that already hold two active assignments cleaned
+  (VEZHA-86); the loser would then get a 500 and nothing written. (2) THE DATE GAP. The old
+  assignments end at `CURRENT_DATE` and the new one starts at `CURRENT_DATE + 1`, so the server
+  has no licence for a day: the owner decision of VEZHA-76 (unchanged here).
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
