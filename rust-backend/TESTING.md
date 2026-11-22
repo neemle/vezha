@@ -5186,6 +5186,28 @@ request out (the backend waits 30 s), so a test must register a responder for a
 request it provokes. `flush` on a NATS client only empties the client's buffer;
 tests that read what the evaluator published publish a marker and wait for it.
 
+(VEZHA-136) The five stubs (SMTP, NATS, Redis, Telegram and the OIDC stub) share ONE
+listener implementation, `src/stub_net.rs`: `bind_loopback` (an ephemeral `127.0.0.1`
+port), `accept_loop` (the raw protocol stubs), `serve_http` (an axum router that closes a
+new connection at once while the stub's `dropping` flag is set; used by the Telegram and
+OIDC stubs) and `StubTask` (aborts the server task when the stub is dropped). The NATS
+stub's `dropping` flag was never set, so it and its read were removed; a test that needs
+a NATS server that refuses connections would add a `dropping` check to `accept_loop`
+(the pattern of `serve_http`). The suite-4 assertions the VEZHA-47 TL review found too loose are in
+`http_characterization_alerts_tests/vezha136.rs` (the Telegram link response `expiresAt`
+within [now + 14m50s, now + 15m]; the acknowledge audit row read back; the two-character
+drive path `C:`, which the route refuses with `0x000D0043` as it always did).
+
+(VEZHA-136 TL, owner note; no production change in that slice) `validate_watch_path`
+(`main.rs`) accepts a path that starts with `/`, or whose second byte is `:` and whose
+length is at least 3. So `C:` (a drive with no path) is refused with `0x000D0043`, which is
+the intended behaviour and is pinned, but `C:x` (a drive-relative path with a name, equally
+not absolute on Windows, and not a root for `integrity_input::is_filesystem_root`) is
+ACCEPTED, as is any `<byte>:<anything>`, for example `1:x`. The two are not consistent:
+both name a place relative to the current directory of drive C. The owner decides whether
+the route should also refuse a drive letter that is not followed by `/` or `\`; until then
+the VEZHA-136 test stays at the two-character forms and nothing pins `C:x` either way.
+
 ### Notification delivery bounds (VEZHA-134)
 
 The notification worker (`src/notify.rs`) delivers concurrently and every delivery is

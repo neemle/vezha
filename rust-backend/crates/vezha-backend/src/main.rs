@@ -177,6 +177,8 @@ mod snapshot;
 #[cfg(test)]
 mod socket_harness;
 #[cfg(test)]
+mod stub_net;
+#[cfg(test)]
 mod telegram_stub;
 mod telemetry_ingest;
 #[cfg(test)]
