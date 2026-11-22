@@ -1,6 +1,8 @@
 pub mod docker;
 pub mod docker_input;
 #[cfg(all(test, unix))]
+mod docker_logs_cap_tests;
+#[cfg(all(test, unix))]
 mod docker_tests;
 pub mod services;
 
