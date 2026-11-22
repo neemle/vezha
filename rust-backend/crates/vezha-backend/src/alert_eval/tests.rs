@@ -3631,3 +3631,5 @@ mod qa133;
 mod qa133_lifecycle;
 // VEZHA-115: sequence 0 restarts the window; a restart is indeterminate
 mod dev115;
+// VEZHA-114: the rule cache (bounded per-cluster map, invalidation by the writers)
+mod dev114;
