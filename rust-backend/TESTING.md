@@ -7445,7 +7445,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
   passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 755, DB tier 527 at the TRAIN 1 gate of 403d8c2; plain 1053, DB tier 751 at the train-2 gate of d2e46ee; plain 1167, DB tier 901 at the train-3 gate of 9d477b2; plain 1288, DB tier 977, agent 147 at the train-4 gate of e62bd37, the floors now committed;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
-- each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):
+- each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` 1200 s / `VEZHA_CI_DB_TIMEOUT` 2400 s; the database tier timed out at 1200 s on the hosted run of 1794e329 with every test but the 10 000-probe one of VEZHA-226 finished):
   a Postgres that accepts connections and never answers fails with "TIMED OUT", it does not hang;
 - after the tests: `git diff --exit-code -- '*.snap'` and no untracked `.snap` file. A run
   in update mode (or a test that rewrites a snapshot) therefore fails even though every

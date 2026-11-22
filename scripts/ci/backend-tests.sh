@@ -17,7 +17,7 @@
 # reach the floor in ci/baselines/test-floor.txt. Higher counts never fail.
 #
 # Every tier is bounded by `timeout` (VEZHA_CI_PLAIN_TIMEOUT, default 1200 s; VEZHA_CI_DB_TIMEOUT,
-# default 1200 s), so a Postgres that accepts connections and never answers cannot hang the
+# default 2400 s: the db tier passed 1100 tests and ran ~22 min on a hosted runner), so a Postgres that accepts connections and never answers cannot hang the
 # job until the CI job limit.
 #
 # Requirements for the db tier (TESTING.md section 2): VEZHA_TEST_DATABASE_URL is an
@@ -162,7 +162,7 @@ if [ "$mode" = plain ] || [ "$mode" = all ]; then
   run_tier plain "${VEZHA_CI_PLAIN_TIMEOUT:-1200}" cargo test --workspace --locked
 fi
 if [ "$mode" = db ] || [ "$mode" = all ]; then
-  run_tier db "${VEZHA_CI_DB_TIMEOUT:-1200}" cargo test -p vezha-backend --locked -- --ignored --test-threads 8
+  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend --locked -- --ignored --test-threads 8
 fi
 
 # --- snapshot drift ---------------------------------------------------------------------
