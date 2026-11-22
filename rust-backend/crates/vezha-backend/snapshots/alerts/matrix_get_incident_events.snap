@@ -7,7 +7,7 @@ GET /api/clusters/{cluster_id}/incidents/{incident_id}/events
   platform admin  200
   owner           200
   Admin           200
-  Manager         200
+  Manager         404 0x0004000B incident not found
   Viewer          404 0x0004000B incident not found
   outsider        403 0x0004000D incident access denied
   blocked         403 0x00010017 account has been blocked

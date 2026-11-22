@@ -233,10 +233,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- roles are applied unevenly -----------------------------------------
     (
-        "list_incidents_as_manager_who_targets_a_rule_sees_every_servers_incidents / list_incidents_as_viewer_shows_only_global_ones",
-        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule; the consistency test of VEZHA-123 removes it and only compares the list with the by-id reads). Since VEZHA-123 the three by-id incident reads apply this same predicate (`incident_visibility`), so a fix of the join changes the list and those reads together (VEZHA-122)",
-    ),
-    (
         "acknowledge_incident_by_a_manager_of_a_non_global_incident / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again / acknowledge_incident_that_has_ended_is_accepted / an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path (dedicated test)",
         "the Manager rule 'only incidents of your own servers' is not implemented (a Manager can acknowledge any non-global incident); acknowledging an already acknowledged incident answers 200 with the FIRST acknowledger and writes another audit row (audit rows 1 -> 2, acknowledged incidents 1 -> 1); an ended incident can be acknowledged; the acknowledgement adds no incident event (the lifecycle test shows the event list unchanged). Proven by the snapshots and the lifecycle test (VEZHA-124)",
     ),
@@ -1434,7 +1430,7 @@ fn incident_cases() -> Vec<Case> {
         case("list_incidents_as_viewer_shows_only_global_ones", "GET", INCIDENTS)
             .bearer_of(Viewer)
             .shared_db(),
-        case("list_incidents_as_manager_who_targets_a_rule_sees_every_servers_incidents", "GET", INCIDENTS)
+        case("list_incidents_as_manager_whose_rule_opened_none_shows_only_the_global_ones", "GET", INCIDENTS)
             .bearer_of(Manager)
             .shared_db(),
         case("list_incidents_as_a_platform_admin_is_an_admin_view", "GET", INCIDENTS)
@@ -7411,7 +7407,7 @@ async fn a_viewer_still_reads_the_global_incident_on_all_three_routes() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn manager_admin_owner_and_platform_admin_read_a_hidden_incident_and_outsiders_are_refused_first()
+async fn admin_owner_and_platform_admin_read_a_hidden_incident_manager_does_not_and_outsiders_are_refused_first()
  {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -7430,7 +7426,7 @@ async fn manager_admin_owner_and_platform_admin_read_a_hidden_incident_and_outsi
     for (route, path, _) in incident_reads(&hidden) {
         let owner = call(&built, Some(Who::Owner), "GET", &path, None).await;
         assert_eq!(owner.status, StatusCode::OK, "{route}: {}", owner.text());
-        for who in [Who::Admin, Who::ClusterAdmin, Who::Manager] {
+        for who in [Who::Admin, Who::ClusterAdmin] {
             let response = call(&built, Some(who), "GET", &path, None).await;
             assert_eq!(response.status, StatusCode::OK, "{who:?} {route}");
             assert_eq!(
@@ -7439,6 +7435,24 @@ async fn manager_admin_owner_and_platform_admin_read_a_hidden_incident_and_outsi
                 "{who:?} {route}: the same answer as the owner's"
             );
         }
+        // VEZHA-122: no rule that targets the Manager opened this incident (the fixture's only
+        // such rule is a member of a group, and the incident has no metadata), so it does not
+        // exist for them, however many rules in the cluster target them: it used to read 200
+        let manager = call(&built, Some(Who::Manager), "GET", &path, None).await;
+        let unknown = call(
+            &built,
+            Some(Who::Manager),
+            "GET",
+            &unknown_incident_path(route),
+            None,
+        )
+        .await;
+        assert_eq!(manager.status, StatusCode::NOT_FOUND, "Manager {route}");
+        assert_eq!(
+            wire_bytes(&manager),
+            wire_bytes(&unknown),
+            "Manager {route}: the answer of an unknown id"
+        );
     }
     // the order of the answers: a caller without access is refused (403) before visibility is
     // looked at, a missing token before anything
@@ -7577,8 +7591,59 @@ VALUES (gen_random_uuid(), '{other_owner_user_id}', '{other_cluster_id}', 'cpu.t
 const UNTARGET_THE_MANAGER_SQL: &str =
     "UPDATE alert_rules SET target_user_id = NULL WHERE target_user_id = '{manager_user_id}'";
 
+/// The ids a Manager may see in `cluster`, newest first, by the rule of TESTING.md (VEZHA-122)
+/// worked out in Rust from the raw rows, not by the SQL of the predicate: a global incident, or
+/// one whose metadata (parsed here, as JSON; anything else is dangling) names, as `rule_id` or
+/// `group_id`, a rule of the cluster that targets `user` (a rule's `group_id` for the second).
+async fn manager_reference_ids(
+    client: &tokio_postgres::Client,
+    cluster: Uuid,
+    user: Uuid,
+) -> Vec<String> {
+    let rules = client
+        .query(
+            "SELECT id, group_id FROM alert_rules WHERE cluster_id = $1 AND target_user_id = $2",
+            &[&cluster, &user],
+        )
+        .await
+        .expect("reference rules");
+    let rule_ids: Vec<String> = rules
+        .iter()
+        .map(|row| row.get::<_, Uuid>("id").to_string())
+        .collect();
+    let group_ids: Vec<String> = rules
+        .iter()
+        .filter_map(|row| row.get::<_, Option<Uuid>>("group_id"))
+        .map(|id| id.to_string())
+        .collect();
+    client
+        .query(
+            "SELECT id, is_global, metadata_json FROM incidents WHERE cluster_id = $1 \
+             ORDER BY created_at DESC",
+            &[&cluster],
+        )
+        .await
+        .expect("reference incidents")
+        .iter()
+        .filter(|row| {
+            let names = |key: &str, set: &[String]| {
+                row.get::<_, Option<String>>("metadata_json")
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|meta| meta.get(key).and_then(|v| v.as_str().map(str::to_string)))
+                    .is_some_and(|id| set.contains(&id))
+            };
+            row.get::<_, bool>("is_global")
+                || names("rule_id", &rule_ids)
+                || names("group_id", &group_ids)
+        })
+        .map(|row| row.get::<_, Uuid>("id").to_string())
+        .collect()
+}
+
 /// The count and the page the list ran BEFORE VEZHA-123, one query pair per role, copied verbatim
-/// from the base: the reference the shared predicate must reproduce for every page.
+/// from the base: the reference the shared predicate must reproduce for every page. The Manager's
+/// reference is the one of VEZHA-122 ([`manager_reference_ids`]): the base query joined on the
+/// cluster, which is the behaviour VEZHA-122 removed.
 async fn pre_vezha_123_list(
     client: &tokio_postgres::Client,
     role: &str,
@@ -7587,6 +7652,16 @@ async fn pre_vezha_123_list(
     size: i64,
     offset: i64,
 ) -> (i64, Vec<String>) {
+    if role == "Manager" {
+        let all = manager_reference_ids(client, cluster, user).await;
+        let page = all
+            .iter()
+            .skip(offset as usize)
+            .take(size as usize)
+            .cloned()
+            .collect();
+        return (all.len() as i64, page);
+    }
     let (total, rows) = match role {
         "Viewer" => (
             client
@@ -7602,31 +7677,6 @@ async fn pre_vezha_123_list(
                      WHERE cluster_id = $1 AND is_global = TRUE \
                      ORDER BY created_at DESC LIMIT $2 OFFSET $3",
                     &[&cluster, &size, &offset],
-                )
-                .await,
-        ),
-        "Manager" => (
-            client
-                .query_one(
-                    "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                     WHERE cluster_id = $1 AND (is_global = TRUE \
-                     OR server_id IN ( \
-                       SELECT DISTINCT s.id FROM servers s \
-                       JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                       WHERE ar.target_user_id = $2 AND s.cluster_id = $1))",
-                    &[&cluster, &user],
-                )
-                .await,
-            client
-                .query(
-                    "SELECT * FROM incidents \
-                     WHERE cluster_id = $1 AND (is_global = TRUE \
-                     OR server_id IN ( \
-                       SELECT DISTINCT s.id FROM servers s \
-                       JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                       WHERE ar.target_user_id = $2 AND s.cluster_id = $1)) \
-                     ORDER BY created_at DESC LIMIT $3 OFFSET $4",
-                    &[&cluster, &user, &size, &offset],
                 )
                 .await,
         ),
@@ -7795,8 +7845,9 @@ async fn the_incident_list_is_what_the_three_queries_it_replaced_returned_for_ev
         viewer >= 4 && viewer + 4 <= all,
         "viewer {viewer}, all {all}"
     );
-    // a targeted Manager sees every incident of a server of the cluster (VEZHA-122), but not the
-    // non-global ones with no server, a dangling server or a server of another cluster
+    // a Manager targeted by the fixture's member rule of the rule group sees the global incidents
+    // and the group's incident (the edge incident of the rule group), not every non-global one
+    // of the cluster (VEZHA-122)
     assert!(
         viewer < manager_targeted && manager_targeted < all,
         "viewer {viewer}, targeted Manager {manager_targeted}, all {all}"
@@ -7832,9 +7883,9 @@ async fn the_by_id_reads_follow_the_list_on_incidents_with_no_server_a_dangling_
             check_list_against_reads(&built, Who::Manager, &all, &format!("Manager {phase}")).await;
         if phase == 0 {
             assert!(
-                manager.0 > viewer.0 && manager.1 >= 3 && manager.1 < viewer.1,
-                "a targeted Manager sees the incidents of the cluster's servers (VEZHA-122), \
-                 not those with no server, a dangling one or one of another cluster: {manager:?} {viewer:?}"
+                manager.0 == viewer.0 + 1 && manager.1 >= 3 && manager.1 + 1 == viewer.1,
+                "a targeted Manager sees the incident of the rule group they are targeted through \
+                 on top of the global ones (VEZHA-122), nothing else: {manager:?} {viewer:?}"
             );
         } else {
             assert_eq!(
@@ -8902,4 +8953,492 @@ async fn a_user_refused_by_its_own_cap_cannot_churn_the_tables_through_the_route
         "the refused requests took their entries back: nothing to churn a table with"
     );
     assert_eq!(mails_counted_by_the_ceiling(&built).await, "30");
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-122: a Manager sees the incidents of the rules that target them, not those of the cluster.
+//
+// Before: the Manager's filter joined `alert_rules` to `servers` on the CLUSTER, so one rule that
+// targets the Manager anywhere in the cluster showed them every non-global incident of every
+// server (the snapshot was the owner's). Now the join is on the incident's own rule
+// (`metadata_json.rule_id`) or rule group (`metadata_json.group_id`), see TESTING.md.
+// ---------------------------------------------------------------------------
+
+/// The rules, groups and incidents of the VEZHA-122 cases, added to the fixture (cluster A has
+/// the fixture's web-01 and db-01). Rule RA targets the Manager, RB targets nobody, RC the cluster
+/// Admin; RGIN (member of group GIN) targets the Manager, RGOUT (member of GOUT) the Admin; RF is
+/// a rule of ANOTHER cluster that targets the Manager. Every `created_at` is distinct.
+const RULE_INCIDENTS_SQL: &str = r#"
+INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds, channels_json, created_at) VALUES
+  ('d1220000-0000-0000-0000-000000000001', '{owner_user_id}', '{cluster_id}', 'vz122 group in', 300, NULL, NOW()),
+  ('d1220000-0000-0000-0000-000000000002', '{owner_user_id}', '{cluster_id}', 'vz122 group out', 300, NULL, NOW());
+INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, warn_enabled,
+                         warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, channels_json,
+                         target_user_id, group_id, created_at) VALUES
+  ('a1220000-0000-0000-0000-00000000000a', '{owner_user_id}', '{cluster_id}', 'net.in', NULL, 'Above', true, 80, false, 0, 300, NULL, '{manager_user_id}', NULL, NOW()),
+  ('a1220000-0000-0000-0000-00000000000b', '{owner_user_id}', '{cluster_id}', 'net.out', NULL, 'Above', true, 80, false, 0, 300, NULL, NULL, NULL, NOW()),
+  ('a1220000-0000-0000-0000-00000000000c', '{owner_user_id}', '{cluster_id}', 'net.err', NULL, 'Above', true, 80, false, 0, 300, NULL, '{admin_user_id}', NULL, NOW()),
+  ('a1220000-0000-0000-0000-0000000000a1', '{owner_user_id}', '{cluster_id}', 'cpu.total', NULL, 'Above', true, 80, false, 0, 300, NULL, '{manager_user_id}', 'd1220000-0000-0000-0000-000000000001', NOW()),
+  ('a1220000-0000-0000-0000-0000000000a2', '{owner_user_id}', '{cluster_id}', 'cpu.total', NULL, 'Above', true, 80, false, 0, 300, NULL, '{admin_user_id}', 'd1220000-0000-0000-0000-000000000002', NOW()),
+  ('a1220000-0000-0000-0000-0000000000f0', '{other_owner_user_id}', '{other_cluster_id}', 'cpu.total', NULL, 'Above', true, 80, false, 0, 300, NULL, '{manager_user_id}', NULL, NOW());
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at, metadata_json) VALUES
+  (gen_random_uuid(), '{cluster_id}', 'vz122 A on web', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '300 minutes', NOW() - interval '300 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a","metric_key":"net.in"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 A on db', '{db_server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '301 minutes', NOW() - interval '301 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 A on no server', NULL, 'MetricAlert', 'Warning', false, NOW() - interval '302 minutes', NOW() - interval '302 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 A on gone server', gen_random_uuid(), 'MetricAlert', 'Warning', false, NOW() - interval '303 minutes', NOW() - interval '303 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 B on web', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '304 minutes', NOW() - interval '304 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000b"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 C on web', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '305 minutes', NOW() - interval '305 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000c"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 group in', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '306 minutes', NOW() - interval '306 minutes', '{"group_id":"d1220000-0000-0000-0000-000000000001"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 group out', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '307 minutes', NOW() - interval '307 minutes', '{"group_id":"d1220000-0000-0000-0000-000000000002"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 member rule of group in', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '308 minutes', NOW() - interval '308 minutes', '{"rule_id":"a1220000-0000-0000-0000-0000000000a1"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 rule gone', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '309 minutes', NOW() - interval '309 minutes', '{"rule_id":"a1220000-0000-0000-0000-0000000000ee"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 group gone', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '310 minutes', NOW() - interval '310 minutes', '{"group_id":"d1220000-0000-0000-0000-0000000000ee"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 no metadata', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '311 minutes', NOW() - interval '311 minutes', NULL),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 not json', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '312 minutes', NOW() - interval '312 minutes', 'rule_id: a1220000 {not json'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 json scalar', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '313 minutes', NOW() - interval '313 minutes', '5'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 json array', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '314 minutes', NOW() - interval '314 minutes', '["a1220000-0000-0000-0000-00000000000a"]'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 empty object', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '315 minutes', NOW() - interval '315 minutes', '{}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 rule of another cluster', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '316 minutes', NOW() - interval '316 minutes', '{"rule_id":"a1220000-0000-0000-0000-0000000000f0"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 rule id not a uuid', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '317 minutes', NOW() - interval '317 minutes', '{"rule_id":"nope"}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 rule id a number', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '318 minutes', NOW() - interval '318 minutes', '{"rule_id":7}'),
+  (gen_random_uuid(), '{cluster_id}', 'vz122 global of B', '{server_id}', 'MetricAlert', 'Warning', true, NOW() - interval '319 minutes', NOW() - interval '319 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000b"}');
+"#;
+
+const RULE_RA: &str = "a1220000-0000-0000-0000-00000000000a";
+const RULE_RB: &str = "a1220000-0000-0000-0000-00000000000b";
+const GROUP_GIN: &str = "d1220000-0000-0000-0000-000000000001";
+
+/// The global incidents of cluster A: the fixture's and the one of the scenario.
+const GLOBAL_TITLES: [&str; 2] = ["Cluster-wide maintenance", "vz122 global of B"];
+/// What rule RA opened (it covers every server of the cluster, also an incident whose server is
+/// gone or that has none).
+const OPENED_BY_RA: [&str; 4] = [
+    "vz122 A on db",
+    "vz122 A on gone server",
+    "vz122 A on no server",
+    "vz122 A on web",
+];
+/// What the group GIN (a member rule of which targets the Manager) and that member rule opened.
+const OPENED_VIA_GROUP_IN: [&str; 2] = ["vz122 group in", "vz122 member rule of group in"];
+
+fn titles(parts: &[&[&str]]) -> Vec<String> {
+    let mut all: Vec<String> = parts
+        .iter()
+        .flat_map(|part| part.iter().map(|title| title.to_string()))
+        .collect();
+    all.sort();
+    all
+}
+
+/// The titles `who` is shown by the list (one page of 100 holds the whole scenario), sorted. The
+/// response has no title, so the listed ids are looked up.
+async fn listed_titles(built: &Built, who: Who) -> Vec<String> {
+    let ids = listed_incident_ids(built, who).await;
+    let quoted: Vec<String> = ids.iter().map(|id| format!("'{id}'")).collect();
+    let found = scalar(
+        built,
+        &format!(
+            "SELECT COALESCE(string_agg(title, '|'), '') FROM incidents WHERE id IN ({})",
+            quoted.join(",")
+        ),
+    )
+    .await;
+    let mut found: Vec<String> = found
+        .split('|')
+        .filter(|title| !title.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(found.len(), ids.len(), "{who:?}: one title per listed id");
+    found.sort();
+    found
+}
+
+async fn world_with_the_rule_incidents(edge_incidents: bool) -> Built {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    if edge_incidents {
+        run_sql(&built, EDGE_INCIDENTS_SQL).await;
+    }
+    run_sql(&built, RULE_INCIDENTS_SQL).await;
+    built
+}
+
+/// The Manager's list, and the three by-id reads for every incident of the cluster, against the
+/// expected titles; the Viewer (global only) and the roles that see everything must not move.
+async fn assert_manager_view(built: &Built, expected: &[String], label: &str) {
+    assert_eq!(
+        listed_titles(built, Who::Manager).await,
+        expected,
+        "{label}: the Manager's list"
+    );
+    let all = cluster_incident_ids(built).await;
+    let (listed, hidden) = check_list_against_reads(built, Who::Manager, &all, label).await;
+    assert_eq!(
+        listed,
+        expected.len(),
+        "{label}: the by-id reads follow the list"
+    );
+    assert_eq!(listed + hidden, all.len(), "{label}");
+    assert_eq!(
+        listed_titles(built, Who::Viewer).await,
+        titles(&[&GLOBAL_TITLES]),
+        "{label}: the Viewer sees the global incidents only, whoever is targeted"
+    );
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        assert_eq!(
+            listed_titles(built, who).await.len(),
+            all.len(),
+            "{label}: {who:?} sees everything"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_manager_targeted_by_rule_a_sees_its_incidents_and_not_rule_b_incidents_of_the_same_cluster()
+ {
+    // Rule RA targets the Manager, RB targets nobody, RC the cluster Admin, and all three opened
+    // incidents on web-01. The Manager sees RA's (on every server, also one with no server or a
+    // gone one: the rule covers the cluster's servers), the incidents of the group a member rule
+    // of which targets them, and the global ones; neither RB's, RC's, the hidden group's, the
+    // dangling or malformed ones, nor the incidents the fixture's other rules opened. The
+    // cluster-level join showed them all of these.
+    let built = world_with_the_rule_incidents(false).await;
+    assert_manager_view(
+        &built,
+        &titles(&[&GLOBAL_TITLES, &OPENED_BY_RA, &OPENED_VIA_GROUP_IN]),
+        "Manager targeted by RA and RGIN",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_manager_targeted_by_nothing_sees_only_the_global_incidents_and_so_does_one_targeted_in_another_cluster()
+ {
+    let built = world_with_the_rule_incidents(false).await;
+    // no rule of cluster A targets the Manager; RF of another cluster still does, and one incident
+    // of cluster A even names RF as its rule: a rule of another cluster widens nothing here
+    run_sql(
+        &built,
+        "UPDATE alert_rules SET target_user_id = NULL \
+         WHERE target_user_id = '{manager_user_id}' AND cluster_id = '{cluster_id}'",
+    )
+    .await;
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM alert_rules WHERE target_user_id = '{manager_user_id}'"
+        )
+        .await,
+        "1",
+        "the one rule of the other cluster still targets the Manager"
+    );
+    assert_manager_view(
+        &built,
+        &titles(&[&GLOBAL_TITLES]),
+        "Manager targeted by nothing here",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_managers_view_follows_the_rules_as_they_are_retargeted_deleted_and_detached_from_their_group()
+ {
+    let built = world_with_the_rule_incidents(false).await;
+    let base = |extra: &[&[&str]]| {
+        let mut parts: Vec<&[&str]> = vec![&GLOBAL_TITLES];
+        parts.extend_from_slice(extra);
+        titles(&parts)
+    };
+
+    // RB now targets the Manager as well: its incident on web-01 appears, nothing else moves
+    run_sql(
+        &built,
+        &format!(
+            "UPDATE alert_rules SET target_user_id = '{{manager_user_id}}' WHERE id = '{RULE_RB}'"
+        ),
+    )
+    .await;
+    assert_manager_view(
+        &built,
+        &base(&[&OPENED_BY_RA, &OPENED_VIA_GROUP_IN, &["vz122 B on web"]]),
+        "RB targets the Manager too",
+    )
+    .await;
+
+    // RA is re-targeted at the cluster Admin: its four incidents are hidden at once
+    run_sql(
+        &built,
+        &format!(
+            "UPDATE alert_rules SET target_user_id = '{{admin_user_id}}' WHERE id = '{RULE_RA}'"
+        ),
+    )
+    .await;
+    assert_manager_view(
+        &built,
+        &base(&[&OPENED_VIA_GROUP_IN, &["vz122 B on web"]]),
+        "RA re-targeted",
+    )
+    .await;
+
+    // the group GIN is deleted the way the route does (its rules are detached, then the row goes):
+    // the group incident has nothing left to be reached through, the member rule's own incident
+    // still is
+    run_sql(
+        &built,
+        &format!(
+            "UPDATE alert_rules SET group_id = NULL WHERE group_id = '{GROUP_GIN}'; \
+             DELETE FROM alert_rule_groups WHERE id = '{GROUP_GIN}'"
+        ),
+    )
+    .await;
+    assert_manager_view(
+        &built,
+        &base(&[&["vz122 member rule of group in", "vz122 B on web"]]),
+        "group deleted",
+    )
+    .await;
+
+    // RB and the member rule are deleted: their incidents are dangling and hidden
+    run_sql(
+        &built,
+        &format!(
+            "DELETE FROM alert_rules WHERE id IN ('{RULE_RB}', 'a1220000-0000-0000-0000-0000000000a1')"
+        ),
+    )
+    .await;
+    assert_manager_view(&built, &base(&[]), "the Manager's rules are gone").await;
+
+    // a rule the Manager only CREATED (it targets someone else) shows nothing; a rule that targets
+    // the Manager and was created by someone else shows its incidents (RA again)
+    run_sql(
+        &built,
+        &format!(
+            "UPDATE alert_rules SET user_id = '{{manager_user_id}}', target_user_id = '{{admin_user_id}}' WHERE id = '{RULE_RA}'"
+        ),
+    )
+    .await;
+    assert_manager_view(&built, &base(&[]), "a rule the Manager only created").await;
+    run_sql(
+        &built,
+        &format!(
+            "UPDATE alert_rules SET user_id = '{{owner_user_id}}', target_user_id = '{{manager_user_id}}' WHERE id = '{RULE_RA}'"
+        ),
+    )
+    .await;
+    assert_manager_view(
+        &built,
+        &base(&[&OPENED_BY_RA]),
+        "RA targets the Manager again",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_manager_list_equals_the_reference_for_every_page_over_the_rule_incidents_and_the_edge_incidents()
+ {
+    // The reference works the rule out in Rust from the raw rows (`manager_reference_ids`), not
+    // with the SQL of the predicate; every page of every size must agree, in each phase.
+    let built = world_with_the_rule_incidents(true).await;
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "incident-visibility-reference-122",
+    )
+    .await
+    .expect("connect the reference probe");
+    let mut totals = Vec::new();
+    for (phase, sql) in [
+        ("as seeded", ""),
+        (
+            "RA re-targeted",
+            "UPDATE alert_rules SET target_user_id = '{admin_user_id}' WHERE id = 'a1220000-0000-0000-0000-00000000000a'",
+        ),
+        (
+            "RA deleted",
+            "DELETE FROM alert_rules WHERE id = 'a1220000-0000-0000-0000-00000000000a'",
+        ),
+        (
+            "groups detached",
+            "UPDATE alert_rules SET group_id = NULL WHERE group_id IS NOT NULL",
+        ),
+        ("untargeted", UNTARGET_THE_MANAGER_SQL),
+    ] {
+        if !sql.is_empty() {
+            run_sql(&built, sql).await;
+        }
+        let label = format!("Manager ({phase})");
+        let whole =
+            list_equals_the_old_queries(&built, &client, Who::Manager, "Manager", &label).await;
+        let all = cluster_incident_ids(&built).await;
+        check_list_against_reads(&built, Who::Manager, &all, &label).await;
+        totals.push(whole);
+    }
+    // the phases really differ (a reference that never moves proves nothing): losing RA hides its
+    // four incidents, detaching the groups hides the two group incidents, untargeting leaves the
+    // global ones
+    assert!(
+        totals[0] > totals[1]
+            && totals[1] == totals[2]
+            && totals[2] > totals[3]
+            && totals[3] > totals[4],
+        "{totals:?}"
+    );
+    assert_eq!(
+        totals[0] - totals[1],
+        4,
+        "RA opened four incidents: {totals:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-122 QA: every shape the stored metadata can have, and the two ids that must not be mixed
+// up (a rule id in the group slot, a group id in the rule slot).
+// ---------------------------------------------------------------------------
+
+/// Incidents added to the VEZHA-122 scenario: `metadata_json` is TEXT, so it can hold anything.
+/// The first four name the Manager's rule RA or group GIN as the evaluator (or a reader of its
+/// output) would see them; every other row names nothing the predicate may follow. A foreign rule
+/// (another cluster) that targets the Manager is a member of group GOUT, a group of THIS cluster:
+/// the route does not check that a rule's group belongs to the rule's cluster.
+const METADATA_SHAPES_SQL: &str = r#"
+INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, warn_enabled,
+                         warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, channels_json,
+                         target_user_id, group_id, created_at) VALUES
+  ('a1220000-0000-0000-0000-0000000000f1', '{other_owner_user_id}', '{other_cluster_id}', 'cpu.total', NULL, 'Above', true, 80, false, 0, 300, NULL, '{manager_user_id}', 'd1220000-0000-0000-0000-000000000002', NOW());
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at, metadata_json) VALUES
+  (gen_random_uuid(), '{cluster_id}', 'shape+ padded json', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '400 minutes', NOW() - interval '400 minutes', '  {"rule_id":"a1220000-0000-0000-0000-00000000000a"}  '),
+  (gen_random_uuid(), '{cluster_id}', 'shape+ rule and a junk group', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '401 minutes', NOW() - interval '401 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a","group_id":"junk"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape+ junk rule and the group', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '402 minutes', NOW() - interval '402 minutes', '{"rule_id":"nope","group_id":"d1220000-0000-0000-0000-000000000001"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape+ what the evaluator writes', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '403 minutes', NOW() - interval '403 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a","metric_key":"net.in","avg_value":91.5,"threshold":80.0,"dim_hash":"h"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- json string', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '410 minutes', NOW() - interval '410 minutes', '"a1220000-0000-0000-0000-00000000000a"'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- json null', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '411 minutes', NOW() - interval '411 minutes', 'null'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id null', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '412 minutes', NOW() - interval '412 minutes', '{"rule_id":null,"group_id":null}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id an object', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '413 minutes', NOW() - interval '413 minutes', '{"rule_id":{"id":"a1220000-0000-0000-0000-00000000000a"}}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id an array', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '414 minutes', NOW() - interval '414 minutes', '{"rule_id":["a1220000-0000-0000-0000-00000000000a"]}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- empty text', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '415 minutes', NOW() - interval '415 minutes', ''),
+  (gen_random_uuid(), '{cluster_id}', 'shape- blanks', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '416 minutes', NOW() - interval '416 minutes', '   '),
+  (gen_random_uuid(), '{cluster_id}', 'shape- nul escape', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '417 minutes', NOW() - interval '417 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a\u0000"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- truncated', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '418 minutes', NOW() - interval '418 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a"'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- trailing garbage', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '419 minutes', NOW() - interval '419 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a"} x'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- uppercase id', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '420 minutes', NOW() - interval '420 minutes', '{"rule_id":"A1220000-0000-0000-0000-00000000000A"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id in the group slot', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '421 minutes', NOW() - interval '421 minutes', '{"group_id":"a1220000-0000-0000-0000-00000000000a"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- group id in the rule slot', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '422 minutes', NOW() - interval '422 minutes', '{"rule_id":"d1220000-0000-0000-0000-000000000001"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id of a member in the group slot', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '423 minutes', NOW() - interval '423 minutes', '{"group_id":"a1220000-0000-0000-0000-0000000000a1"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- nested under another key', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '424 minutes', NOW() - interval '424 minutes', '{"meta":{"rule_id":"a1220000-0000-0000-0000-00000000000a"}}');
+"#;
+
+const VISIBLE_SHAPES: [&str; 4] = [
+    "shape+ padded json",
+    "shape+ rule and a junk group",
+    "shape+ junk rule and the group",
+    "shape+ what the evaluator writes",
+];
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_manager_list_survives_every_shape_of_metadata_and_a_foreign_rule_of_a_group_widens_nothing()
+ {
+    // A row whose metadata is not what the evaluator writes must hide itself from the Manager,
+    // never fail their list (a cast of text that is not JSON, of a scalar, or of a text with a
+    // NUL escape would). Both ids are compared as text in the right slot only: a rule id in the
+    // group slot, a group id in the rule slot, an uppercase spelling and a nested key follow
+    // nothing. The foreign rule `f1` (another cluster) targets the Manager and sits in group GOUT
+    // of THIS cluster: the group incident of GOUT stays hidden (the join is on the incident's
+    // cluster too).
+    let built = world_with_the_rule_incidents(false).await;
+    run_sql(&built, METADATA_SHAPES_SQL).await;
+    let expected = titles(&[
+        &GLOBAL_TITLES,
+        &OPENED_BY_RA,
+        &OPENED_VIA_GROUP_IN,
+        &VISIBLE_SHAPES,
+    ]);
+    assert_manager_view(&built, &expected, "every shape of metadata").await;
+
+    // the roles that see everything do not go through the cast, and still read every row
+    let all = cluster_incident_ids(&built).await;
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        assert_eq!(
+            listed_incident_ids(&built, who).await.len(),
+            all.len(),
+            "{who:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_manager_condition_probes_a_hash_of_the_targeting_rules_and_never_rescans_them_per_incident()
+ {
+    // VEZHA-122 QA: the first version of the predicate was a correlated EXISTS over alert_rules
+    // that re-scanned the rules and re-parsed the metadata for every (incident, rule) pair: 3 s
+    // for the list of 6,000 incidents against 400 rules (measured), twice per request (count and
+    // page). The plan is the contract: the rules are read once (a `hashed SubPlan`, one loop),
+    // whatever the number of incidents.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(
+        &built,
+        r#"
+INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, warn_enabled,
+                         warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, channels_json,
+                         target_user_id, group_id, created_at)
+SELECT ('a1240000-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid, '{owner_user_id}', '{cluster_id}', 'm' || g,
+       NULL, 'Above', true, 80, false, 0, 300, NULL,
+       CASE WHEN g % 10 = 0 THEN '{manager_user_id}'::uuid END, NULL, NOW()
+FROM generate_series(1, 300) g;
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at, metadata_json)
+SELECT gen_random_uuid(), '{cluster_id}', 'plan ' || g, '{server_id}', 'MetricAlert', 'Warning', false,
+       NOW() - g * interval '1 minute', NOW() - g * interval '1 minute',
+       '{"rule_id":"a1240000-0000-0000-0000-' || lpad((g % 300 + 1)::text, 12, '0') || '"}'
+FROM generate_series(1, 3000) g;
+ANALYZE incidents;
+ANALYZE alert_rules;
+"#,
+    )
+    .await;
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "incident-visibility-plan-122",
+    )
+    .await
+    .expect("connect the probe");
+    let fixture = built.fixture.as_ref().unwrap();
+    let (cluster, user) = (fixture.id("cluster_id"), fixture.id("manager_user_id"));
+    let filter = crate::incident_visibility::IncidentVisibility::ManagerScope(user).condition(2);
+    // the two statements of the list route, with the route's own condition
+    for sql in [
+        format!("SELECT COUNT(*)::BIGINT FROM incidents WHERE cluster_id = $1 AND {filter}"),
+        format!(
+            "SELECT * FROM incidents WHERE cluster_id = $1 AND {filter} \
+             ORDER BY created_at DESC LIMIT 20 OFFSET 0"
+        ),
+    ] {
+        let plan: Vec<String> = client
+            .query(
+                format!("EXPLAIN (ANALYZE) {sql}").as_str(),
+                &[&cluster, &user],
+            )
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(plan.contains("hashed SubPlan"), "{plan}");
+        let rule_scans: Vec<&str> = plan
+            .lines()
+            .filter(|line| line.contains("on alert_rules") && line.contains("actual"))
+            .collect();
+        assert!(!rule_scans.is_empty(), "{plan}");
+        for line in rule_scans {
+            assert!(
+                line.contains("loops=1)"),
+                "alert_rules is read once, not per incident: {line}\n{plan}"
+            );
+        }
+    }
 }
