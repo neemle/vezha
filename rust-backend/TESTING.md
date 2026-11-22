@@ -3732,6 +3732,60 @@ accident). Now:
   `tunnel_an_oversized_agent_message_tears_the_agent_connection_down` were flipped (they pinned the dead
   tunnel).
 
+#### A dead tunnel closes, an exited session closes (VEZHA-147)
+
+Two defects of the browser socket of a tunnel (terminal, VNC, docker exec), both found by VEZHA-48:
+
+- **(A) The agent side is gone.** Verified on the tip before the change (`grpc_modes/tunnel_end_tests.rs`,
+  plain, real relays over loopback): a LOCAL tunnel already ended with the agent's stream (VEZHA-199) but the
+  socket was dropped with no close frame (the browser reports a plain 1006); the NATS-relayed tunnel already
+  closed with a normal frame (VEZHA-240). Now the local relays (`run_terminal_local_with_audit`,
+  `relay_local_loop`, so VNC and docker exec too) tell the browser with the same close frame as the relayed
+  ones (`tell_browser_agent_gone`: code 1000, the fixed reason `the agent's connection ended`, bounded to 1 s
+  like the stall notice, and only when the hub closed the channel; a user close, a send failure and a stall
+  are unchanged). The hub's registry entry and the live session count are released by the existing guards
+  (`TunnelGuard`, `RemoteSessionGuard`), once; there is no new counter.
+- **(B) The agent reports the session over.** The proto frame is `TerminalData.action = EXITED (4)` for a
+  terminal and a docker exec, `VncData.action = STOPPED (4)` for VNC (a VNC `ERROR` is only a notice: the agent
+  keeps the session, so it stays traffic; `STARTED` stays an empty traffic frame). The frame carries NO exit
+  code, only `data`: empty for a shell that ended, the text `Failed to start terminal: ...` when the shell could
+  not start. Until VEZHA-147 the hub dropped the action, relayed the data (an EMPTY message for the usual
+  frame) and left the socket open. Now `handle_agent_message` relays the data only when there is some, then ends
+  the session (`AgentHub::end_session_of_agent`, the one hook in `grpc_modes.rs`; it is there because the action
+  is read nowhere else and the registry entry lives there): a local entry is removed with its
+  `stream_ended` flag set first (the relay then reads the queued bytes, a closed channel, sends the close frame
+  above and sends NO stop to an agent that ended the session itself); a NATS-relayed session of that agent leaves
+  the record and its browser node is told with the VEZHA-240 `closed` message, published AFTER the payload.
+  Only the agent the session was opened for can end it. The audit rows of a terminal are written around the
+  relay exactly as before (the relay returns, `TerminalClose` follows); the hub's generation and sweep logic and
+  the size limits are untouched.
+- **Proof:** `grpc_modes/tunnel_end_tests.rs` (11 plain tests: A local, A by replacement, A relayed, B with and
+  without a payload local and relayed, a foreign agent's or an unknown session's frame closes nothing, traffic
+  frames unchanged, user close unchanged: one stop, no frame from the server), and the database-tier
+  `tunnel_terminal_an_exited_notification_relays_its_payload_and_closes_the_socket` and
+  `tunnel_terminal_closes_when_the_agent_goes_away` (both flipped: they pinned the empty frame, the open
+  socket and the missing close frame). Planted failure: the exited frame ignored again fails the B tests.
+- **Not done:** a relayed session whose agent node dies without publishing anything still ends only through
+  the silence watchdog of the browser node (about 209 s); the exit code of the shell is not in the frame.
+- **QA of VEZHA-147 (owner notes and extra proof).** Extra plain tests in `grpc_modes/tunnel_end_tests.rs`: the
+  exited frame racing the user's close (15 rounds per kind: nothing left, at most one stop, never two), a storm of
+  exited frames (every one twice, at once, 24 sessions of three kinds: the counts go 8/8/8 to 0/8/0 to 0/0/0,
+  never negative, the other kind untouched and still relaying, no stop), and a repeated exited frame of a relayed
+  session (one `closed` message, the late frame is not published, both nodes hold nothing). Database tier:
+  `tunnel_terminal_audit_rows_are_the_same_whichever_side_ends_the_session` (four sessions ended by the user, by
+  an exited frame with and without a payload and by the end of the stream: one open, one command and one close
+  row each, the rows identical but for their time). Decisions for the owner, none of them a defect of this
+  change: (1) the BROWSER does not look at the close code: any close of a tunnel socket (1000 as well as the old
+  1006) reconnects with a new session after the `[disconnected, reconnecting ...]` note, and a successful open
+  resets the back-off, so a shell that ends at once (an `exit` typed, or `Failed to start terminal: ...`) now
+  reopens a new shell about every 0.25 to 0.5 s (plus the access probe) for as long as the tab is open (it used to stay open and dead); every
+  reopen writes a `TerminalOpen` and a `TerminalClose` row. Whether a close with 1000 should stop the
+  reconnect (and the terminal show `[the session ended]`) is a frontend decision. (2) On the NATS path the
+  browser node still publishes a `stop-*` after the `closed` message and the agent's node forwards it, so an agent
+  that ended the session itself gets one redundant stop (a no-op in the agent); the local path sends none.
+  (3) The frame's kind is not checked: an exited frame of a terminal naming a VNC session of the SAME agent ends
+  that session (the data frames never checked it either).
+
 #### Evicting a replaced stream (VEZHA-175, spec BR-022)
 
 Until VEZHA-175 a registration that replaced a live one only dropped the hub's sender of the old
