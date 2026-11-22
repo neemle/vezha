@@ -805,6 +805,10 @@ How the runner behaves (details in the `characterization.rs` header):
   case; the answers (status 500, `application/json`, the codes `0x00010001` for the token call
   and `0x0001000B` for the user call of block and unblock, `0x0001000D` for that of delete) and the
   Keycloak calls were identical before and after the change.
+  Decision of the tech lead of VEZHA-97: the ticket's acceptance text assumed a defect (a pinned
+  pooled connection starving other requests) that does not exist, so the ticket is closed as
+  "tidy-up + pinned": the connection is given back before the Keycloak calls, the tests above pin
+  that, and there was no behavioural defect to fix. `sync_keycloak_users_once` stays an owner note.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
