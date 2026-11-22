@@ -179,6 +179,13 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
           const note = this.translate.instant('accessRevoked.terminalNote');
           this.terminal?.write(`\r\n\x1b[31m${note}\x1b[0m\r\n`);
         },
+        // VEZHA-147: the shell exited (or could not start): the session is
+        // over for good. No reconnect (a new shell would be opened and ended
+        // again in a loop); the xterm and its scrollback stay.
+        onSessionEnded: () => {
+          this.connected.set(false);
+          this.terminal?.write('\r\n\x1b[33m[session ended]\x1b[0m\r\n');
+        },
         onOpen: () => {
           this.connected.set(true);
           // Resend viewport dimensions so the new PTY matches the

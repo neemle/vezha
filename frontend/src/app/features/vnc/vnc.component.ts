@@ -294,6 +294,13 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
           this.connected.set(false);
           this.revoked.set(true);
         },
+        // VEZHA-147: the agent stopped the capture: the session is over for
+        // good (no reconnect). The view shows the disconnected state.
+        onSessionEnded: () => {
+          this.restartBanner.hide();
+          this.connected.set(false);
+          this.awaitingFrame.set(false);
+        },
         // VEZHA-242: the agent opened a NEW VNC/RDP session. The canvas
         // cannot keep a session, so say so for a few seconds. Never for the
         // first connect (the service does not call this) or after a

@@ -8717,7 +8717,7 @@ async fn tunnel_data() {
     // the action field is not looked at on the way in
     agent_a.send_terminal("sess-a", b"x", 99).await;
     assert_eq!(recv_exact(&mut rx, "an odd action").await, b"x");
-    lines.push("agent -> hub: the action field (1 data, 2 resize, 3 started, 4 exited, or 99) is dropped on the way in: only the bytes are delivered".to_string());
+    lines.push("agent -> hub: the action field (1 data, 2 resize, 3 started, or 99) is dropped on the way in: only the bytes are delivered (4, an exited terminal, ends the session: VEZHA-147, grpc_modes/tunnel_end_tests.rs)".to_string());
 
     // scoping: another agent, an unknown session, a closed session
     agent_b
