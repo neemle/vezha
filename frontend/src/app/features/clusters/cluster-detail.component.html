@@ -15,10 +15,12 @@
           <span nz-icon nzType="warning"></span>
           {{ 'dashboard.incidents' | translate }}
         </button>
-        <button nz-button (click)="navigateToAudit()">
-          <span nz-icon nzType="clock-circle"></span>
-          {{ 'audit.title' | translate }}
-        </button>
+        @if (canReadAudit()) {
+          <button nz-button data-testid="cluster-audit-button" (click)="navigateToAudit()">
+            <span nz-icon nzType="clock-circle"></span>
+            {{ 'audit.title' | translate }}
+          </button>
+        }
       </div>
     </div>
 

@@ -4942,6 +4942,380 @@ async fn a_refused_otp_call_writes_nothing_to_any_table() {
     }
 }
 
+// ---- the metrics range reads the 1-minute aggregate (VEZHA-20) ---------------
+//
+// `GET .../metrics-range` reported the span of the RAW `metric_samples` (kept 7 days), so the range
+// picker of the historical view understated the history the 1-minute aggregate (`metric_samples_1m`,
+// kept 90 days, the table both historical routes read) can show. The span is now the aggregate's
+// MIN/MAX bucket, extended by the raw table's freshest sample. The `seed_metrics` stand-in gives
+// the web server two buckets on 2026-01-01 and raw samples ten minutes ago and now; these tests
+// replace that with the history each case needs.
+
+/// `sql` run on the metrics stand-in of the app, `{name}` being fixture ids.
+async fn run_metrics_sql(built: &Built, sql: &str) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = crate::connect_postgres(metrics.url(), "vezha20-metrics-probe")
+        .await
+        .expect("connect the metrics probe");
+    client
+        .batch_execute(&fixture.resolve(sql))
+        .await
+        .expect("metrics probe statement");
+}
+
+/// `SELECT` of one text column on the metrics stand-in.
+async fn metrics_scalar(built: &Built, sql: &str) -> String {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = crate::connect_postgres(metrics.url(), "vezha20-metrics-probe")
+        .await
+        .expect("connect the metrics probe");
+    client
+        .query_one(fixture.resolve(sql).as_str(), &[])
+        .await
+        .expect("metrics probe query")
+        .get::<_, String>(0)
+}
+
+/// The `{earliest, latest}` the route answers the owner for the web server of cluster A.
+async fn metrics_range_of_web(built: &Built) -> serde_json::Value {
+    let response = call(built, Some(Who::Owner), "GET", METRICS_RANGE, None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let body = response.json();
+    assert_eq!(
+        body.as_object().map(|o| o.len()),
+        Some(2),
+        "the answer has exactly earliest and latest: {body}"
+    );
+    body
+}
+
+/// Is the instant `value` (an RFC 3339 answer) between `from_ago` and `to_ago` BEFORE now?
+/// Asked of the database that wrote the rows, so the test needs no clock of its own.
+async fn answer_is_ago(
+    built: &Built,
+    value: &serde_json::Value,
+    from_ago: &str,
+    to_ago: &str,
+) -> bool {
+    let at = value.as_str().expect("a timestamp, not null");
+    metrics_scalar(
+        built,
+        &format!(
+            "SELECT (now() - '{at}'::timestamptz BETWEEN interval '{from_ago}' AND interval '{to_ago}')::text"
+        ),
+    )
+    .await
+        == "true"
+}
+
+/// Is the instant `value` exactly the one the statement `expr` (one timestamptz) selects? The
+/// answer keeps the stored microseconds, so the comparison is exact.
+async fn answer_equals(built: &Built, value: &serde_json::Value, expr: &str) -> bool {
+    let at = value.as_str().expect("a timestamp, not null");
+    metrics_scalar(
+        built,
+        &format!("SELECT ('{at}'::timestamptz = ({expr}))::text"),
+    )
+    .await
+        == "true"
+}
+
+const OLDEST_BUCKET_OF_WEB: &str =
+    "SELECT min(bucket) FROM metric_samples_1m WHERE server_id = '{server_id}'";
+const NEWEST_BUCKET_OF_WEB: &str =
+    "SELECT max(bucket) FROM metric_samples_1m WHERE server_id = '{server_id}'";
+const OLDEST_RAW_OF_WEB: &str =
+    "SELECT min(recorded_at) FROM metric_samples WHERE server_id = '{server_id}'";
+const NEWEST_RAW_OF_WEB: &str =
+    "SELECT max(recorded_at) FROM metric_samples WHERE server_id = '{server_id}'";
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_metrics_range_of_a_server_with_30_days_of_buckets_reaches_back_30_days() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    // 30 days of 1-minute buckets, newest one minute ago; the raw table keeps ONLY the seed's
+    // samples of the last ten minutes (production keeps 7 days there)
+    run_metrics_sql(
+        &built,
+        "DELETE FROM metric_samples_1m WHERE server_id = '{server_id}';
+         INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+             SELECT g, '{server_id}', 'cpu.total', 20, 10, 30, 6
+             FROM generate_series(date_trunc('minute', now()) - interval '30 days',
+                                  date_trunc('minute', now()) - interval '1 minute',
+                                  interval '1 minute') g;",
+    )
+    .await;
+    assert_eq!(
+        metrics_scalar(
+            &built,
+            "SELECT count(*)::text FROM metric_samples_1m WHERE server_id = '{server_id}'"
+        )
+        .await,
+        "43200"
+    );
+
+    let range = metrics_range_of_web(&built).await;
+
+    // the oldest bucket, a minute-aligned instant 30 days back; before VEZHA-20 this was the
+    // oldest RAW sample, ten minutes ago
+    assert!(
+        answer_is_ago(&built, &range["earliest"], "30 days", "30 days 2 minutes").await,
+        "{range}"
+    );
+    assert!(
+        answer_equals(&built, &range["earliest"], OLDEST_BUCKET_OF_WEB).await,
+        "{range}"
+    );
+    // the freshest raw sample (now) is newer than the newest bucket (one minute ago)
+    assert!(
+        answer_equals(&built, &range["latest"], NEWEST_RAW_OF_WEB).await,
+        "{range}"
+    );
+    assert_eq!(
+        metrics_scalar(
+            &built,
+            &format!("SELECT (({NEWEST_RAW_OF_WEB}) > ({NEWEST_BUCKET_OF_WEB}))::text")
+        )
+        .await,
+        "true"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_with_no_metrics_has_no_range() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    run_metrics_sql(
+        &built,
+        "DELETE FROM metric_samples WHERE server_id = '{server_id}';
+         DELETE FROM metric_samples_1m WHERE server_id = '{server_id}';",
+    )
+    .await;
+
+    let range = metrics_range_of_web(&built).await;
+
+    assert!(range["earliest"].is_null(), "{range}");
+    assert!(range["latest"].is_null(), "{range}");
+    // the other servers' rows are not the web server's: the database server still has its sample
+    assert_eq!(
+        metrics_scalar(
+            &built,
+            "SELECT count(*)::text FROM metric_samples WHERE server_id = '{db_server_id}'"
+        )
+        .await,
+        "1"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn raw_samples_newer_than_the_newest_bucket_extend_the_latest_end_only() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    // buckets from 3 days ago to 2 hours ago (the aggregate has not caught up with now); raw
+    // samples of the last two minutes
+    run_metrics_sql(
+        &built,
+        "DELETE FROM metric_samples WHERE server_id = '{server_id}';
+         DELETE FROM metric_samples_1m WHERE server_id = '{server_id}';
+         INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+             SELECT g, '{server_id}', 'cpu.total', 20, 10, 30, 6
+             FROM generate_series(date_trunc('minute', now()) - interval '3 days',
+                                  date_trunc('minute', now()) - interval '2 hours',
+                                  interval '1 hour') g;
+         INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+             ('{server_id}', 'cpu.total', 11, now() - interval '90 seconds'),
+             ('{server_id}', 'cpu.total', 12, now() - interval '20 seconds');",
+    )
+    .await;
+
+    let range = metrics_range_of_web(&built).await;
+
+    assert!(
+        answer_equals(&built, &range["earliest"], OLDEST_BUCKET_OF_WEB).await,
+        "the earliest end is the oldest bucket: {range}"
+    );
+    assert!(
+        answer_is_ago(&built, &range["earliest"], "3 days", "3 days 2 minutes").await,
+        "{range}"
+    );
+    assert!(
+        answer_equals(&built, &range["latest"], NEWEST_RAW_OF_WEB).await,
+        "the latest end is the freshest raw sample, not the bucket 2 hours back: {range}"
+    );
+    assert!(
+        answer_is_ago(&built, &range["latest"], "19 seconds", "5 minutes").await,
+        "{range}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_with_raw_samples_and_no_bucket_yet_reports_the_raw_span() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    run_metrics_sql(
+        &built,
+        "DELETE FROM metric_samples WHERE server_id = '{server_id}';
+         DELETE FROM metric_samples_1m WHERE server_id = '{server_id}';
+         INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+             ('{server_id}', 'cpu.total', 11, now() - interval '40 seconds'),
+             ('{server_id}', 'cpu.total', 12, now() - interval '10 seconds');",
+    )
+    .await;
+
+    let range = metrics_range_of_web(&built).await;
+
+    assert!(
+        answer_equals(&built, &range["earliest"], OLDEST_RAW_OF_WEB).await,
+        "{range}"
+    );
+    assert!(
+        answer_equals(&built, &range["latest"], NEWEST_RAW_OF_WEB).await,
+        "{range}"
+    );
+    assert_ne!(range["earliest"], range["latest"], "{range}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_of_another_cluster_through_this_path_is_refused_like_an_unknown_one() {
+    // VEZHA-145 (the path cluster must own the server) is unchanged by the new source: b-01 has
+    // history of its own, and neither its span nor its existence is told through cluster A's path.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    run_metrics_sql(
+        &built,
+        "INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+             VALUES (now() - interval '10 days', '{other_server_id}', 'cpu.total', 1, 1, 1, 1);",
+    )
+    .await;
+    let foreign = "/api/clusters/{cluster_id}/servers/{other_server_id}/metrics-range";
+    let unknown =
+        "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/metrics-range";
+
+    let through_a = call(&built, Some(Who::Owner), "GET", foreign, None).await;
+    let unknown_server = call(&built, Some(Who::Owner), "GET", unknown, None).await;
+
+    assert_eq!(
+        denial_of(&through_a).0,
+        StatusCode::NOT_FOUND,
+        "{}",
+        through_a.text()
+    );
+    assert_eq!(denial_of(&through_a), denial_of(&unknown_server));
+    assert_eq!(through_a.text(), unknown_server.text());
+    assert!(
+        through_a.json().get("earliest").is_none(),
+        "{}",
+        through_a.text()
+    );
+    // through its own cluster the span of b-01 is served, which proves the row is read at all
+    let through_b = call(
+        &built,
+        Some(Who::Admin),
+        "GET",
+        "/api/clusters/{other_cluster_id}/servers/{other_server_id}/metrics-range",
+        None,
+    )
+    .await;
+    assert_eq!(through_b.status, StatusCode::OK, "{}", through_b.text());
+    assert!(
+        answer_is_ago(
+            &built,
+            &through_b.json()["earliest"],
+            "10 days",
+            "10 days 2 minutes"
+        )
+        .await,
+        "{}",
+        through_b.text()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn rows_of_other_servers_never_widen_or_fill_the_range_of_this_one() {
+    // VEZHA-20 QA: the query is per server (`WHERE server_id = $1` on BOTH tables). Rows of the other
+    // servers and of a server id that only looks like this one (another case, a suffix), older,
+    // newer and in the future than every row of this server, in the aggregate and in the raw table,
+    // must change neither end of its span, nor make a server without data report one.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let others = "INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count) VALUES
+             (now() - interval '60 days', '{db_server_id}', 'cpu.total', 1, 1, 1, 1),
+             (now() + interval '5 days',  '{db_server_id}', 'cpu.total', 1, 1, 1, 1),
+             (now() - interval '45 days', '{other_server_id}', 'cpu.total', 1, 1, 1, 1),
+             (now() - interval '50 days', upper('{server_id}'), 'cpu.total', 1, 1, 1, 1),
+             (now() + interval '6 days',  '{server_id}0', 'cpu.total', 1, 1, 1, 1);
+         INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+             ('{db_server_id}', 'cpu.total', 1, now() - interval '6 days'),
+             ('{other_server_id}', 'cpu.total', 1, now() + interval '1 day'),
+             (upper('{server_id}'), 'cpu.total', 1, now() - interval '6 days'),
+             ('{server_id}0', 'cpu.total', 1, now() + interval '2 days');";
+
+    // 1) this server has buckets from 3 days to 2 days ago and no raw sample: only those count
+    run_metrics_sql(
+        &built,
+        &format!(
+            "DELETE FROM metric_samples WHERE server_id = '{{server_id}}';
+             DELETE FROM metric_samples_1m WHERE server_id = '{{server_id}}';
+             INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT g, '{{server_id}}', 'cpu.total', 20, 10, 30, 6
+                 FROM generate_series(date_trunc('minute', now()) - interval '3 days',
+                                      date_trunc('minute', now()) - interval '2 days',
+                                      interval '1 hour') g;
+             {others}"
+        ),
+    )
+    .await;
+    let range = metrics_range_of_web(&built).await;
+    assert!(
+        answer_equals(&built, &range["earliest"], OLDEST_BUCKET_OF_WEB).await,
+        "{range}"
+    );
+    assert!(
+        answer_is_ago(&built, &range["earliest"], "3 days", "3 days 2 minutes").await,
+        "{range}"
+    );
+    assert!(
+        answer_equals(&built, &range["latest"], NEWEST_BUCKET_OF_WEB).await,
+        "{range}"
+    );
+    assert!(
+        answer_is_ago(&built, &range["latest"], "2 days", "2 days 2 minutes").await,
+        "{range}"
+    );
+    // RFC 3339 in UTC, the format of every date-time field of the API (unchanged by VEZHA-20)
+    for end in ["earliest", "latest"] {
+        let text = range[end].as_str().expect("a timestamp");
+        assert!(text.ends_with("+00:00") && text.contains('T'), "{range}");
+    }
+
+    // 2) this server has no row at all, the others still have theirs: no range
+    run_metrics_sql(
+        &built,
+        "DELETE FROM metric_samples WHERE server_id = '{server_id}';
+         DELETE FROM metric_samples_1m WHERE server_id = '{server_id}';",
+    )
+    .await;
+    let range = metrics_range_of_web(&built).await;
+    assert!(range["earliest"].is_null(), "{range}");
+    assert!(range["latest"].is_null(), "{range}");
+    assert_eq!(
+        metrics_scalar(
+            &built,
+            "SELECT count(*)::text FROM metric_samples_1m WHERE server_id <> '{server_id}'"
+        )
+        .await,
+        "5"
+    );
+}
+
 // ---- server delete and cluster delete are one statement and leave no otps row (VEZHA-68) ----
 
 /// The unified `otps` rows of the whole database as one text (type / subject / code) without the
