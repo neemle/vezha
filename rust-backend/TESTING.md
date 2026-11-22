@@ -4039,6 +4039,33 @@ accident). Now:
   start that was sent to a tunnel closed meanwhile (the guard would need its own stop command); it was not added
   (a change of the hot send path for a misconfigured-fleet edge, no product change in this ticket). Owner/follow-up note,
   not covered by a test.
+- **The command waiters end with their stream (VEZHA-248):** `AgentHub::send_command` registered its waiter keyed by
+  server id only, and nothing removed it when the stream the command went to ended, was evicted or was replaced, so
+  the caller (and the route behind it) waited the whole 30 s for a result that could not come. Each waiter now records
+  the generation of the stream it was sent to (read under the same `connections` read lock as the sender, so the entry
+  is inserted atomically with respect to a registration), and `register_relaying` (the replaced generation: evicted
+  or, when the flap breaker refuses, left open) and `deregister_relaying` (the ending generation, owner or not) drop
+  the senders of exactly that (server, generation) with `AgentHub::fail_command_waiters`, after `connections` is
+  released (lock order `connections` -> `command_waiters`, never the other way). The caller gets the existing
+  `Command waiter dropped` (`COMMAND_WAITER_DROPPED`, 500 `0x000D0008` like before): no new code, no new text, the
+  HTTP shape of the routes is unchanged. A waiter of a NEWER generation of the same server is never touched by the
+  old stream's end (generation compare, not server id). A result that arrives after the drop finds no entry and is
+  the existing counted "nobody waits for it" frame (`unmatched_command_results`, no log line); one for a live waiter is
+  delivered as before; the 30 s timeout stays for a stream that is alive and silent. Not changed: the hub's
+  generation/sweep logic, the live session counts, the tunnel registry and frames, the NATS relay, the routes.
+  `fire_command` and the tunnel start/stop commands have no waiter and are not affected.
+  `grpc_modes/command_waiter_tests.rs` (plain, no database, no sleeps: a real hub, a fake agent stream and the PAUSED
+  tokio clock, so a hub that still left the waiter to its 30 s timer fails the 1 s bound in virtual time at once):
+  the round trip, the end, the eviction, the replacement the breaker does not evict, the old stream's end against a
+  newer stream's waiter (both orders), twelve waiters of one stream and another server's waiter, the late result, the
+  30 s timeout, a server with no stream, a closed channel, and a stress test of callers racing registrations and ends.
+  Every test checks the waiter map is empty afterwards. On the base commit six of the twelve fail (end, eviction,
+  replacement, late result, old end vs new waiter, many waiters) and six pass (the unchanged behaviour).
+  Owner note: a command that went to a stream that is REPLACED but not evicted (the flap breaker refused: two live
+  processes with one server id) fails at once too, although that old stream is still open and could in theory
+  answer (on the base such a late result was still delivered while the caller waited). The agent that replaced it
+  owns the server and the hub no longer routes to the old stream, and the caller is better served by an immediate
+  answer it can retry than by 30 s of waiting. Say so if the old behaviour is wanted for that case.
 - **Tests:** 12 in `agent_hub_tests.rs` (every end order of three streams, the reference model over random
   lives of streams and tunnels, two stress tests: tunnels opened while streams register and end, and stale
   cleanups against a newer stream's tunnel) and 6 in suite 5 (all three kinds on the old stream, on the new
