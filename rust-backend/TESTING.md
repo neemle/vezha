@@ -749,8 +749,17 @@ How the runner behaves (details in the `characterization.rs` header):
   separate ticket and is untouched.
 - The four user PUTs (VEZHA-87): `PUT users/{id}/license|pause|ip-policy|role` are each ONE
   statement, `UPDATE app_users SET ... WHERE id = $1 AND deleted_at IS NULL RETURNING <the whole row
-  with blocked_at and deleted_at>`, and both the answer and the in-memory user entry are built from
-  the returned row. A blocked account's answer shows its real `blockedAt` (the instant the customer
+  with blocked_at and deleted_at>`; the answer is built from the returned row and the in-memory user
+  entry from a fresh read of the row under the store write lock (`cache_committed_user`: the cache
+  write comes after the commit, so a blind insert of the returned row could bring back an account a
+  customer delete had just evicted, or put an older row over a newer one; the QA tests
+  `a_user_put_does_not_cache_an_account_deleted_after_its_update_committed` and
+  `a_user_put_caches_the_row_as_committed_last_not_the_one_its_update_returned` stall a PUT between
+  its commit and its cache write to prove both, and `the_legacy_mirror_follows_an_active_account...`
+  shows `ensure_legacy_user_row`, which re-reads the user without the `deleted_at` filter, is never
+  reached for an account that was already deleted: the guarded UPDATE answers 404 first; one deleted
+  in the few statements between is mirrored with the data it had, and the legacy tables have no
+  tombstone column to resurrect). A blocked account's answer shows its real `blockedAt` (the instant the customer
   list shows), a deleted account is not modified and gets the route's own "user not found" 404
   (0x00080016 / 0x00080018 / 0x0008001B / 0x0008001E; without a database 0x00080017 / 0x00080019 /
   0x0008001C / 0x0008001F), the same as an id that never existed, and no cache entry is written for
@@ -767,6 +776,66 @@ How the runner behaves (details in the `characterization.rs` header):
   cache; and, without a database, a blocked user in the store shows its `blockedAt` and a deleted one
   is the 404 (plain tier). Left alone, each a ticket of its own: the role PUT's lack of lasting effect
   (VEZHA-84), `platformPaused` never being read (VEZHA-91), VEZHA-88.
+- Issuing a licence to a server (VEZHA-85): `POST servers/{id}/issue-license` refuses before it
+  writes: a level outside the create route's set (`Total`, `Level360`, `Level720`, `Free`, the
+  same `is_valid_license_level`) is a 400 `0x00080040`, an end date before the start date a 400
+  `0x00080041` (the same day stays a 0-month licence, as the create route's 0 months does; the
+  badly formed dates keep `0x00080035` / `0x00080036`, an unknown server its 404 first). The
+  writes are ONE statement (`ISSUE_LICENSE_SQL`, a `WITH` in the manner of `redeem_join_otp_sql`:
+  the activation of ingestion, which locks the server's row, the deactivation of the server's
+  current assignments with `deactivated_at = CURRENT_DATE`, the licence insert and the
+  assignment insert; the response row is read from the same statement), so the shared single
+  connection never sees a half-done issue and no `BEGIN` is used. The server therefore ends with
+  exactly one active assignment, the new licence's. The audit table is not written, today and
+  before. Three VEZHA-46 snapshots changed (the defects they pinned): `issue_license_ok`
+  (active assignments of web-01 `2 -> 3` became `2 -> 1`, the response is unchanged),
+  `issue_license_accepts_an_unknown_level` became `issue_license_refuses_an_unknown_level` (201 ->
+  400, licences `8 -> 8`) and `issue_license_end_before_start_gets_zero_months` became
+  `issue_license_refuses_an_end_before_the_start` (201 -> 400, `8 -> 8`); the new case
+  `issue_license_of_one_day_is_a_zero_month_licence` pins the boundary, and the matrix, the
+  ignored-server and the date-arithmetic snapshots did not change. Tests at the end of
+  `http_characterization_admin_tests.rs` prove the rest: every refused level and date leaves the
+  licences, assignments, ingest mode and audit rows byte for byte as they were; every valid level
+  still issues; a repeated issue leaves one active assignment each time and keeps the replaced
+  ones (deactivated today); four concurrent issues for two servers leave one active assignment
+  each and one assignment per licence; a trigger raising on the assignment insert leaves no
+  licence and changes nothing else; the VEZHA-162 resolver sees the new licence and no longer the
+  replaced one; a non-admin gets the same bytes whatever the body; and a plain-tier test reads
+  that the issue is one statement run once, after the refusals.
+  VEZHA-85 QA added three DB tests and recorded what the statement does NOT do (owner
+  decisions, nothing below is changed): (1) TWO BACKEND REPLICAS. The statement is atomic and,
+  on one backend's shared connection, serial; two sessions are not: READ COMMITTED takes the
+  snapshot when a statement starts, the second waits on the server row the first locked, and
+  when it goes on it still does not see the first's new assignment, so BOTH stay active. An
+  advisory lock inside the statement (`pg_advisory_xact_lock` in the first step) was tried and
+  changes nothing (the snapshot is older than the lock; the test below stayed green with it).
+  Closing it needs a lock taken BEFORE the statement (a second statement: on the shared
+  connection that is a session lock that a cancelled request would leak) or a database
+  guarantee: a partial unique index on `server_license_assignments (server_id) WHERE
+  deactivated_at IS NULL` (a migration, which also needs the servers that already hold two,
+  VEZHA-86, cleaned first; the loser would then get a 500 and nothing written).
+  `a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap`
+  pins it with two sessions, deterministically (the first runs the route's statement in an open
+  transaction, the route waits on the row, the first commits) and flips when a guard lands.
+  (2) A FUTURE START DATE. The issue deactivates, today, EVERY assignment of the server that is
+  not deactivated (the ones in force AND the ones still pending, which is what
+  `assign_license_to_server` does and says), and the new assignment activates on the licence's
+  start date. A start date in the future therefore leaves the server with NO licence until that
+  day, and an ignored server is switched to 'Active' anyway (both as `assign_license_to_server`
+  leaves a gap; before this ticket the issue kept the old assignment, which was the double
+  active one). Options for the owner: (a) keep this (the new licence replaces the old at once,
+  simple, what the pin `a_future_start_replaces_every_current_and_pending_assignment_today`
+  records); (b) deactivate the old assignments only when the start date is today or past, and
+  otherwise keep them until the start (then the server holds two non-deactivated assignments
+  for a while and `deactivated_at IS NULL` no longer means "the one"); (c) set the old
+  assignments' `deactivated_at` to the start date (needs the resolver to read the date:
+  `licence_resolver::in_force` only asks whether it is set). (3) DURATION. The request has no
+  `durationMonths` (it is computed from the two dates), so the create route's `0x0008003A`
+  ("durationMonths must be between 0 and 1200") does not apply as worded, and `0x0008003B` ("end
+  date is out of range") is about start + duration: dates more than 1200 months apart (up to
+  `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
+  wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
+  (no audit row, no other server, licence or assignment touched).
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
