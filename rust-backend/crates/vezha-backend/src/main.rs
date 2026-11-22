@@ -15032,9 +15032,9 @@ async fn get_historical_metrics(
 // ── Historical metrics SSE streaming (Splunk-style chunked) ───────
 
 /// The most hourly chunks one historical stream plans: 100 days. The 1-minute aggregate the chunks
-/// read keeps 90 days (its retention policy in `METRICS_SCHEMA_SQL`) and the raw table the range
-/// comes from 7, so in production nothing is cut; the bound stops a database whose retention
-/// was lifted from making one request run for as many hours as the history is old.
+/// read, and the range is planned from, keeps 90 days (its retention policy in
+/// `METRICS_SCHEMA_SQL`), so in production nothing is cut; the bound stops a database whose
+/// retention was lifted from making one request run for as many hours as the history is old.
 const HISTORY_MAX_CHUNKS: i64 = 24 * 100;
 
 /// The hourly chunks `[start, end)` of the historical stream, oldest first and contiguous (each
