@@ -1,18 +1,15 @@
 POST /api/platform-admin/geo-blocks/by-user
 > auth: bearer token of a valid platform admin
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
-> body: {"code":"DE","level":"Country","userId":"{owner_user_id}"}
+> body: {"code":"Germany","level":"Country","userId":"{user_id}"}
 
-201 Created
+400 Bad Request
 content-type: application/json
 
 {
-  "code": "DE",
-  "createdAt": "<ts>",
-  "customerId": "<owner>",
-  "id": "<uuid-1>",
-  "level": "Country"
+  "code": "0x00080094",
+  "error": "invalid geo block code"
 }
 
 database rows, before -> after the call:
-  geo_blocks rows: 3 -> 4
+  geo_blocks rows: 3 -> 3

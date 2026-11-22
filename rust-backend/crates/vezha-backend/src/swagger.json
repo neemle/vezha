@@ -1447,7 +1447,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateLicenseRequest"}}}},
         "responses": {
           "201": {"description": "License created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LicenseResponse"}}}},
-          "400": {"description": "Invalid request: level is not a known licence level (code 0x0008002A); durationMonths is outside 0 to 1200 (code 0x0008003A); startDate is not a date (code 0x0008002C); startDate plus durationMonths is past the last supported date (code 0x0008003B)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "400": {"description": "Invalid request: level is not a known licence level (code 0x0008002A); durationMonths is outside 0 to 1200 (code 0x0008003A); startDate is not a date (code 0x0008002C); startDate plus durationMonths is past the last supported date (code 0x0008003B); customerId names no customer (code 0x00080092)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1509,7 +1509,9 @@
         "tags": ["Platform Admin"],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateGeoBlockRequest"}}}},
         "responses": {
-          "201": {"description": "Geo-block created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeoBlockResponse"}}}}
+          "201": {"description": "Geo-block created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeoBlockResponse"}}}},
+          "400": {"description": "Invalid request: level is not Continent, Country, Region or City (code 0x0008000C); code is not one the ingress can match for that level (code 0x00080094); userId names no user (code 0x0008000D)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "The user already has a geo-block with this level and code; nothing was created (code 0x00080093)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },

@@ -145,7 +145,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "pool exhaustion / database errors (500 0x00FF0002)",
-        "needs fault injection into the connection pool; only the 500s produced by a foreign-key violation (licence for an unknown customer) and a unique violation (duplicate global geo block) are pinned",
+        "needs fault injection into the connection pool; the foreign-key violation of a licence for an unknown customer and the unique violation of a duplicate global geo block are no longer 500s (VEZHA-92: 400 0x00080092 / 409 0x00080093, pinned by snapshots); every OTHER database error of those two inserts stays the 500, proved on real database errors by `platform_admin_error_mapping_tests.rs`",
     ),
     (
         "SMTP, Redis, NATS",
@@ -204,20 +204,20 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- validation and shape ----------------------------------------------
     (
-        "create_license_for_an_unknown_customer_fails_on_the_foreign_key / create_global_geo_block_duplicate_fails_on_the_unique_index",
-        "database constraint violations surface as 500 0x00FF0002 instead of 404 / 409: a licence for an unknown customer (foreign key) and a duplicate global geo block (unique level + code + type); create_geo_block_by_user checks the user itself and answers 400, not 404 (VEZHA-92)",
+        "create_license_for_an_unknown_customer_is_a_bad_request / create_global_geo_block_duplicate_is_a_conflict / create_geo_block_duplicate_is_a_conflict",
+        "database constraint violations were the 500 0x00FF0002 (VEZHA-92 fixed them): a licence for an unknown customer (foreign key of customer_id only) is the 400 0x00080092, a duplicate global geo block (unique level + code + type) and a duplicate per-user geo block (unique customer + level + code) are the 409 0x00080093, with fixed texts; an id in the BODY that names nothing is a 400 on both create routes (create_geo_block_by_user checks the user itself: 0x0008000D), where a path id is a 404 (OWNER DECISION in TESTING.md: whether a body reference should be a 404 too)",
     ),
     (
         "create_license_zero_months_ends_the_day_it_starts / create_license_for_a_blocked_customer_is_accepted",
         "durationMonths is validated only for a range since VEZHA-130 (0 to 1200, else 400 0x0008003A; 0 gives a licence that ends the day it starts) and there is no check of the customer's state (blocked and deleted customers can be given licences); CODE READING ONLY, no case omits startDate: the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made (VEZHA-79, VEZHA-92)",
     ),
     (
-        "create_geo_block_duplicate_is_accepted / create_geo_block_accepts_any_code / create_geo_block_for_a_deleted_user_is_accepted / create_global_geo_block_total_type_and_any_code / delete_geo_block_of_another_customer_is_accepted_by_id_alone",
-        "geo blocks have no validation beyond the level / type words: the code may be empty or any text (no ISO check), the same per-user block can be created twice, a deleted user can be given one; the global list shows a block of level City with an empty code (VEZHA-92)",
+        "create_geo_block_for_a_deleted_user_is_accepted / delete_geo_block_of_another_customer_is_accepted_by_id_alone",
+        "geo codes are validated since VEZHA-92 (the levels and codes the ingress can match: 400 0x00080094 otherwise, create_*_invalid_code / create_*_empty_code_is_a_bad_request), but a deleted user can still be given a block and DELETE geo-blocks/{id} takes the id alone, whoever owns the block (VEZHA-92 leaves both: OWNER DECISION 3 in TESTING.md)",
     ),
     (
         "block_server_unknown_id_is_not_found vs server_license_assignments_of_an_unknown_server_are_empty vs customer_licenses_of_an_unknown_customer_are_empty vs create_geo_block_unknown_user_is_a_bad_request",
-        "an unknown id is answered differently by every route: 404 (server block, user updates, customer block / delete; clear-metrics since VEZHA-90), 200 [] (assignments, customer licences, geo blocks of a user), 400 (geo block creation), 500 (licence creation) (VEZHA-92)",
+        "an unknown id is answered 404 by every path route that acts on it (users, customers, licences, servers, geo blocks, clear-metrics; DELETE included, never 204) and 400 by the two create routes that take it in the body (licence 0x00080092, geo block 0x0008000D); the three LIST routes (server licence assignments, customer licences, geo blocks of a user) answer 200 [] for an unknown parent id: an OWNER DECISION in TESTING.md (VEZHA-92, the table is pinned by `the_unknown_id_table_of_the_platform_admin_routes`)",
     ),
     (
         "list_users_as_platform_admin / list_clusters_as_platform_admin / list_servers_as_platform_admin / list_customers_as_platform_admin",
@@ -1650,7 +1650,7 @@ fn license_cases() -> Vec<Case> {
             .json(r#"{"customerId":"{blocked_user_id}","level":"Level720","durationMonths":6,"startDate":"2020-01-01"}"#)
             .own_db()
             .probe(P_LICENSES.0, P_LICENSES.1),
-        case("create_license_for_an_unknown_customer_fails_on_the_foreign_key", "POST", LICENSES)
+        case("create_license_for_an_unknown_customer_is_a_bad_request", "POST", LICENSES)
             .bearer_of(Admin)
             .json(r#"{"customerId":"00000000-0000-4000-8000-00000000dead","level":"Total","durationMonths":12,"startDate":"2020-01-01"}"#)
             .own_db()
@@ -1867,14 +1867,27 @@ fn geo_cases() -> Vec<Case> {
             .json(GEO_BODY)
             .own_db()
             .probe(P_GEO.0, P_GEO.1),
-        case("create_geo_block_duplicate_is_accepted", "POST", GEO_CREATE)
+        case(
+            "create_geo_block_duplicate_is_a_conflict",
+            "POST",
+            GEO_CREATE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"userId":"{owner_user_id}","level":"Country","code":"DE"}"#)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        case(
+            "create_geo_block_empty_code_is_a_bad_request",
+            "POST",
+            GEO_CREATE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"userId":"{user_id}","level":"City","code":""}"#)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        case("create_geo_block_invalid_code", "POST", GEO_CREATE)
             .bearer_of(Admin)
-            .json(r#"{"userId":"{owner_user_id}","level":"Country","code":"DE"}"#)
-            .own_db()
-            .probe(P_GEO.0, P_GEO.1),
-        case("create_geo_block_accepts_any_code", "POST", GEO_CREATE)
-            .bearer_of(Admin)
-            .json(r#"{"userId":"{user_id}","level":"City","code":""}"#)
+            .json(r#"{"userId":"{user_id}","level":"Country","code":"Germany"}"#)
             .own_db()
             .probe(P_GEO.0, P_GEO.1),
         case(
@@ -1967,7 +1980,16 @@ fn geo_cases() -> Vec<Case> {
             .own_db()
             .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
         case(
-            "create_global_geo_block_total_type_and_any_code",
+            "create_global_geo_block_total_type_and_a_city",
+            "POST",
+            GLOBAL_GEO,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"City","code":"Berlin","blockType":"Total"}"#)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "create_global_geo_block_empty_code_is_a_bad_request",
             "POST",
             GLOBAL_GEO,
         )
@@ -1975,8 +1997,13 @@ fn geo_cases() -> Vec<Case> {
         .json(r#"{"level":"City","code":"","blockType":"Total"}"#)
         .own_db()
         .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case("create_global_geo_block_invalid_code", "POST", GLOBAL_GEO)
+            .bearer_of(Admin)
+            .json(r#"{"level":"Country","code":"zz!","blockType":"Ingress"}"#)
+            .own_db()
+            .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
         case(
-            "create_global_geo_block_duplicate_fails_on_the_unique_index",
+            "create_global_geo_block_duplicate_is_a_conflict",
             "POST",
             GLOBAL_GEO,
         )

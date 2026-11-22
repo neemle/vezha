@@ -4103,6 +4103,113 @@ the same as being equal (a deliberately crafted MD5 collision of two patterns in
 refused as a duplicate, no data at risk); the check stays case-sensitive as the snapshot pins it; the
 duplicate SELECT of the route has no index (a sequential scan of the favourites, as before).
 
+### Platform-admin constraint violations, geo codes and unknown ids (VEZHA-92)
+
+Found by VEZHA-46. Step 0 re-verified every item on the integration tip (`e97382d`) with a real-route
+database-tier test before anything was changed (`src/platform_admin_constraint_tests.rs`, run against a
+tip build for the red side):
+
+| item | on the tip | now |
+| --- | --- | --- |
+| (a) `POST /licenses` for an unknown customer | 500 `0x00FF0002` "failed to create license" (foreign key) | 400 `0x00080092` "customer for license was not found" |
+| (b) duplicate GLOBAL geo block | 500 `0x00FF0002` "failed to create global geo block" (unique index) | 409 `0x00080093` "geo block already exists" |
+| (c) duplicate PER-USER geo block | accepted (201 twice; no constraint, no check) | 409 `0x00080093`, the same answer as (b) |
+| (d) geo codes | any text accepted, including `""`, `zz!`, `Germany`, `de` (stored, never matched) | 400 `0x00080094` "invalid geo block code" unless the ingress can match it |
+| (e) unknown ids | see the table below | unchanged except the licence create of (a) |
+
+**Error mapping.** Only two SQLSTATEs are an answer of the caller's: 23505 (unique violation) and 23503
+(foreign key violation), and the foreign key of a licence only when it is the one of `customer_id`
+(`licenses_customer_id_fkey`; the other, `created_by_user_id`, is the calling admin and stays a 500).
+Every other database error, and the same SQLSTATE of any other constraint, is still the 500 of
+`db_error`. The texts are fixed: no input, no constraint name. `create_geo_block_by_user` checks the user
+first (400 `0x0008000D`, unchanged); the user vanishing between that check and the insert (23503) answers
+the same `0x0008000D`. The new codes were taken from a block unlikely to clash with branches in flight
+(the platform-admin module's next free code on the tip is `0x00080042`, and other branches are taking
+those): **`0x00080092`, `0x00080093`, `0x00080094`** (`0x00080095` and up are free for follow-ups).
+
+**Geo codes (d).** The ingress (`grpc_modes::matches_geo`) compares the stored code with the GeoIP
+database value EXACTLY (case-sensitive) and the admin UI sends upper-case ISO codes only, so a code is
+**refused, not normalised** (a `de` is never silently stored as `DE`). By level: `Continent` is one of
+`AF AN AS EU NA OC SA`; `Country` is two upper-case ASCII letters (ISO 3166-1 alpha-2); `Region` is one to
+three upper-case ASCII letters or digits (ISO 3166-2 subdivision part); `City` is an English name of 1 to 128
+characters with no control character and no space at either end. The level and the block type are still
+checked first, with their own answers. Rows saved earlier are not touched. Not changed (reported):
+`matches_geo` reads the level word `Subdivision` while the API accepts `Region`, so a `Region` block can
+never match whatever its code.
+
+**Per-user uniqueness (c).** The key is the customer, the level and the code, byte for byte. As for VEZHA-135
+(see above) the start-up script adds `idx_geo_blocks_customer_level_code`, a UNIQUE index on
+`(customer_id, level, md5(code))`, inside a `DO` block that catches the unique violation: the start-up never
+fails and deletes nothing; a database that already holds a block twice logs `WARNING: VEZHA-92:
+idx_geo_blocks_customer_level_code was NOT created ...`, skips the index and changes no row; every start
+retries it. The route inserts with `ON CONFLICT DO NOTHING` after a SELECT (which still answers the
+sequential duplicate while the index is missing) and answers the 409 when nothing was inserted. The index is
+on the MD5 of the code because the column has no length limit and a btree entry cannot exceed about 2.7 kB
+(the lesson of VEZHA-135's QA); two codes count as one only when their MD5 is equal. Operator SQL (run it by
+hand against the business database; nothing deletes automatically):
+
+```sql
+-- 1. which (customer, level, code) triples are stored more than once, and how often
+SELECT customer_id, level, code, count(*) AS stored
+FROM geo_blocks GROUP BY customer_id, level, code HAVING count(*) > 1
+ORDER BY customer_id, level, code;
+
+-- 2. remove every row except the oldest of its group (then restart the backend: the index is created)
+DELETE FROM geo_blocks g
+USING geo_blocks keep
+WHERE g.customer_id = keep.customer_id AND g.level = keep.level AND g.code = keep.code
+  AND (g.created_at, g.id) > (keep.created_at, keep.id);
+```
+
+The global table already had `UNIQUE (level, code, block_type)`; it is unchanged (the codes it takes are now
+bounded by the rule above, so the raw-text key cannot meet a long value from the API any more). Without a
+business database (the in-memory dev fallback, VEZHA-95) the geo code rule applies, duplicates are not
+detected (not touched).
+
+**Unknown ids, route by route** (a well-formed uuid that names nothing; the ONE test
+`the_unknown_id_table_of_the_platform_admin_routes` sends all of these, and
+`the_unknown_id_table_covers_every_platform_admin_route_that_takes_an_id` fails when a route with an id is
+added without a row). Before and after are the same except the first row:
+
+| route | answer | notes |
+| --- | --- | --- |
+| `POST licenses` (body `customerId`) | 500 `0x00FF0002` before, **400 `0x00080092` now** | accidental 500: fixed (a) |
+| `POST geo-blocks/by-user` (body `userId`) | 400 `0x0008000D` | deliberate, explicit check with its own code: kept (OWNER DECISION 1) |
+| `PUT users/{id}/license`, `pause`, `ip-policy`, `role` | 404 `0x00080016` / `18` / `1B` / `1E` | VEZHA-87, not touched |
+| `POST customers/{id}/block`, `unblock`; `DELETE customers/{id}` | 404 `0x00080022` / `24` / `27` | |
+| `PUT licenses/{id}/pause`, `unpause`, `cancel`; `DELETE licenses/{id}` | 404 `0x0008002E` / `30` / `08` / `32` | |
+| `DELETE geo-blocks/{id}`, `DELETE global-geo-blocks/{id}` | 404 `0x0008000F` / `13` | DELETE answers 404 for an unknown id on every route: there is no 204 for an unknown id anywhere |
+| `PUT servers/{id}/block`, `unblock`, `ip-stick-mode`; `POST servers/{id}/issue-license`, `clear-metrics` | 404 `0x00080003` / `03` / `05` / `34` / `3E` | server sub-resource routes: VEZHA-145, listed not changed |
+| `GET customers/{id}/licenses`, `GET geo-blocks/user/{id}`, `GET servers/{id}/license-assignments` | 200 `[]` | list of what belongs to an unknown parent (OWNER DECISION 2) |
+
+An invalid (not a uuid) id is the 400 `invalid uuid` everywhere (pinned by the existing snapshots).
+
+**OWNER DECISIONS (not changed by VEZHA-92).** (1) A reference to an unknown user in a request BODY is a 400
+(`geo-blocks/by-user`, and now the licence create) while an unknown id in the PATH is a 404: whether the body
+case should also be a 404 is a naming choice that would change a pinned, deliberate code. (2) The three LIST
+routes answer 200 `[]` for an unknown parent id (customer licences, geo blocks of a user, server licence
+assignments) where their siblings answer 404: not an accident of a 500 or a 400, so kept; answering 404
+would stop an admin screen from rendering an empty list for an account that was just deleted. (3)
+`DELETE geo-blocks/{id}` takes the block's id alone, whichever customer owns it, and a deleted user can still
+be given a geo block (both pinned since VEZHA-46, untouched).
+
+**Tests.** Database tier (`src/platform_admin_constraint_tests.rs`): the licence 400, the global 409, the
+per-user 409 (sequential, and forty concurrent creates five times over leave one row), the index (idempotent
+script, a 6000-character code does not break it, pre-existing duplicates start without failing with one
+WARNING and no deleted row, the operator SQL cleans them, the next start creates the index and the database
+refuses the duplicate), the geo-code table on both routes, and the unknown-id table;
+`src/platform_admin_error_mapping_tests.rs`: the mapping on real database errors (only 23505, and 23503 of
+`customer_id`, are answers; NOT NULL, malformed values, the other foreign key and a primary-key duplicate of a
+licence stay 500) and the geo rule without a database. Plain tier:
+`testing_md_carries_the_operator_sql_for_duplicate_geo_blocks` pins that the two statements above are the ones
+the tests run. The snapshots of the platform-admin suite changed only where they pinned the defect: five cases
+renamed and re-recorded (`create_license_for_an_unknown_customer_is_a_bad_request`,
+`create_global_geo_block_duplicate_is_a_conflict`, `create_geo_block_duplicate_is_a_conflict`,
+`create_geo_block_empty_code_is_a_bad_request`, `create_global_geo_block_empty_code_is_a_bad_request`), four
+added (`create_geo_block_invalid_code`, `create_global_geo_block_invalid_code`,
+`create_global_geo_block_total_type_and_a_city`), and the `swagger_spec` pin re-recorded from the new
+`swagger.json` (two documented routes gained their 4xx entries).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
