@@ -214,7 +214,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "create_cluster_bad_body_is_rejected_before_authentication / create_cluster_missing_name",
-        "body extractors run before the handler's authentication: an anonymous request with a malformed body gets the framework's text/plain 4xx, not the JSON 401; extractor errors are text/plain, not the {code,error} envelope",
+        "for a caller WITH a credential the body extractor refusals are the framework's text/plain 4xx, not the {code,error} envelope; FIXED for the anonymous caller by VEZHA-94 (layer auth_first.rs: create_cluster_bad_body_is_rejected_before_authentication is a 401 now)",
     ),
     (
         "list_members_as_viewer",

@@ -2244,7 +2244,8 @@ an agent that is really connected to the hub.
   asks for the actions that change or open a host, and the one scope note on the tracker lists service and
   container control, prune, logs, VNC and docker exec; a read audit for those is a policy question for the
   owner, not decided here) and SERVICE control (start / stop / restart of a service: same family as the
-  container control, outside this ticket's list, still open). The session rows do not wait for the agent
+  container control, outside this ticket's list, still open; WRITTEN since VEZHA-142, see the section
+  "Audit rows of the remote actions: the map (VEZHA-142)" below). The session rows do not wait for the agent
   to confirm the start (it is a stream, not a reply): a start refused by the agent still leaves an open and
   a close row. Dedicated tests (suite 5): `container_log_reads_leave_one_metadata_only_audit_row_and_never_the_log_content`
   (the fake agent `AgentScript::Secret` answers with a log line carrying a password and a token, which
@@ -2275,9 +2276,9 @@ an agent that is really connected to the hub.
   `client_ip::stamp_client_ip` resolved (VEZHA-209: the TCP peer, or the entry the trusted proxy appended),
   never a client-written `X-Forwarded-For` entry (the note that the audit IP is client-controlled is stale:
   `the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one`). SERVICE
-  control is deliberately NOT given a row: the agent has no service-control arm (VEZHA-198), so an allowed
-  attempt does nothing on the host and a row would claim an action that never happened; add the row together
-  with the arm. A session whose start the agent refuses leaves an open and a close row: that pair is an
+  control was left without a row by this ticket because the agent has no service-control arm (VEZHA-198);
+  VEZHA-142 gave it one, written only when the agent answers `success: true`, so no row is claimed for a
+  command that never ran (section "Audit rows of the remote actions" below). A session whose start the agent refuses leaves an open and a close row: that pair is an
   honest record of the attempt (who tried to open a VNC or exec session, and when) and costs one pair per
   attempt; it is kept. One row per log read, control or prune and two per tunnel session is unbounded for an
   Admin (the audit retention is VEZHA-206); a refused caller never writes (`a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries`).
@@ -2881,6 +2882,179 @@ an agent that is really connected to the hub.
   http_characterization_streaming` (the dedicated tests are in the same module;
   `--include-ignored` adds the in-memory tier). Run one dedicated test by name, for
   example `cargo test -p vezha-backend -- --ignored tunnel_vnc`.
+
+### Audit rows of the remote actions: the map (VEZHA-142)
+
+VEZHA-48 found that only the terminal left an audit row. VEZHA-104 / 211 gave the nine integrity and
+forensic writes theirs, VEZHA-217 the container control, the image prune, the container log read, VNC
+and docker exec; VEZHA-142 reconciled the list and added the last one, **service control**
+(`control_service`). Every row goes through `audit_server_write` (`write_audit_log_on_pool`): resource
+`Server`, `resource_id` the server, the server's OWN cluster (the value the role gate returned, never the
+path's), the caller as actor, the client address (`client_ip::stamp_client_ip`: the TCP peer, or the entry
+the trusted proxy appended; never a client-written `X-Forwarded-For` entry, VEZHA-209), small JSON metadata
+that is ids and names only.
+
+**Route to audit-action map** (the handler is the function of `main.rs`; the plain test
+`remote_action_audit_tests` reads this table from the source and from this document):
+
+| Route (under `/api/clusters/{cluster_id}/servers/{server_id}`) | Handler | Audit action(s) | Metadata | Written when |
+| --- | --- | --- | --- | --- |
+| `POST services/{name}/{action}` | `control_service` | `ServiceStart`, `ServiceStop`, `ServiceRestart` | `{"service_name"}` | the agent answered `success: true` |
+| `POST docker/containers/{id}/{action}` | `control_container` | `ContainerStart`, `ContainerStop`, `ContainerRestart` | `{"container_id"}` | the agent answered `success: true` |
+| `POST docker/images/prune` | `prune_docker_images` | `DockerImagesPrune` | `{}` | the agent answered `success: true` |
+| `GET docker/containers/{id}/logs` | `get_container_logs` | `ContainerLogsRead` | `{"container_id","tail"}` | the agent answered `success: true` |
+| `GET vnc` (WebSocket) | `ws_vnc` | `VncOpen`, `VncClose` | `{}` | an agent can be reached |
+| `GET docker/containers/{id}/exec` (WebSocket) | `ws_docker_exec` | `DockerExecOpen`, `DockerExecClose` | `{"container_id"}` | an agent can be reached |
+| `GET terminal` (WebSocket) | `ws_terminal` | `TerminalOpen`, `TerminalClose` (and `TerminalCommand` per typed line, VEZHA-138) | its own | always, after the gate |
+| the nine integrity / forensic writes | `forensic_start`, `forensic_delete`, `integrity_watch_create`, `integrity_watch_update`, `integrity_watch_delete`, `integrity_reset_baseline`, `integrity_snapshot_run_now`, `integrity_diff_start`, `integrity_diff_delete` | `ForensicReportStart`, `ForensicReportDelete`, `IntegrityWatchCreate`, `IntegrityWatchUpdate`, `IntegrityWatchDelete`, `IntegrityBaselineReset`, `IntegritySnapshotRun`, `IntegrityDiffStart`, `IntegrityDiffDelete` | ids and paths (VEZHA-104) | accepted, plus `outcome: unknown` rows (VEZHA-211) |
+
+**On the explicit allow-list (reach an agent, write no row):** the seven reads (`forensic_status`,
+`forensic_fetch`, `integrity_watch_list`, `integrity_watch_get`, `integrity_snapshot_list`,
+`integrity_diff_status`, `integrity_diff_fetch`: nothing changes on the host) and `upgrade_agent`
+(fire-and-forget, 202: the route sends with `fire_command` and returns without waiting, so at request
+time there is no accepted signal; the agent does answer later with a `CommandResult` after it has
+verified the download, `agent/src/grpc/stream.rs`, but nothing reads it; an Admin-only action
+that replaces the agent binary, so it is the one real gap the guard lists: see the TL owner notes below).
+
+**What writes nothing (tests per route, suite 5 database tier).** A denied caller (role, membership,
+blocked or deleted user, anonymous: the gate returns first), an unknown server or a server named under
+another cluster's path, a refused name, id or action (400), the agent's own service (403), an agent that
+answered `success: false` (a refused or failed operation: a 200 with `success: false`), an agent that is
+not connected (502) and an agent that never answers (504, see below). The integrity writes keep their own
+refusal rule (`{"ok": false}` or a bare `{"error"}` inside a success reply writes nothing, VEZHA-104). The
+metadata never carries the user-typed command text, the container log, the agent's output or its error
+text (the `Secret` fake agent answers with a canary line and the tests search every column of `audit_log`
+for it). Tests: `service_control_leaves_one_metadata_only_audit_row_each`,
+`service_control_writes_no_audit_row_for_a_refusal_an_unknown_server_or_an_agent_that_failed`,
+`the_audited_remote_actions_write_no_audit_row_for_an_unknown_server`,
+`a_remote_action_that_times_out_writes_no_audit_row`, plus the VEZHA-217 tests for the container routes and
+the sessions; plain tier: the source guard `every_remote_action_handler_writes_an_audit_row_or_is_on_the_allow_list`
+(a handler that reaches an agent and is on neither table fails), `every_audited_handler_writes_its_actions_and_only_after_the_agent_accepted`
+(the row is behind `if result.0.success`, after a `?`-propagated send, after the gate, once per call, never
+carries `output` / `error`), `the_route_to_audit_action_map_of_testing_md_names_every_action_and_the_allow_list`
+and `the_service_name_of_an_audit_row_is_capped_at_256_characters`. The four allowed service snapshots
+(`control_service_{restart_as_owner,start_as_cluster_admin,stop_as_platform_admin,manager_can_restart_a_service}`)
+moved to their own database (each changes `audit_log`), and the one that probes it,
+`control_service_restart_as_owner`, now reads `audit_log rows 3 -> 4`, the only snapshot re-recorded; no
+response changed and the swagger spec is untouched (it lists no audit action).
+
+**Failed-audit rule (the same as VEZHA-104 / 217, stated once).** The helper `audit_server_write` only logs
+and counts (`audit_write_failures`, `record_audit_write_failure`) a failing insert: the action the caller
+asked for is never failed by it and the 200 / the reply is unchanged; the price is that a row can be
+missing when the audit table is broken, and the gap is not silent (ERROR log, counter). This differs from the
+alert / group / favourite writes of VEZHA-106, whose row is part of the statement (a failing insert fails
+the write). Test: `a_failing_audit_write_never_fails_service_control` (a trigger that raises on every insert,
+then repaired: nothing was recorded while broken, a row again afterwards), next to
+`a_failing_audit_write_never_fails_the_container_log_read_control_or_prune` and the session variant.
+
+**Owner notes (decisions left open, nothing here is decided for the owner).**
+- **Container log reads ARE audited (`ContainerLogsRead`), against the text of VEZHA-142.** The ticket
+  asked for them to stay unaudited ("read, not an administrative change"); VEZHA-217 had already
+  integrated the row (metadata `{container_id, tail}`, never the log), with tests and snapshots, because
+  logs commonly carry credentials and the read is Admin-only. This ticket kept the integrated behaviour
+  and did not remove it; removing it is one `if` in `get_container_logs` plus the VEZHA-217 tests, owner's call.
+- **Service control cannot write a row today.** The agent has no arm for commands 1 / 10 / 11 (VEZHA-198,
+  see the table of what the agent does with each command above), so against the real agent every call is a
+  504 and no row appears. The row is written the day the agent answers `success: true`, which is what the
+  fake agent of the tests does.
+- **504 and unparsable replies are NOT recorded for these routes.** A timeout (504 `0x000D0013`,
+  `0x000D0015`) or an unparsable NATS reply (`0x00FF000D`) means the command may or may not have run.
+  The integrity writes record such a call as `outcome: unknown` (VEZHA-211); service control, container
+  control and prune do not, so an operator who sees a 504 cannot find it in the audit log. Pinned by
+  `a_remote_action_that_times_out_writes_no_audit_row`. Reason for not extending VEZHA-211 here: the
+  service route would write an unknown row for every click, since its command never runs; for the docker
+  routes it is a one-wrapper change (`run_agent_json_command_audited` has the shape) if the owner wants it.
+- **The client address is the trusted one.** The `X-Forwarded-For` trust question of the VEZHA-104 scope
+  note is closed by VEZHA-209 (the rightmost entry of the trusted proxy, or the TCP peer; a forged
+  left-hand entry is never recorded, `the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one`);
+  the rows of service control use the same helper, so the same rule.
+- **Sessions are recorded on attempt.** `VncOpen` / `DockerExecOpen` are written once an agent can be reached,
+  before the agent confirms the start (a stream has no reply), so a start the agent refuses still leaves an
+  open and a close row (VEZHA-217, kept).
+- **`upgrade_agent` is unaudited** (see the allow-list above).
+- Rows per call are unbounded for an Admin (retention is VEZHA-206).
+
+**QA additions (VEZHA-142 QA).**
+- The inventory guard reads source text, so it is proven on planted source, not only on `main.rs`:
+  `the_sweep_finds_a_new_handler_however_it_reaches_the_agent` plants handlers that reach the agent
+  through `agent_hub.send_command`, `fire_command_on_tunnel`, the NATS relay sender, a `pub(crate)` /
+  `pub` signature, a name that began like a sender (`run_terminal_...`: the sender exemption is by exact name
+  now, not by prefix) and an `impl` block, and each is a finding. The first version of the guard (sender
+  markers `execute_agent_command(`, `run_agent_json_command*(`, `.fire_command(`, the three session runners; a
+  name-prefix exemption; `fn` / `async fn` at column zero only) was defeated by a planted
+  `state.agent_hub.send_command(..)` handler (green). `only_main_rs_and_the_hub_module_touch_the_agent_hub`
+  closes the other hole: a handler in a new production module is outside `main.rs`, so only `main.rs`
+  and `grpc_modes` (the hub) may name the hub. What the guard still cannot see: a handler that reaches
+  the agent only through a NEW sender function it calls (the sender itself is then flagged, and is to be
+  added to `INFRASTRUCTURE` and its call to `REACHES_AN_AGENT`, or its callers go unswept), and an audit row that is written but whose condition
+  is wrong in a way no textual check can tell (that is the database tier's job).
+- The service control row follows the agent's `success` flag only, over the local stream
+  and over the NATS relay (`service_control_over_the_nats_relay_writes_its_row_only_for_a_success`). A reply
+  of `success: true` that carries an error text, or an output of `{"ok": false}`, writes a row: the
+  integrity writes would call that a refusal (`agent_reply_accepted`), these four routes do not read the
+  text. The real agent never sends that mix (every failure is `success: false` with an error text, `agent/src/grpc/stream.rs`),
+  so nothing is lost today; if a future agent answers in the integrity style on these commands,
+  use `agent_reply_accepted` here too.
+- A container start or stop the Docker API answers with 304 (already started, already stopped) is
+  `success: true` at the agent (`docker_post` accepts 304), so it leaves a row although nothing
+  changed; the integrity writes skip an answered no-op (VEZHA-211). Kept: it is an honest record of an
+  accepted attempt.
+- The OpenAPI text of the service control route does not mention the audit row (the sibling container
+  and integrity routes do) and the route is listed there without the cluster segment. Left as it is: the
+  swagger spec is pinned (100751 bytes) and this ticket does not change a contract.
+- Name edge cases: `the_audited_service_name_is_the_validated_name_whole_and_a_refused_name_writes_nothing`
+  (256 characters recorded whole; 257 / 600 characters, non-ASCII, a right-to-left override, NUL, a line
+  feed, a space, a leading `-` and `/` are refused with 400 before anything is sent or written). The 256
+  character cap of `audit_service_name` is therefore a second line of defence that no request can reach.
+
+**TL review (VEZHA-142 TL).** Verdict of the review: the `control_service` row is right (after the agent
+answered `success: true`, behind the `?`-propagated send, once per call, the server's own cluster from
+the role gate, the caller as actor, the stamped client address, `{service_name}` only, a failing insert
+is logged and counted and never fails the call, as in the sibling routes). Decisions on the questions
+the QA left open (an owner can overrule each; nothing was changed in production beyond `control_service`):
+- **`ContainerLogsRead` stays.** The ticket text ("logs stay unaudited") predates VEZHA-217. Container
+  logs commonly carry credentials and personal data, which is why VEZHA-141 made the read Admin-only; a
+  read of that data by an Admin is exactly what an audit trail is for, the row is metadata only (id and
+  tail, never the log, canary-tested), and removing it would undo an integrated, tested behaviour of
+  another ticket. The text of VEZHA-142 should be amended to say logs ARE audited.
+- **504 / unparsable replies on the docker routes: NOT done in this ticket, and recommended as a follow-up.**
+  The ticket names service control as its only production change, and recording `outcome: unknown` for
+  `control_container` / `prune_docker_images` changes VEZHA-217 behaviour that
+  `a_remote_action_that_times_out_writes_no_audit_row` pins (so it needs its own tests, its own DB-tier
+  run and an owner decision on the metadata shape). It is a real gap, not a theoretical one: a container
+  stop or restart can outlast the 30 s wait (Docker's own stop grace plus the start), so a 504 for a
+  container that was in fact restarted leaves no row. Do it for the two writes only (control, prune), by
+  the shape of `run_agent_json_command_audited` / `unknown_outcome_reason`; not for the log read (a read)
+  and not for service control while the agent has no arm for it (`_ => {}` in `agent/src/grpc/stream.rs`:
+  every call is a 504, an `unknown` row per click would describe a command that never ran).
+- **`upgrade_agent` stays on the allow-list for this ticket, but it is a real gap and a follow-up is
+  recommended.** The route replaces the agent binary of a host (Admin-only). Reasons it was not added
+  here: it is outside the ticket's stated production change, it needs a new audit action, a changed
+  snapshot (`upgrade_agent_as_owner` and the upgrade cases of the clusters suite) and a full database
+  tier run, and what is recorded would be the dispatch, not the upgrade (the 202 does not wait). What
+  makes the gap smaller than "arbitrary code": the caller cannot choose the binary or the URL (VEZHA-225:
+  the base URL is configuration), and the agent checks the sha256 and the Ed25519 signature before it
+  swaps itself. The shape of the follow-up: one row `AgentUpgrade` with `{target_version}` after the
+  dispatch (`fire_command` or the relay publish returned `Ok`), written with `audit_server_write` under
+  `server.cluster_id`, moved from `ALLOWED_WITHOUT_ROW` to `AUDITED`. A correction to the earlier text:
+  the agent DOES answer the command (a `CommandResult` after the verification); the route just does not
+  wait for it.
+- **A container start / stop answered by Docker with 304 writes a row, and a `success: true` carrying an
+  error text writes a row: kept** (as the QA noted: the real agent never mixes them, and the row says
+  "an accepted attempt").
+- **Service control is dead code against the real agent today** (no arm for commands 1 / 10 / 11, every
+  call is a 504 and writes nothing). The row is proven against the fake agent and over the NATS relay
+  only; it will first appear in production the day the agent gets the arm. Reading the plain guard
+  `every_audited_handler_writes_its_actions_and_only_after_the_agent_accepted`: the checks are textual
+  (the guard condition, the order, the `?`, one write, no `output` / `error`); they were exercised with
+  planted mutations (a row written whatever the agent said, an action name changed, an unaudited new
+  handler: each fails the plain tier or the database tier).
+- **The fake agent connect waits are load-robust now.** `service_control_leaves_one_metadata_only_audit_row_each`
+  timed out once at 10 s waiting for the fake agent's stream inside a 358 s suite run on a loaded host.
+  The waits of `FakeAgent::connect_on` (client ready, stream open, welcome) and of
+  `connect_with_telemetry` (first telemetry in the hub) used the fixed 10 s `STEP`; they are database
+  and network work that scales with the load, so they use `LOADED_STEP` (60 s, a hang detector) as the
+  other load-sensitive waits of the harness (`fake_agent.rs`). No product code is involved.
 
 ### Server sub-resource routes and the cluster of the path (VEZHA-145)
 
@@ -5456,6 +5630,116 @@ NATS, and its agent kept the shells of the tunnels the hub had closed. Now `Agen
   at the registration, so they read `AgentHub::stream_cleanups` before the newer stream connects.
   The snapshot `grpc/duplicate_connection.snap` is the only one that changed (4 lines replaced by 6).
 
+### gRPC suite follow-ups: the policy refresh period and geo recheck, the stream direction, the free port (VEZHA-183)
+
+Test-only leftovers of the VEZHA-49 review. No production file changed, no cfg(test) seam was added
+(`grpc_modes.rs`, the proto files and `stack/`, `ci/`, `scripts/ci/` are untouched; the swagger pin is
+unchanged).
+
+- **Reconciled first.** Item 3 was written against `duplicate_connection_and_reconnect`, which
+  VEZHA-175 renamed (`a_second_stream_for_one_server_evicts_the_first`, same snapshot name
+  `duplicate_connection`); the multi-condition assert was still there. Items 1, 2, 4 and 5 were all
+  still open (VEZHA-158/160/168 touched none of them).
+- **1. Geo recheck in the 30 s loop** (`grpc_ingress_tests/policy_refresh_tests.rs`,
+  `the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported`, DB tier). The ingress has a
+  GeoIP reader built by the test (`build_geoip`); the agent reports a DE address (the loopback peer is RU,
+  which the seed blocks globally). A refresh with nothing changed says Active (the loop looks up the
+  IP of the hello, not the peer's); a global `Country DE / Ingress` block inserted after the hello makes
+  the next refresh say Ignore with `GeoBlocked`, the hub drops the stream's telemetry under the
+  `GeoBlocked` counter, and after the block is deleted the next refresh says Active and the same stream
+  is stored again. Planted: the policy loop's `geoip` replaced by `None` fails it at the Ignore check.
+- **2. The period, exactly** (`the_policy_refresh_period_is_exactly_30_seconds`, DB tier). The paused
+  clock stops at 29 s of a period (nothing is sent, waited for 200 ms of real time so the database reads
+  of a refresh would have arrived) and takes the 30th second (the refresh must arrive, and within 700 ms of
+  real time from the welcome), twice in a row. Planted `30 -> 29` fails at "a message after 29 s"; planted
+  `30 -> 31` still sends the refresh, but only after the resumed clock has run the missing second in real
+  time (it arrives about 1.0 s after the welcome, three attempts in a row), which the 700 ms bound refuses.
+  The ticket's own "+2 s" would NOT catch 31 (the timer fires at 31 on the jump), so the exact second is
+  taken instead. Both checks are only true while less than a second of real time has passed since the
+  policy loop started (the paused clock keeps running in real time once resumed), so an attempt that is
+  slower than 700 ms from the welcome is thrown away and repeated on a new stream (3 times, then the test
+  fails with a message that names both causes: a slow machine, or a period longer than 30 s) instead of
+  being judged. It is a dedicated test, so **no snapshot label changed**:
+  `handshake_policy_refresh` keeps its 25 s / 35 s / 65 s / 95 s labels (its 25 s + 10 s jumps still
+  accept any period from 26 to 35 s; this test is the pin), and its text still says the geo recheck is
+  not exercised there, which stays true.
+- **3. `a_second_stream_for_one_server_evicts_the_first`:** `assert!(admitted_second && old_commands == 0 &&
+  new_still_open)` is three asserts with a message each (and `routed_to_new` has one). Same coverage.
+- **4. Stream direction in the inventory guard** (`RpcShape`, `rpc_shape`, `shape_violations`).
+  `rpcs_of` now reads whether the REQUEST and the RESPONSE of an rpc stream, instead of `rest.contains("(stream ")`
+  (true for either side). `every_rpc_of_the_enrollment_and_agent_control_services_is_covered_or_listed`
+  asserts the shapes (three unary Enrollment methods, `AgentStream` bidirectional);
+  `the_stream_direction_of_an_rpc_is_read_from_its_line` pins the reader (spacing, `streamer.Req` is not the
+  keyword); a line the reader cannot parse panics instead of reading as unary; and
+  `a_planted_change_of_direction_in_the_protos_is_caught_by_the_guard` plants four changes in the proto text
+  (MintCert client-streaming, JoinWithOtp server-streaming, AgentStream server-only, AgentStream
+  client-only): each is reported against its own method. The old check let the last two through
+  (`AgentStream` was still "the one that streams"). Planted on a copy with a modified proto file read by
+  the guard (MintCert made client-streaming): the guard fails. `live_view.proto` (a server-streaming
+  `Subscribe`) is out of scope of this suite, which covers the Enrollment and AgentControl services only.
+- **5. `start_on_free_port`** (`fake_agent.rs`). The servers take an address, so the port is still
+  picked by binding and releasing a listener (a listener cannot be handed over without changing
+  `run_ingress_server` / `run_enrollment_server`, which are production signatures), but the start is no
+  longer "a TCP connect succeeds" (a foreign listener answers that too). The server is run with a
+  `Shutdown` future that reports its first poll, and tonic binds the address BEFORE it first polls that
+  future (`Server::serve_with_shutdown`, tonic 0.12), so the report means THIS server holds the port; a
+  server whose bind failed ends without it and the attempt is repeated on a new port (8 attempts).
+  Plain tests: `a_port_held_by_a_foreign_listener_is_not_counted_as_ours` (the foreign port is picked first,
+  the returned one is the second), `a_free_port_is_returned_with_a_server_that_listens_on_it`,
+  `eight_foreign_ports_in_a_row_fail_the_start_with_a_message`. The "uncovered" note in
+  `http_characterization_streaming_tests.rs` was updated.
+  QA (VEZHA-183): the tonic claim was read in the vendored `tonic-0.12.3` (`Server::serve_with_shutdown`
+  builds `TcpIncoming::new(addr)`, a synchronous `std::net::TcpListener::bind` + listen, and only then
+  awaits the server loop whose `select!` first polls the stop future), for both `run_ingress_server` and
+  `run_enrollment_server`, so the first poll implies a held port and a failed bind never polls. Added
+  `servers_started_at_once_each_hold_their_own_port` (24 concurrent starts: distinct ports, each
+  answering); it is a stress guard, not a pin of the race (the kernel rarely hands one released port to
+  two pickers at once), the foreign-listener test above is the pin.
+- **Owner notes (not done, by design).**
+  - *Splitting `grpc_ingress_tests.rs` (about 14 000 lines):* not done, it conflicts with every parallel
+    gRPC ticket. New tests of this ticket went into a submodule (`policy_refresh_tests.rs`) to add no
+    conflict. Do the split (enrollment, handshake, telemetry, transport) when the board is quiet; the
+    `THIS_FILE` guards (`COVERED_METHODS` checks `async fn <name>(` in the main file only) must then
+    read the submodules too.
+  - *Stale clone databases:* not swept. A clone name `vezha_t_<uuid>` carries no creation time, so
+    "older than N hours" cannot be told from the name, and a sweep at the start of a run would drop the
+    clones of a run in progress on a shared server. The safe cleanup is the whole disposable container
+    (see "Stale databases" above).
+  - *nextest partitioning:* not done; the DB tier is about 130 s locally (2 to 4 min expected on a CI runner
+    with a tmpfs Postgres), partition only past about 5 min.
+  - CI notes of the ticket for VEZHA-50 (already in section 6): `NO_PROXY=127.0.0.1`, a Postgres superuser URL,
+    `VEZHA_UPDATE_SNAPSHOTS`, `VEZHA_TOPN_DEFAULT` and `VEZHA_PROCESS_ENTRY_LIMIT` unset.
+  - The exact-period test depends on real time being short between the welcome and the 29 s check (see
+    item 2); on a machine so loaded that three attempts in a row take more than 700 ms the test fails
+    with that message and is not a finding about the period.
+- **TL review (VEZHA-183).** The ticket's commits touch no production file (`git diff a4144b91 <ticket tip>
+  --stat`: TESTING.md, `fake_agent.rs` (cfg(test) and the test helpers), `grpc_ingress_tests.rs`,
+  `policy_refresh_tests.rs` and one note string).
+  - *`FRESH` = 700 ms kept.* Measured (4 CPUs, 8 test threads, the whole `grpc_ingress_tests` suite alongside,
+    once with a compile running too): the 29 s check comes at 201 to 202 ms of real time (the 200 ms `ABSENCE`),
+    the refresh at 30 s arrives 4 to 31 ms later, and the second period ends at 412 to 443 ms. So 400 ms of the
+    budget are the two fixed absence waits and the variable part (the database reads of a refresh) is 12 to 31 ms
+    against 290 ms of room: a host about 10 times slower still fits, and all three attempts must be slower to
+    fail. A period of 31 s delivers its refresh 1.004 to 1.007 s after the welcome in every attempt (3 of 3), so
+    the bound has about 300 ms of room on that side too; 850 ms would buy 150 ms of headroom and cost half of that
+    margin. `ABSENCE` must not be cut instead (a refresh slower than `ABSENCE` after an early timer would let a
+    29 s period pass as silent). Not changed. One residual: a stall of more than about 600 ms of the test thread
+    between the start of the policy loop and the test reading the welcome is not counted by `began` and could fire
+    the 60 s tick at the second 29 s check (a spurious failure, never a false pass).
+  - *Geo test.* Each `World::create` is its own clone of the template database (`TestDb`, dropped on success,
+    error and panic), so the `global_geo_blocks` row of `the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported`
+    lives in a database nobody else reads, and the test deletes it itself before its last check. The three refreshes
+    land on the ticks at 30, 60 and 90 s of the interval (burst catch-up): each jump takes exactly one.
+  - *`start_on_free_port`* waits for the bind signal with `LOADED_STEP` (a hang detector, like the other waits of
+    the fake agent since VEZHA-142), not `STEP`.
+  - *Mutations (TL, on throw-away copies, all caught):* policy loop `geoip` -> `None` (the geo test fails at the
+    Ignore check); interval 31 s (the period test: three attempts of 1.004 to 1.007 s each, then the slow-machine
+    panic); interval 29 s ("a message after 29 s of the period"); `rpc_shape` reading the request for the server
+    side (`the_stream_direction_of_an_rpc_is_read_from_its_line` and
+    `a_planted_change_of_direction_in_the_protos_is_caught_by_the_guard` fail); `start_on_port_from` counting a
+    server whose bind failed as ready (`a_port_held_by_a_foreign_listener_is_not_counted_as_ours` and
+    `eight_foreign_ports_in_a_row_fail_the_start_with_a_message` fail).
+
 ### Caller classes of the pool and its cooldown (VEZHA-251)
 
 `PgPool::get` is `get_as(CallerClass::Standard)`; the four unauthenticated gRPC entry points
@@ -7336,6 +7620,200 @@ received message with compressed-flag but no grpc-encoding was specified") and `
 `Unexpected EOF decoding stream.` / `Timeout expired` reach an unauthenticated caller unscrubbed on both servers, in
 both versions (the scrub of Enrollment covers decode errors and the size limit only); they name no code path of ours.
 The dev's note above says `matchit` 0.7.1 was removed; the lock had 0.7.3.
+
+### Authentication before extractor errors (VEZHA-94)
+
+Before: every authenticated handler authenticates INSIDE its body (`require_user` / `require_admin` /
+`require_prometheus_auth` / the token read of the four streaming routes) and takes its `Json`, `Query`,
+`Path` and `WebSocketUpgrade` extractors as arguments. axum runs extractors before the body, so an
+anonymous request with a body or query that does not fit got the extractor's text/plain 400 / 422
+(`missing field `clusterId``, `page: invalid digit`, `Invalid URL`...) instead of the 401 of a
+well-formed anonymous request: the shape of the admin and cluster APIs was readable without a credential.
+
+**The choice: one layer, `src/auth_first.rs`** (`authenticate_before_extractor_errors`, the innermost
+`.layer` of `build_router`, one line in `route_inventory.snap`). The alternatives were (a) reorder
+arguments or wrap every extractor in a `Result` and map after `require_*` in ~110 handlers (invasive, and
+nothing app-wide stops the next handler from doing it the old way), and (b) a layer that authenticates
+EVERY request before the handler (a second OIDC userinfo call on every good request; the credential
+check is not a header read, it asks the identity provider and the database). The layer instead lets the
+request run and acts ONLY on an answer that is an extractor refusal (status 400 / 413 / 415 / 422 / 426
+with a `text/plain` body; every `ApiError` is JSON) on a route that needs a credential:
+
+- no valid credential: the answer becomes the one the route's own handler gives a well-formed
+  anonymous request, byte for byte, by calling the SAME functions (`require_user`,
+  `require_prometheus_auth`, `require_user_from_token`, `require_allowed_ws_origin`): 401 `0x00010023`
+  `missing bearer token` (every `require_user` / `require_admin` route), `0x000A0001` (Prometheus),
+  `0x0008000A` (admin dashboard), `0x000E0001` (historical stream), `0x000E0004` (live telemetry),
+  `0x000B0001` / `0x000B0002` / `0x000B0003` (terminal / VNC / exec: `missing token`), the 401 of an
+  invalid token as the credential check words it, and on the four upgrade routes the 403 `0x000B0004`
+  of a foreign `Origin` first (VEZHA-144);
+- a valid credential: the extractor's own answer stays, unchanged (the authentication ran a second time,
+  only for a request an extractor refused, never for a good one). A credential that is refused for another
+  reason than being no credential (a blocked or deleted account 403, a database that cannot answer 503)
+  also keeps the extractor's answer: only a 401 replaces it.
+
+Not touched: public routes (`/healthz`, `/api/health`, `/api/downloads/*`, `/api/auth/*`
+except `/api/auth/me`, Swagger, the SPA): their extractor refusals are their own gate and stay (login
+`{}` is still a text/plain 422). `/metrics` is NOT public (its handler asks for the Prometheus credential,
+`require_prometheus_auth`) but is not gated by the layer either: it is outside `/api` and takes no extractor
+(`State` and `HeaderMap` only), so there is no extractor refusal to answer; the test files list it with the
+public routes only because of that. A `Query` or `Json` added to `serve_metrics` must add a `Gate::Prometheus`
+arm for `/metrics` in `Gate::of` and take it out of the test lists. The refusals of the WebSocket upgrade extractor itself (`Connection
+header did not include 'upgrade'`, 426 ...) stay on the four upgrade routes: they are the protocol's
+answer, name nothing of the API, and `ws_origin_tests` / `http_characterization_admin_tests` pin that a
+request that is no handshake is answered by the upgrade extractor before the Origin and the token (the
+`Origin` is no oracle). A bad PATH id on those routes is refused by the `Path` extractor before the upgrade
+one and does become the 401 (or the Origin 403).
+
+**Tests** (`src/auth_first_tests.rs`, plain tier, in-memory app + OIDC stub, 9 tests; DB tier: one
+assertion changed): the list of routes comes from the router inventory (`characterization::inventory_routes`)
+minus a public list written in the test, so a NEW route is tested as an authenticated one until someone
+lists it as public. For each of the 115 authenticated routes, with a valid and with a non-UUID id in every
+path parameter, it sends 6 (GET) or 12 (other methods) inputs (as is, five bad queries, and for non-GET six bodies: truncated
+JSON, `{}`, `[]`, wrong types, `text/plain`, no content type): 2148 requests anonymous (all must be the
+route's 401, the exact `{code, error}` JSON per family, written out in the test and cross-checked with the
+well-formed anonymous rows the streaming and `matrix_memory_anonymous_*` snapshots already pin), the same
+with two invalid tokens (the 401 of `GET /api/auth/me` with the same token), an expired token, the foreign
+Origin on the upgrade routes, and for two valid tokens (user, admin) never a 401 and at least 300
+extractor refusals still visible, plus three exact texts (`POST /api/clusters` missing `name`, admin
+`GET /api/platform-admin/customers?page=-1`, a plain user's `POST /api/platform-admin/licenses {}`), plus
+the public routes (login / register / refresh / oidc-exchange `{}` still a 422 text/plain). Unit tests pin
+the gate table and the refusal shape. The well-formed anonymous baseline cannot be taken from the router
+in-process for the same request (the layer is on every request, and the upgrade routes cannot upgrade
+without a socket), so it is the written table; the well-formed 401s over a real socket are the DB-tier
+`*_anonymous` streaming snapshots and `ws_origin_tests`.
+
+**Planted failures** (on a copy, each run of `cargo test auth_first`): the layer removed from `build_router`
+(= the behaviour before this ticket: an extractor before the authentication; 4 of the 9 tests fail: the
+anonymous matrix, the invalid-token matrix, the expired token, the foreign Origin); the Prometheus family
+dropped from the gate table (4 fail: the matrices, the gate table, the inventory cross-check); 422 dropped from
+the refusal statuses (4 fail: the matrices, the expired token, the refusal-shape test).
+
+**Snapshot rows re-recorded** (only anonymous rows; every one was a text/plain 4xx naming a field, now the
+401 `0x00010023` `missing bearer token`):
+`alerts/create_alert_rule_bad_body_is_rejected_before_authentication` (POST alert-rules `{}`, was 422 naming
+`clusterId`), `alerts/forensic_start_bad_body_is_rejected_before_authentication` (POST forensic-report
+`{"days":-1}`), `alerts/list_incidents_bad_page_is_rejected_before_authentication` (`?page=abc`, was 400),
+`clusters_servers/create_cluster_bad_body_is_rejected_before_authentication` (POST clusters `{}`),
+`platform_admin/ip_stick_mode_bad_body_is_rejected_before_authentication` (PUT ip-stick-mode `{}`). The case
+names are kept (the old name now reads as the ticket title). Also `route_inventory.snap` (one new layer line)
+and the DB-tier assertion in `every_boundary_of_a_licence_duration_is_answered_and_none_panics` (the
+anonymous 422 is the 401 now). The snapshots of authenticated callers (`*_rejected_by_the_extractor`,
+`list_customers_invalid_page_is_rejected_by_the_extractor`, ...) are unchanged. The Swagger pin does not
+change (no route and no documented answer changed: 100751 bytes, sha256 77007a05...).
+
+**Owner notes (no change here):**
+1. A signed-in user who is NOT a platform admin still reads the extractor's message on an admin route
+   (`POST /api/platform-admin/licenses {}` is a 422 naming the field, not the 403 of the role gate), because
+   the role is checked inside the handler, after its extractors. The ticket's scope is the anonymous caller
+   (AC 2 also says an authenticated caller keeps today's 4xx); making the 422 a 403 for a non-admin would be
+   a role check in the layer, which needs the path-to-role mapping the handlers own today.
+2. The layer decides "extractor refusal" by shape (refusal status + `text/plain`). A new handler that
+   turns a rejection into its OWN JSON error BEFORE it authenticates would not be caught by the layer; the
+   inventory test, which sends malformed input to every authenticated route, is what catches it.
+3. The customer list (`GET /api/platform-admin/customers`) still silently ignores an unparsable `from` /
+   `to` (VEZHA-193 owns that), an unknown `sortField` / `sortOrder` (falls back to creation time /
+   descending) and clamps `pageSize` (to 200) without saying so; `page=abc` / `page=-1` are the extractor's
+   400. All of it is pinned by `list_customers_invalid_dates_are_ignored`,
+   `list_customers_unknown_sort_field_falls_back_to_creation_time`,
+   `list_customers_page_size_is_clamped_to_200` and left as it is: a 400 for each would be a visible
+   contract change owned by the list's ticket, not by this one.
+
+**QA of VEZHA-94 (`src/auth_first_qa_tests.rs`, 10 plain tests + 2 `db_*`).** One defect found and fixed: on the four
+upgrade routes the layer read the refusal body with a 256-byte limit and, when the read failed (the `Path`
+refusal repeats the offending segment, so `GET .../servers/<300 characters>/terminal` is longer), put an EMPTY
+body back; a caller with a VALID token got a 400 with no text. The body is now read whole and put back
+(`to_bytes(body, usize::MAX)`; it is the in-memory text of a rejection). The developer's matrix skipped the
+upgrade routes for valid tokens, so it did not see it; `a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token`
+fails on the old code. Also driven, all green, none found a bypass: sixteen presentations of the credential
+(`Bearer` with nothing, `Bearer ` with an empty token, lower-case `bearer`, `Basic`, two `Authorization` headers
+in both orders, the `auth_token` cookie valid / garbage / empty, a token only in the query or in another header)
+against the answer of the SAME request with a well-formed body (the layer must say what the handler says);
+`?token=a&token=b`, which is the only way to make the QUERY extractor of the four streaming routes refuse (the
+matrix's bad queries carry no `token` key and unknown keys are ignored); 8 methods (HEAD, OPTIONS, TRACE, PATCH ...)
+x 2 ids x 8 inputs on every authenticated path (no anonymous plain-text refusal except the fixed upgrade ones);
+odd paths (trailing and double slash, upper case, percent-encoding, dot segments); a 3 MiB body with four content
+types, sized and chunked (413 with a valid token, 401 anonymous); the identity provider failing (userinfo 500 / 502 /
+503: the same 401 as the handler gives a good request; an unusable key set: the extractor's text stays); the
+foreign / `null` / repeated Origin; and the count of questions to the identity provider (below).
+DB tier: a blocked or deleted account keeps the extractor's text (and its own 403 for a good request), and a
+refused token provisions nobody.
+Planted failures of QA, each caught: wrong code in the Terminal gate (the anonymous matrix), 422 dropped from the
+statuses (5 tests), an always-replacing layer (the authenticated matrix), "any refusal status replaces" instead of
+"only a 401" (the DB test of a blocked account), the old 256-byte read (the long-text test).
+
+**QA owner notes (VEZHA-94):**
+1. Cost. The credential check is a call to the identity provider's userinfo endpoint (plus our database), not a
+   header read. A request with no credential at all never reaches it (0 calls; pinned). A request with ANY bearer
+   token or `auth_token` cookie that also fits no extractor now makes exactly ONE call, as a well-formed one always
+   did; before VEZHA-94 a malformed request with a garbage token made none. So an anonymous flood of malformed
+   requests with a random token costs the same as one of well-formed requests (nothing new is reachable), but the
+   cheap class is gone. A per-client limit on failed credentials would be a separate ticket (the login routes have
+   one, the authenticated routes none). A request an extractor does not refuse makes ONE call, not two (pinned).
+2. Side effect. Authenticating a valid token of a user the store has not seen creates its `app_users` row, so a
+   first request that is malformed now provisions the user (before: nothing). Same as a well-formed first request;
+   pinned by `db_a_valid_token_of_a_new_user_is_provisioned_by_a_malformed_request_too`.
+3. During an identity-provider outage a caller with a good token and a malformed body gets the 401 of the userinfo
+   family (`0x0001001D` / `0x0001001F`), not its 4xx; that is what its well-formed request gets, so it is consistent,
+   but it is a change for that caller. A database outage keeps the extractor's text (the layer only answers a 401).
+4. The five re-recorded snapshot cases and several tests keep the name `..._is_rejected_before_authentication`, which
+   is now the opposite of what they pin. Renaming changes the snapshot file names; left to the owner.
+5. `Request method must be `GET`` (405, `MethodNotGet`) is in the layer's list of upgrade texts but 405 is not in its
+   status list, so that entry is never consulted; harmless (a 405 is left alone either way).
+6. An anonymous caller can still make the server buffer up to 2 MiB of a well-formed JSON body before the 401 (the
+   `Json` extractor runs first); not part of this ticket.
+
+**TL review of VEZHA-94 (security lead).** The layer calls the SAME functions as the handlers (`require_user`,
+`require_prometheus_auth`, `extract_bearer_token` + `require_user_from_token` for the four stream routes, whose
+`extract_streaming_token` ignores the query token, and `require_allowed_ws_origin`), only a 401 replaces an
+answer, and the layer sits innermost: the CSRF guard and the client-address layer (the only other layers; the
+router has no CORS, body-limit, tracing, request-id or rate-limit layer, the limits are in the handlers and the 2 MiB
+body limit is the extractors') run outside it, so a cookie caller with no CSRF token gets the CSRF 403 before any
+extractor, as before. One defect found and fixed:
+
+- **The layer did not give the origin check the `Host`.** It copied three headers (`Authorization`, `Cookie`,
+  `Origin`) into the map it asks. With no `PUBLIC_BASE_URL` (the `Host` fallback of VEZHA-144) `ws_origin_allowed`
+  compares the `Origin` with the request's `Host`, found none and refused: a malformed handshake from the
+  application's OWN origin got 403 `0x000B0004` instead of the 401 of the route (anonymous) or instead of the
+  extractor's text (valid token). Not a leak and not an authentication bypass (the answer was a refusal either way),
+  but the layer said something the handler does not. The layer now keeps the whole header map
+  (`credentials_of` is `headers.clone()`: reference-counted values, no byte copied), so what the shared functions read is,
+  by construction, what the handler gives them, and a header a check starts to read later cannot be forgotten. (A
+  filtered copy that added `header::HOST` failed `no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header`,
+  which counts the production reads of `Host`: the whole-map copy needs no new read.) Pinned by
+  `a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer` (terminal, VNC, exec; anonymous 401, valid
+  token keeps the text, foreign `Origin` still 403).
+
+Decisions on the QA owner notes: **2 (a malformed first request provisions the user): accepted, no change.** The token
+was just validated by the identity provider, the row is what the caller's very next well-formed request creates, nothing
+is granted that the token does not grant, and a "validate without provisioning" path would be a second implementation of
+the credential check (the layer's whole safety is that it is NOT one). **3 (identity provider down: a good token with a
+malformed body gets the 401 of the userinfo family): accepted, no change.** It is what the same caller's well-formed request
+gets in that outage, so the answer does not depend on the body; separating "invalid" from "could not be checked" would need a
+change in `fetch_oidc_profile`, which maps a transport error to a 401 for every route (a different ticket). **1, 6**
+(cost): the cost of a token is the cost of a well-formed request with it; the 2 MiB buffering is the extractor's, before the
+layer. **4 (stale `..._is_rejected_before_authentication` names): left as an owner note, not renamed.** A rename is five
+snapshot file renames plus the keys in the `PINNED_QUESTIONABLE` tables of three suites, in a branch that other tickets
+(VEZHA-77, VEZHA-168) merge into; the cost is a misleading name, the risk is merge churn in files the other trains edit.
+**5** (the dead `Request method must be GET` entry) is harmless and left. **7** stays an owner note.
+
+The public list of the test (`is_public` in `auth_first_tests.rs` and `auth_first_qa_tests.rs`) was checked route by
+route against the handlers: `/healthz`, `/api/health`, `/api/downloads/*` and the `/api/auth/*` routes except `/api/auth/me`
+need no credential (`logout` and `refresh-cookie` have no body or query extractor; `login`, `register`, `refresh`,
+`oidc-exchange` are credential-less by design); `/metrics` is the one entry that is wrongly called public (see "Not touched"
+above: it asks for the Prometheus credential but has no extractor, so nothing is hidden today). The static
+`PROMETHEUS_BEARER_TOKEN` path of the layer is the handler's own function but cannot be driven in-process (the variable is
+process-global and the characterization suites require it unset), so it is not pinned by a test.
+
+TL runs: plain tier 1382 passed (the one failure of a loaded run, `notify::tests::a_flood_behind_a_hung_relay...`,
+is the known load flake), 1390 after the merge of the VEZHA-142 tip; the WHOLE database tier (`--ignored --test-threads 8`)
+1088 passed, 0 failed, 1250 s; fmt clean; clippy 154 in 24 groups (baseline 171 in 26, not refreshed); the Swagger snapshot
+unchanged (100751 bytes, sha256 77007a05...). Planted mutations on a copy, each caught: the layer keeps no `Host`
+(`a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer`); `/api/platform-admin/customers` public for the layer
+(the anonymous and invalid-token matrices, the inventory test, the credential-shapes test, the method sweep); fail-open on any
+present token (the invalid-token matrix, the expired token, the three QA tests); `/api/platform-admin/users` public (only
+the gate table and the inventory cross-check fail: that route has no extractor, so no matrix request can tell, which is
+correct).
 
 ## 3. Writing a test that needs a database
 

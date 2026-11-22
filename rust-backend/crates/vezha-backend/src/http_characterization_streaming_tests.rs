@@ -109,7 +109,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "`Ingress::start` (fake agent): the loopback port is picked by binding and releasing a listener, then handed to `run_ingress_server`, which takes an address and not a listener",
-        "a test-harness race, not a product one: another process could take the port between the release and the rebind. Start-up is retried up to 8 times when the server ends at once, and a connect failure is bounded; no flake was seen at 2, 8 or 16 test threads. A bound listener cannot be handed over without changing `run_ingress_server` (a production signature)",
+        "a test-harness race, not a product one: another process could take the port between the release and the rebind. Since VEZHA-183 the start is not counted ready on a TCP connect (a foreign listener would pass): it is ready when the server has bound the port itself (tonic binds before it first polls the stop signal, which tells `start_on_free_port`), and an attempt whose bind failed is retried on a new port, up to 8 times (`a_port_held_by_a_foreign_listener_is_not_counted_as_ours`). A bound listener still cannot be handed over without changing `run_ingress_server` (a production signature)",
     ),
     (
         "terminal / VNC / exec sessions over NATS for the failure paths: a NATS publish that fails, a subscribe that fails",
@@ -752,20 +752,20 @@ fn service_cases() -> Vec<Case> {
         case("control_service_restart_as_owner", "POST", SERVICE_RESTART)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
-            .shared_db()
+            .own_db()
             .probes(&[AUDIT_ALL]),
         case("control_service_start_as_cluster_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/start")
             .bearer_of(Who::ClusterAdmin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_service_stop_as_platform_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/stop")
             .bearer_of(Who::Admin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_service_manager_can_restart_a_service", "POST", SERVICE_RESTART)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_service_viewer_is_denied", "POST", SERVICE_RESTART)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
@@ -15373,4 +15373,354 @@ async fn tunnel_terminal_audit_rows_are_the_same_whichever_side_ends_the_session
             "{action}: the rows of the four endings differ"
         );
     }
+}
+
+// ---- VEZHA-142: the audit rows of the remote actions, service control included ------------------
+
+/// The `audit_log` rows of the three service control actions.
+const SERVICE_AUDIT_ROWS: &str = "SELECT count(*)::text FROM audit_log WHERE action IN \
+     ('ServiceStart', 'ServiceStop', 'ServiceRestart')";
+
+/// Every audit action the remote-action routes of this ticket write (VEZHA-142, VEZHA-217).
+const REMOTE_ACTION_AUDIT_ROWS: &str = "SELECT count(*)::text FROM audit_log WHERE action IN \
+     ('ServiceStart', 'ServiceStop', 'ServiceRestart', 'ContainerLogsRead', 'ContainerStart', \
+      'ContainerStop', 'ContainerRestart', 'DockerImagesPrune', 'VncOpen', 'VncClose', \
+      'DockerExecOpen', 'DockerExecClose')";
+
+const UNKNOWN_SERVER: &str = "11111111-1111-1111-1111-111111111111";
+
+/// One accepted service control per action leaves one row: the action of the route, the Server
+/// resource, the server's own cluster, the caller, the client address and the service name as the
+/// only metadata (never the agent's output).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn service_control_leaves_one_metadata_only_audit_row_each() {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    for (n, (action, row, who)) in [
+        ("start", "ServiceStart", Who::Manager),
+        ("stop", "ServiceStop", Who::ClusterAdmin),
+        ("restart", "ServiceRestart", Who::Owner),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!(
+            "/api/clusters/{{cluster_id}}/servers/{{server_id}}/services/nginx.service/{action}"
+        );
+        let response = call(&built, Some(who), "POST", &path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{action}");
+        assert_eq!(
+            audit_metadata(&built, row).await,
+            vec![serde_json::json!({ "service_name": "nginx.service" })],
+            "{action}"
+        );
+        assert_eq!(
+            scalar(&built, SERVICE_AUDIT_ROWS).await,
+            (n + 1).to_string(),
+            "{action}: exactly one row per call"
+        );
+    }
+    // the shape of every audit_server_write row: Server resource, the server, its cluster, a
+    // user actor and a client address
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Service%' \
+             AND resource_type = 'Server' AND resource_id = '{server_id}' \
+             AND cluster_id = '{cluster_id}' AND actor_type = 'User' AND ip IS NOT NULL"
+        )
+        .await,
+        "3"
+    );
+    // what the agent answered (the secret log line of this script) is in no column of any row
+    let everything = scalar(&built, ALL_AUDIT_TEXT).await;
+    for canary in ["hunter2", "CANARY217", "sk_live", "password"] {
+        assert!(!everything.contains(canary), "{canary}: {everything}");
+    }
+}
+
+/// The no-row cases of service control: a denied caller, an unknown server, a path of another
+/// cluster, the agent's own service, a refused name and action, an agent that refused
+/// (`success: false`) and no agent at all write nothing; the same call against an answering agent
+/// does (the zero is not a dead probe).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn service_control_writes_no_audit_row_for_a_refusal_an_unknown_server_or_an_agent_that_failed()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let base = "/api/clusters/{cluster_id}/servers/{server_id}/services";
+    for (who, _) in CONTROL_DENIED {
+        let response = call(&built, Some(who), "POST", SERVICE_RESTART, None).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?}");
+    }
+    let response = call(&built, None, "POST", SERVICE_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let unknown = format!(
+        "/api/clusters/{{cluster_id}}/servers/{UNKNOWN_SERVER}/services/nginx.service/restart"
+    );
+    let response = call(&built, Some(Who::Owner), "POST", &unknown, None).await;
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+    let other_cluster =
+        "/api/clusters/{other_cluster_id}/servers/{server_id}/services/nginx.service/restart";
+    let response = call(&built, Some(Who::Owner), "POST", other_cluster, None).await;
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+    for (path, status) in [
+        (
+            format!("{base}/vezha-agent.service/stop"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("{base}/nginx%3B%20rm%20-rf%20%2F/restart"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("{base}/nginx.service/reload"),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(response.status, status, "{path}");
+    }
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
+
+    // an agent that refused: a 200 with `success: false`, nothing was done
+    let (failing, _d2) = agent_app(AgentScript::Failing).await;
+    for action in ["start", "stop", "restart"] {
+        let path = format!("{base}/nginx.service/{action}");
+        let response = call(&failing, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{action}");
+        assert_eq!(response.json()["success"], false, "{action}");
+    }
+    assert_eq!(scalar(&failing, SERVICE_AUDIT_ROWS).await, "0");
+
+    // no agent at all: a 502, nothing was sent
+    let dirs = TestDirs::create();
+    let offline = build_database_app(&SUITE, Env::AgentOffline, &dirs).await;
+    let response = call(&offline, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(scalar(&offline, SERVICE_AUDIT_ROWS).await, "0");
+
+    // the same call against the answering agent writes its row
+    let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "1");
+}
+
+/// The failed-audit rule of VEZHA-104 / 106 / 217 for service control: the insert fails, the call
+/// does not (the failure is counted and logged by `write_audit_log_on_pool`), and nothing is
+/// recorded while the table is broken.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_write_never_fails_service_control() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    plant_failing_audit_table(&built).await;
+    for action in ["start", "stop", "restart"] {
+        let path = format!(
+            "/api/clusters/{{cluster_id}}/servers/{{server_id}}/services/nginx.service/{action}"
+        );
+        let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{action}: the audit failure failed the call: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["success"], true, "{action}");
+    }
+    repair_audit_table(&built).await;
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
+    let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "1");
+}
+
+/// A server that does not exist, or that the path names under another cluster, is refused by every
+/// audited remote action before anything is sent: no row for the container control, the prune, the
+/// log read, nor for a VNC or docker exec upgrade. (Service control: its own test above.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audited_remote_actions_write_no_audit_row_for_an_unknown_server() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mark = built.agent.as_ref().unwrap().mark();
+    let base = format!("/api/clusters/{{cluster_id}}/servers/{UNKNOWN_SERVER}");
+    for (method, path) in [
+        (
+            "POST",
+            format!("{base}/docker/containers/c0ffee0123/restart"),
+        ),
+        ("POST", format!("{base}/docker/images/prune")),
+        ("GET", format!("{base}/docker/containers/c0ffee0123/logs")),
+        (
+            "POST",
+            "/api/clusters/{other_cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/restart"
+                .to_string(),
+        ),
+        (
+            "POST",
+            "/api/clusters/{other_cluster_id}/servers/{server_id}/docker/images/prune".to_string(),
+        ),
+    ] {
+        let response = call(&built, Some(Who::Owner), method, &path, None).await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let addr = built.socket().await.addr();
+    for path in [
+        format!("{base}/vnc"),
+        format!("{base}/docker/containers/c0ffee0123/exec"),
+        "/api/clusters/{other_cluster_id}/servers/{server_id}/vnc".to_string(),
+        "/api/clusters/{other_cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec"
+            .to_string(),
+    ] {
+        let outcome = ws_connect(addr, &resolve(&built, &path), &auth(&built, Who::Owner)).await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "{path}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(scalar(&built, REMOTE_ACTION_AUDIT_ROWS).await, "0");
+    assert!(
+        sent_since(built.agent.as_ref().unwrap(), mark).is_empty(),
+        "an unknown server sent the agent something"
+    );
+    // the right server writes (the zero is not a dead probe)
+    let response = call(&built, Some(Who::Owner), "POST", PRUNE, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(scalar(&built, REMOTE_ACTION_AUDIT_ROWS).await, "1");
+}
+
+/// The 504 policy (VEZHA-142, owner note in TESTING.md): an agent that never answers makes the
+/// call a 504 after 30 s, and the service control, container control and prune routes record
+/// NOTHING for it (the integrity writes of VEZHA-211 record an `outcome: unknown` row, these do
+/// not: today's agent has no arm for service control, so such a row would describe a command
+/// that never ran, and the same rule is kept for the docker routes).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_remote_action_that_times_out_writes_no_audit_row() {
+    let (built, _dirs) = agent_app(AgentScript::Silent).await;
+    let agent = built.agent.as_ref().unwrap();
+    for (path, command) in [(SERVICE_RESTART, 1), (CONTAINER_RESTART, 14), (PRUNE, 18)] {
+        let route = IntegrityWrite {
+            method: "POST",
+            path,
+            body: None,
+            command_type: command,
+            params: "",
+            action: "",
+            admin_only: false,
+            audit: "",
+        };
+        let mark = agent.mark();
+        let response = call_through_the_command_timeout(
+            &built,
+            &route,
+            agent.wait_for("the command at the silent agent", mark, STEP, |r| {
+                matches!(r, Received::Command { command_type, .. } if *command_type == command)
+                    .then_some(())
+            }),
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0013")),
+            "{path}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(scalar(&built, REMOTE_ACTION_AUDIT_ROWS).await, "0");
+}
+
+/// VEZHA-142 QA: service control over the NATS relay (an agent on another node), the other way a
+/// command reaches the agent. The row follows the agent's `success` exactly as over the local
+/// stream: a success (a JSON output, a text output or none) leaves one row, an agent that failed
+/// (`success: false`) and a reply that is not a command result (500, `0x00FF000D`) leave none.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn service_control_over_the_nats_relay_writes_its_row_only_for_a_success() {
+    use super::characterization::AgentReply;
+    for (reply, status, row) in [
+        (AgentReply::Json, StatusCode::OK, "1"),
+        (AgentReply::NotJson, StatusCode::OK, "1"),
+        (AgentReply::Empty, StatusCode::OK, "1"),
+        (AgentReply::Failure, StatusCode::OK, "0"),
+        (
+            AgentReply::BadEnvelope,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "0",
+        ),
+    ] {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::Nats(reply), &dirs).await;
+        let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+        assert_eq!(response.status, status, "{reply:?}: {}", response.text());
+        assert_eq!(
+            scalar(&built, SERVICE_AUDIT_ROWS).await,
+            row,
+            "{reply:?}: {}",
+            response.text()
+        );
+        if row == "1" {
+            assert_eq!(
+                audit_metadata(&built, "ServiceRestart").await,
+                vec![serde_json::json!({ "service_name": "nginx.service" })],
+                "{reply:?}"
+            );
+        }
+    }
+}
+
+/// VEZHA-142 QA: the service name of a row. A name at the edge of the charset (256 characters,
+/// `@`, `\`, `:`) is recorded verbatim and whole; a name outside it (257 or 600 characters, a
+/// non-ASCII letter, a right-to-left override, NUL, a line feed, a space, a leading `-`, a `/`) is
+/// refused with 400 BEFORE anything is sent or written, so no such name ever reaches a row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audited_service_name_is_the_validated_name_whole_and_a_refused_name_writes_nothing() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let base = "/api/clusters/{cluster_id}/servers/{server_id}/services";
+    let mark = built.agent.as_ref().unwrap().mark();
+    let longest = format!("a{}", "b".repeat(255));
+    let refused = [
+        format!("{longest}b"),
+        "c".repeat(600),
+        "caf%C3%A9.service".to_string(),
+        "nginx%E2%80%AE.service".to_string(),
+        "nginx%00.service".to_string(),
+        "nginx%0A.service".to_string(),
+        "nginx%20.service".to_string(),
+        "-nginx.service".to_string(),
+        "a%2Fb.service".to_string(),
+    ];
+    for name in &refused {
+        let path = format!("{base}/{name}/restart");
+        let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{name}");
+    }
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
+    assert!(
+        sent_since(built.agent.as_ref().unwrap(), mark).is_empty(),
+        "a refused name was sent to the agent"
+    );
+    let kept = [
+        longest.clone(),
+        "a".to_string(),
+        "getty@tty1.service".to_string(),
+        "systemd-fsck@dev-disk-by%5Cx2duuid.service".to_string(),
+        "com.apple.metadata.mds".to_string(),
+    ];
+    for name in &kept {
+        let path = format!("{base}/{name}/stop");
+        let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{name}: {}",
+            response.text()
+        );
+    }
+    let recorded: Vec<String> = audit_metadata(&built, "ServiceStop")
+        .await
+        .iter()
+        .map(|row| row["service_name"].as_str().expect("a name").to_string())
+        .collect();
+    let expected: Vec<String> = kept.iter().map(|name| name.replace("%5C", "\\")).collect();
+    assert_eq!(recorded, expected, "the names of the rows");
+    assert_eq!(recorded[0].len(), 256);
 }

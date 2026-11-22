@@ -67,6 +67,7 @@ mod agent_frames_tests;
 mod enrolment_audit_tests;
 mod ingest_mode_tests;
 mod message_limits_tests;
+mod policy_refresh_tests;
 mod telemetry_ingest_tests;
 
 const SUITE: &str = "grpc";
@@ -7491,7 +7492,10 @@ async fn a_second_stream_for_one_server_evicts_the_first() {
         },
     )
     .await;
-    assert!(routed_to_new);
+    assert!(
+        routed_to_new,
+        "a command sent by the hub was not answered by the newest stream"
+    );
     let old_commands: usize = old
         .received()
         .iter()
@@ -7510,7 +7514,19 @@ async fn a_second_stream_for_one_server_evicts_the_first() {
     new.send_telemetry(from_new).await;
     wait_sample(&hub, server, 100).await;
     let new_still_open = !new.stream_ended();
-    assert!(admitted_second && old_commands == 0 && new_still_open);
+    // (VEZHA-183: one assert per condition, each with its message; a failure names the condition)
+    assert!(
+        admitted_second,
+        "the second hello of a server that is already connected was not admitted"
+    );
+    assert_eq!(
+        old_commands, 0,
+        "the evicted stream received a command: the hub routed it to the OLD registration"
+    );
+    assert!(
+        new_still_open,
+        "the new stream was ended by the server (the eviction cancelled the wrong stream)"
+    );
     // the cleanup of the evicted stream runs and leaves the new registration alone
     within("the evicted stream's cleanup", STEP, async {
         while hub.stream_cleanups() < 1 {
@@ -13783,8 +13799,63 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-/// `(service, rpc name, bidirectional streaming)` read from a proto file.
-fn rpcs_of(proto: &str) -> Vec<(String, String, bool)> {
+/// Which side of an rpc streams (VEZHA-183: the guard used to ask `rest.contains("(stream ")`,
+/// which is true for a client-streaming AND for a server-streaming method, and for the
+/// request alone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RpcShape {
+    /// `rpc M(stream Request) ...`
+    client_streams: bool,
+    /// `rpc M(...) returns (stream Response)`
+    server_streams: bool,
+}
+
+impl RpcShape {
+    const UNARY: RpcShape = RpcShape {
+        client_streams: false,
+        server_streams: false,
+    };
+    const BIDIRECTIONAL: RpcShape = RpcShape {
+        client_streams: true,
+        server_streams: true,
+    };
+}
+
+/// Whether the parenthesised type of an rpc starts with the keyword `stream` (a type is one
+/// name, so `stream` followed by another word is the keyword, never a type called `stream`).
+fn type_group_streams(group: &str) -> bool {
+    let mut words = group.split_whitespace();
+    words.next() == Some("stream") && words.next().is_some()
+}
+
+/// The shape of one rpc from the text after `rpc `: `Name(<request>) returns (<response>);`.
+/// Panics on a line that does not have both groups, so a proto written in a way this reader does
+/// not understand fails the guard instead of being read as unary.
+fn rpc_shape(rest: &str) -> RpcShape {
+    let group_after = |from: &str| -> String {
+        let open = from
+            .find('(')
+            .unwrap_or_else(|| panic!("no `(` in `rpc {rest}`"));
+        let close = from[open..]
+            .find(')')
+            .unwrap_or_else(|| panic!("no `)` in `rpc {rest}`"))
+            + open;
+        from[open + 1..close].to_string()
+    };
+    let request = group_after(rest);
+    let after_request = &rest[rest.find(')').expect("the request group is closed") + 1..];
+    let returns = after_request
+        .find("returns")
+        .unwrap_or_else(|| panic!("no `returns` in `rpc {rest}`"));
+    let response = group_after(&after_request[returns + "returns".len()..]);
+    RpcShape {
+        client_streams: type_group_streams(&request),
+        server_streams: type_group_streams(&response),
+    }
+}
+
+/// `(service, rpc name, shape)` read from a proto file.
+fn rpcs_of(proto: &str) -> Vec<(String, String, RpcShape)> {
     let mut out = Vec::new();
     let mut service = String::new();
     for line in proto.lines() {
@@ -13793,10 +13864,30 @@ fn rpcs_of(proto: &str) -> Vec<(String, String, bool)> {
             service = rest.trim_end_matches('{').trim().to_string();
         } else if let Some(rest) = line.strip_prefix("rpc ") {
             let name = rest.split('(').next().unwrap().trim().to_string();
-            out.push((service.clone(), name, rest.contains("(stream ")));
+            out.push((service.clone(), name, rpc_shape(rest)));
         }
     }
     out
+}
+
+/// What the suite is written for: the three Enrollment methods are unary, AgentStream is the one
+/// bidirectional stream. A method that changes direction (a unary one made client- or
+/// server-streaming, AgentStream made one-sided) is a different protocol for the agent and for
+/// the tests that drive it with `raw_unary` and `FakeAgent`. The services this suite does not
+/// cover (`live_view.proto`: a server-streaming `Subscribe`) are out of its scope.
+fn shape_violations(rpcs: &[(String, String, RpcShape)]) -> Vec<String> {
+    rpcs.iter()
+        .filter_map(|(service, method, shape)| {
+            let expected = if method == "AgentStream" {
+                RpcShape::BIDIRECTIONAL
+            } else {
+                RpcShape::UNARY
+            };
+            (*shape != expected).then(|| {
+                format!("{service}/{method} is {shape:?}, the suite is written for {expected:?}")
+            })
+        })
+        .collect()
 }
 
 #[test]
@@ -13842,9 +13933,119 @@ fn every_rpc_of_the_enrollment_and_agent_control_services_is_covered_or_listed()
             "COVERED_METHODS names {service}/{method}, which is not in the protos"
         );
     }
-    // only AgentStream streams, in both directions
-    let streaming: Vec<&str> = rpcs.iter().filter(|r| r.2).map(|r| r.1.as_str()).collect();
-    assert_eq!(streaming, ["AgentStream"]);
+    // only AgentStream streams, and in BOTH directions (VEZHA-183: the direction is read, not
+    // just the word `stream`); the three Enrollment methods are unary
+    let shapes: Vec<(&str, RpcShape)> = rpcs.iter().map(|r| (r.1.as_str(), r.2)).collect();
+    assert_eq!(
+        shapes,
+        [
+            ("JoinWithOtp", RpcShape::UNARY),
+            ("ReconnectWithOtp", RpcShape::UNARY),
+            ("MintCert", RpcShape::UNARY),
+            ("AgentStream", RpcShape::BIDIRECTIONAL),
+        ]
+    );
+    assert_eq!(shape_violations(&rpcs), Vec::<String>::new());
+}
+
+#[test]
+fn the_stream_direction_of_an_rpc_is_read_from_its_line() {
+    let shape = rpc_shape;
+    let client_only = RpcShape {
+        client_streams: true,
+        server_streams: false,
+    };
+    let server_only = RpcShape {
+        client_streams: false,
+        server_streams: true,
+    };
+    assert_eq!(shape("M(Req) returns (Resp);"), RpcShape::UNARY);
+    assert_eq!(shape("M(stream Req) returns (Resp);"), client_only);
+    assert_eq!(shape("M(Req) returns (stream Resp);"), server_only);
+    assert_eq!(
+        shape("M(stream Req) returns (stream Resp);"),
+        RpcShape::BIDIRECTIONAL
+    );
+    // spacing and a trailing options block do not matter
+    assert_eq!(
+        shape("M( stream  Req )returns( stream Resp ){}"),
+        RpcShape::BIDIRECTIONAL
+    );
+    assert_eq!(
+        shape("M(Req) returns (Resp) { option x = 1; }"),
+        RpcShape::UNARY
+    );
+    // a type that merely starts with the letters is not the keyword
+    assert_eq!(shape("M(streamer.Req) returns (Resp);"), RpcShape::UNARY);
+    assert_eq!(shape("M(Req) returns (streams.Resp);"), RpcShape::UNARY);
+}
+
+#[test]
+#[should_panic(expected = "no `returns`")]
+fn an_rpc_line_the_reader_does_not_understand_fails_instead_of_reading_as_unary() {
+    rpc_shape("M(stream Req)");
+}
+
+#[test]
+fn a_planted_change_of_direction_in_the_protos_is_caught_by_the_guard() {
+    // The old check (`rest.contains("(stream ")`) said "streaming" for any of these and still
+    // passed for the last one: AgentStream made server-only is still "the one that streams".
+    let live = || {
+        let mut rpcs = rpcs_of(PROTO_ENROLLMENT);
+        rpcs.extend(rpcs_of(PROTO_AGENT_CONTROL));
+        rpcs
+    };
+    assert_eq!(
+        shape_violations(&live()),
+        Vec::<String>::new(),
+        "the live protos"
+    );
+    let planted = |proto: &str, from: &str, to: &str| {
+        assert!(
+            proto.contains(from),
+            "the planted text `{from}` is not in the proto"
+        );
+        let mut rpcs = rpcs_of(&proto.replace(from, to));
+        rpcs.extend(rpcs_of(if proto == PROTO_ENROLLMENT {
+            PROTO_AGENT_CONTROL
+        } else {
+            PROTO_ENROLLMENT
+        }));
+        shape_violations(&rpcs)
+    };
+    for (proto, from, to, culprit) in [
+        (
+            PROTO_ENROLLMENT,
+            "rpc MintCert(MintCertRequest)",
+            "rpc MintCert(stream MintCertRequest)",
+            "Enrollment/MintCert",
+        ),
+        (
+            PROTO_ENROLLMENT,
+            "returns (JoinWithOtpResponse)",
+            "returns (stream JoinWithOtpResponse)",
+            "Enrollment/JoinWithOtp",
+        ),
+        (
+            PROTO_AGENT_CONTROL,
+            "returns (stream ServerToAgent)",
+            "returns (ServerToAgent)",
+            "AgentControl/AgentStream",
+        ),
+        (
+            PROTO_AGENT_CONTROL,
+            "rpc AgentStream(stream AgentToServer)",
+            "rpc AgentStream(AgentToServer)",
+            "AgentControl/AgentStream",
+        ),
+    ] {
+        let violations = planted(proto, from, to);
+        assert_eq!(violations.len(), 1, "{from} -> {to}: {violations:?}");
+        assert!(
+            violations[0].starts_with(culprit),
+            "{from} -> {to}: {violations:?}"
+        );
+    }
 }
 
 #[tokio::test]
