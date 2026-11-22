@@ -3297,7 +3297,7 @@ planted test failed on its assertion (not on the bound) in 3 of 3 runs. The unpl
 fail alone under that load (it ran into its 25 s budget); the failure the ticket describes needs the
 rest of the suite running beside it, which was not reproduced here.
 
-**A formatted gRPC answer does not compile (any more than it passes clippy).**
+**A formatted gRPC answer is rejected by the clippy gate, and `fixed(..)` cannot take one.**
 `rust-backend/clippy.toml` lists every text-taking constructor of `tonic::Status` in
 `disallowed-methods` (`new`, `ok`, the sixteen code constructors, `from_error`, `try_from_error`,
 `with_details*`, `with_metadata`), and the only call left is `crate::fixed_status::fixed(code,
@@ -3312,9 +3312,14 @@ transport's own statuses: 2 sites) carry `#[expect(clippy::disallowed_methods, r
 `db_outage_tests.rs` (and its allow-list, and its self-test) was removed; the source pins that read
 the text of `db()` and of the throttled-OTP answers now look for `fixed(Code::.., "..")`. A formatted
 constructor reintroduced in production is a new `clippy::disallowed_methods` group, which the clippy
-gate rejects against the baseline. The guard covers what clippy lints (the backend crate, all
+gate rejects against the baseline. The guard covers what clippy lints (every workspace member, all
 targets); `Status::from(io::Error)` and the other `From` conversions are not constructors of a
-text and stay allowed.
+text and stay allowed. The guard lives only in the clippy gate: a plain `cargo build` / `cargo
+test` accepts a formatted `Status::internal(format!(..))` (the removed scan ran under `cargo
+test`), and a bare `#[allow(clippy::disallowed_methods)]` bypasses it (the one in
+`crates/mock-agent/src/main.rs`, on tonic's generated client, is the only one). Also not banned:
+`Status::from(io::Error)` and `Status::from(h2::Error)`, which put the error's text on the wire
+(no caller uses them today): an owner decision whether to ban them or wrap them.
 
 ### Hello replay memory (VEZHA-159)
 
