@@ -290,27 +290,39 @@ async fn database_a_foreign_and_an_unknown_group_get_one_refusal_and_create_noth
     );
 }
 
-/// An update is checked against the cluster of the STORED rule, whatever cluster the path names.
+/// An update is checked against the cluster of the STORED rule. The path names that cluster
+/// (VEZHA-121: another path answers like an unknown rule and checks and stores nothing), so the
+/// group of B is foreign to the rule of A.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_an_update_is_checked_against_the_cluster_of_the_stored_rule() {
     let w = DbWorld::new().await;
     let rule = w.created(&[]).await;
-    // the owner may touch cluster B's path? it is B's owner who owns B; the owner of A and the
-    // rule can name any path (the path is ignored), so the group of B is still foreign to A
+    let body = json!({"groupId": w.group_b.to_string()});
     let response = call(
         &w.app,
         Some(&w.owner_token),
         "PUT",
-        &rule_path(w.cluster_b, &rule),
-        &json!({"groupId": w.group_b.to_string()}),
+        &rule_path(w.fx.cluster_id, &rule),
+        &body,
     )
     .await;
     assert_refused(
         &response,
         GROUP_REFUSAL,
-        "the path names cluster B, the rule is A's",
+        "the path names cluster A, the rule is A's",
     );
+    // the path of cluster B is no way around it: the rule is not B's, so it is not found
+    let via_b = call(
+        &w.app,
+        Some(&w.owner_token),
+        "PUT",
+        &rule_path(w.cluster_b, &rule),
+        &body,
+    )
+    .await;
+    assert_eq!(via_b.status, StatusCode::NOT_FOUND, "{}", via_b.text());
+    assert_eq!(code_of(&via_b), "0X00050005");
     assert_eq!(w.stored(&rule).await.0, None);
 }
 
@@ -946,7 +958,8 @@ async fn database_the_group_check_compares_uuids_not_spellings() {
 }
 
 /// A platform admin may update another user's rule; the references are still those of the
-/// STORED rule's cluster, whichever cluster the path names.
+/// STORED rule's cluster. The path names that cluster (VEZHA-121: through another cluster's path
+/// the rule is not found, for an admin too).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_a_platform_admin_updating_someone_elses_rule_is_checked_like_anyone() {
@@ -962,36 +975,48 @@ async fn database_a_platform_admin_updating_someone_elses_rule_is_checked_like_a
     let foreign = put(w.fx.cluster_id, w.group_b).await;
     assert_refused(&foreign, GROUP_REFUSAL, "admin: a group of another cluster");
     let via_b = put(w.cluster_b, w.group_b).await;
-    assert_refused(
-        &via_b,
-        GROUP_REFUSAL,
-        "admin: the path names the group's cluster",
+    assert_eq!(via_b.status, StatusCode::NOT_FOUND, "{}", via_b.text());
+    assert_eq!(
+        code_of(&via_b),
+        "0X00050005",
+        "admin: the path names the group's cluster"
     );
-    let own = put(w.cluster_b, w.group_a).await;
+    let own = put(w.fx.cluster_id, w.group_a).await;
     assert_eq!(own.status, StatusCode::OK, "{}", own.text());
     assert_eq!(w.stored(&rule).await.0, Some(w.group_a.to_string()));
 }
 
-/// The target of an update is a member of the STORED rule's cluster, not of the cluster the path
-/// names: the owner of cluster B is no member of cluster A.
+/// The target of an update is a member of the STORED rule's cluster (the path names it, VEZHA-121):
+/// the owner of cluster B is no member of cluster A, and the path of cluster B finds no such rule.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_an_update_checks_the_target_against_the_stored_rules_cluster() {
     let w = DbWorld::new().await;
     let rule = w.created(&[]).await;
+    let body = json!({"targetUserId": w.fx.outsider.id.to_string()});
     let response = call(
         &w.app,
         Some(&w.owner_token),
         "PUT",
-        &rule_path(w.cluster_b, &rule),
-        &json!({"targetUserId": w.fx.outsider.id.to_string()}),
+        &rule_path(w.fx.cluster_id, &rule),
+        &body,
     )
     .await;
     assert_refused(
         &response,
         TARGET_REFUSAL,
-        "the path names cluster B (whose owner the target is), the rule is A's",
+        "the path names cluster A, the target is the owner of B, the rule is A's",
     );
+    let via_b = call(
+        &w.app,
+        Some(&w.owner_token),
+        "PUT",
+        &rule_path(w.cluster_b, &rule),
+        &body,
+    )
+    .await;
+    assert_eq!(via_b.status, StatusCode::NOT_FOUND, "{}", via_b.text());
+    assert_eq!(code_of(&via_b), "0X00050005");
 }
 
 /// The route and the dispatch give one verdict for every kind of user: the route's answer is the
