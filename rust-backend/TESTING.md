@@ -2030,8 +2030,47 @@ an agent that is really connected to the hub.
   production aggregate stamps a bucket with `time_bucket('1 minute', recorded_at)`, which on a
   timestamptz is the same UTC minute `date_trunc('minute')` gives, but TimescaleDB itself (real-time
   union of the aggregate with the raw table, refresh lag, compression) is not exercised (VEZHA-31).
-  The raw-sample min/max routes (`metrics-range`, the admin disk usage) only report instants and
-  feed no bucket query; `metrics-range` is not called by the frontend.
+  The admin disk usage reports an instant of the raw samples and feeds no bucket query.
+  `metrics-range` (VEZHA-20) reports the span of the 1-minute aggregate (MIN and MAX bucket of
+  `metric_samples_1m`), extended by the freshest raw sample, and the historical view calls it to bound its
+  range picker; DB tests in the clusters suite (`the_metrics_range_of_a_server_with_30_days_of_buckets_...`,
+  `a_server_with_no_metrics_has_no_range`, `raw_samples_newer_than_the_newest_bucket_...`,
+  `a_server_with_raw_samples_and_no_bucket_yet_...`, `a_server_of_another_cluster_through_this_path_...`)
+  seed the buckets and the raw samples they need.
+
+  VEZHA-31 (dropping TimescaleDB) would supersede the `metric_samples_1m` source of `metrics-range`: the
+  aggregate is a TimescaleDB continuous aggregate, and without it the range would have to be read from
+  whatever table replaces it.
+
+  **Owner note (VEZHA-20 QA found it, the TL review FIXED it).** `historical-metrics-stream` used to plan
+  its hourly chunks from `MIN`/`MAX(recorded_at)` of the RAW `metric_samples` (kept 7 days) and only then
+  read the buckets of `metric_samples_1m` inside those chunks, and it did not read `from`/`to`: the picker
+  offers the whole span of the aggregate (up to 90 days), but a preset or custom day older than the oldest
+  raw sample was never streamed. Now `metrics-range` and the stream take their span from ONE query
+  (`METRICS_RANGE_SQL` / `load_metrics_range`: `MIN`/`MAX(bucket)` of `metric_samples_1m` extended by the
+  raw samples, per server), and the stream clamps it by the optional `from` / `to` query parameters
+  (`plan_history_stream`): RFC 3339 (`Z` or an offset, fractions allowed) or a UTC time without an offset,
+  the formats of `historical-metrics`, with its semantics (the buckets with `from <= bucket <= to`, so the
+  first coarse bucket holds only the minutes from `from` on); absent or empty = the whole available range as
+  before; outside the range = clamped to it; a value that is no instant = 400 `0x000E0006` "invalid
+  datetime" (the next free code of the 0x000E family), read AFTER the cluster gate (another cluster's path is
+  refused like an unknown server whatever the query holds); `from` after `to`, or a window wholly outside
+  the range = an EMPTY stream (the `done` event alone, 0 of 0), the way `historical-metrics` answers an empty
+  window with an empty list. The events are byte for byte what they were; the route is not in
+  `swagger.json`, so the pin is unchanged. The streaming tier's seed (`seed_metrics` of
+  `http_characterization_streaming_tests.rs`) deletes the shared fixture's buckets of 2026-01-01 (suite 2's
+  data, next to raw samples of today): planned from the aggregate they would stretch every stream to the
+  `HISTORY_MAX_CHUNKS` bound and make the snapshots depend on the date. A history of 30 days of buckets
+  with 7 days of raw samples is pinned by `sse_historical_stream_delivers_the_buckets_older_than_the_raw_window`
+  (planned stream: 697 chunks for 29 days and 8 minutes; 2160 at most in production, 90 days).
+  `sse_historical_stream_honours_from_and_to`, `sse_historical_stream_refuses_an_invalid_from_or_to_and_keeps_its_gate`
+  and the plain `the_history_plan_is_the_available_range_clamped_by_the_window` pin the window. The history
+  view sends `from` / `to` as `Date.toISOString()` and keeps its own cut of the buckets as a safety net.
+  QA also pinned that the query of `metrics-range` is per server on both tables
+  (`rows_of_other_servers_never_widen_or_fill_the_range_of_this_one`) and made the view ask for the range
+  again when the server changes under it (a late answer of the server left behind is dropped) and stop
+  listening when it is destroyed.
+
 - **Historical stream: a failed chunk ends the stream (VEZHA-150).** Found by VEZHA-48: a chunk whose
   query failed was logged and sent as an EMPTY chunk (`metrics: []`), the next chunks and `done` followed,
   and the history view drew a silent gap. Now a chunk that cannot be read (its query fails, or the metrics

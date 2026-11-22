@@ -24,3 +24,12 @@
   max-width: 400px;
   margin: 24px auto;
 }
+
+.range-date {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--ant-color-border, #d9d9d9);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}
