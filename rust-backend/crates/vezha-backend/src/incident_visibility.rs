@@ -57,17 +57,25 @@ impl IncidentVisibility {
             // `metadata_json.rule_id` and the AND-group as `metadata_json.group_id`. The metadata
             // text is cast only when it is valid JSON (a malformed row hides itself instead of
             // failing the whole list); `->>` of a non-object is NULL, which matches nothing.
+            //
+            // Shape (VEZHA-122 QA): `(cluster, id text) IN (SELECT ...)` over the rules that target
+            // the Manager is an UNCORRELATED subquery, so Postgres builds it once as a hash
+            // (`hashed SubPlan`) and the list only probes it, one JSON read per incident. The first
+            // version was a correlated `EXISTS` that re-scanned `alert_rules` and re-parsed the
+            // metadata for every (incident, rule) pair: 3 s for the list of 6,000 incidents against
+            // 400 rules, quadratic in both. A NULL on the left (no usable id) compares to nothing.
             Self::ManagerScope(_) => format!(
                 "(is_global = TRUE \
-                 OR EXISTS ( \
-                   SELECT 1 FROM alert_rules ar \
-                   WHERE ar.cluster_id = incidents.cluster_id \
-                   AND ar.target_user_id = ${user_param} \
-                   AND (ar.id::TEXT = (CASE WHEN pg_input_is_valid(incidents.metadata_json, 'jsonb') \
-                                       THEN incidents.metadata_json::JSONB ->> 'rule_id' END) \
-                        OR (ar.group_id IS NOT NULL \
-                            AND ar.group_id::TEXT = (CASE WHEN pg_input_is_valid(incidents.metadata_json, 'jsonb') \
-                                       THEN incidents.metadata_json::JSONB ->> 'group_id' END)))))"
+                 OR (incidents.cluster_id, \
+                     CASE WHEN pg_input_is_valid(incidents.metadata_json, 'jsonb') \
+                          THEN incidents.metadata_json::JSONB ->> 'rule_id' END) \
+                    IN (SELECT ar.cluster_id, ar.id::TEXT FROM alert_rules ar \
+                        WHERE ar.target_user_id = ${user_param}) \
+                 OR (incidents.cluster_id, \
+                     CASE WHEN pg_input_is_valid(incidents.metadata_json, 'jsonb') \
+                          THEN incidents.metadata_json::JSONB ->> 'group_id' END) \
+                    IN (SELECT ar.cluster_id, ar.group_id::TEXT FROM alert_rules ar \
+                        WHERE ar.target_user_id = ${user_param} AND ar.group_id IS NOT NULL))"
             ),
         }
     }
@@ -156,10 +164,21 @@ mod tests {
         let sql = IncidentVisibility::ManagerScope(Uuid::new_v4()).condition(2);
         assert!(sql.contains("is_global = TRUE"), "{sql}");
         assert!(sql.contains("ar.target_user_id = $2"), "{sql}");
+        // the rule must be of the incident's own cluster (the join key is the pair)
         assert!(
-            sql.contains("ar.cluster_id = incidents.cluster_id"),
+            sql.matches("(incidents.cluster_id,").count() == 2
+                && sql.matches("SELECT ar.cluster_id,").count() == 2,
             "{sql}"
         );
+        // uncorrelated, so Postgres hashes it once: a reference to `incidents` inside either
+        // subquery brings back the per-incident rescan of `alert_rules` (VEZHA-122 QA)
+        for subquery in sql.split("(SELECT ").skip(1) {
+            let subquery = subquery.split(')').next().unwrap();
+            assert!(
+                !subquery.contains("incidents"),
+                "a correlated subquery rescans alert_rules per incident: {sql}"
+            );
+        }
         assert!(
             sql.contains("->> 'rule_id'") && sql.contains("->> 'group_id'"),
             "{sql}"

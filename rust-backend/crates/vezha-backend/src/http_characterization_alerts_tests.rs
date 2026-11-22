@@ -9290,3 +9290,153 @@ async fn the_manager_list_equals_the_reference_for_every_page_over_the_rule_inci
         "RA opened four incidents: {totals:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// VEZHA-122 QA: every shape the stored metadata can have, and the two ids that must not be mixed
+// up (a rule id in the group slot, a group id in the rule slot).
+// ---------------------------------------------------------------------------
+
+/// Incidents added to the VEZHA-122 scenario: `metadata_json` is TEXT, so it can hold anything.
+/// The first four name the Manager's rule RA or group GIN as the evaluator (or a reader of its
+/// output) would see them; every other row names nothing the predicate may follow. A foreign rule
+/// (another cluster) that targets the Manager is a member of group GOUT, a group of THIS cluster:
+/// the route does not check that a rule's group belongs to the rule's cluster.
+const METADATA_SHAPES_SQL: &str = r#"
+INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, warn_enabled,
+                         warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, channels_json,
+                         target_user_id, group_id, created_at) VALUES
+  ('a1220000-0000-0000-0000-0000000000f1', '{other_owner_user_id}', '{other_cluster_id}', 'cpu.total', NULL, 'Above', true, 80, false, 0, 300, NULL, '{manager_user_id}', 'd1220000-0000-0000-0000-000000000002', NOW());
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at, metadata_json) VALUES
+  (gen_random_uuid(), '{cluster_id}', 'shape+ padded json', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '400 minutes', NOW() - interval '400 minutes', '  {"rule_id":"a1220000-0000-0000-0000-00000000000a"}  '),
+  (gen_random_uuid(), '{cluster_id}', 'shape+ rule and a junk group', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '401 minutes', NOW() - interval '401 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a","group_id":"junk"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape+ junk rule and the group', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '402 minutes', NOW() - interval '402 minutes', '{"rule_id":"nope","group_id":"d1220000-0000-0000-0000-000000000001"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape+ what the evaluator writes', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '403 minutes', NOW() - interval '403 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a","metric_key":"net.in","avg_value":91.5,"threshold":80.0,"dim_hash":"h"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- json string', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '410 minutes', NOW() - interval '410 minutes', '"a1220000-0000-0000-0000-00000000000a"'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- json null', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '411 minutes', NOW() - interval '411 minutes', 'null'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id null', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '412 minutes', NOW() - interval '412 minutes', '{"rule_id":null,"group_id":null}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id an object', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '413 minutes', NOW() - interval '413 minutes', '{"rule_id":{"id":"a1220000-0000-0000-0000-00000000000a"}}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id an array', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '414 minutes', NOW() - interval '414 minutes', '{"rule_id":["a1220000-0000-0000-0000-00000000000a"]}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- empty text', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '415 minutes', NOW() - interval '415 minutes', ''),
+  (gen_random_uuid(), '{cluster_id}', 'shape- blanks', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '416 minutes', NOW() - interval '416 minutes', '   '),
+  (gen_random_uuid(), '{cluster_id}', 'shape- nul escape', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '417 minutes', NOW() - interval '417 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a\u0000"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- truncated', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '418 minutes', NOW() - interval '418 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a"'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- trailing garbage', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '419 minutes', NOW() - interval '419 minutes', '{"rule_id":"a1220000-0000-0000-0000-00000000000a"} x'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- uppercase id', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '420 minutes', NOW() - interval '420 minutes', '{"rule_id":"A1220000-0000-0000-0000-00000000000A"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id in the group slot', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '421 minutes', NOW() - interval '421 minutes', '{"group_id":"a1220000-0000-0000-0000-00000000000a"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- group id in the rule slot', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '422 minutes', NOW() - interval '422 minutes', '{"rule_id":"d1220000-0000-0000-0000-000000000001"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- rule id of a member in the group slot', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '423 minutes', NOW() - interval '423 minutes', '{"group_id":"a1220000-0000-0000-0000-0000000000a1"}'),
+  (gen_random_uuid(), '{cluster_id}', 'shape- nested under another key', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '424 minutes', NOW() - interval '424 minutes', '{"meta":{"rule_id":"a1220000-0000-0000-0000-00000000000a"}}');
+"#;
+
+const VISIBLE_SHAPES: [&str; 4] = [
+    "shape+ padded json",
+    "shape+ rule and a junk group",
+    "shape+ junk rule and the group",
+    "shape+ what the evaluator writes",
+];
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_manager_list_survives_every_shape_of_metadata_and_a_foreign_rule_of_a_group_widens_nothing()
+ {
+    // A row whose metadata is not what the evaluator writes must hide itself from the Manager,
+    // never fail their list (a cast of text that is not JSON, of a scalar, or of a text with a
+    // NUL escape would). Both ids are compared as text in the right slot only: a rule id in the
+    // group slot, a group id in the rule slot, an uppercase spelling and a nested key follow
+    // nothing. The foreign rule `f1` (another cluster) targets the Manager and sits in group GOUT
+    // of THIS cluster: the group incident of GOUT stays hidden (the join is on the incident's
+    // cluster too).
+    let built = world_with_the_rule_incidents(false).await;
+    run_sql(&built, METADATA_SHAPES_SQL).await;
+    let expected = titles(&[
+        &GLOBAL_TITLES,
+        &OPENED_BY_RA,
+        &OPENED_VIA_GROUP_IN,
+        &VISIBLE_SHAPES,
+    ]);
+    assert_manager_view(&built, &expected, "every shape of metadata").await;
+
+    // the roles that see everything do not go through the cast, and still read every row
+    let all = cluster_incident_ids(&built).await;
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        assert_eq!(
+            listed_incident_ids(&built, who).await.len(),
+            all.len(),
+            "{who:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_manager_condition_probes_a_hash_of_the_targeting_rules_and_never_rescans_them_per_incident()
+ {
+    // VEZHA-122 QA: the first version of the predicate was a correlated EXISTS over alert_rules
+    // that re-scanned the rules and re-parsed the metadata for every (incident, rule) pair: 3 s
+    // for the list of 6,000 incidents against 400 rules (measured), twice per request (count and
+    // page). The plan is the contract: the rules are read once (a `hashed SubPlan`, one loop),
+    // whatever the number of incidents.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(
+        &built,
+        r#"
+INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, warn_enabled,
+                         warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, channels_json,
+                         target_user_id, group_id, created_at)
+SELECT ('a1240000-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid, '{owner_user_id}', '{cluster_id}', 'm' || g,
+       NULL, 'Above', true, 80, false, 0, 300, NULL,
+       CASE WHEN g % 10 = 0 THEN '{manager_user_id}'::uuid END, NULL, NOW()
+FROM generate_series(1, 300) g;
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at, metadata_json)
+SELECT gen_random_uuid(), '{cluster_id}', 'plan ' || g, '{server_id}', 'MetricAlert', 'Warning', false,
+       NOW() - g * interval '1 minute', NOW() - g * interval '1 minute',
+       '{"rule_id":"a1240000-0000-0000-0000-' || lpad((g % 300 + 1)::text, 12, '0') || '"}'
+FROM generate_series(1, 3000) g;
+ANALYZE incidents;
+ANALYZE alert_rules;
+"#,
+    )
+    .await;
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "incident-visibility-plan-122",
+    )
+    .await
+    .expect("connect the probe");
+    let fixture = built.fixture.as_ref().unwrap();
+    let (cluster, user) = (fixture.id("cluster_id"), fixture.id("manager_user_id"));
+    let filter = crate::incident_visibility::IncidentVisibility::ManagerScope(user).condition(2);
+    // the two statements of the list route, with the route's own condition
+    for sql in [
+        format!("SELECT COUNT(*)::BIGINT FROM incidents WHERE cluster_id = $1 AND {filter}"),
+        format!(
+            "SELECT * FROM incidents WHERE cluster_id = $1 AND {filter} \
+             ORDER BY created_at DESC LIMIT 20 OFFSET 0"
+        ),
+    ] {
+        let plan: Vec<String> = client
+            .query(
+                format!("EXPLAIN (ANALYZE) {sql}").as_str(),
+                &[&cluster, &user],
+            )
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(plan.contains("hashed SubPlan"), "{plan}");
+        let rule_scans: Vec<&str> = plan
+            .lines()
+            .filter(|line| line.contains("on alert_rules") && line.contains("actual"))
+            .collect();
+        assert!(!rule_scans.is_empty(), "{plan}");
+        for line in rule_scans {
+            assert!(
+                line.contains("loops=1)"),
+                "alert_rules is read once, not per incident: {line}\n{plan}"
+            );
+        }
+    }
+}

@@ -1000,6 +1000,52 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   unchanged. Owner notes, not changed here: a Manager can still acknowledge any non-global
   incident of the cluster by id (VEZHA-124); a Manager targeted by one rule sees that rule's
   incidents on every server of the cluster, which is the rule's own reach.
+
+  QA of VEZHA-122 (text only; the first two are owner notes, not changed here):
+  - *Group incidents, the alternative.* A group (`alert_rule_groups`) has no target column, the
+    frontend group form has none (`CreateAlertRuleGroupDto`: name, cooldown, channels), and the
+    evaluator notifies a group's incident to the group's CREATOR (`NotifyTo::group`), not to the
+    members' targets; a rule that is a member of a group never fires on its own (`fire_incident` is
+    skipped for a rule with a `group_id`). So the only place a Manager can be "for" a group
+    incident is the `target_user_id` of a member rule, which is the reading kept here. The
+    alternative is "a group incident follows the group's creator": a Manager who created a group
+    would see its incidents (they are the one notified), a Manager targeted by a member rule would
+    not. Not chosen: it would show a group incident to whoever created the group, while a rule
+    incident is not shown to the creator of its rule either (the rule above); changing it is one
+    more branch in `IncidentVisibility::condition` (`alert_rule_groups.user_id`).
+  - *Notified is not visible.* A rule with no target notifies its creator (`NotifyTo::recipient`),
+    and a group incident its creator, but the rule above shows a Manager only what a rule that
+    TARGETS them opened: a Manager who created an untargeted rule (or a group) is mailed a link to
+    an incident that answers 404 to them. This follows the ticket's rule ("hidden unless global");
+    whether the creator should see it is an owner decision.
+  - *Cost.* Every metadata value is read once per incident (two `->>` of one parse each) and the
+    rules that target the caller are read once into a hash (`hashed SubPlan`, one loop): an
+    uncorrelated `(cluster, id text) IN (SELECT ...)`, not a correlated `EXISTS`. The first version
+    (a correlated `EXISTS` over `alert_rules`, the shape the pre-VEZHA-122 predicate also had in
+    its own way) re-scanned the rules and re-parsed the JSON for every (incident, rule) pair.
+    Measured on a disposable PostgreSQL 18.6, one cluster, 6,000 incidents (+3,000 of another
+    cluster), 400 rules (41 target the Manager), `EXPLAIN (ANALYZE)` of the count and of the page:
+    before this ticket (cluster join) 2.4 s each, VEZHA-122 as first written 3.5 s each (the list
+    request 3.1 s median against 0.06 s for an Admin), now 0.054 s each (request 0.17 s). At
+    60,000 incidents and 2,000 rules (201 target the Manager): 0.27 s each (request 0.6 s; an Admin
+    0.07 s): linear in the cluster's incidents, as the Admin's count is, plus one JSON read each.
+    No index: the cost is the per-row JSON read, not a missing access path, and an expression index
+    would need a schema change for a cost that stays linear. A test pins the plan shape
+    (`the_manager_condition_probes_a_hash_of_the_targeting_rules_and_never_rescans_them_per_incident`).
+  - *PostgreSQL 16 or later.* `pg_input_is_valid` exists from 16 on; on 15 or older the Manager
+    list and the three by-id reads would answer 500 (unknown function). Every environment in the
+    repository is 18: the CI/test image `neemle/pg.lite:18` (18.6, `scripts/ci/start-postgres.sh`,
+    `scripts/test-db.sh`), `docker-compose.yml` (`postgres:18`, `timescale/timescaledb:latest-pg18`)
+    and `stack/stack.yml` (`postgres:18-alpine`). A deployment on an older server must be upgraded
+    first.
+  - *Edges kept.* Ids are compared as text, exactly as the evaluator writes them (lower-case,
+    `Uuid::to_string`): metadata that spells an id in upper case, nests it, or puts a rule id in
+    the group slot (or the reverse) follows nothing. The in-memory fallback (no database) never
+    filtered by role and still does not. `alert_eval.rs` `resolve_stale_incidents` still casts
+    `metadata_json::JSONB` without the validity guard: one row whose metadata is not JSON (the
+    evaluator itself writes none; `unwrap_or_default` of its own serialisation would write an empty
+    text) fails that query for the whole server on every telemetry batch; left alone as outside this
+    ticket (`alert_eval.rs` is out of its scope).
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
