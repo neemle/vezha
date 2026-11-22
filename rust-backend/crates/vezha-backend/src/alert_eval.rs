@@ -1258,10 +1258,7 @@ async fn fire_incident(
     let server_display = server_display_name(db, server_id).await;
 
     // Request notifications for the rule's recipient and channel selection (VEZHA-132)
-    let incident_url = format!(
-        "https://app.vezha.io/clusters/{}/incidents/{}",
-        cluster_id, incident_id
-    );
+    let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
     send_notification_requests(
         db,
         nats,
@@ -1548,10 +1545,7 @@ async fn fire_group_incident(
 
     let server_display = server_display_name(db, server_id).await;
 
-    let incident_url = format!(
-        "https://app.vezha.io/clusters/{}/incidents/{}",
-        cluster_id, incident_id
-    );
+    let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
     send_notification_requests(
         db,
         nats,
@@ -1759,10 +1753,8 @@ async fn resolve_stale_incidents(
                     rule_row.try_get("target_user_id").ok().flatten();
                 let server_display = server_display_name(db, telemetry.server_id).await;
 
-                let incident_url = format!(
-                    "https://app.vezha.io/clusters/{}/incidents/{}",
-                    cluster_id, incident_id
-                );
+                let incident_url =
+                    crate::notify::incident_link::incident_url(cluster_id, incident_id);
                 send_notification_requests(
                     db,
                     nats,

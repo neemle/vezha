@@ -1350,6 +1350,7 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 }
                 MailMode::RefuseMessage => "refuses the message after DATA (554)",
                 MailMode::RefuseLogin => "refuses the login (535)",
+                MailMode::TryLater => "answers the recipient with a temporary failure (451)",
                 MailMode::Drop => "closes the connection without a greeting",
                 MailMode::Hang => "accepts the connection and never answers",
             }

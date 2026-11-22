@@ -55,6 +55,8 @@ pub(crate) enum MailMode {
     RefuseRecipientQuoting,
     /// Answers `554` after `DATA` (a transaction failure).
     RefuseMessage,
+    /// Answers `451` to `RCPT TO` (a temporary local error: a 4xx reply, which can pass; VEZHA-116 QA).
+    TryLater,
     /// Answers `535` to `AUTH`.
     RefuseLogin,
     /// Accepts the TCP connection and closes it without a greeting.
@@ -272,7 +274,9 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
                 "250 ok\r\n".to_string()
             }
             "RCPT" => {
-                if mode == MailMode::RefuseRecipient {
+                if mode == MailMode::TryLater {
+                    "451 4.3.0 temporary local problem, try later\r\n".to_string()
+                } else if mode == MailMode::RefuseRecipient {
                     "550 5.1.1 no such mailbox\r\n".to_string()
                 } else if mode == MailMode::RefuseRecipientQuoting {
                     let sent = command

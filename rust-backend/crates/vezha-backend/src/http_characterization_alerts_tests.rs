@@ -84,6 +84,8 @@ use super::mail_stub::MailMode;
 use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
+mod vezha121;
+
 const SUITE_NAME: &str = "alerts";
 
 /// In-scope routes that no case covers, as `("METHOD path", reason)`.
@@ -134,7 +136,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "alert rules of a user who has since left the cluster",
-        "update / delete check the rule's owner (or the platform admin), never the cluster membership, so such a user can still change or delete their rules; by code reading only: removing a member through the API is suite 2 and no case here combines the two",
+        "FIXED by VEZHA-121: update / delete of a rule, of a group and of a favourite check the creator (the cluster owner for groups and favourites, or the platform admin) AND that the caller has access to the object's cluster, so a creator who has left refuses with the route's own 403. Removing a member through the API is suite 2; the cases here seed the state in SQL (`the_creator_of_an_object_who_has_no_access_to_its_cluster_is_refused_by_the_route`, `a_put_by_the_creator_of_a_group_who_left_the_cluster_is_denied_and_writes_nothing`)",
     ),
     (
         "alert_eval::write_metrics: the batch size (MAX_ROWS_PER_BATCH = 8000 rows per INSERT)",
@@ -208,8 +210,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "small quirks of the window, after VEZHA-115: the dimension hash is the first 8 bytes (64 bits) of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window; the stored value is the key of the Redis windows and the `dim_hash` of every stored incident, so a wider or escaped hash would orphan both and is left as an OWNER DECISION (numbers and options in TESTING.md, VEZHA-115). FIXED by VEZHA-115: a sequence of 0 is a restart marker (it used to hide every gap after a stored 0) and POST / PUT refuse a pair of thresholds in which the warning level can never be reported (0x00050025); a rule STORED misordered is untouched and the critical branch is still checked first for it",
     ),
     (
-        "notify::tests::a_delivery_that_fails_is_logged_and_never_retried / alert_eval::tests::firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messages",
-        "the notification worker has no retry, no dead letter and no feedback: a refused mail or a Telegram 500 is logged once and the notification is lost (proven by the notify test), and the incident link in every message is the fixed host `https://app.vezha.io` (proven by the evaluator message assertion). That the requests travel as core-NATS publishes with no persistence, so one published while the worker is down is lost, is CODE READING ONLY (VEZHA-116)",
+        "notify::retry_tests::a_telegram_500_then_success_is_delivered_exactly_once_after_a_one_second_wait / notify::retry_tests::an_exhausted_delivery_writes_exactly_one_dead_letter_without_a_secret / alert_eval::tests::dev116::a_configured_link_host_is_in_the_message_of_every_channel_of_an_alert / alert_eval::tests::firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messages",
+        "FIXED by VEZHA-116 (this entry used to pin that the notification worker had no retry, no dead letter and no feedback, so a refused mail or a Telegram 500 was logged once and the notification lost, and that the incident link in every message was the fixed host `https://app.vezha.io`; no snapshot recorded either, the pins were the notify test and the evaluator message assertion). A transient failure (a transport error, a timeout, a Telegram 5xx or 429, an SMTP 4xx) is now retried, 3 attempts in all waiting 1 s and 4 s; a permanent one is not; a delivery that ends failed leaves one bounded row in `notification_dead_letters` (channel, incident, kind, attempts, error class, time; no text, address or token). The link host is `INCIDENT_LINK_BASE_URL`, default `https://app.vezha.io` (the default message is unchanged, the assertion above is the pin). What stays: the requests travel as core-NATS publishes with no persistence, so one published while the worker is down is lost (CODE READING ONLY), and a dead letter is a record, not a redelivery queue (VEZHA-116)",
     ),
     // ---- the API says one thing and stores another ---------------------------
     (
@@ -225,8 +227,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED by VEZHA-120 (the snapshots were re-recorded, see TESTING.md). An incident's server was named three ways: the list used alias, else hostname (`web-01.example.test`), else name (an EMPTY alias was kept as `\"\"`, list_incidents_of_an_empty_cluster); GET incident used alias (when not empty), else name (`web-01`); the acknowledge answer had `serverName: null`. Now ONE select (`INCIDENT_WITH_SERVER_NAME_SQL`) feeds all three: alias unless empty, else name, `null` only when the server row does not exist. Proven by the snapshots and the dedicated differential test of every route and role (VEZHA-120)",
     ),
     (
-        "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
-        "the {cluster_id} of an id-addressed route is ignored by rule, group, favorite, incident, integrity and forensic routes (access is decided from the object's own cluster, so nothing leaks), and the body `clusterId` that create requires is ignored too (create_alert_rule_ignores_the_cluster_id_of_the_body); only acknowledge also requires the incident to belong to the path's cluster. Update and delete of a rule and delete of a favorite check the creator or the platform admin and never the cluster at all. Proven by the snapshots (VEZHA-121)",
+        "update_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule / delete_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule / delete_favorite_through_another_clusters_path_is_refused_like_an_unknown_favorite / get_group_through_another_clusters_path_is_refused_like_an_unknown_group / get_incident_through_another_clusters_path_is_refused_like_an_unknown_incident / integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
+        "FIXED by VEZHA-121 (the cases were re-recorded under new names: 200 / 204 -> 404 on the path of another cluster; the three `..._of_another_cluster_is_denied` incident and group reads 403 -> 404 and were renamed `..._is_refused_like_an_unknown_...` too; the integrity case was fixed by VEZHA-145). The {cluster_id} of the alert rule, rule group, process favourite and incident routes was ignored (access was decided from the object's own cluster, so nothing leaked, but a member of both clusters read, changed or deleted the object of B through the path of A, and a caller refused for B was told 403, which says the object exists); only acknowledge bound the incident to the path. Now ONE helper (`require_object_in_path_cluster`, the comparison of VEZHA-145's `path_cluster_owns_server`) makes an object of another cluster answer exactly like an unknown id of the route (its own 404 code and text), for every caller, before membership is looked at. The body `clusterId` that create requires is still ignored (create_alert_rule_ignores_the_cluster_id_of_the_body, unchanged: a separate decision). Proven by the snapshots and the matrix tests of `vezha121` (VEZHA-121)",
     ),
     // ---- roles are applied unevenly -----------------------------------------
     (
@@ -1079,7 +1081,7 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(ClusterAdmin)
             .json(UPDATE_RULE_BODY)
             .own_db(),
-        case("update_alert_rule_through_another_clusters_path_is_accepted", "PUT",
+        case("update_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule", "PUT",
             "/api/clusters/{other_cluster_id}/alert-rules/{rule_id}")
             .bearer_of(Owner)
             .json(UPDATE_RULE_BODY)
@@ -1146,7 +1148,7 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(ClusterAdmin)
             .own_db()
             .probe(P_RULES.0, P_RULES.1),
-        case("delete_alert_rule_through_another_clusters_path_is_accepted", "DELETE",
+        case("delete_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule", "DELETE",
             "/api/clusters/{other_cluster_id}/alert-rules/{rule_id}")
             .bearer_of(Owner)
             .own_db()
@@ -1194,14 +1196,14 @@ fn group_cases() -> Vec<Case> {
             .bearer_of(Viewer)
             .shared_db(),
         case(
-            "get_group_of_another_cluster_is_denied",
+            "get_group_of_another_cluster_is_refused_like_an_unknown_group",
             "GET",
             "/api/clusters/{cluster_id}/alert-rule-groups/{foreign_group_id}",
         )
         .bearer_of(Owner)
         .shared_db(),
         case(
-            "get_group_through_another_clusters_path_is_accepted",
+            "get_group_through_another_clusters_path_is_refused_like_an_unknown_group",
             "GET",
             "/api/clusters/{other_cluster_id}/alert-rule-groups/{group_id}",
         )
@@ -1405,7 +1407,7 @@ fn favorite_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .own_db()
             .probe(P_FAVORITES.0, P_FAVORITES.1),
-        case("delete_favorite_through_another_clusters_path_is_accepted", "DELETE",
+        case("delete_favorite_through_another_clusters_path_is_refused_like_an_unknown_favorite", "DELETE",
             "/api/clusters/{other_cluster_id}/process-favorites/{viewer_favorite_id}")
             .bearer_of(Viewer)
             .own_db()
@@ -1492,11 +1494,11 @@ fn incident_cases() -> Vec<Case> {
         case("get_incident_as_viewer_of_a_non_global_incident_is_not_found", "GET", INCIDENT)
             .bearer_of(Viewer)
             .shared_db(),
-        case("get_incident_through_another_clusters_path_is_accepted", "GET",
+        case("get_incident_through_another_clusters_path_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{other_cluster_id}/incidents/{incident_id}")
             .bearer_of(Owner)
             .shared_db(),
-        case("get_incident_of_another_cluster_is_denied", "GET",
+        case("get_incident_of_another_cluster_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}")
             .bearer_of(Owner)
             .shared_db(),
@@ -1520,7 +1522,7 @@ fn incident_cases() -> Vec<Case> {
             "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/events")
             .bearer_of(Viewer)
             .shared_db(),
-        case("get_incident_events_of_another_cluster_is_denied", "GET",
+        case("get_incident_events_of_another_cluster_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}/events")
             .bearer_of(Owner)
             .shared_db(),
@@ -1544,7 +1546,7 @@ fn incident_cases() -> Vec<Case> {
             "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/metrics")
             .bearer_of(Viewer)
             .shared_db(),
-        case("get_incident_metrics_of_another_cluster_is_denied", "GET",
+        case("get_incident_metrics_of_another_cluster_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}/metrics")
             .bearer_of(Owner)
             .shared_db(),
@@ -11971,7 +11973,7 @@ async fn rules_made_through_the_api_show_in_the_put_answer_and_a_refused_write_c
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules() {
+async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_is_denied_and_writes_nothing() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let group = world_id(&built, "group_id");
@@ -11991,8 +11993,9 @@ async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules()
     assert_eq!(get.status, StatusCode::FORBIDDEN, "{}", get.text());
     assert_eq!(code_of(&get).as_deref(), Some("0x00050015"));
 
-    // ... and the PUT, which the creator is still allowed (unchanged: it never looked at the
-    // cluster), answers the group but must not hand them the rules GET refuses them
+    // ... and the PUT, which VEZHA-118 still let the creator make (answering `rules: []`: the gate
+    // never looked at the cluster), is refused by VEZHA-121 with the route's own 403: a creator
+    // who has no access to the cluster does not act in it, and nothing is written
     let put = call(
         &built,
         Some(Who::Manager),
@@ -12001,25 +12004,15 @@ async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules()
         Some(UPDATE_GROUP_BODY),
     )
     .await;
-    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
-    assert_eq!(put.json()["name"], "renamed group");
-    assert_eq!(
-        put.json()["rules"],
-        serde_json::json!([]),
-        "rules read through a write by a caller GET refuses: {}",
-        put.text()
-    );
+    assert_eq!(put.status, StatusCode::FORBIDDEN, "{}", put.text());
+    assert_eq!(code_of(&put).as_deref(), Some("0x0005001B"));
+    assert!(put.json().get("rules").is_none(), "{}", put.text());
 
-    // the write happened, the rules were not touched, and the owner still reads both as GET nests them
+    // the refusal wrote nothing: the owner still reads the group as it was, with both rules
     let owner_get = get_group_as(&built, Who::Owner, &group).await;
     assert_eq!(owner_get.status, StatusCode::OK, "{}", owner_get.text());
-    assert_eq!(owner_get.json()["name"], "renamed group");
+    assert_eq!(owner_get.json()["name"], before.json()["name"]);
     assert_eq!(owner_get.json()["rules"].as_array().map(Vec::len), Some(2));
-    // every other field of the answer is what GET shows
-    let (mut written, mut read) = (put.json(), owner_get.json());
-    written["rules"] = serde_json::Value::Null;
-    read["rules"] = serde_json::Value::Null;
-    assert_eq!(written, read);
 }
 
 #[tokio::test]
