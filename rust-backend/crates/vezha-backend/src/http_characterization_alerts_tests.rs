@@ -246,8 +246,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- validation and shape ----------------------------------------------
     (
-        "create_channel_email_from_a_raw_config_is_not_validated / create_channel_telegram_with_any_chat_id_is_accepted_unverified / create_channel_type_is_case_sensitive / create_channel_email_without_a_dot_in_the_domain_is_rejected / send_otp_for_a_telegram_channel / send_otp_for_a_channel_without_an_address_in_its_config",
-        "an Email channel created from `configJson` (no `email`) is stored as typed (`{\"email\":` is accepted; a stored config without an address fails send-otp with 'no email in channel config'); a Telegram channel takes any configJson and send-otp refuses it ('OTP verification only for Email channels'), so it stays unverified and never receives anything (that the bot's /link command is the only way to a verified one is CODE READING, exercised from the other side by the notify tests); the type is case-sensitive (`email` is refused); an address needs an '@' and a '.' (`ops@localhost` is refused). Proven by the snapshots (VEZHA-127)",
+        "create_channel_email_from_a_malformed_raw_config_is_refused / create_channel_email_from_a_valid_raw_config_is_stored_as_typed / create_channel_email_with_a_control_character_in_the_address_is_refused / create_channel_telegram_without_a_chat_id_is_refused / create_channel_telegram_with_a_text_chat_id_is_refused / create_channel_type_is_matched_in_any_case_and_stored_canonical / create_channel_telegram_with_any_chat_id_is_accepted_unverified / create_channel_email_without_a_dot_in_the_domain_is_rejected / send_otp_for_a_telegram_channel / send_otp_for_a_channel_without_an_address_in_its_config",
+        "FIXED by VEZHA-127 (the old cases `create_channel_email_from_a_raw_config_is_not_validated` and `create_channel_type_is_case_sensitive` were re-recorded under new names, 200 -> 400 and 400 -> 200): channel creation stored whatever `configJson` was sent. Now the type is matched in any ASCII letter case and stored as `Email` / `Telegram` (the spelling every consumer compares with); an Email config (the `email` field or a raw `{\"email\":...}` object) needs an address the mailbox parser of the sender reads, with an '@' and a '.' and no control character (0x00060002 from the field, 0x00060022 from a raw config; `{\"email\":` is refused and stores nothing); a Telegram config needs a JSON object with a non-zero integer `chat_id` (0x00060023: `{\"anything\":true}` and a text id are refused); `configJson` is capped at 8 KiB (0x00060021; one more byte is refused, tests in channel_config_route_tests). Fields the consumers do not read are kept, and a valid config is stored byte for byte. STILL TRUE: a Telegram channel created through the API stays unverified and send-otp refuses it ('OTP verification only for Email channels'), so it never receives anything (the bot's /link command is the only way to a verified one: CODE READING, exercised from the other side by the notify tests); a stored config without an address still fails send-otp with 'no email in channel config' (channels stored before VEZHA-127 are not touched). Proven by the snapshots and the channel_config tests (VEZHA-127)",
     ),
     (
         "integrity_diff_start_refuses_a_malformed_stamp_made_of_the_allowed_letters / integrity_watch_create_refuses_the_filesystem_root / integrity_diff_fetch_refuses_an_invalid_watch_id / integrity_watch_create_pattern_with_a_newline_is_refused / a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not (dedicated test) / integrity_watch_create_accepts_a_windows_path",
@@ -1633,13 +1633,51 @@ fn channel_cases() -> Vec<Case> {
         .json(EMAIL_CHANNEL_BODY)
         .own_db()
         .probes(&[P_CHANNELS, P_NAMED, P_VERIFIED]),
+        // VEZHA-127: was `create_channel_email_from_a_raw_config_is_not_validated` (200, the
+        // truncated config was stored); a raw config is now validated like the address field
         case(
-            "create_channel_email_from_a_raw_config_is_not_validated",
+            "create_channel_email_from_a_malformed_raw_config_is_refused",
             "POST",
             CHANNELS,
         )
         .bearer_of(Owner)
         .json(r#"{"type":"Email","configJson":"{\"email\":"}"#)
+        .own_db()
+        .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case(
+            "create_channel_email_from_a_valid_raw_config_is_stored_as_typed",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Email","configJson":"{ \"email\": \"raw@vezha.test\", \"label\": \"x\" }"}"#)
+        .own_db()
+        .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case(
+            "create_channel_email_with_a_control_character_in_the_address_is_refused",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Email","email":"a@vezha.test\r\nBcc: v@vezha.test"}"#)
+        .own_db()
+        .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case(
+            "create_channel_telegram_without_a_chat_id_is_refused",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Telegram","configJson":"{\"anything\":true}"}"#)
+        .own_db()
+        .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case(
+            "create_channel_telegram_with_a_text_chat_id_is_refused",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Telegram","configJson":"{\"chat_id\":\"12345\"}"}"#)
         .own_db(),
         case(
             "create_channel_email_without_an_address_or_config",
@@ -1675,10 +1713,16 @@ fn channel_cases() -> Vec<Case> {
             .json(r#"{"type":"Webhook","configJson":"{\"url\":\"http://x\"}"}"#)
             .own_db()
             .probe(P_CHANNELS.0, P_CHANNELS.1),
-        case("create_channel_type_is_case_sensitive", "POST", CHANNELS)
-            .bearer_of(Owner)
-            .json(r#"{"type":"email","email":"a@vezha.test"}"#)
-            .own_db(),
+        // VEZHA-127: was `create_channel_type_is_case_sensitive` (400 0x00060001)
+        case(
+            "create_channel_type_is_matched_in_any_case_and_stored_canonical",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"email","email":"a@vezha.test"}"#)
+        .own_db()
+        .probe(P_CHANNELS.0, P_CHANNELS.1),
         case(
             "create_channel_missing_type_is_rejected_by_the_extractor",
             "POST",
