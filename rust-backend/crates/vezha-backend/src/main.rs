@@ -114,6 +114,8 @@ mod license_duration;
 #[cfg(test)]
 mod license_duration_tests;
 #[cfg(test)]
+mod live_session_count_tests;
+#[cfg(test)]
 mod mail_stub;
 mod metrics;
 #[cfg(test)]
@@ -1790,11 +1792,6 @@ struct AdminDashboardSnapshotResponse {
     active_vnc_sessions: i64,
 }
 
-#[derive(Deserialize)]
-struct DashboardTokenQuery {
-    token: Option<String>,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LicenseResponse {
@@ -3196,6 +3193,30 @@ CREATE TABLE IF NOT EXISTS process_favorites (
     display_name TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- VEZHA-135: one favourite per cluster and command-line pattern (byte for byte: `NGINX` and `nginx`
+-- stay two), whoever saved it. POST process-favorites checked that with a SELECT followed by an
+-- INSERT, so concurrent requests could both pass; the index makes the insert itself the check
+-- (the route inserts with ON CONFLICT DO NOTHING and answers the same 409). Additive and
+-- idempotent. It NEVER fails the start-up and never deletes anything: when a database already
+-- holds the same pattern twice in one cluster, the index is skipped with a WARNING (the route then
+-- still refuses a sequential duplicate through its SELECT), and an operator removes the surplus
+-- rows by hand (the SQL is in rust-backend/TESTING.md) and restarts. A concurrent start-up that
+-- creates the index at the same moment lands in the same handler (also 23505) and skips.
+-- The index is on the MD5 of the pattern, not on the pattern: a btree entry cannot exceed about
+-- 2.7 kB (a longer command line, a Java class path for one, fails the INSERT with 54000 and, in a
+-- database that already holds one, fails the CREATE INDEX itself, which is not a unique violation
+-- and would stop the start-up), and the column has no length limit. Two patterns count as one
+-- only when their MD5 is equal, which for patterns nobody crafted is the same as being equal.
+DO $vezha135$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_process_favorites_cluster_pattern
+        ON process_favorites (cluster_id, md5(cmdline_pattern));
+EXCEPTION WHEN unique_violation THEN
+    RAISE WARNING 'VEZHA-135: idx_process_favorites_cluster_pattern was NOT created: process_favorites holds % cluster/pattern pair(s) more than once, or another start-up is creating it right now; no row was changed; remove the duplicates (SQL in rust-backend/TESTING.md) and restart, until then concurrent creates of one favourite can still duplicate',
+        (SELECT count(*) FROM (SELECT 1 FROM process_favorites
+                               GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1) AS d);
+END
+$vezha135$;
 
 CREATE TABLE IF NOT EXISTS licenses (
     id UUID PRIMARY KEY,
@@ -10874,10 +10895,14 @@ async fn list_customer_licenses(
 async fn stream_admin_dashboard(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<DashboardTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = extract_dashboard_token(&headers, &query)
+    // VEZHA-143 (and VEZHA-99): the credential is the Authorization header or the auth cookie,
+    // read by the function the tunnels use (`extract_bearer_token`, via `extract_streaming_token`).
+    // The `?token=` query string is not read at all: a request that carries its token only there
+    // is a request without a credential (401, nothing upgraded), and the token never reaches a
+    // response or a log line because nothing here touches the query.
+    let token = extract_bearer_token(&headers)
         .ok_or_else(|| ApiError::unauthorized(0x0008000A, "missing bearer token"))?;
     let auth = require_user_from_token(&state, token).await?;
     if !auth.is_admin {
@@ -10900,20 +10925,6 @@ async fn stream_admin_dashboard(
             )
         })
         .into_response())
-}
-
-fn extract_dashboard_token<'a>(
-    headers: &'a HeaderMap,
-    query: &'a DashboardTokenQuery,
-) -> Option<&'a str> {
-    if let Some(token) = extract_bearer_token(headers) {
-        return Some(token);
-    }
-
-    query
-        .token
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
 }
 
 async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppState>) {
@@ -10982,6 +10993,10 @@ async fn build_admin_dashboard_snapshot(
         *entry += 1;
     }
 
+    // the same registry the database snapshot counts (VEZHA-149): the in-memory store keeps no
+    // audit rows, but the tunnels are the hub's in every mode
+    let live = state.agent_hub.live_session_counts().await;
+
     Ok(AdminDashboardSnapshotResponse {
         total_users,
         total_admins,
@@ -10990,8 +11005,8 @@ async fn build_admin_dashboard_snapshot(
         total_servers,
         online_servers: 0,
         servers_by_license,
-        active_terminal_sessions: 0,
-        active_vnc_sessions: 0,
+        active_terminal_sessions: live.terminals,
+        active_vnc_sessions: live.vnc,
     })
 }
 
@@ -11049,26 +11064,11 @@ async fn build_admin_dashboard_snapshot_db(
         0
     };
 
-    // Count active terminal/VNC sessions from audit log (open but not closed)
-    let active_terminal_sessions = client
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS cnt FROM audit_log \
-             WHERE action = 'TerminalOpen' \
-             AND created_at > NOW() - INTERVAL '24 hours' \
-             AND id NOT IN ( \
-                SELECT o.id FROM audit_log o \
-                JOIN audit_log c ON c.action = 'TerminalClose' \
-                  AND c.actor_id = o.actor_id \
-                  AND c.resource_id = o.resource_id \
-                  AND c.created_at > o.created_at \
-                WHERE o.action = 'TerminalOpen' \
-                  AND o.created_at > NOW() - INTERVAL '24 hours' \
-             )",
-            &[],
-        )
-        .await
-        .map(|r| r.get::<_, i64>("cnt"))
-        .unwrap_or(0);
+    // The live terminal / VNC sessions are counted from the hub's tunnel registry, one entry per
+    // session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
+    // concurrent sessions of one user and server apart, VNC writes no audit row, and a session
+    // that died with its process never got a close row.
+    let live = state.agent_hub.live_session_counts().await;
 
     Ok(AdminDashboardSnapshotResponse {
         total_users,
@@ -11078,8 +11078,8 @@ async fn build_admin_dashboard_snapshot_db(
         total_servers,
         online_servers,
         servers_by_license,
-        active_terminal_sessions,
-        active_vnc_sessions: 0,
+        active_terminal_sessions: live.terminals,
+        active_vnc_sessions: live.vnc,
     })
 }
 
@@ -13445,7 +13445,7 @@ async fn create_process_favorite(
     let existing = client
         .query_opt(
             "SELECT id FROM process_favorites \
-             WHERE cluster_id = $1 AND cmdline_pattern = $2",
+             WHERE cluster_id = $1 AND cmdline_pattern = $2 LIMIT 1",
             &[&cluster_id, &payload.cmdline_pattern],
         )
         .await
@@ -13454,12 +13454,18 @@ async fn create_process_favorite(
         return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
     }
 
+    // VEZHA-135: the SELECT above answers the sequential duplicate (and the one a database
+    // without the unique index still gets, LIMIT 1 because such a database may hold the pair
+    // several times and `query_opt` fails on a second row); the insert is the check for the
+    // concurrent one: a request that lost the race inserts nothing (no conflict target: it
+    // works with or without the index) and is refused with the same answer.
     let id = Uuid::new_v4();
-    client
+    let inserted = client
         .execute(
             "INSERT INTO process_favorites \
              (id, user_id, cluster_id, cmdline_pattern, display_name) \
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT DO NOTHING",
             &[
                 &id,
                 &auth.user_id,
@@ -13470,6 +13476,9 @@ async fn create_process_favorite(
         )
         .await
         .map_err(|e| db_error("failed to create favorite", e))?;
+    if inserted == 0 {
+        return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
+    }
 
     let row = client
         .query_one(
@@ -19091,6 +19100,8 @@ async fn run_terminal_nats_with_audit(
     }
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal");
     let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
+    // counted by the dashboard until this function returns, however it ends (VEZHA-149)
+    let _live_session = hub.track_remote_session(server_id, grpc_modes::TunnelKind::Terminal);
     // Relay loop with command capture. 10 s keeps us under the 60 s
     // idle-timeout used by typical L7 ingresses.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -19519,6 +19530,11 @@ async fn run_tunnel_via_nats(
     }
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
     let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
+    // counted by the dashboard until this function returns, however it ends (VEZHA-149)
+    let _live_session = hub.track_remote_session(
+        server_id,
+        grpc_modes::TunnelKind::from_nats_stop_kind(stop_kind),
+    );
     let final_sub = relay_nats_loop(
         hub,
         nats,

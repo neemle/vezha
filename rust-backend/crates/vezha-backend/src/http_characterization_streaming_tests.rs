@@ -154,8 +154,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s while the database answers (plus the tick's queries), between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage: the revocation latency is up to 60 s while the database answers, and during a database outage until the next tick that can read the status; since VEZHA-214 a NON-administrator's session ends after SESSION_UNANSWERED_TICK_LIMIT (default 5) consecutive unanswered ticks, an administrator's session (a tunnel, the dashboard socket, a platform admin's or full-command-line stream) is exempt (the repair terminals of the outage); (3) the platform-admin claim lives in the identity provider and is read at the upgrade; since VEZHA-219 the tick reads the STORED flag, so a platform admin demoted through the route, or whose next request carries a verified token without the role, loses the dashboard socket and the tunnels and streams that only the flag gave them (a cluster Owner or member keeps what the cluster gives) at the next tick, but one whose role is withdrawn only at the identity provider and who makes no further request keeps them until the flag is written (the bound), and the route has no lasting effect while the user's token still carries the role (see the pinned `PUT users/{id}/role` entry); (4) the dashboard socket is re-checked for the account status and that stored flag only; (5) was the historical-metrics SSE stream, authorised once and not re-checked: FIXED by VEZHA-220, it is cut by the same watchdog with the Admin gate it is let in by (`sse_historical_stream_ends_at_the_next_tick_when_*`). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
     ),
     (
-        "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
-        "SEVERITY MEDIUM. `GET /api/platform-admin/dashboard` accepts the access token as `?token=` (and a blank one counts as missing), although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it. The most privileged socket is the one that still takes it. Proof: test (VEZHA-143, also VEZHA-99)",
+        "the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard / the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides",
+        "SEVERITY NONE now (the defect, SEVERITY MEDIUM, is FIXED by VEZHA-143, also VEZHA-99: `GET /api/platform-admin/dashboard` accepted the access token as `?token=` although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it; the most privileged socket was the one that still took it). The dashboard now reads the credential with `extract_bearer_token`, the function the tunnels use (the Authorization header or the `auth_token` cookie, which is what the frontend sends: its WebSocket URLs carry no token), and does not read the query at all: a request whose token is only in the query is the request with no credential (401, `0x0008000A`, the dashboard's own answer, nothing upgraded), a valid platform admin is let in by the header or the cookie, a non-admin is 403 and an invalid or expired token 401, and a platform admin's token in the query rescues no other credential. What stays: the answer text of a missing credential is the route's own (`missing bearer token`, code `0x0008000A`; the tunnels' is `missing token` with their own codes), and no code of the process logs a request line (no trace layer; the only `request.uri().path()` is in `csrf_guard` and logs nothing), so the query reaches no log line of this process (a reverse proxy in front would record it). Proof: tests (VEZHA-143, also VEZHA-99)",
     ),
     (
         "terminal_accepts_a_foreign_origin",
@@ -182,8 +182,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-240: the node that holds the agent's stream publishes an empty `vezha.tunnel-out.<session>.closed.<server id>` for each relayed session it recorded when that stream ends or is replaced, and both relay loops end on it with a normal close frame; proof: `a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends` and its neighbours; what stays open: the message is best effort, so a lost one leaves the 209 s behaviour described below, and an older browser node forwards it as one empty frame and keeps that behaviour). The defect as found: a tunnel relayed over NATS (the browser on one node, the agent's stream on another) was NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the session watchdog ends it (only on a revoked session), or when its relay gives up after 6 re-subscriptions to a silent subject: measured 209 s after the stream ended (VEZHA-199 QA; a LIVE idle agent sends a heartbeat frame about every 6 s, so a live idle terminal is not closed by this), whichever comes first: a user who types in the meantime gets nothing back. No existing message can carry the end: the relay loops of the browser node forward every message on `vezha.tunnel-out.{session}.>` to the socket as a binary frame and read nothing from the subject, so an empty or EOF frame would only reach the user's terminal. Follow-up (VEZHA-199 TL): the node that holds the stream records the relayed sessions it starts (the `start-*` messages of `vezha.tunnel.{server}.to-agent.{session}.start-*`) with the registration's generation and, when that generation ends or is replaced, publishes a message on a new subject of the same family, `vezha.tunnel-out.{session}.closed`; the browser node's relay loops, already subscribed to `vezha.tunnel-out.{session}.>`, end on a message whose subject ends in `.closed` (an older browser node forwards it as one empty frame). Proof: code reading, and the live measurement of the QA (VEZHA-199)",
     ),
     (
-        "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
-        "SEVERITY LOW. `activeVncSessions` is the constant 0 (an open VNC session is not counted), and `activeTerminalSessions` pairs a TerminalClose with EVERY earlier TerminalOpen of the same user and server, so closing one of two concurrent terminals makes both stop counting; sessions that die without a close row (a backend restart) count as active for 24 h. Proof: test (VEZHA-149)",
+        "the_dashboard_counts_live_sessions_from_the_tunnel_registry / the_dashboard_drops_the_sessions_of_an_ended_agent_stream / the_dashboard_ignores_terminal_audit_rows",
+        "SEVERITY LOW now (the defects are FIXED by VEZHA-149: `activeVncSessions` was the constant 0, and `activeTerminalSessions` paired a TerminalClose with EVERY earlier TerminalOpen audit row of the same user and server, so closing one of two concurrent terminals made both stop counting, and a session that died without a close row (a backend restart) counted as active for 24 h). Both fields are now the number of live tunnels of that kind in the hub's registry, one entry per session, plus the sessions relayed over NATS whose browser socket is on this node; a close takes one session off, the end or replacement of an agent stream takes off the tunnels it closes, and the audit log is not read. What stays: the counts are per backend node (a second business-api replica counts its own browser sockets only), and a docker-exec session is counted by neither field. Proof: tests (VEZHA-149)",
     ),
     (
         "historical_stream_viewer_is_denied / historical_stream_manager_is_denied vs matrix_live_telemetry",
@@ -4678,8 +4678,7 @@ async fn after_a_closed_message_the_browser_node_stops_the_session_once_and_a_se
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard()
-{
+async fn the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let addr = built.socket().await.addr();
     let owner_token = built
@@ -4719,28 +4718,239 @@ async fn the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not
         );
     }
 
-    // the dashboard still accepts it (VEZHA-99): a platform admin's token in the
-    // URL opens the socket, and a non-admin's token is refused as usual
-    let path = format!("{DASHBOARD}?token={admin_token}");
-    let WsOutcome::Open(mut ws, head) = ws_connect(addr, &path, &ip).await else {
-        panic!("the dashboard refused a platform admin's token in the query string");
+    // the dashboard refuses it too (VEZHA-143, VEZHA-99): a platform admin's token in the URL
+    // is a request without a credential, the dashboard's own answer to one, and nothing is
+    // upgraded. A non-admin's, a garbage, a blank and an expired token in the query are the
+    // same answer: the query is not read, so what it holds cannot change the verdict.
+    let anonymous = match ws_connect(addr, DASHBOARD, &ip).await {
+        WsOutcome::Refused(response) => response,
+        WsOutcome::Open(..) => panic!("the dashboard opened with no credential"),
     };
-    assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        super::characterization::code_of(&anonymous).as_deref(),
+        Some("0x0008000A")
+    );
+    let expired_admin = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()).expired());
+    for (what, token) in [
+        ("a platform admin's token", admin_token.as_str()),
+        ("a non-admin's token", owner_token.as_str()),
+        ("a garbage token", "not-a-token"),
+        ("a blank token", "%20"),
+        ("an expired platform admin's token", expired_admin.as_str()),
+    ] {
+        let path = format!("{DASHBOARD}?token={token}");
+        let response = match ws_connect(addr, &path, &ip).await {
+            WsOutcome::Refused(response) => response,
+            WsOutcome::Open(..) => panic!("the dashboard opened for {what} in the query string"),
+        };
+        assert_eq!(response.status, anonymous.status, "{what}");
+        assert_eq!(
+            super::characterization::code_of(&response),
+            super::characterization::code_of(&anonymous),
+            "{what}"
+        );
+        assert_eq!(response.text(), anonymous.text(), "{what}");
+        // the token is echoed nowhere in the answer
+        let everything = format!("{:?} {}", response.headers, response.text());
+        for secret in [
+            admin_token.as_str(),
+            owner_token.as_str(),
+            expired_admin.as_str(),
+        ] {
+            assert!(
+                !everything.contains(secret),
+                "{what}: a token is in the answer"
+            );
+        }
+    }
+    // the tunnels give the same status to a missing credential
+    let tunnel = resolve(&built, TERMINAL);
+    let WsOutcome::Refused(bare) = ws_connect(addr, &tunnel, &ip).await else {
+        panic!("a tunnel opened with no credential");
+    };
+    assert_eq!(
+        bare.status, anonymous.status,
+        "the tunnels' status for a missing credential"
+    );
+}
+
+/// VEZHA-143: the credential the dashboard takes is the one the tunnels take (the
+/// Authorization header or the auth cookie), and a token in the query string never decides.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let mint = |who: Who| {
+        built
+            .app
+            .stub
+            .mint(&token_spec(who, built.fixture.as_ref()))
+    };
+    let admin_token = mint(Who::Admin);
+    let owner_token = mint(Who::Owner);
+    let expired_admin = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()).expired());
+    let ip = || ("x-forwarded-for".to_string(), next_client_ip());
+    let bearer = |token: &str| ("authorization".to_string(), format!("Bearer {token}"));
+    let cookie = |token: &str| ("cookie".to_string(), format!("auth_token={token}"));
+
+    // a valid platform admin is let in by the header and by the cookie, the credentials of the
+    // tunnels, and the first snapshot arrives
+    for (how, credential) in [
+        ("the Authorization header", bearer(&admin_token)),
+        ("the auth cookie", cookie(&admin_token)),
+    ] {
+        let WsOutcome::Open(mut ws, head) = ws_connect(addr, DASHBOARD, &[credential, ip()]).await
+        else {
+            panic!("the dashboard refused a platform admin's token in {how}");
+        };
+        assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS, "{how}");
+        assert!(
+            matches!(
+                ws.expect_data("the first snapshot", STEP).await,
+                WsEvent::Text(_)
+            ),
+            "{how}"
+        );
+    }
+    // a non-admin is 403 with the platform-admin text, an invalid or expired token is 401, in
+    // the header and in the cookie alike
+    for (how, credential, status) in [
+        (
+            "a non-admin's header",
+            bearer(&owner_token),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a non-admin's cookie",
+            cookie(&owner_token),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a garbage header",
+            bearer("not-a-token"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "a garbage cookie",
+            cookie("not-a-token"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an expired header",
+            bearer(&expired_admin),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "an expired cookie",
+            cookie(&expired_admin),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let WsOutcome::Refused(response) = ws_connect(addr, DASHBOARD, &[credential, ip()]).await
+        else {
+            panic!("the dashboard opened for {how}");
+        };
+        assert_eq!(response.status, status, "{how}");
+        if status == StatusCode::FORBIDDEN {
+            assert_eq!(
+                super::characterization::code_of(&response).as_deref(),
+                Some("0x0008000B"),
+                "{how}"
+            );
+        }
+    }
+    // a query token is never a second chance and never a way round the gate: a valid admin
+    // header with a garbage token in the query is the admin's, and an invalid credential with a
+    // valid admin token in the query is refused
+    let path = format!("{DASHBOARD}?token=not-a-token");
+    let WsOutcome::Open(mut ws, _) = ws_connect(addr, &path, &[bearer(&admin_token), ip()]).await
+    else {
+        panic!("a garbage token in the query refused a platform admin's header");
+    };
     assert!(matches!(
         ws.expect_data("the first snapshot", STEP).await,
         WsEvent::Text(_)
     ));
-    let path = format!("{DASHBOARD}?token={owner_token}");
-    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
-        panic!("the dashboard opened for a non-admin token in the query");
-    };
-    assert_eq!(response.status, StatusCode::FORBIDDEN);
-    // a blank query token counts as missing
-    let path = format!("{DASHBOARD}?token=%20");
-    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
-        panic!("a blank token opened the dashboard");
-    };
-    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let path = format!("{DASHBOARD}?token={admin_token}");
+    for (how, credential) in [
+        ("a garbage header", bearer("not-a-token")),
+        ("a non-admin's header", bearer(&owner_token)),
+        ("an expired cookie", cookie(&expired_admin)),
+    ] {
+        let WsOutcome::Refused(response) = ws_connect(addr, &path, &[credential, ip()]).await
+        else {
+            panic!("a platform admin's token in the query string rescued {how}");
+        };
+        assert!(
+            response.status == StatusCode::UNAUTHORIZED || response.status == StatusCode::FORBIDDEN,
+            "{how}: {}",
+            response.status
+        );
+    }
+}
+
+/// VEZHA-143 QA: a token in the query string of the dashboard upgrade reaches no log line. The
+/// capture is at TRACE level (every level of every crate in the process, not only the warnings the
+/// other suites read), on this thread (the tests run on a current-thread runtime and the socket
+/// server is a task of it). Neither the whole token nor any of its three segments may appear;
+/// a canary line proves the capture is attached.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let admin_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()));
+    let owner_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Owner, built.fixture.as_ref()));
+    let ip = vec![("x-forwarded-for".to_string(), next_client_ip())];
+
+    let log = super::auth_db_outage_tests::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::warn!("vezha143-log-canary");
+
+    for token in [&admin_token, &owner_token] {
+        let path = format!("{DASHBOARD}?token={token}");
+        let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
+            panic!("the dashboard opened for a token in the query string");
+        };
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+    let text = log.text();
+    assert!(
+        text.contains("vezha143-log-canary"),
+        "the capture is attached"
+    );
+    for token in [&admin_token, &owner_token] {
+        assert!(
+            !text.contains(token.as_str()),
+            "a whole token is in the log"
+        );
+        for segment in token.split('.').filter(|segment| segment.len() >= 16) {
+            assert!(
+                !text.contains(segment),
+                "a segment of a token is in the log: {segment}"
+            );
+        }
+    }
 }
 
 // ---- the dashboard ----------------------------------------------------------
@@ -5005,19 +5215,13 @@ async fn sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_i
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc() {
+async fn the_dashboard_counts_live_sessions_from_the_tunnel_registry() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let addr = built.socket().await.addr();
     // two terminals of the same user on the same server, and one VNC session
-    let (_first, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (mut first, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     let (mut second, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
-    let (_vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
-        "2",
-    )
-    .await;
+    let (mut vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
 
     let WsOutcome::Open(mut dashboard, _) =
         ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
@@ -5028,34 +5232,93 @@ async fn the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts
         WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
         other => panic!("{other:?}"),
     };
-    let first_frame = frame(dashboard.expect_data("a snapshot", STEP).await);
-    assert_eq!(first_frame["activeTerminalSessions"], 2);
-    // a VNC session is open, and the dashboard says 0 (the field is a constant)
-    assert_eq!(first_frame["activeVncSessions"], 0);
-
-    // one of the two terminals closes: the SQL pairs a close with EVERY earlier
-    // open of the same user and server, so BOTH stop counting while the first
-    // terminal is still open
-    second.send_close(1000, "bye").await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
-        "1",
-    )
-    .await;
-    within(
-        "a snapshot without the open terminal",
-        Duration::from_secs(15),
-        async {
+    // the next snapshots until one carries `(terminals, vnc)`; every snapshot on the way is one of
+    // the `allowed` pairs (a count never jumps over a state it must pass through)
+    let mut wait_for = async |what: &str, want: (i64, i64), allowed: &[(i64, i64)]| {
+        within(what, Duration::from_secs(20), async {
             loop {
                 let snapshot = frame(
                     dashboard
                         .expect_data("a snapshot", Duration::from_secs(10))
                         .await,
                 );
-                if snapshot["activeTerminalSessions"] == 0 {
+                let seen = (
+                    snapshot["activeTerminalSessions"]
+                        .as_i64()
+                        .expect("a number"),
+                    snapshot["activeVncSessions"].as_i64().expect("a number"),
+                );
+                if seen == want {
                     return;
                 }
+                assert!(
+                    allowed.contains(&seen),
+                    "{what}: saw {seen:?} in {snapshot}"
+                );
+            }
+        })
+        .await;
+    };
+    // the VNC session is counted (it was the constant 0), next to both terminals
+    wait_for("two terminals and a VNC session", (2, 1), &[(2, 1)]).await;
+
+    // one of the two terminals closes: ONE is taken off, the other terminal and the VNC session
+    // stay counted (the audit-row SQL took both terminals off)
+    second.send_close(1000, "bye").await;
+    wait_for("one terminal closed", (1, 1), &[(2, 1), (1, 1)]).await;
+    // the VNC session closes: the terminal stays
+    vnc.send_close(1000, "bye").await;
+    wait_for("the VNC session closed", (1, 0), &[(1, 1), (1, 0)]).await;
+    // the last terminal closes: back to 0 and 0
+    first.send_close(1000, "bye").await;
+    wait_for("everything closed", (0, 0), &[(1, 0), (0, 0)]).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_drops_the_sessions_of_an_ended_agent_stream() {
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let (_terminal, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (_vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    let WsOutcome::Open(mut dashboard, _) =
+        ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
+    else {
+        panic!("the dashboard refused a platform admin");
+    };
+    let counts = |event: WsEvent| match event {
+        WsEvent::Text(text) => {
+            let snapshot: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            (
+                snapshot["activeTerminalSessions"]
+                    .as_i64()
+                    .expect("a number"),
+                snapshot["activeVncSessions"].as_i64().expect("a number"),
+            )
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        counts(dashboard.expect_data("a snapshot", STEP).await),
+        (1, 1)
+    );
+    // the agent's stream ends with both sessions open: the hub closes their tunnels, so the
+    // dashboard drops them (the browsers' sockets are still being closed)
+    built.agent.as_mut().expect("a fake agent").disconnect();
+    within(
+        "a snapshot without the sessions of the ended stream",
+        Duration::from_secs(20),
+        async {
+            loop {
+                let seen = counts(
+                    dashboard
+                        .expect_data("a snapshot", Duration::from_secs(10))
+                        .await,
+                );
+                if seen == (0, 0) {
+                    return;
+                }
+                assert!(seen == (1, 1), "a count in between: {seen:?}");
             }
         },
     )
@@ -9216,14 +9479,16 @@ async fn tunnel_terminal_audit_rows_carry_the_socket_peer_when_no_proxy_is_trust
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {
+async fn the_dashboard_ignores_terminal_audit_rows() {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Plain, &dirs).await;
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "dashboard-window")
         .await
         .expect("connect");
     let fixture = built.fixture.as_ref().unwrap();
-    // a terminal opened 2 h ago and one opened 30 h ago, neither closed
+    // a terminal opened 2 h ago and one opened 30 h ago, neither closed (a session that died
+    // with its process leaves exactly this): no tunnel is open, so nothing is live. Before
+    // VEZHA-149 the dashboard counted the row of the last 24 hours as an active session.
     for age in ["2 hours", "30 hours"] {
         client
             .execute(
@@ -9246,7 +9511,8 @@ async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {
         panic!("not a text frame");
     };
     let snapshot: serde_json::Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(snapshot["activeTerminalSessions"], 1, "{snapshot}");
+    assert_eq!(snapshot["activeTerminalSessions"], 0, "{snapshot}");
+    assert_eq!(snapshot["activeVncSessions"], 0, "{snapshot}");
 }
 
 #[tokio::test]

@@ -1367,7 +1367,8 @@ an agent that is really connected to the hub.
   grant holder across many ticks, a demoted member's SSE stream, an outage), for all three
   tunnels, over NATS and for the SSE stream, see "Session watchdog" above (VEZHA-139);
   revocation between two ticks; the terminal audit (typed secrets and who may read them, the cluster of the
-  path); the `?token=` query on every stream; the dashboard cadence and its counts;
+  path); the `?token=` query on every stream; the dashboard cadence and its counts (the live terminal and
+  VNC counts come from the hub's tunnel registry since VEZHA-149, see "Dashboard session counts");
   SSE: first event after 1 s, a new sample 1 s later, the on-demand collector
   config updates the hub pushes (and the 5 s debounce), the historical stream's
   chunks / done / end, the error event of a failed chunk (VEZHA-150) and the 15 s keep-alive; the hub
@@ -1381,7 +1382,9 @@ an agent that is really connected to the hub.
   in typing order and before the `TerminalClose` row, also when the watchdog ends the session; every
   queued row is counted when it cannot be written, and the drain at the end of a session is bounded,
   see `fail_silent_tests`) and the whole open / close audit
-  row, the dashboard's 24 h window (rows 2 h and 30 h old), the 1 s first event and
+  row, the dashboard's session counts (the 24 h window of audit rows, rows 2 h and 30 h old, was the
+  pin of the defect found here and is gone since VEZHA-149: `the_dashboard_ignores_terminal_audit_rows`
+  now says an open row with no tunnel counts for nothing), the 1 s first event and
   the 5 s collector-stop debounce (a lower bound of 4.5 s plus the step cap), the web-stats viewer flags,
   the NATS relay of the service / container / logs / prune commands and of the
   terminal's typed-line audit, and a server whose first metric sample is 30 s into a
@@ -3244,6 +3247,98 @@ a loaded machine (its burst bound scales with the elapsed windows); it is short 
 owner, not implemented: the membership refusals and `require_admin` (about 40 sites) can use `log_role_refusal` with
 the same sweep classification.
 
+### Dashboard session counts (VEZHA-149)
+
+`activeTerminalSessions` and `activeVncSessions` of the platform-admin dashboard WebSocket (the payload,
+its field names and the 3 s cadence are unchanged) are the number of live sessions of that kind in the
+hub's tunnel registry (`AgentHub::live_session_counts`: one `tunnel_senders` entry per session, the kind
+read from the stop command it registered with, 9 terminal, 4 VNC, 17 docker exec) plus the sessions
+relayed over NATS whose browser socket is on this node (`AgentHub::track_remote_session`, a guard held by
+`run_terminal_nats_with_audit` and `run_tunnel_via_nats` until the relay ends, however it ends). A docker-exec
+session is counted by neither field (it never was). Found by VEZHA-48 and fixed here: `activeVncSessions`
+was the constant 0, and the terminal count paired a `TerminalClose` audit row with EVERY earlier `TerminalOpen`
+row of the same user and server, so closing one of two concurrent terminals made both stop counting; a
+session that died without a close row counted for 24 h. Reproduced on the tip first: the VEZHA-48 test over
+the dashboard WebSocket passed on the unfixed code BECAUSE it asserted the defect (VNC open, count 0; two
+terminals, one closed, count 0 with one still open).
+
+- No database, in every `cargo test`, `src/live_session_count_tests.rs`: two terminals of one server close
+  one (2, 1, 0); a VNC session counted while open and not as a terminal; docker-exec and unclassified tunnels
+  in the registry and in neither field; the counts per server and in total; an ended stream and a replaced
+  stream (the generation sweep) take their sessions off the count, a late drop of the old guards subtracts
+  nothing, and the sessions of the new stream and of other servers stay; a tunnel opened with no stream
+  registered is not counted; every one of the 24 orders of closing 3 terminals and a VNC session shows exactly
+  the open ones after each close; a storm of 12 tasks opening and closing three kinds on three servers
+  (the counts equal the registry at the points where every task stands still, 0 and 0 at the end); the
+  NATS-relayed guard counts until it is dropped, also when its task panics or is aborted; the kind table; a
+  source pin (both snapshot builders read the hub, none reads `audit_log` or has a constant field, both NATS
+  relays record their session).
+- Database tier (`--ignored`), `http_characterization_streaming_tests.rs`: over the real dashboard
+  WebSocket, two terminals and a VNC session read (2, 1), closing one terminal reads (1, 1), the VNC session
+  (1, 0), the last terminal (0, 0), and no snapshot in between shows any other pair
+  (`the_dashboard_counts_live_sessions_from_the_tunnel_registry`); the agent's stream ending with a terminal
+  and a VNC session open reads (0, 0) (`the_dashboard_drops_the_sessions_of_an_ended_agent_stream`);
+  audit rows of a terminal that was never closed count for nothing (`the_dashboard_ignores_terminal_audit_rows`,
+  re-recorded, and renamed from `the_dashboard_counts_terminal_opens_of_the_last_24_hours_only`).
+- Planted failures (each caught): a close that resets the count of its server and kind, and a kind that is
+  not counted (VNC), both fail the plain tests above and the database tier.
+- What stays: the counts are per backend node (a second business-api replica counts its own browser sockets
+  only; before, the audit log made them cluster-wide but wrong). A session is counted by the node its
+  browser socket is on (a registry entry when the agent's stream is on that node too, the NATS guard when it
+  is on another), never by the node that only holds the agent's stream for it (`nats_sessions` is not counted),
+  so no session is counted twice, but a dashboard WebSocket served by one replica of a multi-node deployment
+  shows only that replica's browser sessions: an owner who runs several replicas behind one balancer sees a
+  per-replica number, and a cluster-wide total would need a shared store or a NATS count request (not built).
+  A count can also trail a close by a moment: the entry is removed when the relay function returns (after the
+  bounded audit drain), and by a spawned task when the registry lock is contended. The per-server `activeSshSession` /
+  `activeVncSession` flags of the platform-admin server rows and the per-customer `activeSshSessions` /
+  `activeVncSessions` of the customer list are still the constants `false` and 0 (those handlers are not part
+  of this slice; the hub has the per-server count, `live_session_counts_of`).
+
+### The dashboard WebSocket takes no token in the URL (VEZHA-143, also VEZHA-99)
+
+`GET /api/platform-admin/dashboard` used to accept the access token as `?token=`, although the terminal / VNC /
+docker-exec tunnels and the SSE streams had dropped it (TASK-039-D) and answer 401 to it. Found by VEZHA-48 over a
+real loopback socket, and the observed confirmation of VEZHA-99 (found by reading the code): one fix covers both.
+The dashboard now reads its credential with `extract_bearer_token`, the function every tunnel and stream already
+uses (the `Authorization: Bearer` header, else the `auth_token` cookie), and no longer reads the query string at
+all (`DashboardTokenQuery` and `extract_dashboard_token` are gone; the `token` query parameter is removed from the
+route's entry in `swagger.json`). The frontend needed no change: `WebSocketService.buildUrl` has built URLs without a
+token since TASK-039-D and the browser sends the `auth_token` cookie on the same-origin upgrade.
+
+* A request whose token is only in the query is a request with no credential: 401, code `0x0008000A`, text
+  `missing bearer token` (the dashboard's own answer to no credential, recorded by `dashboard_anonymous`; the
+  tunnels answer 401 with their own codes and the text `missing token`), nothing upgraded. That holds for a valid
+  platform admin's token, a non-admin's, a garbage, a blank and an expired one, and the answer carries no token.
+* The header or the cookie of a valid platform admin is let in (first snapshot read); a non-admin gets 403
+  `0x0008000B`, an invalid or expired token 401; a valid admin token in the query rescues no invalid header or
+  cookie, and a garbage token in the query does not refuse a valid header.
+* Proof, over a real loopback socket (database tier):
+  `the_token_query_parameter_is_ignored_by_the_streams_the_tunnels_and_the_dashboard` (the refusal, equal to the
+  anonymous answer, no echo) and
+  `the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides` (the
+  accepted and refused credentials). The first was red on a build of the previous tip (the query token upgraded) and
+  green on the fix; the snapshots needed no re-recording (the refusal answer was already the pinned one).
+* The token never reaches a log line: the dashboard handler does not touch the query. There is NO request-line
+  logger in the process (no tower-http trace layer; the only `request.uri().path()` is in `csrf_guard`, which reads
+  the path to decide and logs nothing), so the first version of this sentence ("the code that logs a request line
+  logs the path") named code that does not exist. QA proved the outcome instead:
+  `a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line` captures every level (TRACE) of every crate on
+  the test thread during two query-token upgrades (a platform admin's token and a non-admin's) and asserts neither
+  the token nor any 16-character-or-longer segment of it appears (a canary line proves the capture is attached);
+  planted failure: a `warn!` of the request URI in the handler fails it. The access log of the reverse proxy in
+  front of the process (outside this repository, `stack/` configures none) is a different log: a client that still
+  sends `?token=` would have it recorded there.
+* Owner notes (not changed here, outside the dashboard socket): the `token` field of `LiveTelemetryQuery`,
+  `HistoricalMetricsStreamQuery` and `StreamingTokenQuery` is deserialised and then ignored by
+  `extract_streaming_token` (dead, harmless); `swagger.json` still documents `?token=` ("Authenticate via ?token=
+  query parameter" and a `token` query parameter) on the live-telemetry SSE stream and the docker-exec, terminal
+  and VNC tunnels, which refuse it: the documentation is stale for those four routes (fixing it re-records the
+  `swagger_spec` pin). No other handler reads a credential from the query string (every `Query<..>` extractor of
+  `main.rs` was read; the other two `HashMap` queries read only `tail` and `from` / `to`); the frontend builds no
+  `?token=` URL (`WebSocketService.buildUrl`, the `EventSource` calls) and nothing in `scripts/`, `tests/`, `ci/`,
+  `stack/`, `docker/` or `agent/` uses `?token=` against the backend.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
@@ -4013,6 +4108,73 @@ the ceiling, the source and the domain budget (an attempt counts, like the VEZHA
 the ceiling's statement the request is REFUSED with the ordinary `0x00FF0002` and what the in-memory limits took is given
 back (fail closed, no hang). (4) Not folded, owner note: an internationalised domain written in Unicode and in punycode are
 two keys of the domain budget, as is a sub-domain of a victim domain; the ceiling and the user cap bound those.
+
+### Duplicate process favorites: one per cluster and pattern (VEZHA-135)
+
+`POST /api/clusters/{id}/process-favorites` used to check for a duplicate with a SELECT and then
+INSERT, with no unique constraint, so concurrent requests could store the same pattern twice. The key
+of a duplicate is the **cluster and the command-line pattern, byte for byte, whoever saved it**
+(`NGINX: MASTER` and `nginx: master` are still two favorites; another cluster is not blocked). The
+start-up script (`BUSINESS_SCHEMA_SQL`, the only schema mechanism: there are no migration files) now
+adds `idx_process_favorites_cluster_pattern`, a UNIQUE index on `(cluster_id, md5(cmdline_pattern))` (the MD5 of the pattern, see below), and
+the route inserts with `ON CONFLICT DO NOTHING` and refuses the request that inserted nothing with the
+answer it always gave a duplicate (409, `0x000F0006`, `duplicate cmdline pattern`).
+
+**The start-up never fails on existing duplicates and never deletes anything.** The index is created
+inside a `DO` block that catches the unique violation: a database that already holds the same pattern
+twice in one cluster logs a `WARNING: VEZHA-135: idx_process_favorites_cluster_pattern was NOT created
+...` (a server notice: it is in the Postgres log, and the backend's own connection logs it too), skips
+the index and changes no row. Until the index exists the route still refuses a sequential duplicate
+(its SELECT stays) but concurrent creates can duplicate again. The script is idempotent: every start
+retries the index, so after the cleanup below a restart creates it.
+
+**Operator SQL** (run it yourself, by hand, against the business database; nothing deletes
+automatically). First find the duplicates, then look at them, then keep the oldest row of each group:
+
+```sql
+-- 1. which (cluster, pattern) pairs are stored more than once, and how often
+SELECT cluster_id, cmdline_pattern, count(*) AS stored
+FROM process_favorites GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1
+ORDER BY cluster_id, cmdline_pattern;
+
+-- 2. (optional) the rows of those groups, to decide which one to keep
+SELECT * FROM process_favorites f
+WHERE (f.cluster_id, f.cmdline_pattern) IN
+      (SELECT cluster_id, cmdline_pattern FROM process_favorites
+       GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1)
+ORDER BY f.cluster_id, f.cmdline_pattern, f.created_at, f.id;
+
+-- 3. remove every row except the oldest of its group (then restart the backend: the index is created)
+DELETE FROM process_favorites f
+USING process_favorites keep
+WHERE f.cluster_id = keep.cluster_id AND f.cmdline_pattern = keep.cmdline_pattern
+  AND (f.created_at, f.id) > (keep.created_at, keep.id);
+```
+
+**Tests** (`src/http_characterization_alerts_tests.rs`, the end of the file). Database tier:
+`forty_concurrent_creates_of_one_favourite_leave_exactly_one_row` (five rounds of forty concurrent
+creates by two members: one 201, thirty-nine identical 409s, one row; the key is per cluster and
+pattern, not per user) and
+`the_favourites_index_is_idempotent_and_duplicates_skip_it_with_a_warning` (the script run twice;
+pre-existing duplicates: start-up does not fail, one WARNING, no index, no row deleted, the route
+still refuses a sequential duplicate; the statements above clean it, and the next start-up creates the
+index and the database refuses a duplicate insert). Plain tier:
+`testing_md_carries_the_operator_sql_for_duplicate_favorites` pins that statements 1 and 3 above are
+the ones the tests run. QA (VEZHA-135) added to the database tier
+`a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up` (a 6000-byte pattern is created
+once, a burst of a 9000-byte one leaves one row, and a database that already holds a long favourite gets
+the index without a failure or a warning) and
+`the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each` (thirty concurrent creates of
+one pattern in two clusters by three callers: two 201, twenty-eight identical 409s, one row per cluster).
+
+**Why the index is on the MD5 of the pattern (QA).** The column has no length limit and a btree entry
+cannot exceed about 2.7 kB: a unique index on the raw pattern answered 500 to a create of a long
+command line (a Java class path) that used to be accepted, and in a database that already held one the
+`CREATE INDEX` failed with a class-54 error, which is not a unique violation, so the start-up stopped.
+Owner notes: two patterns count as one when their MD5 is equal, which for patterns nobody crafted is
+the same as being equal (a deliberately crafted MD5 collision of two patterns in one cluster would be
+refused as a duplicate, no data at risk); the check stays case-sensitive as the snapshot pins it; the
+duplicate SELECT of the route has no index (a sequential scan of the favourites, as before).
 
 ## 3. Writing a test that needs a database
 

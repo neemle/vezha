@@ -177,6 +177,93 @@ struct TunnelEntry {
     /// replaces the stream that runs the session, the hub sends it to the OLD stream before it
     /// lets the old stream's channel go (the replaced live agent would keep the shell otherwise).
     stop_cmd: Option<i32>,
+    /// What the session is (derived from `stop_cmd`, VEZHA-149): the dashboard counts the live
+    /// sessions per kind from this registry, so a session is counted exactly while its entry is
+    /// here (a close removes only its own entry, a sweep removes the entries it closes).
+    kind: TunnelKind,
+}
+
+/// The kind of a browser tunnel session, as far as the dashboard counters tell them apart
+/// (VEZHA-149).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TunnelKind {
+    /// A terminal (the stop command `TerminalStop`): counted as `activeTerminalSessions`.
+    Terminal,
+    /// A VNC session (`VncStop`): counted as `activeVncSessions`.
+    Vnc,
+    /// A docker-exec session (`DockerExecStop`): a shell in a container, counted by neither
+    /// dashboard field (it never was).
+    DockerExec,
+    /// Registered without a stop command (the tests that do not look at stops): not counted.
+    Other,
+}
+
+impl TunnelKind {
+    /// The kind of the session the command `stop_cmd` stops.
+    pub(crate) fn from_stop_cmd(stop_cmd: Option<i32>) -> Self {
+        match stop_cmd {
+            Some(cmd) if cmd == grpc::CommandType::TerminalStop as i32 => Self::Terminal,
+            Some(cmd) if cmd == grpc::CommandType::VncStop as i32 => Self::Vnc,
+            Some(cmd) if cmd == grpc::CommandType::DockerExecStop as i32 => Self::DockerExec,
+            _ => Self::Other,
+        }
+    }
+
+    /// The kind of the session a NATS `stop-*` message (`stop-terminal`, `stop-vnc`,
+    /// `stop-docker-exec`) stops.
+    pub(crate) fn from_nats_stop_kind(stop_kind: &str) -> Self {
+        match stop_kind {
+            "stop-terminal" => Self::Terminal,
+            "stop-vnc" => Self::Vnc,
+            "stop-docker-exec" => Self::DockerExec,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The live browser sessions of one server, or of every server, by kind (VEZHA-149). Each is the
+/// number of registry entries of that kind, so it is never negative and is 0 when nothing is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveSessionCounts {
+    pub(crate) terminals: i64,
+    pub(crate) vnc: i64,
+    pub(crate) docker_exec: i64,
+}
+
+impl LiveSessionCounts {
+    fn add(&mut self, kind: TunnelKind) {
+        match kind {
+            TunnelKind::Terminal => self.terminals += 1,
+            TunnelKind::Vnc => self.vnc += 1,
+            TunnelKind::DockerExec => self.docker_exec += 1,
+            TunnelKind::Other => {}
+        }
+    }
+}
+
+/// One session whose browser socket is on this node while the agent's stream is on another
+/// (relayed over NATS), as [`AgentHub::track_remote_session`] records it (VEZHA-149).
+struct RemoteSession {
+    server_id: Uuid,
+    kind: TunnelKind,
+}
+
+/// RAII record of a NATS-relayed browser session (VEZHA-149): the session is counted from
+/// [`AgentHub::track_remote_session`] until this is dropped, whichever way the relay ends
+/// (a close, an error, a panic, the `closed` message of an ended stream, the watchdog dropping
+/// the future).
+pub(crate) struct RemoteSessionGuard {
+    sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,
+    id: u64,
+}
+
+impl Drop for RemoteSessionGuard {
+    fn drop(&mut self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 /// One tunnel session a browser on another node opened over NATS for an agent connected to this
@@ -783,6 +870,14 @@ pub struct AgentHub {
     /// together with it; `connections` is read under it only to take the generation (the order
     /// of `tunnel_senders` -> `connections`).
     nats_sessions: RwLock<HashMap<String, NatsSession>>,
+    /// The sessions whose browser socket is on THIS node while the agent's stream is on another,
+    /// relayed over NATS (VEZHA-149): they have no entry in `tunnel_senders` (the node forwards
+    /// bytes), so the dashboard counters would miss every session of a deployment that splits the
+    /// browser node from the ingress node. A plain `std::sync::Mutex`, a LEAF: nothing is awaited
+    /// and no other lock is taken while it is held ([`RemoteSessionGuard`] removes its own entry).
+    remote_sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,
+    /// The ids of the entries of `remote_sessions`.
+    next_remote_session: AtomicU64,
     /// What the NATS tunnel ownership checks did (VEZHA-174), for tests and operators.
     tunnel_relay: TunnelRelayCounters,
     /// What the ingress validation of agent telemetry dropped (VEZHA-172), process-lifetime.
@@ -891,6 +986,8 @@ impl AgentHub {
             command_waiters: RwLock::new(HashMap::new()),
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
             nats_sessions: RwLock::new(HashMap::new()),
+            remote_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_remote_session: AtomicU64::new(0),
             tunnel_relay: TunnelRelayCounters::default(),
             telemetry_ingest: TelemetryIngestCounters::default(),
             agent_frames: Arc::new(AgentFrameCounters::default()),
@@ -1643,6 +1740,61 @@ impl AgentHub {
         Self::with_flap_limit(max)
     }
 
+    /// The live browser sessions of every server on this node by kind (VEZHA-149), what the
+    /// dashboard shows: the tunnels of the registry (a session is counted while its entry is
+    /// there, so one close takes ONE session off, and a stream that ends or is replaced takes
+    /// the entries it closes off) plus the sessions relayed over NATS whose browser socket is on
+    /// this node ([`AgentHub::track_remote_session`]). A session is in one of the two, so none is
+    /// counted twice.
+    pub(crate) async fn live_session_counts(&self) -> LiveSessionCounts {
+        self.count_live_sessions(None).await
+    }
+
+    /// [`AgentHub::live_session_counts`] of one server.
+    #[cfg(test)]
+    pub(crate) async fn live_session_counts_of(&self, server_id: Uuid) -> LiveSessionCounts {
+        self.count_live_sessions(Some(server_id)).await
+    }
+
+    async fn count_live_sessions(&self, only: Option<Uuid>) -> LiveSessionCounts {
+        let mut counts = LiveSessionCounts::default();
+        for tunnel in self.tunnel_senders.read().await.values() {
+            if only.is_none_or(|server_id| tunnel.server_id == server_id) {
+                counts.add(tunnel.kind);
+            }
+        }
+        for session in self
+            .remote_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            if only.is_none_or(|server_id| session.server_id == server_id) {
+                counts.add(session.kind);
+            }
+        }
+        counts
+    }
+
+    /// Records a session relayed over NATS (the browser socket is on this node, the agent's
+    /// stream on another) for the dashboard counters, until the returned guard is dropped
+    /// (VEZHA-149).
+    pub(crate) fn track_remote_session(
+        &self,
+        server_id: Uuid,
+        kind: TunnelKind,
+    ) -> RemoteSessionGuard {
+        let id = self.next_remote_session.fetch_add(1, Ordering::Relaxed);
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, RemoteSession { server_id, kind });
+        RemoteSessionGuard {
+            sessions: self.remote_sessions.clone(),
+            id,
+        }
+    }
+
     /// TEST ONLY (VEZHA-199): how many tunnels the hub holds (a leak shows as a count that
     /// does not return to zero).
     #[cfg(test)]
@@ -1998,6 +2150,7 @@ impl AgentHub {
                             stream_ended: stream_ended.clone(),
                             stall: stall.clone(),
                             stop_cmd,
+                            kind: TunnelKind::from_stop_cmd(stop_cmd),
                         },
                     );
                 }
