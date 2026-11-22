@@ -2989,7 +2989,7 @@ contains a certificate, a key, the test identity secret or a port.
   (15), the mint matrix (11), what an attacker learns from the error messages
   (`enrollment_error_oracle`: wrong code, unknown cluster / server, expired code
   all answer alike), the persisted rows (server, trial licence, consumed legacy
-  OTP row, the unified `otps` row that stays, no audit row), the attempt limit of the
+  OTP row, the unified `otps` row consumed with it, the join and mint audit rows: VEZHA-167), the attempt limit of the
   join and reconnect codes (VEZHA-165, see below), free trial licences without a server limit, two joins with one OTP
   (forced deterministically with two replicas held at their first write by a
   table lock, and the unforced race checked for consistency only), bootstrap
@@ -3877,6 +3877,60 @@ a table lock, five replicas, eight concurrent joins, lost race counted, replaced
 injected at each insert, QA stress tests with `VEZHA166_QA_ROUNDS`, killed connection, unique violation,
 legacy columns, the cluster-deletion lock order) and `grpc_ingress_tests/hello_text_db_tests.rs` (the
 sanitised os and hostname reach the redeem).
+
+### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
+
+The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
+redemption used to delete only the legacy row, so a spent code stayed in `otps`. Now the same single statement
+deletes the unified row too (`otp_type = 'cluster_join'` and the cluster, or `'server_reconnect'` and the server;
+no other row is matched, no transaction is opened), and each successful `JoinWithOtp`, `ReconnectWithOtp` and
+`MintCert` writes ONE `audit_log` row in that statement (`AgentEnroll`, `AgentReconnect`, `AgentCertMint`):
+actor type `Agent` with the server as the actor (`actor_id` is NOT NULL), the server's cluster, resource `Server`,
+and a metadata of exactly `{serverId, clusterId}`, never a code, a token or a secret. The row is read FROM the
+claim, the assignment or the updated server row, so it exists if and only if the redemption (or the store of the
+identity secret) happened: a refused attempt writes none, and a failing audit insert fails the statement (the code
+stays unspent, the secret is not stored and the token comes back, the policy of the audit CTEs of VEZHA-106). The
+agent's hello writes no row. The audit list route shows the rows as they are (the frontend colours unknown actions
+by default, so no label map changed). Tests: `grpc_ingress_tests/enrolment_audit_tests.rs` (a full enrolment, the
+unrelated codes that survive, refusals that write nothing, a planted fault on `audit_log` for each call, a mint whose
+secret cannot be stored) and the re-recorded `enrollment_persisted_rows`, `enrollment_join_matrix` and
+`enrollment_reconnect_matrix` snapshots.
+
+QA (VEZHA-167). Three findings were settled on the branch. (1) The action names are `AgentEnroll`,
+`AgentReconnect` and `AgentCertMint` (the first version had them in the past tense): every action that was
+already written is an imperative or a bare noun (`TerminalOpen`, `JoinOtpGenerate`, `ReconnectOtpGenerate`,
+`ServerMetricsClear`, `CreateAlertRule`, `AcknowledgeIncident`), none is a past tense, and the names of rows
+that exist cannot be changed cheaply later. (2) The audit row's foreign key needs the cluster's row, which a
+cluster deletion locks first before it cascades to the servers and the codes; the reconnect and the mint took
+the code's (or the server's) row first and the cluster's second, so a deletion of the cluster that met one of
+them waited for a lock cycle that Postgres ended after 1 s by aborting one of the two (found by
+`a_reconnect_that_meets_a_cluster_deletion_takes_the_cluster_lock_first_and_no_cycle_forms` and its mint pair;
+the join's claim already locked the cluster first). The reconnect's two deletes and the mint's update now lock
+the cluster's row first (`FOR KEY SHARE` in an uncorrelated sub-select, the trick of the join's claim). (3) An
+audit table that rejects the row (a trigger, a CHECK constraint, a NOT NULL column the insert does not fill)
+answers the one generic database failure and nothing is spent or stored
+(`an_audit_table_that_rejects_the_row_by_constraint_answers_the_uniform_failure`,
+`a_mint_audit_failure_by_constraint_gives_the_token_back_and_stores_no_secret`). The unified delete is tied to
+the claim (`a_join_that_lost_its_code_to_a_new_mint_deletes_no_unified_row_and_writes_no_row`) and eight
+parallel joins with one code make one server and one row. Owner notes: the reconnect redemption is NOT
+claim-gated, and it was not before this ticket (the check only compares; the legacy row was deleted by an
+unconditional `DELETE` afterwards), so parallel reconnects with one code can all succeed, each with its own
+bootstrap token and its own `AgentReconnect` row (the rows are the successes:
+`parallel_reconnects_with_one_code_write_one_row_per_success`); making the reconnect claim-gated like the join
+is a separate change. The agent's hello writes no row.
+
+TL review (VEZHA-167). The lock order of the three statements was checked against the deletions of VEZHA-68:
+cluster, then server, then codes everywhere; a cluster deletion locks the cluster first (the main `DELETE`
+runs before its unused CTE), a server deletion locks the server, deletes the unified `server_reconnect` row and
+reaches the per-table code only by cascade at the end of its statement. The reconnect's two deletes take the
+unified row first and the per-table row second (the executor runs unused data-modifying steps in the REVERSE of
+their order in the text, so `spent_unified`, written second, runs first), so a reconnect that meets a server
+deletion forms no cycle: `a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle` plays the deletion's
+steps one by one and fails when the two steps are swapped (planted). The audit insert inside the redemption's
+statement is accepted as the policy: the agent sees the one fixed database failure, a wrong or expired code is
+refused before any write, and an enrolment that cannot be recorded is not made (the same choice as the audit
+CTEs of the web writes, VEZHA-106). Planted failures run on a copy: the claim condition removed from
+`spent_unified`, and the three audit inserts writing nothing, each fail the tests named for them.
 
 ### Owner standing: the agent side refuses an owner who is out (VEZHA-163)
 
