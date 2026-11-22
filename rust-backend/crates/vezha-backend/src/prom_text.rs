@@ -81,6 +81,10 @@ pub(crate) fn label_pair(name: &str, value: &str) -> String {
     )
 }
 
+/// The label names both routes write themselves on every sample; an agent label of one of these
+/// names is left out by [`agent_label_pairs`].
+pub(crate) const ROUTE_LABELS: [&str; 3] = ["server_id", "server", "cluster"];
+
 /// The label pairs for the labels an agent sent (`labels`, already in the order they are to be
 /// written). A sample may not carry one label name twice (a Prometheus scrape fails as a whole on
 /// such a line, so one agent label would hide every other metric of the scrape) and names that

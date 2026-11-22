@@ -12854,7 +12854,7 @@ async fn get_prometheus_user_metrics(
                         let mut sorted: Vec<_> = labels.into_iter().collect();
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
                         label_parts.extend(prom_text::agent_label_pairs(
-                            &["server_id", "server", "cluster"],
+                            &prom_text::ROUTE_LABELS,
                             sorted,
                         ));
                     }
@@ -12970,7 +12970,7 @@ async fn get_prometheus_server_metrics(
                     let mut sorted: Vec<_> = labels.into_iter().collect();
                     sorted.sort_by(|a, b| a.0.cmp(&b.0));
                     label_parts.extend(prom_text::agent_label_pairs(
-                        &["server_id", "server", "cluster"],
+                        &prom_text::ROUTE_LABELS,
                         sorted,
                     ));
                 }
