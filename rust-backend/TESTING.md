@@ -5654,6 +5654,16 @@ Owner notes (nothing here changes a behaviour):
 * *A well-formed token on a database that is down* answers the outage text (the take needs the
   database); before it was refused with `[0x000C0004]` without the database. A malformed token still
   does not touch the database.
+* *Lock order between an issue and a server deletion (TL review, from analysis, not reproduced).*
+  `issue_bootstrap_token` deletes the server's expired token rows and then takes `KEY SHARE` on the
+  server row through the foreign key of its insert; a concurrent server or cluster deletion locks the
+  server row first and then needs the same token rows (the cascade). That is an inversion, but only
+  while the server has an expired token row at that moment, and Postgres resolves it by aborting one of
+  the two statements (a fixed database failure for the issue, or a deletion that fails as a whole and
+  can be repeated); nothing hangs and nothing is left half done. The QA probe of a deletion racing a
+  stream of issues and takes saw no cycle. If the owner wants it closed, lock the server row first
+  (`SELECT ... FOR KEY SHARE` in a CTE that feeds both the cleanup and the insert), with a test that
+  holds an expired row and deletes the server in parallel.
 
 ### Outbound stubs (VEZHA-47)
 
