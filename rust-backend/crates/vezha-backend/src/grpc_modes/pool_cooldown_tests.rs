@@ -167,12 +167,7 @@ async fn five_concurrent_enrollment_calls_against_a_hung_database_fail_within_th
     let enrollment = Enrollment::start_with_pool(&app.state, pool.clone()).await;
     let mut tokens = Vec::new();
     for _ in 0..2 {
-        tokens.push(
-            enrollment
-                .runtime()
-                .issue_bootstrap_token(Uuid::new_v4())
-                .await,
-        );
+        tokens.push(unissued_bootstrap_token());
     }
     hung(&fake, &pool).await;
     let attempts = fake.accepted();
@@ -1053,7 +1048,7 @@ async fn enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_re
     let pool = pool_on(&fake, &clock).await;
     let app = TestApp::in_memory().await;
     let service = service_with_call_bound(&app, pool.clone());
-    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
+    let token = unissued_bootstrap_token();
     let attempts = fake.accepted();
     let generation = pool.generation();
 
@@ -1213,8 +1208,8 @@ fn the_production_call_bound_is_fifteen_seconds_and_bounds_the_three_enrolment_c
     );
     assert_eq!(
         grpc.matches(".within_db_bound(").count(),
-        5,
-        "join, reconnect, the owner gate and server lookup of mint, the CA, the identity secret"
+        7,
+        "join, reconnect, the owner gate and server lookup of mint, the CA, the identity secret, and (VEZHA-168) the take and the give-back of the bootstrap token"
     );
     assert_eq!(
         grpc.matches("db_call_limit: ENROLMENT_DB_CALL_TIMEOUT")

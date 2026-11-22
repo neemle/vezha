@@ -1,23 +1,29 @@
-//! The bootstrap token of `MintCert` is spent by a mint, not by an outage (VEZHA-252).
+//! The bootstrap token of `MintCert`: spent by a mint, not by an outage (VEZHA-252), and kept in
+//! the database, not in the process (VEZHA-168).
 //!
 //! `MintCert` used to take the token out of the process's store BEFORE its database work: after a
 //! database outage (or any database failure of the call) the token was gone and the agent's retry
 //! with the same token answered `[0x000C0004] Invalid bootstrap token` instead of succeeding; the
-//! agent had to be enrolled again. The token is now TAKEN first (single use under concurrency: of
+//! agent had to be enrolled again. The token is TAKEN first (single use under concurrency: of
 //! any number of parallel calls with one token exactly one gets it, so exactly one reaches the
-//! database) and is put back only when the database work it guards fails
-//! (`restore_bootstrap_token`, compare-and-restore: only a token that was valid
-//! when it was taken, only into a vacant slot, with its original expiry). A mint that succeeds, an
-//! answer that says the token cannot be used (owner out, server gone) and an unknown or expired
-//! token leave it spent.
+//! rest of the database work) and is put back only when the database work it guards fails
+//! (`restore_bootstrap_token`, compare-and-restore: only a token that was valid when it was
+//! taken, only when its row is absent, with its original expiry). A mint that succeeds, an answer
+//! that says the token cannot be used (owner out, server gone) and an unknown or expired token
+//! leave it spent.
+//!
+//! VEZHA-168: the token is a row of `bootstrap_tokens` (its SHA-256, the server, an expiry on the
+//! DATABASE's clock) taken by ONE `DELETE ... RETURNING`, so it is valid on any replica and across
+//! a restart. The take is itself a database statement, so a database that is down or failing
+//! answers the fixed text BEFORE the token is touched: the plain tests below pin that (a fake
+//! endpoint that is down, or fails every statement, or holds every statement) and the form check
+//! that needs no database; every test that needs a token that exists, and the give-back after
+//! the take, is in the database tier (`#[ignore]`d, `VEZHA_TEST_DATABASE_URL`,
+//! `rust-backend/TESTING.md`).
 //!
 //! Why not peek, run the database work, then remove: two parallel calls would both peek the same
 //! token and both rotate the server's identity secret, and the loser's secret would replace the
 //! winner's (what MintCert persists is VEZHA-181's and is not changed here).
-//!
-//! The plain tests need no database (a fake endpoint that is down, or fails every statement, or
-//! holds every statement); the `#[ignore]`d ones need `VEZHA_TEST_DATABASE_URL`
-//! (`rust-backend/TESTING.md`) and mint for real.
 
 use super::*;
 use crate::PgPool;
@@ -29,7 +35,6 @@ const DOWN: &str = "[0x000C0001] database unavailable";
 const STATEMENT_FAILED: &str = "[0x000C000D] database operation failed";
 const PERSIST_FAILED: &str = "[0x000C0012] persist identity secret";
 const REFUSED: &str = "[0x000C0004] Invalid bootstrap token";
-const SERVER_GONE: &str = "[0x000C000B] Server not found";
 
 fn service_over(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
     EnrollmentGrpcService {
@@ -61,19 +66,6 @@ fn assert_answer(status: &Status, code: Code, text: &str, what: &str) {
     assert_eq!(status.message(), text, "{what}: the text, exactly");
 }
 
-async fn holds(service: &EnrollmentGrpcService, token: &str) -> bool {
-    service
-        .state
-        .bootstrap_tokens
-        .read()
-        .await
-        .contains_key(token)
-}
-
-async fn held(service: &EnrollmentGrpcService) -> usize {
-    service.state.bootstrap_tokens.read().await.len()
-}
-
 /// A pool whose connection is dead and whose reconnect is refused: a database that is down.
 async fn dead_pool() -> (FaultyPostgres, PgPool) {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
@@ -93,36 +85,33 @@ async fn until_closed(pool: &PgPool) {
     panic!("the pool's connection never closed");
 }
 
-/// THE REPORTED CASE (plain tier): a valid token, the database down. The answer is the fixed
-/// outage text, and the same token still answers the outage text on the retry (it used to answer
-/// `[0x000C0004]`: the token was gone) and is still in the store.
+/// THE REPORTED CASE (plain tier): a token, the database down. The take is a database statement,
+/// so it fails first: the answer is the fixed outage text, every time, and nothing of the token
+/// is touched (the database tier proves the same token mints when the database is back:
+/// `the_same_token_mints_when_the_database_is_back`).
 #[tokio::test]
-async fn a_token_survives_a_database_that_is_down() {
+async fn a_mint_on_a_database_that_is_down_answers_the_outage_text_every_time() {
     let (_fake, pool) = dead_pool().await;
     let app = TestApp::in_memory().await;
     let service = service_over(&app, pool);
-    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
+    let token = unissued_bootstrap_token();
 
     for attempt in 1..=3 {
         let status = mint(&service, &token)
             .await
             .expect_err("the database is down");
         assert_answer(&status, Code::Internal, DOWN, &format!("attempt {attempt}"));
-        assert!(
-            holds(&service, &token).await,
-            "attempt {attempt}: the outage did not spend the token"
-        );
     }
 }
 
-/// The same for a database that is up and fails the statement (the owner lookup: `db_status`).
+/// The same for a database that is up and fails the statement (the take).
 #[tokio::test]
-async fn a_token_survives_statements_that_fail() {
+async fn a_mint_whose_take_statement_fails_answers_the_fixed_failure_text() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha252").await.unwrap();
     let app = TestApp::in_memory().await;
     let service = service_over(&app, pool);
-    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
+    let token = unissued_bootstrap_token();
 
     for attempt in 1..=2 {
         let status = mint(&service, &token)
@@ -134,285 +123,85 @@ async fn a_token_survives_statements_that_fail() {
             STATEMENT_FAILED,
             &format!("attempt {attempt}"),
         );
-        assert!(holds(&service, &token).await, "attempt {attempt}");
     }
 }
 
-/// A token that never was valid is never put into the store by the failure path: an unknown one,
-/// an expired one (taken and found expired), and one that is empty. The answer of each is the one
-/// it always was, BEFORE any database work, so the dead database changes nothing.
+/// A token that is not of the form the issue makes (`<server id>:<secret>`) cannot be valid and is
+/// refused with the refusal text BEFORE any database work, so the dead database changes nothing
+/// (VEZHA-168: the take is keyed by the server id the token names).
 #[tokio::test]
-async fn an_unknown_or_expired_token_is_never_put_back() {
+async fn a_token_that_is_not_of_the_issued_form_is_refused_without_the_database() {
     let (_fake, pool) = dead_pool().await;
     let app = TestApp::in_memory().await;
     let service = service_over(&app, pool);
 
-    for unknown in [
+    for malformed in [
         "",
         "nothing",
-        &format!("{}:{}", Uuid::new_v4(), Uuid::new_v4().simple()),
+        ":",
+        "no-uuid-here:abc",
+        &Uuid::new_v4().to_string(),
     ] {
-        let status = mint(&service, unknown).await.expect_err("never issued");
-        assert_answer(&status, Code::Unauthenticated, REFUSED, unknown);
-        assert_eq!(held(&service).await, 0, "`{unknown}` was not stored");
+        let status = mint(&service, malformed).await.expect_err("never issued");
+        assert_answer(&status, Code::Unauthenticated, REFUSED, malformed);
     }
-
-    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
-    service
-        .state
-        .age_bootstrap_tokens(StdDuration::from_secs(30 * 60 + 1))
-        .await;
-    let status = mint(&service, &token).await.expect_err("expired");
-    assert_answer(&status, Code::Unauthenticated, REFUSED, "expired");
-    assert_eq!(
-        held(&service).await,
-        0,
-        "an expired token is gone, not restored"
-    );
-    let status = mint(&service, &token).await.expect_err("still expired");
-    assert_answer(&status, Code::Unauthenticated, REFUSED, "expired, again");
+    // a well-formed token that was never issued needs the database to be told so
+    let status = mint(&service, &unissued_bootstrap_token())
+        .await
+        .expect_err("the database is down");
+    assert_answer(&status, Code::Internal, DOWN, "a well-formed token");
 }
 
-/// While one call holds the token (its database statement has not been answered) a parallel call
-/// with the same token is refused at once, and the token is back when the first call fails: one
-/// call at a time reaches the database, and the outage still does not cost the token.
-#[tokio::test]
-async fn a_token_in_use_is_refused_to_a_parallel_call_and_comes_back_when_the_call_fails() {
-    let fake = FaultyPostgres::answering_after_release().await;
-    let pool = PgPool::new(fake.url(), "vezha252").await.unwrap();
-    let app = TestApp::in_memory().await;
-    let service = service_over(&app, pool);
-    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
-
-    let first = {
-        let service = service.clone();
-        let token = token.clone();
-        tokio::spawn(async move { mint(&service, &token).await.map(|_| ()) })
+/// The statements, in the production source: ONE statement takes (`DELETE ... RETURNING`, keyed
+/// by the hash and the server, on the database clock), ONE issues (and cleans), the row carries
+/// the hash and never the token, and the in-process map is gone (VEZHA-168).
+#[test]
+fn the_token_is_stored_as_a_hash_and_taken_by_one_statement() {
+    let source = include_str!("../grpc_modes.rs");
+    let body = |from: &str, to: &str| {
+        let start = source.find(from).unwrap_or_else(|| panic!("`{from}`"));
+        let end = source[start..].find(to).unwrap_or_else(|| panic!("`{to}`")) + start;
+        &source[start..end]
     };
-    for _ in 0..500 {
-        if !holds(&service, &token).await {
-            break;
-        }
-        tokio::time::sleep(StdDuration::from_millis(10)).await;
-    }
+    let issue = body(
+        "async fn issue_bootstrap_token(",
+        "pub(crate) async fn age_bootstrap_tokens",
+    );
+    assert!(issue.contains("bootstrap_token_hash(&token)"), "hashes");
     assert!(
-        !holds(&service, &token).await,
-        "premise: the first call has taken the token and waits for the database"
+        issue.contains("&[&hash, &server_id, &BOOTSTRAP_TOKEN_TTL_MINUTES]"),
+        "binds the hash, never the token"
     );
-
-    let second = mint(&service, &token)
-        .await
-        .expect_err("the token is in use");
-    assert_answer(&second, Code::Unauthenticated, REFUSED, "the parallel call");
     assert!(
-        !first.is_finished(),
-        "premise: the first call is still waiting"
+        issue.contains("expires_at <= now()"),
+        "cleans the server's expired rows"
     );
-
-    fake.release();
-    let first = first.await.unwrap().expect_err("the statement fails");
-    assert_answer(&first, Code::Internal, STATEMENT_FAILED, "the first call");
     assert!(
-        holds(&service, &token).await,
-        "the failed call gave the token back"
+        issue.contains("now() + make_interval"),
+        "the database clock"
     );
-}
-
-/// A call that is DROPPED while it waits for the database (its caller went away) gives the token
-/// back, with its original expiry: no identity secret can have been stored yet, so the agent that
-/// gave up during the outage still has its token (VEZHA-252 QA: this used to stay spent).
-#[tokio::test]
-async fn a_call_dropped_before_the_secret_could_be_stored_gives_the_token_back() {
-    let fake = FaultyPostgres::answering_after_release().await;
-    let pool = PgPool::new(fake.url(), "vezha252").await.unwrap();
-    let app = TestApp::in_memory().await;
-    let service = service_over(&app, pool);
-    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
-    service
-        .state
-        .age_bootstrap_tokens(StdDuration::from_secs(7 * 60))
-        .await;
-    let expires_at = service.state.bootstrap_tokens.read().await[&token].expires_at;
-
-    for attempt in 1..=2 {
-        let call = {
-            let service = service.clone();
-            let token = token.clone();
-            tokio::spawn(async move { mint(&service, &token).await.map(|_| ()) })
-        };
-        for _ in 0..500 {
-            if !holds(&service, &token).await {
-                break;
-            }
-            tokio::time::sleep(StdDuration::from_millis(10)).await;
-        }
-        assert!(
-            !holds(&service, &token).await,
-            "attempt {attempt}, premise: the call has taken the token and waits for the database"
-        );
-        call.abort();
-        assert!(
-            call.await.unwrap_err().is_cancelled(),
-            "premise: the call was dropped"
-        );
-        for _ in 0..500 {
-            if holds(&service, &token).await {
-                break;
-            }
-            tokio::time::sleep(StdDuration::from_millis(10)).await;
-        }
-        assert!(
-            holds(&service, &token).await,
-            "attempt {attempt}: the dropped call gave the token back"
-        );
-        assert_eq!(
-            service.state.bootstrap_tokens.read().await[&token].expires_at,
-            expires_at,
-            "attempt {attempt}: the lifetime is not extended"
-        );
-    }
-
-    // the retry after the drop reaches the database (here: it fails, and says so), it is not refused
-    fake.release();
-    let status = mint(&service, &token)
-        .await
-        .expect_err("every statement fails");
-    assert_answer(
-        &status,
-        Code::Internal,
-        STATEMENT_FAILED,
-        "the retry after the drops",
+    assert_eq!(issue.matches(".execute(").count(), 1, "one statement");
+    let take = body(
+        "async fn consume_bootstrap_token(",
+        "async fn restore_bootstrap_token(",
     );
-}
-
-/// The drop guard itself: it gives the token back only while no secret could have been stored,
-/// never twice, never over a present entry, never an expired session, and nothing after the call
-/// decided the token is spent.
-#[tokio::test]
-async fn the_guard_puts_a_token_back_on_drop_only_while_no_secret_could_be_stored() {
-    let tokens: BootstrapTokens = Arc::default();
-    let session = |minutes: i64| BootstrapSession {
-        server_id: Uuid::new_v4(),
-        expires_at: if minutes >= 0 {
-            datetime::plus_minutes(datetime::now(), minutes)
-        } else {
-            datetime::test_support::minus_duration(datetime::now(), StdDuration::from_secs(60))
-        },
-    };
-    let guard = |name: &str, session: BootstrapSession| TakenToken {
-        tokens: tokens.clone(),
-        token: name.to_string(),
-        session: Some(session),
-        on_drop: true,
-    };
-    let settle = || tokio::time::sleep(StdDuration::from_millis(150));
-    let has = |name: &'static str| {
-        let tokens = tokens.clone();
-        async move { tokens.read().await.get(name).map(|s| s.server_id) }
-    };
-
-    // armed: back, unchanged
-    let kept = session(5);
-    drop(guard("armed", kept.clone()));
-    settle().await;
-    assert_eq!(has("armed").await, Some(kept.server_id));
-    assert_eq!(tokens.read().await["armed"].expires_at, kept.expires_at);
-
-    // the secret may have been stored: stays spent
-    let mut g = guard("persisting", session(5));
-    g.secret_may_be_stored();
-    drop(g);
-    // the call decided the token is spent (a mint, owner out, server gone, signing failure)
-    let mut g = guard("spent", session(5));
-    g.spent();
-    drop(g);
-    // an expired session is never put back
-    drop(guard("expired", session(-1)));
-    // a present entry is not overwritten
-    let present = session(5);
-    tokens
-        .write()
-        .await
-        .insert("present".into(), present.clone());
-    drop(guard("present", session(5)));
-    settle().await;
-    assert_eq!(has("persisting").await, None, "secret may be stored: spent");
-    assert_eq!(has("spent").await, None, "decided spent");
-    assert_eq!(has("expired").await, None, "expired");
-    assert_eq!(
-        has("present").await,
-        Some(present.server_id),
-        "not overwritten"
-    );
-
-    // given back by the failure path, then a retry took it: the guard's drop does not restore it again
-    let mut g = guard("once", session(5));
-    g.give_back().await;
+    assert!(take.contains("DELETE FROM bootstrap_tokens"));
+    assert!(take.contains("token_hash = $1 AND server_id = $2 AND expires_at > now()"));
+    assert!(take.contains("RETURNING"));
+    assert_eq!(take.matches("query_opt(").count(), 1, "one statement");
     assert!(
-        tokens.write().await.remove("once").is_some(),
-        "given back by the call"
+        !take.contains("BEGIN"),
+        "no transaction on the shared connection"
     );
-    drop(g);
-    settle().await;
-    assert_eq!(
-        has("once").await,
-        None,
-        "a second put-back would make the token reusable"
+    assert!(
+        !source.contains("bootstrap_tokens: Arc<RwLock<HashMap"),
+        "the in-memory map is not a second source of truth"
     );
 }
 
-/// The store half of the fix, alone: a restored token comes back unchanged (its expiry is not
-/// extended), is never written over a present entry, and is not resurrected once expired.
-#[tokio::test]
-async fn restoring_is_compare_and_restore_and_keeps_the_expiry() {
-    let (_fake, pool) = dead_pool().await;
-    let app = TestApp::in_memory().await;
-    let service = service_over(&app, pool);
-    let state = &service.state;
-
-    let token = state.issue_bootstrap_token(Uuid::new_v4()).await;
-    state
-        .age_bootstrap_tokens(StdDuration::from_secs(10 * 60))
-        .await;
-    let taken = state.consume_bootstrap_token(&token).await.expect("valid");
-    assert!(!holds(&service, &token).await, "taking removes it");
-    let expires_at = taken.expires_at;
-    restore_bootstrap_token(&state.bootstrap_tokens, &token, taken.clone()).await;
-    let back = state
-        .consume_bootstrap_token(&token)
-        .await
-        .expect("restored");
-    assert_eq!(back.server_id, taken.server_id);
-    assert_eq!(back.expires_at, expires_at, "the lifetime is not extended");
-
-    // a present entry is not overwritten
-    let other = BootstrapSession {
-        server_id: Uuid::new_v4(),
-        expires_at,
-    };
-    restore_bootstrap_token(&state.bootstrap_tokens, &token, back.clone()).await;
-    restore_bootstrap_token(&state.bootstrap_tokens, &token, other).await;
-    let kept = state
-        .consume_bootstrap_token(&token)
-        .await
-        .expect("present");
-    assert_eq!(kept.server_id, back.server_id, "the first restore stands");
-
-    // an expired session is not put back
-    let expired = BootstrapSession {
-        server_id: Uuid::new_v4(),
-        expires_at: datetime::test_support::minus_duration(
-            datetime::now(),
-            StdDuration::from_secs(1),
-        ),
-    };
-    restore_bootstrap_token(&state.bootstrap_tokens, &token, expired).await;
-    assert_eq!(held(&service).await, 0, "an expired token is not restored");
-}
-
-/// The shape of the fix in the production source: the token is taken before any database step,
-/// it is given back in ONE place (the failure of the database work), and the refusals and the
-/// signing failure are marked as spent.
+/// The shape of the fix in the production source: the token is taken before any database step of
+/// the mint, it is given back in ONE place (the failure of the database work), and the refusals
+/// and the signing failure are marked as spent.
 #[test]
 fn the_mint_takes_the_token_first_and_gives_it_back_in_one_place() {
     let source = include_str!("../grpc_modes.rs");
@@ -453,7 +242,7 @@ fn the_mint_takes_the_token_first_and_gives_it_back_in_one_place() {
 }
 
 // ---------------------------------------------------------------------------
-// The database tier: a real mint
+// The database tier: a real mint, real rows
 // ---------------------------------------------------------------------------
 
 mod with_database {
@@ -525,10 +314,607 @@ mod with_database {
         fn url(&self) -> String {
             self.app.db.as_ref().expect("a database").url().to_string()
         }
+
+        /// A runtime state of its own (its own pool, hub and caches) on the same database: a
+        /// second replica, or the same process after a restart.
+        async fn service(&self, name: &str) -> EnrollmentGrpcService {
+            let pool = PgPool::new(&self.url(), name).await.expect("a pool");
+            service_over(&self.app, pool)
+        }
+
+        /// Whether the table holds the row of this token (by its hash).
+        async fn has_row(&self, token: &str) -> bool {
+            self.admin
+                .query_one(
+                    "SELECT count(*) FROM bootstrap_tokens WHERE token_hash = $1",
+                    &[&bootstrap_token_hash(token)],
+                )
+                .await
+                .expect("count")
+                .get::<_, i64>(0)
+                == 1
+        }
+
+        async fn rows(&self) -> i64 {
+            self.admin
+                .query_one("SELECT count(*) FROM bootstrap_tokens", &[])
+                .await
+                .expect("count")
+                .get(0)
+        }
+
+        async fn expires_at(&self, token: &str) -> Option<Timestamp> {
+            self.admin
+                .query_opt(
+                    "SELECT expires_at FROM bootstrap_tokens WHERE token_hash = $1",
+                    &[&bootstrap_token_hash(token)],
+                )
+                .await
+                .expect("the row")
+                .map(|row| row.get(0))
+        }
+
+        /// A row seeded directly, with any expiry (SQL text, on the database's clock).
+        async fn seed_row(&self, token: &str, server: Uuid, expires_at_sql: &str) {
+            self.admin
+                .execute(
+                    &format!(
+                        "INSERT INTO bootstrap_tokens (token_hash, server_id, expires_at) \
+                         VALUES ($1, $2, {expires_at_sql})"
+                    ),
+                    &[&bootstrap_token_hash(token), &server],
+                )
+                .await
+                .expect("seed a token row");
+        }
+    }
+
+    async fn holds_in(world: &World, token: &str) -> bool {
+        world.has_row(token).await
+    }
+
+    /// Polls until the row of `token` is present (a put-back runs on a task), or five seconds.
+    async fn until_row(world: &World, token: &str) -> bool {
+        for _ in 0..250 {
+            if world.has_row(token).await {
+                return true;
+            }
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+        }
+        false
     }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn guard(
+        service: &EnrollmentGrpcService,
+        token: &str,
+        session: BootstrapSession,
+    ) -> TakenToken {
+        TakenToken {
+            state: (*service.state).clone(),
+            token: token.to_string(),
+            session: Some(session),
+            on_drop: true,
+        }
+    }
+
+    async fn issue(service: &EnrollmentGrpcService, server: Uuid) -> String {
+        service
+            .state
+            .issue_bootstrap_token(server)
+            .await
+            .expect("issue a token")
+    }
+
+    async fn take(service: &EnrollmentGrpcService, token: &str) -> Option<BootstrapSession> {
+        service
+            .state
+            .consume_bootstrap_token(token)
+            .await
+            .expect("the take statement")
+    }
+
+    // -- VEZHA-168: the token is a row ---------------------------------------------------------
+
+    /// THE REPORTED CASE of VEZHA-168: a token issued by one runtime state is accepted exactly once
+    /// by ANOTHER state object on the same database (a second replica, or the process after a
+    /// restart); a second use fails on either state.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_token_issued_by_one_state_is_accepted_once_by_another_state_on_the_same_database() {
+        let world = World::create().await;
+        let (first, second) = (
+            world.service("replica-1").await,
+            world.service("replica-2").await,
+        );
+        let token = issue(&first, world.server).await;
+        assert!(world.has_row(&token).await);
+
+        let minted = mint(&second, &token)
+            .await
+            .expect("the other state accepts the token");
+        assert_eq!(
+            world.identity_secret(world.server).await.map(|s| hex(&s)),
+            Some(minted.identity_secret_hex)
+        );
+        assert!(!world.has_row(&token).await, "a mint spends the row");
+        for (name, service) in [("issuer", &first), ("other", &second)] {
+            let status = mint(service, &token).await.expect_err("single use");
+            assert_answer(&status, Code::Unauthenticated, REFUSED, name);
+        }
+    }
+
+    /// A token for another server, a wrong token and a token of nobody are refused and touch no
+    /// row: the take is keyed by the hash AND the server.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_wrong_token_and_another_servers_token_are_refused_and_touch_no_row() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let token = issue(&service, world.server).await;
+        let other = issue(&service, world.blocked_server).await;
+        assert_eq!(world.rows().await, 2);
+
+        // the right secret behind the OTHER server's id, a wrong secret, a never-issued token
+        let secret = token.split_once(':').expect("form").1;
+        let swapped = format!("{}:{secret}", world.blocked_server);
+        let wrong_secret = format!("{}:{}", world.server, Uuid::new_v4().as_simple());
+        for (what, presented) in [
+            ("the secret under another server id", swapped),
+            ("a wrong secret", wrong_secret),
+            ("a token nobody issued", unissued_bootstrap_token()),
+        ] {
+            let status = mint(&service, &presented).await.expect_err(what);
+            assert_answer(&status, Code::Unauthenticated, REFUSED, what);
+        }
+        assert_eq!(world.rows().await, 2, "no row was taken");
+        assert!(world.has_row(&token).await && world.has_row(&other).await);
+
+        // a row whose `server_id` column is another server's: the hash alone does not take it
+        let forged = format!("{}:{}", world.server, Uuid::new_v4().as_simple());
+        world
+            .seed_row(
+                &forged,
+                world.blocked_server,
+                "now() + interval '10 minutes'",
+            )
+            .await;
+        assert!(
+            take(&service, &forged).await.is_none(),
+            "the server must match too"
+        );
+        assert!(world.has_row(&forged).await);
+
+        // the right token still works
+        mint(&service, &token).await.expect("the right token mints");
+    }
+
+    /// Expiry is the DATABASE's clock: a row whose `expires_at` is in the past (seeded) is refused
+    /// by every state and not taken as a valid token; the token ages out 30 minutes after the
+    /// issue; the issue sets that lifetime.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn an_expired_token_is_refused_by_the_database_clock() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+
+        let expired = format!("{}:{}", world.server, Uuid::new_v4().as_simple());
+        world
+            .seed_row(&expired, world.server, "now() - interval '1 second'")
+            .await;
+        let status = mint(&service, &expired).await.expect_err("expired");
+        assert_answer(
+            &status,
+            Code::Unauthenticated,
+            REFUSED,
+            "seeded in the past",
+        );
+        assert_eq!(
+            world.identity_secret(world.server).await,
+            None,
+            "nothing minted"
+        );
+
+        // the lifetime of an issued token: thirty minutes on the database clock
+        let token = issue(&service, world.server).await;
+        let lifetime: f64 = world
+            .admin
+            .query_one(
+                "SELECT extract(epoch FROM expires_at - now())::float8 FROM bootstrap_tokens \
+                 WHERE token_hash = $1",
+                &[&bootstrap_token_hash(&token)],
+            )
+            .await
+            .expect("row")
+            .get(0);
+        assert!(
+            (29.0 * 60.0..=30.0 * 60.0).contains(&lifetime),
+            "30 minutes from the issue, got {lifetime} s"
+        );
+        service
+            .state
+            .age_bootstrap_tokens(StdDuration::from_secs(30 * 60 + 1))
+            .await;
+        let status = mint(&service, &token).await.expect_err("aged out");
+        assert_answer(&status, Code::Unauthenticated, REFUSED, "aged 30 minutes");
+        assert_eq!(world.identity_secret(world.server).await, None);
+    }
+
+    /// ONLY the hash is stored: the row's hash is the SHA-256 of the token, and the token appears
+    /// in no column of the table.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn only_the_hash_of_a_token_is_stored() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let token = issue(&service, world.server).await;
+        let (secret_part, row_text): (String, String) = {
+            let row = world
+                .admin
+                .query_one("SELECT t::text, t::text FROM bootstrap_tokens t", &[])
+                .await
+                .expect("the one row");
+            (
+                token.split_once(':').expect("form").1.to_string(),
+                row.get(0),
+            )
+        };
+        assert!(!row_text.contains(&token), "the token is not in the row");
+        assert!(!row_text.contains(&secret_part), "nor is its secret part");
+        let hash: Vec<u8> = world
+            .admin
+            .query_one("SELECT token_hash FROM bootstrap_tokens", &[])
+            .await
+            .expect("row")
+            .get(0);
+        assert_eq!(hash.len(), 32, "a SHA-256");
+        assert_eq!(hash, bootstrap_token_hash(&token));
+        let columns: Vec<String> = world
+            .admin
+            .query(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_name = 'bootstrap_tokens' ORDER BY ordinal_position",
+                &[],
+            )
+            .await
+            .expect("columns")
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(
+            columns,
+            ["token_hash", "server_id", "expires_at", "created_at"]
+        );
+    }
+
+    /// Deleting a server removes its tokens (the cascade) and only its own: the other servers'
+    /// tokens are untouched and still mint.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn deleting_a_server_cascades_its_tokens_and_touches_no_other() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let (a1, a2) = (
+            issue(&service, world.server).await,
+            issue(&service, world.server).await,
+        );
+        let b = issue(&service, world.blocked_server).await;
+        assert_eq!(world.rows().await, 3);
+
+        world
+            .exec(&format!(
+                "DELETE FROM servers WHERE id = '{}'",
+                world.server
+            ))
+            .await;
+        assert!(
+            !world.has_row(&a1).await && !world.has_row(&a2).await,
+            "cascaded"
+        );
+        assert!(
+            world.has_row(&b).await,
+            "another server's token is untouched"
+        );
+        assert_eq!(world.rows().await, 1);
+        for token in [&a1, &a2] {
+            let status = mint(&service, token).await.expect_err("server deleted");
+            assert_answer(
+                &status,
+                Code::Unauthenticated,
+                REFUSED,
+                "a deleted server's token",
+            );
+        }
+    }
+
+    /// The issue deletes THIS server's expired rows (in the same statement) and no other row.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn issuing_cleans_only_the_servers_own_expired_rows() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let (old_own, old_other, live_own) = (
+            format!("{}:old", world.server),
+            format!("{}:old", world.blocked_server),
+            format!("{}:live", world.server),
+        );
+        world
+            .seed_row(&old_own, world.server, "now() - interval '1 minute'")
+            .await;
+        world
+            .seed_row(
+                &old_other,
+                world.blocked_server,
+                "now() - interval '1 minute'",
+            )
+            .await;
+        world
+            .seed_row(&live_own, world.server, "now() + interval '5 minutes'")
+            .await;
+
+        let fresh = issue(&service, world.server).await;
+        assert!(
+            !world.has_row(&old_own).await,
+            "this server's expired row is gone"
+        );
+        assert!(world.has_row(&old_other).await, "another server's is left");
+        assert!(world.has_row(&live_own).await, "a live token is left");
+        assert!(world.has_row(&fresh).await);
+    }
+
+    // -- VEZHA-252: the give-back, on the table -------------------------------------------------
+
+    /// The restore: a taken token comes back with its ORIGINAL expiry (not extended), a row that
+    /// is present is never overwritten, and an expired session is not resurrected.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn restoring_is_compare_and_restore_and_keeps_the_expiry() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let state = &service.state;
+
+        let token = issue(&service, world.server).await;
+        state
+            .age_bootstrap_tokens(StdDuration::from_secs(10 * 60))
+            .await;
+        let before = world.expires_at(&token).await.expect("row");
+        let taken = take(&service, &token).await.expect("valid");
+        assert!(!world.has_row(&token).await, "taking removes the row");
+        assert_eq!(
+            taken.expires_at, before,
+            "the take returns the stored expiry"
+        );
+        state.restore_bootstrap_token(&token, &taken).await;
+        assert_eq!(
+            world.expires_at(&token).await,
+            Some(before),
+            "the lifetime is not extended"
+        );
+
+        // a present row is not overwritten
+        let other = BootstrapSession {
+            server_id: world.blocked_server,
+            expires_at: datetime::plus_minutes(datetime::now(), 25),
+        };
+        state.restore_bootstrap_token(&token, &other).await;
+        assert_eq!(
+            world.expires_at(&token).await,
+            Some(before),
+            "the first restore stands"
+        );
+        let kept = take(&service, &token).await.expect("present");
+        assert_eq!(kept.server_id, world.server, "not overwritten");
+
+        // an expired session is not put back
+        let expired = BootstrapSession {
+            server_id: world.server,
+            expires_at: datetime::test_support::minus_duration(
+                datetime::now(),
+                StdDuration::from_secs(1),
+            ),
+        };
+        state.restore_bootstrap_token(&token, &expired).await;
+        assert!(
+            !world.has_row(&token).await,
+            "an expired token is not restored"
+        );
+        assert_eq!(world.rows().await, 0);
+    }
+
+    /// The drop guard itself: it gives the token back only while no secret could have been stored,
+    /// never twice, never over a present row, never an expired session, and nothing after the call
+    /// decided the token is spent.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn the_guard_puts_a_token_back_on_drop_only_while_no_secret_could_be_stored() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let taken = |token: String| {
+            let service = service.clone();
+            async move { take(&service, &token).await.expect("valid") }
+        };
+
+        // armed: back, unchanged
+        let armed = issue(&service, world.server).await;
+        let session = taken(armed.clone()).await;
+        let expires_at = session.expires_at;
+        assert!(!world.has_row(&armed).await);
+        drop(guard(&service, &armed, session));
+        assert!(until_row(&world, &armed).await, "armed: back");
+        assert_eq!(
+            world.expires_at(&armed).await,
+            Some(expires_at),
+            "unchanged"
+        );
+
+        // the secret may have been stored: stays spent
+        let persisting = issue(&service, world.server).await;
+        let mut g = guard(&service, &persisting, taken(persisting.clone()).await);
+        g.secret_may_be_stored();
+        drop(g);
+        // the call decided the token is spent (a mint, owner out, server gone, signing failure)
+        let spent = issue(&service, world.server).await;
+        let mut g = guard(&service, &spent, taken(spent.clone()).await);
+        g.spent();
+        drop(g);
+        // an expired session is never put back
+        let expired = issue(&service, world.server).await;
+        let mut session = taken(expired.clone()).await;
+        session.expires_at =
+            datetime::test_support::minus_duration(datetime::now(), StdDuration::from_secs(60));
+        drop(guard(&service, &expired, session));
+        // a present row is not overwritten
+        let present = issue(&service, world.server).await;
+        let session = taken(present.clone()).await;
+        world
+            .seed_row(
+                &present,
+                world.blocked_server,
+                "now() + interval '5 minutes'",
+            )
+            .await;
+        let seeded = world.expires_at(&present).await;
+        drop(guard(&service, &present, session));
+        tokio::time::sleep(StdDuration::from_millis(500)).await;
+        assert!(
+            !world.has_row(&persisting).await,
+            "secret may be stored: spent"
+        );
+        assert!(!world.has_row(&spent).await, "decided spent");
+        assert!(!world.has_row(&expired).await, "expired");
+        assert_eq!(world.expires_at(&present).await, seeded, "not overwritten");
+
+        // given back by the failure path, then a retry took it: the guard's drop does not restore it again
+        let once = issue(&service, world.server).await;
+        let mut g = guard(&service, &once, taken(once.clone()).await);
+        g.give_back().await;
+        assert!(world.has_row(&once).await, "given back by the call");
+        assert!(take(&service, &once).await.is_some(), "a retry took it");
+        drop(g);
+        tokio::time::sleep(StdDuration::from_millis(500)).await;
+        assert!(
+            !world.has_row(&once).await,
+            "a second put-back would make the token reusable"
+        );
+    }
+
+    /// While one call holds the token (its owner lookup is blocked) a parallel call with the same
+    /// token is refused at once, and the token is back when the first call fails: one call at a
+    /// time reaches the database work, and the failure still does not cost the token. The first
+    /// call is held by a lock on `app_users`, and made to fail by renaming the column its lookup
+    /// reads while it waits.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_token_in_use_is_refused_to_a_parallel_call_and_comes_back_when_the_call_fails() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let token = issue(&service, world.server).await;
+
+        world
+            .exec(
+                "BEGIN; ALTER TABLE app_users RENAME COLUMN platform_paused TO platform_paused_gone;",
+            )
+            .await;
+        let first = {
+            let service = service.clone();
+            let token = token.clone();
+            tokio::spawn(async move { mint(&service, &token).await.map(|_| ()) })
+        };
+        for _ in 0..500 {
+            if !world.has_row(&token).await {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert!(
+            !world.has_row(&token).await,
+            "premise: the first call has taken the token and waits for the database"
+        );
+
+        // the parallel call comes from ANOTHER state (a second replica): one runtime state has
+        // one shared request connection, and the first call's blocked statement holds it
+        let replica = world.service("replica-2").await;
+        let second = mint(&replica, &token)
+            .await
+            .expect_err("the token is in use");
+        assert_answer(&second, Code::Unauthenticated, REFUSED, "the parallel call");
+        assert!(
+            !first.is_finished(),
+            "premise: the first call is still waiting"
+        );
+
+        world.exec("COMMIT").await;
+        let first = first.await.unwrap().expect_err("the lookup fails");
+        assert_answer(&first, Code::Internal, STATEMENT_FAILED, "the first call");
+        assert!(
+            until_row(&world, &token).await,
+            "the failed call gave the token back"
+        );
+        world
+            .exec("ALTER TABLE app_users RENAME COLUMN platform_paused_gone TO platform_paused")
+            .await;
+        mint(&service, &token).await.expect("the same token mints");
+    }
+
+    /// A call that is DROPPED while it waits for the database (its caller went away) gives the
+    /// token back, with its original expiry: no identity secret can have been stored yet, so the
+    /// agent that gave up still has its token (VEZHA-252 QA: this used to stay spent).
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_call_dropped_before_the_secret_could_be_stored_gives_the_token_back() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let token = issue(&service, world.server).await;
+        service
+            .state
+            .age_bootstrap_tokens(StdDuration::from_secs(7 * 60))
+            .await;
+        let expires_at = world.expires_at(&token).await.expect("row");
+
+        for attempt in 1..=2 {
+            world
+                .exec("BEGIN; LOCK TABLE app_users IN ACCESS EXCLUSIVE MODE;")
+                .await;
+            let call = {
+                let service = service.clone();
+                let token = token.clone();
+                tokio::spawn(async move { mint(&service, &token).await.map(|_| ()) })
+            };
+            for _ in 0..500 {
+                if !world.has_row(&token).await {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+            assert!(
+                !world.has_row(&token).await,
+                "attempt {attempt}, premise: the call has taken the token and waits for the database"
+            );
+            call.abort();
+            assert!(
+                call.await.unwrap_err().is_cancelled(),
+                "premise: the call was dropped"
+            );
+            world.exec("ROLLBACK").await;
+            assert!(
+                until_row(&world, &token).await,
+                "attempt {attempt}: the dropped call gave the token back"
+            );
+            assert_eq!(
+                world.expires_at(&token).await,
+                Some(expires_at),
+                "attempt {attempt}: the lifetime is not extended"
+            );
+        }
+
+        // the retry after the drops mints
+        mint(&service, &token)
+            .await
+            .expect("the token is still good");
+        assert!(!world.has_row(&token).await);
     }
 
     /// THE REPORTED CASE, end to end: the database goes away, MintCert answers the outage text,
@@ -547,7 +933,8 @@ mod with_database {
         let token = enrollment
             .runtime()
             .issue_bootstrap_token(world.server)
-            .await;
+            .await
+            .expect("issue a token");
         let request = || grpc::MintCertRequest {
             bootstrap_token: token.clone(),
         };
@@ -593,16 +980,7 @@ mod with_database {
             .await
             .expect_err("spent by the mint");
         assert_answer(&again, Code::Unauthenticated, REFUSED, "after the mint");
-        assert!(!holds_in(&enrollment, &token).await);
-    }
-
-    async fn holds_in(enrollment: &Enrollment, token: &str) -> bool {
-        enrollment
-            .runtime()
-            .bootstrap_tokens
-            .read()
-            .await
-            .contains_key(token)
+        assert!(!holds_in(&world, &token).await);
     }
 
     /// Single use under concurrency: sixteen parallel calls with one token, exactly one mints, the
@@ -617,7 +995,8 @@ mod with_database {
         let token = enrollment
             .runtime()
             .issue_bootstrap_token(world.server)
-            .await;
+            .await
+            .expect("issue a token");
 
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..16 {
@@ -649,7 +1028,7 @@ mod with_database {
             Some(winners[0].identity_secret_hex.clone()),
             "the stored secret is the winner's"
         );
-        assert!(!holds_in(&enrollment, &token).await);
+        assert!(!holds_in(&world, &token).await);
     }
 
     /// Parallel calls while the database work fails (the identity secret cannot be stored): every
@@ -664,7 +1043,8 @@ mod with_database {
         let token = enrollment
             .runtime()
             .issue_bootstrap_token(world.server)
-            .await;
+            .await
+            .expect("issue a token");
         world
             .exec("ALTER TABLE servers RENAME COLUMN identity_secret TO identity_secret_gone")
             .await;
@@ -704,7 +1084,7 @@ mod with_database {
             "at least one call reached the database"
         );
         assert!(
-            holds_in(&enrollment, &token).await,
+            holds_in(&world, &token).await,
             "the failures gave the token back"
         );
 
@@ -746,7 +1126,8 @@ mod with_database {
         let token = enrollment
             .runtime()
             .issue_bootstrap_token(world.server)
-            .await;
+            .await
+            .expect("issue a token");
         world
             .exec("ALTER TABLE app_users RENAME COLUMN platform_paused TO platform_paused_gone")
             .await;
@@ -788,7 +1169,8 @@ mod with_database {
         let token = enrollment
             .runtime()
             .issue_bootstrap_token(world.blocked_server)
-            .await;
+            .await
+            .expect("issue a token");
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token.clone(),
@@ -796,28 +1178,35 @@ mod with_database {
             .await
             .expect_err("the owner is out");
         assert_answer(&status, Code::Unauthenticated, REFUSED, "owner out");
-        assert!(!holds_in(&enrollment, &token).await, "owner out: spent");
+        assert!(!holds_in(&world, &token).await, "owner out: spent");
         assert_eq!(world.identity_secret(world.blocked_server).await, None);
 
         // the server is gone
         let token = enrollment
             .runtime()
             .issue_bootstrap_token(world.server)
-            .await;
+            .await
+            .expect("issue a token");
         world
             .exec(&format!(
                 "DELETE FROM servers WHERE id = '{}'",
                 world.server
             ))
             .await;
+        // VEZHA-168: the token row went with the server (the cascade), so the answer is the
+        // refusal of any token that cannot be used, not the lookup's `NotFound` (that branch is
+        // left for a server deleted between the take and the lookup)
+        assert!(
+            !holds_in(&world, &token).await,
+            "server gone: the cascade removed it"
+        );
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token.clone(),
             })
             .await
             .expect_err("the server is gone");
-        assert_answer(&status, Code::NotFound, SERVER_GONE, "server gone");
-        assert!(!holds_in(&enrollment, &token).await, "server gone: spent");
+        assert_answer(&status, Code::Unauthenticated, REFUSED, "server gone");
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token,

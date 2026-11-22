@@ -467,7 +467,9 @@ async fn a_refused_attempt_writes_no_audit_row_and_leaves_the_unified_row() {
         })
         .await
         .expect_err("a token of a server that does not exist");
-    assert_eq!(refused.code(), tonic::Code::NotFound, "{refused:?}");
+    // VEZHA-168: the token row went with the server (the cascade), so the refusal is the one of
+    // any token that cannot be used, not the server lookup's `NotFound`
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
     assert_eq!(
         actions(&enrolment_rows(&world).await),
         ["AgentEnroll"],

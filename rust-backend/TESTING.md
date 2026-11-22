@@ -3418,7 +3418,7 @@ contains a certificate, a key, the test identity secret or a port.
   under 5 s (the +-120 s edge itself is listed in `UNCOVERED_BEHAVIOURS`).
 - **One test seam in production code, `cfg(test)` only**: `GrpcRuntimeState::
   age_bootstrap_tokens` (in `grpc_modes.rs`, not compiled outside tests, no
-  production caller) moves a bootstrap token's wall-clock expiry nearer so the
+  production caller) moves a bootstrap token's stored expiry nearer so the
   30-minute lifetime can be tested. Everything else in this suite is test code.
 - **Method inventory guard note**: a new `rpc` in the protos fails the BUILD first
   (E0046, the generated server trait gets a method the service lacks), so the
@@ -5378,6 +5378,52 @@ back with its expiry (twice, then the retry reaches the database), and the guard
 on drop only while no secret could have been stored, never twice, never over a present entry, never
 expired, nothing after a decided spend); the source pin also fixes where the guard is cleared (right
 before the statement that stores the secret).
+
+### MintCert: bootstrap tokens are rows, not process memory (VEZHA-168)
+
+The bootstrap token used to live in a map in the memory of the Enrollment process that issued it
+(found by VEZHA-49): `JoinWithOtp` has already spent the OTP and created the server when the token
+is handed out, so a `MintCert` that reached another replica, or came after a restart, was refused
+(`[0x000C0004]`) and left an orphan server and a spent code. The token is now a row of the table
+`bootstrap_tokens` (created idempotently with the other tables at startup: `token_hash BYTEA`
+primary key, `server_id` with `ON DELETE CASCADE`, `expires_at`, `created_at`):
+
+* ONLY the SHA-256 of the token is stored, never the token (a database read, a backup or a replica
+  yields nothing that can be presented). The token is still `<server id>:<128 random bits>`; a token
+  that does not have that form is refused without touching the database.
+* The issue is ONE statement: the insert, with `expires_at = now() + 30 minutes` on the DATABASE
+  clock (the lifetime is unchanged), and the deletion of that server's expired rows. The take is ONE
+  statement: `DELETE ... WHERE token_hash = $1 AND server_id = $2 AND expires_at > now() RETURNING`
+  (single use across any number of replicas, the expiry on the database clock). An expired row is
+  not taken and stays until the server's next issue or the cascade of its deletion. No `BEGIN` on
+  the shared connection, as for the other enrolment statements.
+* The VEZHA-252 give-back keeps its rules and is now ONE statement too: the row is inserted again
+  with its ORIGINAL `expires_at` (the lifetime is not extended), only while that is still in the
+  future by the database clock, never over a row that is present (`ON CONFLICT DO NOTHING`), still
+  best effort: when the database is still down the token stays spent, as before. A call dropped at
+  or after the statement that stores the identity secret leaves the token spent, as before.
+* DECISION: the in-memory map is REMOVED, not kept as a cache. A cache would be a second source of
+  truth that can say "valid" for a token another replica has already taken; the take is one keyed
+  statement on the table, and the mint already makes three more. The test seam `age_bootstrap_tokens`
+  now rewrites the stored `expires_at`. (This supersedes the VEZHA-252 note above that the store is
+  the process's memory.)
+* What changes for a caller: `JoinWithOtp` and `ReconnectWithOtp` answer the fixed database failure
+  text (`[0x000C000D]`, or `[0x000C0001]` when there is no connection) when the token cannot be
+  stored (after the OTP was redeemed, as any failure of a later step of those calls is); a `MintCert`
+  for a server that was deleted after the token was issued answers `[0x000C0004]` (the cascade took
+  the token) instead of `[0x000C000B]`, which is left for a server deleted between the take and the
+  lookup; a `MintCert` on a database that is down answers the outage text from the take itself.
+
+The tests are in `grpc_modes/mint_token_tests.rs` (the database tier is `#[ignore]`d): a token
+issued by one state object is accepted once by another on the same database, a second use fails on
+both; a wrong token, the secret under another server's id and a row whose server differs are refused
+and touch no row; an expired token (seeded in the past, and aged by 30 minutes) is refused; only the
+hash is stored; a server's deletion cascades its tokens and no other; the issue cleans only its own
+server's expired rows; the restore and the drop guard on the table; the in-flight and dropped calls
+end to end (held by a lock on `app_users`); plain tests for the database that is down or failing
+and for the malformed form, and two source pins. The old pin
+`a_bootstrap_token_is_valid_only_in_the_process_that_issued_it` of `grpc_ingress_tests.rs` is
+flipped deliberately: `a_bootstrap_token_is_valid_across_replicas_and_restarts`.
 
 ### Outbound stubs (VEZHA-47)
 
