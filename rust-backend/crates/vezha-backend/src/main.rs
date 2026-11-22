@@ -9042,6 +9042,39 @@ async fn list_notification_channels(
     Ok(Json(channels))
 }
 
+/// VEZHA-126: the ONE ownership decision of the four routes that take a channel id (delete,
+/// PUT display-name, send-otp, verify-otp). A channel that exists but belongs to someone else is
+/// answered exactly like an unknown id (same status, code and text: there is no existence oracle),
+/// for every caller that is not its owner. `channel_owner` is `None` for an unknown id.
+/// `platform_admin_may` is the delete route's override, which is pinned and is not given to the
+/// other three (a platform admin mailing a code to, or verifying one for, a user's address is an
+/// owner decision, see TESTING.md). `not_found_code` is the route's own code for "no such channel",
+/// so a route's answer for an unknown id is exactly what it was before.
+fn require_channel_owner(
+    channel_owner: Option<Uuid>,
+    auth: &AuthContext,
+    platform_admin_may: bool,
+    not_found_code: u64,
+) -> Result<(), ApiError> {
+    match channel_owner {
+        Some(owner) if owner == auth.user_id || (platform_admin_may && auth.is_admin) => Ok(()),
+        _ => Err(ApiError::not_found(not_found_code, "channel not found")),
+    }
+}
+
+/// `require_channel_owner` for a channel row loaded with its `user_id` column: the row of a
+/// channel the caller may act on.
+fn owned_channel_row(
+    row: Option<tokio_postgres::Row>,
+    auth: &AuthContext,
+    platform_admin_may: bool,
+    not_found_code: u64,
+) -> Result<tokio_postgres::Row, ApiError> {
+    let owner = row.as_ref().map(|row| row.get::<_, Uuid>("user_id"));
+    require_channel_owner(owner, auth, platform_admin_may, not_found_code)?;
+    row.ok_or_else(|| ApiError::not_found(not_found_code, "channel not found"))
+}
+
 async fn delete_notification_channel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -9060,13 +9093,7 @@ async fn delete_notification_channel(
             )
             .await
             .map_err(|err| db_error("failed to load channel owner", err))?;
-        let owner_id = owner_row
-            .map(|row| row.get::<_, Uuid>("user_id"))
-            .ok_or_else(|| ApiError::not_found(0x00060005, "channel not found"))?;
-
-        if owner_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden(0x00060006, "channel delete denied"));
-        }
+        owned_channel_row(owner_row, &auth, true, 0x00060005)?;
 
         client
             .execute(
@@ -9097,15 +9124,11 @@ async fn delete_notification_channel(
     }
 
     let mut store = state.store.write().await;
-    let channel = store
+    let channel_owner = store
         .notification_channels
         .get(&channel_id)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found(0x00060007, "channel not found"))?;
-
-    if channel.user_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x00060008, "channel delete denied"));
-    }
+        .map(|channel| channel.user_id);
+    require_channel_owner(channel_owner, &auth, true, 0x00060007)?;
 
     store.notification_channels.remove(&channel_id);
     Ok(StatusCode::NO_CONTENT)
@@ -9554,13 +9577,7 @@ async fn send_channel_otp(
         )
         .await
         .map_err(|e| db_error("failed to load channel", e))?;
-    let Some(row) = row else {
-        return Err(ApiError::not_found(0x0006000B, "channel not found"));
-    };
-    let ch_user_id: Uuid = row.get("user_id");
-    if ch_user_id != auth.user_id {
-        return Err(ApiError::forbidden(0x0006000C, "channel access denied"));
-    }
+    let row = owned_channel_row(row, &auth, false, 0x0006000B)?;
     let ch_type: String = row.get("type");
     if ch_type != "Email" {
         return Err(ApiError::bad_request(
@@ -9761,13 +9778,7 @@ async fn verify_channel_otp(
         )
         .await
         .map_err(|e| db_error("failed to load channel", e))?;
-    let Some(row) = row else {
-        return Err(ApiError::not_found(0x00060012, "channel not found"));
-    };
-    let ch_user_id: Uuid = row.get("user_id");
-    if ch_user_id != auth.user_id {
-        return Err(ApiError::forbidden(0x00060013, "channel access denied"));
-    }
+    let row = owned_channel_row(row, &auth, false, 0x00060012)?;
 
     // VEZHA-201: a locked channel is refused before anything is read or counted (no per-code
     // attempt is spent on it), the same for the right code and a wrong one. This read only saves
@@ -13281,6 +13292,9 @@ async fn update_channel_display_name(
             )
             .await
             .map_err(|e| db_error("failed to update channel", e))?
+            // the UPDATE only matches the caller's own channel (`AND user_id`), so an unknown id
+            // and someone else's channel are the one refusal here, built like the other routes'
+            // (VEZHA-126); the in-memory path below goes through `require_channel_owner`
             .ok_or_else(|| ApiError::not_found(0x00060015, "channel not found"))?;
         let channel = notification_channel_from_row(&row);
         let mut store = state.store.write().await;
@@ -13291,13 +13305,15 @@ async fn update_channel_display_name(
     }
 
     let mut store = state.store.write().await;
+    let channel_owner = store
+        .notification_channels
+        .get(&channel_id)
+        .map(|channel| channel.user_id);
+    require_channel_owner(channel_owner, &auth, false, 0x00060016)?;
     let channel = store
         .notification_channels
         .get_mut(&channel_id)
         .ok_or_else(|| ApiError::not_found(0x00060016, "channel not found"))?;
-    if channel.user_id != auth.user_id {
-        return Err(ApiError::not_found(0x00060017, "channel not found"));
-    }
     channel.display_name = Some(payload.display_name);
     Ok(Json(notification_channel_to_response(channel)))
 }
@@ -22083,6 +22099,15 @@ mod tests {
                     other => panic!("{route}: unknown ApiError kind {other}"),
                 };
                 returned.insert((status.to_string(), code));
+            }
+            // VEZHA-126: the ownership helper answers 404 with the route's own code, passed to it
+            for (at, code) in codes_in(body) {
+                let helper_call = body[..at].rfind("owned_channel_row(");
+                if code.starts_with("0x0006")
+                    && helper_call.is_some_and(|call| !body[call..at].contains(')'))
+                {
+                    returned.insert(("404".to_string(), code));
+                }
             }
             // answers that come from a helper and not from a literal in the handler body
             returned.insert(("429".to_string(), "0x0006001B".to_string())); // email_verify_locked_error

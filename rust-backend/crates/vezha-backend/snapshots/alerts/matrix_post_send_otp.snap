@@ -5,11 +5,11 @@ matrix: post_send_otp
 
 POST /api/notifications/channels/{owner_unverified_channel_id}/send-otp
   anonymous       401 0x00010023 missing bearer token | db: unchanged | mails delivered: 0
-  platform admin  403 0x0006000C channel access denied | db: unchanged | mails delivered: 0
+  platform admin  404 0x0006000B channel not found | db: unchanged | mails delivered: 0
   owner           200 | db: stored email verification codes 2->3 | mails delivered: 1
-  Admin           403 0x0006000C channel access denied | db: unchanged | mails delivered: 0
-  Manager         403 0x0006000C channel access denied | db: unchanged | mails delivered: 0
-  Viewer          403 0x0006000C channel access denied | db: unchanged | mails delivered: 0
-  outsider        403 0x0006000C channel access denied | db: unchanged | mails delivered: 0
+  Admin           404 0x0006000B channel not found | db: unchanged | mails delivered: 0
+  Manager         404 0x0006000B channel not found | db: unchanged | mails delivered: 0
+  Viewer          404 0x0006000B channel not found | db: unchanged | mails delivered: 0
+  outsider        404 0x0006000B channel not found | db: unchanged | mails delivered: 0
   blocked         403 0x00010017 account has been blocked | db: unchanged | mails delivered: 0
   deleted         403 0x00010016 account has been deleted | db: unchanged | mails delivered: 0
