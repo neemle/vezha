@@ -811,6 +811,64 @@ async fn the_origin_of_an_upgrade_is_read_as_the_handler_reads_it() {
     }
 }
 
+/// (VEZHA-94 TL) With no `PUBLIC_BASE_URL` the Origin of an upgrade is compared with the `Host`
+/// of the request. The layer must hand the origin check that `Host` too: without it every
+/// SAME-origin handshake was refused as a foreign one (403 `0x000B0004`) instead of the 401 of
+/// the route (anonymous) or the extractor's own text (valid token).
+#[tokio::test]
+async fn a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer() {
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("sameorigin@vezha.test"));
+    for (route, code) in [
+        ("terminal", "0x000B0001"),
+        ("vnc", "0x000B0002"),
+        ("docker/containers/c1/exec", "0x000B0003"),
+    ] {
+        let path = format!("/api/clusters/{ID}/servers/{BAD_ID}/{route}");
+        let same_origin = |request: TestRequest| {
+            request
+                .header("host", "app.vezha.test")
+                .header("origin", "https://app.vezha.test")
+        };
+        let anonymous = app
+            .fetch(same_origin(
+                TestRequest::new("GET", &path).client_ip(&next_client_ip()),
+            ))
+            .await;
+        assert_eq!(
+            anonymous.status,
+            StatusCode::UNAUTHORIZED,
+            "{route}: {}",
+            anonymous.text()
+        );
+        assert_eq!(anonymous.json()["code"], code, "{route}");
+        let valid = app
+            .fetch(same_origin(
+                TestRequest::new("GET", &path)
+                    .bearer(&token)
+                    .client_ip(&next_client_ip()),
+            ))
+            .await;
+        assert!(
+            is_text_refusal(&valid),
+            "{route}: {} {}",
+            valid.status,
+            valid.text()
+        );
+        // a foreign origin is still the 403, whatever the Host says
+        let foreign = app
+            .fetch(
+                TestRequest::new("GET", &path)
+                    .header("host", "app.vezha.test")
+                    .header("origin", "https://evil.example")
+                    .client_ip(&next_client_ip()),
+            )
+            .await;
+        assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{route}");
+        assert_eq!(foreign.json()["code"], "0x000B0004", "{route}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // database tier: the accounts the credential check refuses for another reason
 // ---------------------------------------------------------------------------

@@ -27,7 +27,10 @@
 //! The authentication therefore runs a second time, but only for a request that was refused by
 //! an extractor, never for a good one. A handler that already checked the credential before it
 //! parsed anything is unaffected (its refusal is JSON). Public routes are not touched: the
-//! login family, health, metrics, downloads, the Swagger UI and the SPA are not gated here.
+//! login family, health, downloads, the Swagger UI and the SPA are not gated here. `/metrics` is
+//! not public (its handler asks for the Prometheus credential) but it is outside `/api` and its
+//! handler takes no extractor (State and HeaderMap only), so there is no extractor refusal for the
+//! layer to answer; a `Query` or `Json` added to it must add a gate here (VEZHA-94 TL).
 //!
 //! The test of the guarantee is `auth_first_tests` (every authenticated route of the router
 //! inventory, driven from the inventory, anonymous and with a bad token, with a body or query
@@ -177,18 +180,17 @@ impl Gate {
     }
 }
 
-/// The three headers the credential and the origin checks read, and nothing else.
+/// What the credential and the origin checks are asked about: ALL the headers of the request, as
+/// the handler saw them (the values are reference-counted, a clone copies no byte).
+///
+/// (VEZHA-94 TL) The first version kept only `Authorization`, `Cookie` and `Origin`. With no
+/// `PUBLIC_BASE_URL` the origin check compares the `Origin` with the request's `Host`, so the
+/// layer refused every SAME-origin handshake as a foreign one (403 `0x000B0004` instead of the
+/// 401 of the route, or instead of the extractor's own text for a valid caller). The layer must
+/// give the shared functions exactly what the handler gives them, so it keeps the whole map and
+/// a header a check starts to read later cannot be forgotten here.
 fn credentials_of(headers: &HeaderMap) -> HeaderMap {
-    let mut kept = HeaderMap::with_capacity(3);
-    for name in [header::AUTHORIZATION, header::COOKIE] {
-        if let Some(value) = headers.get(&name) {
-            kept.append(name, value.clone());
-        }
-    }
-    for value in headers.get_all(header::ORIGIN) {
-        kept.append(header::ORIGIN, value.clone());
-    }
-    kept
+    headers.clone()
 }
 
 /// An axum extractor rejection: a refusal status with a `text/plain` body.

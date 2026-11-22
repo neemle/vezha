@@ -7227,9 +7227,13 @@ with a `text/plain` body; every `ApiError` is JSON) on a route that needs a cred
   reason than being no credential (a blocked or deleted account 403, a database that cannot answer 503)
   also keeps the extractor's answer: only a 401 replaces it.
 
-Not touched: public routes (`/healthz`, `/api/health`, `/metrics`, `/api/downloads/*`, `/api/auth/*`
+Not touched: public routes (`/healthz`, `/api/health`, `/api/downloads/*`, `/api/auth/*`
 except `/api/auth/me`, Swagger, the SPA): their extractor refusals are their own gate and stay (login
-`{}` is still a text/plain 422). The refusals of the WebSocket upgrade extractor itself (`Connection
+`{}` is still a text/plain 422). `/metrics` is NOT public (its handler asks for the Prometheus credential,
+`require_prometheus_auth`) but is not gated by the layer either: it is outside `/api` and takes no extractor
+(`State` and `HeaderMap` only), so there is no extractor refusal to answer; the test files list it with the
+public routes only because of that. A `Query` or `Json` added to `serve_metrics` must add a `Gate::Prometheus`
+arm for `/metrics` in `Gate::of` and take it out of the test lists. The refusals of the WebSocket upgrade extractor itself (`Connection
 header did not include 'upgrade'`, 426 ...) stay on the four upgrade routes: they are the protocol's
 answer, name nothing of the API, and `ws_origin_tests` / `http_characterization_admin_tests` pin that a
 request that is no handshake is answered by the upgrade extractor before the Origin and the token (the
@@ -7333,6 +7337,48 @@ statuses (5 tests), an always-replacing layer (the authenticated matrix), "any r
    status list, so that entry is never consulted; harmless (a 405 is left alone either way).
 6. An anonymous caller can still make the server buffer up to 2 MiB of a well-formed JSON body before the 401 (the
    `Json` extractor runs first); not part of this ticket.
+
+**TL review of VEZHA-94 (security lead).** The layer calls the SAME functions as the handlers (`require_user`,
+`require_prometheus_auth`, `extract_bearer_token` + `require_user_from_token` for the four stream routes, whose
+`extract_streaming_token` ignores the query token, and `require_allowed_ws_origin`), only a 401 replaces an
+answer, and the layer sits innermost: the CSRF guard and the client-address layer (the only other layers; the
+router has no CORS, body-limit, tracing, request-id or rate-limit layer, the limits are in the handlers and the 2 MiB
+body limit is the extractors') run outside it, so a cookie caller with no CSRF token gets the CSRF 403 before any
+extractor, as before. One defect found and fixed:
+
+- **The layer did not give the origin check the `Host`.** It copied three headers (`Authorization`, `Cookie`,
+  `Origin`) into the map it asks. With no `PUBLIC_BASE_URL` (the `Host` fallback of VEZHA-144) `ws_origin_allowed`
+  compares the `Origin` with the request's `Host`, found none and refused: a malformed handshake from the
+  application's OWN origin got 403 `0x000B0004` instead of the 401 of the route (anonymous) or instead of the
+  extractor's text (valid token). Not a leak and not an authentication bypass (the answer was a refusal either way),
+  but the layer said something the handler does not. The layer now keeps the whole header map
+  (`credentials_of` is `headers.clone()`: reference-counted values, no byte copied), so what the shared functions read is,
+  by construction, what the handler gives them, and a header a check starts to read later cannot be forgotten. (A
+  filtered copy that added `header::HOST` failed `no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header`,
+  which counts the production reads of `Host`: the whole-map copy needs no new read.) Pinned by
+  `a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer` (terminal, VNC, exec; anonymous 401, valid
+  token keeps the text, foreign `Origin` still 403).
+
+Decisions on the QA owner notes: **2 (a malformed first request provisions the user): accepted, no change.** The token
+was just validated by the identity provider, the row is what the caller's very next well-formed request creates, nothing
+is granted that the token does not grant, and a "validate without provisioning" path would be a second implementation of
+the credential check (the layer's whole safety is that it is NOT one). **3 (identity provider down: a good token with a
+malformed body gets the 401 of the userinfo family): accepted, no change.** It is what the same caller's well-formed request
+gets in that outage, so the answer does not depend on the body; separating "invalid" from "could not be checked" would need a
+change in `fetch_oidc_profile`, which maps a transport error to a 401 for every route (a different ticket). **1, 6**
+(cost): the cost of a token is the cost of a well-formed request with it; the 2 MiB buffering is the extractor's, before the
+layer. **4 (stale `..._is_rejected_before_authentication` names): left as an owner note, not renamed.** A rename is five
+snapshot file renames plus the keys in the `PINNED_QUESTIONABLE` tables of three suites, in a branch that other tickets
+(VEZHA-77, VEZHA-168) merge into; the cost is a misleading name, the risk is merge churn in files the other trains edit.
+**5** (the dead `Request method must be GET` entry) is harmless and left. **7** stays an owner note.
+
+The public list of the test (`is_public` in `auth_first_tests.rs` and `auth_first_qa_tests.rs`) was checked route by
+route against the handlers: `/healthz`, `/api/health`, `/api/downloads/*` and the `/api/auth/*` routes except `/api/auth/me`
+need no credential (`logout` and `refresh-cookie` have no body or query extractor; `login`, `register`, `refresh`,
+`oidc-exchange` are credential-less by design); `/metrics` is the one entry that is wrongly called public (see "Not touched"
+above: it asks for the Prometheus credential but has no extractor, so nothing is hidden today). The static
+`PROMETHEUS_BEARER_TOKEN` path of the layer is the handler's own function but cannot be driven in-process (the variable is
+process-global and the characterization suites require it unset), so it is not pinned by a test.
 
 ## 3. Writing a test that needs a database
 
