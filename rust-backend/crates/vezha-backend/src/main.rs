@@ -8389,6 +8389,46 @@ async fn get_incident_metric_snapshots(
     Ok(Json(snapshots))
 }
 
+/// The statement of `acknowledge_incident` (VEZHA-124). Parameters: `$1` incident, `$2` its
+/// cluster, `$3` the acknowledging user, `$4` the trusted client address of the audit row (or
+/// NULL).
+///
+/// ONE statement, so the acknowledgement and what records it are one atomic unit without a
+/// transaction (the pool's single connection is shared by every task, a `BEGIN` on it would
+/// capture their statements; the precedents are `ISSUE_LICENSE_SQL` and `redeem_join_otp_sql`):
+///
+/// * `acked` is the guarded UPDATE: it changes the row only while `acknowledged_at IS NULL`, so
+///   a second acknowledge (sequential, or a parallel session that waited on the row lock and
+///   re-checks the guard after the first commit) changes nothing and the first acknowledger and
+///   time stay.
+/// * `event` (the incident event of the kind `Acknowledged`, the evaluator's naming:
+///   `AlertTriggered`, `GroupAlertTriggered`, `AutoResolved`; the message names the user, as the
+///   incident's own `acknowledgedBy` does) and `audit` (the `AcknowledgeIncident` row the route
+///   always wrote) read FROM `acked`, so they are written if and only if the UPDATE changed a
+///   row: exactly once per incident, whatever the number of calls or sessions.
+///
+/// It returns one row, `changed` (1 for the call that acknowledged, 0 for every other). The
+/// answer of the route is the incident re-read by a following statement (a statement does not
+/// see its own writes, and a call that lost a race must see the winner's).
+const ACKNOWLEDGE_INCIDENT_SQL: &str = "\
+WITH acked AS ( \
+  UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $3::uuid \
+  WHERE id = $1::uuid AND cluster_id = $2::uuid AND acknowledged_at IS NULL \
+  RETURNING id \
+), event AS ( \
+  INSERT INTO incident_events (id, incident_id, event_type, message) \
+  SELECT gen_random_uuid(), acked.id, 'Acknowledged', 'Acknowledged by ' || $3::uuid::text \
+  FROM acked \
+  RETURNING id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), $2::uuid, $3::uuid, 'AcknowledgeIncident', 'Incident', acked.id, \
+         NULL, $4::text \
+  FROM acked \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS changed FROM acked";
+
 async fn acknowledge_incident(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -8464,35 +8504,37 @@ async fn acknowledge_incident(
         _ => {}
     }
 
+    // VEZHA-124: what the list hides from this caller does not exist for them either (the
+    // role gates above answer first, as on the by-id reads)
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x00040018,
+        0x00040017,
+    )
+    .await?;
+
+    // VEZHA-124: the acknowledgement, its incident event and its audit row are ONE statement
+    // that writes the event and the row only if it changed the incident: a second acknowledge
+    // (or a parallel one) changes and records nothing
+    let ip = extract_client_ip(&headers);
     client
-        .execute(
-            "UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $1 \
-             WHERE id = $2 AND acknowledged_at IS NULL",
-            &[&auth.user_id, &incident_id],
+        .query_one(
+            ACKNOWLEDGE_INCIDENT_SQL,
+            &[&incident_id, &cluster_id, &auth.user_id, &ip],
         )
         .await
         .map_err(|err| db_error("failed to acknowledge incident", err))?;
 
-    // Re-read updated incident
+    // Re-read the incident (the statement does not see its own writes; a call that lost a race
+    // reads the winner's acknowledgement)
     let updated_row = client
         .query_one("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
         .await
         .map_err(|err| db_error("failed to reload incident", err))?;
     let updated = incident_from_row(&updated_row);
-
-    // Audit log
-    let ip = extract_client_ip(&headers);
-    write_audit_log(
-        client,
-        cluster_id,
-        auth.user_id,
-        "AcknowledgeIncident",
-        "Incident",
-        Some(incident_id),
-        None,
-        ip.as_deref(),
-    )
-    .await;
 
     Ok(Json(incident_to_response(&updated)))
 }
