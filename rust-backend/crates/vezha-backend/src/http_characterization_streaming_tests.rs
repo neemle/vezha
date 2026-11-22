@@ -5816,7 +5816,8 @@ async fn sse_historical_stream_sends_one_event_per_hour_then_done_and_ends() {
 const PLANTED_DETAIL: &str = "planted-detail-9d41c7";
 
 /// Makes the chunk query number `fail_at` of the NEXT historical stream (counted from 1, one per
-/// chunk) fail with a database error whose message and detail say `planted`; every other chunk
+/// chunk; the range query that plans the stream reads the view first and is call 0, VEZHA-20)
+/// fail with a database error whose message and detail say `planted`; every other chunk
 /// query reads the real rows. `metric_samples_1m` becomes a view over the real table that takes a
 /// number from a sequence once per query, whatever the query reads (a chunk with no rows counts
 /// too: the call sits on the preserved side of a left join).
@@ -5831,7 +5832,7 @@ async fn plant_a_failing_chunk(built: &Built, fail_at: i64) {
              CREATE SEQUENCE history_calls;
              CREATE FUNCTION history_chunk_call() RETURNS int LANGUAGE plpgsql AS $$
              BEGIN
-                 IF nextval('history_calls') = {fail_at} THEN
+                 IF nextval('history_calls') = {fail_at} + 1 THEN
                      RAISE EXCEPTION 'planted failure of chunk query {fail_at}'
                          USING DETAIL = '{PLANTED_DETAIL}';
                  END IF;
@@ -5941,28 +5942,6 @@ async fn sse_historical_stream_ends_with_an_error_event_when_a_middle_chunk_fail
 async fn sse_historical_stream_ends_with_an_error_event_when_the_last_chunk_fails() {
     // the last chunk fails: the stream does not finish with `done` as if it were whole
     the_history_stream_ends_with_an_error_when_chunk_query(4).await;
-}
-
-/// Every chunk query fails for real (the aggregate vanished after the stream was authorised and
-/// its range was read): the first failure ends the stream, the other chunk queries never run.
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn sse_historical_stream_with_a_vanished_aggregate_is_one_error_event() {
-    let dirs = TestDirs::create();
-    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
-    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
-    let client = connect_postgres(metrics.url(), "metrics-break")
-        .await
-        .expect("connect");
-    client
-        .batch_execute("DROP TABLE metric_samples_1m")
-        .await
-        .expect("drop");
-    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
-    let events = stream.read_to_end(STEP, 20).await;
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_the_history_error_event(&events[0]);
-    assert!(stream.ended());
 }
 
 /// A healthy stream is what it was: four unnamed data events, one per hour, then `done` with
@@ -6300,30 +6279,53 @@ async fn sse_historical_stream_wire_bytes_of_a_failed_chunk_end_with_exactly_one
 async fn sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is_slow() {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
-    // hold an exclusive lock on the aggregate so the first chunk query blocks
-    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
-    let mut locker = connect_postgres(metrics.url(), "metrics-lock")
-        .await
-        .expect("connect");
-    let transaction = locker.transaction().await.expect("begin");
-    transaction
-        .batch_execute("LOCK TABLE metric_samples_1m IN ACCESS EXCLUSIVE MODE")
-        .await
-        .expect("lock");
+    // The range query that plans the stream reads the aggregate too (VEZHA-20), so a lock on the
+    // table would hold the response head, not a chunk: the gate view lets the range query pass
+    // and holds the first chunk query instead (see `gate_the_history`).
+    let gate = gate_the_history(&built).await;
+    allow_chunks(&gate, 0).await;
     let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
     // the default keep-alive is 15 s: the first thing on the wire is a comment
     let first = stream
         .expect_event("a keep-alive comment", Duration::from_secs(25))
         .await;
     assert_eq!(first, vec![":".to_string()], "{first:?}");
-    // releasing the lock lets the chunks flow again
-    transaction.rollback().await.expect("release");
-    let events = stream.read_to_end(STEP, 20).await;
-    assert_eq!(
-        events.iter().filter(|e| e[0].starts_with("data: ")).count(),
-        5,
-        "{events:?}"
+    // releasing the gate lets the chunks flow again
+    allow_chunks(&gate, 1_000_000).await;
+    let events = stream.read_to_end(STEP, 400).await;
+    let data = data_events(&events);
+    assert!(data.len() as i64 > LONG_HISTORY_HOURS, "{}", data.len());
+    assert_eq!(data.last().unwrap()["done"], true);
+}
+
+/// The range query that plans the stream cannot read the aggregate (it vanished): there is no
+/// stream to begin, the answer is the 500 of a failed query with its fixed text, before any event
+/// (VEZHA-20: the plan reads the aggregate, a chunk failure after the head is the error EVENT).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_whose_range_cannot_be_read_is_a_500_and_no_stream() {
+    let expected = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({"error": "failed to query time range", "code": "0x00FF0002"}),
     );
+    // the aggregate vanished
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "metrics-break-range")
+        .await
+        .expect("connect");
+    client
+        .batch_execute("DROP TABLE metric_samples_1m")
+        .await
+        .expect("drop");
+    assert_eq!(refused_history(&built, Who::Owner, HISTORY).await, expected);
+
+    // the very first read of the aggregate fails (call 0 of the planted view)
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    plant_a_failing_chunk(&built, 0).await;
+    assert_eq!(refused_history(&built, Who::Owner, HISTORY).await, expected);
 }
 
 // ---- the historical stream's chunk range (VEZHA-154) ---------------------------
@@ -6897,8 +6899,9 @@ fn the_history_plan_is_the_available_range_clamped_by_the_window() {
             (t(2, 7, 0), t(2, 31, 0))
         ]
     );
-    // on the grid of 60-minute buckets the first chunk starts at the hour
-    assert_eq!(plan(first, last, None, None, 60)[0], (t(0, 0, 0), t(1, 0, 0)));
+    // on the grid of 60-minute buckets the chunks still end on the hour; the first one starts at
+    // the minute of the first instant (no bucket lies before it)
+    assert_eq!(plan(first, last, None, None, 60)[0], (t(0, 7, 0), t(1, 0, 0)));
 
     // a window inside the range moves the first chunk's lower bound up to `from` (the first
     // coarse bucket then holds only the minutes at or after it) and the end to the minute of `to`
@@ -6908,7 +6911,7 @@ fn the_history_plan_is_the_available_range_clamped_by_the_window() {
     );
     assert_eq!(
         plan(first, last, None, Some(t(1, 20, 30)), 60),
-        vec![(t(0, 0, 0), t(1, 0, 0)), (t(1, 0, 0), t(1, 21, 0))]
+        vec![(t(0, 7, 0), t(1, 0, 0)), (t(1, 0, 0), t(1, 21, 0))]
     );
     assert_eq!(
         plan(first, last, Some(t(1, 20, 0)), Some(t(1, 20, 0)), 60),
@@ -7082,6 +7085,9 @@ async fn sse_historical_stream_honours_from_and_to() {
     assert_eq!(stream_of_b01(&built, &offset).await, window);
     let naive = q("2026-02-20T00:00:00", "2026-02-22T23:59:59");
     assert_eq!(stream_of_b01(&built, &naive).await, window);
+    // and the way the history view writes it (`Date.toISOString()`, with milliseconds), URL-encoded
+    let view = q("2026-02-20T00%3A00%3A00.000Z", "2026-02-22T23%3A59%3A59.999Z");
+    assert_eq!(stream_of_b01(&built, &view).await, window);
 
     // the bounds are inclusive and exact to the second: the bucket of 12:07 is in for a `from`
     // of 12:07:00 and out for 12:08:00; a `to` of 12:07:00 keeps it and 12:06:59 drops it
@@ -7220,9 +7226,11 @@ async fn gate_the_history(built: &Built) -> tokio_postgres::Client {
     client
 }
 
-/// Lets the chunk queries up to number `n` (counted from the start of the stream) through.
+/// Lets the chunk queries up to number `n` (counted from the start of the stream) through, and the
+/// range query that PLANS the stream and reads the same view first (VEZHA-20: call number 0 of
+/// the count, so every other call is one more than its chunk number).
 async fn allow_chunks(gate: &tokio_postgres::Client, n: i64) {
-    gate.execute("UPDATE history_gate SET allowed = $1", &[&n])
+    gate.execute("UPDATE history_gate SET allowed = $1", &[&n.saturating_add(1)])
         .await
         .expect("move the gate");
 }
@@ -7248,7 +7256,7 @@ async fn wait_for_chunk_query(gate: &tokio_postgres::Client, n: i64) {
                 .await
                 .expect("read the gate counter")
                 .get(0);
-            if reached >= n {
+            if reached > n {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

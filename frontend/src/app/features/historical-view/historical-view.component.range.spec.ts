@@ -254,6 +254,57 @@ describe('HistoricalViewComponent: the available range (VEZHA-20)', () => {
     expect(query().get('from')).toBe(new Date(Date.parse(LATEST) - 6 * HOUR).toISOString());
   });
 
+  // The stream route reads `from` / `to` as RFC 3339 instants (a `Z` or an offset, fractions of a
+  // second allowed; anything else is a 400 and the view would show a failed load).
+  const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+
+  it('sends from and to as RFC 3339 instants under the names the stream reads', async () => {
+    await open(of({ earliest: EARLIEST, latest: LATEST }));
+
+    // a preset
+    component.selectedTimeRange.set(24);
+    component.loadData();
+    const names = query()
+      .toString()
+      .split('&')
+      .map((pair) => pair.split('=')[0])
+      .sort();
+    expect(names).toEqual(['from', 'intervalMinutes', 'to', 'token']);
+    expect(query().get('from')).toMatch(RFC3339_UTC);
+    expect(query().get('to')).toMatch(RFC3339_UTC);
+
+    // a custom range
+    await chooseCustom();
+    await typeDay('range-from', '2026-01-05');
+    await typeDay('range-to', '2026-01-07');
+    component.loadData();
+    expect(query().get('from')).toMatch(RFC3339_UTC);
+    expect(query().get('to')).toMatch(RFC3339_UTC);
+    expect(Date.parse(query().get('from')!)).toBeLessThan(Date.parse(query().get('to')!));
+  });
+
+  it('asks for days older than the raw window when the history is that long', async () => {
+    // 30 days of aggregate history: the longest presets are offered and ask for days the raw
+    // table (7 days) no longer holds, which the stream now delivers
+    const earliest = '2026-02-08T12:07:00.000Z';
+    const latest = '2026-03-09T12:07:30.000Z';
+    await open(of({ earliest, latest }));
+
+    expect(component.presetDisabled(720)).toBe(true); // 30 days is longer than the 29 days and a bit
+    expect(component.presetDisabled(168)).toBe(false);
+    component.selectedTimeRange.set(168);
+    component.loadData();
+    expect(query().get('to')).toBe(latest);
+    expect(Date.parse(latest) - Date.parse(query().get('from')!)).toBe(168 * HOUR);
+
+    await chooseCustom();
+    await typeDay('range-from', localDay(earliest));
+    await typeDay('range-to', localDay(earliest));
+    component.loadData();
+    expect(Date.parse(query().get('to')!)).toBeLessThan(Date.parse(latest) - 20 * 24 * HOUR);
+    expect(Date.parse(query().get('from')!)).toBeGreaterThanOrEqual(Date.parse(earliest));
+  });
+
   it('keeps only the buckets inside the requested range', async () => {
     await open(of({ earliest: EARLIEST, latest: LATEST }));
     component.selectedTimeRange.set(6);

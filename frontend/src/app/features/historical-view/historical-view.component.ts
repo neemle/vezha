@@ -359,8 +359,9 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
         }
 
         if (data.metrics && data.metrics.length > 0) {
-          // The stream route does not read `from` / `to` yet (it streams the whole history), so
-          // the chosen range is also applied here: only the buckets inside it are drawn.
+          // The stream route reads `from` / `to` itself (VEZHA-20: the buckets with from <= bucket
+          // <= to, the history the range picker offered). The chosen range is applied here as
+          // well, as a safety net: only the buckets inside it are drawn, whatever the server sent.
           this.accumulatedMetrics.push(
             ...(range
               ? data.metrics.filter((m) => {
