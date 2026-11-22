@@ -2990,6 +2990,267 @@ async fn failed_deliveries_retried_at_once_run_into_the_address_cap() {
     );
 }
 
+/// Every header of a response, names and values, as one lower-case text.
+fn all_headers_lowercase(response: &HttpResponse) -> String {
+    response
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{}: {}", name, String::from_utf8_lossy(value.as_bytes())))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase()
+}
+
+/// VEZHA-103 (QA): what the failed mail leaves anywhere a caller or an operator could read it.
+/// For every refusing relay and for a silent one cut at its dialogue bound: the 500 carries the
+/// fixed text in the body AND nothing of the relay, the host, the stored address in the headers;
+/// the log has ONE line for the failure (the domain, never the local part, never the code), the
+/// in-flight slot is free afterwards, no code is stored and the retry is an ordinary send.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_mail_leaves_no_relay_text_in_the_headers_or_the_log_and_frees_the_slot() {
+    assert_clean_environment();
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    for (mode, relay_words) in [
+        (
+            MailMode::RefuseRecipient,
+            &["550", "5.1.1", "no such mailbox", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseMessage,
+            &["554", "5.3.0", "transaction failed", "permanent"][..],
+        ),
+        (
+            MailMode::RefuseLogin,
+            &["535", "5.7.8", "authentication", "permanent"][..],
+        ),
+        (MailMode::Drop, &["incomplete", "response error"][..]),
+        (MailMode::Hang, &["timed out", "timeout"][..]),
+    ] {
+        let built = build_database_app(&SUITE, Env::Mail(mode), &TestDirs::create()).await;
+        let mail = built.mail.as_ref().unwrap();
+        // a recipient of its own: the log lines of this test are the ones that name its domain
+        let domain = format!("qa103-{}.example", Uuid::new_v4().simple());
+        let local = format!("Owner{}", Uuid::new_v4().simple());
+        run_sql(
+            &built,
+            &format!(
+                "UPDATE notification_channels SET config_json = \
+                 json_build_object('email', '{local}@{domain}')::text \
+                 WHERE id = '{{owner_unverified_channel_id}}'"
+            ),
+        )
+        .await;
+        let failed = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(
+                std::time::Duration::from_millis(if mode == MailMode::Hang { 500 } else { 60_000 }),
+                call(&built, Some(Who::Owner), "POST", SEND_OTP, None),
+            ),
+        )
+        .await
+        .expect("a silent relay is cut at the dialogue bound");
+        assert_eq!(
+            (failed.status, code_of(&failed).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "{mode:?}: {}",
+            failed.text()
+        );
+        assert_eq!(
+            failed.json()["error"].as_str(),
+            Some(MAIL_FAILURE_ANSWER),
+            "{mode:?}"
+        );
+        let everything = format!("{}\n{}", all_headers_lowercase(&failed), failed.text()).to_lowercase();
+        for word in relay_words.iter().copied().chain([
+            "127.0.0.1",
+            "localhost",
+            "@",
+            &local.to_lowercase(),
+            &domain,
+            "stub",
+        ]) {
+            assert!(
+                !everything.contains(word),
+                "{mode:?}: the response carries `{word}`: {everything}"
+            );
+        }
+        assert!(
+            built.app.state.otp_sends_in_flight.lock().unwrap().is_empty(),
+            "{mode:?}: the slot of a failed send is still taken"
+        );
+        assert_eq!(
+            stored_codes_of_the_owner_channel(&built).await,
+            ("0".to_string(), false),
+            "{mode:?}"
+        );
+        // the log: one line for this failure, naming the domain only
+        let text = logs.text();
+        let ours: Vec<&str> = text.lines().filter(|l| l.contains(&domain)).collect();
+        assert_eq!(ours.len(), 1, "{mode:?}: one failure, one line: {ours:?}");
+        assert!(
+            ours[0].contains("ERROR") && ours[0].contains("failed to send email"),
+            "{mode:?}: {}",
+            ours[0]
+        );
+        assert!(
+            !text.to_lowercase().contains(&local.to_lowercase()),
+            "{mode:?}: the local part reached the log"
+        );
+        if mode == MailMode::RefuseMessage {
+            let offered = mail.refused_messages();
+            let body = offered[0].body();
+            let at = body.find("code is: ").unwrap() + "code is: ".len();
+            let code = &body[at..at + 6];
+            assert!(!ours[0].contains(code), "the offered code is in the log");
+        }
+        // the retry is not blocked and is the ordinary send
+        mail.set_mode(MailMode::Accept);
+        let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+        assert_eq!(retry.status, StatusCode::OK, "{mode:?}: {}", retry.text());
+        let code = emailed_code(&built);
+        let ok = verify_with(&built, Who::Owner, OWNER_VERIFY, &code).await;
+        assert_eq!(ok.status, StatusCode::OK, "{mode:?}: {}", ok.text());
+    }
+}
+
+/// VEZHA-103 (QA): the mail goes first, so an EARLIER code is still the stored one when a later
+/// send fails (the user received it): the failed send replaces nothing, resets no guess counter,
+/// and the earlier code still verifies; a send that succeeds replaces it (one row per channel,
+/// `ON CONFLICT`), after which the earlier code verifies nothing. The resend guard still blocks a
+/// second send within two minutes of a SUCCESSFUL one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_resend_keeps_the_earlier_code_and_a_good_one_replaces_it() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let channel = fid(&built, "owner_unverified_channel_id");
+    let first = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let earlier = emailed_code(&built);
+    // the guard after a success: refused, no mail, nothing counted
+    let too_soon = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(
+        (too_soon.status, code_of(&too_soon).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F"))
+    );
+    assert_eq!(mails(&built), 1);
+    // two wrong guesses, then two minutes pass and the relay refuses the next mail
+    let wrong = if earlier == "000001" { "000002" } else { "000001" };
+    for _ in 0..2 {
+        let answer = verify_with(&built, Who::Owner, OWNER_VERIFY, wrong).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
+    }
+    skip_resend_guard(&built, channel).await;
+    mail.set_mode(MailMode::RefuseMessage);
+    let failed = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", failed.text());
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT otp || ' ' || attempts::text FROM otps WHERE {OWNER_CODE_ROW}")
+        )
+        .await,
+        format!("{earlier} 2"),
+        "the failed send replaced the stored code or reset its guesses"
+    );
+    assert_eq!(
+        built
+            .app
+            .state
+            .store
+            .read()
+            .await
+            .otps
+            .get(&("email_verify".to_string(), channel))
+            .map(|record| record.otp.clone()),
+        Some(earlier.clone())
+    );
+    // a good send replaces it: one row, new code, guesses reset, the earlier code verifies nothing
+    mail.set_mode(MailMode::Accept);
+    let good = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(good.status, StatusCode::OK, "{}", good.text());
+    let later = emailed_code(&built);
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text || ' ' || attempts::text FROM otps WHERE {OWNER_CODE_ROW} GROUP BY attempts"
+            )
+        )
+        .await,
+        "1 0"
+    );
+    if later != earlier {
+        let old = verify_with(&built, Who::Owner, OWNER_VERIFY, &earlier).await;
+        assert_eq!(old.status, StatusCode::BAD_REQUEST, "{}", old.text());
+    }
+    let ok = verify_with(&built, Who::Owner, OWNER_VERIFY, &later).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+}
+
+/// VEZHA-103 (QA): the slot is held until the code is STORED, not only until the relay answered:
+/// the INSERT is slowed by a trigger and, with the in-memory store held by the test (the write of
+/// the in-memory copy, the last step, cannot run), the channel is still in flight once the row is
+/// there; it is free again when the request is done. (A second request cannot be used to see
+/// this: the pool's one connection answers it only after the INSERT.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_slot_is_held_until_the_code_is_stored() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let mail = built.mail.as_ref().unwrap();
+    let channel = fid(&built, "owner_unverified_channel_id");
+    run_sql(
+        &built,
+        "CREATE FUNCTION slow_otp_insert() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$; \
+         CREATE TRIGGER slow_otp_insert BEFORE INSERT ON otps \
+         FOR EACH ROW EXECUTE FUNCTION slow_otp_insert();",
+    )
+    .await;
+    let send = call(&built, Some(Who::Owner), "POST", SEND_OTP, None);
+    let probe = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while mail.messages().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the mail never arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // the mail is accepted; the INSERT is sleeping: take the in-memory store before it ends
+        let held = built.app.state.store.write().await;
+        assert!(
+            built.app.state.otp_sends_in_flight.lock().unwrap().contains(&channel),
+            "the slot was given back before the store"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let rows = scalar(
+                &built,
+                "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'",
+            )
+            .await;
+            if rows == "1" {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the row never arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            built.app.state.otp_sends_in_flight.lock().unwrap().contains(&channel),
+            "the slot was given back after the row but before the in-memory copy"
+        );
+        drop(held);
+    };
+    let (sent, ()) = tokio::join!(send, probe);
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert!(built.app.state.otp_sends_in_flight.lock().unwrap().is_empty());
+    assert_eq!(
+        stored_codes_of_the_owner_channel(&built).await,
+        ("1".to_string(), true)
+    );
+}
+
 /// (VEZHA-102) The number of guesses a stored code has taken (a probe on its row).
 async fn attempts_of(built: &Built, row: &str) -> String {
     scalar(

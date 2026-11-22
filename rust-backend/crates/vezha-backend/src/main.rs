@@ -9388,6 +9388,21 @@ async fn send_channel_otp(
         return Err(email_verify_locked_error());
     }
 
+    // VEZHA-103: the code is stored only AFTER the relay accepted the mail (below), so the guard
+    // below cannot see a send that is still on its way. One send per channel at a time closes that
+    // gap: a second request for the channel while one is mailing gets the guard's own answer, and
+    // (like any refusal of the guard) takes nothing from the caps. Held until this function ends,
+    // however it ends (an error, or the client giving up and the request being dropped), so
+    // after the code is stored. Taken BEFORE the guard is read (QA): a request that read the guard
+    // while no code was stored and took the slot only after the send ahead of it had stored its
+    // code and given the slot back would mail a second code.
+    let Some(_send_slot) = OtpSendSlot::take(&state.otp_sends_in_flight, channel_id) else {
+        return Err(ApiError::bad_request(
+            0x0006000F,
+            "verification code already sent, please wait",
+        ));
+    };
+
     // Rate limit: check if OTP was sent recently
     {
         let store = state.store.read().await;
@@ -9408,18 +9423,6 @@ async fn send_channel_otp(
         .ok()
         .and_then(|v| v.get("email")?.as_str().map(String::from))
         .ok_or_else(|| ApiError::bad_request(0x00060010, "no email in channel config"))?;
-
-    // VEZHA-103: the code is stored only AFTER the relay accepted the mail (below), so the guard
-    // above cannot see a send that is still on its way. One send per channel at a time closes that
-    // gap: a second request for the channel while one is mailing gets the guard's own answer, and
-    // (like any refusal of the guard) takes nothing from the caps. Held until this function ends,
-    // however it ends (an error, or the client giving up and the request being dropped).
-    let Some(_send_slot) = OtpSendSlot::take(&state.otp_sends_in_flight, channel_id) else {
-        return Err(ApiError::bad_request(
-            0x0006000F,
-            "verification code already sent, please wait",
-        ));
-    };
 
     // VEZHA-201: at most N mails an hour and M a day to one address, whoever asks and through
     // whichever channel, and at most K a day on behalf of one user, whatever the addresses.
