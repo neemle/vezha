@@ -32,6 +32,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[cfg(test)]
+mod admin_server_licence_tests;
+#[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_hub_tests;
@@ -10121,36 +10123,7 @@ async fn list_admin_servers_db(
          s.ingest_mode, s.created_at, \
          c.name AS cluster_name, \
          c.owner_id, \
-         u.email AS owner_email, \
-         (\
-           SELECT l.level FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS active_license_level, \
-         (\
-           SELECT sla.license_id \
-           FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS active_license_id, \
-         (\
-           SELECT (l.end_date - CURRENT_DATE)::BIGINT \
-           FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS license_days_remaining \
+         u.email AS owner_email \
          FROM servers s \
          JOIN clusters c ON c.id = s.cluster_id \
          JOIN app_users u ON u.id = c.owner_id \
@@ -10164,14 +10137,102 @@ async fn list_admin_servers_db(
         .await
         .map_err(|e| db_error("failed to list admin servers", e))?;
 
+    let server_ids: Vec<Uuid> = rows.iter().map(|row| row.get::<_, Uuid>("id")).collect();
+    let mut licences = listed_licences_of_servers(client, &server_ids)
+        .await
+        .map_err(|e| db_error("failed to list admin servers", e))?;
+
     let results = rows
         .iter()
-        .map(|row| admin_server_row_from_db(row))
+        .map(|row| {
+            let licence = licences.remove(&row.get::<_, Uuid>("id"));
+            admin_server_row_from_db(row, licence)
+        })
         .collect();
     Ok(Json(results))
 }
 
-fn admin_server_row_from_db(row: &tokio_postgres::Row) -> AdminServerRow {
+/// The licence the admin server list shows as a server's active one (VEZHA-100).
+struct ListedLicence {
+    /// `licenses.level` as stored (`Level360` and `360` are both in the data).
+    level: String,
+    license_id: Uuid,
+    /// `licenses.end_date` minus the database's today.
+    days_remaining: i64,
+}
+
+/// The active licence of each of `server_ids` that holds one (the others are absent from the map).
+///
+/// The assignments of all the servers come in ONE statement, newest activation first, together
+/// with the database's own `CURRENT_DATE` (VEZHA-180: the day the agent handshake judges by), and
+/// the active one is the first that is in force by
+/// [`licence_resolver::first_in_force`], the predicate of the entitlement check: an assignment
+/// that has not begun (`activates_at` in the future) is not the active licence, nor is a licence
+/// that has not started or has ended, or one that is paused, cancelled, deleted or deactivated.
+async fn listed_licences_of_servers(
+    client: &tokio_postgres::Client,
+    server_ids: &[Uuid],
+) -> Result<HashMap<Uuid, ListedLicence>, tokio_postgres::Error> {
+    use licence_resolver::{Assignment, first_in_force};
+
+    if server_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = client
+        .query(
+            "SELECT sla.server_id, sla.license_id, CURRENT_DATE AS db_date, l.level, \
+                    l.start_date, l.end_date, l.is_active, \
+                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
+                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = ANY($1) \
+             ORDER BY sla.server_id, sla.activates_at DESC, sla.created_at DESC, sla.id",
+            &[&server_ids],
+        )
+        .await?;
+
+    let mut by_server: HashMap<Uuid, (Vec<Assignment>, Vec<Uuid>)> = HashMap::new();
+    let mut db_date: Option<Day> = None;
+    for row in &rows {
+        db_date = Some(row.get("db_date"));
+        let (assignments, license_ids) = by_server.entry(row.get("server_id")).or_default();
+        assignments.push(Assignment {
+            level: row.get("level"),
+            start_date: row.get("start_date"),
+            end_date: row.get("end_date"),
+            is_active: row.get("is_active"),
+            paused: row.get("paused"),
+            deleted: row.get("deleted"),
+            activates_at: row.get("activates_at"),
+            deactivated: row.get("deactivated"),
+        });
+        license_ids.push(row.get("license_id"));
+    }
+    let Some(db_date) = db_date else {
+        return Ok(HashMap::new());
+    };
+    Ok(by_server
+        .into_iter()
+        .filter_map(|(server_id, (assignments, license_ids))| {
+            let at = first_in_force(&assignments, db_date)?;
+            let held = &assignments[at];
+            Some((
+                server_id,
+                ListedLicence {
+                    level: held.level.clone(),
+                    license_id: license_ids[at],
+                    days_remaining: datetime::days_between(held.end_date, db_date),
+                },
+            ))
+        })
+        .collect())
+}
+
+fn admin_server_row_from_db(
+    row: &tokio_postgres::Row,
+    licence: Option<ListedLicence>,
+) -> AdminServerRow {
     AdminServerRow {
         id: row.get::<_, Uuid>("id").to_string(),
         name: row.get::<_, String>("name"),
@@ -10187,12 +10248,9 @@ fn admin_server_row_from_db(row: &tokio_postgres::Row) -> AdminServerRow {
         ingest_mode: row
             .try_get("ingest_mode")
             .unwrap_or_else(|_| "Active".to_string()),
-        active_license_level: row.try_get("active_license_level").ok().flatten(),
-        active_license_id: row
-            .try_get::<_, Uuid>("active_license_id")
-            .ok()
-            .map(|id| id.to_string()),
-        license_days_remaining: row.try_get("license_days_remaining").ok().flatten(),
+        active_license_level: licence.as_ref().map(|l| l.level.clone()),
+        active_license_id: licence.as_ref().map(|l| l.license_id.to_string()),
+        license_days_remaining: licence.as_ref().map(|l| l.days_remaining),
         active_ssh_session: false,
         active_vnc_session: false,
         created_at: to_rfc3339(row.get("created_at")),

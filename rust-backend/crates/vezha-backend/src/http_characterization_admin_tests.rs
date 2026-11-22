@@ -166,10 +166,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "PUT users/{id}/role sets app_users.is_admin, but the platform-admin claim of the user's token is authoritative and every authenticated request overwrites the flag from it: the promoted user is still refused (403 0x00080038) and the flag is false again after their next request. The route has no lasting effect on privileges (they live in Keycloak) while the customer list keeps showing the stale flag in between (VEZHA-84)",
     ),
     (
-        "list_servers_as_platform_admin / server_license_assignments_with_a_pending_assignment",
-        "GET servers takes a server's active licence from the newest assignment that is not deactivated (and whose licence is active and not deleted) WITHOUT looking at its start date: app-01, whose only assignment starts in 2099 (isPending true in the assignment list), is shown with that licence's level, id and days remaining as if it were in force today (VEZHA-100)",
-    ),
-    (
         "delete_license_ok_leaves_its_server_assignment_active / pause_license_that_is_cancelled_is_accepted / cancel_license_ok / list_clusters_as_platform_admin",
         "licence state is spread over columns that no route keeps consistent: delete only sets deleted_at (the server assignment stays active, is_active stays true), cancel also deactivates the assignments and sets is_active, pause touches neither and is accepted for a cancelled licence; GET clusters' activeLicenseCount counts the is_active column, so a paused licence still counts as active there while the licence list reports it as not active (VEZHA-86; a concurrent double cancel can no longer overwrite the reason, VEZHA-98: the cancel is one conditional UPDATE, proved by the dedicated tests at the end of this file)",
     ),
@@ -471,11 +467,11 @@ INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_d
   ('@viewer_license_2_id@', '@user_id@', 'Free', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@', NOW() - interval '3 hours');
 
 -- A fourth server (cluster C) and assignments that exercise every filter of the
--- licence subqueries of GET servers, and the order of GET license-assignments:
+-- active-licence rule of GET servers (VEZHA-100: the entitlement check's), and the order of GET license-assignments:
 --   web-01  A1 Total (active, 2020) + A2 deleted licence (active, newer)  -> shows Total
 --   db-01   assignment to the cancelled licence (is_active = false)       -> shows none
 --   b-01    deactivated assignment to a valid licence                     -> shows none
---   app-01  assignment that starts in 2099 (pending)                      -> shows Level360
+--   app-01  assignment that starts in 2099 (pending)                      -> shows none (VEZHA-100)
 INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode,
                      ip_stick_mode, agent_version, arch, created_at) VALUES
   ('@pending_server_id@', '@empty_cluster_id@', 'app-01', 'app-01.example.test', 'linux', '', false, 'Active',
