@@ -1503,9 +1503,14 @@ async fn tunnel_terminal_drops_data_for_another_session_or_from_another_agent() 
     // a second agent (the server db-01 of the same cluster) tries to inject into
     // the session of web-01's agent: dropped (TASK-039-B), nothing reaches the client
     let other = connect_db_server_agent(&built).await;
+    let wrong_before = wrong_server_tunnel_frames(&built);
     other
         .send_terminal(&session, b"INJECTED BY ANOTHER AGENT", 1)
         .await;
+    // the injected frame travels on ANOTHER gRPC stream than the marker below, so nothing orders
+    // the two: the barrier is a command round trip through the other agent's stream, which the
+    // backend reads in order (VEZHA-157)
+    the_other_agents_tunnel_frame_was_handled_and_dropped(&built, &other, wrong_before).await;
     // data for a session nobody opened
     agent.send_terminal("no-such-session", b"STRAY", 1).await;
     // the marker proves the injected frames were not merely late
@@ -1942,6 +1947,46 @@ async fn connect_db_server_agent(built: &Built) -> fake_agent::FakeAgent {
     .await
 }
 
+/// The hub's count of tunnel frames that came from a server other than the session's.
+fn wrong_server_tunnel_frames(built: &Built) -> u64 {
+    built
+        .app
+        .state
+        .agent_hub
+        .agent_frame_stats()
+        .wrong_server_tunnel_frames
+}
+
+/// The barrier of the "another agent's frame is dropped" proofs (VEZHA-157). The frame the OTHER
+/// agent injected and the marker of the real agent travel on two gRPC streams, and nothing orders
+/// two streams: a marker that overtook a frame that was merely LATE would let a server that
+/// relays the injected frame pass. The backend reads ONE stream in order, so a command sent to
+/// the other agent and answered on its stream cannot be answered before the frame the agent
+/// sent first has been handled. After the round trip the frame has been handled, and the hub
+/// counted exactly one frame for a session of another server (`wrong_before` is the count
+/// before the injection): dropped, for that reason, not late and not lost.
+async fn the_other_agents_tunnel_frame_was_handled_and_dropped(
+    built: &Built,
+    other: &fake_agent::FakeAgent,
+    wrong_before: u64,
+) {
+    let hub = &built.app.state.agent_hub;
+    let answer = within(
+        "a command to round-trip through the other agent's stream",
+        STEP,
+        hub.send_command(other.server_id, 10, Default::default()),
+    )
+    .await
+    .expect("the other agent's stream is registered and answers");
+    assert!(answer.success, "{answer:?}");
+    assert_eq!(
+        wrong_server_tunnel_frames(built),
+        wrong_before + 1,
+        "the frame of the other agent must have been handled by now and counted as a frame for \
+         a session of another server (dropped)"
+    );
+}
+
 /// Runs `statement` on the test database behind `built`.
 async fn run_sql(built: &Built, what: &str, statement: &str) {
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), what)
@@ -2068,6 +2113,27 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
         ),
     ];
     let mut marker = open_all_tunnels(&built, Who::ClusterAdmin).await;
+    // The marker of the LAST extra tick (VEZHA-157): the first marker proves only that the FIRST
+    // tick ran; a watchdog that stopped after it would keep every keeper open through the four
+    // extra ticks below and the test would still pass. The Owner's terminal on db-01 is opened
+    // now, survives the ticks before the last one (its row is untouched, asserted), and is
+    // revoked (the server row deleted) just before the last tick: it ends only if the watchdog
+    // of a session that has already passed three ticks ticks a fourth time and re-checks it.
+    let late_agent = connect_db_server_agent(&built).await;
+    let late_mark = late_agent.mark();
+    let late_outcome = ws_connect(
+        built.socket().await.addr(),
+        &resolve(
+            &built,
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/terminal",
+        ),
+        &auth(&built, Who::Owner),
+    )
+    .await;
+    let WsOutcome::Open(mut late_marker, _) = late_outcome else {
+        panic!("the Owner's terminal on db-01 was refused");
+    };
+    late_agent.session_of(8, late_mark).await;
     run_sql(
         &built,
         "revoke the marker",
@@ -2077,7 +2143,24 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
     let_the_watchdog_run().await;
     assert_all_ended(&mut marker, "the marker session of the removed member").await;
     for tick in 1..=4 {
+        if tick == 4 {
+            run_sql(
+                &built,
+                "revoke the late marker",
+                &format!(
+                    "DELETE FROM servers WHERE id = '{}'",
+                    fixture.id("db_server_id")
+                ),
+            )
+            .await;
+        }
         let_the_watchdog_run().await;
+        if tick == 4 {
+            let end = late_marker
+                .expect_end("the watchdog to end the late marker at the LAST tick", STEP)
+                .await;
+            assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+        }
         // a bounded real wait for the tick's queries (the clock is resumed)
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_all_open(&mut keepers, &format!("was closed at extra tick {tick}")).await;
@@ -2085,7 +2168,14 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
             ping_barrier(&mut owner).await.is_empty(),
             "the owner's terminal at tick {tick}"
         );
+        if tick < 4 {
+            assert!(
+                ping_barrier(&mut late_marker).await.is_empty(),
+                "the late marker was closed at extra tick {tick}, before its revocation"
+            );
+        }
     }
+    drop(late_agent);
     // and it still relays
     owner.send_binary(b"still the owner").await;
     agent_got(
@@ -4102,7 +4192,10 @@ async fn tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, session) = open_tunnel(&built, Who::Owner, VNC, 3).await;
     let other = connect_db_server_agent(&built).await;
+    let wrong_before = wrong_server_tunnel_frames(&built);
     other.send_vnc(&session, b"INJECTED FRAME", 1).await;
+    // the barrier of `tunnel_terminal_drops_data_for_another_session_or_from_another_agent`
+    the_other_agents_tunnel_frame_was_handled_and_dropped(&built, &other, wrong_before).await;
     built
         .agent
         .as_ref()
