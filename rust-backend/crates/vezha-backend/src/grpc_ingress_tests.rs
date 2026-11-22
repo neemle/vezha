@@ -64,6 +64,7 @@ use super::socket_harness::{
 };
 
 mod agent_frames_tests;
+mod message_limits_tests;
 mod telemetry_ingest_tests;
 
 const SUITE: &str = "grpc";
