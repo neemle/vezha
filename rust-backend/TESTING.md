@@ -2244,7 +2244,8 @@ an agent that is really connected to the hub.
   asks for the actions that change or open a host, and the one scope note on the tracker lists service and
   container control, prune, logs, VNC and docker exec; a read audit for those is a policy question for the
   owner, not decided here) and SERVICE control (start / stop / restart of a service: same family as the
-  container control, outside this ticket's list, still open). The session rows do not wait for the agent
+  container control, outside this ticket's list, still open; WRITTEN since VEZHA-142, see the section
+  "Audit rows of the remote actions: the map (VEZHA-142)" below). The session rows do not wait for the agent
   to confirm the start (it is a stream, not a reply): a start refused by the agent still leaves an open and
   a close row. Dedicated tests (suite 5): `container_log_reads_leave_one_metadata_only_audit_row_and_never_the_log_content`
   (the fake agent `AgentScript::Secret` answers with a log line carrying a password and a token, which
@@ -2275,9 +2276,9 @@ an agent that is really connected to the hub.
   `client_ip::stamp_client_ip` resolved (VEZHA-209: the TCP peer, or the entry the trusted proxy appended),
   never a client-written `X-Forwarded-For` entry (the note that the audit IP is client-controlled is stale:
   `the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one`). SERVICE
-  control is deliberately NOT given a row: the agent has no service-control arm (VEZHA-198), so an allowed
-  attempt does nothing on the host and a row would claim an action that never happened; add the row together
-  with the arm. A session whose start the agent refuses leaves an open and a close row: that pair is an
+  control was left without a row by this ticket because the agent has no service-control arm (VEZHA-198);
+  VEZHA-142 gave it one, written only when the agent answers `success: true`, so no row is claimed for a
+  command that never ran (section "Audit rows of the remote actions" below). A session whose start the agent refuses leaves an open and a close row: that pair is an
   honest record of the attempt (who tried to open a VNC or exec session, and when) and costs one pair per
   attempt; it is kept. One row per log read, control or prune and two per tunnel session is unbounded for an
   Admin (the audit retention is VEZHA-206); a refused caller never writes (`a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries`).
@@ -2881,6 +2882,179 @@ an agent that is really connected to the hub.
   http_characterization_streaming` (the dedicated tests are in the same module;
   `--include-ignored` adds the in-memory tier). Run one dedicated test by name, for
   example `cargo test -p vezha-backend -- --ignored tunnel_vnc`.
+
+### Audit rows of the remote actions: the map (VEZHA-142)
+
+VEZHA-48 found that only the terminal left an audit row. VEZHA-104 / 211 gave the nine integrity and
+forensic writes theirs, VEZHA-217 the container control, the image prune, the container log read, VNC
+and docker exec; VEZHA-142 reconciled the list and added the last one, **service control**
+(`control_service`). Every row goes through `audit_server_write` (`write_audit_log_on_pool`): resource
+`Server`, `resource_id` the server, the server's OWN cluster (the value the role gate returned, never the
+path's), the caller as actor, the client address (`client_ip::stamp_client_ip`: the TCP peer, or the entry
+the trusted proxy appended; never a client-written `X-Forwarded-For` entry, VEZHA-209), small JSON metadata
+that is ids and names only.
+
+**Route to audit-action map** (the handler is the function of `main.rs`; the plain test
+`remote_action_audit_tests` reads this table from the source and from this document):
+
+| Route (under `/api/clusters/{cluster_id}/servers/{server_id}`) | Handler | Audit action(s) | Metadata | Written when |
+| --- | --- | --- | --- | --- |
+| `POST services/{name}/{action}` | `control_service` | `ServiceStart`, `ServiceStop`, `ServiceRestart` | `{"service_name"}` | the agent answered `success: true` |
+| `POST docker/containers/{id}/{action}` | `control_container` | `ContainerStart`, `ContainerStop`, `ContainerRestart` | `{"container_id"}` | the agent answered `success: true` |
+| `POST docker/images/prune` | `prune_docker_images` | `DockerImagesPrune` | `{}` | the agent answered `success: true` |
+| `GET docker/containers/{id}/logs` | `get_container_logs` | `ContainerLogsRead` | `{"container_id","tail"}` | the agent answered `success: true` |
+| `GET vnc` (WebSocket) | `ws_vnc` | `VncOpen`, `VncClose` | `{}` | an agent can be reached |
+| `GET docker/containers/{id}/exec` (WebSocket) | `ws_docker_exec` | `DockerExecOpen`, `DockerExecClose` | `{"container_id"}` | an agent can be reached |
+| `GET terminal` (WebSocket) | `ws_terminal` | `TerminalOpen`, `TerminalClose` (and `TerminalCommand` per typed line, VEZHA-138) | its own | always, after the gate |
+| the nine integrity / forensic writes | `forensic_start`, `forensic_delete`, `integrity_watch_create`, `integrity_watch_update`, `integrity_watch_delete`, `integrity_reset_baseline`, `integrity_snapshot_run_now`, `integrity_diff_start`, `integrity_diff_delete` | `ForensicReportStart`, `ForensicReportDelete`, `IntegrityWatchCreate`, `IntegrityWatchUpdate`, `IntegrityWatchDelete`, `IntegrityBaselineReset`, `IntegritySnapshotRun`, `IntegrityDiffStart`, `IntegrityDiffDelete` | ids and paths (VEZHA-104) | accepted, plus `outcome: unknown` rows (VEZHA-211) |
+
+**On the explicit allow-list (reach an agent, write no row):** the seven reads (`forensic_status`,
+`forensic_fetch`, `integrity_watch_list`, `integrity_watch_get`, `integrity_snapshot_list`,
+`integrity_diff_status`, `integrity_diff_fetch`: nothing changes on the host) and `upgrade_agent`
+(fire-and-forget, 202: the route sends with `fire_command` and returns without waiting, so at request
+time there is no accepted signal; the agent does answer later with a `CommandResult` after it has
+verified the download, `agent/src/grpc/stream.rs`, but nothing reads it; an Admin-only action
+that replaces the agent binary, so it is the one real gap the guard lists: see the TL owner notes below).
+
+**What writes nothing (tests per route, suite 5 database tier).** A denied caller (role, membership,
+blocked or deleted user, anonymous: the gate returns first), an unknown server or a server named under
+another cluster's path, a refused name, id or action (400), the agent's own service (403), an agent that
+answered `success: false` (a refused or failed operation: a 200 with `success: false`), an agent that is
+not connected (502) and an agent that never answers (504, see below). The integrity writes keep their own
+refusal rule (`{"ok": false}` or a bare `{"error"}` inside a success reply writes nothing, VEZHA-104). The
+metadata never carries the user-typed command text, the container log, the agent's output or its error
+text (the `Secret` fake agent answers with a canary line and the tests search every column of `audit_log`
+for it). Tests: `service_control_leaves_one_metadata_only_audit_row_each`,
+`service_control_writes_no_audit_row_for_a_refusal_an_unknown_server_or_an_agent_that_failed`,
+`the_audited_remote_actions_write_no_audit_row_for_an_unknown_server`,
+`a_remote_action_that_times_out_writes_no_audit_row`, plus the VEZHA-217 tests for the container routes and
+the sessions; plain tier: the source guard `every_remote_action_handler_writes_an_audit_row_or_is_on_the_allow_list`
+(a handler that reaches an agent and is on neither table fails), `every_audited_handler_writes_its_actions_and_only_after_the_agent_accepted`
+(the row is behind `if result.0.success`, after a `?`-propagated send, after the gate, once per call, never
+carries `output` / `error`), `the_route_to_audit_action_map_of_testing_md_names_every_action_and_the_allow_list`
+and `the_service_name_of_an_audit_row_is_capped_at_256_characters`. The four allowed service snapshots
+(`control_service_{restart_as_owner,start_as_cluster_admin,stop_as_platform_admin,manager_can_restart_a_service}`)
+moved to their own database (each changes `audit_log`), and the one that probes it,
+`control_service_restart_as_owner`, now reads `audit_log rows 3 -> 4`, the only snapshot re-recorded; no
+response changed and the swagger spec is untouched (it lists no audit action).
+
+**Failed-audit rule (the same as VEZHA-104 / 217, stated once).** The helper `audit_server_write` only logs
+and counts (`audit_write_failures`, `record_audit_write_failure`) a failing insert: the action the caller
+asked for is never failed by it and the 200 / the reply is unchanged; the price is that a row can be
+missing when the audit table is broken, and the gap is not silent (ERROR log, counter). This differs from the
+alert / group / favourite writes of VEZHA-106, whose row is part of the statement (a failing insert fails
+the write). Test: `a_failing_audit_write_never_fails_service_control` (a trigger that raises on every insert,
+then repaired: nothing was recorded while broken, a row again afterwards), next to
+`a_failing_audit_write_never_fails_the_container_log_read_control_or_prune` and the session variant.
+
+**Owner notes (decisions left open, nothing here is decided for the owner).**
+- **Container log reads ARE audited (`ContainerLogsRead`), against the text of VEZHA-142.** The ticket
+  asked for them to stay unaudited ("read, not an administrative change"); VEZHA-217 had already
+  integrated the row (metadata `{container_id, tail}`, never the log), with tests and snapshots, because
+  logs commonly carry credentials and the read is Admin-only. This ticket kept the integrated behaviour
+  and did not remove it; removing it is one `if` in `get_container_logs` plus the VEZHA-217 tests, owner's call.
+- **Service control cannot write a row today.** The agent has no arm for commands 1 / 10 / 11 (VEZHA-198,
+  see the table of what the agent does with each command above), so against the real agent every call is a
+  504 and no row appears. The row is written the day the agent answers `success: true`, which is what the
+  fake agent of the tests does.
+- **504 and unparsable replies are NOT recorded for these routes.** A timeout (504 `0x000D0013`,
+  `0x000D0015`) or an unparsable NATS reply (`0x00FF000D`) means the command may or may not have run.
+  The integrity writes record such a call as `outcome: unknown` (VEZHA-211); service control, container
+  control and prune do not, so an operator who sees a 504 cannot find it in the audit log. Pinned by
+  `a_remote_action_that_times_out_writes_no_audit_row`. Reason for not extending VEZHA-211 here: the
+  service route would write an unknown row for every click, since its command never runs; for the docker
+  routes it is a one-wrapper change (`run_agent_json_command_audited` has the shape) if the owner wants it.
+- **The client address is the trusted one.** The `X-Forwarded-For` trust question of the VEZHA-104 scope
+  note is closed by VEZHA-209 (the rightmost entry of the trusted proxy, or the TCP peer; a forged
+  left-hand entry is never recorded, `the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one`);
+  the rows of service control use the same helper, so the same rule.
+- **Sessions are recorded on attempt.** `VncOpen` / `DockerExecOpen` are written once an agent can be reached,
+  before the agent confirms the start (a stream has no reply), so a start the agent refuses still leaves an
+  open and a close row (VEZHA-217, kept).
+- **`upgrade_agent` is unaudited** (see the allow-list above).
+- Rows per call are unbounded for an Admin (retention is VEZHA-206).
+
+**QA additions (VEZHA-142 QA).**
+- The inventory guard reads source text, so it is proven on planted source, not only on `main.rs`:
+  `the_sweep_finds_a_new_handler_however_it_reaches_the_agent` plants handlers that reach the agent
+  through `agent_hub.send_command`, `fire_command_on_tunnel`, the NATS relay sender, a `pub(crate)` /
+  `pub` signature, a name that began like a sender (`run_terminal_...`: the sender exemption is by exact name
+  now, not by prefix) and an `impl` block, and each is a finding. The first version of the guard (sender
+  markers `execute_agent_command(`, `run_agent_json_command*(`, `.fire_command(`, the three session runners; a
+  name-prefix exemption; `fn` / `async fn` at column zero only) was defeated by a planted
+  `state.agent_hub.send_command(..)` handler (green). `only_main_rs_and_the_hub_module_touch_the_agent_hub`
+  closes the other hole: a handler in a new production module is outside `main.rs`, so only `main.rs`
+  and `grpc_modes` (the hub) may name the hub. What the guard still cannot see: a handler that reaches
+  the agent only through a NEW sender function it calls (the sender itself is then flagged, and is to be
+  added to `INFRASTRUCTURE` and its call to `REACHES_AN_AGENT`, or its callers go unswept), and an audit row that is written but whose condition
+  is wrong in a way no textual check can tell (that is the database tier's job).
+- The service control row follows the agent's `success` flag only, over the local stream
+  and over the NATS relay (`service_control_over_the_nats_relay_writes_its_row_only_for_a_success`). A reply
+  of `success: true` that carries an error text, or an output of `{"ok": false}`, writes a row: the
+  integrity writes would call that a refusal (`agent_reply_accepted`), these four routes do not read the
+  text. The real agent never sends that mix (every failure is `success: false` with an error text, `agent/src/grpc/stream.rs`),
+  so nothing is lost today; if a future agent answers in the integrity style on these commands,
+  use `agent_reply_accepted` here too.
+- A container start or stop the Docker API answers with 304 (already started, already stopped) is
+  `success: true` at the agent (`docker_post` accepts 304), so it leaves a row although nothing
+  changed; the integrity writes skip an answered no-op (VEZHA-211). Kept: it is an honest record of an
+  accepted attempt.
+- The OpenAPI text of the service control route does not mention the audit row (the sibling container
+  and integrity routes do) and the route is listed there without the cluster segment. Left as it is: the
+  swagger spec is pinned (100751 bytes) and this ticket does not change a contract.
+- Name edge cases: `the_audited_service_name_is_the_validated_name_whole_and_a_refused_name_writes_nothing`
+  (256 characters recorded whole; 257 / 600 characters, non-ASCII, a right-to-left override, NUL, a line
+  feed, a space, a leading `-` and `/` are refused with 400 before anything is sent or written). The 256
+  character cap of `audit_service_name` is therefore a second line of defence that no request can reach.
+
+**TL review (VEZHA-142 TL).** Verdict of the review: the `control_service` row is right (after the agent
+answered `success: true`, behind the `?`-propagated send, once per call, the server's own cluster from
+the role gate, the caller as actor, the stamped client address, `{service_name}` only, a failing insert
+is logged and counted and never fails the call, as in the sibling routes). Decisions on the questions
+the QA left open (an owner can overrule each; nothing was changed in production beyond `control_service`):
+- **`ContainerLogsRead` stays.** The ticket text ("logs stay unaudited") predates VEZHA-217. Container
+  logs commonly carry credentials and personal data, which is why VEZHA-141 made the read Admin-only; a
+  read of that data by an Admin is exactly what an audit trail is for, the row is metadata only (id and
+  tail, never the log, canary-tested), and removing it would undo an integrated, tested behaviour of
+  another ticket. The text of VEZHA-142 should be amended to say logs ARE audited.
+- **504 / unparsable replies on the docker routes: NOT done in this ticket, and recommended as a follow-up.**
+  The ticket names service control as its only production change, and recording `outcome: unknown` for
+  `control_container` / `prune_docker_images` changes VEZHA-217 behaviour that
+  `a_remote_action_that_times_out_writes_no_audit_row` pins (so it needs its own tests, its own DB-tier
+  run and an owner decision on the metadata shape). It is a real gap, not a theoretical one: a container
+  stop or restart can outlast the 30 s wait (Docker's own stop grace plus the start), so a 504 for a
+  container that was in fact restarted leaves no row. Do it for the two writes only (control, prune), by
+  the shape of `run_agent_json_command_audited` / `unknown_outcome_reason`; not for the log read (a read)
+  and not for service control while the agent has no arm for it (`_ => {}` in `agent/src/grpc/stream.rs`:
+  every call is a 504, an `unknown` row per click would describe a command that never ran).
+- **`upgrade_agent` stays on the allow-list for this ticket, but it is a real gap and a follow-up is
+  recommended.** The route replaces the agent binary of a host (Admin-only). Reasons it was not added
+  here: it is outside the ticket's stated production change, it needs a new audit action, a changed
+  snapshot (`upgrade_agent_as_owner` and the upgrade cases of the clusters suite) and a full database
+  tier run, and what is recorded would be the dispatch, not the upgrade (the 202 does not wait). What
+  makes the gap smaller than "arbitrary code": the caller cannot choose the binary or the URL (VEZHA-225:
+  the base URL is configuration), and the agent checks the sha256 and the Ed25519 signature before it
+  swaps itself. The shape of the follow-up: one row `AgentUpgrade` with `{target_version}` after the
+  dispatch (`fire_command` or the relay publish returned `Ok`), written with `audit_server_write` under
+  `server.cluster_id`, moved from `ALLOWED_WITHOUT_ROW` to `AUDITED`. A correction to the earlier text:
+  the agent DOES answer the command (a `CommandResult` after the verification); the route just does not
+  wait for it.
+- **A container start / stop answered by Docker with 304 writes a row, and a `success: true` carrying an
+  error text writes a row: kept** (as the QA noted: the real agent never mixes them, and the row says
+  "an accepted attempt").
+- **Service control is dead code against the real agent today** (no arm for commands 1 / 10 / 11, every
+  call is a 504 and writes nothing). The row is proven against the fake agent and over the NATS relay
+  only; it will first appear in production the day the agent gets the arm. Reading the plain guard
+  `every_audited_handler_writes_its_actions_and_only_after_the_agent_accepted`: the checks are textual
+  (the guard condition, the order, the `?`, one write, no `output` / `error`); they were exercised with
+  planted mutations (a row written whatever the agent said, an action name changed, an unaudited new
+  handler: each fails the plain tier or the database tier).
+- **The fake agent connect waits are load-robust now.** `service_control_leaves_one_metadata_only_audit_row_each`
+  timed out once at 10 s waiting for the fake agent's stream inside a 358 s suite run on a loaded host.
+  The waits of `FakeAgent::connect_on` (client ready, stream open, welcome) and of
+  `connect_with_telemetry` (first telemetry in the hub) used the fixed 10 s `STEP`; they are database
+  and network work that scales with the load, so they use `LOADED_STEP` (60 s, a hang detector) as the
+  other load-sensitive waits of the harness (`fake_agent.rs`). No product code is involved.
 
 ### Server sub-resource routes and the cluster of the path (VEZHA-145)
 

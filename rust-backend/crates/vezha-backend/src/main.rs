@@ -169,6 +169,8 @@ mod raw_h2;
 #[cfg(test)]
 mod redis_stub;
 #[cfg(test)]
+mod remote_action_audit_tests;
+#[cfg(test)]
 mod role_refusal_corpus_tests;
 #[cfg(test)]
 mod role_refusal_log_tests;
@@ -18546,7 +18548,7 @@ async fn control_service(
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Starting or stopping a service changes the host: Manager or higher (VEZHA-137).
-    verify_server_manager_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
     // After the role (a caller below Manager is refused first) and before the name is used for
     // anything, even the comparison below (VEZHA-196).
     validate_service_name(&service_name)?;
@@ -18556,10 +18558,10 @@ async fn control_service(
             "Cannot control agent service",
         ));
     }
-    let cmd_type = match action.as_str() {
-        "start" => 10,
-        "stop" => 11,
-        "restart" => 1,
+    let (cmd_type, audit_action) = match action.as_str() {
+        "start" => (10, "ServiceStart"),
+        "stop" => (11, "ServiceStop"),
+        "restart" => (1, "ServiceRestart"),
         _ => {
             return Err(ApiError::bad_request(
                 0x00030020,
@@ -18567,8 +18569,36 @@ async fn control_service(
             ));
         }
     };
+    let audited_name = audit_service_name(&service_name);
     let params = HashMap::from([("service_name".to_string(), service_name)]);
-    execute_agent_command(&state, server_id, cmd_type, params).await
+    let result = execute_agent_command(&state, server_id, cmd_type, params).await?;
+    // One metadata-only row per allowed control the agent reported as done (VEZHA-142): the
+    // service name and nothing else. Never for a refused caller or an unknown server (the gate
+    // above returned), for the agent's own service (refused above), for an agent that failed
+    // (`success: false`) or did not answer (`?` above: a 502, a 504 or an unparsable reply is
+    // NOT recorded as an unknown outcome here, unlike the integrity writes: today's agent has no
+    // arm for commands 1 / 10 / 11, so every call times out and a row would claim an action that
+    // never ran; see TESTING.md, VEZHA-142).
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            audit_action,
+            serde_json::json!({ "service_name": audited_name }),
+        )
+        .await;
+    }
+    Ok(result)
+}
+
+/// The service name as written to an audit row: at most `MAX_SERVICE_NAME_LEN` (256)
+/// characters, whatever a caller sent (the name is charset-validated since VEZHA-196; the cap is
+/// the second line of defence, like `audit_container_id`).
+fn audit_service_name(name: &str) -> String {
+    name.chars().take(MAX_SERVICE_NAME_LEN).collect()
 }
 
 async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool {
