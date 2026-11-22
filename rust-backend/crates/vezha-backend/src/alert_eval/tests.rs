@@ -3695,3 +3695,7 @@ mod dev111;
 
 // VEZHA-111: the parts of it and the guards against a second copy of the rule path
 mod dev111_parts;
+
+// VEZHA-111 QA: the rules that leave the group, the group cooldown edited mid-incident, hostile
+// and unreadable metadata, flapping, hostile names
+mod qa111;
