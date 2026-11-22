@@ -1392,7 +1392,8 @@
         "summary": "Admin dashboard snapshot (SSE stream or JSON)",
         "tags": ["Platform Admin"],
         "responses": {
-          "200": {"description": "Dashboard snapshot", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AdminDashboardSnapshotResponse"}}}}
+          "200": {"description": "Dashboard snapshot", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AdminDashboardSnapshotResponse"}}}},
+          "403": {"description": "Code 0x000B0004: the WebSocket Origin header is not the application's own (refused before the credential is read; a request with no Origin header is not refused). Code 0x0008000B: platform admin role required", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1651,7 +1652,7 @@
         ],
         "responses": {
           "101": {"description": "WebSocket upgrade for bidirectional terminal data"},
-          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions. Code 0x000B0004: the Origin header is not the application's own (refused before the credential is read; a request with no Origin header is not refused)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1679,7 +1680,7 @@
         ],
         "responses": {
           "101": {"description": "WebSocket upgrade for bidirectional terminal data"},
-          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions. Code 0x000B0004: the Origin header is not the application's own (refused before the credential is read; a request with no Origin header is not refused)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1695,7 +1696,7 @@
         ],
         "responses": {
           "101": {"description": "WebSocket upgrade for bidirectional VNC data"},
-          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions. Code 0x000B0004: the Origin header is not the application's own (refused before the credential is read; a request with no Origin header is not refused)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     }

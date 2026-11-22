@@ -187,6 +187,8 @@ mod verification_mail_guard;
 #[cfg(test)]
 mod verification_mail_guard_tests;
 #[cfg(test)]
+mod ws_origin_tests;
+#[cfg(test)]
 mod ws_platform_admin_recheck_tests;
 #[cfg(test)]
 mod ws_session_recheck_tests;
@@ -850,6 +852,9 @@ struct AppState {
     /// request's `X-Forwarded-Host` / `Host` as before. Development only; never set under
     /// `PRODUCTION` (the configuration drops it there).
     dev_upgrade_url_from_headers: bool,
+    /// `INSECURE_DEV_COOKIES` (already false under `PRODUCTION`): a WebSocket handshake from the
+    /// origin of the frontend dev server ([`WS_DEV_ORIGINS`]) is accepted too (VEZHA-144).
+    ws_dev_origins: bool,
     /// Who counts as the caller of an HTTP request: the TCP peer, or an entry of
     /// `X-Forwarded-For` counted from the right (`TRUSTED_PROXY_COUNT`, VEZHA-209).
     client_ip: Arc<client_ip::ClientIpPolicy>,
@@ -4158,6 +4163,8 @@ struct AppConfig {
     public_base_url: Option<String>,
     /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`, already false under `PRODUCTION`.
     dev_upgrade_url_from_headers: bool,
+    /// `INSECURE_DEV_COOKIES`, already false under `PRODUCTION` (VEZHA-144).
+    ws_dev_origins: bool,
     /// Any spelling of `PRODUCTION` says so (see [`PRODUCTION_KEYS`]).
     production: bool,
     /// `TRUSTED_PROXY_COUNT` (VEZHA-209): the number of reverse proxies in front of the
@@ -4276,6 +4283,10 @@ impl AppConfig {
             && first_present(lookup, &["INSECURE_DEV_UPGRADE_URL_FROM_HEADERS"])
                 .as_deref()
                 .is_some_and(is_truthy_env_flag);
+        let ws_dev_origins = !production
+            && first_present(lookup, &["INSECURE_DEV_COOKIES"])
+                .as_deref()
+                .is_some_and(is_truthy_env_flag);
         let trusted_proxy_count =
             client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())
                 .map_err(|message| anyhow!(message))?;
@@ -4299,6 +4310,7 @@ impl AppConfig {
             agent_binary_dir: PathBuf::from(AGENT_BINARY_DIR),
             public_base_url,
             dev_upgrade_url_from_headers,
+            ws_dev_origins,
             production,
         })
     }
@@ -4327,6 +4339,7 @@ async fn build_app_state_from(
         agent_binary_dir,
         public_base_url,
         dev_upgrade_url_from_headers,
+        ws_dev_origins,
         production,
         trusted_proxy_count,
         session_unanswered_tick_limit,
@@ -4440,6 +4453,7 @@ async fn build_app_state_from(
         agent_binary_checksums,
         public_base_url,
         dev_upgrade_url_from_headers,
+        ws_dev_origins,
         client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
         session_unanswered_tick_limit,
         verification_mail: Arc::new(verification_mail_guard::VerificationMailGuard::new(
@@ -11276,6 +11290,8 @@ async fn stream_admin_dashboard(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
     // VEZHA-143 (and VEZHA-99): the credential is the Authorization header or the auth cookie,
     // read by the function the tunnels use (`extract_bearer_token`, via `extract_streaming_token`).
     // The `?token=` query string is not read at all: a request that carries its token only there
@@ -18944,6 +18960,8 @@ async fn ws_terminal(
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
@@ -19047,6 +19065,8 @@ async fn ws_vnc(
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0002, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
@@ -19154,6 +19174,8 @@ async fn ws_docker_exec(
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0003, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
@@ -20434,6 +20456,97 @@ fn extract_streaming_token<'a>(
     _query_token: &'a Option<String>,
 ) -> Option<&'a str> {
     extract_bearer_token(headers)
+}
+
+/// The code of the refusal of a WebSocket handshake whose `Origin` is not the application's own
+/// (VEZHA-144). One code for the four upgrade routes.
+const ERR_WS_ORIGIN_REFUSED: u64 = 0x000B0004;
+
+/// The text of that refusal: fixed, it never repeats the `Origin` it refuses.
+const WS_ORIGIN_REFUSED_TEXT: &str = "WebSocket origin is not allowed";
+
+/// With `INSECURE_DEV_COOKIES` (development only): the origins of the frontend dev server
+/// (`ng serve`, port 4200, `frontend/proxy.conf.json` forwards `/api` with `ws: true` and keeps
+/// the browser's `Origin`), in the normalised form of [`parse_public_base_url`].
+const WS_DEV_ORIGINS: &[&str] = &["http://localhost:4200", "http://127.0.0.1:4200"];
+
+/// May a WebSocket handshake with these headers go on (VEZHA-144, cross-site WebSocket
+/// hijacking)?
+///
+/// * no `Origin` header: yes, as before. Browsers always send one on a WebSocket handshake, so a
+///   request without it is not a page of another site: it is an agent, curl or a test;
+/// * more than one `Origin` header, a value that is not visible ASCII, `null`, anything that is
+///   not exactly `scheme://host[:port]` (a path, a query, user info, a trailing slash, white
+///   space): no;
+/// * otherwise the origin, normalised by [`parse_public_base_url`] (the parser of
+///   `PUBLIC_BASE_URL`: lower-case host, default port dropped), must EQUAL the origin of
+///   `public_base_url` (compared whole: `https://app.example.com.evil.test` and prefixes do not
+///   pass). Without a `PUBLIC_BASE_URL` (it is optional, the stack ships it commented out) the
+///   origin must be `http(s)` on the host of the request's own `Host` header, which a browser
+///   of another site cannot forge. With `dev_origins` (`INSECURE_DEV_COOKIES`) the dev server
+///   origins of [`WS_DEV_ORIGINS`] pass as well.
+fn ws_origin_allowed(
+    headers: &HeaderMap,
+    public_base_url: Option<&str>,
+    dev_origins: bool,
+) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    // (the URL parser is lenient about `https:/host`, `https:host` and `https:///host`, and about a
+    // trailing slash: a browser sends none of them, so none passes)
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if raw != raw.trim() || raw.ends_with('/') || rest.starts_with(['/', '\\']) {
+        return false;
+    }
+    let Ok(origin) = parse_public_base_url(raw) else {
+        return false;
+    };
+    if dev_origins && WS_DEV_ORIGINS.contains(&origin.as_str()) {
+        return true;
+    }
+    match public_base_url {
+        Some(base) => origin == base,
+        None => {
+            let mut hosts = headers.get_all(header::HOST).iter();
+            let (Some(host), None) = (hosts.next(), hosts.next()) else {
+                return false;
+            };
+            let Ok(host) = host.to_str() else {
+                return false;
+            };
+            ["https", "http"].iter().any(|scheme| {
+                parse_public_base_url(&format!("{scheme}://{host}")).is_ok_and(|own| own == origin)
+            })
+        }
+    }
+}
+
+/// The Origin check every WebSocket upgrade handler calls FIRST, before the credential is read and
+/// before anything is audited, registered or started (VEZHA-144): a handshake from a page of
+/// another site is a 403 here, nothing upgraded. The rule is [`ws_origin_allowed`].
+fn require_allowed_ws_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if ws_origin_allowed(
+        headers,
+        state.public_base_url.as_deref(),
+        state.ws_dev_origins,
+    ) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            ERR_WS_ORIGIN_REFUSED,
+            WS_ORIGIN_REFUSED_TEXT,
+        ))
+    }
 }
 
 /// TASK-039-E, VEZHA-139 — the periodic re-check of a long-lived session: a WebSocket
