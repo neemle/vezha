@@ -638,3 +638,139 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
         );
     }
 }
+
+// ---- VEZHA-82 QA ------------------------------------------------------------------------
+
+/// The premise of the audit CTEs: a server always has a cluster, so `INSERT ... SELECT
+/// upd.cluster_id` can never meet a NULL for the NOT NULL column (which would fail the write with
+/// a 500). Pinned from the live schema, with the attempt to break it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_always_has_a_cluster_so_the_audit_row_never_meets_a_null() {
+    let built = database_app().await;
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT string_agg(table_name || '.' || column_name || '=' || is_nullable, ',' \
+                    ORDER BY table_name, column_name) \
+             FROM information_schema.columns \
+             WHERE (table_name = 'servers' AND column_name = 'cluster_id') \
+                OR (table_name = 'audit_log' AND column_name IN ('cluster_id', 'actor_id'))"
+        )
+        .await,
+        "audit_log.actor_id=NO,audit_log.cluster_id=NO,servers.cluster_id=NO"
+    );
+    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha82-null-cluster")
+        .await
+        .expect("connect");
+    let server = fixture_id(&built, "other_server_id").await;
+    let refused = probe
+        .batch_execute(&format!(
+            "UPDATE servers SET cluster_id = NULL WHERE id = '{server}'"
+        ))
+        .await;
+    assert!(refused.is_err(), "a server without a cluster cannot exist");
+}
+
+/// The audit list takes no action filter: `?action=` is ignored (the query struct reads page,
+/// pageSize, from, to), so the new actions are listed with the rest, verbatim, and no row is
+/// hidden by such a parameter.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audit_list_returns_the_new_actions_and_ignores_an_action_filter() {
+    let built = database_app().await;
+    for (method, path, body) in [
+        ("PUT", BLOCK_B, None),
+        ("PUT", STICK_B, Some(r#"{"enabled":false}"#)),
+        ("POST", ISSUE_B, Some(ISSUE_BODY)),
+    ] {
+        let done = call(&built, Some(Who::Admin), method, path, body).await;
+        assert!(done.status.is_success(), "{method} {path}: {}", done.text());
+    }
+    for query in [
+        "",
+        "?action=ServerBlock",
+        "?action=LicenseIssue&pageSize=50",
+    ] {
+        let listed = call(
+            &built,
+            Some(Who::Admin),
+            "GET",
+            &format!("/api/clusters/{{other_cluster_id}}/audit{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(listed.status, StatusCode::OK, "{query}: {}", listed.text());
+        let body = listed.json();
+        let mut actions: Vec<String> = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|row| row["action"].as_str().expect("action").to_string())
+            .collect();
+        actions.sort();
+        assert_eq!(
+            actions,
+            ["LicenseIssue", "ServerBlock", "ServerIpStickModeSet"],
+            "{query}: every action listed, none filtered out"
+        );
+        for row in body["items"].as_array().unwrap() {
+            assert_eq!(row["actorType"], "User");
+            assert_eq!(row["resourceType"], "Server");
+            assert!(row["ip"].as_str().is_some_and(|ip| !ip.is_empty()), "{row}");
+        }
+    }
+}
+
+/// Criterion 2: the existing route of an owner or Admin that writes the same column
+/// (`PUT /api/clusters/{c}/servers/{id}/pause`) is not changed by the audit of `block`: it still
+/// writes no row, for the owner, the Admin and (owner note: the cluster routes are unaudited for
+/// every caller, a platform admin who passes their gate included) for a platform admin.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cluster_pause_route_writes_no_row_for_anyone() {
+    let built = database_app().await;
+    let before = total_rows(&built).await;
+    for (who, paused) in [
+        (Who::Owner, true),
+        (Who::ClusterAdmin, false),
+        (Who::Admin, true),
+    ] {
+        let done = call(
+            &built,
+            Some(who),
+            "PUT",
+            "/api/clusters/{cluster_id}/servers/{server_id}/pause",
+            Some(&format!(r#"{{"platformPaused":{paused}}}"#)),
+        )
+        .await;
+        assert_eq!(done.status, StatusCode::OK, "{who:?}: {}", done.text());
+    }
+    assert_eq!(total_rows(&built).await, before, "no audit row, as before");
+}
+
+/// Concurrent writes of one server are each a write of their own: one row per write, none lost
+/// and none doubled (the row is written by the statement, not by a second step that could be
+/// skipped or repeated).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn concurrent_writes_leave_one_row_each() {
+    let built = database_app().await;
+    let before = total_rows(&built).await;
+    let calls = (0..6).map(|i| {
+        let built = &built;
+        async move {
+            if i % 2 == 0 {
+                call(built, Some(Who::Admin), "PUT", BLOCK_B, None).await
+            } else {
+                call(built, Some(Who::Admin), "PUT", UNBLOCK_B, None).await
+            }
+        }
+    });
+    for done in futures_util::future::join_all(calls).await {
+        assert_eq!(done.status, StatusCode::NO_CONTENT, "{}", done.text());
+    }
+    assert_eq!(rows_of(&built, "ServerBlock").await, 3);
+    assert_eq!(rows_of(&built, "ServerUnblock").await, 3);
+    assert_eq!(total_rows(&built).await, before + 6);
+}

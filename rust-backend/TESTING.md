@@ -736,6 +736,26 @@ How the runner behaves (details in the `characterization.rs` header):
   list would then have to exclude those rows). Of VEZHA-194 item 2 the `LicenseAssign` row of a
   platform admin's attach is done here; the audit row for the attach of a cluster owner or Admin
   and one for a REFUSED attach (a refusal is a log line, VEZHA-226) are not.
+
+  VEZHA-82 QA notes (owner notes, no change made). (1) A platform admin also passes the gates of
+  the cluster-scoped server routes (`PUT .../servers/{id}`, `.../pause`, `DELETE .../servers/{id}`,
+  `.../upgrade`, `.../services/{name}/{action}`): those writes are unaudited for EVERY caller (owner,
+  Admin and platform admin alike; `the_cluster_pause_route_writes_no_row_for_anyone` pins the
+  pause), a general audit-coverage gap that is not specific to platform admins and was left alone
+  (the terminal, VNC, exec, container, integrity and reconnect-code writes are audited for a
+  platform admin through their existing rows, the admin as the actor). (2) The platform-level
+  licence writes by id (pause / unpause / cancel / delete) change what the servers a licence is
+  attached to may do, yet have no cluster of their own; slice B should decide whether they also
+  leave one row per affected server's cluster. (3) The audit list shows a cluster's owner and Admins
+  the platform admin's e-mail and address as the actor and `ip` of these rows (the list returns
+  them for every row); that is the point of the audit, but it is a disclosure to customers to have
+  decided. (4) A block of an already blocked server (and an unblock of one that is not) is a
+  successful write and leaves a row, the metadata does not say whether the state changed: truthful
+  about the admin's action, noisy by one row per retry; recording the previous value in the
+  metadata would settle it. (5) `servers.cluster_id` is NOT NULL (pinned by
+  `a_server_always_has_a_cluster_so_the_audit_row_never_meets_a_null`), so the audit CTEs never
+  meet a NULL; the audit list has no `action` filter (`?action=` is ignored, pinned by
+  `the_audit_list_returns_the_new_actions_and_ignores_an_action_filter`).
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give
