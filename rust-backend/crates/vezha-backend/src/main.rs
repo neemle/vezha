@@ -7641,8 +7641,11 @@ async fn update_alert_rule(
             existing_rule.crit_enabled,
         )?;
         // The references of the request, against the cluster the STORED rule belongs to
-        // (VEZHA-108); nothing is written before they pass.
+        // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
+        // already stores is not looked at: the edit form re-sends it, and a rule stored before
+        // the check (a foreign or dangling group) would otherwise never be editable again.
         let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
+        let group_id = group_id.filter(|group| existing_rule.group_id != Some(*group));
         check_alert_rule_references_db(client, existing_rule.cluster_id, group_id, target_user_id)
             .await?;
 
@@ -7749,7 +7752,9 @@ async fn update_alert_rule(
     // A group id that is no uuid is refused here too, not after the fields above it were
     // applied (the database path parses it before it writes).
     let (group_id, target_user_id) = parse_alert_rule_update_references(&payload)?;
-    check_alert_rule_references_in_memory(store, rule.cluster_id, group_id, target_user_id)?;
+    // An unchanged groupId is not looked at (as on the database path).
+    let group_to_check = group_id.filter(|group| rule.group_id != Some(*group));
+    check_alert_rule_references_in_memory(store, rule.cluster_id, group_to_check, target_user_id)?;
     let rule = store
         .alert_rules
         .get_mut(&rule_id)

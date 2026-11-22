@@ -1190,7 +1190,15 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
      AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = r.target_user_id AND u.is_admin)
      AND NOT EXISTS (SELECT 1 FROM cluster_access_grants a WHERE a.cluster_id = r.cluster_id AND a.user_id = r.target_user_id);
   ```
-  Repair is the owner's: edit the rule (a PUT that names a good group), or delete it.
+  Repair is the owner's: edit the rule (a PUT that names a good group), or delete it. A PUT
+  whose `groupId` EQUALS the one the rule already stores is not checked (decided at TL review of
+  VEZHA-108: the edit form re-sends the stored group on every save and VEZHA-119 stops it from
+  clearing one, so a rule stored with a foreign or dangling group would otherwise never be
+  editable from the UI); any other group is checked as on create, and an unchanged group does
+  not excuse a bad `targetUserId`. Test:
+  `database_an_unchanged_stored_group_is_not_checked_again_on_update`. Frontend, not changed
+  here: the group dropdown lists the groups of all the user's clusters, not of the chosen one, so
+  picking another cluster's group now answers 400 `0x00050023`.
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they

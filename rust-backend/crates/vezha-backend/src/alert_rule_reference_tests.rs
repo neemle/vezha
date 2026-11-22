@@ -503,6 +503,72 @@ async fn database_a_stored_dangling_rule_is_untouched_by_an_update_that_leaves_i
     assert_eq!(w.stored(&rule).await.0, Some(w.group_a.to_string()));
 }
 
+/// A rule stored with a foreign or a dangling group stays editable: the edit form re-sends the
+/// stored `groupId`, and a groupId that equals the stored one is not checked (VEZHA-108). Any
+/// OTHER foreign or unknown group is still refused, and the target is still checked.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_an_unchanged_stored_group_is_not_checked_again_on_update() {
+    let w = DbWorld::new().await;
+    let rule = w.created(&[]).await;
+    let dangling = Uuid::new_v4();
+
+    for (stored, other_bad) in [(w.group_b, dangling), (dangling, w.group_b)] {
+        w.client
+            .execute(
+                "UPDATE alert_rules SET group_id = $1 WHERE id::text = $2",
+                &[&stored, &rule],
+            )
+            .await
+            .unwrap();
+        // The form re-sends the stored group (upper-case spelling too) with an edit.
+        for spelling in [stored.to_string(), stored.to_string().to_uppercase()] {
+            let edited = w
+                .put(
+                    &rule,
+                    &json!({"groupId": spelling, "metricKey": "mem.used"}),
+                )
+                .await;
+            assert_eq!(edited.status, StatusCode::OK, "{}", edited.text());
+            assert_eq!(w.stored(&rule).await.0, Some(stored.to_string()));
+        }
+        // Changing to another foreign or unknown group is refused and nothing is applied.
+        let refused = w
+            .put(
+                &rule,
+                &json!({"groupId": other_bad.to_string(), "metricKey": "disk.used"}),
+            )
+            .await;
+        assert_refused(&refused, GROUP_REFUSAL, "a changed bad group");
+        assert_eq!(w.stored(&rule).await.0, Some(stored.to_string()));
+        // The unchanged group does not excuse a target who is not a member.
+        let target = w
+            .put(
+                &rule,
+                &json!({
+                    "groupId": stored.to_string(),
+                    "targetUserId": w.fx.outsider.id.to_string(),
+                    "metricKey": "disk.used",
+                }),
+            )
+            .await;
+        assert_refused(&target, TARGET_REFUSAL, "an unchanged group, a bad target");
+        assert_eq!(
+            w.count(&format!(
+                "SELECT count(*) FROM alert_rules WHERE id::text = '{rule}' AND metric_key = 'mem.used'"
+            ))
+            .await,
+            1
+        );
+    }
+    // Moving to a good group of the rule's cluster works from a foreign one.
+    let moved = w
+        .put(&rule, &json!({"groupId": w.group_a.to_string()}))
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.text());
+    assert_eq!(w.stored(&rule).await.0, Some(w.group_a.to_string()));
+}
+
 /// The 401, 404 and 403 gates and the older body checks come first: a caller who may not touch
 /// the cluster or the rule never learns anything about a group or a target.
 #[tokio::test]
