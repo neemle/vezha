@@ -202,3 +202,41 @@ async fn a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing() {
         "the refused frames left the agent registered"
     );
 }
+
+/// Frames over the cap can arrive without end on paths that ignore the error (NATS frames,
+/// resize-shaped WebSocket frames): the one `warn!` of the check sits behind the process-wide
+/// `WarnThrottle` (VEZHA-213), so the log gets one line per window with the count it held back,
+/// not one line per frame (TL of VEZHA-148; the throttle itself is tested with the JWKS warning).
+/// The refusal is not throttled: every frame over the cap is still refused.
+#[test]
+fn the_refusal_warning_of_the_frame_check_is_rate_limited() {
+    let start = GRPC_MODES_SOURCE
+        .find("fn check_tunnel_frame_size(")
+        .expect("the frame check");
+    let end = GRPC_MODES_SOURCE[start..]
+        .find("fn extract_hello(")
+        .expect("the next function after the check")
+        + start;
+    let check = &GRPC_MODES_SOURCE[start..end];
+    assert_eq!(
+        check.matches("warn!(").count(),
+        1,
+        "one warning in the check"
+    );
+    let admit = check.find("TUNNEL_FRAME_REFUSED_WARN").expect("throttled");
+    assert!(
+        admit < check.find("warn!(").unwrap(),
+        "the warning is inside the throttle's admission"
+    );
+    assert!(check.contains("similar_refusals_held_back = held_back"));
+    // the refusal comes after the throttled block, whatever the throttle said
+    assert!(check.find("return Err(").unwrap() > check.find("warn!(").unwrap());
+}
+
+#[test]
+fn every_frame_over_the_cap_is_refused_whatever_the_warning_throttle_said() {
+    for _ in 0..5 {
+        assert!(check_tunnel_frame_size(TUNNEL_FRAME_MAX_BYTES + 1).is_err());
+    }
+    assert!(check_tunnel_frame_size(TUNNEL_FRAME_MAX_BYTES).is_ok());
+}

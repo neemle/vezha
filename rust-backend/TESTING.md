@@ -2465,12 +2465,15 @@ contains a certificate, a key, the test identity secret or a port.
   holds the agent's stream, so a browser on another node cannot get a frame past it; pinned by
   `a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing`). The envelope allowance
   (4 KiB) is about 80 times the real envelope (a UUID session id, three tags and lengths: under 60 bytes), and a
-  test measures it with `encoded_len`. OWNER NOTES (none changed here): (a) a frame refused on the NATS path, or a
-  resize frame refused on the WebSocket path, is dropped with one `warn!` per frame (`check_tunnel_frame_size` has
-  no throttle, unlike the tunnel-start refusals) and the session stays open (those two callers ignore the error; only
-  a data frame ends the session); with the stack's NATS (`max_payload` 1 MiB, not set by `stack.yml`) a NATS frame
-  cannot reach the cap at all, and on the WebSocket path a 4 MiB+ text frame that parses as a resize command would
-  log one line per frame for an Admin/Owner session; (b) the check counts the frame bytes only, not the session id:
+  test measures it with `encoded_len`. TL DECISION (a): a frame refused on the NATS path, or a
+  resize frame refused on the WebSocket path, is dropped and the session stays open (those two callers ignore the
+  error; only a data frame ends the session); QA found that the `warn!` of `check_tunnel_frame_size` was one line per
+  frame there (with the stack's NATS, `max_payload` 1 MiB, not set by `stack.yml`, a NATS frame cannot reach the cap
+  at all, but on the WebSocket path a 4 MiB+ text frame that parses as a resize command qualified for an Admin/Owner
+  session); the TL put it behind the process-wide `WarnThrottle` of VEZHA-213 (`TUNNEL_FRAME_REFUSED_WARN`, one line
+  per 60 s window with `similar_refusals_held_back`, as `owner_gate` does), the refusal itself is never throttled;
+  pinned by `the_refusal_warning_of_the_frame_check_is_rate_limited` and
+  `every_frame_over_the_cap_is_refused_whatever_the_warning_throttle_said`. OWNER NOTES (none changed here): (b) the check counts the frame bytes only, not the session id:
   on the NATS path the id is a subject token the browser node chose (up to about 4 000 bytes within NATS's default
   control line), which stays inside the 4 KiB allowance, but a deployment that raised both `max_payload` and
   `max_control_line` could build a message over 4 MiB and end the agent's stream (the encode limit is the backstop);

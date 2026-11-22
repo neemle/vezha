@@ -3794,15 +3794,29 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
     }
 }
 
+/// Bounds the refusal warning of [`check_tunnel_frame_size`]: one line per window for the whole
+/// process (VEZHA-148 TL).
+static TUNNEL_FRAME_REFUSED_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+const TUNNEL_FRAME_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+
 /// Refuses a tunnel frame the agent could not read ([`TUNNEL_FRAME_MAX_BYTES`]). Nothing is
 /// queued and the content is never logged (it is the user's keystrokes or input), only its size.
 fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
     if len > TUNNEL_FRAME_MAX_BYTES {
-        warn!(
-            bytes = len,
-            limit = TUNNEL_FRAME_MAX_BYTES,
-            "tunnel frame for an agent refused: it is larger than one agent message may be"
-        );
+        // The NATS path and the resize-shaped frames of the WebSocket path ignore the error and
+        // keep the session open, so a sender could make this one line per frame: one line per
+        // window for the whole process, counting what it held back (the `WarnThrottle` of
+        // VEZHA-213, as in `owner_gate`).
+        if let Some(held_back) = TUNNEL_FRAME_REFUSED_WARN
+            .admit(std::time::Instant::now(), TUNNEL_FRAME_REFUSED_WARN_WINDOW)
+        {
+            warn!(
+                bytes = len,
+                limit = TUNNEL_FRAME_MAX_BYTES,
+                similar_refusals_held_back = held_back,
+                "tunnel frame for an agent refused: it is larger than one agent message may be"
+            );
+        }
         return Err(format!(
             "Tunnel frame too large: {len} bytes, at most {TUNNEL_FRAME_MAX_BYTES}"
         ));
