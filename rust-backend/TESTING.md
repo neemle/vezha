@@ -1057,9 +1057,9 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   is cast, so one malformed row hides itself and cannot fail the list (PostgreSQL 16 or later;
   the pinned image is 18). The predicate is `IncidentVisibility::ManagerScope` in
   `src/incident_visibility.rs`, the only place; Viewer, Admin, Owner and platform admin are
-  unchanged. Owner notes, not changed here: a Manager can still acknowledge any non-global
-  incident of the cluster by id (VEZHA-124); a Manager targeted by one rule sees that rule's
-  incidents on every server of the cluster, which is the rule's own reach.
+  unchanged. Owner note, not changed here: a Manager targeted by one rule sees that rule's
+  incidents on every server of the cluster, which is the rule's own reach. (A Manager could
+  still acknowledge any non-global incident of the cluster by id; fixed by VEZHA-124, below.)
 
   QA of VEZHA-122 (text only; the first two are owner notes, not changed here):
   - *Group incidents, the alternative.* A group (`alert_rule_groups`) has no target column, the
@@ -1106,6 +1106,49 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
     evaluator itself writes none; `unwrap_or_default` of its own serialisation would write an empty
     text) fails that query for the whole server on every telemetry batch; left alone as outside this
     ticket (`alert_eval.rs` is out of its scope).
+- **Acknowledging an incident (VEZHA-124).** `POST .../incidents/{id}/acknowledge` (database
+  only) answers, in this order: 404 `0x00040016` unknown cluster, 403 `0x00040017` no access,
+  404 `0x00040018` unknown incident (or one of another cluster), 403 `0x00040019` a Viewer,
+  403 `0x0004001A` a Manager of a global incident (the role gates), then the visibility of the
+  list: an incident the list hides from the caller (a non-global incident that no rule of the
+  cluster targeting the Manager opened, VEZHA-122; Admin, Owner and platform admin see all)
+  answers as an unknown id, 404 `0x00040018`, the same bytes (`ensure_incident_visible`, the
+  predicate of the list and the by-id reads). The write is ONE statement, `ACKNOWLEDGE_INCIDENT_SQL`
+  (a `WITH` of the guarded `UPDATE ... WHERE acknowledged_at IS NULL` and the event and audit
+  inserts that read from it; no transaction, the precedent is `ISSUE_LICENSE_SQL`), so the first
+  acknowledge sets the acknowledger and time and writes exactly one incident event (kind
+  `Acknowledged`, the evaluator's PascalCase naming next to `AlertTriggered`,
+  `GroupAlertTriggered` and `AutoResolved`; the message is `Acknowledged by <user id>`) and one
+  `AcknowledgeIncident` audit row; every later call (the same or another user, sequential or
+  parallel, from one backend or several) answers the same 200 body (the first acknowledger and
+  time) and writes nothing. The events route lists the new event after the evaluator's, with the
+  existing four fields; an incident acknowledged before this change has no event and gets none.
+  No NATS message is published: no event kind of the evaluator is published by the event (the
+  evaluator publishes `vezha.incident.started` / `resolved` itself). Notes, not changed here:
+  - *Owner decision: an ENDED incident is still acknowledged.* An incident is ended when
+    `ended_at` is set (the evaluator's `AutoResolved` sets it and `resolve_stale_incidents` marks
+    nothing else; there is no status column), whichever user or evaluator ended it. The web UI's
+    incident list shows the Acknowledge button on every unacknowledged incident, ended ones
+    included (`isNew`), and its click handler has no error branch, so a refusal (a new 409) would
+    be a button that does nothing on every click. The answer is kept as it was (200, the end
+    untouched); refusing it needs the button hidden for an ended incident first (frontend) and
+    then one guard `AND ended_at IS NULL` plus a code in the statement.
+  - *The audit row is now part of the statement.* It used to be written by a second statement
+    whose failure was only counted (`audit_write_failures`); now a failing audit insert fails the
+    acknowledge with the 500 of a database error and acknowledges nothing (nothing writes to
+    `audit_log` that can fail here: no foreign key but the cluster the handler just read).
+  - *Role gates before the incident's existence for a Viewer.* The incident is loaded before the
+    Viewer gate, so a Viewer gets 403 for an incident id that exists (hidden or not) and 404 for
+    one that does not: an id probe, as before (ids are random UUIDs). Closing it means moving the
+    Viewer gate before the load, which changes the unknown-id answer of a Viewer.
+  - *The visibility check and the write are two statements*, as the by-id reads and their
+    answer are: a Manager de-targeted between them still acknowledges that one incident.
+  Planted failures (run once, not kept): the visibility call removed fails the three
+  Manager tests (`a_manager_acknowledges_what_a_rule_of_theirs_opened...`,
+  `the_manager_acknowledges_exactly_the_incidents_the_list_shows_them` and the plain
+  `the_acknowledge_is_one_statement...`); the audit insert reading from the incident instead of
+  from `acked` (an unconditional row) fails the second-acknowledge, both parallel tests and the
+  plain test.
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
