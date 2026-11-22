@@ -3002,6 +3002,63 @@ true fails 6 of the 8 tests that name this ticket or were edited for it (the mat
 matrix, the in-memory test, the unit test and the two edited reference tests); the five access checks
 removed fail the creator test and the VEZHA-118 follow-up.
 
+### Cross-cluster matrix: what is covered where, and the stale acceptance text (VEZHA-77)
+
+VEZHA-77 was opened from the VEZHA-45 review as a cross-cluster matrix (cluster A's owner, Admin, Viewer and
+the platform admin against a server of cluster B through A's path and the reverse, with the expectation
+"403 for the cluster actors, 2xx for the platform admin") plus a `path_variants` option of the runner. That
+acceptance text is STALE and was not implemented: VEZHA-145 and VEZHA-121 made every route that names an
+object of another cluster through the path of the wrong cluster answer exactly like an unknown object of
+that route (404, the route's own unknown-object code and text), before membership and role, for EVERY caller
+including the platform admin (the 403 of the old text now exists only on the object's OWN path for a caller
+who is no member: `0x00030007 server access denied`). A cluster actor is therefore not met with 403, and the
+platform admin does not get a 2xx, through a foreign path. `path_variants` is not needed (each family has its
+own helper tests). VEZHA-77 delivered the test-only remainder in
+`src/http_characterization_clusters_tests/vezha77.rs` (6 database tests, 0 snapshots, no production, snapshot
+or swagger change):
+
+| Part of the original matrix | Covered by |
+| --- | --- |
+| the eight server routes of the text (GET / PUT / DELETE server, pause, reconnect-otp, license-assignments GET and POST, license-log, metrics-range, historical-metrics), owner / Admin / Viewer / platform admin, B's path with A's server AND A's path with B's server | `the_ticket_text_is_stale_every_server_route_through_the_wrong_path_is_an_unknown_server_for_everyone` (answer equal to the unknown server's, nothing written, minted or audited; the owner of B through his own path with A's server; the same caller on A's own path is 403 `0x00030007`), and VEZHA-145's `every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server` (streaming suite, also terminal / VNC / exec / live and historical streams / services / docker) |
+| alert rules, rule groups, incidents, favourites | VEZHA-121 (`http_characterization_alerts_tests/vezha121.rs`, `*_through_another_clusters_path_is_refused_like_an_unknown_*`) |
+| invitation routes with another cluster's id (list, role change, cancel) | `an_invitation_of_one_cluster_is_not_reachable_through_the_path_of_another` (owner, Admin, Manager, Viewer, outsider and platform admin, through B and through C whose members mirror A's; the single case `update_invitation_of_another_cluster_is_not_found` of suite 2 is extended, not duplicated) |
+| member routes with another cluster's id (list, add, role change, remove) | `a_member_of_one_cluster_is_not_reachable_through_the_path_of_another` (the target is a member of A ALONE) |
+| effective level for an expired licence, a licence on servers of two clusters, a licence of another customer | `an_expired_licence_gives_no_level_to_any_viewer_and_the_other_licence_of_the_server_counts`, `one_licence_on_servers_of_two_clusters_is_the_level_of_both_and_each_assignment_stands_alone`, `a_licence_of_another_customer_attached_by_sql_is_honoured_by_every_reader_today` (the VEZHA-71 tests pin the write answers for one licence state at a time; `admin_server_licence_tests.rs` the platform-admin list; the resolver itself `licence_resolver_tests.rs`) |
+
+What the member and invitation tests pin. These routes take the cluster from the PATH only (there is no second
+object that could name another cluster), so "another cluster's id in the path" means the cluster that is acted
+on; the answer depends on the caller's standing in THAT cluster, never in the cluster the object belongs to.
+For an object of cluster A (a member of A alone, A's invitation) reached through the path of B or C: a caller
+with no standing there gets `404 cluster not found` (`0x00020028` / `0x0002001C` / `0x00020041` / `0x00020046`
+for the PUT and DELETE of members and invitations, `0x0002003D` the invitation list, `0x00020012` the add) and
+`403 cluster access denied` `0x0002003A` for the member LIST (the one route that answers 403, not 404, to a
+non-member); a Manager or Viewer of C gets the role refusal (`0x00020029` / `0x0002001D` / `0x00020042` /
+`0x00020047` / `0x0002003E` / `0x00020013`); the owner and the Admin of C and the platform admin (through B
+too, as an Owner-equivalent) get `404 member not found` / `invitation not found` (`0x0002002C`, `0x0002001F`,
+`0x00020044`, `0x00020048`) or, for the two lists, the PATH cluster's own rows only, and for the add an
+invitation row that belongs to the path's cluster alone. Every cell proves that no member or invitation row of
+A moved, that a refusal wrote nothing anywhere, and the same calls through A's own path work (positive
+controls). The platform admin is NOT answered like an unknown object here: the member and invitation routes
+are not an "object of another cluster" family, the platform admin is an Owner-equivalent of every cluster and
+sees the cluster-level 404 of "no such member / invitation in this cluster".
+
+Owner notes (pinned, NOT changed; VEZHA-195 owns the production-data question): (1) a licence of ANOTHER
+customer attached by direct SQL (`license-foreign`, Level720 of `other-owner`, on a server of the owner of A) is
+honoured by every reader: GET server and the server list tell `720`, the platform-admin server list tells it
+as the active licence, and the agent handshake judges the same rows (one loader, `load_licence_of_server`).
+The ownership rule of VEZHA-73 lives in the assign ROUTE only (the owner is refused with `0x00080039`); no
+reader compares `licenses.customer_id` with the cluster's owner, so a row written around the route (a
+migration, a script, SQL) licenses the server at that level. A licence of the owner of A assigned to a server
+of cluster B (another customer's cluster) is honoured the same way. (2) the platform-admin server list tells
+the level as the row stores it (`Level720`), while GET server and the list of a cluster tell the bare form
+(`720`, BUG-002): the same server, two spellings. The tests pin both; a product decision on (1) or (2) flips
+them on purpose.
+
+Planted failures (copy of the tree, separate target directory): see the VEZHA-77 hand-off; each of the six tests
+fails under a mutation of the route or the resolver it guards (the invitation update, the target lookup of the
+member removal, the expiry date of the resolver, the path-cluster comparison, a customer check added to the
+resolver).
+
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
 `src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160
