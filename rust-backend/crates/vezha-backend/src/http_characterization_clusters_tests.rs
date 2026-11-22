@@ -2323,6 +2323,96 @@ async fn the_alias_of_a_server_put_follows_one_rule_for_every_value_and_every_ro
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_multibyte_or_dirty_alias_is_cut_on_a_character_boundary_and_cleaned_never_refused() {
+    // VEZHA-66 QA: the matrix above cuts 300 ASCII characters. A 253-byte cut inside a UTF-8
+    // character would panic or store invalid text (a 500), a NUL byte reaching Postgres would be
+    // refused (a 500), and a name made only of invisible characters must clear like "".
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    const ALIAS: &str = "SELECT COALESCE(alias, '<null>') FROM servers WHERE id = '{server_id}'";
+    const BYTES: &str =
+        "SELECT COALESCE(octet_length(alias), -1)::text FROM servers WHERE id = '{server_id}'";
+    const SEED: &str = r#"{"alias":"seeded"}"#;
+    let body = |alias: &str| format!(r#"{{"alias":{}}}"#, serde_json::json!(alias));
+    // 253 is odd: 2-byte and 4-byte characters stop at 252, a 3-byte one at 252 or 253
+    let cases: Vec<(&str, String, String)> = vec![
+        ("2-byte x 300", "\u{e9}".repeat(300), "\u{e9}".repeat(126)),
+        (
+            "3-byte x 300",
+            "\u{65e5}".repeat(300),
+            "\u{65e5}".repeat(84),
+        ),
+        (
+            "4-byte x 300",
+            "\u{1F600}".repeat(300),
+            "\u{1F600}".repeat(63),
+        ),
+        (
+            "1 + 3-byte x 300 (exactly 253)",
+            format!("a{}", "\u{65e5}".repeat(300)),
+            format!("a{}", "\u{65e5}".repeat(84)),
+        ),
+        (
+            "2 + 3-byte x 300 (the 253rd byte is inside a character)",
+            format!("ab{}", "\u{65e5}".repeat(300)),
+            format!("ab{}", "\u{65e5}".repeat(83)),
+        ),
+        ("NUL inside", "ab\u{0}cd".to_string(), "abcd".to_string()),
+        (
+            "bidi override inside",
+            "a\u{202e}b".to_string(),
+            "ab".to_string(),
+        ),
+        (
+            "invisible characters around",
+            "\u{200b}x\u{2060}y\u{feff}".to_string(),
+            "xy".to_string(),
+        ),
+    ];
+    for (label, alias, expected) in &cases {
+        let seeded = call(&built, Some(Who::Owner), "PUT", SERVER, Some(SEED)).await;
+        assert_eq!(seeded.status, StatusCode::OK, "{label}: {}", seeded.text());
+        let response = call(&built, Some(Who::Owner), "PUT", SERVER, Some(&body(alias))).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{label}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["alias"], expected.as_str(), "{label}");
+        assert_eq!(scalar(&built, ALIAS).await, *expected, "{label}");
+        assert_eq!(
+            scalar(&built, BYTES).await,
+            expected.len().to_string(),
+            "{label}"
+        );
+        assert!(expected.len() <= 253, "{label}");
+    }
+    // nothing but characters that are dropped clears the alias, like an empty string
+    for (label, alias) in [
+        ("only NUL", "\u{0}"),
+        (
+            "only invisible and bidi",
+            "\u{200b}\u{2060}\u{202e}\u{3164}",
+        ),
+        ("only a joiner", "\u{200d}"),
+    ] {
+        let seeded = call(&built, Some(Who::Owner), "PUT", SERVER, Some(SEED)).await;
+        assert_eq!(seeded.status, StatusCode::OK, "{label}: {}", seeded.text());
+        let response = call(&built, Some(Who::Owner), "PUT", SERVER, Some(&body(alias))).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{label}: {}",
+            response.text()
+        );
+        assert!(response.json()["alias"].is_null(), "{label}");
+        assert_eq!(scalar(&built, ALIAS).await, "<null>", "{label}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_creator_of_a_cluster_is_its_owner_without_a_member_row() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
@@ -3580,6 +3670,123 @@ impl MemoryOtpWorld {
             request = request.bearer(token);
         }
         self.app.fetch(request).await
+    }
+}
+
+#[tokio::test]
+async fn the_alias_of_a_server_put_follows_the_same_rule_in_the_in_memory_twin() {
+    // VEZHA-66 QA: the in-memory branch of `update_server` (no business database, a dev fallback)
+    // is not reached by the database matrix; it must apply the same rule per value.
+    let world = memory_otp_world().await;
+    let path = format!("/api/clusters/{}/servers/{}", world.cluster, world.server);
+    async fn alias_of(world: &MemoryOtpWorld) -> Option<String> {
+        world.app.state.store.read().await.servers[&world.server]
+            .alias
+            .clone()
+    }
+    let cases: Vec<(&str, String, Option<&str>)> = vec![
+        ("empty", r#"{"alias":""}"#.into(), None),
+        ("whitespace only", r#"{"alias":"  \t "}"#.into(), None),
+        (
+            "only invisible",
+            "{\"alias\":\"\u{200b}\u{202e}\"}".into(),
+            None,
+        ),
+        ("null", r#"{"alias":null}"#.into(), Some("seeded")),
+        ("absent", "{}".into(), Some("seeded")),
+        ("normal", r#"{"alias":"frontend"}"#.into(), Some("frontend")),
+        (
+            "padded",
+            r#"{"alias":"  Front End  "}"#.into(),
+            Some("Front End"),
+        ),
+    ];
+    for who in ["cluster owner", "member Admin", "platform admin"] {
+        let token = &world
+            .tokens
+            .iter()
+            .find(|(label, _)| *label == who)
+            .expect("a token of this caller")
+            .1;
+        for (label, body, expected) in &cases {
+            world
+                .app
+                .state
+                .store
+                .write()
+                .await
+                .servers
+                .get_mut(&world.server)
+                .unwrap()
+                .alias = Some("seeded".to_string());
+            let response = world
+                .app
+                .fetch(
+                    TestRequest::new("PUT", &path)
+                        .client_ip(&next_client_ip())
+                        .bearer(token)
+                        .json_body(body),
+                )
+                .await;
+            let cell = format!("{who} / {label}");
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{cell}: {}",
+                response.text()
+            );
+            assert_eq!(
+                response.json()["alias"],
+                serde_json::json!(*expected),
+                "{cell}"
+            );
+            assert_eq!(
+                alias_of(&world).await.as_deref(),
+                *expected,
+                "{cell}: the store"
+            );
+        }
+    }
+    // a multibyte alias is cut on a character boundary, never refused
+    let long = format!(r#"{{"alias":"{}"}}"#, "\u{65e5}".repeat(300));
+    let token = &world.tokens[0].1;
+    let response = world
+        .app
+        .fetch(
+            TestRequest::new("PUT", &path)
+                .client_ip(&next_client_ip())
+                .bearer(token)
+                .json_body(&long),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        alias_of(&world).await.as_deref(),
+        Some("\u{65e5}".repeat(84).as_str())
+    );
+    // a Manager and an outsider are refused and clear nothing
+    for who in ["member Manager", "outsider"] {
+        let token = &world
+            .tokens
+            .iter()
+            .find(|(label, _)| *label == who)
+            .expect("a token of this caller")
+            .1;
+        let refused = world
+            .app
+            .fetch(
+                TestRequest::new("PUT", &path)
+                    .client_ip(&next_client_ip())
+                    .bearer(token)
+                    .json_body(r#"{"alias":""}"#),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{who}");
+        assert_eq!(
+            alias_of(&world).await.as_deref(),
+            Some("\u{65e5}".repeat(84).as_str()),
+            "{who}: the alias is untouched"
+        );
     }
 }
 
