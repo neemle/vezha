@@ -3969,8 +3969,35 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             self.state
                 .within_db_bound(async {
                     let db = self.state.db().await?;
-                    db.execute(
-                        "UPDATE servers SET identity_secret = $2 WHERE id = $1",
+                    // ONE statement: the secret is stored and the `AgentCertMint` row is
+                    // written from the updated row (VEZHA-167), so the row exists if and only
+                    // if the secret was stored; the actor is the server (`actor_type`
+                    // 'Agent', `actor_id` is NOT NULL), the metadata its two ids and never
+                    // the secret. A failing audit insert fails the statement: the secret is
+                    // not stored and the token comes back (the same `[0x000C0012]` as a
+                    // failing update). `$1` the server, `$2` the secret. The update locks the
+                    // server's cluster FIRST (an uncorrelated InitPlan, `FOR KEY SHARE`): the
+                    // audit row's foreign key needs that row and a cluster deletion holds it
+                    // while its cascade waits for the server's row (VEZHA-167 QA).
+                    db.query_one(
+                        "WITH upd AS ( \
+                           UPDATE servers SET identity_secret = $2 WHERE id = $1 \
+                             AND (SELECT id FROM clusters \
+                                  WHERE id = (SELECT cluster_id FROM servers WHERE id = $1) \
+                                  FOR KEY SHARE) IS NOT NULL \
+                           RETURNING id, cluster_id \
+                         ), audit AS ( \
+                           INSERT INTO audit_log \
+                             (id, cluster_id, actor_type, actor_id, action, resource_type, \
+                              resource_id, metadata) \
+                           SELECT gen_random_uuid(), upd.cluster_id, 'Agent', upd.id, \
+                                  'AgentCertMint', 'Server', upd.id, \
+                                  jsonb_build_object('serverId', upd.id::text, \
+                                                     'clusterId', upd.cluster_id::text) \
+                           FROM upd \
+                           RETURNING id \
+                         ) \
+                         SELECT count(*)::bigint AS written FROM audit",
                         &[&server_id, &(&identity_secret[..])],
                     )
                     .await
@@ -5910,6 +5937,15 @@ struct JoinRedeem<'a> {
 /// * every later step reads FROM the one before it, so with nothing claimed nothing is inserted,
 ///   and an error in any step (the server row, the licence, its assignment) undoes the claim
 ///   with it: the code stays usable and no half-created server is left.
+/// * `spent_unified` deletes the unified `otps` row of the cluster (`cluster_join`, the one the
+///   web route writes next to the legacy row) in the same statement, and only for a claimed code
+///   (VEZHA-167): a spent code is gone from both tables, and a refused attempt touches neither.
+///   Other `otps` rows (another type, another subject) are not matched.
+/// * `audit` writes the ONE `AgentEnroll` row of the join (VEZHA-167), read FROM the claim and
+///   the assignment: it exists if and only if the join happened, with the server as the actor
+///   (`actor_type = 'Agent'`, `actor_id` is NOT NULL) and the cluster; the metadata is the two
+///   ids, never the code. A failing audit insert fails the statement (nothing is written, the
+///   code stays usable), the policy of the audit CTEs of the web writes (VEZHA-106).
 ///
 /// The one row returned (the assignment's id) exists if and only if the code was claimed.
 fn redeem_join_otp_sql(full_columns: bool) -> String {
@@ -5947,6 +5983,20 @@ fn redeem_join_otp_sql(full_columns: bool) -> String {
              (id, server_id, license_id, activates_at) \
            SELECT $8::uuid, new_server.id, new_license.id, CURRENT_DATE \
            FROM new_server, new_license \
+           RETURNING id \
+         ), spent_unified AS ( \
+           DELETE FROM otps \
+           WHERE otp_type = 'cluster_join' \
+             AND subject_id IN (SELECT cluster_id FROM claimed) \
+           RETURNING subject_id \
+         ), audit AS ( \
+           INSERT INTO audit_log \
+             (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata) \
+           SELECT gen_random_uuid(), claimed.cluster_id, 'Agent', new_server.id, 'AgentEnroll', \
+                  'Server', new_server.id, \
+                  jsonb_build_object('serverId', new_server.id::text, \
+                                     'clusterId', claimed.cluster_id::text) \
+           FROM claimed, new_server, new_assignment \
            RETURNING id \
          ) \
          SELECT id FROM new_assignment"
@@ -6008,12 +6058,51 @@ async fn redeem_join_otp(client: &Client, join: JoinRedeem<'_>) -> Result<bool, 
     Ok(row.is_some())
 }
 
+/// The reconnect redemption (VEZHA-167): ONE statement that spends the stored code of the
+/// server (the legacy row), deletes the unified `otps` row of the same code (`server_reconnect`
+/// for this server; no other row is matched) and writes the one `AgentReconnect` row, read
+/// FROM the server's own row (so none is written for a server that is gone). The actor is the
+/// server (`actor_type = 'Agent'`, `actor_id` is NOT NULL); the metadata is the two ids and
+/// never the code. No transaction: the pool's single connection is shared (VEZHA-166). A failing
+/// statement leaves the codes as they were and the caller fails. `$1` the server.
+///
+/// The audit row has a foreign key to the cluster, so the statement needs the cluster's row; a
+/// deletion of the cluster locks it first and cascades to the server and its codes. Both deletes
+/// therefore lock the cluster's row (`FOR KEY SHARE`, an uncorrelated InitPlan evaluated before
+/// the first row is touched) BEFORE the code's row, the order of the deletion, as the join's
+/// claim does: with the opposite order the two waited for each other and Postgres ended the
+/// cycle after 1 s by aborting one side (VEZHA-167 QA, `a_reconnect_that_meets_a_cluster_deletion...`).
+///
+/// The order of the two deletes among themselves matters too, and it is the REVERSE of the text:
+/// the executor runs data-modifying steps that nothing reads in the opposite order of their
+/// definition, so `spent_unified` takes the unified row before `consumed` takes the per-table
+/// row, the order of `DELETE_SERVER_SQL` (the unified row first, the per-table row by cascade at
+/// the end); a swap of the two would form a lock cycle with a server deletion (VEZHA-167 TL,
+/// `a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle`).
+const CONSUME_RECONNECT_OTP_SQL: &str = "\
+WITH consumed AS ( \
+  DELETE FROM server_reconnect_otps WHERE server_id = $1 \
+    AND (SELECT id FROM clusters \
+         WHERE id = (SELECT cluster_id FROM servers WHERE id = $1) FOR KEY SHARE) IS NOT NULL \
+  RETURNING server_id \
+), spent_unified AS ( \
+  DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1 \
+    AND (SELECT id FROM clusters \
+         WHERE id = (SELECT cluster_id FROM servers WHERE id = $1) FOR KEY SHARE) IS NOT NULL \
+  RETURNING subject_id \
+), audit AS ( \
+  INSERT INTO audit_log \
+    (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata) \
+  SELECT gen_random_uuid(), s.cluster_id, 'Agent', s.id, 'AgentReconnect', 'Server', s.id, \
+         jsonb_build_object('serverId', s.id::text, 'clusterId', s.cluster_id::text) \
+  FROM servers s WHERE s.id = $1 \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
 async fn consume_reconnect_otp(client: &Client, server_id: Uuid) -> Result<(), Status> {
     client
-        .execute(
-            "DELETE FROM server_reconnect_otps WHERE server_id = $1",
-            &[&server_id],
-        )
+        .query_one(CONSUME_RECONNECT_OTP_SQL, &[&server_id])
         .await
         .map_err(db_status)?;
     Ok(())
