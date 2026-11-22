@@ -3200,10 +3200,15 @@ CREATE TABLE IF NOT EXISTS process_favorites (
 -- still refuses a sequential duplicate through its SELECT), and an operator removes the surplus
 -- rows by hand (the SQL is in rust-backend/TESTING.md) and restarts. A concurrent start-up that
 -- creates the index at the same moment lands in the same handler (also 23505) and skips.
+-- The index is on the MD5 of the pattern, not on the pattern: a btree entry cannot exceed about
+-- 2.7 kB (a longer command line, a Java class path for one, fails the INSERT with 54000 and, in a
+-- database that already holds one, fails the CREATE INDEX itself, which is not a unique violation
+-- and would stop the start-up), and the column has no length limit. Two patterns count as one
+-- only when their MD5 is equal, which for patterns nobody crafted is the same as being equal.
 DO $vezha135$
 BEGIN
     CREATE UNIQUE INDEX IF NOT EXISTS idx_process_favorites_cluster_pattern
-        ON process_favorites (cluster_id, cmdline_pattern);
+        ON process_favorites (cluster_id, md5(cmdline_pattern));
 EXCEPTION WHEN unique_violation THEN
     RAISE WARNING 'VEZHA-135: idx_process_favorites_cluster_pattern was NOT created: process_favorites holds % cluster/pattern pair(s) more than once, or another start-up is creating it right now; no row was changed; remove the duplicates (SQL in rust-backend/TESTING.md) and restart, until then concurrent creates of one favourite can still duplicate',
         (SELECT count(*) FROM (SELECT 1 FROM process_favorites

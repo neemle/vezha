@@ -9685,14 +9685,14 @@ async fn the_favourites_index_is_idempotent_and_duplicates_skip_it_with_a_warnin
         .await
         .expect("connect the probe");
 
-    // a fresh database has the unique index on (cluster_id, cmdline_pattern); the script is
+    // a fresh database has the unique index on (cluster_id, md5(cmdline_pattern)); the script is
     // idempotent and silent when it has nothing to say
     let definition = favorites_index_definition(&probe)
         .await
         .expect("the start-up script created the index");
     assert!(
         definition.contains("CREATE UNIQUE INDEX")
-            && definition.contains("(cluster_id, cmdline_pattern)"),
+            && definition.contains("(cluster_id, md5(cmdline_pattern))"),
         "{definition}"
     );
     for _ in 0..2 {
@@ -9841,4 +9841,125 @@ async fn the_favourites_index_is_idempotent_and_duplicates_skip_it_with_a_warnin
         refused.code(),
         Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
     );
+}
+
+/// A command line has no length limit (the column is TEXT, the route checks no length), and the
+/// duplicate index must not introduce one: a unique btree index on the pattern itself refuses a
+/// value above about 2.7 kB with `index row size ... exceeds btree version 4 maximum` (a 500 from
+/// the route, where the create used to answer 201) and fails `CREATE INDEX` with a class-54 error,
+/// which is not a unique violation, so a database that already holds such a favourite would not
+/// start. (QA of VEZHA-135; the first version of the index was on the raw pattern.) The index is on
+/// the MD5 of the pattern: a 6000-byte pattern that no compressor can shrink is stored once, a
+/// concurrent burst of it leaves one row, and an older database that holds one gets the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let url = built.app.db.as_ref().expect("a database").url().to_string();
+    let probe = connect_postgres(&url, "favorites-long-pattern-probe")
+        .await
+        .expect("connect the probe");
+    // hex from a xorshift generator: incompressible for the server's own compressor
+    let long_pattern = |seed: u64, len: usize| -> String {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from_digit((state % 16) as u32, 16).unwrap()
+            })
+            .collect()
+    };
+    let body = |pattern: &str| {
+        format!(
+            r#"{{"clusterId":"{{cluster_id}}","cmdlinePattern":"{pattern}","displayName":"java"}}"#
+        )
+    };
+
+    let pattern = long_pattern(0x9E37_79B9_7F4A_7C15, 6000);
+    let created = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        FAVORITES,
+        Some(&body(&pattern)),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    assert_eq!(created.json()["cmdlinePattern"], pattern.as_str());
+    let duplicate = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        FAVORITES,
+        Some(&body(&pattern)),
+    )
+    .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::CONFLICT,
+        "{}",
+        duplicate.text()
+    );
+    assert_eq!(code_of(&duplicate).as_deref(), Some("0x000F0006"));
+    assert_eq!(duplicate.json()["error"], "duplicate cmdline pattern");
+
+    // a burst of a second long pattern leaves one row
+    let racing = body(&long_pattern(0xD1B5_4A32_D192_ED03, 9000));
+    let answers = futures_util::future::join_all((0..20).map(|n| {
+        let who = if n % 2 == 0 { Who::Owner } else { Who::Viewer };
+        call(&built, Some(who), "POST", FAVORITES, Some(&racing))
+    }))
+    .await;
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|a| a.status == StatusCode::CREATED)
+            .count(),
+        1,
+        "{:?}",
+        answers
+            .iter()
+            .map(|a| (a.status, a.text()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|a| a.status == StatusCode::CONFLICT)
+            .count(),
+        19
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM process_favorites WHERE length(cmdline_pattern) >= 6000"
+        )
+        .await,
+        "2"
+    );
+
+    // an older database: no index, a long favourite already stored; the start-up script neither
+    // fails nor warns, and creates the index
+    run_sql(&built, &format!("DROP INDEX {FAVORITES_INDEX};")).await;
+    assert_eq!(favorites_index_definition(&probe).await, None);
+    let notices = run_script_collecting_notices(&url, super::BUSINESS_SCHEMA_SQL)
+        .await
+        .expect("the start-up script must not fail on a long stored pattern");
+    assert!(
+        notices.iter().all(|n| !n.contains("VEZHA-135")),
+        "{notices:?}"
+    );
+    assert!(favorites_index_definition(&probe).await.is_some());
+    let again = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        FAVORITES,
+        Some(&body(&pattern)),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.text());
 }

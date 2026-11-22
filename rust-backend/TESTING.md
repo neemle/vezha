@@ -3743,7 +3743,7 @@ INSERT, with no unique constraint, so concurrent requests could store the same p
 of a duplicate is the **cluster and the command-line pattern, byte for byte, whoever saved it**
 (`NGINX: MASTER` and `nginx: master` are still two favorites; another cluster is not blocked). The
 start-up script (`BUSINESS_SCHEMA_SQL`, the only schema mechanism: there are no migration files) now
-adds `idx_process_favorites_cluster_pattern`, a UNIQUE index on `(cluster_id, cmdline_pattern)`, and
+adds `idx_process_favorites_cluster_pattern`, a UNIQUE index on `(cluster_id, md5(cmdline_pattern))` (the MD5 of the pattern, see below), and
 the route inserts with `ON CONFLICT DO NOTHING` and refuses the request that inserted nothing with the
 answer it always gave a duplicate (409, `0x000F0006`, `duplicate cmdline pattern`).
 
@@ -3787,7 +3787,19 @@ pre-existing duplicates: start-up does not fail, one WARNING, no index, no row d
 still refuses a sequential duplicate; the statements above clean it, and the next start-up creates the
 index and the database refuses a duplicate insert). Plain tier:
 `testing_md_carries_the_operator_sql_for_duplicate_favorites` pins that statements 1 and 3 above are
-the ones the tests run.
+the ones the tests run. QA (VEZHA-135) added to the database tier
+`a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up` (a 6000-byte pattern is created
+once, a burst of a 9000-byte one leaves one row, and a database that already holds a long favourite gets
+the index without a failure or a warning).
+
+**Why the index is on the MD5 of the pattern (QA).** The column has no length limit and a btree entry
+cannot exceed about 2.7 kB: a unique index on the raw pattern answered 500 to a create of a long
+command line (a Java class path) that used to be accepted, and in a database that already held one the
+`CREATE INDEX` failed with a class-54 error, which is not a unique violation, so the start-up stopped.
+Owner notes: two patterns count as one when their MD5 is equal, which for patterns nobody crafted is
+the same as being equal (a deliberately crafted MD5 collision of two patterns in one cluster would be
+refused as a duplicate, no data at risk); the check stays case-sensitive as the snapshot pins it; the
+duplicate SELECT of the route has no index (a sequential scan of the favourites, as before).
 
 ## 3. Writing a test that needs a database
 
