@@ -6720,6 +6720,14 @@ cancel end sane: if the cancel commits first the pause is the 409; if the pause 
 later pause answers 409 and the resolver ignores. (f) The ticket text said a DELETED licence pause is a 409;
 the TL default (404 `0x0008002E`, as cancel answers a deleted licence) was kept and is tested.
 
+**TL review decisions on the two owner points.** (a) Expired licences stay counted: the ticket names the
+predicate ("not paused, cancelled or deleted"), the count never looked at dates, and what an "active licence"
+means for an expired but not cancelled one is a product choice, not a defect; the owner overrules it by adding `start_date <= CURRENT_DATE AND end_date >=
+CURRENT_DATE` to both copies of the count and re-recording the two cluster snapshots (the fixture's
+licences all end in 2099, so no snapshot changes with the date). (b) `cancel_license` stays two statements:
+the ticket says not to change cancel; making it one statement (the `WITH` shape of `DELETE_LICENSE_SQL`) is
+a separate, small follow-up if the owner wants a failure between the two to be impossible.
+
 ### Prometheus exposition escaping (VEZHA-72)
 
 Both scrape routes (`GET /api/prometheus/user/{id}` and `/server/{id}`) write their text through the
