@@ -6452,12 +6452,18 @@ async fn the_cluster_list_shows_each_servers_active_licence_the_server_list_show
     assert_eq!(in_clusters["web-01"].1.as_deref(), Some(total.as_str()));
     for name in ["db-01", "b-01", "app-01"] {
         assert_eq!(
-            (in_clusters[name].0.as_deref(), in_clusters[name].1.as_deref()),
+            (
+                in_clusters[name].0.as_deref(),
+                in_clusters[name].1.as_deref()
+            ),
             (None, None),
             "{name}: its assignments are cancelled, deactivated or not begun"
         );
     }
-    assert!(in_clusters["web-01"].2.is_some(), "the fixture heard web-01");
+    assert!(
+        in_clusters["web-01"].2.is_some(),
+        "the fixture heard web-01"
+    );
     assert_eq!(in_clusters["db-01"].2, None, "db-01 was never heard");
 
     // licences that must not show: paused, expired, not started (each assigned and begun)
@@ -6501,7 +6507,10 @@ async fn the_cluster_list_shows_each_servers_active_licence_the_server_list_show
     let shown = cluster_list_servers(&built).await;
     assert_eq!(
         (shown["db-01"].0.as_deref(), shown["db-01"].1.as_deref()),
-        (Some("Level360"), Some("00000093-0000-4000-8000-000000000004")),
+        (
+            Some("Level360"),
+            Some("00000093-0000-4000-8000-000000000004")
+        ),
         "the level as stored, the id of the licence"
     );
     assert_eq!(
