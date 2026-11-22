@@ -275,7 +275,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "create_favorite_the_same_pattern_in_another_case_is_accepted / create_favorite_duplicate_pattern_is_a_conflict",
-        "the duplicate check of POST process-favorites is a read followed by an insert (no unique index, two concurrent requests can both pass: CODE READING ONLY, no concurrency case) and compares the pattern byte for byte: `NGINX: MASTER` is accepted next to `nginx: master` (proven by the snapshot) (VEZHA-135)",
+        "the duplicate check of POST process-favorites compares the pattern byte for byte: `NGINX: MASTER` is accepted next to `nginx: master` (proven by the snapshot). Its race (a read followed by an insert, so two concurrent requests could both pass) is closed since VEZHA-135: a unique index on (cluster, pattern) and an insert that does nothing on a conflict (the concurrent case is forty_concurrent_creates_of_one_favourite_leave_exactly_one_row); a database that already holds duplicates starts without the index and with a warning (VEZHA-135)",
     ),
 ];
 
@@ -10100,5 +10100,544 @@ ANALYZE alert_rules;
                 "alert_rules is read once, not per incident: {line}\n{plan}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-135: the duplicate check of POST process-favorites is atomic
+// ---------------------------------------------------------------------------
+
+/// The unique index the start-up script adds for the duplicate key (cluster, pattern).
+const FAVORITES_INDEX: &str = "idx_process_favorites_cluster_pattern";
+
+/// The operator SQL of rust-backend/TESTING.md ("Duplicate process favorites"): it lists the
+/// duplicate groups, and (separately, by hand) removes all but the oldest row of each group. The
+/// tests run exactly this text, and a plain test pins that TESTING.md still carries it.
+const LIST_DUPLICATE_FAVORITES_SQL: &str = "SELECT cluster_id, cmdline_pattern, count(*) AS stored \
+     FROM process_favorites GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1 \
+     ORDER BY cluster_id, cmdline_pattern";
+const REMOVE_DUPLICATE_FAVORITES_SQL: &str = "DELETE FROM process_favorites f \
+     USING process_favorites keep \
+     WHERE f.cluster_id = keep.cluster_id AND f.cmdline_pattern = keep.cmdline_pattern \
+     AND (f.created_at, f.id) > (keep.created_at, keep.id)";
+
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The SQL an operator is told to run is the SQL the tests run (a drift would leave the
+/// operator with an untested statement).
+#[test]
+fn testing_md_carries_the_operator_sql_for_duplicate_favorites() {
+    let doc = squeezed(include_str!("../../../TESTING.md"));
+    for sql in [LIST_DUPLICATE_FAVORITES_SQL, REMOVE_DUPLICATE_FAVORITES_SQL] {
+        assert!(
+            doc.contains(&squeezed(sql)),
+            "TESTING.md does not carry this statement: {sql}"
+        );
+    }
+    assert!(doc.contains(FAVORITES_INDEX));
+}
+
+/// Runs `sql` on a fresh connection and returns the notices (WARNINGs) the server raised while it
+/// ran, as `SEVERITY: message`; the error of the script if it failed.
+async fn run_script_collecting_notices(
+    url: &str,
+    sql: &str,
+) -> Result<Vec<String>, tokio_postgres::Error> {
+    let url = super::normalize_pg_connection_string(url).expect("a connection string");
+    let (client, mut connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect the script runner");
+    let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = notices.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(message) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            match message {
+                Ok(tokio_postgres::AsyncMessage::Notice(notice)) => sink
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}: {}", notice.severity(), notice.message())),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let outcome = client.batch_execute(sql).await;
+    drop(client);
+    driver.await.expect("the connection task ends");
+    outcome.map(|()| std::mem::take(&mut *notices.lock().unwrap()))
+}
+
+async fn favorites_index_definition(client: &tokio_postgres::Client) -> Option<String> {
+    client
+        .query_opt(
+            "SELECT indexdef FROM pg_indexes \
+             WHERE tablename = 'process_favorites' AND indexname = $1",
+            &[&FAVORITES_INDEX],
+        )
+        .await
+        .expect("read pg_indexes")
+        .map(|row| row.get::<_, String>(0))
+}
+
+/// Forty requests, from two members, create one favourite at once, five times over (a new pattern
+/// each round): exactly one answers 201 and stays a row, the other thirty-nine are refused with
+/// the very answer of a sequential duplicate (409, 0x000F0006, "duplicate cmdline pattern"), and
+/// the table never holds the pair twice. (Before VEZHA-135 the check was a SELECT followed by an
+/// INSERT and the rounds left several rows.) The duplicate key is the cluster and the pattern,
+/// whoever saved it; another pattern, another cluster and a differently cased pattern are not
+/// blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_concurrent_creates_of_one_favourite_leave_exactly_one_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let body = |cluster: &str, pattern: &str| {
+        format!(
+            r#"{{"clusterId":"{{{cluster}}}","cmdlinePattern":"{pattern}","displayName":"racer"}}"#
+        )
+    };
+    for round in 0..5 {
+        let pattern = format!("race-{round}");
+        let racing_body = body("cluster_id", &pattern);
+        let answers = futures_util::future::join_all((0..40).map(|n| {
+            let who = if n % 2 == 0 { Who::Owner } else { Who::Viewer };
+            call(&built, Some(who), "POST", FAVORITES, Some(&racing_body))
+        }))
+        .await;
+        let created = answers
+            .iter()
+            .filter(|a| a.status == StatusCode::CREATED)
+            .count();
+        let refused = answers
+            .iter()
+            .filter(|a| {
+                a.status == StatusCode::CONFLICT
+                    && code_of(a).as_deref() == Some("0x000F0006")
+                    && a.json()["error"] == "duplicate cmdline pattern"
+            })
+            .count();
+        assert_eq!(
+            (created, refused),
+            (1, 39),
+            "round {round}: {:?}",
+            answers
+                .iter()
+                .map(|a| (a.status, a.text()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM process_favorites \
+                     WHERE cluster_id = '{{cluster_id}}' AND cmdline_pattern = '{pattern}'"
+                )
+            )
+            .await,
+            "1",
+            "round {round}"
+        );
+    }
+
+    // sequential: the same pair is refused whoever asks; what differs in the key is accepted
+    let again = body("cluster_id", "race-0");
+    for who in [Who::Owner, Who::Viewer] {
+        let answer = call(&built, Some(who), "POST", FAVORITES, Some(&again)).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text());
+        assert_eq!(code_of(&answer).as_deref(), Some("0x000F0006"));
+    }
+    let other_pattern = body("cluster_id", "race-other");
+    let accepted = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        FAVORITES,
+        Some(&other_pattern),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.text());
+    let other_case = body("cluster_id", "RACE-0");
+    let accepted = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        FAVORITES,
+        Some(&other_case),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.text());
+    let other_cluster = body("other_cluster_id", "race-0");
+    let accepted = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        "/api/clusters/{other_cluster_id}/process-favorites",
+        Some(&other_cluster),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM process_favorites WHERE cmdline_pattern ILIKE 'race-0'"
+        )
+        .await,
+        "3"
+    );
+}
+
+/// The start-up script adds the unique index idempotently and NEVER fails on a database that
+/// already holds duplicates: it skips the index with a WARNING, changes no row, and the route still
+/// refuses a sequential duplicate (its SELECT) and takes a new favourite. After the operator SQL of
+/// TESTING.md has removed the surplus rows, the next start-up creates the index, and the database
+/// itself then refuses a duplicate insert.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_favourites_index_is_idempotent_and_duplicates_skip_it_with_a_warning() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let url = built.app.db.as_ref().expect("a database").url().to_string();
+    let probe = connect_postgres(&url, "favorites-index-probe")
+        .await
+        .expect("connect the probe");
+
+    // a fresh database has the unique index on (cluster_id, md5(cmdline_pattern)); the script is
+    // idempotent and silent when it has nothing to say
+    let definition = favorites_index_definition(&probe)
+        .await
+        .expect("the start-up script created the index");
+    assert!(
+        definition.contains("CREATE UNIQUE INDEX")
+            && definition.contains("(cluster_id, md5(cmdline_pattern))"),
+        "{definition}"
+    );
+    for _ in 0..2 {
+        let notices = run_script_collecting_notices(&url, super::BUSINESS_SCHEMA_SQL)
+            .await
+            .expect("the script runs on the current schema, twice");
+        assert!(
+            notices.iter().all(|n| !n.contains("VEZHA-135")),
+            "{notices:?}"
+        );
+    }
+    assert_eq!(favorites_index_definition(&probe).await, Some(definition));
+
+    // an older database: no index yet, and the same pattern stored three times in one cluster
+    // and twice in another
+    let before = scalar(&built, "SELECT count(*)::text FROM process_favorites").await;
+    run_sql(
+        &built,
+        &format!(
+            "DROP INDEX {FAVORITES_INDEX};
+             INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name, created_at) VALUES
+               ('00000000-0000-0000-0000-00000000135a', '{{owner_user_id}}', '{{cluster_id}}', 'nginx: master', 'dup a', NOW()),
+               ('00000000-0000-0000-0000-00000000135b', '{{user_id}}', '{{cluster_id}}', 'nginx: master', 'dup b', NOW()),
+               ('00000000-0000-0000-0000-00000000135c', '{{other_owner_user_id}}', '{{other_cluster_id}}', 'redis', 'dup c', NOW());"
+        ),
+    )
+    .await;
+    let rows_with_duplicates = scalar(&built, "SELECT count(*)::text FROM process_favorites").await;
+    assert_eq!(
+        rows_with_duplicates.parse::<i64>().unwrap(),
+        before.parse::<i64>().unwrap() + 3
+    );
+    let listed = probe
+        .query(LIST_DUPLICATE_FAVORITES_SQL, &[])
+        .await
+        .expect("the operator's listing runs");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|r| (r.get::<_, String>(1), r.get::<_, i64>(2)))
+            .collect::<std::collections::BTreeSet<_>>(),
+        [("nginx: master".to_string(), 3), ("redis".to_string(), 2)]
+            .into_iter()
+            .collect()
+    );
+
+    for run in 1..=2 {
+        let notices = run_script_collecting_notices(&url, super::BUSINESS_SCHEMA_SQL)
+            .await
+            .unwrap_or_else(|err| {
+                panic!("run {run}: start-up must not fail on duplicates: {err:?}")
+            });
+        let warnings: Vec<&String> = notices.iter().filter(|n| n.contains("VEZHA-135")).collect();
+        assert_eq!(warnings.len(), 1, "run {run}: {notices:?}");
+        assert!(
+            warnings[0].starts_with("WARNING: ")
+                && warnings[0].contains(FAVORITES_INDEX)
+                && warnings[0].contains("holds 2 cluster/pattern pair(s)"),
+            "{}",
+            warnings[0]
+        );
+        assert_eq!(favorites_index_definition(&probe).await, None, "run {run}");
+        assert_eq!(
+            scalar(&built, "SELECT count(*)::text FROM process_favorites").await,
+            rows_with_duplicates,
+            "run {run}: the script deletes nothing"
+        );
+    }
+
+    // without the index the route still refuses a sequential duplicate and takes a new favourite
+    let duplicate = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        FAVORITES,
+        Some(r#"{"clusterId":"{cluster_id}","cmdlinePattern":"nginx: master","displayName":"again"}"#),
+    )
+    .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::CONFLICT,
+        "{}",
+        duplicate.text()
+    );
+    assert_eq!(code_of(&duplicate).as_deref(), Some("0x000F0006"));
+    assert_eq!(duplicate.json()["error"], "duplicate cmdline pattern");
+    let fresh = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        FAVORITES,
+        Some(FAVORITE_BODY),
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::CREATED, "{}", fresh.text());
+
+    // the operator removes the surplus rows (the oldest of each pair stays), the next start-up
+    // creates the index, and from then on the database refuses a duplicate
+    probe
+        .batch_execute(REMOVE_DUPLICATE_FAVORITES_SQL)
+        .await
+        .expect("the operator's cleanup runs");
+    assert!(
+        probe
+            .query(LIST_DUPLICATE_FAVORITES_SQL, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM process_favorites WHERE id IN \
+             ('{favorite_id}', '{foreign_favorite_id}')"
+        )
+        .await,
+        "2",
+        "the oldest row of each group stays"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM process_favorites WHERE display_name LIKE 'dup %'"
+        )
+        .await,
+        "0"
+    );
+    let notices = run_script_collecting_notices(&url, super::BUSINESS_SCHEMA_SQL)
+        .await
+        .expect("the script runs after the cleanup");
+    assert!(
+        notices.iter().all(|n| !n.contains("VEZHA-135")),
+        "{notices:?}"
+    );
+    assert!(favorites_index_definition(&probe).await.is_some());
+    let refused = probe
+        .execute(
+            "INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name) \
+             SELECT gen_random_uuid(), user_id, cluster_id, cmdline_pattern, 'again' \
+             FROM process_favorites WHERE id = $1",
+            &[&built.fixture.as_ref().unwrap().id("favorite_id")],
+        )
+        .await
+        .expect_err("the index refuses the duplicate");
+    assert_eq!(
+        refused.code(),
+        Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+    );
+}
+
+/// A command line has no length limit (the column is TEXT, the route checks no length), and the
+/// duplicate index must not introduce one: a unique btree index on the pattern itself refuses a
+/// value above about 2.7 kB with `index row size ... exceeds btree version 4 maximum` (a 500 from
+/// the route, where the create used to answer 201) and fails `CREATE INDEX` with a class-54 error,
+/// which is not a unique violation, so a database that already holds such a favourite would not
+/// start. (QA of VEZHA-135; the first version of the index was on the raw pattern.) The index is on
+/// the MD5 of the pattern: a 6000-byte pattern that no compressor can shrink is stored once, a
+/// concurrent burst of it leaves one row, and an older database that holds one gets the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let url = built.app.db.as_ref().expect("a database").url().to_string();
+    let probe = connect_postgres(&url, "favorites-long-pattern-probe")
+        .await
+        .expect("connect the probe");
+    // hex from a xorshift generator: incompressible for the server's own compressor
+    let long_pattern = |seed: u64, len: usize| -> String {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from_digit((state % 16) as u32, 16).unwrap()
+            })
+            .collect()
+    };
+    let body = |pattern: &str| {
+        format!(
+            r#"{{"clusterId":"{{cluster_id}}","cmdlinePattern":"{pattern}","displayName":"java"}}"#
+        )
+    };
+
+    let pattern = long_pattern(0x9E37_79B9_7F4A_7C15, 6000);
+    let created = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        FAVORITES,
+        Some(&body(&pattern)),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    assert_eq!(created.json()["cmdlinePattern"], pattern.as_str());
+    let duplicate = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        FAVORITES,
+        Some(&body(&pattern)),
+    )
+    .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::CONFLICT,
+        "{}",
+        duplicate.text()
+    );
+    assert_eq!(code_of(&duplicate).as_deref(), Some("0x000F0006"));
+    assert_eq!(duplicate.json()["error"], "duplicate cmdline pattern");
+
+    // a burst of a second long pattern leaves one row
+    let racing = body(&long_pattern(0xD1B5_4A32_D192_ED03, 9000));
+    let answers = futures_util::future::join_all((0..20).map(|n| {
+        let who = if n % 2 == 0 { Who::Owner } else { Who::Viewer };
+        call(&built, Some(who), "POST", FAVORITES, Some(&racing))
+    }))
+    .await;
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|a| a.status == StatusCode::CREATED)
+            .count(),
+        1,
+        "{:?}",
+        answers
+            .iter()
+            .map(|a| (a.status, a.text()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|a| a.status == StatusCode::CONFLICT)
+            .count(),
+        19
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM process_favorites WHERE length(cmdline_pattern) >= 6000"
+        )
+        .await,
+        "2"
+    );
+
+    // an older database: no index, a long favourite already stored; the start-up script neither
+    // fails nor warns, and creates the index
+    run_sql(&built, &format!("DROP INDEX {FAVORITES_INDEX};")).await;
+    assert_eq!(favorites_index_definition(&probe).await, None);
+    let notices = run_script_collecting_notices(&url, super::BUSINESS_SCHEMA_SQL)
+        .await
+        .expect("the start-up script must not fail on a long stored pattern");
+    assert!(
+        notices.iter().all(|n| !n.contains("VEZHA-135")),
+        "{notices:?}"
+    );
+    assert!(favorites_index_definition(&probe).await.is_some());
+    let again = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        FAVORITES,
+        Some(&body(&pattern)),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.text());
+}
+
+/// The same pattern created at once in two clusters, by three callers: the key is the cluster, so
+/// each cluster keeps exactly one row and the burst in one cluster never refuses the other's (QA
+/// of VEZHA-135: the race test above uses one cluster).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let body =
+        r#"{"clusterId":"{cluster_id}","cmdlinePattern":"shared-pattern","displayName":"both"}"#;
+    let other_path = "/api/clusters/{other_cluster_id}/process-favorites";
+    let answers = futures_util::future::join_all((0..30).map(|n| {
+        let built = &built;
+        async move {
+            match n % 3 {
+                0 => call(built, Some(Who::Owner), "POST", FAVORITES, Some(body)).await,
+                1 => call(built, Some(Who::Viewer), "POST", FAVORITES, Some(body)).await,
+                _ => call(built, Some(Who::Admin), "POST", other_path, Some(body)).await,
+            }
+        }
+    }))
+    .await;
+    let summary = answers
+        .iter()
+        .map(|a| (a.status, a.text()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|a| a.status == StatusCode::CREATED)
+            .count(),
+        2,
+        "{summary:?}"
+    );
+    assert_eq!(
+        answers
+            .iter()
+            .filter(
+                |a| a.status == StatusCode::CONFLICT && code_of(a).as_deref() == Some("0x000F0006")
+            )
+            .count(),
+        28,
+        "{summary:?}"
+    );
+    for cluster in ["{cluster_id}", "{other_cluster_id}"] {
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM process_favorites \
+                     WHERE cluster_id = '{cluster}' AND cmdline_pattern = 'shared-pattern'"
+                )
+            )
+            .await,
+            "1",
+            "{cluster}"
+        );
     }
 }
