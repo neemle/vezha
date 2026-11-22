@@ -3869,6 +3869,35 @@ database tier for the stored rows and the end-to-end channel), and the VEZHA-47 
   them; refusing them is a policy of its own). (3) The deviation from the ticket text (the type is stored as `Email` /
   `Telegram`, not lower case) is accepted: every consumer compares with the capitalised spelling.
 
+#### The display name given at create is stored (VEZHA-117)
+
+`POST /api/notifications/channels` used to echo the `displayName` it was sent in its answer and drop it: the INSERT of
+`insert_notification_channel` had no `display_name` column, so the row and the next list had NULL and only `PUT .../display-name`
+stored a name (VEZHA-47 pinned it as `channels with a display name: 2 -> 2`). The same INSERT (no extra statement) now stores
+it; the column is added to the statement the way `verified` and `created_at` are, only when the table has it (every shape the
+INSERT has always accepted still takes a channel), and it is the start-up script's `display_name TEXT NULL` (no migration).
+
+- **Validation is PUT display-name's, which is the extractor's alone**: the name must be a JSON string (a number, boolean, array
+  or object is the extractor's 422, before authorisation, as for PUT); there is no length, trim or character rule in either
+  route, so none was added to create: a name with blanks or a control character is stored as sent, and so is an empty one
+  (`""`: the answer already showed `""`, the row and the list now hold it, as PUT stores it). `null` or an absent field means no
+  name: NULL in the row, `null` in the answer and the list, as before. A NUL character (`\u0000`) cannot be stored by Postgres
+  TEXT and is refused by both routes alike (the same status and code, a database error rather than a validation answer) (`an_invalid_display_name_is_refused_like_put_and_nothing_is_stored`).
+- **Unchanged**: the answer's shape (the stored value is the one bound, shown by the answer, the row and the list), authorisation
+  first, the VEZHA-127 validation order and codes (`0x00060001..03`, `0x00060021..23`, all decided before the display name is
+  looked at), the per-user cap of unverified Email channels (a turned-away channel leaves no name behind), the in-memory path (it
+  already stored the name). `swagger.json` documents the field as `displayName` (nullable string) in both request and answer and
+  says nothing about storing it, so it is unchanged.
+- **Snapshot re-recorded** (one line, reviewed): `create_channel_email_builds_the_config_from_the_address` shows
+  `channels with a display name: 2 -> 3` (was `2 -> 2`); its status, headers and body are byte-identical, and so is every other
+  snapshot. The `PINNED_QUESTIONABLE` entry that pinned the defect now reads FIXED.
+- **Tests** (`src/channel_config_route_tests.rs`): `a_display_name_given_at_create_is_stored_and_listed` and
+  `an_invalid_display_name_is_refused_like_put_and_nothing_is_stored` (database tier), and
+  `the_in_memory_store_lists_the_display_name_given_at_create` (plain). Planted failure (the INSERT without the `display_name`
+  column, which is also what the tip did): the first test fails at the row (NULL for the sent name), the second fails at the
+  NUL name (create answers 200 where PUT refuses), and the snapshot case shows `2 -> 2` against the recorded `2 -> 3`; the
+  in-memory test passes either way, because that path never used the INSERT.
+
 ### How the template / clone scheme works
 
 1. A **template database** `vezha_tpl_<hash>` is built once per server. `<hash>` is
