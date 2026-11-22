@@ -14434,7 +14434,7 @@ async fn issue_license_to_server(
             ],
         )
         .await
-        .map_err(|e| db_error("failed to issue license", e))?
+        .map_err(issue_license_error)?
         // the server was deleted between the lookup and the statement: nothing was written
         .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
 
@@ -15759,6 +15759,18 @@ fn violated_constraint(err: &tokio_postgres::Error) -> Option<&str> {
 /// unknown, a violation of the other is the server's own inconsistency and stays a 500.
 const LICENSES_CUSTOMER_FK: &str = "licenses_customer_id_fkey";
 
+/// The refusal of the issue statement that the validation before it cannot see: a start date
+/// before the first date Postgres can store (4714 BC; the supported range of the dates is wider)
+/// is the 400 of any other start date that is not valid, the route's own code and text, not a
+/// 500 (VEZHA-79). The statement is one, so nothing was written. The end date is never earlier
+/// than the start date (refused before), so a date out of range is always the start date.
+fn issue_license_error(err: tokio_postgres::Error) -> ApiError {
+    if err.code() == Some(&SqlState::DATETIME_FIELD_OVERFLOW) {
+        return ApiError::bad_request(0x00080035, "invalid start_date");
+    }
+    db_error("failed to issue license", err)
+}
+
 /// VEZHA-92: `POST licenses` for a customer that does not exist (SQLSTATE 23503 on
 /// [`LICENSES_CUSTOMER_FK`]) is the 400 the sibling `POST geo-blocks/by-user` already gives an
 /// unknown user in the body (an id in the body, not in the path: the path routes answer 404),
@@ -15768,7 +15780,7 @@ fn license_insert_error(err: tokio_postgres::Error) -> ApiError {
     if is_foreign_key_violation(&err) && violated_constraint(&err) == Some(LICENSES_CUSTOMER_FK) {
         return ApiError::bad_request(0x00080092, "customer for license was not found");
     }
-    // a start date before the first date Postgres can store (4713 BC; the supported range of the
+    // a start date before the first date Postgres can store (4714 BC; the supported range of the
     // dates is wider): the 400 of any other start date that is not valid, one fixed text, not a
     // 500 (VEZHA-79 QA). The end date is never earlier than the start date, so it cannot be the
     // cause.

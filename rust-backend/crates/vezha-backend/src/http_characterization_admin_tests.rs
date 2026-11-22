@@ -3896,6 +3896,89 @@ async fn every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500
     );
 }
 
+/// VEZHA-79 (TL): the sibling route reads the start date with the same reader and writes it in
+/// ONE statement (`ISSUE_LICENSE_SQL`), so a start before the first date Postgres can store
+/// (24 November 4714 BC) reached the database there too and was a 500 `0x00FF0002`. It is the
+/// route's own 400 `0x00080035` (the text of every other invalid start date), nothing is
+/// written (not the licence, the assignment, the deactivation of the current one, the ingest
+/// mode, the audit) and the first storable day is still issued. Every request runs under
+/// `catch_unwind`: a panic would be a failed test, not a dead test run.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_start_date_before_4714_bc_is_refused_by_the_issue_route_and_nothing_is_written() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = issue_state(&built).await;
+    let run = |path: &'static str, start: &str, end: &str| {
+        let (built, start, end) = (&built, start.to_string(), end.to_string());
+        async move {
+            std::panic::AssertUnwindSafe(issue(built, path, "Total", &start, &end))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| panic!("the handler panicked on {start}..{end}"))
+        }
+    };
+    for (start, end) in [
+        ("-4713-01-01", "2020-01-01"),
+        ("-4713-11-23", "2020-01-01"),
+        ("-4713-11-23", "-4713-11-23"),
+        ("-100000-01-01", "2020-01-01"),
+        ("-262143-01-01", "2020-01-01"),
+        ("-262143-01-01", "-262143-01-01"),
+        ("-262143-01-01", "-200000-01-01"),
+        ("-262143-01-01", "+262142-12-31"),
+    ] {
+        for path in [ISSUE_LICENSE, ISSUE_DB_SERVER] {
+            let refused = run(path, start, end).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::BAD_REQUEST,
+                "{start}..{end}: {}",
+                refused.text()
+            );
+            assert_eq!(
+                refused.json(),
+                serde_json::json!({"code": "0x00080035", "error": "invalid start_date"}),
+                "{start}..{end}"
+            );
+            assert_eq!(
+                issue_state(&built).await,
+                before,
+                "{start}..{end}: nothing was written"
+            );
+        }
+    }
+    // the other date refusals keep their own codes (the end date is read after the start date)
+    let bad_end = run(ISSUE_LICENSE, "-4713-01-01", "soon").await;
+    assert_eq!(code_of(&bad_end).as_deref(), Some("0x00080036"));
+    let reversed = run(ISSUE_LICENSE, "2021-01-01", "-262143-01-01").await;
+    assert_eq!(reversed.text(), END_BEFORE_START_BODY);
+    assert_eq!(issue_state(&built).await, before, "still nothing written");
+
+    // the first date Postgres can store is issued: a licence, an assignment, and the answer
+    // reads back what was stored
+    let first_day = run(ISSUE_LICENSE, "-4713-11-24", "2020-01-01").await;
+    assert_eq!(
+        first_day.status,
+        StatusCode::CREATED,
+        "{}",
+        first_day.text()
+    );
+    let json = first_day.json();
+    assert_eq!(json["startDate"], "-4713-11-24");
+    assert_eq!(json["endDate"], "2020-01-01");
+    let id = json["id"].as_str().expect("the id");
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT start_date::text FROM licenses WHERE id = '{id}'"),
+        )
+        .await,
+        "4714-11-24 BC"
+    );
+    assert_ne!(issue_state(&built).await, before, "the licence was written");
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_deleted_licence_is_no_longer_the_servers_active_licence_in_the_admin_list() {

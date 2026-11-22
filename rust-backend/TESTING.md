@@ -5955,7 +5955,8 @@ the month addition panicked for -1, `i32::MIN`, 4000000 and `i32::MAX`. Step 0 o
 (`09ce9f71`) read `create_license`, `src/license_duration.rs` and the pin, and ran every boundary through
 the real route: **the defect was already fixed by VEZHA-130** (the range, its 400 `0x0008003A`, the end date
 past the last supported date `0x0008003B`, and `datetime::add_months`, which returns `None` instead of
-panicking), so VEZHA-79 changes no handler code, no swagger and no snapshot. What it adds is the proof of
+panicking), so the duration needed no handler change (the only handler changes of VEZHA-79 are the
+start-date mappings below), no swagger and no snapshot. What it adds is the proof of
 every boundary in one database-tier test, `every_boundary_of_a_licence_duration_is_answered_and_none_panics`
 (`src/http_characterization_admin_tests.rs`), each request run under `catch_unwind` so a panic would fail
 the test by name.
@@ -5985,9 +5986,19 @@ covers the start date forms (absent, `null`, the far past, 4714 BC and the day b
 last supported years, text that is not a date, a non-string), every level (`Total`, `Level360`,
 `Level720`, `Free`) with 0 and 1200 months, the last supported start (`+262142-12-31`: 0 months fits,
 1 month is `0x0008003B`), and the default start (read back from the answer, so no clock dependence); it
-also pins that the extractor's 422 comes before authentication. The sibling route
-`POST /api/platform-admin/servers/{server_id}/issue-license` (VEZHA-85) parses its dates with the same reader and inserts them the
-same way; it was not probed here (owner note).
+also pins that the extractor's 422 comes before authentication.
+
+The sibling route `POST /api/platform-admin/servers/{server_id}/issue-license` (VEZHA-85) parses its dates
+with the same reader and writes them in the one statement `ISSUE_LICENSE_SQL`; the TL review of VEZHA-79
+probed it and it had the same 500 for a start before 4714 BC (it does not share `license_insert_error`).
+`issue_license_error` now maps 22008 to that route's own 400 `0x00080035` "invalid start_date" (the end date
+is never before the start date, so a date out of range is always the start date; the statement is one, so
+nothing is written), pinned by
+`a_start_date_before_4714_bc_is_refused_by_the_issue_route_and_nothing_is_written` (both ids of the
+fixture, `catch_unwind`, the state of licences, assignments, ingest mode and audit unchanged, the first
+storable day still issued). The response shape is unchanged and the swagger text of that route lists only
+its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
+VEZHA-94 family).
 
 ## 3. Writing a test that needs a database
 
