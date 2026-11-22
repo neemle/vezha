@@ -132,7 +132,7 @@ impl RawH2 {
                     4 if flags & 1 == 0 => {
                         {
                             let mut state = reader_state.lock().unwrap();
-                            for entry in payload.chunks_exact(6) {
+                            for entry in payload.as_chunks::<6>().0 {
                                 state.settings.push((
                                     u16::from_be_bytes([entry[0], entry[1]]),
                                     u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]),

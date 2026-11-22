@@ -442,9 +442,9 @@ async fn the_ingress_answers_the_agent_stream_shapes_the_way_a_grpc_agent_expect
 
     // the frame of a message of two frames in one DATA frame and a frame split in two
     let mut both = hello.clone();
-    both.extend_from_slice(&grpc_message(
-        &payload_of(&recorded_frame("agent_heartbeat")).to_vec(),
-    ));
+    both.extend_from_slice(&grpc_message(payload_of(&recorded_frame(
+        "agent_heartbeat",
+    ))));
     let both = call(addr, "POST", STREAM, GRPC, both, true).await;
     probe("stream: hello and heartbeat in one DATA frame", &both);
     assert!(grpc_status(&both).is_some(), "{both:?}");

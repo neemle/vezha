@@ -340,8 +340,7 @@ async fn enrollment_reads_unknown_fields_and_scrubs_every_kind_of_unreadable_req
         let status = client
             .raw(path, known.clone())
             .await
-            .err()
-            .expect("no database");
+            .expect_err("no database");
         assert!(
             !status.message().contains("could not be read"),
             "{path}: {}",
@@ -357,7 +356,7 @@ async fn enrollment_reads_unknown_fields_and_scrubs_every_kind_of_unreadable_req
     ];
     for path in paths {
         for (name, bytes) in &damaged {
-            let status = client.raw(path, bytes.clone()).await.err().expect(name);
+            let status = client.raw(path, bytes.clone()).await.expect_err(name);
             assert_eq!(
                 status.message(),
                 "[0x000C0017] request could not be read",
@@ -369,8 +368,7 @@ async fn enrollment_reads_unknown_fields_and_scrubs_every_kind_of_unreadable_req
         let status = client
             .raw(path, vec![b'a'; 1024 * 1024 + 16])
             .await
-            .err()
-            .expect("over the limit");
+            .expect_err("over the limit");
         assert_eq!(
             status.message(),
             "[0x000C0017] request could not be read",
