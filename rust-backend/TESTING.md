@@ -5153,11 +5153,21 @@ port), `accept_loop` (the raw protocol stubs), `serve_http` (an axum router that
 new connection at once while the stub's `dropping` flag is set; used by the Telegram and
 OIDC stubs) and `StubTask` (aborts the server task when the stub is dropped). The NATS
 stub's `dropping` flag was never set, so it and its read were removed; a test that needs
-a NATS server that refuses connections would add the setter to `serve_http`'s pattern
-again. The suite-4 assertions the VEZHA-47 TL review found too loose are in
+a NATS server that refuses connections would add a `dropping` check to `accept_loop`
+(the pattern of `serve_http`). The suite-4 assertions the VEZHA-47 TL review found too loose are in
 `http_characterization_alerts_tests/vezha136.rs` (the Telegram link response `expiresAt`
 within [now + 14m50s, now + 15m]; the acknowledge audit row read back; the two-character
 drive path `C:`, which the route refuses with `0x000D0043` as it always did).
+
+(VEZHA-136 TL, owner note; no production change in that slice) `validate_watch_path`
+(`main.rs`) accepts a path that starts with `/`, or whose second byte is `:` and whose
+length is at least 3. So `C:` (a drive with no path) is refused with `0x000D0043`, which is
+the intended behaviour and is pinned, but `C:x` (a drive-relative path with a name, equally
+not absolute on Windows, and not a root for `integrity_input::is_filesystem_root`) is
+ACCEPTED, as is any `<byte>:<anything>`, for example `1:x`. The two are not consistent:
+both name a place relative to the current directory of drive C. The owner decides whether
+the route should also refuse a drive letter that is not followed by `/` or `\`; until then
+the VEZHA-136 test stays at the two-character forms and nothing pins `C:x` either way.
 
 ### Notification delivery bounds (VEZHA-134)
 
