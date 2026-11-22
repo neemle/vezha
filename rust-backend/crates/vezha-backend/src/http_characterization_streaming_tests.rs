@@ -7927,6 +7927,8 @@ async fn sse_historical_stream_of_a_client_that_leaves_leaves_no_tick_and_no_tas
     })
     .await;
     rewind_the_gate(&gate).await;
+    // the range query that plans the stream passes; the first chunk query is held
+    allow_chunks(&gate, 0).await;
     let mut open = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     endpoint.cut();
