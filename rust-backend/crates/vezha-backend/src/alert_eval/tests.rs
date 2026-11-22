@@ -923,6 +923,25 @@ fn crafted_label_values_can_collide_in_the_dimension_hash() {
     );
 }
 
+#[test]
+fn the_dimension_hash_value_is_pinned_for_known_label_sets() {
+    // VEZHA-115 QA (B): the format test above pins the width and the alphabet only; this pins the
+    // VALUE. The hash is the key of the Redis windows and the `dim_hash` of every stored incident,
+    // so any change of the input text (the separators, the key order, the case), of the digest or
+    // of the number of bytes kept orphans both, whatever the width still is. The expected values
+    // were computed outside the code under test: `printf 'mount=/' | sha256sum`, first 16 hex
+    // characters (8 bytes) of the digest of the `k=v,k=v` text with the keys sorted.
+    fn pinned(set: &[(&str, &str)], expected: &str) {
+        assert_eq!(compute_dim_hash(&labels(set)), expected, "{set:?}");
+    }
+    pinned(&[("mount", "/")], "ad5c8b8f9b354048");
+    pinned(&[("iface", "eth0")], "a0f11d8fd3b9020a");
+    // keys sorted: `device=sda,mount=/data`, whatever the order they come in
+    pinned(&[("mount", "/data"), ("device", "sda")], "b405491683d94505");
+    pinned(&[("a", "1"), ("b", "2")], "06beefe2b477ff1d");
+    assert_eq!(compute_dim_hash(&labels(&[])), "default");
+}
+
 // ---------------------------------------------------------------------------
 // The sliding window (Redis stub)
 // ---------------------------------------------------------------------------
