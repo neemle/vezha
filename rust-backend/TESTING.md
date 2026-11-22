@@ -747,6 +747,66 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- Issuing a licence to a server (VEZHA-85): `POST servers/{id}/issue-license` refuses before it
+  writes: a level outside the create route's set (`Total`, `Level360`, `Level720`, `Free`, the
+  same `is_valid_license_level`) is a 400 `0x00080040`, an end date before the start date a 400
+  `0x00080041` (the same day stays a 0-month licence, as the create route's 0 months does; the
+  badly formed dates keep `0x00080035` / `0x00080036`, an unknown server its 404 first). The
+  writes are ONE statement (`ISSUE_LICENSE_SQL`, a `WITH` in the manner of `redeem_join_otp_sql`:
+  the activation of ingestion, which locks the server's row, the deactivation of the server's
+  current assignments with `deactivated_at = CURRENT_DATE`, the licence insert and the
+  assignment insert; the response row is read from the same statement), so the shared single
+  connection never sees a half-done issue and no `BEGIN` is used. The server therefore ends with
+  exactly one active assignment, the new licence's. The audit table is not written, today and
+  before. Three VEZHA-46 snapshots changed (the defects they pinned): `issue_license_ok`
+  (active assignments of web-01 `2 -> 3` became `2 -> 1`, the response is unchanged),
+  `issue_license_accepts_an_unknown_level` became `issue_license_refuses_an_unknown_level` (201 ->
+  400, licences `8 -> 8`) and `issue_license_end_before_start_gets_zero_months` became
+  `issue_license_refuses_an_end_before_the_start` (201 -> 400, `8 -> 8`); the new case
+  `issue_license_of_one_day_is_a_zero_month_licence` pins the boundary, and the matrix, the
+  ignored-server and the date-arithmetic snapshots did not change. Tests at the end of
+  `http_characterization_admin_tests.rs` prove the rest: every refused level and date leaves the
+  licences, assignments, ingest mode and audit rows byte for byte as they were; every valid level
+  still issues; a repeated issue leaves one active assignment each time and keeps the replaced
+  ones (deactivated today); four concurrent issues for two servers leave one active assignment
+  each and one assignment per licence; a trigger raising on the assignment insert leaves no
+  licence and changes nothing else; the VEZHA-162 resolver sees the new licence and no longer the
+  replaced one; a non-admin gets the same bytes whatever the body; and a plain-tier test reads
+  that the issue is one statement run once, after the refusals.
+  VEZHA-85 QA added three DB tests and recorded what the statement does NOT do (owner
+  decisions, nothing below is changed): (1) TWO BACKEND REPLICAS. The statement is atomic and,
+  on one backend's shared connection, serial; two sessions are not: READ COMMITTED takes the
+  snapshot when a statement starts, the second waits on the server row the first locked, and
+  when it goes on it still does not see the first's new assignment, so BOTH stay active. An
+  advisory lock inside the statement (`pg_advisory_xact_lock` in the first step) was tried and
+  changes nothing (the snapshot is older than the lock; the test below stayed green with it).
+  Closing it needs a lock taken BEFORE the statement (a second statement: on the shared
+  connection that is a session lock that a cancelled request would leak) or a database
+  guarantee: a partial unique index on `server_license_assignments (server_id) WHERE
+  deactivated_at IS NULL` (a migration, which also needs the servers that already hold two,
+  VEZHA-86, cleaned first; the loser would then get a 500 and nothing written).
+  `a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap`
+  pins it with two sessions, deterministically (the first runs the route's statement in an open
+  transaction, the route waits on the row, the first commits) and flips when a guard lands.
+  (2) A FUTURE START DATE. The issue deactivates, today, EVERY assignment of the server that is
+  not deactivated (the ones in force AND the ones still pending, which is what
+  `assign_license_to_server` does and says), and the new assignment activates on the licence's
+  start date. A start date in the future therefore leaves the server with NO licence until that
+  day, and an ignored server is switched to 'Active' anyway (both as `assign_license_to_server`
+  leaves a gap; before this ticket the issue kept the old assignment, which was the double
+  active one). Options for the owner: (a) keep this (the new licence replaces the old at once,
+  simple, what the pin `a_future_start_replaces_every_current_and_pending_assignment_today`
+  records); (b) deactivate the old assignments only when the start date is today or past, and
+  otherwise keep them until the start (then the server holds two non-deactivated assignments
+  for a while and `deactivated_at IS NULL` no longer means "the one"); (c) set the old
+  assignments' `deactivated_at` to the start date (needs the resolver to read the date:
+  `licence_resolver::in_force` only asks whether it is set). (3) DURATION. The request has no
+  `durationMonths` (it is computed from the two dates), so the create route's `0x0008003A`
+  ("durationMonths must be between 0 and 1200") does not apply as worded, and `0x0008003B` ("end
+  date is out of range") is about start + duration: dates more than 1200 months apart (up to
+  `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
+  wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
+  (no audit row, no other server, licence or assignment touched).
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
@@ -944,17 +1004,18 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   acknowledges it, and lets the evaluator resolve it.
 - **Incident visibility (VEZHA-123).** The incident list and the three by-id reads (the incident,
   its events, its metric samples) apply ONE predicate (`src/incident_visibility.rs`: a Viewer sees
-  the global incidents, a Manager the global ones and those of the servers they are targeted on,
-  an Admin, the Owner and a platform admin everything). An incident the list hides from a caller
+  the global incidents, a Manager the global ones and those of the rules that target them
+  (VEZHA-122, the next entry), an Admin, the Owner and a platform admin everything). An incident the list hides from a caller
   answers a by-id read like an unknown id: 404, the route's own code (`0x00040005`, `0x0004000B`,
   `0x00040012`), the same bytes, after the 401 / 403 of the access checks. The Viewer rows of
   `matrix_get_incident`, `matrix_get_incident_events` and `matrix_get_incident_metrics` and the
   case `get_incident_as_viewer_of_a_non_global_incident_is_not_found` pin that (they pinned the
   bypass before); dedicated database tests in the suite file compare the list with the three
   reads for every role (`every_incident_the_list_returns_is_readable_by_id_and_every_hidden_one_is_not`)
-  and the hidden answer with the unknown-id answer byte for byte. The Manager's filter joins on
-  the cluster, not on the server (VEZHA-122, not changed here): the by-id reads inherit that
-  behaviour with the list. QA added: the list is compared page by page (sizes 1..100, page 0, one
+  and the hidden answer with the unknown-id answer byte for byte. The Manager's filter used to
+  join on the cluster, not on the incident's rule (one rule targeting the Manager showed them
+  every non-global incident of the cluster); VEZHA-122 replaced it, in that one place, by the
+  rule of the next entry, so the list and the by-id reads changed together. QA added: the list is compared page by page (sizes 1..100, page 0, one
   past the end, the default window) with the three queries it replaced, kept verbatim in the suite
   file, for every role over the fixture plus edge incidents (no server, a dangling server, a server
   of another cluster, global ones, a deleted rule, a rule group, another cluster's global one) with
@@ -969,6 +1030,82 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   single query (a timing difference); the 403 an outsider gets for an incident of a cluster it
   cannot access, against the 404 of an unknown id, is the access check that runs first, a larger
   existence signal than the timing one (owner decision).
+- **What a Manager sees of the incidents of a cluster (VEZHA-122).** The data model decides it.
+  An alert rule (`alert_rules`) belongs to ONE cluster, has an optional `target_user_id` (the
+  member the rule is for; the frontend rule form has one "for" member selector) and an optional
+  `group_id`, and has NO server filter: it is evaluated on the telemetry of EVERY server of its
+  cluster (`dimension_filter_json` narrows by metric label, not by server). An incident
+  (`incidents`) has NO `rule_id` column: the evaluator stores the rule that opened it as
+  `metadata_json.rule_id` (a rule incident, `fire_incident`) or the AND-group as
+  `metadata_json.group_id` (a group incident, `fire_group_incident`; it has no single rule), plus
+  the `server_id` it fired for. So a rule reaches a server only through the incidents it opened,
+  and the join is on the incident's rule, never on the cluster. The rule: **a Manager sees the
+  global incidents of the cluster and the non-global ones that a rule of THIS cluster whose
+  `target_user_id` is the Manager opened**, that is (a) `metadata_json.rule_id` is the id of such
+  a rule, or (b) `metadata_json.group_id` is the `group_id` of such a rule (a group incident is
+  shown to a Manager that a member rule of the group targets: the group itself has no target, but
+  the member rule the Manager is for is one of the conditions that fired it). The incident's
+  `server_id` is not consulted (the rule covers every server of its cluster, and an incident
+  stays the rule's when its server is gone). Everything else is hidden from a Manager unless it
+  is global: no `metadata_json`, metadata that is not JSON or not an object, neither key, or a
+  key that is not the id of a rule of this cluster that targets the Manager (a deleted rule; a
+  deleted group, since deleting a group detaches its rules; a rule of another cluster; a rule
+  that targets someone else or nobody; a rule the Manager only CREATED) is a dangling reference
+  and hides the incident. The decision follows the rule as it is NOW: re-targeting or deleting a
+  rule hides its incidents from the Manager at once, and targeting a Manager shows them the
+  incidents the rule already opened. Metadata text is tested with `pg_input_is_valid` before it
+  is cast, so one malformed row hides itself and cannot fail the list (PostgreSQL 16 or later;
+  the pinned image is 18). The predicate is `IncidentVisibility::ManagerScope` in
+  `src/incident_visibility.rs`, the only place; Viewer, Admin, Owner and platform admin are
+  unchanged. Owner notes, not changed here: a Manager can still acknowledge any non-global
+  incident of the cluster by id (VEZHA-124); a Manager targeted by one rule sees that rule's
+  incidents on every server of the cluster, which is the rule's own reach.
+
+  QA of VEZHA-122 (text only; the first two are owner notes, not changed here):
+  - *Group incidents, the alternative.* A group (`alert_rule_groups`) has no target column, the
+    frontend group form has none (`CreateAlertRuleGroupDto`: name, cooldown, channels), and the
+    evaluator notifies a group's incident to the group's CREATOR (`NotifyTo::group`), not to the
+    members' targets; a rule that is a member of a group never fires on its own (`fire_incident` is
+    skipped for a rule with a `group_id`). So the only place a Manager can be "for" a group
+    incident is the `target_user_id` of a member rule, which is the reading kept here. The
+    alternative is "a group incident follows the group's creator": a Manager who created a group
+    would see its incidents (they are the one notified), a Manager targeted by a member rule would
+    not. Not chosen: it would show a group incident to whoever created the group, while a rule
+    incident is not shown to the creator of its rule either (the rule above); changing it is one
+    more branch in `IncidentVisibility::condition` (`alert_rule_groups.user_id`).
+  - *Notified is not visible.* A rule with no target notifies its creator (`NotifyTo::recipient`),
+    and a group incident its creator, but the rule above shows a Manager only what a rule that
+    TARGETS them opened: a Manager who created an untargeted rule (or a group) is mailed a link to
+    an incident that answers 404 to them. This follows the ticket's rule ("hidden unless global");
+    whether the creator should see it is an owner decision.
+  - *Cost.* Every metadata value is read once per incident (two `->>` of one parse each) and the
+    rules that target the caller are read once into a hash (`hashed SubPlan`, one loop): an
+    uncorrelated `(cluster, id text) IN (SELECT ...)`, not a correlated `EXISTS`. The first version
+    (a correlated `EXISTS` over `alert_rules`, the shape the pre-VEZHA-122 predicate also had in
+    its own way) re-scanned the rules and re-parsed the JSON for every (incident, rule) pair.
+    Measured on a disposable PostgreSQL 18.6, one cluster, 6,000 incidents (+3,000 of another
+    cluster), 400 rules (41 target the Manager), `EXPLAIN (ANALYZE)` of the count and of the page:
+    before this ticket (cluster join) 2.4 s each, VEZHA-122 as first written 3.5 s each (the list
+    request 3.1 s median against 0.06 s for an Admin), now 0.054 s each (request 0.17 s). At
+    60,000 incidents and 2,000 rules (201 target the Manager): 0.27 s each (request 0.6 s; an Admin
+    0.07 s): linear in the cluster's incidents, as the Admin's count is, plus one JSON read each.
+    No index: the cost is the per-row JSON read, not a missing access path, and an expression index
+    would need a schema change for a cost that stays linear. A test pins the plan shape
+    (`the_manager_condition_probes_a_hash_of_the_targeting_rules_and_never_rescans_them_per_incident`).
+  - *PostgreSQL 16 or later.* `pg_input_is_valid` exists from 16 on; on 15 or older the Manager
+    list and the three by-id reads would answer 500 (unknown function). Every environment in the
+    repository is 18: the CI/test image `neemle/pg.lite:18` (18.6, `scripts/ci/start-postgres.sh`,
+    `scripts/test-db.sh`), `docker-compose.yml` (`postgres:18`, `timescale/timescaledb:latest-pg18`)
+    and `stack/stack.yml` (`postgres:18-alpine`). A deployment on an older server must be upgraded
+    first.
+  - *Edges kept.* Ids are compared as text, exactly as the evaluator writes them (lower-case,
+    `Uuid::to_string`): metadata that spells an id in upper case, nests it, or puts a rule id in
+    the group slot (or the reverse) follows nothing. The in-memory fallback (no database) never
+    filtered by role and still does not. `alert_eval.rs` `resolve_stale_incidents` still casts
+    `metadata_json::JSONB` without the validity guard: one row whose metadata is not JSON (the
+    evaluator itself writes none; `unwrap_or_default` of its own serialisation would write an empty
+    text) fails that query for the whole server on every telemetry batch; left alone as outside this
+    ticket (`alert_eval.rs` is out of its scope).
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
