@@ -7828,7 +7828,7 @@ async fn list_incidents_by_cluster(
 
         // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
         // Viewer: only global incidents
-        // Manager: global + incidents of the servers they are targeted on
+        // Manager: global + incidents of the rules (or rule groups) that target them (VEZHA-122)
         // Admin/Owner: all
         let visibility =
             incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
