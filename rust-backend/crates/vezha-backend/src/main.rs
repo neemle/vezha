@@ -19403,6 +19403,9 @@ async fn run_terminal_local_with_audit(
         // is still greppable as "(unset)".
         #[allow(unused_assignments)]
         let mut break_reason: &'static str = "(unset)";
+        // the channel of the tunnel was closed by the hub: the agent's stream ended, or the agent
+        // reported the session over (VEZHA-147); the browser is told, see below
+        let mut agent_side_over = false;
         loop {
             tokio::select! {
                 data = tunnel_rx.recv() => {
@@ -19426,6 +19429,7 @@ async fn run_terminal_local_with_audit(
                         }
                         None => {
                             break_reason = "tunnel_rx-closed";
+                            agent_side_over = true;
                             break;
                         }
                     }
@@ -19509,6 +19513,11 @@ async fn run_terminal_local_with_audit(
         // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
         if tunnel_guard.closed_for_stall() {
             tell_stalled_browser(socket).await;
+        } else if agent_side_over {
+            // (VEZHA-147) a normal close frame, as for a relayed tunnel (VEZHA-240); the bytes
+            // queued before the channel closed were relayed above. The reason tells a session
+            // the agent ended (no reconnect) from an ended stream (reconnect).
+            tell_browser_agent_side_over(socket, tunnel_guard.agent_ended_session()).await;
         }
     }
     // The stream that owned the session ended (the hub closed the tunnel, VEZHA-199): the
@@ -19579,6 +19588,12 @@ async fn run_terminal_nats_with_audit(
                             // VEZHA-240: the node that held the agent's stream says it ended
                             grpc_modes::TunnelOutVerdict::Closed => {
                                 tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            // VEZHA-147: the agent reported the session over: the close
+                            // reason the frontend does not reconnect on
+                            grpc_modes::TunnelOutVerdict::Ended => {
+                                tell_browser_session_ended(socket).await;
                                 break;
                             }
                             grpc_modes::TunnelOutVerdict::Payload => {}
@@ -19780,6 +19795,9 @@ async fn relay_local_loop(
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await; // skip immediate first tick
+    // the hub closed the channel: the agent's stream ended or the agent reported the session over
+    // (VEZHA-147)
+    let mut agent_side_over = false;
     loop {
         tokio::select! {
             data = tunnel_rx.recv() => {
@@ -19792,7 +19810,10 @@ async fn relay_local_loop(
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        agent_side_over = true;
+                        break;
+                    }
                 }
             }
             msg = socket.next() => {
@@ -19811,6 +19832,8 @@ async fn relay_local_loop(
     // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
     if tunnel_guard.closed_for_stall() {
         tell_stalled_browser(socket).await;
+    } else if agent_side_over {
+        tell_browser_agent_side_over(socket, tunnel_guard.agent_ended_session()).await;
     }
 }
 
@@ -19876,13 +19899,36 @@ const AGENT_GONE_CLOSE_CODE: u16 = 1000;
 /// The reason of that close frame.
 const AGENT_GONE_CLOSE_REASON: &str = "the agent's connection ended";
 
-/// Tells the browser of a NATS-relayed tunnel that the agent's stream ended, with a normal close
-/// frame, bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
+/// Tells the browser of a tunnel whose agent's STREAM ended (a NATS-relayed tunnel, VEZHA-240; a
+/// local tunnel whose channel the hub closed, VEZHA-147) with a normal close frame and the reason
+/// the frontend reconnects on; a session the agent ended has its own reason
+/// ([`tell_browser_session_ended`]). Bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
 /// cleanup as for a stop and drops the socket).
 async fn tell_browser_agent_gone(socket: &mut WebSocket) {
+    tell_browser_close(socket, AGENT_GONE_CLOSE_REASON).await;
+}
+
+/// The same close frame with the reason of a session the AGENT reported over (VEZHA-147): the
+/// frontend reconnects after any other close, never after this one (a shell that exited must not
+/// respawn in a loop).
+async fn tell_browser_session_ended(socket: &mut WebSocket) {
+    tell_browser_close(socket, grpc_modes::SESSION_ENDED_CLOSE_REASON).await;
+}
+
+/// The close frame of a local tunnel whose channel the hub closed (VEZHA-147): the session-ended
+/// one when the agent reported the session over, the stream-end one otherwise.
+async fn tell_browser_agent_side_over(socket: &mut WebSocket, session_ended: bool) {
+    if session_ended {
+        tell_browser_session_ended(socket).await;
+    } else {
+        tell_browser_agent_gone(socket).await;
+    }
+}
+
+async fn tell_browser_close(socket: &mut WebSocket, reason: &'static str) {
     let frame = axum::extract::ws::CloseFrame {
         code: AGENT_GONE_CLOSE_CODE,
-        reason: AGENT_GONE_CLOSE_REASON.into(),
+        reason: reason.into(),
     };
     let _ = tokio::time::timeout(
         STALLED_TUNNEL_CLOSE_WAIT,
@@ -20035,6 +20081,12 @@ async fn relay_nats_loop(
                             // VEZHA-240: see run_terminal_nats_with_audit
                             grpc_modes::TunnelOutVerdict::Closed => {
                                 tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            // VEZHA-147: the agent reported the session over: the close
+                            // reason the frontend does not reconnect on
+                            grpc_modes::TunnelOutVerdict::Ended => {
+                                tell_browser_session_ended(socket).await;
                                 break;
                             }
                             grpc_modes::TunnelOutVerdict::Payload => {}

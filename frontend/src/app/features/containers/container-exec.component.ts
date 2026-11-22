@@ -161,6 +161,12 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
         const note = this.translate.instant('accessRevoked.terminalNote');
         this.terminal?.write(`\r\n\x1b[31m${note}\x1b[0m\r\n`);
       },
+      // VEZHA-147: see terminal.component.ts: the exec session ended for good.
+      onSessionEnded: () => {
+        this.restartBanner.hide();
+        this.connected.set(false);
+        this.terminal?.write('\r\n\x1b[33m[session ended]\x1b[0m\r\n');
+      },
       onOpen: () => {
         this.connected.set(true);
         this.sendResize();
