@@ -11355,6 +11355,16 @@ async fn delete_global_geo_block(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The four user PUTs (license, pause, ip-policy, role; VEZHA-87) share one shape: ONE UPDATE that
+/// skips a deleted account (`AND deleted_at IS NULL`, so a deleted or unknown id is the route's own
+/// 404 and nothing is written) and RETURNS the whole row with `blocked_at` / `deleted_at`. The
+/// answer and the in-memory user entry are both built from that row, so a blocked account shows
+/// its real `blockedAt` and the cache never gets a default for the two columns. The row lock the
+/// UPDATE takes makes a block or a delete that commits first visible to it. The cache write comes
+/// AFTER the UPDATE's commit and is a blind insert on purpose: re-reading the row under the store
+/// write lock would hold that lock across a database round trip (a stalled connection would then
+/// freeze every request that touches the store), so the two out-of-order cache writes this leaves
+/// open are an OWNER NOTE in `TESTING.md` (VEZHA-87 TL review), not a fix.
 async fn update_user_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11376,9 +11386,10 @@ async fn update_user_license(
             .query_opt(
                 "UPDATE app_users \
                  SET license_level = $2, license_expires_at = $3 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.license_level, &license_expires_at],
             )
             .await
@@ -11400,6 +11411,7 @@ async fn update_user_license(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x00080017, "user not found"))?;
 
     user.license_level = payload.license_level;
@@ -11424,9 +11436,10 @@ async fn update_user_pause(
             .query_opt(
                 "UPDATE app_users \
                  SET platform_paused = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.paused],
             )
             .await
@@ -11448,6 +11461,7 @@ async fn update_user_pause(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x00080019, "user not found"))?;
 
     user.platform_paused = payload.paused;
@@ -11477,9 +11491,10 @@ async fn update_user_ip_policy(
             .query_opt(
                 "UPDATE app_users \
                  SET ip_mismatch_policy = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.ip_mismatch_policy],
             )
             .await
@@ -11501,6 +11516,7 @@ async fn update_user_ip_policy(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x0008001C, "user not found"))?;
 
     user.ip_mismatch_policy = payload.ip_mismatch_policy;
@@ -11526,11 +11542,11 @@ async fn update_user_role(
         let row = client
             .query_opt(
                 "UPDATE app_users SET is_admin = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, \
                            created_at, license_level, \
                            license_expires_at, platform_paused, \
-                           ip_mismatch_policy",
+                           ip_mismatch_policy, blocked_at, deleted_at",
                 &[&user_id, &payload.is_platform_admin],
             )
             .await
@@ -11551,6 +11567,7 @@ async fn update_user_role(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x0008001F, "user not found"))?;
 
     user.is_admin = payload.is_platform_admin;
