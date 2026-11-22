@@ -1251,6 +1251,27 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   `the_acknowledge_is_one_statement...`); the audit insert reading from the incident instead of
   from `acked` (an unconditional row) fails the second-acknowledge, both parallel tests and the
   plain test.
+
+  QA of VEZHA-124 (three tests, text only otherwise; the first is an owner note, not changed here):
+  - *The audit failure policy differs from VEZHA-214.* Every other audit row of the backend is
+    written by `write_audit_log`, whose failure is only counted and never fails the call; the
+    acknowledge is now the one route whose audit row is part of an atomic statement, so a failing
+    audit insert answers 500 `0x00FF0002` (the database's text is not shown) and acknowledges
+    nothing (no event, no row, the caller can retry), and the failure is logged by `db_error` but
+    not counted in `audit_write_failures`. The alternative (the audit row from a second statement)
+    cannot give "exactly one audit row" without a transaction, which the shared connection does not
+    allow. Pinned by `a_failing_audit_insert_fails_the_acknowledge_and_acknowledges_nothing`.
+  - *The hidden answer is the unknown-id answer in every header*, not only the content type that
+    `wire_bytes` compares: `a_hidden_incident_answers_the_acknowledge_with_every_header_of_an_unknown_id`.
+  - *An ended incident acknowledged later lists its event after the `AutoResolved` one* (the events
+    route orders by `created_at`) and keeps its end:
+    `acknowledging_an_ended_incident_lists_its_event_after_the_resolution`.
+  - *Planted failures of the QA* (run once, not kept): the event insert not reading from `acked`
+    fails the second-acknowledge test, both parallel tests and the events-route test; the
+    visibility check moved AFTER the write fails only
+    `a_manager_acknowledges_what_a_rule_of_theirs_opened...` (its `a refusal writes nothing`
+    assertion; the by-id consistency test checks the answer, not the footprint) and the plain order
+    test.
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
