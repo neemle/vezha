@@ -185,7 +185,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "create_alert_rule_refuses_a_group_of_another_cluster / create_alert_rule_refuses_a_group_that_does_not_exist / update_alert_rule_refuses_a_group_of_another_cluster / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_refuses_a_target_user_outside_the_cluster",
-        "FIXED for new input by VEZHA-108 (this entry used to pin the gaps: a rule accepted any groupId, a group of ANOTHER cluster or one that does not exist, and any targetUserId): POST and PUT alert-rules now answer 400 0x00050023 for a groupId that is not a group of the rule's cluster (one answer, the same bytes, for a group of another cluster and for one that does not exist) and 400 0x00050024 for a targetUserId who is not a member of the cluster (owner, member, access-grant holder or platform admin: the dispatch's own check, VEZHA-132), checked after the 401/403/404 gates and the older body checks, before anything is written; PUT checks the target but still does not store it (VEZHA-119). A rule STORED before the check with such a reference is untouched: the evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist still never fires and nothing reports it (TESTING.md has the read-only SQL that finds them)",
+        "FIXED for new input by VEZHA-108 (this entry used to pin the gaps: a rule accepted any groupId, a group of ANOTHER cluster or one that does not exist, and any targetUserId): POST and PUT alert-rules now answer 400 0x00050023 for a groupId that is not a group of the rule's cluster (one answer, the same bytes, for a group of another cluster and for one that does not exist) and 400 0x00050024 for a targetUserId who is not a member of the cluster (owner, member, access-grant holder or platform admin: the dispatch's own check, VEZHA-132), checked after the 401/403/404 gates and the older body checks, before anything is written; PUT checks the target the same way and, since VEZHA-119, stores it. A rule STORED before the check with such a reference is untouched: the evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist still never fires and nothing reports it (TESTING.md has the read-only SQL that finds them)",
     ),
     (
         "alert_eval::tests::a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_300_seconds_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity / alert_eval::tests::dev111 / an_alert_rule_group_incident_is_published_named_resolved_and_shown_on_the_production_code_path",
@@ -217,8 +217,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED by VEZHA-117 (this entry used to pin that POST notifications/channels echoed `displayName` in its answer but never stored it: the probe showed channels with a display name 2 -> 2 and the next list showed null): the same INSERT now stores it, so the probe shows 2 -> 3, the answer shows the stored value and the list shows the same. The display name has exactly the rules of PUT display-name, which are the JSON extractor's alone: a string (a number, boolean, array or object is refused with the extractor's 422; `null` or an absent field means no name and stays NULL), with no length, trim or character rule, so an empty name is stored as `\"\"`, as PUT stores it. Unchanged: the answer's shape, authorisation first, the VEZHA-127 validation order and codes, the per-user cap. Proven by the snapshot and the tests in channel_config_route_tests (VEZHA-117)",
     ),
     (
-        "update_alert_rule_cannot_change_the_target_user_or_clear_the_group / update_group_cannot_clear_the_channels",
-        "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots (VEZHA-119)",
+        "update_alert_rule_null_clears_the_target_user_and_the_group / update_group_null_clears_the_channels",
+        "FIXED by VEZHA-119 (these two cases used to pin the defect under the names `update_alert_rule_cannot_change_the_target_user_or_clear_the_group` and `update_group_cannot_clear_the_channels`: `groupId: null` and an absent groupId were the same, so a rule could leave a group only by the group being deleted; the `targetUserId` of a rule update was checked and dropped; a group's channelsJson could not be cleared, COALESCE kept the old value): PUT of a rule or a group now tells an ABSENT field (keep) from an explicit `null` (clear) for `groupId`, `channelsJson` and the rule's `targetUserId`, and a rule update STORES a `targetUserId` that passed create's check (0x00050024). The probes show rules attached to a group 3 -> 2 and rules targeting the manager 1 -> 0; the group answer shows `channelsJson: null`. What stays: a blank `channelsJson` text clears like `null`; an empty text is still no uuid for an id; a rule GROUP has no target user (no column, no field on create), so a `targetUserId` in a group body is not a field. Proven by the snapshots and alert_rule_clear_tests (VEZHA-119)",
     ),
     (
         "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once / the_same_incident_names_its_server_alike_on_the_list_the_read_and_the_acknowledge_for_every_role (dedicated test)",
@@ -1062,7 +1062,7 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .json("{}")
             .own_db(),
-        case("update_alert_rule_cannot_change_the_target_user_or_clear_the_group", "PUT",
+        case("update_alert_rule_null_clears_the_target_user_and_the_group", "PUT",
             "/api/clusters/{cluster_id}/alert-rules/{manager_rule_id}")
             .bearer_of(Manager)
             .json(r#"{"targetUserId":null,"groupId":null}"#)
@@ -1290,7 +1290,7 @@ fn group_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .json(UPDATE_GROUP_BODY)
             .own_db(),
-        case("update_group_cannot_clear_the_channels", "PUT", GROUP)
+        case("update_group_null_clears_the_channels", "PUT", GROUP)
             .bearer_of(Manager)
             .json(r#"{"channelsJson":null}"#)
             .own_db(),
