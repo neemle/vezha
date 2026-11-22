@@ -182,8 +182,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-240: the node that holds the agent's stream publishes an empty `vezha.tunnel-out.<session>.closed.<server id>` for each relayed session it recorded when that stream ends or is replaced, and both relay loops end on it with a normal close frame; proof: `a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends` and its neighbours; what stays open: the message is best effort, so a lost one leaves the 209 s behaviour described below, and an older browser node forwards it as one empty frame and keeps that behaviour). The defect as found: a tunnel relayed over NATS (the browser on one node, the agent's stream on another) was NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the session watchdog ends it (only on a revoked session), or when its relay gives up after 6 re-subscriptions to a silent subject: measured 209 s after the stream ended (VEZHA-199 QA; a LIVE idle agent sends a heartbeat frame about every 6 s, so a live idle terminal is not closed by this), whichever comes first: a user who types in the meantime gets nothing back. No existing message can carry the end: the relay loops of the browser node forward every message on `vezha.tunnel-out.{session}.>` to the socket as a binary frame and read nothing from the subject, so an empty or EOF frame would only reach the user's terminal. Follow-up (VEZHA-199 TL): the node that holds the stream records the relayed sessions it starts (the `start-*` messages of `vezha.tunnel.{server}.to-agent.{session}.start-*`) with the registration's generation and, when that generation ends or is replaced, publishes a message on a new subject of the same family, `vezha.tunnel-out.{session}.closed`; the browser node's relay loops, already subscribed to `vezha.tunnel-out.{session}.>`, end on a message whose subject ends in `.closed` (an older browser node forwards it as one empty frame). Proof: code reading, and the live measurement of the QA (VEZHA-199)",
     ),
     (
-        "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
-        "SEVERITY LOW. `activeVncSessions` is the constant 0 (an open VNC session is not counted), and `activeTerminalSessions` pairs a TerminalClose with EVERY earlier TerminalOpen of the same user and server, so closing one of two concurrent terminals makes both stop counting; sessions that die without a close row (a backend restart) count as active for 24 h. Proof: test (VEZHA-149)",
+        "the_dashboard_counts_live_sessions_from_the_tunnel_registry / the_dashboard_drops_the_sessions_of_an_ended_agent_stream / the_dashboard_ignores_terminal_audit_rows",
+        "SEVERITY LOW now (the defects are FIXED by VEZHA-149: `activeVncSessions` was the constant 0, and `activeTerminalSessions` paired a TerminalClose with EVERY earlier TerminalOpen audit row of the same user and server, so closing one of two concurrent terminals made both stop counting, and a session that died without a close row (a backend restart) counted as active for 24 h). Both fields are now the number of live tunnels of that kind in the hub's registry, one entry per session, plus the sessions relayed over NATS whose browser socket is on this node; a close takes one session off, the end or replacement of an agent stream takes off the tunnels it closes, and the audit log is not read. What stays: the counts are per backend node (a second business-api replica counts its own browser sockets only), and a docker-exec session is counted by neither field. Proof: tests (VEZHA-149)",
     ),
     (
         "historical_stream_viewer_is_denied / historical_stream_manager_is_denied vs matrix_live_telemetry",
@@ -4778,19 +4778,13 @@ async fn sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_i
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc() {
+async fn the_dashboard_counts_live_sessions_from_the_tunnel_registry() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let addr = built.socket().await.addr();
     // two terminals of the same user on the same server, and one VNC session
-    let (_first, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (mut first, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     let (mut second, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
-    let (_vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
-        "2",
-    )
-    .await;
+    let (mut vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
 
     let WsOutcome::Open(mut dashboard, _) =
         ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
@@ -4801,34 +4795,93 @@ async fn the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts
         WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
         other => panic!("{other:?}"),
     };
-    let first_frame = frame(dashboard.expect_data("a snapshot", STEP).await);
-    assert_eq!(first_frame["activeTerminalSessions"], 2);
-    // a VNC session is open, and the dashboard says 0 (the field is a constant)
-    assert_eq!(first_frame["activeVncSessions"], 0);
-
-    // one of the two terminals closes: the SQL pairs a close with EVERY earlier
-    // open of the same user and server, so BOTH stop counting while the first
-    // terminal is still open
-    second.send_close(1000, "bye").await;
-    wait_for_count(
-        &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
-        "1",
-    )
-    .await;
-    within(
-        "a snapshot without the open terminal",
-        Duration::from_secs(15),
-        async {
+    // the next snapshots until one carries `(terminals, vnc)`; every snapshot on the way is one of
+    // the `allowed` pairs (a count never jumps over a state it must pass through)
+    let mut wait_for = async |what: &str, want: (i64, i64), allowed: &[(i64, i64)]| {
+        within(what, Duration::from_secs(20), async {
             loop {
                 let snapshot = frame(
                     dashboard
                         .expect_data("a snapshot", Duration::from_secs(10))
                         .await,
                 );
-                if snapshot["activeTerminalSessions"] == 0 {
+                let seen = (
+                    snapshot["activeTerminalSessions"]
+                        .as_i64()
+                        .expect("a number"),
+                    snapshot["activeVncSessions"].as_i64().expect("a number"),
+                );
+                if seen == want {
                     return;
                 }
+                assert!(
+                    allowed.contains(&seen),
+                    "{what}: saw {seen:?} in {snapshot}"
+                );
+            }
+        })
+        .await;
+    };
+    // the VNC session is counted (it was the constant 0), next to both terminals
+    wait_for("two terminals and a VNC session", (2, 1), &[(2, 1)]).await;
+
+    // one of the two terminals closes: ONE is taken off, the other terminal and the VNC session
+    // stay counted (the audit-row SQL took both terminals off)
+    second.send_close(1000, "bye").await;
+    wait_for("one terminal closed", (1, 1), &[(2, 1), (1, 1)]).await;
+    // the VNC session closes: the terminal stays
+    vnc.send_close(1000, "bye").await;
+    wait_for("the VNC session closed", (1, 0), &[(1, 1), (1, 0)]).await;
+    // the last terminal closes: back to 0 and 0
+    first.send_close(1000, "bye").await;
+    wait_for("everything closed", (0, 0), &[(1, 0), (0, 0)]).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_drops_the_sessions_of_an_ended_agent_stream() {
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let (_terminal, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (_vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    let WsOutcome::Open(mut dashboard, _) =
+        ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
+    else {
+        panic!("the dashboard refused a platform admin");
+    };
+    let counts = |event: WsEvent| match event {
+        WsEvent::Text(text) => {
+            let snapshot: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            (
+                snapshot["activeTerminalSessions"]
+                    .as_i64()
+                    .expect("a number"),
+                snapshot["activeVncSessions"].as_i64().expect("a number"),
+            )
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        counts(dashboard.expect_data("a snapshot", STEP).await),
+        (1, 1)
+    );
+    // the agent's stream ends with both sessions open: the hub closes their tunnels, so the
+    // dashboard drops them (the browsers' sockets are still being closed)
+    built.agent.as_mut().expect("a fake agent").disconnect();
+    within(
+        "a snapshot without the sessions of the ended stream",
+        Duration::from_secs(20),
+        async {
+            loop {
+                let seen = counts(
+                    dashboard
+                        .expect_data("a snapshot", Duration::from_secs(10))
+                        .await,
+                );
+                if seen == (0, 0) {
+                    return;
+                }
+                assert!(seen == (1, 1), "a count in between: {seen:?}");
             }
         },
     )
@@ -8989,14 +9042,16 @@ async fn tunnel_terminal_audit_rows_carry_the_socket_peer_when_no_proxy_is_trust
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {
+async fn the_dashboard_ignores_terminal_audit_rows() {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Plain, &dirs).await;
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "dashboard-window")
         .await
         .expect("connect");
     let fixture = built.fixture.as_ref().unwrap();
-    // a terminal opened 2 h ago and one opened 30 h ago, neither closed
+    // a terminal opened 2 h ago and one opened 30 h ago, neither closed (a session that died
+    // with its process leaves exactly this): no tunnel is open, so nothing is live. Before
+    // VEZHA-149 the dashboard counted the row of the last 24 hours as an active session.
     for age in ["2 hours", "30 hours"] {
         client
             .execute(
@@ -9019,7 +9074,8 @@ async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {
         panic!("not a text frame");
     };
     let snapshot: serde_json::Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(snapshot["activeTerminalSessions"], 1, "{snapshot}");
+    assert_eq!(snapshot["activeTerminalSessions"], 0, "{snapshot}");
+    assert_eq!(snapshot["activeVncSessions"], 0, "{snapshot}");
 }
 
 #[tokio::test]
