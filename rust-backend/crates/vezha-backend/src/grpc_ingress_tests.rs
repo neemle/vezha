@@ -5606,6 +5606,213 @@ async fn a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_p
     drop(agent);
 }
 
+/// The hello shapes a peer can send for ONE id (VEZHA-158 QA): a bare id, proof fields of every
+/// kind of wrong, a signature made with a guessed secret. The shape number picks the shape, so
+/// that the same shape is sent for a server that was never seen and for an id that is not a server.
+const NEVER_SEEN_HELLO_SHAPES: u32 = 10;
+
+fn never_seen_hello_shape(shape: u32, server: Uuid, nonce: u32, now: i64) -> grpc::Hello {
+    let mut hello = default_hello(server);
+    let guess = "ab".repeat(32);
+    match shape {
+        // bare
+        0 => {}
+        // all three proof fields, wrong
+        1 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now;
+        }
+        // the proof without its nonce
+        2 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_timestamp = now;
+        }
+        // the proof without its timestamp
+        3 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+        }
+        // not hex
+        4 => {
+            hello.identity_hmac_hex = "zz".repeat(32);
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now;
+        }
+        // a nonce over the field bound
+        5 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = "0".repeat(crate::grpc_modes::IDENTITY_FIELD_MAX_BYTES + 1);
+            hello.identity_timestamp = now;
+        }
+        // stale
+        6 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now - 100_000;
+        }
+        // from the future
+        7 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now + 100_000;
+        }
+        // a hmac of the wrong length
+        8 => {
+            hello.identity_hmac_hex = "ab".repeat(5);
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now;
+        }
+        // a well-formed signature under a guessed secret
+        _ => hello = sign_hello(hello, SECRET_HEX, &nonce_of(nonce), now),
+    }
+    hello
+}
+
+/// VEZHA-158 QA, no new oracle: whatever a hello for a server without a secret that was never
+/// seen carries, the peer's answer is byte for byte the answer to the SAME hello for an id that is
+/// not a server, and the proof work the check does (the MACs, the comparisons, the key) is the
+/// same. Compared shape by shape, so a branch that answered or computed differently for one kind
+/// of malformed field shows here.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_never_seen_server_without_a_secret_answers_and_costs_like_an_unknown_id_for_every_hello_shape()
+ {
+    use crate::grpc_modes::{HelloIdentity, proof_work, verify_hello_identity};
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let never = world.id("s_360");
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = '{never}'"
+        ))
+        .await;
+    let now = datetime::unix_now();
+    for shape in 0..NEVER_SEEN_HELLO_SHAPES {
+        let unknown = Uuid::new_v4();
+        // the answer on the wire (distinct nonces: no shape is a replay of another)
+        let answer_never = answer_to(
+            &ingress,
+            never_seen_hello_shape(shape, never, 1_000 + shape, now),
+        )
+        .await;
+        let answer_unknown = answer_to(
+            &ingress,
+            never_seen_hello_shape(shape, unknown, 2_000 + shape, now),
+        )
+        .await;
+        assert_eq!(answer_never.0, REJECTED, "shape {shape}");
+        assert_eq!(answer_never, answer_unknown, "shape {shape}");
+        assert_eq!(answer_never.2, UNIFORM_IDENTITY_REFUSAL, "shape {shape}");
+
+        // the work of the check itself
+        proof_work::take();
+        let outcome = verify_hello_identity(
+            &world.db,
+            never,
+            &never_seen_hello_shape(shape, never, 3_000 + shape, now),
+        )
+        .await
+        .unwrap();
+        let work_never = proof_work::take();
+        assert!(
+            matches!(outcome, HelloIdentity::Refused(_)),
+            "shape {shape}: refused"
+        );
+        let outcome = verify_hello_identity(
+            &world.db,
+            unknown,
+            &never_seen_hello_shape(shape, unknown, 4_000 + shape, now),
+        )
+        .await
+        .unwrap();
+        let work_unknown = proof_work::take();
+        assert!(matches!(outcome, HelloIdentity::Refused(_)));
+        assert_eq!(work_never, work_unknown, "shape {shape}: the same work");
+    }
+    // nothing was written for the never-seen server by any of them
+    let row = world
+        .text(&format!(
+            "SELECT (last_seen_at IS NULL)::text || ' ' || (agent_version IS NULL)::text FROM servers WHERE id = '{never}'"
+        ))
+        .await;
+    assert_eq!(row, "true true");
+}
+
+/// VEZHA-158 QA, the way back for a server that the slice refuses: a server with no secret that
+/// was never seen (a joined row whose MintCert never completed, and a legacy row that never
+/// connected) is recovered by the reconnect OTP alone. The redeem and the MintCert do not say
+/// hello (so they are not refused by the never-seen rule), the mint writes the secret, and the
+/// agent then connects with its proof; a bare id stays refused.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_never_seen_server_without_a_secret_is_recovered_by_a_reconnect_otp() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let refusal = (
+        REJECTED,
+        grpc::RejectionReason::InvalidCert as i32,
+        UNIFORM_IDENTITY_REFUSAL.to_string(),
+    );
+
+    // (a) JoinWithOtp done, MintCert never done
+    let otp = world.http_join_otp("c_main").await;
+    let joined: Uuid = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await
+        .expect("join with the OTP")
+        .server_id
+        .parse()
+        .expect("a server id");
+    // (b) a legacy row that never connected
+    let legacy = world.id("s_360");
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = '{legacy}'"
+        ))
+        .await;
+
+    for (n, server) in [joined, legacy].into_iter().enumerate() {
+        let n = n as u32;
+        assert_eq!(
+            answer_to(&ingress, default_hello(server)).await,
+            refusal,
+            "never seen, no secret: refused"
+        );
+        // the reconnect OTP of the owner's route, then the redeem and the mint
+        let code = world.http_reconnect_otp("c_main", server).await;
+        let minted = enrol_again(&client, server, &code).await;
+        assert_eq!(
+            answer_to(&ingress, default_hello(server)).await,
+            refusal,
+            "minted: a bare id is refused"
+        );
+        let agent = FakeAgent::connect_as(
+            &ingress,
+            sign_hello(
+                default_hello(server),
+                &minted.identity_secret_hex,
+                &nonce_of(500 + n),
+                datetime::unix_now(),
+            ),
+            AgentScript::Obliging,
+        )
+        .await;
+        wait_online(&hub, server).await;
+        drop(agent);
+        wait_offline(&hub, server).await;
+        let seen = world
+            .text(&format!(
+                "SELECT (last_seen_at IS NOT NULL)::text FROM servers WHERE id = '{server}'"
+            ))
+            .await;
+        assert_eq!(seen, "true", "the first proven hello stamps the row");
+    }
+}
+
 /// A nonce of `n`: 32 hex digits like the agent's.
 fn nonce_of(n: u32) -> String {
     format!("{n:032x}")

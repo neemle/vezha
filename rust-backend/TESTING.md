@@ -3782,6 +3782,30 @@ row: `NoSecretNeverSeen`, one MAC under the dummy key; the seen row: `Legacy`, n
 the plain tier,
 `the_never_seen_no_secret_refusal_has_its_own_logged_cause_and_is_throttled`.
 
+QA (VEZHA-158 QA) re-checked the marker over the whole tree (the backend, the REST routes, the
+telemetry ingest, the enrolment and reconnect paths, the migrations and the seeds): the only
+writers of `servers.last_seen_at` are the admitted hello and the presence refresh, as above; the
+column and the hello's write of it arrived together (2026-04-14), and the identity secret later
+(2026-05-01). The reconnect OTP does not say hello (`ReconnectWithOtp` and `MintCert` never call
+`verify_hello_identity`), so it is the way back for every row this slice refuses (tested by
+`a_never_seen_server_without_a_secret_is_recovered_by_a_reconnect_otp`, for a joined row whose
+MintCert never completed and for a legacy row that never connected); the agent saves its config
+only after MintCert (`agent/src/main.rs`, `Join`), so a joined row without a secret is not a
+working agent that gets locked out. The residual lockout is a legacy server that has NOT connected
+since 2026-04-14 (no `last_seen_at`) and has no secret: from the deploy of this slice its hello is
+refused until a reconnect OTP is redeemed. OWNER, READ-ONLY, in production, the rows this slice
+newly refuses:
+
+    SELECT count(*) FROM servers WHERE identity_secret IS NULL AND last_seen_at IS NULL;
+
+(each needs a reconnect OTP, or the owner accepts that it stays cut off; the query of slice B
+below counts these and the legacy servers in service together). Also QA-added, same answer shape:
+`a_never_seen_server_without_a_secret_answers_and_costs_like_an_unknown_id_for_every_hello_shape`
+(ten hello shapes, bare, wrong, missing, malformed, oversized, stale and future proof fields: the
+answer and the proof work equal those for an id that is not a server). A test that says hello with
+a bare id for a server it seeds itself must seed `last_seen_at` too (`fake_agent.rs`
+`app_with_server` did not and failed; fixed).
+
 OWNER NOTE, slice B (NOT part of this change; needs the owner): reject EVERY hello of a NULL-secret
 server (remove `HelloIdentity::Legacy`) and backfill the secrets by a reconnect OTP (the agent's
 reconnect path runs MintCert, which writes the secret) before the cut. It cannot be decided by an
