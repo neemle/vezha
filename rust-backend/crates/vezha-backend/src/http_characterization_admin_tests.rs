@@ -6523,3 +6523,60 @@ async fn the_cluster_list_shows_each_servers_active_licence_the_server_list_show
         "still the same as the server list"
     );
 }
+
+/// VEZHA-93 QA: a server that holds two licences in force at once shows, in the cluster list as
+/// in the server list (VEZHA-100), the one of the NEWEST activation, not the highest level: both
+/// lists read one loader and one predicate (`first_in_force`), whose order is the list's, while
+/// the level the agent is told (`resolve_effective_licence`) is the highest. The licence of an
+/// older activation that ranks higher must not show up in the cluster list.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cluster_list_shows_the_newest_licence_in_force_when_a_server_holds_two() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    exec_sql(
+        &built,
+        "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, \
+                               created_by_user_id) VALUES \
+           ('00000093-0000-4000-8000-0000000000a1', '{owner_user_id}', 'Total', '2020-01-01', 12, \
+            '2099-12-31', '{platform_admin_user_id}'), \
+           ('00000093-0000-4000-8000-0000000000a2', '{owner_user_id}', 'Level360', '2020-01-01', 12, \
+            '2099-12-31', '{platform_admin_user_id}'), \
+           ('00000093-0000-4000-8000-0000000000a3', '{owner_user_id}', 'Level720', '2020-01-01', 12, \
+            '2099-12-31', '{platform_admin_user_id}'); \
+         INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) VALUES \
+           (gen_random_uuid(), '{db_server_id}', '00000093-0000-4000-8000-0000000000a1', '2020-06-01'), \
+           (gen_random_uuid(), '{db_server_id}', '00000093-0000-4000-8000-0000000000a2', '2021-06-01'), \
+           (gen_random_uuid(), '{other_server_id}', '00000093-0000-4000-8000-0000000000a2', '2020-06-01'), \
+           (gen_random_uuid(), '{other_server_id}', '00000093-0000-4000-8000-0000000000a3', '2021-06-01');",
+    )
+    .await;
+    let in_clusters = cluster_list_servers(&built).await;
+    assert_eq!(
+        licence_of(&in_clusters),
+        server_list_licences(&built).await,
+        "both lists show the same licence of every server"
+    );
+    assert_eq!(
+        (
+            in_clusters["db-01"].0.as_deref(),
+            in_clusters["db-01"].1.as_deref()
+        ),
+        (
+            Some("Level360"),
+            Some("00000093-0000-4000-8000-0000000000a2")
+        ),
+        "two licences in force: the newer activation shows although Total ranks higher"
+    );
+    assert_eq!(
+        (
+            in_clusters["b-01"].0.as_deref(),
+            in_clusters["b-01"].1.as_deref()
+        ),
+        (
+            Some("Level720"),
+            Some("00000093-0000-4000-8000-0000000000a3")
+        ),
+        "the newest activation again"
+    );
+}
