@@ -199,8 +199,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "an unknown cluster id is 403 on GET /api/clusters/{id} but 404 on PUT, DELETE, my-role and every sub-route; and the membership WRITE routes answer 404 'cluster not found' to an outsider where the reads answer 403 (matrix_post_member, matrix_get_members)",
     ),
     (
-        "get_server_access_follows_the_servers_cluster_not_the_path / delete_server_through_another_clusters_path_works_if_the_servers_cluster_allows_it / get_server_of_a_cluster_the_caller_cannot_access_is_denied",
-        "every server route ignores {cluster_id} in the path: access is decided by the server's own cluster, so /clusters/B/servers/<server of A> works for someone who may access A, and the URL cannot be used to scope an authorisation or an audit entry",
+        "get_server_through_another_clusters_path_is_refused_like_an_unknown_server / delete_server_through_another_clusters_path_is_refused_like_an_unknown_server / get_server_of_a_cluster_the_caller_cannot_access_is_denied",
+        "FIXED by VEZHA-145 (it was: every server route ignored {cluster_id} in the path, so /clusters/B/servers/<server of A> worked for someone who may access A, and the URL could not scope an authorisation or an audit entry). Now a path whose cluster is not the server's cluster answers exactly like an unknown server id of the route (404, before membership and role), for every caller including a platform admin; access is still decided by the server's own cluster. Proof: these snapshots and the dedicated tests of suite 5 (every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server)",
     ),
     // ---- rank rules and dead code -------------------------------------------
     (
@@ -1048,7 +1048,7 @@ fn server_cases() -> Vec<Case> {
         .bearer_of(Owner)
         .shared_db(),
         case(
-            "get_server_access_follows_the_servers_cluster_not_the_path",
+            "get_server_through_another_clusters_path_is_refused_like_an_unknown_server",
             "GET",
             "/api/clusters/{other_cluster_id}/servers/{server_id}",
         )
@@ -1057,7 +1057,7 @@ fn server_cases() -> Vec<Case> {
         case(
             "get_server_of_a_cluster_the_caller_cannot_access_is_denied",
             "GET",
-            "/api/clusters/{cluster_id}/servers/{other_server_id}",
+            "/api/clusters/{other_cluster_id}/servers/{other_server_id}",
         )
         .bearer_of(Owner)
         .shared_db(),
@@ -1165,7 +1165,7 @@ fn server_cases() -> Vec<Case> {
         .own_db()
         .probes(SERVER_DEPENDENTS),
         case(
-            "delete_server_through_another_clusters_path_works_if_the_servers_cluster_allows_it",
+            "delete_server_through_another_clusters_path_is_refused_like_an_unknown_server",
             "DELETE",
             "/api/clusters/{other_cluster_id}/servers/{db_server_id}",
         )
@@ -3051,7 +3051,7 @@ async fn a_refused_otp_call_creates_no_row_where_there_was_none() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_otp_role_is_the_callers_role_in_the_servers_own_cluster_not_the_one_in_the_path() {
-    // `reconnect-otp` ignores the {cluster_id} of its path (see PINNED_QUESTIONABLE): the
+    // `reconnect-otp` refuses a path whose cluster is not the server's (VEZHA-145), but the
     // role must come from the cluster of the SERVER, or a path naming a cluster where the
     // caller is an Admin would open a server of one where they are a Viewer.
     assert_clean_environment();
@@ -3071,33 +3071,56 @@ async fn the_otp_role_is_the_callers_role_in_the_servers_own_cluster_not_the_one
         ))
         .await
         .expect("make the Viewer an Admin of B");
+    let web_through_a = "/api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp";
     let web_through_b = "/api/clusters/{other_cluster_id}/servers/{server_id}/reconnect-otp";
+    let b_through_b = "/api/clusters/{other_cluster_id}/servers/{other_server_id}/reconnect-otp";
     let b_through_a = "/api/clusters/{cluster_id}/servers/{other_server_id}/reconnect-otp";
     let before = all_otps(&built).await;
-    let refused = call(&built, Some(Who::Viewer), "POST", web_through_b, None).await;
+    // A's server, A's own path: the Viewer of A is refused although it is an Admin of B
+    let refused = call(&built, Some(Who::Viewer), "POST", web_through_a, None).await;
     assert_eq!(
         denial_of(&refused),
         refusal(
             StatusCode::FORBIDDEN,
             OtpRoute::Reconnect.role_denial(false)
         ),
-        "a Viewer of A with B in the path"
+        "a Viewer of A, an Admin of B, on A's server"
     );
     assert_eq!(all_otps(&built).await, before);
-    // the Admin of A is no member of B: B's server stays closed through A's path
-    let outsider = call(&built, Some(Who::ClusterAdmin), "POST", b_through_a, None).await;
+    // the Admin of A is no member of B: B's server stays closed through B's own path
+    let outsider = call(&built, Some(Who::ClusterAdmin), "POST", b_through_b, None).await;
     assert_eq!(
         denial_of(&outsider),
         refusal(
             StatusCode::FORBIDDEN,
             OtpRoute::Reconnect.outsider_denial(false)
         ),
-        "an Admin of A, outsider of B, with A in the path"
+        "an Admin of A, outsider of B, on B's server"
     );
     assert_eq!(all_otps(&built).await, before);
-    // the Viewer, an Admin of B, mints for B's server, whichever cluster the path names
-    let allowed = call(&built, Some(Who::Viewer), "POST", b_through_a, None).await;
+    // the Viewer, an Admin of B, mints for B's server through B's own path
+    let allowed = call(&built, Some(Who::Viewer), "POST", b_through_b, None).await;
     assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.text());
+    // VEZHA-145: a path whose cluster is not the server's is the answer of an unknown server
+    // (404 0x0003000F), whoever asks, and mints nothing: the two paths this test used to take
+    // as the allowed ones (a Viewer of A with B in the path; the Viewer, an Admin of B, with A in
+    // the path for B's server) no longer reach the role check at all
+    let minted = all_otps(&built).await;
+    for (who, path) in [
+        (Who::Viewer, web_through_b),
+        (Who::Viewer, b_through_a),
+        (Who::ClusterAdmin, b_through_a),
+    ] {
+        let wrong = call(&built, Some(who), "POST", path, None).await;
+        assert_eq!(
+            wrong.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            wrong.text()
+        );
+        assert_eq!(wrong.json()["code"], "0x0003000F", "{path}");
+    }
+    assert_eq!(all_otps(&built).await, minted);
     // and for a join, the cluster of the path is the subject: Admin of B only there
     let join_b = call(
         &built,

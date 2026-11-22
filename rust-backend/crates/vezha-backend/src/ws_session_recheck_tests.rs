@@ -1621,7 +1621,7 @@ async fn db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree() {
                 let admitted = reject_if_blocked_or_deleted(world.state(), &user)
                     .await
                     .is_ok()
-                    && require_server_cluster_admin_db(&world.client, world.server(), &auth)
+                    && require_server_cluster_admin_db(&world.client, None, world.server(), &auth)
                         .await
                         .is_ok();
                 let recheck = SessionRecheck::RemoteControl {
