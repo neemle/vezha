@@ -4408,11 +4408,16 @@ Decisions for the owner:
   the winner's (what MintCert stores and when is VEZHA-181's and was not touched). With a take,
   the second call is refused while the first is at the database (`[0x000C0004]`, as for any
   token); if the first fails, the token is back for the retry.
-* A call that is DROPPED before it answers (its caller cancelled or the connection went) does not
-  restore the token: whether the secret was stored is not known then, so it stays spent, as it
-  always did. The agent has no bound of its own on these calls, so this needs the agent to give up
-  during the outage; the fix for that (a restoring drop guard) was left out as larger than this
-  ticket. The agent then enrols again as before.
+* A call that is DROPPED before it answers (its caller cancelled or the connection went) gives the
+  token back too, but only while no identity secret could have been stored (QA): a small drop guard
+  (`TakenToken`) puts the token back, with the same compare-and-restore, when the call is dropped
+  during the owner/server lookups, the CA seeding or the signing, and is cleared right before the
+  statement that stores the secret. A call dropped at or after that statement leaves the token
+  spent: whether the secret was stored is not known then (a statement the caller no longer waits
+  for may still commit), and the agent enrols again as before. The put-back runs on a task, so a
+  retry that arrives within microseconds of the drop can still answer `[0x000C0004]`. A signing
+  failure leaves the token spent on purpose: the signing is local and deterministic, and the CA is
+  cached for the life of the process, so a retry could not differ.
 * The store is still the process's memory (VEZHA-168, not touched). With several replicas
   nothing changes: a token is valid only on the replica that issued it, a mint that reaches
   another replica is refused (`[0x000C0004]`) without touching the issuing replica's copy, and an
@@ -4425,7 +4430,12 @@ parallel call while one holds the token, never restoring an unknown or expired t
 compare-and-restore store half plus a source pin; and four database tests (`#[ignore]`, through
 `FaultyPostgres::forwarding` and column renames as planted faults) for the reported case end to
 end, sixteen parallel calls with one token (one winner, the stored secret is the winner's), a
-failing persist / owner lookup giving the token back, and a refused token staying spent.
+failing persist / owner lookup giving the token back, and a refused token staying spent. QA added
+two plain tests for the drop guard: a call aborted while it waits for the database gives the token
+back with its expiry (twice, then the retry reaches the database), and the guard's own rules (back
+on drop only while no secret could have been stored, never twice, never over a present entry, never
+expired, nothing after a decided spend); the source pin also fixes where the guard is cleared (right
+before the statement that stores the secret).
 
 ### Outbound stubs (VEZHA-47)
 

@@ -6,7 +6,7 @@
 //! agent had to be enrolled again. The token is now TAKEN first (single use under concurrency: of
 //! any number of parallel calls with one token exactly one gets it, so exactly one reaches the
 //! database) and is put back only when the database work it guards fails
-//! (`GrpcRuntimeState::restore_bootstrap_token`, compare-and-restore: only a token that was valid
+//! (`restore_bootstrap_token`, compare-and-restore: only a token that was valid
 //! when it was taken, only into a vacant slot, with its original expiry). A mint that succeeds, an
 //! answer that says the token cannot be used (owner out, server gone) and an unknown or expired
 //! token leave it spent.
@@ -43,7 +43,10 @@ fn service_over(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
     }
 }
 
-async fn mint(service: &EnrollmentGrpcService, token: &str) -> Result<grpc::MintCertResponse, Status> {
+async fn mint(
+    service: &EnrollmentGrpcService,
+    token: &str,
+) -> Result<grpc::MintCertResponse, Status> {
     use grpc::enrollment_server::Enrollment as _;
     service
         .mint_cert(Request::new(grpc::MintCertRequest {
@@ -59,7 +62,12 @@ fn assert_answer(status: &Status, code: Code, text: &str, what: &str) {
 }
 
 async fn holds(service: &EnrollmentGrpcService, token: &str) -> bool {
-    service.state.bootstrap_tokens.read().await.contains_key(token)
+    service
+        .state
+        .bootstrap_tokens
+        .read()
+        .await
+        .contains_key(token)
 }
 
 async fn held(service: &EnrollmentGrpcService) -> usize {
@@ -96,7 +104,9 @@ async fn a_token_survives_a_database_that_is_down() {
     let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
 
     for attempt in 1..=3 {
-        let status = mint(&service, &token).await.expect_err("the database is down");
+        let status = mint(&service, &token)
+            .await
+            .expect_err("the database is down");
         assert_answer(&status, Code::Internal, DOWN, &format!("attempt {attempt}"));
         assert!(
             holds(&service, &token).await,
@@ -115,7 +125,9 @@ async fn a_token_survives_statements_that_fail() {
     let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
 
     for attempt in 1..=2 {
-        let status = mint(&service, &token).await.expect_err("every statement fails");
+        let status = mint(&service, &token)
+            .await
+            .expect_err("every statement fails");
         assert_answer(
             &status,
             Code::Internal,
@@ -135,7 +147,11 @@ async fn an_unknown_or_expired_token_is_never_put_back() {
     let app = TestApp::in_memory().await;
     let service = service_over(&app, pool);
 
-    for unknown in ["", "nothing", &format!("{}:{}", Uuid::new_v4(), Uuid::new_v4().simple())] {
+    for unknown in [
+        "",
+        "nothing",
+        &format!("{}:{}", Uuid::new_v4(), Uuid::new_v4().simple()),
+    ] {
         let status = mint(&service, unknown).await.expect_err("never issued");
         assert_answer(&status, Code::Unauthenticated, REFUSED, unknown);
         assert_eq!(held(&service).await, 0, "`{unknown}` was not stored");
@@ -148,7 +164,11 @@ async fn an_unknown_or_expired_token_is_never_put_back() {
         .await;
     let status = mint(&service, &token).await.expect_err("expired");
     assert_answer(&status, Code::Unauthenticated, REFUSED, "expired");
-    assert_eq!(held(&service).await, 0, "an expired token is gone, not restored");
+    assert_eq!(
+        held(&service).await,
+        0,
+        "an expired token is gone, not restored"
+    );
     let status = mint(&service, &token).await.expect_err("still expired");
     assert_answer(&status, Code::Unauthenticated, REFUSED, "expired, again");
 }
@@ -180,19 +200,169 @@ async fn a_token_in_use_is_refused_to_a_parallel_call_and_comes_back_when_the_ca
         "premise: the first call has taken the token and waits for the database"
     );
 
-    let second = mint(&service, &token).await.expect_err("the token is in use");
+    let second = mint(&service, &token)
+        .await
+        .expect_err("the token is in use");
     assert_answer(&second, Code::Unauthenticated, REFUSED, "the parallel call");
-    assert!(!first.is_finished(), "premise: the first call is still waiting");
+    assert!(
+        !first.is_finished(),
+        "premise: the first call is still waiting"
+    );
 
     fake.release();
     let first = first.await.unwrap().expect_err("the statement fails");
     assert_answer(&first, Code::Internal, STATEMENT_FAILED, "the first call");
-    assert!(holds(&service, &token).await, "the failed call gave the token back");
+    assert!(
+        holds(&service, &token).await,
+        "the failed call gave the token back"
+    );
+}
+
+/// A call that is DROPPED while it waits for the database (its caller went away) gives the token
+/// back, with its original expiry: no identity secret can have been stored yet, so the agent that
+/// gave up during the outage still has its token (VEZHA-252 QA: this used to stay spent).
+#[tokio::test]
+async fn a_call_dropped_before_the_secret_could_be_stored_gives_the_token_back() {
+    let fake = FaultyPostgres::answering_after_release().await;
+    let pool = PgPool::new(fake.url(), "vezha252").await.unwrap();
+    let app = TestApp::in_memory().await;
+    let service = service_over(&app, pool);
+    let token = service.state.issue_bootstrap_token(Uuid::new_v4()).await;
+    service
+        .state
+        .age_bootstrap_tokens(StdDuration::from_secs(7 * 60))
+        .await;
+    let expires_at = service.state.bootstrap_tokens.read().await[&token].expires_at;
+
+    for attempt in 1..=2 {
+        let call = {
+            let service = service.clone();
+            let token = token.clone();
+            tokio::spawn(async move { mint(&service, &token).await.map(|_| ()) })
+        };
+        for _ in 0..500 {
+            if !holds(&service, &token).await {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert!(
+            !holds(&service, &token).await,
+            "attempt {attempt}, premise: the call has taken the token and waits for the database"
+        );
+        call.abort();
+        assert!(
+            call.await.unwrap_err().is_cancelled(),
+            "premise: the call was dropped"
+        );
+        for _ in 0..500 {
+            if holds(&service, &token).await {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert!(
+            holds(&service, &token).await,
+            "attempt {attempt}: the dropped call gave the token back"
+        );
+        assert_eq!(
+            service.state.bootstrap_tokens.read().await[&token].expires_at,
+            expires_at,
+            "attempt {attempt}: the lifetime is not extended"
+        );
+    }
+
+    // the retry after the drop reaches the database (here: it fails, and says so), it is not refused
+    fake.release();
+    let status = mint(&service, &token)
+        .await
+        .expect_err("every statement fails");
+    assert_answer(
+        &status,
+        Code::Internal,
+        STATEMENT_FAILED,
+        "the retry after the drops",
+    );
+}
+
+/// The drop guard itself: it gives the token back only while no secret could have been stored,
+/// never twice, never over a present entry, never an expired session, and nothing after the call
+/// decided the token is spent.
+#[tokio::test]
+async fn the_guard_puts_a_token_back_on_drop_only_while_no_secret_could_be_stored() {
+    let tokens: BootstrapTokens = Arc::default();
+    let session = |minutes: i64| BootstrapSession {
+        server_id: Uuid::new_v4(),
+        expires_at: if minutes >= 0 {
+            datetime::plus_minutes(datetime::now(), minutes)
+        } else {
+            datetime::test_support::minus_duration(datetime::now(), StdDuration::from_secs(60))
+        },
+    };
+    let guard = |name: &str, session: BootstrapSession| TakenToken {
+        tokens: tokens.clone(),
+        token: name.to_string(),
+        session: Some(session),
+        on_drop: true,
+    };
+    let settle = || tokio::time::sleep(StdDuration::from_millis(150));
+    let has = |name: &'static str| {
+        let tokens = tokens.clone();
+        async move { tokens.read().await.get(name).map(|s| s.server_id) }
+    };
+
+    // armed: back, unchanged
+    let kept = session(5);
+    drop(guard("armed", kept.clone()));
+    settle().await;
+    assert_eq!(has("armed").await, Some(kept.server_id));
+    assert_eq!(tokens.read().await["armed"].expires_at, kept.expires_at);
+
+    // the secret may have been stored: stays spent
+    let mut g = guard("persisting", session(5));
+    g.secret_may_be_stored();
+    drop(g);
+    // the call decided the token is spent (a mint, owner out, server gone, signing failure)
+    let mut g = guard("spent", session(5));
+    g.spent();
+    drop(g);
+    // an expired session is never put back
+    drop(guard("expired", session(-1)));
+    // a present entry is not overwritten
+    let present = session(5);
+    tokens
+        .write()
+        .await
+        .insert("present".into(), present.clone());
+    drop(guard("present", session(5)));
+    settle().await;
+    assert_eq!(has("persisting").await, None, "secret may be stored: spent");
+    assert_eq!(has("spent").await, None, "decided spent");
+    assert_eq!(has("expired").await, None, "expired");
+    assert_eq!(
+        has("present").await,
+        Some(present.server_id),
+        "not overwritten"
+    );
+
+    // given back by the failure path, then a retry took it: the guard's drop does not restore it again
+    let mut g = guard("once", session(5));
+    g.give_back().await;
+    assert!(
+        tokens.write().await.remove("once").is_some(),
+        "given back by the call"
+    );
+    drop(g);
+    settle().await;
+    assert_eq!(
+        has("once").await,
+        None,
+        "a second put-back would make the token reusable"
+    );
 }
 
 /// The store half of the fix, alone: a restored token comes back unchanged (its expiry is not
 /// extended), is never written over a present entry, and is not resurrected once expired.
-// (the unit tests below use `restore_bootstrap_token`; the planted-failure copies drop them)
 #[tokio::test]
 async fn restoring_is_compare_and_restore_and_keeps_the_expiry() {
     let (_fake, pool) = dead_pool().await;
@@ -201,12 +371,17 @@ async fn restoring_is_compare_and_restore_and_keeps_the_expiry() {
     let state = &service.state;
 
     let token = state.issue_bootstrap_token(Uuid::new_v4()).await;
-    state.age_bootstrap_tokens(StdDuration::from_secs(10 * 60)).await;
+    state
+        .age_bootstrap_tokens(StdDuration::from_secs(10 * 60))
+        .await;
     let taken = state.consume_bootstrap_token(&token).await.expect("valid");
     assert!(!holds(&service, &token).await, "taking removes it");
     let expires_at = taken.expires_at;
-    state.restore_bootstrap_token(&token, taken.clone()).await;
-    let back = state.consume_bootstrap_token(&token).await.expect("restored");
+    restore_bootstrap_token(&state.bootstrap_tokens, &token, taken.clone()).await;
+    let back = state
+        .consume_bootstrap_token(&token)
+        .await
+        .expect("restored");
     assert_eq!(back.server_id, taken.server_id);
     assert_eq!(back.expires_at, expires_at, "the lifetime is not extended");
 
@@ -215,17 +390,23 @@ async fn restoring_is_compare_and_restore_and_keeps_the_expiry() {
         server_id: Uuid::new_v4(),
         expires_at,
     };
-    state.restore_bootstrap_token(&token, back.clone()).await;
-    state.restore_bootstrap_token(&token, other).await;
-    let kept = state.consume_bootstrap_token(&token).await.expect("present");
+    restore_bootstrap_token(&state.bootstrap_tokens, &token, back.clone()).await;
+    restore_bootstrap_token(&state.bootstrap_tokens, &token, other).await;
+    let kept = state
+        .consume_bootstrap_token(&token)
+        .await
+        .expect("present");
     assert_eq!(kept.server_id, back.server_id, "the first restore stands");
 
     // an expired session is not put back
     let expired = BootstrapSession {
         server_id: Uuid::new_v4(),
-        expires_at: datetime::test_support::minus_duration(datetime::now(), StdDuration::from_secs(1)),
+        expires_at: datetime::test_support::minus_duration(
+            datetime::now(),
+            StdDuration::from_secs(1),
+        ),
     };
-    state.restore_bootstrap_token(&token, expired).await;
+    restore_bootstrap_token(&state.bootstrap_tokens, &token, expired).await;
     assert_eq!(held(&service).await, 0, "an expired token is not restored");
 }
 
@@ -241,12 +422,29 @@ fn the_mint_takes_the_token_first_and_gives_it_back_in_one_place() {
         .expect("the end of the Enrollment impl")
         + start;
     let mint = &source[start..end];
-    let at = |needle: &str| mint.find(needle).unwrap_or_else(|| panic!("`{needle}` in mint_cert"));
+    let at = |needle: &str| {
+        mint.find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` in mint_cert"))
+    };
     assert_eq!(mint.matches("consume_bootstrap_token(").count(), 1);
-    assert_eq!(mint.matches("restore_bootstrap_token(").count(), 1);
+    assert_eq!(mint.matches("give_back(").count(), 1);
     assert!(
-        at("consume_bootstrap_token(") < at("within_db_bound(") && at("within_db_bound(") < at("restore_bootstrap_token("),
+        at("consume_bootstrap_token(") < at("within_db_bound(")
+            && at("within_db_bound(") < at("give_back("),
         "taken before the database work, restored after it"
+    );
+    // a dropped call stops giving the token back right before the statement that stores the secret
+    assert_eq!(mint.matches("secret_may_be_stored()").count(), 1);
+    assert!(
+        at("secret_may_be_stored()") < at("UPDATE servers SET identity_secret")
+            && at("ensure_server_exists(") < at("secret_may_be_stored()")
+            && at("mint_agent_cert(") < at("secret_may_be_stored()"),
+        "armed for the lookups, the CA and the signing; disarmed before the persist"
+    );
+    assert_eq!(
+        mint.matches(".spent()").count(),
+        2,
+        "a mint and a refusal leave it spent"
     );
     // three database steps give the token back; owner out, server gone and the signing failure do not
     // (each count includes the arm of the final `match`)
@@ -315,7 +513,10 @@ mod with_database {
 
         async fn identity_secret(&self, server: Uuid) -> Option<Vec<u8>> {
             self.admin
-                .query_one("SELECT identity_secret FROM servers WHERE id = $1", &[&server])
+                .query_one(
+                    "SELECT identity_secret FROM servers WHERE id = $1",
+                    &[&server],
+                )
                 .await
                 .expect("the server row")
                 .get(0)
@@ -338,17 +539,25 @@ mod with_database {
     async fn the_same_token_mints_when_the_database_is_back() {
         let world = World::create().await;
         let endpoint = FaultyPostgres::forwarding(&world.url()).await;
-        let pool = PgPool::new(endpoint.url(), "vezha252-outage").await.unwrap();
+        let pool = PgPool::new(endpoint.url(), "vezha252-outage")
+            .await
+            .unwrap();
         let enrollment = Enrollment::start_with_pool(&world.app.state, pool.clone()).await;
         let client = enrollment.client().await;
-        let token = enrollment.runtime().issue_bootstrap_token(world.server).await;
+        let token = enrollment
+            .runtime()
+            .issue_bootstrap_token(world.server)
+            .await;
         let request = || grpc::MintCertRequest {
             bootstrap_token: token.clone(),
         };
 
         endpoint.cut();
         until_closed(&pool).await;
-        let status = client.mint_cert(request()).await.expect_err("the database is down");
+        let status = client
+            .mint_cert(request())
+            .await
+            .expect_err("the database is down");
         assert_answer(&status, Code::Internal, DOWN, "during the outage");
         assert_eq!(world.identity_secret(world.server).await, None);
 
@@ -369,7 +578,9 @@ mod with_database {
         }
         let minted = answer
             .expect("the pool reconnects")
-            .unwrap_or_else(|status| panic!("the retry with the same token must succeed: {status:?}"));
+            .unwrap_or_else(|status| {
+                panic!("the retry with the same token must succeed: {status:?}")
+            });
         assert_eq!(
             world.identity_secret(world.server).await.map(|s| hex(&s)),
             Some(minted.identity_secret_hex.clone()),
@@ -377,7 +588,10 @@ mod with_database {
         );
 
         // a successful mint spends the token
-        let again = client.mint_cert(request()).await.expect_err("spent by the mint");
+        let again = client
+            .mint_cert(request())
+            .await
+            .expect_err("spent by the mint");
         assert_answer(&again, Code::Unauthenticated, REFUSED, "after the mint");
         assert!(!holds_in(&enrollment, &token).await);
     }
@@ -400,7 +614,10 @@ mod with_database {
         let world = World::create().await;
         let enrollment = Enrollment::start(&world.app.state).await;
         let client = enrollment.client().await;
-        let token = enrollment.runtime().issue_bootstrap_token(world.server).await;
+        let token = enrollment
+            .runtime()
+            .issue_bootstrap_token(world.server)
+            .await;
 
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..16 {
@@ -444,7 +661,10 @@ mod with_database {
         let world = World::create().await;
         let enrollment = Enrollment::start(&world.app.state).await;
         let client = enrollment.client().await;
-        let token = enrollment.runtime().issue_bootstrap_token(world.server).await;
+        let token = enrollment
+            .runtime()
+            .issue_bootstrap_token(world.server)
+            .await;
         world
             .exec("ALTER TABLE servers RENAME COLUMN identity_secret TO identity_secret_gone")
             .await;
@@ -465,20 +685,37 @@ mod with_database {
         while let Some(answer) = set.join_next().await {
             let status = answer.unwrap().expect_err("the secret cannot be stored");
             match status.code() {
-                Code::Unauthenticated => assert_answer(&status, Code::Unauthenticated, REFUSED, "a parallel call"),
+                Code::Unauthenticated => {
+                    assert_answer(&status, Code::Unauthenticated, REFUSED, "a parallel call")
+                }
                 _ => {
-                    assert_answer(&status, Code::Internal, PERSIST_FAILED, "the call that held the token");
+                    assert_answer(
+                        &status,
+                        Code::Internal,
+                        PERSIST_FAILED,
+                        "the call that held the token",
+                    );
                     persisted_failures += 1;
                 }
             }
         }
-        assert!(persisted_failures >= 1, "at least one call reached the database");
-        assert!(holds_in(&enrollment, &token).await, "the failures gave the token back");
+        assert!(
+            persisted_failures >= 1,
+            "at least one call reached the database"
+        );
+        assert!(
+            holds_in(&enrollment, &token).await,
+            "the failures gave the token back"
+        );
 
         world
             .exec("ALTER TABLE servers RENAME COLUMN identity_secret_gone TO identity_secret")
             .await;
-        assert_eq!(world.identity_secret(world.server).await, None, "nothing was stored");
+        assert_eq!(
+            world.identity_secret(world.server).await,
+            None,
+            "nothing was stored"
+        );
         let minted = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token.clone(),
@@ -506,7 +743,10 @@ mod with_database {
         let world = World::create().await;
         let enrollment = Enrollment::start(&world.app.state).await;
         let client = enrollment.client().await;
-        let token = enrollment.runtime().issue_bootstrap_token(world.server).await;
+        let token = enrollment
+            .runtime()
+            .issue_bootstrap_token(world.server)
+            .await;
         world
             .exec("ALTER TABLE app_users RENAME COLUMN platform_paused TO platform_paused_gone")
             .await;
@@ -516,7 +756,12 @@ mod with_database {
             })
             .await
             .expect_err("fails closed");
-        assert_answer(&status, Code::Internal, STATEMENT_FAILED, "the owner lookup");
+        assert_answer(
+            &status,
+            Code::Internal,
+            STATEMENT_FAILED,
+            "the owner lookup",
+        );
         assert_eq!(world.identity_secret(world.server).await, None);
         world
             .exec("ALTER TABLE app_users RENAME COLUMN platform_paused_gone TO platform_paused")
@@ -555,9 +800,15 @@ mod with_database {
         assert_eq!(world.identity_secret(world.blocked_server).await, None);
 
         // the server is gone
-        let token = enrollment.runtime().issue_bootstrap_token(world.server).await;
+        let token = enrollment
+            .runtime()
+            .issue_bootstrap_token(world.server)
+            .await;
         world
-            .exec(&format!("DELETE FROM servers WHERE id = '{}'", world.server))
+            .exec(&format!(
+                "DELETE FROM servers WHERE id = '{}'",
+                world.server
+            ))
             .await;
         let status = client
             .mint_cert(grpc::MintCertRequest {
@@ -573,6 +824,11 @@ mod with_database {
             })
             .await
             .expect_err("spent");
-        assert_answer(&status, Code::Unauthenticated, REFUSED, "server gone, again");
+        assert_answer(
+            &status,
+            Code::Unauthenticated,
+            REFUSED,
+            "server gone, again",
+        );
     }
 }

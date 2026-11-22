@@ -3241,7 +3241,7 @@ impl GrpcRuntimeState {
 
     /// TAKES the token: it is removed from the store under the write lock, so of any number of
     /// calls that present it at once exactly one gets the session (VEZHA-252: that call, and only
-    /// it, may [`restore_bootstrap_token`](Self::restore_bootstrap_token) it when the database
+    /// it, may [`restore_bootstrap_token`] it when the database
     /// work it guards fails). An unknown or expired token is `None` and stays gone; it was never
     /// valid, so nothing can restore it.
     async fn consume_bootstrap_token(&self, token: &str) -> Option<BootstrapSession> {
@@ -3253,21 +3253,68 @@ impl GrpcRuntimeState {
 
         Some(session)
     }
+}
 
-    /// Puts back a token that [`consume_bootstrap_token`](Self::consume_bootstrap_token) took and
-    /// whose use failed on the database (VEZHA-252: an outage must not cost the agent its
-    /// token). Compare-and-restore under the write lock: only when the key is vacant (the taker
-    /// is the only one that can hold this token, so a present entry is never overwritten) and
-    /// the session has not expired meanwhile; the session comes back unchanged, so the token's
-    /// lifetime is not extended.
-    async fn restore_bootstrap_token(&self, token: &str, session: BootstrapSession) {
-        if session.expires_at <= datetime::now() {
-            return;
+type BootstrapTokens = Arc<RwLock<HashMap<String, BootstrapSession>>>;
+
+/// Puts back a token that [`GrpcRuntimeState::consume_bootstrap_token`] took and whose use failed
+/// on the database (VEZHA-252: an outage must not cost the agent its token). Compare-and-restore
+/// under the write lock: only when the key is vacant (the taker is the only one that can hold this
+/// token, so a present entry is never overwritten) and the session has not expired meanwhile; the
+/// session comes back unchanged, so the token's lifetime is not extended. On the store itself so
+/// that the drop guard of a `MintCert` ([`TakenToken`]) can run it too.
+async fn restore_bootstrap_token(tokens: &BootstrapTokens, token: &str, session: BootstrapSession) {
+    if session.expires_at <= datetime::now() {
+        return;
+    }
+    if let std::collections::hash_map::Entry::Vacant(slot) =
+        tokens.write().await.entry(token.to_string())
+    {
+        slot.insert(session);
+    }
+}
+
+/// The bootstrap token a `MintCert` took (VEZHA-252). While `on_drop` is set, a call that is
+/// DROPPED (its caller went away, the connection was lost) puts the token back: it has not
+/// reached the statement that stores the identity secret, so nothing was handed out and nothing
+/// stored. The call clears it before that statement (`secret_may_be_stored`): from then on a drop
+/// leaves the token spent, because whether the secret was stored is not known. The put-back is
+/// the same compare-and-restore as for a failed call (vacant slot, original expiry), on a task
+/// (a drop cannot wait for the lock).
+struct TakenToken {
+    tokens: BootstrapTokens,
+    token: String,
+    session: Option<BootstrapSession>,
+    on_drop: bool,
+}
+
+impl TakenToken {
+    fn secret_may_be_stored(&mut self) {
+        self.on_drop = false;
+    }
+
+    /// The token stays spent (a mint, or an answer that says it cannot be used).
+    fn spent(&mut self) {
+        self.session = None;
+    }
+
+    /// The call failed on the database: the token goes back now, and only once.
+    async fn give_back(&mut self) {
+        if let Some(session) = self.session.clone() {
+            restore_bootstrap_token(&self.tokens, &self.token, session).await;
+            self.session = None;
         }
-        if let std::collections::hash_map::Entry::Vacant(slot) =
-            self.bootstrap_tokens.write().await.entry(token.to_string())
-        {
-            slot.insert(session);
+    }
+}
+
+impl Drop for TakenToken {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take().filter(|_| self.on_drop) else {
+            return;
+        };
+        let (tokens, token) = (self.tokens.clone(), std::mem::take(&mut self.token));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { restore_bootstrap_token(&tokens, &token, session).await });
         }
     }
 }
@@ -3656,14 +3703,20 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // of parallel calls) and goes back only when the database work below fails
         // (VEZHA-252): an outage used to cost the agent its token, and the retry answered
         // `[0x000C0004]`. A successful mint, and every answer that says the token cannot be
-        // used, leaves it spent. A call that is dropped before it answers (its caller went) does
-        // not restore it: whether the secret was stored is not known then.
+        // used, leaves it spent. A call that is dropped before it answers (its caller went) gives
+        // it back only while no identity secret could have been stored (`TakenToken`).
         let Some(session) = self.state.consume_bootstrap_token(token).await else {
             return Err(Status::unauthenticated(
                 "[0x000C0004] Invalid bootstrap token",
             ));
         };
         let server_id = session.server_id;
+        let mut taken = TakenToken {
+            tokens: self.state.bootstrap_tokens.clone(),
+            token: token.to_string(),
+            session: Some(session),
+            on_drop: true,
+        };
 
         let minted = async {
             // Confirm the server still exists (the bootstrap window may
@@ -3724,6 +3777,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                 rand::rng().fill_bytes(&mut buf);
                 buf
             };
+            taken.secret_may_be_stored();
             self.state
                 .within_db_bound(async {
                     let db = self.state.db().await?;
@@ -3764,10 +3818,16 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         .await;
 
         match minted {
-            Ok(response) => Ok(Response::new(response)),
-            Err((status, TokenFate::Spent)) => Err(status),
+            Ok(response) => {
+                taken.spent();
+                Ok(Response::new(response))
+            }
+            Err((status, TokenFate::Spent)) => {
+                taken.spent();
+                Err(status)
+            }
             Err((status, TokenFate::Restored)) => {
-                self.state.restore_bootstrap_token(token, session).await;
+                taken.give_back().await;
                 Err(status)
             }
         }
