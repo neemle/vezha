@@ -103,7 +103,15 @@ creates anything it refuses a `VEZHA_TEST_DATABASE_URL` whose host is not loopba
 be parsed, or that carries a `host=` / `hostaddr=` query parameter (it would override the
 host). The refusal is one message that names the variable and the override and does NOT
 show the URL (it can carry a password), not even its host. `localhost.evil.com` and
-`127.0.0.1.evil.com` are refused: the check is on the parsed host, not a prefix. A
+`127.0.0.1.evil.com` are refused: the check is on the parsed host, not a prefix. The URL
+is read twice and must pass both readings: as a textbook URL (authority, userinfo cut at
+the last `@`) AND the way the Postgres client (`tokio_postgres::Config`) really reads it,
+which cuts the userinfo at the FIRST `@` of the whole string, accepts a comma-separated
+host list and percent-decodes parameter names; so `127.0.0.1#@evil.com`,
+`localhost/db?x=a@evil.com`, `localhost:5432,evil.com:5432` and `?%68ost=evil.com` are
+refused (a password containing a raw `@` must be percent-encoded as `%40`). The guard
+sits in `admin_url_from_env`, which every database creator calls first; a new creator
+that takes an admin URL from somewhere else must call `loopback_problem` itself. A
 disposable server that is legitimately NOT on loopback (a container name or bridge IP on
 a Docker network, a CI service host) needs the explicit override
 `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` next to `VEZHA_TEST_DATABASE_URL`; any other value

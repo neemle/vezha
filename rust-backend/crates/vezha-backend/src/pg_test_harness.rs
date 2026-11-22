@@ -124,6 +124,32 @@ fn url_query_overrides_host(url: &str) -> bool {
     })
 }
 
+/// Whether the Postgres CLIENT, parsing the URL the way it really connects, would reach loopback
+/// only: every host is a TCP `localhost` or a loopback IP, every `hostaddr` is a loopback IP, there
+/// is at least one host. This parser (`tokio_postgres::Config`) differs from a textbook URL parser:
+/// it cuts the userinfo at the FIRST `@` of the whole string (so an `@` in the path, the query or
+/// after a `#` starts the real host), it accepts a comma-separated host list with a port after each
+/// host, and it percent-decodes the parameter names (`?%68ost=`). A guard that reads the host
+/// differently from the client is bypassable, so the guard asks the client (VEZHA-101 QA).
+fn client_reaches_loopback_only(url: &str) -> bool {
+    use tokio_postgres::config::Host;
+    let Ok(config) = url.parse::<tokio_postgres::Config>() else {
+        return false;
+    };
+    let loopback_name = |name: &str| {
+        name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    !config.get_hosts().is_empty()
+        && config
+            .get_hosts()
+            .iter()
+            .all(|host| matches!(host, Host::Tcp(name) if loopback_name(name)))
+        && config.get_hostaddrs().iter().all(|ip| ip.is_loopback())
+}
+
 /// The loopback guard (VEZHA-101), a pure function on strings so it needs no database. The harness
 /// CREATES and DROPS databases, so it must never be pointed at a shared or production server by a
 /// stray `VEZHA_TEST_DATABASE_URL`. `None` when the URL names a loopback host (`localhost`, an
@@ -133,7 +159,10 @@ pub(crate) fn loopback_problem(admin_url: &str, allow_remote: bool) -> Option<St
     if allow_remote {
         return None;
     }
-    let loopback = !url_query_overrides_host(admin_url)
+    // Both readers must agree: the textbook reading (authority, userinfo cut at the last `@`) AND
+    // the client's own reading (`client_reaches_loopback_only`); the stricter one wins.
+    let loopback = client_reaches_loopback_only(admin_url)
+        && !url_query_overrides_host(admin_url)
         && url_host(admin_url).is_some_and(|host| {
             host == "localhost"
                 || host
@@ -957,7 +986,6 @@ mod tests {
             "postgres://postgres@[::1]/postgres",
             "postgres://postgres@LOCALHOST:5432/postgres",
             "postgres://u:p%40ss@127.0.0.1:5432/postgres?sslmode=disable",
-            "postgres://u:p@ss@localhost:5432/postgres",
             "postgres://127.0.0.1",
         ] {
             assert_eq!(loopback_problem(ok, false), None, "{ok}");
@@ -991,6 +1019,42 @@ mod tests {
         let leaky = "postgres://admin:hunter2@db.internal:5432/postgres";
         let problem = loopback_problem(leaky, false).unwrap();
         assert!(!problem.contains("hunter2") && !problem.contains("db.internal"));
+    }
+
+    /// VEZHA-101 QA: the guard must read the URL the way the Postgres client does, or it can be
+    /// bypassed. `tokio_postgres` cuts the userinfo at the FIRST `@` of the whole string (an `@` in
+    /// the path, the query or after a `#` starts the real host), takes a comma-separated host list
+    /// with a port after each host, and percent-decodes parameter names. Every URL below connects the
+    /// client to `evil.example` (first or on fallback) while its authority alone looks like loopback.
+    #[test]
+    fn the_loopback_guard_cannot_be_bypassed_by_a_url_the_client_reads_differently() {
+        for bad in [
+            "postgres://127.0.0.1#@evil.example/postgres",
+            "postgres://localhost/postgres?application_name=x@evil.example",
+            "postgres://localhost/postgres@evil.example",
+            "postgres://u:p@ss@localhost:5432/postgres",
+            "postgres://localhost:5432,evil.example:5432/postgres",
+            "postgres://127.0.0.1:5432,evil.example/postgres",
+            "postgres://[::1]:5432,evil.example:5432/postgres",
+            "postgres://[::1]x/postgres",
+            "postgres://localhost/postgres?%68ost=evil.example",
+            "postgres://localhost/postgres?%68ostaddr=10.0.0.9",
+            "postgres://localhost/postgres?hostaddr=10.0.0.9",
+            "postgres://127.0.0.1:5432/postgres?host=localhost,evil.example",
+        ] {
+            let problem = loopback_problem(bad, false).unwrap_or_else(|| panic!("allowed: {bad}"));
+            assert!(!problem.contains("evil") && !problem.contains("10.0.0.9"));
+        }
+        // and what is accepted really is loopback to the client
+        for ok in [
+            "postgres://postgres@127.0.0.1:54330/postgres",
+            "postgres://postgres@[::1]:5432/postgres",
+            "postgres://postgres@LOCALHOST/postgres?sslmode=disable",
+            "postgres://u:p%40ss@127.0.0.1:5432/postgres",
+        ] {
+            assert_eq!(loopback_problem(ok, false), None, "{ok}");
+            assert!(client_reaches_loopback_only(ok), "{ok}");
+        }
     }
 
     /// The explicit override lets every host through (VEZHA-101), and only it does.
