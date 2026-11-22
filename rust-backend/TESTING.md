@@ -6138,6 +6138,26 @@ storable day still issued). The response shape is unchanged and the swagger text
 its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
 VEZHA-94 family).
 
+### Prometheus exposition escaping (VEZHA-72)
+
+Both scrape routes (`GET /api/prometheus/user/{id}` and `/server/{id}`) write their text through the
+helpers of `src/prom_text.rs`: a label value escapes backslash, double quote and line feed; `# HELP` text
+escapes backslash and line feed (so a metric key never reaches a HELP line raw); label names and metric
+names are sanitised to the format's grammar (`[a-zA-Z_][a-zA-Z0-9_]*` and `[a-zA-Z_:][a-zA-Z0-9_:]*`, a
+character outside it becomes `_`, a leading digit gets a `_` in front). `src/prom_text_tests.rs` pins the
+helpers in the plain tier and, with a database, both routes with a metric key, label keys, label values
+and a server alias that hold a backslash, a quote and a line feed, checked with a small line grammar
+instead of a snapshot (every non-comment line is `name{label="value",...} number integer`, no line
+feed inside a quoted value, the escaped values decode back to what was stored). Not done: two label keys
+that sanitise to the same name (`a.b` and `a-b`), or a metric label named `server`, `cluster` or
+`server_id`, are still written twice, as before (the format forbids a repeated label name).
+
+Owner note (VEZHA-72 item 1, no code change): `grpc_modes.rs` decodes the lookup with
+`maxminddb::geoip2::City`, while the database the image ships (`docker/geoip/GeoLite2-Country.mmdb`) is a
+Country database, so for a shipped database the subdivision and city rules of a geo block cannot match
+(continent and country rules do). Which one is meant (ship GeoLite2-City, or decode `geoip2::Country` and
+drop the subdivision and city levels) is the owner's choice and is open; nothing here depends on it.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
