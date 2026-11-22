@@ -362,7 +362,9 @@ fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, 
             .expect("connect to the metrics stand-in");
         let web = fixture.id("server_id");
         client
-            .batch_execute("DELETE FROM metric_samples_1m WHERE bucket < timestamptz '2026-02-01 00:00:00+00'")
+            .batch_execute(
+                "DELETE FROM metric_samples_1m WHERE bucket < timestamptz '2026-02-01 00:00:00+00'",
+            )
             .await
             .expect("drop the fixture's buckets of 2026-01-01");
         client
@@ -6901,7 +6903,10 @@ fn the_history_plan_is_the_available_range_clamped_by_the_window() {
     );
     // on the grid of 60-minute buckets the chunks still end on the hour; the first one starts at
     // the minute of the first instant (no bucket lies before it)
-    assert_eq!(plan(first, last, None, None, 60)[0], (t(0, 7, 0), t(1, 0, 0)));
+    assert_eq!(
+        plan(first, last, None, None, 60)[0],
+        (t(0, 7, 0), t(1, 0, 0))
+    );
 
     // a window inside the range moves the first chunk's lower bound up to `from` (the first
     // coarse bucket then holds only the minutes at or after it) and the end to the minute of `to`
@@ -7041,7 +7046,10 @@ async fn sse_historical_stream_delivers_the_buckets_older_than_the_raw_window() 
         .take(22 * 24 + 1)
         .map(|e| e["metrics"].as_array().unwrap().len())
         .sum::<usize>();
-    assert_eq!(older_than_the_raw, 23, "days 1 to 23, all older than the raw samples");
+    assert_eq!(
+        older_than_the_raw, 23,
+        "days 1 to 23, all older than the raw samples"
+    );
 
     // the stream starts where the range route says the history starts: ONE shared query
     let server = built.fixture.as_ref().unwrap().id("other_server_id");
@@ -7073,7 +7081,9 @@ async fn sse_historical_stream_honours_from_and_to() {
     seed_b01_thirty_days_of_buckets_and_seven_of_raw(&built).await;
     let q = |from: &str, to: &str| format!("?intervalMinutes=60&from={from}&to={to}");
     let days = |from: u32, to: u32| -> Vec<(String, f64)> {
-        (from..=to).map(|n| (day_of_b01_thirty(n), n as f64)).collect()
+        (from..=to)
+            .map(|n| (day_of_b01_thirty(n), n as f64))
+            .collect()
     };
 
     // days 13 to 15 (2026-02-20 to 2026-02-22): 72 hourly chunks and nothing else
@@ -7086,7 +7096,10 @@ async fn sse_historical_stream_honours_from_and_to() {
     let naive = q("2026-02-20T00:00:00", "2026-02-22T23:59:59");
     assert_eq!(stream_of_b01(&built, &naive).await, window);
     // and the way the history view writes it (`Date.toISOString()`, with milliseconds), URL-encoded
-    let view = q("2026-02-20T00%3A00%3A00.000Z", "2026-02-22T23%3A59%3A59.999Z");
+    let view = q(
+        "2026-02-20T00%3A00%3A00.000Z",
+        "2026-02-22T23%3A59%3A59.999Z",
+    );
     assert_eq!(stream_of_b01(&built, &view).await, window);
 
     // the bounds are inclusive and exact to the second: the bucket of 12:07 is in for a `from`
@@ -7110,18 +7123,27 @@ async fn sse_historical_stream_honours_from_and_to() {
 
     // an empty window is a stream of the `done` event alone, 0 of 0 (the way `historical-metrics`
     // answers it with an empty list): from after to, wholly before the range, wholly after it
-    let nothing = vec![serde_json::json!({"chunk": 0, "totalChunks": 0, "metrics": [], "done": true})];
+    let nothing =
+        vec![serde_json::json!({"chunk": 0, "totalChunks": 0, "metrics": [], "done": true})];
     for (from, to) in [
         ("2026-02-22T00:00:00Z", "2026-02-20T00:00:00Z"),
         ("2025-01-01T00:00:00Z", "2026-02-08T12:06:59Z"),
         ("2026-03-09T12:08:00Z", "2027-01-01T00:00:00Z"),
     ] {
-        assert_eq!(stream_of_b01(&built, &q(from, to)).await, nothing, "{from} {to}");
+        assert_eq!(
+            stream_of_b01(&built, &q(from, to)).await,
+            nothing,
+            "{from} {to}"
+        );
     }
 }
 
 /// What the stream of `who` answers when it does NOT stream: the status and the JSON body.
-async fn refused_history(built: &Built, who: Who, template: &str) -> (StatusCode, serde_json::Value) {
+async fn refused_history(
+    built: &Built,
+    who: Who,
+    template: &str,
+) -> (StatusCode, serde_json::Value) {
     let addr = built.socket().await.addr();
     let stream = sse_open(addr, &resolve(built, template), &auth(built, who)).await;
     let response = stream.read_body().await;
@@ -7160,7 +7182,10 @@ async fn sse_historical_stream_refuses_an_invalid_from_or_to_and_keeps_its_gate(
     let foreign = "/api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stream";
     let plain = refused_history(&built, Who::Owner, foreign).await;
     assert_eq!(plain.0, StatusCode::NOT_FOUND);
-    for query in ["?from=garbage", "?from=2026-02-20T00:00:00Z&to=2026-02-22T00:00:00Z"] {
+    for query in [
+        "?from=garbage",
+        "?from=2026-02-20T00:00:00Z&to=2026-02-22T00:00:00Z",
+    ] {
         assert_eq!(
             refused_history(&built, Who::Owner, &format!("{foreign}{query}")).await,
             plain,
@@ -7230,9 +7255,12 @@ async fn gate_the_history(built: &Built) -> tokio_postgres::Client {
 /// range query that PLANS the stream and reads the same view first (VEZHA-20: call number 0 of
 /// the count, so every other call is one more than its chunk number).
 async fn allow_chunks(gate: &tokio_postgres::Client, n: i64) {
-    gate.execute("UPDATE history_gate SET allowed = $1", &[&n.saturating_add(1)])
-        .await
-        .expect("move the gate");
+    gate.execute(
+        "UPDATE history_gate SET allowed = $1",
+        &[&n.saturating_add(1)],
+    )
+    .await
+    .expect("move the gate");
 }
 
 /// Starts the count of chunk queries again and holds them all (the next stream starts at 1).

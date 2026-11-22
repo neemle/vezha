@@ -15087,8 +15087,11 @@ fn coarse_bucket_start(t: Timestamp, interval: i32) -> Timestamp {
     let secs = datetime::unix_secs(t);
     let into_hour = secs.rem_euclid(3600);
     let intervals = (into_hour / 60) / i64::from(interval.max(1));
-    datetime::from_unix(secs - into_hour + intervals * i64::from(interval.max(1)) * 60, 0)
-        .unwrap_or(t)
+    datetime::from_unix(
+        secs - into_hour + intervals * i64::from(interval.max(1)) * 60,
+        0,
+    )
+    .unwrap_or(t)
 }
 
 /// The hourly chunks of the historical stream of one server (VEZHA-20): the available range
