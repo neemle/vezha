@@ -7209,6 +7209,18 @@ fn the_licence_delete_is_one_statement_that_also_deactivates_the_assignments() {
     ] {
         assert_eq!(sql.matches(part).count(), 1, "{part}");
     }
+    // VEZHA-86 QA: the WHERE of each step is part of the contract, so a step that is neutralised
+    // in place (`WHERE false`, a dropped filter) cannot keep this test green: the delete takes
+    // the licence by id and only while it is not deleted, the deactivation takes the rows of the
+    // licence that this very statement deleted and only the ones not yet deactivated.
+    for part in [
+        "WHERE id = $1 AND deleted_at IS NULL RETURNING id",
+        "WHERE license_id IN (SELECT id FROM deleted) AND deactivated_at IS NULL RETURNING id",
+    ] {
+        assert_eq!(sql.matches(part).count(), 1, "{part}: {sql}");
+    }
+    assert!(sql.ends_with(") SELECT id FROM deleted"), "{sql}");
+    assert!(!sql.contains("false") && !sql.contains("1 = 0"), "{sql}");
     assert!(!sql.to_uppercase().contains("BEGIN"));
 
     let source = include_str!("main.rs");
@@ -7602,4 +7614,304 @@ async fn the_cluster_list_counts_only_the_licences_in_force() {
     )
     .await;
     assert!(counts(CLUSTERS.to_string()).await.iter().all(|n| *n == 0));
+}
+
+/// VEZHA-86 QA: a licence assigned to several servers of several clusters, with one assignment
+/// that is still pending (future activation) and one that was deactivated long ago: the delete
+/// deactivates every assignment of the licence that was not deactivated (today, as a cancel
+/// does), leaves the date of the one deactivated earlier alone, and touches no assignment of any
+/// other licence (the same servers' other assignments included).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn deleting_a_licence_assigned_to_several_servers_deactivates_them_all_and_keeps_old_dates() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    const L: &str = "00000086-0000-4000-8000-0000000000a1";
+    exec_sql(
+        &built,
+        "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, \
+                               created_by_user_id) VALUES \
+           ('00000086-0000-4000-8000-0000000000a1', '{owner_user_id}', 'Level360', '2020-01-01', \
+            12, '2099-12-31', '{platform_admin_user_id}'); \
+         INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, \
+                                                 deactivated_at) VALUES \
+           (gen_random_uuid(), '{server_id}', '00000086-0000-4000-8000-0000000000a1', \
+            '2021-01-01', NULL), \
+           (gen_random_uuid(), '{db_server_id}', '00000086-0000-4000-8000-0000000000a1', \
+            '2099-01-01', NULL), \
+           (gen_random_uuid(), '{pending_server_id}', '00000086-0000-4000-8000-0000000000a1', \
+            '2021-01-01', NULL), \
+           (gen_random_uuid(), '{other_server_id}', '00000086-0000-4000-8000-0000000000a1', \
+            '2020-06-01', '2021-02-03');",
+    )
+    .await;
+    let mine = format!(
+        "SELECT string_agg(server_id::text || '=' || coalesce(deactivated_at::text, '-'), ',' \
+                          ORDER BY server_id) FROM server_license_assignments \
+         WHERE license_id = '{L}'"
+    );
+    let others = "SELECT coalesce(string_agg(id::text || '=' || server_id::text || '=' \
+                  || coalesce(deactivated_at::text, '-'), ',' ORDER BY id), '') \
+                  FROM server_license_assignments \
+                  WHERE license_id <> '00000086-0000-4000-8000-0000000000a1'";
+    let clusters = scalar(
+        &built,
+        &format!(
+            "SELECT count(DISTINCT s.cluster_id)::text FROM server_license_assignments sla \
+             JOIN servers s ON s.id = sla.server_id WHERE sla.license_id = '{L}'"
+        ),
+    )
+    .await;
+    assert!(
+        clusters.parse::<i64>().unwrap() >= 2,
+        "the licence is assigned in several clusters: {clusters}"
+    );
+    let others_before = scalar(&built, others).await;
+
+    let deleted = call(
+        &built,
+        Some(Who::Admin),
+        "DELETE",
+        &format!("/api/platform-admin/licenses/{L}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(
+        scalar(&built, others).await,
+        others_before,
+        "no other assignment touched"
+    );
+    let after = scalar(&built, &mine).await;
+    let today = scalar(&built, "SELECT CURRENT_DATE::text").await;
+    let cells: Vec<&str> = after.split(',').collect();
+    assert_eq!(cells.len(), 4, "{after}");
+    assert_eq!(
+        cells
+            .iter()
+            .filter(|c| c.ends_with(&format!("={today}")))
+            .count(),
+        3,
+        "the active and the pending assignments of the licence are deactivated today: {after}"
+    );
+    assert_eq!(
+        cells.iter().filter(|c| c.ends_with("=2021-02-03")).count(),
+        1,
+        "the date of an earlier deactivation is kept: {after}"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM licenses WHERE id = '{L}' AND deleted_at IS NOT NULL"
+            )
+        )
+        .await,
+        "1"
+    );
+}
+
+/// VEZHA-86 QA: the race the one-statement guard is for. A pause is held at the licence row's
+/// lock while another session commits a cancellation; the held pause re-evaluates its WHERE
+/// against the committed row, matches nothing and answers the 409 (not a 404, not a 200), and
+/// writes no pause. A pause that checked first and wrote after would pause the cancelled licence.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_pause_held_at_the_row_lock_while_the_licence_is_cancelled_answers_409_and_pauses_nothing()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let licence = built.fixture.as_ref().unwrap().id("spare_license_id");
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let rival = connect_postgres(&url, "admin-suite-rival-86")
+        .await
+        .unwrap();
+    let watcher = connect_postgres(&url, "admin-suite-watcher-86")
+        .await
+        .unwrap();
+    rival
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM licenses WHERE id = '{licence}' FOR UPDATE;"
+        ))
+        .await
+        .unwrap();
+    let pause = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        "/api/platform-admin/licenses/{spare_license_id}/pause",
+        Some(PAUSE_LICENSE_BODY),
+    );
+    let rival_commits = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND query LIKE 'UPDATE licenses SET paused_at = NOW()%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n == 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // always release the lock, so that a failed wait cannot hang the pause
+        rival
+            .batch_execute(&format!(
+                "UPDATE licenses SET cancelled_at = NOW(), cancel_reason = 'rival', \
+                     is_active = false WHERE id = '{licence}'; COMMIT;"
+            ))
+            .await
+            .unwrap();
+        assert!(
+            waiting,
+            "the pause's UPDATE never queued behind the row lock"
+        );
+    };
+    let (answer, ()) = tokio::join!(pause, rival_commits);
+    assert_eq!(
+        (answer.status, code_of(&answer).as_deref()),
+        (StatusCode::CONFLICT, Some("0x00080095")),
+        "{}",
+        answer.text()
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (paused_at IS NULL)::text || ' ' || (cancelled_at IS NOT NULL)::text \
+             FROM licenses WHERE id = '{spare_license_id}'"
+        )
+        .await,
+        "true true",
+        "cancelled and not paused"
+    );
+}
+
+/// VEZHA-86 QA: the `cancelled_at IS NULL` clause of the count is not hidden by `is_active`: a
+/// licence cancelled by an older version (or by hand) with `is_active` still true is not counted,
+/// with and without the `ownerId` filter; and an expired licence that is still `is_active` IS
+/// counted (the count looks at no dates, as before; the entitlement check does, see TESTING.md).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cluster_count_does_not_rely_on_is_active_for_cancelled_licences() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let owner = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("owner_user_id")
+        .to_string();
+    let counts = |path: String| {
+        let built = &built;
+        let owner = owner.clone();
+        async move {
+            let list = call(built, Some(Who::Admin), "GET", &path, None).await;
+            assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+            list.json()
+                .as_array()
+                .expect("an array")
+                .iter()
+                .filter(|c| c["ownerId"] == owner.as_str())
+                .map(|c| c["activeLicenseCount"].as_i64().expect("a count"))
+                .collect::<Vec<i64>>()
+        }
+    };
+    let filtered = format!("{CLUSTERS}?ownerId={owner}");
+    for path in [CLUSTERS.to_string(), filtered.clone()] {
+        assert!(counts(path).await.iter().all(|n| *n == 2));
+    }
+    exec_sql(
+        &built,
+        "UPDATE licenses SET cancelled_at = NOW(), cancel_reason = 'by hand' \
+         WHERE id = '{spare_license_id}'",
+    )
+    .await;
+    for path in [CLUSTERS.to_string(), filtered.clone()] {
+        let shown = counts(path.clone()).await;
+        assert!(shown.iter().all(|n| *n == 1), "{path}: {shown:?}");
+    }
+    exec_sql(
+        &built,
+        "UPDATE licenses SET start_date = '2000-01-01', end_date = '2000-12-31' \
+         WHERE id = '{license_id}'",
+    )
+    .await;
+    assert!(
+        counts(filtered).await.iter().all(|n| *n == 1),
+        "an expired but is_active licence is still counted: the count reads no dates"
+    );
+}
+
+/// VEZHA-86 QA: through the HTTP views, not only the loader: after the delete of the licence a
+/// server held, the effective level of GET server (owner view and platform-admin view) and the
+/// active licence of the platform-admin server list are what they are when the assignment is
+/// put back to active by hand (the old state): the deactivation changed nothing they show.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_server_views_do_not_change_with_the_deactivation_the_delete_adds() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let views = || {
+        let built = &built;
+        async move {
+            let mut seen = Vec::new();
+            for who in [Who::Owner, Who::Admin] {
+                let one = call(
+                    built,
+                    Some(who),
+                    "GET",
+                    "/api/clusters/{cluster_id}/servers/{server_id}",
+                    None,
+                )
+                .await;
+                assert_eq!(one.status, StatusCode::OK, "{}", one.text());
+                seen.push(one.json()["effectiveLicenseLevel"].to_string());
+            }
+            let list = call(built, Some(Who::Admin), "GET", SERVERS, None).await;
+            assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+            seen.push(
+                list.json()
+                    .as_array()
+                    .expect("an array")
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{}:{}:{}",
+                            s["name"], s["activeLicenseId"], s["activeLicenseLevel"]
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            seen
+        }
+    };
+    let before = views().await;
+    assert!(before[0].contains("Total"), "{before:?}");
+    let deleted = call(&built, Some(Who::Admin), "DELETE", LICENSE, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    let after = views().await;
+    exec_sql(
+        &built,
+        "UPDATE server_license_assignments SET deactivated_at = NULL \
+         WHERE license_id = '{license_id}'",
+    )
+    .await;
+    assert_eq!(
+        views().await,
+        after,
+        "re-activating the assignment of the deleted licence changes no view"
+    );
+    assert_ne!(
+        before, after,
+        "the delete itself did end the entitlement, as it always did"
+    );
+    assert!(after[0].contains("null"), "{after:?}");
 }
