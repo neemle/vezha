@@ -61,6 +61,15 @@ export class AuditListComponent implements OnInit {
       case 'TerminalClose': return 'default';
       case 'TerminalCommand': return 'green';
       case 'AcknowledgeIncident': return 'orange';
+      // VEZHA-106: the writes of alert rules, rule groups and process favourites
+      case 'CreateAlertRule':
+      case 'CreateAlertRuleGroup':
+      case 'CreateProcessFavorite': return 'green';
+      case 'UpdateAlertRule':
+      case 'UpdateAlertRuleGroup': return 'blue';
+      case 'DeleteAlertRule':
+      case 'DeleteAlertRuleGroup':
+      case 'DeleteProcessFavorite': return 'red';
       default: return 'default';
     }
   }

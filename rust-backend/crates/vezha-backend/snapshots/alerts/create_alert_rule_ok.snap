@@ -26,4 +26,4 @@ content-type: application/json
 
 database rows, before -> after the call:
   alert rules of cluster A: 3 -> 4
-  audit_log rows: 3 -> 3
+  audit_log rows: 3 -> 4

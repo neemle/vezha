@@ -84,6 +84,7 @@ use super::mail_stub::MailMode;
 use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
+mod vezha106;
 mod vezha121;
 
 const SUITE_NAME: &str = "alerts";
@@ -177,8 +178,12 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "creating alert rules, rule groups and process favorites needs cluster access only: the Viewer role (read-only everywhere else in the product: a Viewer cannot acknowledge an incident) can create all three, and favorites and groups are shared by the whole cluster. Only outsiders, blocked and deleted accounts are refused. Proven by the snapshots (VEZHA-105)",
     ),
     (
-        "create_alert_rule_ok / create_group_ok / create_favorite_ok / create_channel_email_builds_the_config_from_the_address / telegram_link_ok_stores_a_token_for_the_caller",
-        "none of the writes of this suite except the incident acknowledgement and (since VEZHA-104) the nine integrity and forensic writes leaves an audit row (audit_log rows 3 -> 3 in each): the fixture's audit table contains a 'CreateAlertRule' action, but no handler writes it; rules, groups, favorites, channels and link tokens are unaudited. Proven by the probes (VEZHA-106)",
+        "create_channel_email_builds_the_config_from_the_address / telegram_link_ok_stores_a_token_for_the_caller",
+        "channels and link tokens are NOT audited (audit_log rows 3 -> 3 in each): audit_log.cluster_id is NOT NULL and a notification channel belongs to a USER, not to a cluster, so a row would need a cluster id the write does not have (VEZHA-106 decided not to invent one; the options are in TESTING.md as an owner note). Rules, groups and favorites ARE audited since VEZHA-106: see the next entry",
+    ),
+    (
+        "create_alert_rule_ok / create_group_ok / create_favorite_ok",
+        "FIXED by VEZHA-106 (these three cases used to pin `audit_log rows 3 -> 3`: the fixture's audit table contains a 'CreateAlertRule' action that no handler wrote; only the acknowledge wrote a row): every successful create, update and delete of an alert rule, a rule group and a process favorite now writes exactly one audit row in the same statement as the write (CreateAlertRule / UpdateAlertRule / DeleteAlertRule, the same three for the group, CreateProcessFavorite / DeleteProcessFavorite), carrying the object's stored cluster, the actor, the target id and a detail cut to 64 characters; refused, unknown, invalid, duplicate and failed writes leave none. The three snapshots record `3 -> 4`. Proof: http_characterization_alerts_tests::vezha106 (the whole matrix, the failure policy, the audit list)",
     ),
     // ---- silently dead or wrong alerts -------------------------------------
     (

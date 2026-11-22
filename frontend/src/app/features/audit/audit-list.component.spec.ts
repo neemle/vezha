@@ -158,6 +158,46 @@ describe('AuditListComponent', { timeout: CASE_TIMEOUT_MS }, () => {
     expect(style.overflowWrap).toBe('anywhere');
   });
 
+  // VEZHA-106: the writes of alert rules, rule groups and process favourites have their own colour
+  // and show their detail (the metric of a rule, the name of a group or a favourite).
+  it('should colour the actions of the rule, group and favourite writes', () => {
+    expect(component.actionColor('CreateAlertRule')).toBe('green');
+    expect(component.actionColor('CreateAlertRuleGroup')).toBe('green');
+    expect(component.actionColor('CreateProcessFavorite')).toBe('green');
+    expect(component.actionColor('UpdateAlertRule')).toBe('blue');
+    expect(component.actionColor('UpdateAlertRuleGroup')).toBe('blue');
+    expect(component.actionColor('DeleteAlertRule')).toBe('red');
+    expect(component.actionColor('DeleteAlertRuleGroup')).toBe('red');
+    expect(component.actionColor('DeleteProcessFavorite')).toBe('red');
+    expect(component.actionColor('AcknowledgeIncident')).toBe('orange');
+    expect(component.actionColor('SomethingElse')).toBe('default');
+  });
+
+  it('should show the detail of an alert rule write and keep the old rows readable', async () => {
+    auditServiceSpy.getByCluster.mockReturnValue(of({
+      ...mockPage,
+      items: [
+        { ...mockPage.items[0], id: 'a', action: 'UpdateAlertRule', resourceType: 'AlertRule',
+          resourceId: '11111111-2222', metadata: { metric: 'cpu.total' } },
+        { ...mockPage.items[0], id: 'b', action: 'CreateAlertRuleGroup', resourceType: 'AlertRuleGroup',
+          resourceId: '33333333-4444', metadata: { name: 'disk and load' } },
+        { ...mockPage.items[0], id: 'c', action: 'CreateAlertRule', resourceType: 'AlertRule',
+          resourceId: null, metadata: { rule: 'cpu' } },
+      ],
+    }));
+
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(text).toContain('UpdateAlertRule');
+    expect(text).toContain('AlertRule: cpu.total');
+    expect(text).toContain('AlertRuleGroup: disk and load');
+    // an old row (no metric, no name) still shows its resource type
+    expect(text).toContain('CreateAlertRule');
+  });
+
   it('should start with default page size of 50', () => {
     expect(component.pageSize()).toBe(50);
   });
