@@ -1457,6 +1457,49 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   `database_an_unchanged_stored_group_is_not_checked_again_on_update`. Frontend, not changed
   here: the group dropdown lists the groups of all the user's clusters, not of the chosen one, so
   picking another cluster's group now answers 400 `0x00050023`.
+- **Rule group write responses (VEZHA-118).** POST and PUT of an alert rule group answer with the
+  group's rules nested exactly as GET (single and list) nests them: the same
+  `AlertRuleResponse` DTO, oldest rule first (`created_at`), every rule of the group for every
+  caller who may read it (GET never filtered the nested rules by caller, and neither does a write).
+  Before, both answered `rules: []` whatever the group held (found by the snapshots of
+  VEZHA-47). A new group still answers `[]`, because it has none. All four answers read the
+  rules through one function (`load_alert_rule_group_rules`), run AFTER the write on the
+  connection that wrote: the pool shares one connection and no handler runs a transaction, so a
+  single statement cannot hold both, and the read cannot see anything older than the write
+  because it is sent on the same connection once the write has completed. Every other field,
+  the status and the headers are as before, and the refusals (401, 404, 403, validation) come
+  first, unchanged, with no `rules` in them. The in-memory store keeps no groups (POST answers
+  500 `0x00050016`, GET / PUT / DELETE of one answer 404), so there is nothing to nest there.
+  Tests: five re-recorded database-tier cases of the alerts suite, the PUTs on the group that
+  holds two rules (`update_group_ok_by_its_creator_answers_with_its_rules`, formerly
+  `update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer`,
+  `update_group_by_the_cluster_owner_is_accepted`, `update_group_by_a_platform_admin_is_accepted`,
+  `update_group_cannot_clear_the_channels`, `update_group_empty_body_changes_nothing`: their
+  nested rules are byte for byte those of `get_group_ok_with_its_rules`; `create_group_ok` is
+  unchanged, a new group has none), and four database tests
+  in the alerts suite that compare the write answer with the GET bytes for every role
+  (`a_new_group_answers_no_rules_and_the_same_bytes_as_its_get`,
+  `a_put_of_a_group_with_two_rules_answers_those_rules_in_the_order_and_bytes_get_nests_them`,
+  `every_put_answers_what_get_answers_for_each_group_and_each_caller_who_may_write`,
+  `rules_made_through_the_api_show_in_the_put_answer_and_a_refused_write_carries_none`). The
+  swagger document already says the group answer has `rules` and is unchanged. The frontend
+  ignores the write answers (it reloads the list), so nothing there changed. QA (VEZHA-118):
+  the PUT gate is the group's creator, the cluster owner or a platform admin, and it never looks
+  at the cluster membership of the creator, while GET refuses a caller without access to the
+  cluster (`0x00050015`). A creator who has left the cluster therefore must not read the nested
+  rules (other users' rules, their targets and channels) through the PUT answer: `update_alert_rule_group`
+  decides it before the write with the gate GET uses (`has_cluster_access_db`) and answers
+  `rules: []` to such a caller, exactly what the route answered before this ticket (test
+  `a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules`). Whether that PUT
+  should be allowed at all is an owner decision, not made here (it is the VEZHA-119 neighbourhood:
+  DELETE and PUT of a group also ignore the cluster id of the path). A write whose rules cannot be
+  read (the statement fails after the write was stored) answers 500; the write stays (no
+  transaction), so a retried POST stores a second group, as it always could when the read of the
+  created row failed; a retried PUT is idempotent (test
+  `a_write_whose_rules_cannot_be_read_answers_500_after_the_write_was_stored`). The list route
+  sends the same one rules statement per group as before (the text is unchanged; the N+1 is the
+  existing shape), and the rules of a group are ordered by `created_at` alone, so rules with an
+  equal `created_at` have no defined order (the same for GET, the list and the writes).
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
