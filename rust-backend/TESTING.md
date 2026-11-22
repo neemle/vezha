@@ -6701,7 +6701,7 @@ Every other database error, and the same SQLSTATE of any other constraint, is st
 first (400 `0x0008000D`, unchanged); the user vanishing between that check and the insert (23503) answers
 the same `0x0008000D`. The new codes were taken from a block unlikely to clash with branches in flight
 (the platform-admin module's next free code on the tip is `0x00080042`, and other branches are taking
-those): **`0x00080092`, `0x00080093`, `0x00080094`** (`0x00080095` and up are free for follow-ups).
+those): **`0x00080092`, `0x00080093`, `0x00080094`** (`0x00080095` was taken by VEZHA-86 for the 409 of pausing a cancelled licence; `0x00080096` and up are free for follow-ups).
 
 **Geo codes (d).** The ingress (`grpc_modes::matches_geo`) compares the stored code with the GeoIP
 database value EXACTLY (case-sensitive) and the admin UI sends upper-case ISO codes only, so a code is
@@ -6854,6 +6854,76 @@ fixture, `catch_unwind`, the state of licences, assignments, ingest mode and aud
 storable day still issued). The response shape is unchanged and the swagger text of that route lists only
 its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
 VEZHA-94 family).
+
+### VEZHA-86: defaults chosen for the licence lifecycle
+
+VEZHA-46 found that the state of a licence is kept consistently by no route. The ticket is the minimal
+slice with three DEFAULTS chosen by the TL, recorded here for the owner to overrule (a different rule is a
+small change of one statement each, with the snapshots below re-recorded). Defaults chosen: **(1)** deleting a
+licence deactivates its server assignments exactly as cancel does (`deactivated_at = CURRENT_DATE` on those
+not yet deactivated), in the SAME single statement (`DELETE_LICENSE_SQL`, a `WITH`; no `BEGIN` on the shared
+connection); the licence's `is_active` is left as it was. The server's effective level is unchanged by it
+(the resolver already ignored a deleted licence). **(2)** Pausing a CANCELLED licence is the 409
+`0x00080095` "license is cancelled and cannot be paused" (new, unique; the next free code of the
+platform-admin module after VEZHA-92's `0x00080092` to `0x00080094`); an unknown or a DELETED licence keeps
+the 404 `0x0008002E` (cancel also answers a deleted licence 404, so a deleted licence is "not found" on
+both routes, not a 409), and pausing a licence that is already paused is unchanged: the 404 `0x0008002E`
+"not found or already paused" with the first pause's time and reason left alone (idempotent in what it
+writes, not a 200). Pause still does not deactivate the assignments, and resume / un-pause, cancel, issue and
+assign are untouched. **(3)** `activeLicenseCount` of `GET /api/platform-admin/clusters` (both copies of the
+SQL: with and without `ownerId`) counts only the OWNER's licences that are `is_active` and not paused, not
+cancelled and not deleted (the entitlement check's "in force" of `licence_resolver::in_force` without its dates, which stay
+out of a count of rows); it is still the owner's count repeated on every cluster of that owner.
+
+Snapshots re-recorded on purpose: `platform_admin/delete_license_ok_deactivates_its_server_assignment`
+(was `..._leaves_its_server_assignment_active`: active assignments of web 2 -> 1),
+`platform_admin/pause_license_that_is_cancelled_is_a_conflict` (was `..._is_accepted`: 200 -> 409, paused
+licences 1 -> 1), `platform_admin/list_clusters_as_platform_admin` and, because it is the same SQL,
+`platform_admin/list_clusters_filtered_by_an_owner_with_inactive_licences` (the owner's count 3 -> 2: the
+paused licence no longer counts). Dedicated tests (`src/http_characterization_admin_tests.rs`):
+`the_licence_delete_is_one_statement_that_also_deactivates_the_assignments`,
+`deleting_a_licence_deactivates_its_assignments_and_only_those`,
+`a_failing_deactivation_leaves_the_licence_not_deleted` (a trigger on the assignment update: 500, nothing
+deleted),
+`deleting_a_licence_does_not_change_the_effective_level_of_its_server`,
+`a_cancelled_licence_cannot_be_paused_and_the_other_answers_are_unchanged`,
+`the_cluster_list_counts_only_the_licences_in_force`. `swagger.json` lists only the 200 of the pause route
+(no error code per route is documented there), so it is unchanged.
+
+**QA of VEZHA-86 (owner notes, tests added).** Added tests: a licence assigned in several clusters with a
+pending and an already deactivated assignment (`deleting_a_licence_assigned_to_several_servers_...`: all
+not-yet-deactivated ones are deactivated today, the old date of the deactivated one is kept, no other
+assignment is touched), a pause held at the row lock while a cancel commits
+(`a_pause_held_at_the_row_lock_while_the_licence_is_cancelled_answers_409_and_pauses_nothing`: the guard is in
+the same UPDATE, so there is no gap between check and write), the count with a licence cancelled but still
+`is_active` (`the_cluster_count_does_not_rely_on_is_active_for_cancelled_licences`), the HTTP server views
+(`the_server_views_do_not_change_with_the_deactivation_the_delete_adds`), and the plain shape test now pins the
+WHERE of both steps of `DELETE_LICENSE_SQL`. Findings, for the owner, none a defect of this ticket:
+(a) `activeLicenseCount` reads `is_active` and the three timestamps but NO dates and no assignment state, while
+the entitlement check (`licence_resolver::in_force`) also needs the assignment not deactivated and the
+licence started and not ended: an EXPIRED licence (`end_date` in the past) that is still `is_active` is counted
+(it was before this ticket; the licence list's `isActiveToday` would say false). The ticket's predicate
+("not paused, not cancelled, not deleted") was kept; counting only licences valid today is a one-line
+change (`start_date <= CURRENT_DATE AND end_date >= CURRENT_DATE`) the owner may want, with snapshots
+re-recorded. (b) `cancelled_at IS NULL` is redundant with `is_active` for rows written by cancel (it sets
+`is_active = false`) and matters for rows cancelled by hand or by an older version (tested). (c) Other
+licence counts: the customer list's `licenseCount` counts every NOT DELETED licence of the customer
+(paused and cancelled ones included): a total, not an "active" figure, left as it is; no other SQL counts
+licences by `is_active`, `paused_at` or `cancelled_at`. (d) Unlike cancel (an UPDATE and then a second
+statement for the assignments, so a failure between them leaves a cancelled licence with active
+assignments), the delete is one statement; cancel was not changed by this ticket. (e) A concurrent pause and
+cancel end sane: if the cancel commits first the pause is the 409; if the pause commits first the cancel
+(which does not look at `paused_at`) still succeeds and the licence is both paused and cancelled, which a
+later pause answers 409 and the resolver ignores. (f) The ticket text said a DELETED licence pause is a 409;
+the TL default (404 `0x0008002E`, as cancel answers a deleted licence) was kept and is tested.
+
+**TL review decisions on the two owner points.** (a) Expired licences stay counted: the ticket names the
+predicate ("not paused, cancelled or deleted"), the count never looked at dates, and what an "active licence"
+means for an expired but not cancelled one is a product choice, not a defect; the owner overrules it by adding `start_date <= CURRENT_DATE AND end_date >=
+CURRENT_DATE` to both copies of the count and re-recording the two cluster snapshots (the fixture's
+licences all end in 2099, so no snapshot changes with the date). (b) `cancel_license` stays two statements:
+the ticket says not to change cancel; making it one statement (the `WITH` shape of `DELETE_LICENSE_SQL`) is
+a separate, small follow-up if the owner wants a failure between the two to be impossible.
 
 ### Log filter and the Audit button: payloads out of the log, the button for those who may read (VEZHA-207)
 

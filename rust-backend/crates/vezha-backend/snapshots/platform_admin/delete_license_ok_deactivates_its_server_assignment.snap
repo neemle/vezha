@@ -9,5 +9,5 @@ DELETE /api/platform-admin/licenses/{license_id}
 database rows, before -> after the call:
   licenses not deleted: 7 -> 6
   licenses rows: 8 -> 8
-  active license assignments of server web: 2 -> 2
+  active license assignments of server web: 2 -> 1
   license assignments of server web: 2 -> 2
