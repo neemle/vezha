@@ -402,9 +402,12 @@ async fn without_smtp_or_a_bot_token_the_matching_requests_are_dropped_silently(
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_delivery_that_fails_is_logged_and_never_retried() {
-    // PINNED: the worker has no retry, no dead-letter and no feedback to the
-    // incident: a refused mail or a Telegram 500 loses the notification.
+async fn with_retry_switched_off_a_failed_delivery_is_one_attempt_and_the_worker_goes_on() {
+    // VEZHA-116 (this test pinned the defect: the worker had no retry and no dead letter, so a
+    // refused mail or a Telegram 500 lost the notification). The worker now retries a transient
+    // failure and dead-letters a delivery that ended failed (`retry_tests`); `run` in a test
+    // process has `RetryPolicy::NONE` (see `RUN_LIMITS`), which is what this test uses: one
+    // attempt, the failure logged, and the worker alive for the next request.
     let mail = SmtpStub::start().await;
     mail.set_mode(MailMode::RefuseRecipient);
     let bot = TelegramStub::start().await;
@@ -608,6 +611,9 @@ fn short_limits(http_total_ms: u64, delivery_ms: u64, max_in_flight: usize) -> D
         smtp_connect: Duration::from_millis(delivery_ms),
         delivery: Duration::from_millis(delivery_ms),
         max_in_flight,
+        // the bounds are the subject of these tests, one attempt each (VEZHA-116: the retry is
+        // tested in `retry_tests`)
+        retry: crate::notify::retry::RetryPolicy::NONE,
     }
 }
 
