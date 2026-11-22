@@ -5098,6 +5098,76 @@ async fn the_dashboard_drops_the_sessions_of_an_ended_agent_stream() {
     .await;
 }
 
+/// `(activeSshSession, activeVncSession)` of each row of the platform-admin server list, by name.
+async fn listed_session_flags(built: &Built) -> std::collections::BTreeMap<String, (bool, bool)> {
+    let list = call(
+        built,
+        Some(Who::Admin),
+        "GET",
+        "/api/platform-admin/servers",
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    list.json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().expect("a name").to_string(),
+                (
+                    row["activeSshSession"].as_bool().expect("a boolean"),
+                    row["activeVncSession"].as_bool().expect("a boolean"),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Polls the server list until web-01 shows `want` (the other servers must show nothing).
+async fn wait_for_session_flags(built: &Built, what: &str, want: (bool, bool)) {
+    within(what, Duration::from_secs(20), async {
+        loop {
+            let flags = listed_session_flags(built).await;
+            assert!(
+                flags
+                    .iter()
+                    .all(|(name, seen)| name == "web-01" || *seen == (false, false)),
+                "a server without a session shows one: {flags:?}"
+            );
+            if flags["web-01"] == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
+/// VEZHA-93: `activeSshSession` and `activeVncSession` of the platform-admin server list were the
+/// constants `false`; they are the live terminal and VNC sessions of that server in the hub
+/// (VEZHA-149's per-node counts): a terminal of a registered fake agent shows only as SSH, a
+/// VNC session only as VNC, a closed session takes its flag off, no other server shows any.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_platform_admin_server_list_shows_the_live_terminal_and_vnc_sessions_of_a_server() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    assert_eq!(
+        listed_session_flags(&built).await["web-01"],
+        (false, false),
+        "no session yet"
+    );
+    let (mut terminal, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    wait_for_session_flags(&built, "a terminal shows as SSH", (true, false)).await;
+    let (mut vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    wait_for_session_flags(&built, "a VNC session shows next to it", (true, true)).await;
+    terminal.send_close(1000, "bye").await;
+    wait_for_session_flags(&built, "the terminal closed", (false, true)).await;
+    vnc.send_close(1000, "bye").await;
+    wait_for_session_flags(&built, "everything closed", (false, false)).await;
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn sse_historical_stream_sends_one_event_per_hour_then_done_and_ends() {

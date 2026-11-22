@@ -217,7 +217,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "list_users_as_platform_admin / list_clusters_as_platform_admin / list_servers_as_platform_admin / list_customers_as_platform_admin",
-        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has the active licence null (GET servers shows the licence; its lastSeenAt was always null too, and is mapped since VEZHA-173: the snapshots still show null because the fixture's servers were never heard, `the_admin_server_summary_carries_last_seen_at_when_the_server_has_one` proves the mapping); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-93)",
+        "fields that still never carry data, after VEZHA-93 populated what has exactly one authoritative source (GET users: `blockedAt`, added; GET clusters' servers[]: the active licence of GET servers (VEZHA-100), `lastSeenAt` was mapped since VEZHA-173 and web-01 shows it; GET servers: `activeSshSession` / `activeVncSession` from the hub's live sessions of that server, `false` in the snapshots because no snapshot case has a session, proved by `the_platform_admin_server_list_shows_the_live_terminal_and_vnc_sessions_of_a_server`): GET users' isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says (no live definition of either: OWNER DECISION, TESTING.md 'Platform-admin read models'); the customer list's activeSshSessions / activeVncSessions are still the constant 0 (a customer-level sum of the hub's per-node counts, not done by VEZHA-93); activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-86)",
     ),
     (
         "list_customers_invalid_dates_are_ignored / list_customers_unknown_sort_field_falls_back_to_creation_time / list_customers_page_size_is_clamped_to_200",
@@ -6262,4 +6262,255 @@ async fn the_legacy_mirror_follows_an_active_account_and_is_not_made_for_a_delet
     )
     .await;
     assert_eq!(legacy_rows, "0/0", "no legacy row for a deleted account");
+}
+
+// ---- VEZHA-93: the read models carry what the platform already knows -------------------------
+
+/// Runs `sql` (`{name}` are fixture ids) on a probe connection.
+async fn exec_sql(built: &Built, sql: &str) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "admin-suite-probe-93",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .batch_execute(&fixture.resolve(sql))
+        .await
+        .expect("probe statement");
+}
+
+/// The row of GET users for `id`, or `None` when the list does not show the user.
+async fn listed_user(built: &Built, id: Uuid) -> Option<serde_json::Value> {
+    let list = call(built, Some(Who::Admin), "GET", USERS, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    list.json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .find(|row| row["id"].as_str() == Some(id.to_string().as_str()))
+        .cloned()
+}
+
+/// GET users shows `blockedAt` (it carried no such field): the time of the first block, the same
+/// value the customer list and the answers of the user updates carry (one mapper), `null` for a
+/// user who is not blocked and again after an unblock; a deleted user is still not listed at
+/// all (so there is no `deletedAt`: it could only ever be `null`).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_user_list_shows_blocked_at_like_the_customer_list_and_the_user_updates() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a fixture");
+    let blocked = fixture.id("blocked_user_id");
+    let owner = fixture.id("owner_user_id");
+    let outsider = fixture.id("outsider_user_id");
+    let deleted = fixture.id("deleted_user_id");
+
+    let row = listed_user(&built, blocked)
+        .await
+        .expect("the blocked user is listed");
+    let at = row["blockedAt"]
+        .as_str()
+        .expect("a blocked user has blockedAt");
+    assert_eq!(
+        Some(at.to_string()),
+        listed_blocked_at(&built, blocked).await,
+        "the user list and the customer list tell the same instant"
+    );
+    assert!(at.starts_with("2025-01-01T00:00:00"), "{at}");
+    let put = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        "/api/platform-admin/users/{blocked_user_id}/pause",
+        Some(PAUSE_BODY),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(
+        put.json()["blockedAt"].as_str(),
+        Some(at),
+        "a row of the list matches the answer of a user update"
+    );
+    let owner_row = listed_user(&built, owner)
+        .await
+        .expect("the owner is listed");
+    assert!(
+        owner_row
+            .get("blockedAt")
+            .is_some_and(serde_json::Value::is_null),
+        "an unblocked user has blockedAt: null (the key is there): {owner_row}"
+    );
+    assert!(
+        listed_user(&built, deleted).await.is_none(),
+        "a deleted user is not listed (as before)"
+    );
+
+    // a block shows at once, an unblock takes it off again
+    let block = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+    assert_eq!(block.status, StatusCode::NO_CONTENT, "{}", block.text());
+    let after_block = listed_user(&built, outsider).await.expect("listed");
+    assert!(after_block["blockedAt"].is_string(), "{after_block}");
+    assert_eq!(
+        after_block["blockedAt"].as_str().map(str::to_string),
+        listed_blocked_at(&built, outsider).await
+    );
+    let unblock = call(&built, Some(Who::Admin), "POST", OUTSIDER_UNBLOCK, None).await;
+    assert_eq!(unblock.status, StatusCode::NO_CONTENT, "{}", unblock.text());
+    let after_unblock = listed_user(&built, outsider).await.expect("listed");
+    assert!(after_unblock["blockedAt"].is_null(), "{after_unblock}");
+}
+
+type ClusterServerFacts = (Option<String>, Option<String>, Option<String>);
+
+/// `(activeLicenseLevel, activeLicenseId, lastSeenAt)` of each server by name, as the servers of
+/// GET clusters carry them.
+async fn cluster_list_servers(
+    built: &Built,
+) -> std::collections::BTreeMap<String, ClusterServerFacts> {
+    let list = call(built, Some(Who::Admin), "GET", CLUSTERS, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
+    list.json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .flat_map(|cluster| cluster["servers"].as_array().expect("servers").clone())
+        .map(|server| {
+            (
+                server["name"].as_str().expect("a name").to_string(),
+                (
+                    text(&server["activeLicenseLevel"]),
+                    text(&server["activeLicenseId"]),
+                    text(&server["lastSeenAt"]),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The licence of each server as the platform-admin server list (VEZHA-100) shows it.
+async fn server_list_licences(
+    built: &Built,
+) -> std::collections::BTreeMap<String, (Option<String>, Option<String>)> {
+    let list = call(built, Some(Who::Admin), "GET", SERVERS, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
+    list.json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|server| {
+            (
+                server["name"].as_str().expect("a name").to_string(),
+                (
+                    text(&server["activeLicenseLevel"]),
+                    text(&server["activeLicenseId"]),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn licence_of(
+    facts: &std::collections::BTreeMap<String, ClusterServerFacts>,
+) -> std::collections::BTreeMap<String, (Option<String>, Option<String>)> {
+    facts
+        .iter()
+        .map(|(name, (level, id, _))| (name.clone(), (level.clone(), id.clone())))
+        .collect()
+}
+
+/// The servers of GET clusters carry the active licence (they were all `null`): the one the
+/// server list shows, from the same loader and predicate (VEZHA-100), in the same spelling, for
+/// every server. A paused, expired, not yet started, cancelled, deleted, deactivated or not yet
+/// activated licence is not shown; `lastSeenAt` is the stored instant (null when never heard).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cluster_list_shows_each_servers_active_licence_the_server_list_shows_and_its_last_seen_at()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a fixture");
+    let total = fixture.id("license_id").to_string();
+
+    let servers = server_list_licences(&built).await;
+    let in_clusters = cluster_list_servers(&built).await;
+    assert_eq!(servers.len(), 4, "{servers:?}");
+    assert_eq!(
+        licence_of(&in_clusters),
+        servers,
+        "both lists show the same licence of every server"
+    );
+    assert_eq!(
+        in_clusters["web-01"].0.as_deref(),
+        Some("Total"),
+        "web-01 holds an active Total licence (and a newer one that is deleted)"
+    );
+    assert_eq!(in_clusters["web-01"].1.as_deref(), Some(total.as_str()));
+    for name in ["db-01", "b-01", "app-01"] {
+        assert_eq!(
+            (in_clusters[name].0.as_deref(), in_clusters[name].1.as_deref()),
+            (None, None),
+            "{name}: its assignments are cancelled, deactivated or not begun"
+        );
+    }
+    assert!(in_clusters["web-01"].2.is_some(), "the fixture heard web-01");
+    assert_eq!(in_clusters["db-01"].2, None, "db-01 was never heard");
+
+    // licences that must not show: paused, expired, not started (each assigned and begun)
+    exec_sql(
+        &built,
+        "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, \
+                               created_by_user_id, paused_at, pause_reason) VALUES \
+           ('00000093-0000-4000-8000-000000000001', '{owner_user_id}', 'Level720', '2020-01-01', 12, \
+            '2099-12-31', '{platform_admin_user_id}', NOW(), 'overdue'), \
+           ('00000093-0000-4000-8000-000000000002', '{owner_user_id}', 'Level720', '2019-01-01', 12, \
+            '2020-02-01', '{platform_admin_user_id}', NULL, NULL), \
+           ('00000093-0000-4000-8000-000000000003', '{owner_user_id}', 'Level720', '2099-01-01', 12, \
+            '2099-12-31', '{platform_admin_user_id}', NULL, NULL); \
+         INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) VALUES \
+           (gen_random_uuid(), '{pending_server_id}', '00000093-0000-4000-8000-000000000001', '2020-06-01'), \
+           (gen_random_uuid(), '{db_server_id}', '00000093-0000-4000-8000-000000000002', '2020-06-01'), \
+           (gen_random_uuid(), '{other_server_id}', '00000093-0000-4000-8000-000000000003', '2020-06-01');",
+    )
+    .await;
+    let not_shown = cluster_list_servers(&built).await;
+    for name in ["db-01", "b-01", "app-01"] {
+        assert_eq!(
+            (not_shown[name].0.as_deref(), not_shown[name].1.as_deref()),
+            (None, None),
+            "{name}: a paused, an expired and a not yet started licence is not the active one"
+        );
+    }
+
+    // an active licence of another level, in its stored spelling, and a heard server
+    exec_sql(
+        &built,
+        "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, \
+                               created_by_user_id) VALUES \
+           ('00000093-0000-4000-8000-000000000004', '{owner_user_id}', 'Level360', '2020-01-01', 12, \
+            '2099-12-31', '{platform_admin_user_id}'); \
+         INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) VALUES \
+           (gen_random_uuid(), '{db_server_id}', '00000093-0000-4000-8000-000000000004', '2021-01-01'); \
+         UPDATE servers SET last_seen_at = TIMESTAMPTZ '2025-03-04 05:06:07+00' WHERE id = '{db_server_id}';",
+    )
+    .await;
+    let shown = cluster_list_servers(&built).await;
+    assert_eq!(
+        (shown["db-01"].0.as_deref(), shown["db-01"].1.as_deref()),
+        (Some("Level360"), Some("00000093-0000-4000-8000-000000000004")),
+        "the level as stored, the id of the licence"
+    );
+    assert_eq!(
+        shown["db-01"].2.as_deref(),
+        Some("2025-03-04T05:06:07+00:00")
+    );
+    assert_eq!(
+        licence_of(&shown),
+        server_list_licences(&built).await,
+        "still the same as the server list"
+    );
 }

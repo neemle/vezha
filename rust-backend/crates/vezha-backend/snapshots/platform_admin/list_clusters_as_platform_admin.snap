@@ -59,8 +59,8 @@ content-type: application/json
         "os": "freebsd"
       },
       {
-        "activeLicenseId": null,
-        "activeLicenseLevel": null,
+        "activeLicenseId": "<license-total>",
+        "activeLicenseLevel": "Total",
         "hostname": "web-01.example.test",
         "id": "<server-web>",
         "lastSeenAt": "<ts>",
