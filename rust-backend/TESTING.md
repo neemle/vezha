@@ -4055,6 +4055,73 @@ the ceiling's statement the request is REFUSED with the ordinary `0x00FF0002` an
 back (fail closed, no hang). (4) Not folded, owner note: an internationalised domain written in Unicode and in punycode are
 two keys of the domain budget, as is a sub-domain of a victim domain; the ceiling and the user cap bound those.
 
+### Duplicate process favorites: one per cluster and pattern (VEZHA-135)
+
+`POST /api/clusters/{id}/process-favorites` used to check for a duplicate with a SELECT and then
+INSERT, with no unique constraint, so concurrent requests could store the same pattern twice. The key
+of a duplicate is the **cluster and the command-line pattern, byte for byte, whoever saved it**
+(`NGINX: MASTER` and `nginx: master` are still two favorites; another cluster is not blocked). The
+start-up script (`BUSINESS_SCHEMA_SQL`, the only schema mechanism: there are no migration files) now
+adds `idx_process_favorites_cluster_pattern`, a UNIQUE index on `(cluster_id, md5(cmdline_pattern))` (the MD5 of the pattern, see below), and
+the route inserts with `ON CONFLICT DO NOTHING` and refuses the request that inserted nothing with the
+answer it always gave a duplicate (409, `0x000F0006`, `duplicate cmdline pattern`).
+
+**The start-up never fails on existing duplicates and never deletes anything.** The index is created
+inside a `DO` block that catches the unique violation: a database that already holds the same pattern
+twice in one cluster logs a `WARNING: VEZHA-135: idx_process_favorites_cluster_pattern was NOT created
+...` (a server notice: it is in the Postgres log, and the backend's own connection logs it too), skips
+the index and changes no row. Until the index exists the route still refuses a sequential duplicate
+(its SELECT stays) but concurrent creates can duplicate again. The script is idempotent: every start
+retries the index, so after the cleanup below a restart creates it.
+
+**Operator SQL** (run it yourself, by hand, against the business database; nothing deletes
+automatically). First find the duplicates, then look at them, then keep the oldest row of each group:
+
+```sql
+-- 1. which (cluster, pattern) pairs are stored more than once, and how often
+SELECT cluster_id, cmdline_pattern, count(*) AS stored
+FROM process_favorites GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1
+ORDER BY cluster_id, cmdline_pattern;
+
+-- 2. (optional) the rows of those groups, to decide which one to keep
+SELECT * FROM process_favorites f
+WHERE (f.cluster_id, f.cmdline_pattern) IN
+      (SELECT cluster_id, cmdline_pattern FROM process_favorites
+       GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1)
+ORDER BY f.cluster_id, f.cmdline_pattern, f.created_at, f.id;
+
+-- 3. remove every row except the oldest of its group (then restart the backend: the index is created)
+DELETE FROM process_favorites f
+USING process_favorites keep
+WHERE f.cluster_id = keep.cluster_id AND f.cmdline_pattern = keep.cmdline_pattern
+  AND (f.created_at, f.id) > (keep.created_at, keep.id);
+```
+
+**Tests** (`src/http_characterization_alerts_tests.rs`, the end of the file). Database tier:
+`forty_concurrent_creates_of_one_favourite_leave_exactly_one_row` (five rounds of forty concurrent
+creates by two members: one 201, thirty-nine identical 409s, one row; the key is per cluster and
+pattern, not per user) and
+`the_favourites_index_is_idempotent_and_duplicates_skip_it_with_a_warning` (the script run twice;
+pre-existing duplicates: start-up does not fail, one WARNING, no index, no row deleted, the route
+still refuses a sequential duplicate; the statements above clean it, and the next start-up creates the
+index and the database refuses a duplicate insert). Plain tier:
+`testing_md_carries_the_operator_sql_for_duplicate_favorites` pins that statements 1 and 3 above are
+the ones the tests run. QA (VEZHA-135) added to the database tier
+`a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up` (a 6000-byte pattern is created
+once, a burst of a 9000-byte one leaves one row, and a database that already holds a long favourite gets
+the index without a failure or a warning) and
+`the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each` (thirty concurrent creates of
+one pattern in two clusters by three callers: two 201, twenty-eight identical 409s, one row per cluster).
+
+**Why the index is on the MD5 of the pattern (QA).** The column has no length limit and a btree entry
+cannot exceed about 2.7 kB: a unique index on the raw pattern answered 500 to a create of a long
+command line (a Java class path) that used to be accepted, and in a database that already held one the
+`CREATE INDEX` failed with a class-54 error, which is not a unique violation, so the start-up stopped.
+Owner notes: two patterns count as one when their MD5 is equal, which for patterns nobody crafted is
+the same as being equal (a deliberately crafted MD5 collision of two patterns in one cluster would be
+refused as a duplicate, no data at risk); the check stays case-sensitive as the snapshot pins it; the
+duplicate SELECT of the route has no index (a sequential scan of the favourites, as before).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
