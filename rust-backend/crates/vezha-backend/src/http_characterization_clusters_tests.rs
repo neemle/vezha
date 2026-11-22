@@ -141,7 +141,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
     // left deactivated on failure), 68 (otps rows left behind), 69 ({cluster_id}
-    // ignored in the path), 70 (invitations), 71 (dropped response fields),
+    // ignored in the path), 70 (invitations), 71 (dropped response fields: fixed in VEZHA-71),
     // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade sidecar/500/debug text), 75 (stats and
     // metrics without a metrics DB), 76 (licence date gap).
     (
@@ -164,10 +164,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
         "server delete runs several statements without a transaction (cluster delete is one check plus a single DELETE, the rest goes by foreign-key cascade); both leave the unified `otps` rows behind (VEZHA-68;otp_type server_reconnect / cluster_join keep pointing at a deleted subject; the legacy per-table OTP rows go by foreign-key cascade)",
-    ),
-    (
-        "update_server_as_owner / pause_server_as_owner",
-        "the UPDATE ... RETURNING column list omits last_ip, has_gui and the effective licence level, so the PUT / pause responses show lastIp null, no hasGui and effectiveLicenseLevel null for a server whose GET shows them",
     ),
     // ---- access rules that look inconsistent -------------------------------
     (
@@ -2319,6 +2315,286 @@ async fn the_alias_of_a_server_put_follows_one_rule_for_every_value_and_every_ro
         assert_eq!(scalar(&built, ALIAS).await, "seeded", "{label} on {path}");
     }
     assert_eq!(scalar(&built, REST).await, rest_before);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_put_and_pause_answers_carry_the_server_exactly_as_the_get_does() {
+    // VEZHA-71 (the pinned defect found by the VEZHA-45 suite): the UPDATE ... RETURNING lists
+    // omitted last_ip and has_gui and the answer never resolved the licence level, so a client
+    // that replaced its state with the answer of a PUT or a pause lost lastIp, hasGui and
+    // effectiveLicenseLevel. Now both answer the representation of `GET .../servers/{id}`
+    // (one mapper, `server_response_db`), for every caller that may write, for a server that
+    // has the three (web: lastIp, hasGui false, a Total licence) and one that has none (db).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    const DB_SERVER: &str = "/api/clusters/{cluster_id}/servers/{db_server_id}";
+    const DB_PAUSE: &str = "/api/clusters/{cluster_id}/servers/{db_server_id}/pause";
+
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for (label, server_path, pause_path, has_them) in [
+            ("web", SERVER, PAUSE, true),
+            ("db", DB_SERVER, DB_PAUSE, false),
+        ] {
+            let cell = format!("{} / {label}", who.label());
+            // the answers of the two writes, one after the other, each compared with a GET made
+            // after it (so the pause is visible in both)
+            for (what, path, body) in [
+                ("PUT", server_path, r#"{"alias":"seventy-one"}"#),
+                ("PUT", server_path, r#"{}"#),
+                ("pause", pause_path, r#"{"platformPaused":true}"#),
+                ("unpause", pause_path, r#"{"platformPaused":false}"#),
+            ] {
+                let cell = format!("{cell} / {what} {body}");
+                let write = call(&built, Some(who), "PUT", path, Some(body)).await;
+                assert_eq!(write.status, StatusCode::OK, "{cell}: {}", write.text());
+                let read = call(&built, Some(Who::Viewer), "GET", server_path, None).await;
+                assert_eq!(read.status, StatusCode::OK, "{cell}: {}", read.text());
+                let (written, read) = (write.json(), read.json());
+                for key in ["lastIp", "hasGui", "effectiveLicenseLevel"] {
+                    assert_eq!(written.get(key), read.get(key), "{cell}: {key}");
+                }
+                // the whole representation is the one the GET gives
+                assert_eq!(written, read, "{cell}");
+                if has_them {
+                    assert_eq!(written["lastIp"], "203.0.113.10", "{cell}");
+                    assert_eq!(written["hasGui"], false, "{cell}");
+                    assert_eq!(written["effectiveLicenseLevel"], "Total", "{cell}");
+                } else {
+                    // absent, not made up: the GET shows no hasGui and null for the other two
+                    assert!(written["lastIp"].is_null(), "{cell}");
+                    assert!(written.get("hasGui").is_none(), "{cell}: {written}");
+                    assert!(written["effectiveLicenseLevel"].is_null(), "{cell}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cached_server_row_keeps_last_ip_has_gui_and_last_seen_after_a_put_or_a_pause() {
+    // VEZHA-71: both writes put the row they just updated back into the in-memory store; that
+    // row came from the RETURNING list, which dropped last_ip, has_gui and last_seen_at, so the
+    // cache lost them until the next restart.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let first = call(
+        &built,
+        Some(Who::Owner),
+        "PUT",
+        SERVER,
+        Some(r#"{"name":"web-cached"}"#),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let id: uuid::Uuid = first.json()["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the answer has the server id");
+
+    for (what, path, body) in [
+        ("PUT", SERVER, r#"{"alias":"cached"}"#),
+        ("pause", PAUSE, r#"{"platformPaused":true}"#),
+    ] {
+        let write = call(&built, Some(Who::Owner), "PUT", path, Some(body)).await;
+        assert_eq!(write.status, StatusCode::OK, "{what}: {}", write.text());
+        let store = built.app.state.store.read().await;
+        let cached = store.servers.get(&id).expect("the server is cached");
+        assert_eq!(cached.last_ip.as_deref(), Some("203.0.113.10"), "{what}");
+        assert_eq!(cached.has_gui, Some(false), "{what}");
+        assert!(cached.last_seen_at.is_some(), "{what}");
+        assert_eq!(cached.name, "web-cached", "{what}");
+    }
+    let store = built.app.state.store.read().await;
+    let cached = store.servers.get(&id).expect("the server is cached");
+    assert_eq!(cached.alias.as_deref(), Some("cached"));
+    assert!(cached.platform_paused);
+}
+
+/// VEZHA-71 QA: runs one statement (no result wanted) against the test database, `{name}` ids
+/// resolved.
+async fn exec_vezha71(built: &Built, sql: &str) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha71-qa-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .batch_execute(fixture.resolve(sql).as_str())
+        .await
+        .expect("probe statement");
+}
+
+/// VEZHA-71 QA: the answers of a PUT (alias set, empty body, alias and name together, alias
+/// cleared) and of a pause and an unpause by the owner, a cluster Admin and a platform admin,
+/// each compared whole with a GET made right after it. Returns the answer of the first write,
+/// for the caller's own expectations.
+async fn assert_writes_equal_get_vezha71(built: &Built, what: &str) -> serde_json::Value {
+    let mut first = None;
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for (kind, path, body) in [
+            ("PUT", SERVER, r#"{"alias":"qa-71"}"#),
+            ("PUT", SERVER, r#"{}"#),
+            (
+                "PUT",
+                SERVER,
+                r#"{"name":"qa-71-name","alias":"qa-71-both"}"#,
+            ),
+            ("PUT", SERVER, r#"{"alias":""}"#),
+            ("pause", PAUSE, r#"{"platformPaused":true}"#),
+            ("unpause", PAUSE, r#"{"platformPaused":false}"#),
+        ] {
+            let cell = format!("{what} / {} / {kind} {body}", who.label());
+            let write = call(built, Some(who), "PUT", path, Some(body)).await;
+            assert_eq!(write.status, StatusCode::OK, "{cell}: {}", write.text());
+            let read = call(built, Some(Who::Viewer), "GET", SERVER, None).await;
+            assert_eq!(read.status, StatusCode::OK, "{cell}: {}", read.text());
+            assert_eq!(write.json(), read.json(), "{cell}");
+            first.get_or_insert_with(|| write.json());
+        }
+    }
+    first.expect("at least one answer")
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_put_and_pause_answers_follow_the_get_whatever_the_state_of_the_licence() {
+    // VEZHA-71 QA: effectiveLicenseLevel of a write's answer is the GET's for every state of the
+    // licence the one resolver judges (expired, paused, deleted, switched off, assignment
+    // deactivated, a level nobody knows), and when the licence lookup FAILS (the table is gone
+    // from under the handler: both answer null, no 500). A client that replaces its state with
+    // the answer must never be told a level the GET would not tell.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+
+    let held = assert_writes_equal_get_vezha71(&built, "active Total").await;
+    assert_eq!(held["effectiveLicenseLevel"], "Total");
+
+    for (state, break_it, mend_it) in [
+        (
+            "expired",
+            "UPDATE licenses SET end_date = '2021-01-01' WHERE id = '{license_id}'",
+            "UPDATE licenses SET end_date = '2099-12-31' WHERE id = '{license_id}'",
+        ),
+        (
+            "paused",
+            "UPDATE licenses SET paused_at = now() WHERE id = '{license_id}'",
+            "UPDATE licenses SET paused_at = NULL WHERE id = '{license_id}'",
+        ),
+        (
+            "deleted",
+            "UPDATE licenses SET deleted_at = now() WHERE id = '{license_id}'",
+            "UPDATE licenses SET deleted_at = NULL WHERE id = '{license_id}'",
+        ),
+        (
+            "switched off",
+            "UPDATE licenses SET is_active = FALSE WHERE id = '{license_id}'",
+            "UPDATE licenses SET is_active = TRUE WHERE id = '{license_id}'",
+        ),
+        (
+            "assignment deactivated",
+            "UPDATE server_license_assignments SET deactivated_at = now() WHERE id = '{assignment_id}'",
+            "UPDATE server_license_assignments SET deactivated_at = NULL WHERE id = '{assignment_id}'",
+        ),
+        (
+            "unknown level",
+            "UPDATE licenses SET level = 'Bogus' WHERE id = '{license_id}'",
+            "UPDATE licenses SET level = 'Total' WHERE id = '{license_id}'",
+        ),
+        (
+            "legacy spelling Level720",
+            "UPDATE licenses SET level = 'Level720' WHERE id = '{license_id}'",
+            "UPDATE licenses SET level = 'Total' WHERE id = '{license_id}'",
+        ),
+    ] {
+        exec_vezha71(&built, break_it).await;
+        let answer = assert_writes_equal_get_vezha71(&built, state).await;
+        if state == "legacy spelling Level720" {
+            assert_eq!(answer["effectiveLicenseLevel"], "720", "{state}");
+        } else {
+            assert!(
+                answer["effectiveLicenseLevel"].is_null(),
+                "{state}: {answer}"
+            );
+        }
+        // the other two fields do not depend on the licence
+        assert_eq!(answer["lastIp"], "203.0.113.10", "{state}");
+        assert_eq!(answer["hasGui"], false, "{state}");
+        exec_vezha71(&built, mend_it).await;
+    }
+    let mended = assert_writes_equal_get_vezha71(&built, "mended").await;
+    assert_eq!(mended["effectiveLicenseLevel"], "Total");
+
+    // the resolver FAILS (its table is not there): display semantics, null, and no error
+    exec_vezha71(
+        &built,
+        "ALTER TABLE server_license_assignments RENAME TO sla_vezha71_gone",
+    )
+    .await;
+    let failed = assert_writes_equal_get_vezha71(&built, "resolver failure").await;
+    assert!(failed["effectiveLicenseLevel"].is_null(), "{failed}");
+    assert_eq!(failed["lastIp"], "203.0.113.10");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_put_and_pause_answers_carry_the_web_discovery_flags_of_the_latest_sample_like_the_get()
+{
+    // VEZHA-71 QA: the shared mapper also adds the web-discovery flags of the latest telemetry
+    // sample. With no sample they are absent (not false) in all three answers; with a sample
+    // they are the GET's, and a stored sample that carries no discovery leaves them absent.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let server = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id("server_id");
+
+    let none = assert_writes_equal_get_vezha71(&built, "no sample").await;
+    for key in [
+        "webNativeDetected",
+        "webStreamDetected",
+        "webStreamContainers",
+        "webLogsDisabled",
+    ] {
+        assert!(
+            none.get(key).is_none(),
+            "no sample: {key} is absent: {none}"
+        );
+    }
+
+    let hub = built.app.state.agent_hub.clone();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let generation = hub.register(server, tx).await.generation;
+    let mut sample = crate::proto::v1::TelemetrySample {
+        server_id: server.to_string(),
+        seq: 1,
+        ..Default::default()
+    };
+    assert!(
+        hub.store_telemetry(server, generation, sample.clone())
+            .await
+    );
+    let bare = assert_writes_equal_get_vezha71(&built, "sample without discovery").await;
+    assert!(bare.get("webNativeDetected").is_none(), "{bare}");
+
+    sample.seq = 2;
+    sample.web_discovery = Some(crate::proto::v1::WebServerDiscovery {
+        native_detected: true,
+        streamed_detected: false,
+        streamed_containers: vec!["nginx-1".to_string()],
+        logs_disabled: vec!["apache-2".to_string()],
+    });
+    assert!(hub.store_telemetry(server, generation, sample).await);
+    let full = assert_writes_equal_get_vezha71(&built, "sample with discovery").await;
+    assert_eq!(full["webNativeDetected"], true, "{full}");
+    assert_eq!(full["webStreamDetected"], false, "{full}");
+    assert_eq!(full["webStreamContainers"][0], "nginx-1", "{full}");
+    assert_eq!(full["webLogsDisabled"][0], "apache-2", "{full}");
 }
 
 #[tokio::test]
