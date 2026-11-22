@@ -976,16 +976,20 @@ level is shown as stored (`Level360`, not the canonical `360`), of several licen
 shown (the entitlement check ranks levels, the highest wins) and an in-force licence of level `Free` or of an unknown text
 is still shown (the check licenses nothing for them). Pinned by tests, owner notes below.
 
-Pin (VEZHA-46), reviewed line by line: one snapshot changed and nothing else.
+Pin (VEZHA-46), reviewed line by line: TWO snapshots changed and nothing else (the dev round re-recorded only the
+first by hand and wrote "the filtered variants are unchanged"; the QA run of `database_cases_match_their_snapshots`
+found that `list_servers_filtered_by_owner` also lists app-01 and failed on the same three lines: 1 of 236 cases,
+the other 235 matched; the second file was edited by hand with the same three lines and the case re-run).
 
 | snapshot / case | field | before | after | why |
 |---|---|---|---|---|
 | `platform_admin/list_servers_as_platform_admin` (app-01, assignment from 2099-01-01) | `activeLicenseId` | `<license-360>` | `null` | the assignment has not started |
 | same | `activeLicenseLevel` | `Level360` | `null` | same |
 | same | `licenseDaysRemaining` | `<days>` | `null` | same |
+| `platform_admin/list_servers_filtered_by_owner` (QA: the same app-01 row) | the same three fields | `<license-360>`, `Level360`, `<days>` | `null`, `null`, `null` | same |
 
 web-01 (valid Total plus a newer assignment of a deleted licence: still Total), db-01 (cancelled licence), b-01
-(deactivated assignment) and every other row, and the filtered variants, are byte-identical. The matching
+(deactivated assignment) and every other row, and the other filtered variants, are byte-identical. The matching
 `PINNED_QUESTIONABLE` entry is gone and the fixture comment says app-01 shows none.
 
 New tests. Plain tier (`licence_resolver_tests.rs`, 4): the list and the check agree on each of eight ways of not
@@ -1017,6 +1021,24 @@ Owner notes (found while reading the siblings; NOT changed here, VEZHA-86 / VEZH
 - The customer-facing readers (`effective_license_level` in the cluster server list and detail, the Total gate) already
   use the entitlement check: no flaw found. The licence list's `isActive` and the assignment list's `isPending` labels
   already judge by the database's date.
+
+QA of VEZHA-100. One clock: the list's loader, the handshake's `load_licence_of_server` and the old subqueries all
+judge by the database's own `CURRENT_DATE` read in the statement that loads the assignments (`activates_at`,
+`deactivated_at`, `start_date` and `end_date` are all `DATE` columns, so there is no date-to-timestamp comparison at
+the boundary); no code of the list or the check reads the application clock. The two statements of the list (servers,
+then the assignments of the listed servers) are not one snapshot: a licence change between them shows the server with
+the newer licence state, harmless. Ties on the same `activates_at` are ordered by `created_at DESC, id` like the
+handshake's loader (the old subqueries left a tie to the planner). Differential against the tip on one world (18
+servers: valid 360 / Total / bare 720, none, two in force, Free, unknown level, cancelled, deleted, deactivated,
+assignment today, ends today: byte-identical; changed: 2099, assignment from tomorrow, licence not started, and also
+the expired licence (days remaining -1) and the paused one, which the shared predicate rightly stops listing) and a
+list of 1000 servers with three assignments each: about 0.1 s against about 1.2 s for the three subqueries on a loaded
+host. QA tests: `the_list_and_the_agent_handshake_agree_on_the_same_database_rows` asks the list and
+`load_licence_of_server` about the same database rows (thirteen kinds, boundaries today and tomorrow for the
+assignment, the licence start and the licence end) and requires the same yes or no; the database tests now wait for
+the new day when fewer than two minutes remain to the database's midnight (a run that crossed midnight saw every
+relative date one day older: days remaining 39 for 40, a licence "ending today" expired), with a plain test of the
+wait rule.
 
 ### The metrics vacuum: one at a time, bounded, not back to back (VEZHA-83)
 
