@@ -5527,6 +5527,37 @@ unchanged; an empty update; a failing audit insert and a failing write leave not
 leave one row; the audit list shows the new actions next to the old rows) and a plain source guard
 that each of the eight statements is one `WITH` statement whose audit row reads from the write.
 
+**QA (VEZHA-106).** The branch was merged with the integration tip (`aabe0c46`: VEZHA-114, 116, 119,
+121, 248, 250, 252 ...). One real conflict, the end of `delete_alert_rule_group`: the tip's
+announce-after-each-statement shape (announce after the detach, even when it failed, announce after
+the delete) was kept and the audited `DELETE_ALERT_RULE_GROUP_SQL` put in the place of the plain
+DELETE. The other seven handlers merged without a conflict and were re-read: each keeps VEZHA-121's
+cluster binding and access checks BEFORE the audited statement (a refusal never reaches it) and
+VEZHA-114's `announce_rules_changed` AFTER it. The VEZHA-114 census guard
+(`every_function_of_main_that_writes_rules_groups_or_a_cluster_announces_the_change`) scans the
+text of each function of `main.rs` for the writer SQL; since the statements are top-level constants
+the handlers no longer hold that text, so the guard also knows the names of the statement constants
+(`CREATE_ALERT_RULE_SQL`, `alert_rule_update_sql(`, ...), no longer counts the text of a `const`
+into the function above it, and skips the builder of the update statement; the census stays 7.
+Added `http_characterization_alerts_tests::vezha106_qa`: multibyte (two-byte, four-byte) and hostile
+(quote, backslash, line break, markup, SQL) names are cut by characters in the row (`left()` counts
+characters, no panic, no split character) and come back as the same text, as valid JSON, through the
+audit list; a NUL fails the write whole; a creator who has left the cluster is refused on
+update and delete and leaves no row; a group update whose keys are all `null` writes no row; the
+group delete audits once, and when its audit insert fails the first statement's detach stays
+(the group and the row do not exist, a retry completes the delete with one row); eight parallel
+creates of one favourite leave one row. Owner notes: (1) the group delete is two statements
+(unaudited detach, audited delete): a failure between them leaves the rules detached and no row, a
+retry is safe; the delete's row stands for the detach, the detached rules get none. (2) The row is
+written when the UPDATE changes a row, also when the new value equals the old one (a PUT that
+re-sends the stored values writes a row; a PUT with no field does not). (3) The detail of a
+favourite is its display name (up to 64 characters), free text that the Admin and Owner of the
+cluster see in the audit list; the command-line pattern is never in a row. (4) A cluster delete
+cascades to its rules, groups, favourites and to its own audit rows (`audit_log.cluster_id` is
+`ON DELETE CASCADE`), so a row for those cascaded deletes could not survive and none is written; the
+in-memory (no database) store has no audit trail at all, its rule writes are unaudited by design,
+as is the acknowledge.
+
 ### Platform-admin constraint violations, geo codes and unknown ids (VEZHA-92)
 
 Found by VEZHA-46. Step 0 re-verified every item on the integration tip (`e97382d`) with a real-route
