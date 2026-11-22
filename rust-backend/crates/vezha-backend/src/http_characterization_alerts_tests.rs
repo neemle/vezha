@@ -6897,8 +6897,7 @@ async fn without_a_database_a_channel_of_someone_else_answers_like_an_unknown_id
 ///    per-source / per-domain budgets (35 refused sends are more than every cap), and mails nobody.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_foreign_channel_is_no_oracle_through_a_bad_body_and_a_foreign_send_takes_no_slot_and_no_cap()
-{
+async fn a_foreign_channel_is_no_oracle_through_a_bad_body_a_held_slot_or_the_caps() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
     let before = channel_state(&built).await;
@@ -6979,7 +6978,12 @@ async fn a_foreign_channel_is_no_oracle_through_a_bad_body_and_a_foreign_send_ta
             );
         }
     }
-    for user in ["owner_user_id", "user_id", "admin_user_id", "manager_user_id"] {
+    for user in [
+        "owner_user_id",
+        "user_id",
+        "admin_user_id",
+        "manager_user_id",
+    ] {
         assert_eq!(per_user_sends(&built, user).await, "0", "{user}");
     }
     assert_eq!(mails_counted_by_the_ceiling(&built).await, "0");
@@ -6991,7 +6995,11 @@ async fn a_foreign_channel_is_no_oracle_through_a_bad_body_and_a_foreign_send_ta
         .await,
         "0"
     );
-    assert_eq!(guard.tracked(), tracked_before, "a source or a domain was counted");
+    assert_eq!(
+        guard.tracked(),
+        tracked_before,
+        "a source or a domain was counted"
+    );
     for refusal in [Refusal::PerSource, Refusal::PerDomain, Refusal::Ceiling] {
         assert_eq!(guard.refused_count(refusal), 0, "{refusal:?}");
     }
@@ -7073,10 +7081,15 @@ fn the_routes_that_take_a_channel_id_are_exactly_the_four_the_ownership_tests_wa
     // and no other route names a channel in its path
     let others: Vec<String> = super::characterization::inventory_routes()
         .into_iter()
-        .filter(|(_, path)| path.contains("channel") && !path.starts_with("/api/notifications/channels"))
+        .filter(|(_, path)| {
+            path.contains("channel") && !path.starts_with("/api/notifications/channels")
+        })
         .map(|(method, path)| format!("{method} {path}"))
         .collect();
-    assert!(others.is_empty(), "another route names a channel: {others:?}");
+    assert!(
+        others.is_empty(),
+        "another route names a channel: {others:?}"
+    );
 }
 
 fn path_shape_of(path: &str) -> String {
@@ -7089,7 +7102,7 @@ fn path_shape_of(path: &str) -> String {
 /// none to hide); and the refusal of a Viewer's delete of the same channel changes none of it.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_platform_admins_delete_of_a_foreign_channel_removes_its_stored_code_and_nothing_else() {
+async fn the_platform_admin_delete_of_a_foreign_channel_removes_only_its_code() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
     const CODE_ROWS: &str = "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' \
@@ -7115,7 +7128,11 @@ async fn the_platform_admins_delete_of_a_foreign_channel_removes_its_stored_code
     )
     .await;
     assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text());
-    assert_eq!(scalar(&built, CODE_ROWS).await, "1", "a refusal removed the code");
+    assert_eq!(
+        scalar(&built, CODE_ROWS).await,
+        "1",
+        "a refusal removed the code"
+    );
 
     let deleted = call(
         &built,
@@ -7135,7 +7152,11 @@ async fn the_platform_admins_delete_of_a_foreign_channel_removes_its_stored_code
         .await,
         "0"
     );
-    assert_eq!(scalar(&built, CODE_ROWS).await, "0", "the foreign code stayed");
+    assert_eq!(
+        scalar(&built, CODE_ROWS).await,
+        "0",
+        "the foreign code stayed"
+    );
     assert_eq!(
         scalar(
             &built,
@@ -7146,7 +7167,11 @@ async fn the_platform_admins_delete_of_a_foreign_channel_removes_its_stored_code
         other_codes,
         "another channel's code went too"
     );
-    assert_eq!(scalar(&built, audit).await, audit_before, "the delete wrote an audit row");
+    assert_eq!(
+        scalar(&built, audit).await,
+        audit_before,
+        "the delete wrote an audit row"
+    );
     assert_eq!(mails(&built), 1, "the delete mailed somebody");
     // the answer for the same id now is the unknown-id answer, for the admin too
     let again = call(
