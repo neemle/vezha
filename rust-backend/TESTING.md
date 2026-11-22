@@ -912,6 +912,48 @@ How the runner behaves (details in the `characterization.rs` header):
   `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
   wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
   (no audit row, no other server, licence or assignment touched).
+- `POST .../license-assignments` (VEZHA-67, `assign_license_to_server`). The route used to
+  deactivate the server's current assignments and then insert the new one in two statements: a
+  platform admin, who is exempt from the licence-ownership rule of VEZHA-73, could post an unknown
+  licence id, the insert failed with a 500 and the server was left with no active assignment
+  (`ACTIVE 1 -> 0`). It is now ONE statement (`ASSIGN_LICENSE_SQL`, a `WITH` in the manner of
+  `ISSUE_LICENSE_SQL`, no `BEGIN` on the shared connection): the new assignment is inserted FROM
+  the licence's row, so an unknown id inserts nothing and answers 404 `0x00080039` "license not
+  found" (the answer owners and Admins already got) with nothing written, and the current
+  assignments are closed only when the insert produced its row; a failure of either step undoes
+  the other. Response and swagger are unchanged. The snapshot case
+  `assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one` (500, ACTIVE
+  `1 -> 0`) became `assign_unknown_license_as_platform_admin_is_not_found_and_keeps_the_current_one`
+  (404 `0x00080039`, ACTIVE `1 -> 1`). Tests: the plain test
+  `the_assignment_is_one_statement_and_the_handler_has_no_second_write`; the database tests
+  `a_platform_admin_with_an_unknown_licence_is_not_found_and_changes_nothing` and
+  `a_failing_insert_or_a_failing_close_leaves_the_current_assignment_active` (a trigger raising on
+  the insert, then one raising on the close, for an owner, an Admin and a platform admin: the 500,
+  every assignment row byte for byte as before; with the triggers gone the call works). NOT fixed
+  here, recorded for the owners (no code, no audit rows: VEZHA-82 / VEZHA-194): (1) THE RACE
+  ACROSS REPLICAS. Like the issue, the statement is atomic but two backend sessions are not
+  serialised: both can insert and both new assignments stay active. Closing it needs a partial
+  unique index on `server_license_assignments (server_id) WHERE deactivated_at IS NULL`, a
+  migration that first needs the servers that already hold two active assignments cleaned
+  (VEZHA-86); the loser would then get a 500 and nothing written. (2) THE DATE GAP. The old
+  assignments end at `CURRENT_DATE` and the new one starts at `CURRENT_DATE + 1`, so the server
+  has no licence for a day: the owner decision of VEZHA-76 (unchanged here).
+  VEZHA-67 QA added three database tests in `http_characterization_clusters_tests.rs`:
+  `the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` (the same licence
+  again, a pending row closed, closed history rows and every other server's rows byte for byte as
+  before, a server with no assignment, a licence that starts in the future or has ended: the new
+  row always activates on the database's tomorrow and the licence is not written),
+  `malformed_and_unknown_ids_write_nothing` (bad licence or server ids, an unknown server, for
+  an owner, an Admin and a platform admin) and
+  `parallel_assignments_to_one_server_leave_one_active_assignment` (eight parallel calls, valid
+  and unknown ids mixed, four rounds: one active row each time, one new row per 201, none for the
+  404). Inside ONE backend the parallel calls are serialised by the one connection, and the one
+  statement is atomic on it, so a parallel attach in one process never leaves two active rows
+  (with the old two statements, the closes and inserts of parallel calls could interleave); the
+  gap above is only between sessions (replicas). Recorded for the owners, unchanged by this
+  slice (the route never had such a condition): a PAUSED, CANCELLED or SOFT-DELETED licence of
+  the right customer is accepted and attached (201), for an owner, an Admin and a platform admin
+  alike.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
@@ -3550,6 +3592,39 @@ cluster that does not own the server (owner, Admin and platform admin alike), ea
 alone. Snapshot: `clusters_servers/update_server_empty_alias_clears_it` flipped from 500 to 200 with
 `"alias": null` under VEZHA-169 (the pin is gone from `PINNED_QUESTIONABLE`); nothing flips here. No
 swagger text changed.
+
+VEZHA-71 (text only, no counts): `PUT .../servers/{id}` and `PUT .../servers/{id}/pause` answer the
+representation `GET .../servers/{id}` gives, built by one mapper (`server_response_db`: the row, the
+effective licence level of the one resolver, the web-discovery flags of the latest sample). Their
+`UPDATE ... RETURNING` lists now carry `last_ip`, `last_seen_at` and `has_gui`, so the in-memory
+cache row written after the call keeps them too. The additive fields are the only change of the
+snapshots `clusters_servers/update_server_as_owner` and `pause_server_as_owner` (`lastIp`
+`203.0.113.10`, `hasGui` `false`, `effectiveLicenseLevel` `Total`) and of the three other PUT cases
+that answer web-01 (`update_server_empty_body_changes_nothing`,
+`update_server_name_and_alias_lose_control_and_bidi_characters`,
+`update_server_oversized_name_and_alias_are_cut_to_253_bytes`), re-recorded deliberately (the diff
+is those three lines per file and nothing else); the `PINNED_QUESTIONABLE` entry of the first two is
+gone. Two database tests pin it (PUT and pause equal the GET for owner, cluster Admin and platform
+admin, on a server that has the fields and one that has none; the cache row keeps them). The frontend replaces its server state with the PUT answer
+(`server-detail.component.ts`, alias save) and ignores the pause answer (reloads the list), so
+the change only restores what that state lost. No swagger text changed.
+
+VEZHA-71 QA (text only, no counts): two more database tests (their helper
+`assert_writes_equal_get_vezha71` compares the whole answer of six writes by three callers with
+a GET made after each): the answers follow the GET for every state of the
+licence the resolver judges (expired, paused, deleted, switched off, assignment deactivated,
+unknown level, the `Level720` spelling told as `720`) and when the licence lookup fails (the
+answers say null, not an error, as the GET does); and for the web-discovery flags of the latest
+telemetry sample (no sample: absent, not `false`; a sample without discovery: absent; a sample
+with it: the GET's four flags). The flags are the one thing PUT and pause answer beyond the three
+named fields; they are additive and the frontend ignores unknown keys, so that is harmless.
+`server_response_db` is called before the store write lock is taken and holds no lock of its own
+across an await (the telemetry read takes the hub's `latest_telemetry` lock and, without a
+sample, Redis), so there is no lock-ordering risk. Owner notes, not fixed here: `swagger.json`
+(`Server`) already listed `lastIp` and `effectiveLicenseLevel` and still does not list `hasGui`
+or the four web-discovery flags for any of GET, PUT and pause (a documentation gap that predates
+this change); the in-memory (no database) twins of GET, PUT and pause are unchanged and still
+answer neither the licence level nor the discovery flags.
 
 QA additions (text only, no counts): `update_server` runs ONE statement per call, chosen by the
 body, never two in a row: the set-null statement (`$1..$3`) when the alias is to be cleared, the
