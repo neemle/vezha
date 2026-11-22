@@ -320,3 +320,38 @@ fn the_strip_handles_the_edge_cases_of_directive_syntax() {
         "info"
     );
 }
+
+#[test]
+fn odd_spellings_of_a_pinned_target_do_not_lift_the_pin() {
+    // TL review (VEZHA-207): spellings a hurried operator or someone with control of the
+    // environment might try. Whether `EnvFilter` rejects the whole text (fallback `info`), reads
+    // another target (case, hyphen, a path no event has) or reads the pinned one, no secret may
+    // be logged and the info events of the pinned targets stay.
+    for rust_log in [
+        "TOKIO_POSTGRES=trace",
+        "tokio_postgres=trace,",
+        ",tokio_postgres=trace",
+        "tokio_postgres = trace",
+        "tokio-postgres=trace",
+        "tokio_postgres::query::=trace",
+        "tokio_postgres/x=trace",
+        "crate::tokio_postgres=trace",
+        "tokio_postgres{field=x}=trace",
+        "tokio_postgres=trace;",
+        "tungstenite{x}=trace",
+        "{x=1}=trace",
+        "tokio_postgres::=trace,tungstenite::=trace",
+        "tokio_postgres=trace,tungstenite=trace,tokio_postgres:=trace",
+        "trace,tokio_postgres=trace,tungstenite=trace",
+    ] {
+        let (subscriber, buffer) = subscriber_for(Some(rust_log));
+        tracing::dispatcher::with_default(&subscriber, || {
+            let span = tracing::info_span!("handler", x = 1);
+            let _entered = span.enter();
+            emit_probes!();
+        });
+        let text = buffer.text();
+        assert_no_payload(&text, rust_log);
+        assert_info_kept(&text, rust_log);
+    }
+}
