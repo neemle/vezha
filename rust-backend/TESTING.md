@@ -2613,6 +2613,55 @@ contains a certificate, a key, the test identity secret or a port.
   must be decided, and the ones nothing uses are counted, never dropped without a counter. The counters live in the
   hub (`AgentFrameCounters`; process lifetime, read by tests as `agent_frame_stats()`).
 
+  Message size limits of the agent services (VEZHA-148; named constants in `grpc_modes.rs`, with their reasoning):
+
+  | Service and direction | Limit | Why |
+  |---|---|---|
+  | AgentControl, agent to backend (decode) `AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE` | 4 MiB (the value tonic applied silently before) | the largest message a capped agent sends is under 3 MiB (forensic and integrity chunks: 2 MiB read, base64, 2.67 MiB; docker logs: the agent cuts its answer to 3 MiB; terminal 4 KiB; VNC frame 50 to 150 KB; telemetry bounded by TOPN). The limit binds before authentication (the hello is read under it), so it is not raised: each unauthenticated stream can make the hub buffer this much |
+  | AgentControl, backend to agent (encode) `AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE` | 4 MiB | every deployed agent decodes 4 MiB at most (tonic's default); the backend sends nothing near it on purpose. The one free-size message, a terminal or VNC frame from a browser (axum accepts 64 MiB), is refused by the hub before it is queued (`TUNNEL_FRAME_MAX_BYTES`, 4 MiB less 4 KiB of envelope; the sender gets an error and its tunnel session ends as for any failed send) so a frame the agent cannot read no longer ends the agent's stream; tonic's encode limit is the backstop |
+  | Enrollment, request (decode) `ENROLLMENT_MAX_DECODING_MESSAGE_SIZE` and response (encode) `ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE` | 1 MiB each (was 4 MiB decode, no encode limit) | unauthenticated unary calls: a request is a code, a UUID and four short texts (cut to 253 bytes and fewer); the largest response is the certificate answer (a few KB). An over-limit request is `OutOfRange` with the fixed text `[0x000C0017]` |
+
+  A message over the decode limit cannot be survived (tonic 0.12): the length is checked when the 5-byte frame
+  header is read, before any of the body is buffered, the read fails with `OutOfRange`, and `Streaming` yields that
+  error once and then ends (the framing of the call is lost). So the defined outcome is the end of THAT stream with
+  the fixed status above, counted as `unreadable_frames`, one warn line with the gRPC code only, and the cleanup of
+  any stream end (registration and sample removed, ingress slot returned, tunnel sessions swept; other agents are
+  untouched); the agent reconnects after its fixed 5 s. An in-flight command of that stream is not failed at once
+  (VEZHA-248 is not in this build): it ends at its own 30 s bound, as for any other end of a stream. Old and new
+  agents: the wire format is unchanged. The agent change of VEZHA-148 cuts a docker log answer (`DOCKER_LOGS_MAX_OUTPUT_BYTES`,
+  3 MiB, the most recent bytes, a one-line notice first) because `tail` caps the number of lines, not their length;
+  a NEW agent therefore stays under the 4 MiB of every backend, old or new; an OLD agent against the new backend
+  behaves as before (a log answer over 4 MiB ends its stream with the fixed status and it reconnects). Tests:
+  `grpc_modes/message_limits_tests.rs` (plain: the values, the build of the services, the hub's frame check) and
+  `grpc_ingress_tests/message_limits_tests.rs` (database tier: a message of exactly the limit passes, one byte more is
+  the defined refusal with the cleanup and a reconnect, the encode limit, the Enrollment limit); the agent's are in
+  `agent/src/process/docker_logs_cap_tests.rs`.
+
+  VEZHA-148 QA (text only; the code reading behind it): (1) Census: the backend builds exactly two gRPC servers
+  (`tonic::transport::Server::builder()` twice in `grpc_modes.rs`): `AgentControl` (4 MiB both ways) and `Enrollment`
+  (1 MiB both ways); `proto/vezha/v1/live_view.proto` defines a `LiveView` service that no mode of the backend serves
+  (the `live-view` mode name is a process profile only), so no service is left on tonic's defaults. The mock-agent
+  crate and the fake agent are clients. (2) The frame check (`check_tunnel_frame_size`) sits in `send_terminal_data`
+  and `send_vnc_data`, the two functions every terminal, VNC and docker-exec frame goes through: the local WebSocket
+  relay, the resize frames, and the NATS path (`handle_nats_tunnel` -> `dispatch_tunnel_action`, run by the node that
+  holds the agent's stream, so a browser on another node cannot get a frame past it; pinned by
+  `a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing`). The envelope allowance
+  (4 KiB) is about 80 times the real envelope (a UUID session id, three tags and lengths: under 60 bytes), and a
+  test measures it with `encoded_len`. TL DECISION (a): a frame refused on the NATS path, or a
+  resize frame refused on the WebSocket path, is dropped and the session stays open (those two callers ignore the
+  error; only a data frame ends the session); QA found that the `warn!` of `check_tunnel_frame_size` was one line per
+  frame there (with the stack's NATS, `max_payload` 1 MiB, not set by `stack.yml`, a NATS frame cannot reach the cap
+  at all, but on the WebSocket path a 4 MiB+ text frame that parses as a resize command qualified for an Admin/Owner
+  session); the TL put it behind the process-wide `WarnThrottle` of VEZHA-213 (`TUNNEL_FRAME_REFUSED_WARN`, one line
+  per 60 s window with `similar_refusals_held_back`, as `owner_gate` does), the refusal itself is never throttled;
+  pinned by `the_refusal_warning_of_the_frame_check_is_rate_limited` and
+  `every_frame_over_the_cap_is_refused_whatever_the_warning_throttle_said`. OWNER NOTES (none changed here): (b) the check counts the frame bytes only, not the session id:
+  on the NATS path the id is a subject token the browser node chose (up to about 4 000 bytes within NATS's default
+  control line), which stays inside the 4 KiB allowance, but a deployment that raised both `max_payload` and
+  `max_control_line` could build a message over 4 MiB and end the agent's stream (the encode limit is the backstop);
+  (c) `docker_get` in the agent still collects the whole Docker answer before the 3 MiB cut (agent memory is not
+  bounded for a huge log; the cut protects the stream, not the agent's memory).
+
   `servers.last_seen_at` while an agent is connected (the online count of the cluster statistics falls back to it
   when the metrics database cannot answer): one statement at most per 30 s per STREAM (`LAST_SEEN_REFRESH_INTERVAL`,
   the first one 30 s after the stream began, the hello having written it), started by the first accepted telemetry
