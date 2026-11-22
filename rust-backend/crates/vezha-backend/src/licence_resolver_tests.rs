@@ -6,7 +6,8 @@
 use crate::datetime::test_support::ymd;
 use crate::datetime::{self, Day};
 use crate::licence_resolver::{
-    Assignment, EffectiveLicence, Level, resolve_effective_licence, unknown_level_count,
+    Assignment, EffectiveLicence, Level, first_in_force, resolve_effective_licence,
+    unknown_level_count,
 };
 
 /// The date the cases are judged by.
@@ -757,4 +758,155 @@ fn the_nearest_expiry_counts_only_licences_that_licence_the_server() {
     all.reverse();
     assert_eq!(nearest_expiry(&all, now()), Some(d(20)));
     assert_eq!(nearest_expiry(&[ends(0, ok())], now()), Some(d(0)));
+}
+
+// ---------------------------------------------------------------------------
+// The licence LIST (VEZHA-100): the platform-admin server list asks `first_in_force`, built on
+// the predicate of the entitlement check
+// ---------------------------------------------------------------------------
+
+/// What each way of "not in force" does to an otherwise valid assignment.
+fn not_in_force() -> Vec<(&'static str, Assignment)> {
+    vec![
+        (
+            "assignment starts in the future",
+            Assignment {
+                activates_at: d(1),
+                ..ok()
+            },
+        ),
+        (
+            "assignment starts in 2099",
+            Assignment {
+                activates_at: ymd(2099, 1, 1),
+                ..ok()
+            },
+        ),
+        (
+            "licence starts in the future",
+            Assignment {
+                start_date: d(1),
+                ..ok()
+            },
+        ),
+        (
+            "licence ended yesterday",
+            Assignment {
+                end_date: d(-1),
+                ..ok()
+            },
+        ),
+        (
+            "paused",
+            Assignment {
+                paused: true,
+                ..ok()
+            },
+        ),
+        (
+            "deleted",
+            Assignment {
+                deleted: true,
+                ..ok()
+            },
+        ),
+        (
+            "cancelled (is_active cleared)",
+            Assignment {
+                is_active: false,
+                ..ok()
+            },
+        ),
+        (
+            "assignment deactivated",
+            Assignment {
+                deactivated: true,
+                ..ok()
+            },
+        ),
+    ]
+}
+
+#[test]
+fn the_list_and_the_entitlement_check_agree_on_every_way_of_not_being_in_force() {
+    for (label, a) in not_in_force() {
+        assert_eq!(
+            first_in_force(std::slice::from_ref(&a), now()),
+            None,
+            "{label}"
+        );
+        assert_eq!(
+            resolve(std::slice::from_ref(&a)),
+            None,
+            "{label}: the check"
+        );
+    }
+    let valid = ok();
+    assert_eq!(first_in_force(std::slice::from_ref(&valid), now()), Some(0));
+    assert!(resolve(std::slice::from_ref(&valid)).is_some());
+}
+
+#[test]
+fn the_list_takes_the_first_assignment_in_force_in_the_order_it_is_given() {
+    let future = Assignment {
+        activates_at: ymd(2099, 1, 1),
+        level: "Level360".to_string(),
+        ..ok()
+    };
+    let started = ok();
+    let older = Assignment {
+        activates_at: d(-90),
+        ..ok()
+    };
+    // newest activation first, as the list loads them: the future one is skipped
+    assert_eq!(
+        first_in_force(&[future.clone(), started.clone(), older.clone()], now()),
+        Some(1)
+    );
+    // of two in force the first (the newest) wins, not the higher level
+    let lower_newer = Assignment {
+        level: "Level360".to_string(),
+        ..ok()
+    };
+    assert_eq!(
+        first_in_force(&[lower_newer, started.clone()], now()),
+        Some(0)
+    );
+    assert_eq!(first_in_force(&[future], now()), None);
+    assert_eq!(first_in_force(&[], now()), None);
+}
+
+#[test]
+fn the_list_boundary_at_the_start_day_is_the_one_of_the_entitlement_check() {
+    let a = Assignment {
+        activates_at: d(0),
+        ..ok()
+    };
+    for (day, expected) in [(d(-1), false), (d(0), true), (d(1), true)] {
+        assert_eq!(
+            first_in_force(std::slice::from_ref(&a), day).is_some(),
+            expected,
+            "judged on day {day:?}"
+        );
+        assert_eq!(
+            resolve_effective_licence(std::slice::from_ref(&a), day).is_some(),
+            expected,
+            "the check, judged on day {day:?}"
+        );
+    }
+}
+
+#[test]
+fn the_list_shows_a_level_the_check_would_not_entitle_as_it_always_did() {
+    // owner note (TESTING.md): Free and an unknown text that are in force are listed as active
+    // (as before VEZHA-100) although the handshake licenses nothing for them
+    for level in ["Free", "Gold"] {
+        let a = with_level(level);
+        assert_eq!(
+            first_in_force(std::slice::from_ref(&a), now()),
+            Some(0),
+            "{level}"
+        );
+        assert_eq!(resolve(std::slice::from_ref(&a)), None, "{level}");
+    }
 }
