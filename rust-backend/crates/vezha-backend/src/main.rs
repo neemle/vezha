@@ -12964,6 +12964,39 @@ async fn update_channel_display_name(
 
 // ── TASK-029-D: Alert rule groups CRUD ──────────────────────────
 
+/// The rules of one group as every answer that carries a group nests them (VEZHA-118): the
+/// list, the single GET, and the POST / PUT write responses all read them here, so they cannot
+/// drift apart. Same DTO as the rule list (`AlertRuleResponse`), oldest rule first, and every
+/// rule of the group: neither GET nor a write filters the nested rules by caller (access to the
+/// cluster, decided before this is called, is the only gate).
+///
+/// A write response reads them with this statement AFTER the write, on the connection the
+/// handler already holds. The pool shares ONE connection and no handler runs a transaction
+/// (another request's statements may interleave on that connection), so one statement cannot
+/// carry both the write and the read as a unit; the write has completed before this statement
+/// is sent on the same connection, so it never sees a state older than the write.
+async fn load_alert_rule_group_rules(
+    client: &tokio_postgres::Client,
+    group_id: Uuid,
+) -> Result<Vec<AlertRuleResponse>, ApiError> {
+    let rule_rows = client
+        .query(
+            "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
+                    comparator, warn_enabled, warn_threshold, crit_enabled, \
+                    crit_threshold, cooldown_seconds, channels_json, \
+                    target_user_id, group_id, created_at \
+             FROM alert_rules WHERE group_id = $1 ORDER BY created_at ASC",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list group rules", e))?;
+    Ok(rule_rows
+        .iter()
+        .map(alert_rule_from_row)
+        .map(|r| alert_rule_to_response(&r))
+        .collect())
+}
+
 async fn list_alert_rule_groups(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13007,23 +13040,7 @@ async fn list_alert_rule_groups(
     let mut groups = Vec::new();
     for row in &rows {
         let group_id: Uuid = row.get("id");
-        let rule_rows = client
-            .query(
-                "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
-                        comparator, warn_enabled, warn_threshold, crit_enabled, \
-                        crit_threshold, cooldown_seconds, channels_json, \
-                        target_user_id, group_id, created_at \
-                 FROM alert_rules WHERE group_id = $1 \
-                 ORDER BY created_at ASC",
-                &[&group_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to list group rules", e))?;
-        let rules: Vec<AlertRuleResponse> = rule_rows
-            .iter()
-            .map(alert_rule_from_row)
-            .map(|r| alert_rule_to_response(&r))
-            .collect();
+        let rules = load_alert_rule_group_rules(client, group_id).await?;
 
         groups.push(AlertRuleGroupResponse {
             id: group_id.to_string(),
@@ -13073,23 +13090,7 @@ async fn get_alert_rule_group(
         return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
     }
 
-    let rule_rows = client
-        .query(
-            "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
-                    comparator, warn_enabled, warn_threshold, crit_enabled, \
-                    crit_threshold, cooldown_seconds, channels_json, \
-                    target_user_id, group_id, created_at \
-             FROM alert_rules WHERE group_id = $1 ORDER BY created_at ASC",
-            &[&group_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to list group rules", e))?;
-
-    let rules: Vec<AlertRuleResponse> = rule_rows
-        .iter()
-        .map(alert_rule_from_row)
-        .map(|r| alert_rule_to_response(&r))
-        .collect();
+    let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -13161,6 +13162,8 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load created group", e))?;
+    // a new group answers what GET would: its rules, none of which exist yet (VEZHA-118)
+    let rules = load_alert_rule_group_rules(client, id).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -13172,7 +13175,7 @@ async fn create_alert_rule_group(
             cooldown_seconds: row.get("cooldown_seconds"),
             channels_json: row.try_get("channels_json").ok().flatten(),
             created_at: to_rfc3339(row.get("created_at")),
-            rules: vec![],
+            rules,
         }),
     ))
 }
@@ -13226,6 +13229,8 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
+    // the answer nests the group's rules exactly as GET does (VEZHA-118)
+    let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -13235,7 +13240,7 @@ async fn update_alert_rule_group(
         cooldown_seconds: row.get("cooldown_seconds"),
         channels_json: row.try_get("channels_json").ok().flatten(),
         created_at: to_rfc3339(row.get("created_at")),
-        rules: vec![],
+        rules,
     }))
 }
 

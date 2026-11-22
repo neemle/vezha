@@ -216,10 +216,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "POST notifications/channels echoes `displayName` in its answer but never stores it (the INSERT has no display_name column): the probe shows channels with a display name 2 -> 2 and the next list shows null; only PUT display-name stores it. Proven by the snapshot (VEZHA-117)",
     ),
     (
-        "update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer / create_group_ok / list_groups_as_owner_nests_the_rules_of_each / get_group_ok_with_its_rules",
-        "GET group and GET groups nest the group's rules; POST and PUT of a group answer with `rules: []` whatever the group holds (the snapshot of the update shows the empty list for a group that has two rules). Proven by the snapshots (VEZHA-118)",
-    ),
-    (
         "update_alert_rule_cannot_change_the_target_user_or_clear_the_group / update_group_cannot_clear_the_channels",
         "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots (VEZHA-119)",
     ),
@@ -1266,7 +1262,7 @@ fn group_cases() -> Vec<Case> {
         .own_db(),
         // ---- PUT group ---------------------------------------------------
         case(
-            "update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer",
+            "update_group_ok_by_its_creator_answers_with_its_rules",
             "PUT",
             GROUP,
         )
@@ -9485,4 +9481,281 @@ ANALYZE alert_rules;
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The write responses of a rule group nest its rules like GET does (VEZHA-118)
+// ---------------------------------------------------------------------------
+//
+// Was: POST and PUT answered `rules: []` whatever the group held (the snapshots
+// `create_group_ok` and `update_group_ok_by_its_creator_answers_with_its_rules`
+// pinned it; the second was `update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer`
+// before it was renamed). Both now read the rules with the statement GET uses
+// (`load_alert_rule_group_rules`), after the write, on the connection that wrote.
+
+const GROUP_BY_ID: &str = "/api/clusters/{cluster_id}/alert-rule-groups/";
+
+/// Who may read a group of cluster A (every member, the owner and a platform admin).
+const GROUP_READERS: &[Who] = &[
+    Who::Owner,
+    Who::Manager,
+    Who::Viewer,
+    Who::ClusterAdmin,
+    Who::Admin,
+];
+
+async fn get_group_as(built: &Built, who: Who, group_id: &str) -> HttpResponse {
+    let path = format!("{GROUP_BY_ID}{group_id}");
+    call(built, Some(who), "GET", &path, None).await
+}
+
+fn rule_ids(group: &serde_json::Value) -> Vec<String> {
+    group["rules"]
+        .as_array()
+        .expect("`rules` is an array")
+        .iter()
+        .map(|rule| rule["id"].as_str().expect("a rule id").to_string())
+        .collect()
+}
+
+/// An id of the world, as the string a response carries.
+fn world_id(built: &Built, name: &str) -> String {
+    built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id(name)
+        .to_string()
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_new_group_answers_no_rules_and_the_same_bytes_as_its_get() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for creator in [Who::Owner, Who::Manager, Who::Viewer] {
+        let post = call(&built, Some(creator), "POST", GROUPS, Some(GROUP_BODY)).await;
+        assert_eq!(post.status, StatusCode::CREATED, "{}", post.text());
+        assert_eq!(
+            post.json()["rules"],
+            serde_json::json!([]),
+            "a new group has no rules: {}",
+            post.text()
+        );
+        let id = post.json()["id"].as_str().expect("the id").to_string();
+        for reader in GROUP_READERS {
+            let get = get_group_as(&built, *reader, &id).await;
+            assert_eq!(get.status, StatusCode::OK, "{reader:?}: {}", get.text());
+            assert_eq!(
+                get.text(),
+                post.text(),
+                "the GET of a new group by {reader:?} answers what the POST by {creator:?} did"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_put_of_a_group_with_two_rules_answers_those_rules_in_the_order_and_bytes_get_nests_them()
+{
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let group = world_id(&built, "group_id");
+    let owner_rule = world_id(&built, "rule_id");
+    let manager_rule = world_id(&built, "manager_rule_id");
+    let manager = world_id(&built, "manager_user_id");
+    let path = format!("{GROUP_BY_ID}{group}");
+
+    // the group's creator (a cluster Manager) renames it
+    let put = call(
+        &built,
+        Some(Who::Manager),
+        "PUT",
+        &path,
+        Some(UPDATE_GROUP_BODY),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(put.json()["name"], "renamed group");
+    // two rules, oldest first: the owner's (10 h old) then the Manager's own (9 h old)
+    assert_eq!(rule_ids(&put.json()), [owner_rule, manager_rule]);
+    // the Manager sees the rule another user made and the rule aimed at the Manager, as GET shows them
+    assert_eq!(
+        put.json()["rules"][0]["userId"],
+        world_id(&built, "owner_user_id")
+    );
+    assert_eq!(put.json()["rules"][1]["targetUserId"], manager);
+    assert_eq!(put.json()["rules"][0]["groupId"], group);
+
+    // the same bytes as GET of that group, for every reader
+    for reader in GROUP_READERS {
+        let get = get_group_as(&built, *reader, &group).await;
+        assert_eq!(get.text(), put.text(), "GET by {reader:?}");
+    }
+    // and the rules are the entry the list nests for that group
+    let list = call(&built, Some(Who::Manager), "GET", GROUPS, None).await;
+    let listed = list
+        .json()
+        .as_array()
+        .expect("the list")
+        .iter()
+        .find(|g| g["id"] == group.as_str())
+        .expect("the group is listed")
+        .clone();
+    assert_eq!(listed["rules"], put.json()["rules"]);
+
+    // an update that changes nothing answers the rules too, and the rest of the answer is as before
+    let empty = call(&built, Some(Who::Manager), "PUT", &path, Some("{}")).await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert_eq!(empty.text(), put.text());
+    assert_eq!(empty.header("content-type"), put.header("content-type"));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_put_answers_what_get_answers_for_each_group_and_each_caller_who_may_write() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // the owner's group gets three rules inserted OUT of age order, with three kinds of target
+    // (nobody, the viewer, the Manager) and a dimension filter, so the order is the rules'
+    // age and not the order they were inserted in
+    run_sql(
+        &built,
+        "INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator,
+                                  warn_enabled, warn_threshold, crit_enabled, crit_threshold, cooldown_seconds,
+                                  channels_json, target_user_id, group_id, created_at) VALUES
+          ('00000000-0000-0000-0000-0000000000a1', '{owner_user_id}', '{cluster_id}', 'load.1m', NULL, 'Above',
+           true, 4, false, 0, 60, NULL, '{user_id}', '{owner_group_id}', NOW() - interval '3 hours'),
+          ('00000000-0000-0000-0000-0000000000a2', '{manager_user_id}', '{cluster_id}', 'disk.used_pct',
+           '{\"mount\":\"/\"}', 'Above', true, 80, true, 95, 900, '[\"email\"]', NULL, '{owner_group_id}',
+           NOW() - interval '5 hours'),
+          ('00000000-0000-0000-0000-0000000000a3', '{owner_user_id}', '{cluster_id}', 'mem.used_pct', NULL, 'Below',
+           false, 0, true, 10, 300, NULL, '{manager_user_id}', '{owner_group_id}', NOW() - interval '4 hours');",
+    )
+    .await;
+    let owner_group_rules = vec![
+        "00000000-0000-0000-0000-0000000000a2".to_string(),
+        "00000000-0000-0000-0000-0000000000a3".to_string(),
+        "00000000-0000-0000-0000-0000000000a1".to_string(),
+    ];
+    let manager_group_rules = vec![
+        world_id(&built, "rule_id"),
+        world_id(&built, "manager_rule_id"),
+    ];
+    let mut writes = 0;
+    for (group, writers, expected) in [
+        (
+            "owner_group_id",
+            vec![Who::Owner, Who::Admin],
+            owner_group_rules,
+        ),
+        (
+            "group_id",
+            vec![Who::Manager, Who::Owner, Who::Admin],
+            manager_group_rules,
+        ),
+    ] {
+        let group_id = world_id(&built, group);
+        let path = format!("{GROUP_BY_ID}{group_id}");
+        for writer in writers {
+            let body = format!(
+                r#"{{"name":"renamed by {writer:?}","cooldownSeconds":{}}}"#,
+                50 + writes
+            );
+            let put = call(&built, Some(writer), "PUT", &path, Some(&body)).await;
+            assert_eq!(
+                put.status,
+                StatusCode::OK,
+                "{group} by {writer:?}: {}",
+                put.text()
+            );
+            assert_eq!(rule_ids(&put.json()), expected, "{group} by {writer:?}");
+            for reader in GROUP_READERS {
+                let get = get_group_as(&built, *reader, &group_id).await;
+                assert_eq!(
+                    get.text(),
+                    put.text(),
+                    "{group}: GET by {reader:?} after the PUT by {writer:?}"
+                );
+            }
+            writes += 1;
+        }
+    }
+    assert_eq!(writes, 5);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn rules_made_through_the_api_show_in_the_put_answer_and_a_refused_write_carries_none() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let post = call(&built, Some(Who::Owner), "POST", GROUPS, Some(GROUP_BODY)).await;
+    assert_eq!(post.status, StatusCode::CREATED, "{}", post.text());
+    let group = post.json()["id"].as_str().expect("the id").to_string();
+    // the ticket's steps: two rules created with the group's id, then the group renamed
+    let mut made = Vec::new();
+    for metric in ["cpu.total", "load.1m"] {
+        let body = format!(
+            r#"{{"clusterId":"{{cluster_id}}","metricKey":"{metric}","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":false,"groupId":"{group}"}}"#
+        );
+        let rule = call(&built, Some(Who::Owner), "POST", RULES, Some(&body)).await;
+        assert_eq!(rule.status, StatusCode::CREATED, "{}", rule.text());
+        assert_eq!(rule.json()["groupId"], group.as_str());
+        made.push(rule.json()["id"].as_str().expect("the rule id").to_string());
+    }
+    let path = format!("{GROUP_BY_ID}{group}");
+    let put = call(
+        &built,
+        Some(Who::Owner),
+        "PUT",
+        &path,
+        Some(r#"{"name":"renamed"}"#),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(rule_ids(&put.json()), made);
+    let get = get_group_as(&built, Who::Viewer, &group).await;
+    assert_eq!(get.text(), put.text());
+
+    // refused writes answer what they always did: no group, so no rules
+    let denied = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        &path,
+        Some(r#"{"name":"no"}"#),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert_eq!(code_of(&denied).as_deref(), Some("0x0005001B"));
+    assert!(denied.json().get("rules").is_none(), "{}", denied.text());
+    let outsider = call(
+        &built,
+        Some(Who::Outsider),
+        "POST",
+        GROUPS,
+        Some(GROUP_BODY),
+    )
+    .await;
+    assert_eq!(
+        outsider.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        outsider.text()
+    );
+    assert!(
+        outsider.json().get("rules").is_none(),
+        "{}",
+        outsider.text()
+    );
+    let unknown = format!("{GROUP_BY_ID}00000000-0000-0000-0000-000000000000");
+    let missing = call(&built, Some(Who::Owner), "PUT", &unknown, Some("{}")).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
+    assert!(missing.json().get("rules").is_none(), "{}", missing.text());
+    // the refused update did not touch the group
+    assert_eq!(
+        get_group_as(&built, Who::Owner, &group).await.text(),
+        put.text()
+    );
 }
