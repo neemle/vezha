@@ -299,7 +299,8 @@ async fn pinned_one_incident_with_unreadable_metadata_stops_the_auto_resolve_of_
     .await;
     stored(&w, 3600, Some("not json")).await;
     let telemetry = w.telemetry("server_id", 1, &[]);
-    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &HashMap::new()).await;
+    let clear = all_rules_clear(&w).await;
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &clear).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
             .await,
