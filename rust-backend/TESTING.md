@@ -7254,6 +7254,12 @@ in-process for the same request (the layer is on every request, and the upgrade 
 without a socket), so it is the written table; the well-formed 401s over a real socket are the DB-tier
 `*_anonymous` streaming snapshots and `ws_origin_tests`.
 
+**Planted failures** (on a copy, each run of `cargo test auth_first`): the layer removed from `build_router`
+(= the behaviour before this ticket: an extractor before the authentication; 4 of the 9 tests fail: the
+anonymous matrix, the invalid-token matrix, the expired token, the foreign Origin); the Prometheus family
+dropped from the gate table (4 fail: the matrices, the gate table, the inventory cross-check); 422 dropped from
+the refusal statuses (4 fail: the matrices, the expired token, the refusal-shape test).
+
 **Snapshot rows re-recorded** (only anonymous rows; every one was a text/plain 4xx naming a field, now the
 401 `0x00010023` `missing bearer token`):
 `alerts/create_alert_rule_bad_body_is_rejected_before_authentication` (POST alert-rules `{}`, was 422 naming
