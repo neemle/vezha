@@ -2067,6 +2067,79 @@ an agent that is really connected to the hub.
   `--include-ignored` adds the in-memory tier). Run one dedicated test by name, for
   example `cargo test -p vezha-backend -- --ignored tunnel_vnc`.
 
+### Server sub-resource routes and the cluster of the path (VEZHA-145)
+
+Until VEZHA-145 every route of `/api/clusters/{cluster_id}/servers/{server_id}/...` bound the path's
+cluster id and ignored it (VEZHA-69): the server id alone decided, authorisation already used the
+server's own cluster (so no caller gained access), and the audit rows already went under the owning
+cluster (the terminal since VEZHA-138, the other routes through `audit_server_write` since VEZHA-217).
+What was wrong was the URL: a server answered under any cluster id. Now a route of this family acts
+on the cluster that OWNS the server and refuses a path naming any other cluster id (a cluster the
+caller is a member of, one the caller is not a member of, one that does not exist, text that is no
+UUID: the platform admin too) with exactly the answer of an unknown server id of that route (status,
+code, text, headers; the lookup comes before membership and role, as for an unknown id, so the answer
+is no oracle for a server of a cluster the caller cannot see; sign-in is still decided first). A
+refused request starts, publishes, audits and changes nothing. Valid requests (the path names the
+owning cluster) are byte-identical.
+
+One comparison, `path_cluster_owns_server`, used by all of them: `lookup_server_cluster` (behind
+`get_server_cluster_id`, which now delegates to it with no path, and `require_server_in_path_cluster`,
+called right after sign-in by the 26 handlers that gate through the `verify_server_*` family: the
+three tunnels, live telemetry, services, containers, the docker prune, the forensic and integrity
+proxies), `require_server_cluster_admin_db` (a `path_cluster` argument; `None` on the prometheus route,
+which has no cluster in its path) for update, pause, delete, upgrade, licence assignments and log,
+metrics-range and both historical routes, and the two handlers that load the server row themselves
+(`get_server`, `generate_reconnect_otp`, database and in-memory branches). The unknown-server answer
+of each route is kept: the 404 codes are 0x00030024 (the `verify_server_*` family and the tunnels),
+0x00FF0003, 0x00030005 (get), 0x0003000F (reconnect-otp), and the in-memory twins.
+
+Tests (database tier, `http_characterization_streaming_tests.rs`):
+`tunnel_{terminal,vnc,docker_exec}_follows_the_cluster_of_the_server_not_the_one_of_the_path` (every
+wrong path refused like an unknown server for a member of A and C, a member of A only, a member of B
+only, the platform admin, a Viewer and a Manager whose role would otherwise be refused; the
+anonymous 401 first; a member of B only on the right path gets the 403 membership answer; nothing
+sent to the agent, no audit row; the right path opens and its open, close and terminal-command rows
+go under cluster A and none under B or C),
+`container_control_through_the_path_of_another_cluster_is_refused_like_an_unknown_server`,
+`every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server` (the 35
+method and route pairs of the family that answer as plain HTTP, each against the unknown-server
+answer of the same route with its own body; the world is unchanged afterwards: servers, name,
+pause flag, licence assignments, OTP rows, audit rows, nothing sent to the agent),
+`read_routes_keep_their_answers_on_the_right_path_and_refuse_every_other` and the unit test
+`the_path_cluster_owns_the_server_only_when_it_is_the_same_uuid`.
+
+Pins that changed (every line reviewed; before -> after, why: they pinned the defect): suite 2
+`get_server_through_another_clusters_path_is_refused_like_an_unknown_server` (was
+`get_server_access_follows_the_servers_cluster_not_the_path`: 200 -> 404 0x00030005, the path of C
+for a server of A) and `delete_server_through_another_clusters_path_is_refused_like_an_unknown_server`
+(was `..._works_if_the_servers_cluster_allows_it`: 204 and the server and its dependents gone -> 404
+0x00FF0003 and nothing deleted); suite 4
+`integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server` (was
+`..._is_accepted`: 200 -> 404 0x00030024); suite 5
+`live_telemetry_through_another_clusters_path_is_refused_like_an_unknown_server`,
+`historical_stream_through_another_clusters_path_is_refused_like_an_unknown_server` and
+`services_through_another_clusters_path_are_refused_like_an_unknown_server` (were `..._ignore[s]_the_cluster_of_the_path`:
+200 -> 404 0x00030024), and suite 5 `terminal_invalid_cluster_id_is_a_400_after_authorisation` (a
+malformed cluster id in the terminal path: 400 0x00FF0006 -> 404 0x00030024, the answer of an unknown
+server; the case NAME still says "400": the label is stale and the rename, a source change plus a
+snapshot move, was left to the next change to this file). Fixtures that reached a server of cluster B through the path of A to test
+something else now use B's own path (`get_server_of_a_cluster_the_caller_cannot_access_is_denied`,
+`integrity_watch_list_of_a_server_of_another_cluster_is_denied`, `HISTORY_OF_B01`, the four "a server
+of another cluster" steps of the integrity and forensic role tests): the answers are unchanged.
+`the_otp_role_is_the_callers_role_in_the_servers_own_cluster_not_the_one_in_the_path` keeps its
+three role assertions on the right paths and adds the three wrong paths as the 404. The old test
+`tunnel_terminal_audits_under_the_cluster_of_the_server_not_the_one_of_the_path` (which opened the
+terminal through the paths of B and C and asserted the rows landed in A) is replaced by the three
+`tunnel_*_follows_the_cluster_of_the_server...` tests: the audit half of its claim is kept on the
+right path. Counts in this file are NOT updated here (owner task at the gate).
+
+Owner notes (further family members, NOT changed here): the alert rule, alert group, incident,
+process-favourite and agent-facing routes under `/api/clusters/{cluster_id}/...` still ignore the
+path cluster (about 35 handlers; VEZHA-121, a separate ticket). The platform-admin routes
+(`/api/platform-admin/servers/{server_id}/...`) and `/api/prometheus/server/{server_id}` have no
+cluster in the path and are not part of the family. `GET /api/clusters/{cluster_id}/servers` and
+`.../servers/generate-otp` use the path cluster as the subject already.
+
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
 `src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160

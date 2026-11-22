@@ -228,7 +228,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "an incident's server is named three ways: the list uses alias, else hostname (`web-01.example.test`), else name; GET incident uses alias (when not empty), else name (`web-01`); the acknowledge answer has `serverName: null`. The list's COALESCE does not skip an EMPTY alias, so a server whose alias is '' is listed with `serverName: \"\"` (list_incidents_of_an_empty_cluster) while GET shows its name (get_incident_of_a_server_with_an_empty_alias_uses_its_name). Proven by the snapshots (VEZHA-120)",
     ),
     (
-        "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_accepted / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
+        "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
         "the {cluster_id} of an id-addressed route is ignored by rule, group, favorite, incident, integrity and forensic routes (access is decided from the object's own cluster, so nothing leaks), and the body `clusterId` that create requires is ignored too (create_alert_rule_ignores_the_cluster_id_of_the_body); only acknowledge also requires the incident to belong to the path's cluster. Update and delete of a rule and delete of a favorite check the creator or the platform admin and never the cluster at all. Proven by the snapshots (VEZHA-121)",
     ),
     // ---- roles are applied unevenly -----------------------------------------
@@ -2061,7 +2061,7 @@ fn proxy_cases() -> Vec<Case> {
             .env(json)
             .shared_db(),
         case("integrity_watch_list_of_a_server_of_another_cluster_is_denied", "GET",
-            "/api/clusters/{cluster_id}/servers/{other_server_id}/integrity/watches")
+            "/api/clusters/{other_cluster_id}/servers/{other_server_id}/integrity/watches")
             .bearer_of(Owner)
             .env(json)
             .shared_db(),
@@ -2070,7 +2070,7 @@ fn proxy_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .env(json)
             .shared_db(),
-        case("integrity_watch_list_through_another_clusters_path_is_accepted", "GET",
+        case("integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server", "GET",
             "/api/clusters/{other_cluster_id}/servers/{server_id}/integrity/watches")
             .bearer_of(Owner)
             .env(json)
