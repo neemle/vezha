@@ -4974,7 +4974,8 @@ async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_
     }
     let columns = user_columns(&built, outsider).await;
     assert!(
-        columns.starts_with("Level360 | 2030-01-01") && columns.ends_with(" | true | Deny | true | - | -"),
+        columns.starts_with("Level360 | 2030-01-01")
+            && columns.ends_with(" | true | Deny | true | - | -"),
         "{columns}"
     );
 }
