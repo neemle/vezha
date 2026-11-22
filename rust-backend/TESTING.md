@@ -3210,7 +3210,14 @@ terminals, one closed, count 0 with one still open).
 - Planted failures (each caught): a close that resets the count of its server and kind, and a kind that is
   not counted (VNC), both fail the plain tests above and the database tier.
 - What stays: the counts are per backend node (a second business-api replica counts its own browser sockets
-  only; before, the audit log made them cluster-wide but wrong). The per-server `activeSshSession` /
+  only; before, the audit log made them cluster-wide but wrong). A session is counted by the node its
+  browser socket is on (a registry entry when the agent's stream is on that node too, the NATS guard when it
+  is on another), never by the node that only holds the agent's stream for it (`nats_sessions` is not counted),
+  so no session is counted twice, but a dashboard WebSocket served by one replica of a multi-node deployment
+  shows only that replica's browser sessions: an owner who runs several replicas behind one balancer sees a
+  per-replica number, and a cluster-wide total would need a shared store or a NATS count request (not built).
+  A count can also trail a close by a moment: the entry is removed when the relay function returns (after the
+  bounded audit drain), and by a spawned task when the registry lock is contended. The per-server `activeSshSession` /
   `activeVncSession` flags of the platform-admin server rows and the per-customer `activeSshSessions` /
   `activeVncSessions` of the customer list are still the constants `false` and 0 (those handlers are not part
   of this slice; the hub has the per-server count, `live_session_counts_of`).
