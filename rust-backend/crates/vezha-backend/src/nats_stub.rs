@@ -22,12 +22,14 @@
 //! timeout, so a test must always register a responder for a request it
 //! provokes (the backend waits 30 s for an answer).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+use crate::stub_net::{StubTask, accept_loop, bind_loopback};
 
 /// One message a client published to the stub.
 #[derive(Clone, Debug)]
@@ -61,19 +63,13 @@ struct Shared {
     subs: Mutex<Vec<Sub>>,
     responders: Mutex<Vec<(String, Responder)>>,
     next_conn: AtomicU64,
-    dropping: AtomicBool,
     port: u16,
 }
 
 pub(crate) struct NatsStub {
     shared: Arc<Shared>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for NatsStub {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    // Held for its drop: aborts the accept loop.
+    _task: StubTask,
 }
 
 /// NATS subject match: tokens split by `.`, `*` = exactly one token, `>` =
@@ -214,32 +210,23 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream) {
 
 impl NatsStub {
     pub(crate) async fn start() -> NatsStub {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the NATS stub on a loopback port");
-        let port = listener.local_addr().unwrap().port();
+        let (listener, addr) = bind_loopback("NATS").await;
+        let port = addr.port();
         let shared = Arc::new(Shared {
             published: Mutex::new(Vec::new()),
             subs: Mutex::new(Vec::new()),
             responders: Mutex::new(Vec::new()),
             next_conn: AtomicU64::new(1),
-            dropping: AtomicBool::new(false),
             port,
         });
         let accept_shared = shared.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                if accept_shared.dropping.load(Ordering::SeqCst) {
-                    drop(stream);
-                    continue;
-                }
-                tokio::spawn(serve(accept_shared.clone(), stream));
-            }
+        let task = accept_loop(listener, move |stream| {
+            tokio::spawn(serve(accept_shared.clone(), stream));
         });
-        NatsStub { shared, task }
+        NatsStub {
+            shared,
+            _task: task,
+        }
     }
 
     /// `nats://127.0.0.1:<port>`, the value of the backend's `NATS_URL`.

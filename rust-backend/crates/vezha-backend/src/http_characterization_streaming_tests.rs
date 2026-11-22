@@ -342,7 +342,11 @@ async fn database_cases_match_their_snapshots() {
 /// The metrics stand-in: the cluster fixture's samples plus history for web-01
 /// that makes the historical stream emit four hourly chunks. Everything is
 /// aligned to the HOUR `H` of the seed time (so the minute the suite runs at does
-/// not matter): the oldest raw sample at H-3h sets the chunk grid
+/// not matter). Since VEZHA-20 the chunk grid is planned from the span of the 1-minute
+/// aggregate (extended by the raw samples), the span `metrics-range` reports, so the
+/// fixture's own buckets of 2026-01-01 (suite 2's data, next to raw samples of today) are
+/// deleted first: they would stretch every stream to the 100-day bound and make its
+/// snapshot depend on the date. The oldest raw sample at H-3h (with its bucket) sets the grid
 /// ([H-3h, H-2h), [H-2h, H-1h), [H-1h, H), [H, now]); the first chunk holds four
 /// 1-minute buckets at :07 (avg 10, 1 sample), :08 (avg 20, 1), :13 (avg 30, 2)
 /// and :40 (avg 50, 4), the second one bucket at :07 (avg 40), the third and
@@ -357,6 +361,12 @@ fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, 
             .await
             .expect("connect to the metrics stand-in");
         let web = fixture.id("server_id");
+        client
+            .batch_execute(
+                "DELETE FROM metric_samples_1m WHERE bucket < timestamptz '2026-02-01 00:00:00+00'",
+            )
+            .await
+            .expect("drop the fixture's buckets of 2026-01-01");
         client
             .batch_execute(&format!(
                 "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
@@ -1493,9 +1503,14 @@ async fn tunnel_terminal_drops_data_for_another_session_or_from_another_agent() 
     // a second agent (the server db-01 of the same cluster) tries to inject into
     // the session of web-01's agent: dropped (TASK-039-B), nothing reaches the client
     let other = connect_db_server_agent(&built).await;
+    let wrong_before = wrong_server_tunnel_frames(&built);
     other
         .send_terminal(&session, b"INJECTED BY ANOTHER AGENT", 1)
         .await;
+    // the injected frame travels on ANOTHER gRPC stream than the marker below, so nothing orders
+    // the two: the barrier is a command round trip through the other agent's stream, which the
+    // backend reads in order (VEZHA-157)
+    the_other_agents_tunnel_frame_was_handled_and_dropped(&built, &other, wrong_before).await;
     // data for a session nobody opened
     agent.send_terminal("no-such-session", b"STRAY", 1).await;
     // the marker proves the injected frames were not merely late
@@ -1932,6 +1947,46 @@ async fn connect_db_server_agent(built: &Built) -> fake_agent::FakeAgent {
     .await
 }
 
+/// The hub's count of tunnel frames that came from a server other than the session's.
+fn wrong_server_tunnel_frames(built: &Built) -> u64 {
+    built
+        .app
+        .state
+        .agent_hub
+        .agent_frame_stats()
+        .wrong_server_tunnel_frames
+}
+
+/// The barrier of the "another agent's frame is dropped" proofs (VEZHA-157). The frame the OTHER
+/// agent injected and the marker of the real agent travel on two gRPC streams, and nothing orders
+/// two streams: a marker that overtook a frame that was merely LATE would let a server that
+/// relays the injected frame pass. The backend reads ONE stream in order, so a command sent to
+/// the other agent and answered on its stream cannot be answered before the frame the agent
+/// sent first has been handled. After the round trip the frame has been handled, and the hub
+/// counted exactly one frame for a session of another server (`wrong_before` is the count
+/// before the injection): dropped, for that reason, not late and not lost.
+async fn the_other_agents_tunnel_frame_was_handled_and_dropped(
+    built: &Built,
+    other: &fake_agent::FakeAgent,
+    wrong_before: u64,
+) {
+    let hub = &built.app.state.agent_hub;
+    let answer = within(
+        "a command to round-trip through the other agent's stream",
+        STEP,
+        hub.send_command(other.server_id, 10, Default::default()),
+    )
+    .await
+    .expect("the other agent's stream is registered and answers");
+    assert!(answer.success, "{answer:?}");
+    assert_eq!(
+        wrong_server_tunnel_frames(built),
+        wrong_before + 1,
+        "the frame of the other agent must have been handled by now and counted as a frame for \
+         a session of another server (dropped)"
+    );
+}
+
 /// Runs `statement` on the test database behind `built`.
 async fn run_sql(built: &Built, what: &str, statement: &str) {
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), what)
@@ -2058,6 +2113,27 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
         ),
     ];
     let mut marker = open_all_tunnels(&built, Who::ClusterAdmin).await;
+    // The marker of the LAST extra tick (VEZHA-157): the first marker proves only that the FIRST
+    // tick ran; a watchdog that stopped after it would keep every keeper open through the four
+    // extra ticks below and the test would still pass. The Owner's terminal on db-01 is opened
+    // now, survives the ticks before the last one (its row is untouched, asserted), and is
+    // revoked (the server row deleted) just before the last tick: it ends only if the watchdog
+    // of a session that has already passed three ticks ticks a fourth time and re-checks it.
+    let late_agent = connect_db_server_agent(&built).await;
+    let late_mark = late_agent.mark();
+    let late_outcome = ws_connect(
+        built.socket().await.addr(),
+        &resolve(
+            &built,
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/terminal",
+        ),
+        &auth(&built, Who::Owner),
+    )
+    .await;
+    let WsOutcome::Open(mut late_marker, _) = late_outcome else {
+        panic!("the Owner's terminal on db-01 was refused");
+    };
+    late_agent.session_of(8, late_mark).await;
     run_sql(
         &built,
         "revoke the marker",
@@ -2067,7 +2143,24 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
     let_the_watchdog_run().await;
     assert_all_ended(&mut marker, "the marker session of the removed member").await;
     for tick in 1..=4 {
+        if tick == 4 {
+            run_sql(
+                &built,
+                "revoke the late marker",
+                &format!(
+                    "DELETE FROM servers WHERE id = '{}'",
+                    fixture.id("db_server_id")
+                ),
+            )
+            .await;
+        }
         let_the_watchdog_run().await;
+        if tick == 4 {
+            let end = late_marker
+                .expect_end("the watchdog to end the late marker at the LAST tick", STEP)
+                .await;
+            assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+        }
         // a bounded real wait for the tick's queries (the clock is resumed)
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_all_open(&mut keepers, &format!("was closed at extra tick {tick}")).await;
@@ -2075,7 +2168,14 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
             ping_barrier(&mut owner).await.is_empty(),
             "the owner's terminal at tick {tick}"
         );
+        if tick < 4 {
+            assert!(
+                ping_barrier(&mut late_marker).await.is_empty(),
+                "the late marker was closed at extra tick {tick}, before its revocation"
+            );
+        }
     }
+    drop(late_agent);
     // and it still relays
     owner.send_binary(b"still the owner").await;
     agent_got(
@@ -4092,7 +4192,10 @@ async fn tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, session) = open_tunnel(&built, Who::Owner, VNC, 3).await;
     let other = connect_db_server_agent(&built).await;
+    let wrong_before = wrong_server_tunnel_frames(&built);
     other.send_vnc(&session, b"INJECTED FRAME", 1).await;
+    // the barrier of `tunnel_terminal_drops_data_for_another_session_or_from_another_agent`
+    the_other_agents_tunnel_frame_was_handled_and_dropped(&built, &other, wrong_before).await;
     built
         .agent
         .as_ref()
@@ -5808,7 +5911,8 @@ async fn sse_historical_stream_sends_one_event_per_hour_then_done_and_ends() {
 const PLANTED_DETAIL: &str = "planted-detail-9d41c7";
 
 /// Makes the chunk query number `fail_at` of the NEXT historical stream (counted from 1, one per
-/// chunk) fail with a database error whose message and detail say `planted`; every other chunk
+/// chunk; the range query that plans the stream reads the view first and is call 0, VEZHA-20)
+/// fail with a database error whose message and detail say `planted`; every other chunk
 /// query reads the real rows. `metric_samples_1m` becomes a view over the real table that takes a
 /// number from a sequence once per query, whatever the query reads (a chunk with no rows counts
 /// too: the call sits on the preserved side of a left join).
@@ -5823,7 +5927,7 @@ async fn plant_a_failing_chunk(built: &Built, fail_at: i64) {
              CREATE SEQUENCE history_calls;
              CREATE FUNCTION history_chunk_call() RETURNS int LANGUAGE plpgsql AS $$
              BEGIN
-                 IF nextval('history_calls') = {fail_at} THEN
+                 IF nextval('history_calls') = {fail_at} + 1 THEN
                      RAISE EXCEPTION 'planted failure of chunk query {fail_at}'
                          USING DETAIL = '{PLANTED_DETAIL}';
                  END IF;
@@ -5933,28 +6037,6 @@ async fn sse_historical_stream_ends_with_an_error_event_when_a_middle_chunk_fail
 async fn sse_historical_stream_ends_with_an_error_event_when_the_last_chunk_fails() {
     // the last chunk fails: the stream does not finish with `done` as if it were whole
     the_history_stream_ends_with_an_error_when_chunk_query(4).await;
-}
-
-/// Every chunk query fails for real (the aggregate vanished after the stream was authorised and
-/// its range was read): the first failure ends the stream, the other chunk queries never run.
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn sse_historical_stream_with_a_vanished_aggregate_is_one_error_event() {
-    let dirs = TestDirs::create();
-    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
-    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
-    let client = connect_postgres(metrics.url(), "metrics-break")
-        .await
-        .expect("connect");
-    client
-        .batch_execute("DROP TABLE metric_samples_1m")
-        .await
-        .expect("drop");
-    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
-    let events = stream.read_to_end(STEP, 20).await;
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_the_history_error_event(&events[0]);
-    assert!(stream.ended());
 }
 
 /// A healthy stream is what it was: four unnamed data events, one per hour, then `done` with
@@ -6292,30 +6374,53 @@ async fn sse_historical_stream_wire_bytes_of_a_failed_chunk_end_with_exactly_one
 async fn sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is_slow() {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
-    // hold an exclusive lock on the aggregate so the first chunk query blocks
-    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
-    let mut locker = connect_postgres(metrics.url(), "metrics-lock")
-        .await
-        .expect("connect");
-    let transaction = locker.transaction().await.expect("begin");
-    transaction
-        .batch_execute("LOCK TABLE metric_samples_1m IN ACCESS EXCLUSIVE MODE")
-        .await
-        .expect("lock");
+    // The range query that plans the stream reads the aggregate too (VEZHA-20), so a lock on the
+    // table would hold the response head, not a chunk: the gate view lets the range query pass
+    // and holds the first chunk query instead (see `gate_the_history`).
+    let gate = gate_the_history(&built).await;
+    allow_chunks(&gate, 0).await;
     let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
     // the default keep-alive is 15 s: the first thing on the wire is a comment
     let first = stream
         .expect_event("a keep-alive comment", Duration::from_secs(25))
         .await;
     assert_eq!(first, vec![":".to_string()], "{first:?}");
-    // releasing the lock lets the chunks flow again
-    transaction.rollback().await.expect("release");
-    let events = stream.read_to_end(STEP, 20).await;
-    assert_eq!(
-        events.iter().filter(|e| e[0].starts_with("data: ")).count(),
-        5,
-        "{events:?}"
+    // releasing the gate lets the chunks flow again
+    allow_chunks(&gate, 1_000_000).await;
+    let events = stream.read_to_end(STEP, 400).await;
+    let data = data_events(&events);
+    assert!(data.len() as i64 > LONG_HISTORY_HOURS, "{}", data.len());
+    assert_eq!(data.last().unwrap()["done"], true);
+}
+
+/// The range query that plans the stream cannot read the aggregate (it vanished): there is no
+/// stream to begin, the answer is the 500 of a failed query with its fixed text, before any event
+/// (VEZHA-20: the plan reads the aggregate, a chunk failure after the head is the error EVENT).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_whose_range_cannot_be_read_is_a_500_and_no_stream() {
+    let expected = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({"error": "failed to query time range", "code": "0x00FF0002"}),
     );
+    // the aggregate vanished
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "metrics-break-range")
+        .await
+        .expect("connect");
+    client
+        .batch_execute("DROP TABLE metric_samples_1m")
+        .await
+        .expect("drop");
+    assert_eq!(refused_history(&built, Who::Owner, HISTORY).await, expected);
+
+    // the very first read of the aggregate fails (call 0 of the planted view)
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    plant_a_failing_chunk(&built, 0).await;
+    assert_eq!(refused_history(&built, Who::Owner, HISTORY).await, expected);
 }
 
 // ---- the historical stream's chunk range (VEZHA-154) ---------------------------
@@ -6856,6 +6961,332 @@ async fn sse_historical_stream_of_a_very_old_sparse_history_is_bounded() {
     );
 }
 
+// ---- the historical stream streams the range `metrics-range` offers (VEZHA-20) ----------
+//
+// The stream planned its chunks from the span of the RAW samples (kept 7 days) and ignored
+// `from` / `to`, while `metrics-range` (the range the picker of the history view offers) reports
+// the span of the 1-minute aggregate (kept 90 days): every day older than the oldest raw sample
+// was offered and never streamed. Both routes now take the span from ONE query
+// (`load_metrics_range`) and the stream clamps it by the optional `from` / `to`, which have the
+// semantics of `historical-metrics`: the buckets with `from <= bucket <= to`.
+
+/// The planner alone (no database). `t(h, m, s)` is `h:m:s` after an hour-aligned instant.
+#[test]
+fn the_history_plan_is_the_available_range_clamped_by_the_window() {
+    let t = |h: i64, m: i64, s: i64| {
+        super::datetime::from_unix(1_773_000_000 + h * 3600 + m * 60 + s, 0).unwrap()
+    };
+    let plan = super::plan_history_stream;
+    let (first, last) = (Some(t(0, 7, 30)), Some(t(2, 30, 10)));
+
+    // no data, or a half of a range: nothing
+    assert!(plan(None, None, None, None, 1).is_empty());
+    assert!(plan(first, None, None, None, 1).is_empty());
+    assert!(plan(None, last, None, None, 1).is_empty());
+
+    // the whole range: from the minute of the first instant to the END of the minute of the last
+    let whole = plan(first, last, None, None, 1);
+    assert_eq!(
+        whole,
+        vec![
+            (t(0, 7, 0), t(1, 7, 0)),
+            (t(1, 7, 0), t(2, 7, 0)),
+            (t(2, 7, 0), t(2, 31, 0))
+        ]
+    );
+    // on the grid of 60-minute buckets the chunks still end on the hour; the first one starts at
+    // the minute of the first instant (no bucket lies before it)
+    assert_eq!(
+        plan(first, last, None, None, 60)[0],
+        (t(0, 7, 0), t(1, 0, 0))
+    );
+
+    // a window inside the range moves the first chunk's lower bound up to `from` (the first
+    // coarse bucket then holds only the minutes at or after it) and the end to the minute of `to`
+    assert_eq!(
+        plan(first, last, Some(t(1, 20, 0)), None, 60),
+        vec![(t(1, 20, 0), t(2, 0, 0)), (t(2, 0, 0), t(2, 31, 0))]
+    );
+    assert_eq!(
+        plan(first, last, None, Some(t(1, 20, 30)), 60),
+        vec![(t(0, 7, 0), t(1, 0, 0)), (t(1, 0, 0), t(1, 21, 0))]
+    );
+    assert_eq!(
+        plan(first, last, Some(t(1, 20, 0)), Some(t(1, 20, 0)), 60),
+        vec![(t(1, 20, 0), t(1, 21, 0))],
+        "from == to is the one minute"
+    );
+
+    // a bound outside the range is clamped to it
+    assert_eq!(
+        plan(first, last, Some(t(-100, 0, 0)), Some(t(100, 0, 0)), 1),
+        whole
+    );
+
+    // an empty window plans nothing: from after to, wholly before and wholly after the range
+    assert!(plan(first, last, Some(t(2, 0, 0)), Some(t(1, 0, 0)), 1).is_empty());
+    assert!(plan(first, last, None, Some(t(0, 3, 0)), 1).is_empty());
+    assert!(plan(first, last, Some(t(5, 0, 0)), None, 1).is_empty());
+    assert!(plan(first, last, Some(t(5, 0, 0)), Some(t(6, 0, 0)), 1).is_empty());
+}
+
+/// The coarse bucket and minute floors are the UTC expressions of the SQL (`date_trunc('hour') +
+/// (minute / interval) * interval`), also for an interval that does not divide the hour.
+#[test]
+fn the_history_floors_are_the_utc_bucket_expressions() {
+    let base = 1_773_000_000; // an hour boundary
+    let at = |secs: i64| super::datetime::from_unix(base + secs, 0).unwrap();
+    assert_eq!(super::floor_to_minute(at(7 * 60 + 59)), at(7 * 60));
+    assert_eq!(super::floor_to_minute(at(7 * 60)), at(7 * 60));
+    for (minute, interval, bucket) in [
+        (7, 1, 7),
+        (7, 5, 5),
+        (59, 5, 55),
+        (59, 60, 0),
+        (44, 45, 0),
+        (46, 45, 45),
+        (41, 7, 35),
+        (6, 7, 0),
+    ] {
+        assert_eq!(
+            super::coarse_bucket_start(at(minute * 60 + 30), interval),
+            at(bucket * 60),
+            "minute {minute}, interval {interval}"
+        );
+    }
+}
+
+/// Server-b gets one 1-minute bucket a day for 30 days (the 30th is 2026-03-09, 12:07; the value
+/// is the number of the day, 1 to 30) and RAW samples for the last 7 of them only: the shape of
+/// production, where the aggregate keeps far more than the raw table.
+async fn seed_b01_thirty_days_of_buckets_and_seven_of_raw(built: &Built) {
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01-30-days")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT timestamptz '2026-02-08 12:07:00+00' + (n - 1) * interval '24 hours',
+                        '{server}', 'cpu.total', n, n, n, 1
+                 FROM generate_series(1, 30) n;
+             INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at)
+                 SELECT '{server}', 'cpu.total', n,
+                        timestamptz '2026-02-08 12:07:30+00' + (n - 1) * interval '24 hours'
+                 FROM generate_series(24, 30) n;"
+        ))
+        .await
+        .expect("seed 30 days of buckets and 7 days of raw samples");
+}
+
+/// The stamp of the 60-minute bucket of day `n` (1 to 30) of that seed.
+fn day_of_b01_thirty(n: u32) -> String {
+    if n <= 21 {
+        format!("2026-02-{:02}T12:00:00+00:00", 7 + n)
+    } else {
+        format!("2026-03-{:02}T12:00:00+00:00", n - 21)
+    }
+}
+
+/// Every data event of the stream of server-b with `query` (`?...` or empty), the `done` event
+/// last, the chunks numbered from 0 and counted.
+async fn stream_of_b01(built: &Built, query: &str) -> Vec<serde_json::Value> {
+    let mut stream = open_sse(built, Who::Admin, &format!("{HISTORY_OF_B01}{query}")).await;
+    let events = data_events(&stream.read_to_end(STEP, 5000).await);
+    assert!(stream.ended(), "{query}");
+    let last = events.last().expect("at least the done event");
+    assert_eq!(last["done"], true, "{query}");
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["chunk"], index, "{query}");
+        assert_eq!(event["totalChunks"], events.len() - 1, "{query}");
+    }
+    events
+}
+
+/// The `(bucket, avg)` pairs of every chunk of a stream, in the order they were sent.
+fn buckets_of(events: &[serde_json::Value]) -> Vec<(String, f64)> {
+    events
+        .iter()
+        .flat_map(|event| event["metrics"].as_array().unwrap().iter())
+        .map(|b| {
+            (
+                b["bucket"].as_str().unwrap().to_string(),
+                b["avg"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The defect: 30 days of buckets, raw samples for the last 7. The stream carries every one of
+/// the 30 days, the 23 older than the oldest raw sample included, and starts where
+/// `metrics-range` says the history starts (the same query).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_delivers_the_buckets_older_than_the_raw_window() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_thirty_days_of_buckets_and_seven_of_raw(&built).await;
+
+    let events = stream_of_b01(&built, "?intervalMinutes=60").await;
+    // 2026-02-08 12:00 to the end of the minute of 2026-03-09 12:07:30: 29 days and 8 minutes
+    assert_eq!(events.len(), 29 * 24 + 1 + 1, "697 chunks and done");
+    let expected: Vec<(String, f64)> = (1..=30).map(|n| (day_of_b01_thirty(n), n as f64)).collect();
+    assert_eq!(buckets_of(&events), expected);
+    // days 1 to 23 are older than the oldest raw sample (day 24): the first 23 days of chunks
+    let older_than_the_raw = events
+        .iter()
+        .take(22 * 24 + 1)
+        .map(|e| e["metrics"].as_array().unwrap().len())
+        .sum::<usize>();
+    assert_eq!(
+        older_than_the_raw, 23,
+        "days 1 to 23, all older than the raw samples"
+    );
+
+    // the stream starts where the range route says the history starts: ONE shared query
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01-range")
+        .await
+        .expect("connect");
+    let (earliest, latest) = super::load_metrics_range(&client, &server.to_string())
+        .await
+        .expect("the range");
+    assert_eq!(
+        earliest.map(super::to_rfc3339).as_deref(),
+        Some("2026-02-08T12:07:00+00:00")
+    );
+    assert_eq!(
+        latest.map(super::to_rfc3339).as_deref(),
+        Some("2026-03-09T12:07:30+00:00")
+    );
+}
+
+/// `from` / `to` pick the buckets with `from <= bucket <= to` (as `historical-metrics`), in
+/// RFC 3339 with `Z` or an offset and in UTC without one, a bound outside the range is clamped,
+/// an empty value is an absent one, and the response events are the same ones.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_honours_from_and_to() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_thirty_days_of_buckets_and_seven_of_raw(&built).await;
+    let q = |from: &str, to: &str| format!("?intervalMinutes=60&from={from}&to={to}");
+    let days = |from: u32, to: u32| -> Vec<(String, f64)> {
+        (from..=to)
+            .map(|n| (day_of_b01_thirty(n), n as f64))
+            .collect()
+    };
+
+    // days 13 to 15 (2026-02-20 to 2026-02-22): 72 hourly chunks and nothing else
+    let window = stream_of_b01(&built, &q("2026-02-20T00:00:00Z", "2026-02-22T23:59:59Z")).await;
+    assert_eq!(window.len(), 72 + 1);
+    assert_eq!(buckets_of(&window), days(13, 15));
+    // the same window in an offset (the + is %2B in a query) and in UTC without an offset
+    let offset = q("2026-02-20T02:00:00%2B02:00", "2026-02-23T00:59:59%2B01:00");
+    assert_eq!(stream_of_b01(&built, &offset).await, window);
+    let naive = q("2026-02-20T00:00:00", "2026-02-22T23:59:59");
+    assert_eq!(stream_of_b01(&built, &naive).await, window);
+    // and the way the history view writes it (`Date.toISOString()`, with milliseconds), URL-encoded
+    let view = q(
+        "2026-02-20T00%3A00%3A00.000Z",
+        "2026-02-22T23%3A59%3A59.999Z",
+    );
+    assert_eq!(stream_of_b01(&built, &view).await, window);
+
+    // the bounds are inclusive and exact to the second: the bucket of 12:07 is in for a `from`
+    // of 12:07:00 and out for 12:08:00; a `to` of 12:07:00 keeps it and 12:06:59 drops it
+    let day13 = stream_of_b01(&built, &q("2026-02-20T12:07:00Z", "2026-02-20T12:07:30Z")).await;
+    assert_eq!(buckets_of(&day13), days(13, 13));
+    assert_eq!(day13.len(), 1 + 1, "one chunk and done");
+    let after = stream_of_b01(&built, "?intervalMinutes=60&from=2026-02-20T12:08:00Z").await;
+    assert_eq!(buckets_of(&after), days(14, 30));
+    let before = stream_of_b01(&built, "?intervalMinutes=60&to=2026-02-20T12:06:59Z").await;
+    assert_eq!(buckets_of(&before), days(1, 12));
+    let upto = stream_of_b01(&built, "?intervalMinutes=60&to=2026-02-20T12:07:00Z").await;
+    assert_eq!(buckets_of(&upto), days(1, 13));
+
+    // outside the range: clamped to it, the whole history; an empty value is no value
+    let whole = stream_of_b01(&built, "?intervalMinutes=60").await;
+    assert_eq!(buckets_of(&whole), days(1, 30));
+    let wide = q("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
+    assert_eq!(stream_of_b01(&built, &wide).await, whole);
+    assert_eq!(stream_of_b01(&built, &q("", "")).await, whole);
+
+    // an empty window is a stream of the `done` event alone, 0 of 0 (the way `historical-metrics`
+    // answers it with an empty list): from after to, wholly before the range, wholly after it
+    let nothing =
+        vec![serde_json::json!({"chunk": 0, "totalChunks": 0, "metrics": [], "done": true})];
+    for (from, to) in [
+        ("2026-02-22T00:00:00Z", "2026-02-20T00:00:00Z"),
+        ("2025-01-01T00:00:00Z", "2026-02-08T12:06:59Z"),
+        ("2026-03-09T12:08:00Z", "2027-01-01T00:00:00Z"),
+    ] {
+        assert_eq!(
+            stream_of_b01(&built, &q(from, to)).await,
+            nothing,
+            "{from} {to}"
+        );
+    }
+}
+
+/// What the stream of `who` answers when it does NOT stream: the status and the JSON body.
+async fn refused_history(
+    built: &Built,
+    who: Who,
+    template: &str,
+) -> (StatusCode, serde_json::Value) {
+    let addr = built.socket().await.addr();
+    let stream = sse_open(addr, &resolve(built, template), &auth(built, who)).await;
+    let response = stream.read_body().await;
+    let body = serde_json::from_slice(&response.body).expect("an error body is JSON");
+    (response.status, body)
+}
+
+/// A `from` or `to` that is no instant is a 400 with the code the route registered for it
+/// (0x000E0006, the next free one of its family), before anything streams; a refused path keeps
+/// being refused first: another cluster's path with an invalid `from` is the same answer as
+/// without it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_refuses_an_invalid_from_or_to_and_keeps_its_gate() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_thirty_days_of_buckets_and_seven_of_raw(&built).await;
+    let refused = serde_json::json!({"error": "invalid datetime", "code": "0x000E0006"});
+    for query in [
+        "?from=yesterday",
+        "?to=tomorrow",
+        "?from=2026-13-01T00:00:00Z",
+        "?to=2026-02-30T00:00:00Z",
+        "?from=2026-02-20&to=2026-02-21T00:00:00Z",
+        "?from=2026-02-20T00:00:00Z&to=1e9",
+        "?from=%20",
+    ] {
+        let (status, body) =
+            refused_history(&built, Who::Admin, &format!("{HISTORY_OF_B01}{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(body, refused, "{query}");
+    }
+
+    // the gate first: a server of another cluster through this cluster's path is refused like an
+    // unknown server, whatever the query holds
+    let foreign = "/api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stream";
+    let plain = refused_history(&built, Who::Owner, foreign).await;
+    assert_eq!(plain.0, StatusCode::NOT_FOUND);
+    for query in [
+        "?from=garbage",
+        "?from=2026-02-20T00:00:00Z&to=2026-02-22T00:00:00Z",
+    ] {
+        assert_eq!(
+            refused_history(&built, Who::Owner, &format!("{foreign}{query}")).await,
+            plain,
+            "{query}"
+        );
+    }
+}
+
 // ---- the historical stream's session watchdog (VEZHA-220) ----------------------
 //
 // The historical-metrics stream is authorised once, at its start, by the Admin gate
@@ -6913,11 +7344,16 @@ async fn gate_the_history(built: &Built) -> tokio_postgres::Client {
     client
 }
 
-/// Lets the chunk queries up to number `n` (counted from the start of the stream) through.
+/// Lets the chunk queries up to number `n` (counted from the start of the stream) through, and the
+/// range query that PLANS the stream and reads the same view first (VEZHA-20: call number 0 of
+/// the count, so every other call is one more than its chunk number).
 async fn allow_chunks(gate: &tokio_postgres::Client, n: i64) {
-    gate.execute("UPDATE history_gate SET allowed = $1", &[&n])
-        .await
-        .expect("move the gate");
+    gate.execute(
+        "UPDATE history_gate SET allowed = $1",
+        &[&n.saturating_add(1)],
+    )
+    .await
+    .expect("move the gate");
 }
 
 /// Starts the count of chunk queries again and holds them all (the next stream starts at 1).
@@ -6941,7 +7377,7 @@ async fn wait_for_chunk_query(gate: &tokio_postgres::Client, n: i64) {
                 .await
                 .expect("read the gate counter")
                 .get(0);
-            if reached >= n {
+            if reached > n {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -7584,6 +8020,8 @@ async fn sse_historical_stream_of_a_client_that_leaves_leaves_no_tick_and_no_tas
     })
     .await;
     rewind_the_gate(&gate).await;
+    // the range query that plans the stream passes; the first chunk query is held
+    allow_chunks(&gate, 0).await;
     let mut open = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     endpoint.cut();

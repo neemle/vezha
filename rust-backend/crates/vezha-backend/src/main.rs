@@ -155,6 +155,9 @@ mod platform_admin_error_mapping_tests;
 mod platform_admin_race_qa_tests;
 #[cfg(test)]
 mod pool_backoff_tests;
+mod prom_text;
+#[cfg(test)]
+mod prom_text_tests;
 mod proto;
 #[cfg(test)]
 mod raw_h2;
@@ -176,6 +179,8 @@ mod session_grace_tests;
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
+#[cfg(test)]
+mod stub_net;
 #[cfg(test)]
 mod telegram_stub;
 mod telemetry_ingest;
@@ -1927,6 +1932,11 @@ fn default_interval_minutes() -> i32 {
 #[serde(rename_all = "camelCase")]
 struct HistoricalMetricsStreamQuery {
     token: Option<String>,
+    /// VEZHA-20: the first and the last instant the stream carries (RFC 3339, or a UTC time
+    /// without an offset, the formats of `historical-metrics`); absent or empty = the whole
+    /// available range, one outside the range is clamped to it.
+    from: Option<String>,
+    to: Option<String>,
     #[serde(default = "default_interval_minutes")]
     interval_minutes: i32,
 }
@@ -11011,9 +11021,9 @@ async fn admin_block_server(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
-    set_server_platform_paused(&state, server_id, true).await?;
+    set_server_platform_paused(&state, &headers, &auth, server_id, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -11022,26 +11032,71 @@ async fn admin_unblock_server(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
-    set_server_platform_paused(&state, server_id, false).await?;
+    set_server_platform_paused(&state, &headers, &auth, server_id, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+// The audit rows of the server-scoped writes of a platform admin (VEZHA-82, slice A): block,
+// unblock, the IP-stick mode, the licence issue and the licence assignment of a platform
+// admin. The shape is that of the alert writes (VEZHA-106): ONE statement in which the write
+// is a data-modifying CTE and the `audit_log` row reads FROM its `RETURNING`, so the row exists
+// if and only if the write changed a row (nothing for a refusal, a 404, an unknown id, a
+// failed write), and exactly one per write, atomically, with no `BEGIN` on the shared
+// connection. A failing audit insert fails the statement: the caller gets the 500 of the write
+// and nothing was written. The row is `resource_type` "Server", `resource_id` the server, under
+// the cluster STORED on the server's row (never a path's), the admin as the actor, the client
+// address, and metadata of ids and fixed values only (never a caller's text, never a secret).
+// Actions: `ServerBlock`, `ServerUnblock`, `ServerIpStickModeSet`, `LicenseIssue`,
+// `LicenseAssign` (and `ServerMetricsClear`, VEZHA-90, which is written by `audit_server_write`).
+// The platform-level writes that have no cluster (customer block / unblock / delete, create
+// licence, role change) are not audited: `audit_log.cluster_id` is NOT NULL (TESTING.md).
+
+/// `$1` server, `$2` the new `platform_paused`, `$3` the actor, `$4` the client address.
+const SET_SERVER_PLATFORM_PAUSED_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE servers SET platform_paused = $2::boolean WHERE id = $1::uuid \
+  RETURNING id, cluster_id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $3::uuid, \
+         CASE WHEN $2::boolean THEN 'ServerBlock' ELSE 'ServerUnblock' END, \
+         'Server', upd.id, '{}'::jsonb, $4::text \
+  FROM upd \
+  RETURNING id \
+) \
+SELECT id FROM upd";
+
+/// `$1` server, `$2` the new `ip_stick_mode`, `$3` the actor, `$4` the client address.
+const SET_SERVER_IP_STICK_MODE_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE servers SET ip_stick_mode = $2::boolean WHERE id = $1::uuid \
+  RETURNING id, cluster_id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $3::uuid, 'ServerIpStickModeSet', \
+         'Server', upd.id, jsonb_build_object('enabled', $2::boolean), $4::text \
+  FROM upd \
+  RETURNING id \
+) \
+SELECT id FROM upd";
+
 async fn set_server_platform_paused(
     state: &AppState,
+    headers: &HeaderMap,
+    auth: &AuthContext,
     server_id: Uuid,
     paused: bool,
 ) -> Result<(), ApiError> {
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
+        let ip = extract_client_ip(headers);
         let row = client
             .query_opt(
-                "UPDATE servers SET platform_paused = $2 \
-                 WHERE id = $1 \
-                 RETURNING id",
-                &[&server_id, &paused],
+                SET_SERVER_PLATFORM_PAUSED_SQL,
+                &[&server_id, &paused, &auth.user_id, &ip],
             )
             .await
             .map_err(|e| db_error("failed to update server", e))?;
@@ -11070,17 +11125,17 @@ async fn admin_set_ip_stick_mode(
     AxumPath(server_id): AxumPath<String>,
     Json(payload): Json<IpStickModeRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
+        let ip = extract_client_ip(&headers);
         let row = client
             .query_opt(
-                "UPDATE servers SET ip_stick_mode = $2 \
-                 WHERE id = $1 RETURNING id",
-                &[&server_id, &payload.enabled],
+                SET_SERVER_IP_STICK_MODE_SQL,
+                &[&server_id, &payload.enabled, &auth.user_id, &ip],
             )
             .await
             .map_err(|e| db_error("failed to set ip stick mode", e))?;
@@ -12830,13 +12885,10 @@ async fn get_prometheus_user_metrics(
                 let value: f64 = row.get("metric_value");
                 let ts_ms: i64 = row.get("ts_ms");
 
-                let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+                let prom_key = prom_text::exposed_metric_name(&metric_key);
 
                 if !seen_keys.contains(&prom_key) {
-                    out.push_str(&format!(
-                        "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                        prom_key, metric_key, prom_key,
-                    ));
+                    out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                     seen_keys.insert(prom_key.clone());
                 }
 
@@ -12846,9 +12898,9 @@ async fn get_prometheus_user_metrics(
                     .unwrap_or_else(|| (server_id.clone(), "unknown".to_string()));
 
                 let mut label_parts = vec![
-                    format!("server_id=\"{}\"", server_id),
-                    format!("server=\"{}\"", display_name.replace('"', "\\\"")),
-                    format!("cluster=\"{}\"", cluster_name.replace('"', "\\\"")),
+                    prom_text::label_pair("server_id", &server_id),
+                    prom_text::label_pair("server", &display_name),
+                    prom_text::label_pair("cluster", &cluster_name),
                 ];
 
                 if !labels_json.is_empty() {
@@ -12858,13 +12910,10 @@ async fn get_prometheus_user_metrics(
                     {
                         let mut sorted: Vec<_> = labels.into_iter().collect();
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for (k, v) in sorted {
-                            label_parts.push(format!(
-                                "{}=\"{}\"",
-                                k.replace(['.', '-'], "_"),
-                                v.replace('"', "\\\""),
-                            ));
-                        }
+                        label_parts.extend(prom_text::agent_label_pairs(
+                            &prom_text::ROUTE_LABELS,
+                            sorted,
+                        ));
                     }
                 }
 
@@ -12949,8 +12998,8 @@ async fn get_prometheus_server_metrics(
 
         let mut out = String::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let esc_display = display.replace('"', "\\\"");
-        let esc_cluster = cluster_name.replace('"', "\\\"");
+        let server_label = prom_text::label_pair("server", &display);
+        let cluster_label = prom_text::label_pair("cluster", &cluster_name);
 
         for row in &metric_rows {
             let metric_key: String = row.get("metric_key");
@@ -12958,20 +13007,17 @@ async fn get_prometheus_server_metrics(
             let value: f64 = row.get("metric_value");
             let ts_ms: i64 = row.get("ts_ms");
 
-            let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+            let prom_key = prom_text::exposed_metric_name(&metric_key);
 
             if !seen_keys.contains(&prom_key) {
-                out.push_str(&format!(
-                    "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                    prom_key, metric_key, prom_key,
-                ));
+                out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                 seen_keys.insert(prom_key.clone());
             }
 
             let mut label_parts = vec![
-                format!("server_id=\"{}\"", sid),
-                format!("server=\"{}\"", esc_display),
-                format!("cluster=\"{}\"", esc_cluster),
+                prom_text::label_pair("server_id", &sid),
+                server_label.clone(),
+                cluster_label.clone(),
             ];
 
             if !labels_json.is_empty() {
@@ -12980,13 +13026,10 @@ async fn get_prometheus_server_metrics(
                 {
                     let mut sorted: Vec<_> = labels.into_iter().collect();
                     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (k, v) in sorted {
-                        label_parts.push(format!(
-                            "{}=\"{}\"",
-                            k.replace(['.', '-'], "_"),
-                            v.replace('"', "\\\""),
-                        ));
-                    }
+                    label_parts.extend(prom_text::agent_label_pairs(
+                        &prom_text::ROUTE_LABELS,
+                        sorted,
+                    ));
                 }
             }
 
@@ -14524,7 +14567,7 @@ async fn delete_license(
 
 /// The statement of `issue_license_to_server`. Parameters: `$1` server, `$2` licence id, `$3`
 /// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
-/// date, `$8` the admin, `$9` assignment id.
+/// date, `$8` the admin, `$9` assignment id, `$10` the client address of the audit row (or NULL).
 ///
 /// ONE statement, so the issue is one atomic unit without a transaction (the pool's single
 /// connection is shared by every task, a `BEGIN` on it would capture their statements; the
@@ -14533,7 +14576,7 @@ async fn delete_license(
 /// * `locked` is the activation of ingestion (`ingest_mode = 'Active'`, what the issue always
 ///   did) and, being an UPDATE of the server's row, also takes that row's lock and proves the
 ///   server still exists: every later step reads FROM it, so a server deleted since the lookup
-///   gets nothing written.
+///   gets nothing written. It also returns the server's cluster, the scope of the audit row.
 /// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`,
 ///   as `assign_license_to_server` does), so the new one is the only active assignment. It does
 ///   not see the assignment inserted below: a statement has one snapshot.
@@ -14541,13 +14584,17 @@ async fn delete_license(
 ///   licence's start date, as before). An error in any step undoes the others: no licence is
 ///   left without its assignment and no assignment is deactivated for a licence that was not
 ///   issued.
+/// * `audit` (VEZHA-82) is the one `LicenseIssue` row of the issue, written FROM `new_assignment`
+///   and so if and only if the assignment was inserted: under the server's cluster, the admin as
+///   the actor, the server as the target, metadata of the licence's id, its level (one of the
+///   fixed set) and the assignment's id.
 ///
 /// The one row returned is the licence as the response shows it (its columns and
 /// `is_active_today`, judged on the database's date); it exists if and only if the assignment
 /// was inserted.
 const ISSUE_LICENSE_SQL: &str = concat!(
     "WITH locked AS ( \
-       UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id \
+       UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id, cluster_id \
      ), released AS ( \
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
        WHERE server_id = (SELECT id FROM locked) AND deactivated_at IS NULL \
@@ -14561,6 +14608,15 @@ const ISSUE_LICENSE_SQL: &str = concat!(
      ), new_assignment AS ( \
        INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
        SELECT $9::uuid, locked.id, new_license.id, $5::date FROM locked, new_license \
+       RETURNING id \
+     ), audit AS ( \
+       INSERT INTO audit_log \
+         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+       SELECT gen_random_uuid(), locked.cluster_id, $8::uuid, 'LicenseIssue', 'Server', locked.id, \
+              jsonb_build_object('license_id', new_license.id, 'level', new_license.level, \
+                                 'assignment_id', new_assignment.id), \
+              $10::text \
+       FROM locked, new_license, new_assignment \
        RETURNING id \
      ) \
      SELECT id, customer_id, level, start_date, duration_months, end_date, paused_at, \
@@ -14619,6 +14675,7 @@ async fn issue_license_to_server(
 
     let license_id = Uuid::new_v4();
     let assignment_id = Uuid::new_v4();
+    let ip = extract_client_ip(&headers);
     let row = client
         .query_opt(
             ISSUE_LICENSE_SQL,
@@ -14632,6 +14689,7 @@ async fn issue_license_to_server(
                 &end_date,
                 &auth.user_id,
                 &assignment_id,
+                &ip,
             ],
         )
         .await
@@ -14683,7 +14741,8 @@ async fn list_server_license_assignments(
 }
 
 /// The statement of `assign_license_to_server` (VEZHA-67). Parameters: `$1` server, `$2` licence
-/// id, `$3` the new assignment's id.
+/// id, `$3` the new assignment's id, `$4` the PLATFORM ADMIN who attaches (NULL for an owner or an
+/// Admin of the cluster), `$5` the client address of the audit row (or NULL).
 ///
 /// ONE statement, so closing the current assignment and creating the new one are one atomic unit
 /// without a transaction (the pool's single connection is shared by every task, a `BEGIN` on it
@@ -14697,6 +14756,11 @@ async fn list_server_license_assignments(
 ///   only when `new_assignment` produced its row. It does not see the row inserted above (a
 ///   statement has one snapshot). An error anywhere, a failing insert included, undoes the
 ///   other step: the current assignment stays active.
+/// * `audit` (VEZHA-82) is the one `LicenseAssign` row of an attach by a platform admin, written
+///   FROM `new_assignment` (so only when the assignment was inserted) and only when `$4` names
+///   the admin: the attach of an owner or a cluster Admin never wrote an audit row and still
+///   does not. Under the server's cluster (read from the server's row), the admin as the actor,
+///   the server as the target, metadata of the licence's id and the assignment's id.
 ///
 /// The one row returned is the assignment as the response shows it; no row means the licence
 /// does not exist (and nothing was changed).
@@ -14709,6 +14773,16 @@ const ASSIGN_LICENSE_SQL: &str = concat!(
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
        WHERE server_id = $1::uuid AND deactivated_at IS NULL \
          AND EXISTS (SELECT 1 FROM new_assignment) \
+       RETURNING id \
+     ), audit AS ( \
+       INSERT INTO audit_log \
+         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+       SELECT gen_random_uuid(), s.cluster_id, $4::uuid, 'LicenseAssign', 'Server', s.id, \
+              jsonb_build_object('license_id', new_assignment.license_id, \
+                                 'assignment_id', new_assignment.id), \
+              $5::text \
+       FROM new_assignment JOIN servers s ON s.id = new_assignment.server_id \
+       WHERE $4::uuid IS NOT NULL \
        RETURNING id \
      ) \
      SELECT sla.id, sla.server_id, sla.license_id, sla.activates_at, sla.deactivated_at, ",
@@ -14744,10 +14818,14 @@ async fn assign_license_to_server(
     // the current ones stand or fall together. No row at all means the licence does not exist
     // and nothing was written (the answer owners and Admins already get from the check above).
     let assignment_id = Uuid::new_v4();
+    // VEZHA-82: only a platform admin's attach leaves a row (the audit of owners and Admins is
+    // unchanged: none).
+    let audited_admin = auth.is_admin.then_some(auth.user_id);
+    let ip = extract_client_ip(&headers);
     let row = client
         .query_opt(
             ASSIGN_LICENSE_SQL,
-            &[&server_id, &license_id, &assignment_id],
+            &[&server_id, &license_id, &assignment_id, &audited_admin, &ip],
         )
         .await
         .map_err(|e| db_error("failed to create license assignment", e))?
@@ -14854,6 +14932,33 @@ struct MetricsRangeResponse {
     latest: Option<String>,
 }
 
+/// The span of history one server has, as `(earliest, latest)`: the ONE source of both the
+/// `metrics-range` route (what the range picker offers) and the chunk plan of the historical
+/// stream (what the stream delivers), so the picker can never offer a day the stream does not
+/// carry (VEZHA-20). It is the range of the 1-minute aggregate the historical routes read
+/// (`metric_samples_1m`, kept 90 days), not the 7 days of raw samples; the raw table only adds
+/// the freshest edge the aggregate has not materialised yet. LEAST and GREATEST skip a NULL
+/// side, so a server known to only one table reports that table's span and a server with no
+/// data in either gets two NULLs. Always for ONE server (`server_id = $1` on both tables).
+const METRICS_RANGE_SQL: &str = "SELECT \
+         LEAST(agg.earliest, raw.earliest) AS earliest, \
+         GREATEST(agg.latest, raw.latest) AS latest \
+     FROM \
+         (SELECT MIN(bucket) AS earliest, MAX(bucket) AS latest \
+            FROM metric_samples_1m WHERE server_id = $1) agg, \
+         (SELECT MIN(recorded_at) AS earliest, MAX(recorded_at) AS latest \
+            FROM metric_samples WHERE server_id = $1) raw";
+
+async fn load_metrics_range(
+    met_client: &tokio_postgres::Client,
+    server_id: &str,
+) -> Result<(Option<Timestamp>, Option<Timestamp>), tokio_postgres::Error> {
+    let row = met_client
+        .query_one(METRICS_RANGE_SQL, &[&server_id])
+        .await?;
+    Ok((row.get("earliest"), row.get("latest")))
+}
+
 async fn get_metrics_range(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14881,20 +14986,9 @@ async fn get_metrics_range(
     };
     let met_client = met_pool.get().await?;
 
-    let row = met_client
-        .query_one(
-            "SELECT \
-                 MIN(recorded_at) AS earliest, \
-                 MAX(recorded_at) AS latest \
-             FROM metric_samples \
-             WHERE server_id = $1",
-            &[&server_id],
-        )
+    let (earliest, latest) = load_metrics_range(&met_client, &server_id)
         .await
         .map_err(|e| db_error("failed to query metrics range", e))?;
-
-    let earliest: Option<Timestamp> = row.get("earliest");
-    let latest: Option<Timestamp> = row.get("latest");
 
     Ok(Json(MetricsRangeResponse {
         earliest: earliest.map(to_rfc3339),
@@ -15024,9 +15118,9 @@ async fn get_historical_metrics(
 // ── Historical metrics SSE streaming (Splunk-style chunked) ───────
 
 /// The most hourly chunks one historical stream plans: 100 days. The 1-minute aggregate the chunks
-/// read keeps 90 days (its retention policy in `METRICS_SCHEMA_SQL`) and the raw table the range
-/// comes from 7, so in production nothing is cut; the bound stops a database whose retention
-/// was lifted from making one request run for as many hours as the history is old.
+/// read, and the range is planned from, keeps 90 days (its retention policy in
+/// `METRICS_SCHEMA_SQL`), so in production nothing is cut; the bound stops a database whose
+/// retention was lifted from making one request run for as many hours as the history is old.
 const HISTORY_MAX_CHUNKS: i64 = 24 * 100;
 
 /// The hourly chunks `[start, end)` of the historical stream, oldest first and contiguous (each
@@ -15045,6 +15139,87 @@ fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Time
         let chunk_end = datetime::plus_hours(cursor, 1).min(end);
         chunks.push((cursor, chunk_end));
         cursor = chunk_end;
+    }
+    chunks
+}
+
+/// The 400 of a `from` or `to` of the historical stream that is no instant (VEZHA-20; the next
+/// free code of the 0x000E family after `ERR_HISTORY_STREAM_CHUNK`).
+const ERR_HISTORY_STREAM_BOUND: u64 = 0x000E0006;
+
+/// One optional bound of the historical stream: absent or empty = `None`, RFC 3339 or a UTC time
+/// without an offset (the formats `historical-metrics` reads) = the instant, anything else a 400.
+fn parse_history_bound(value: Option<&str>) -> Result<Option<Timestamp>, ApiError> {
+    match value {
+        Some(s) if !s.is_empty() => datetime::parse_rfc3339(s)
+            .or_else(|| datetime::parse_naive_utc(s))
+            .map(Some)
+            .ok_or_else(|| ApiError::bad_request(ERR_HISTORY_STREAM_BOUND, "invalid datetime")),
+        _ => Ok(None),
+    }
+}
+
+/// The start of the minute of `t` (UTC).
+fn floor_to_minute(t: Timestamp) -> Timestamp {
+    let secs = datetime::unix_secs(t);
+    datetime::from_unix(secs - secs.rem_euclid(60), 0).unwrap_or(t)
+}
+
+/// The start of the coarse bucket of `interval` minutes that holds `t`: the hour of `t` plus a
+/// whole number of intervals into it, all in UTC, the expression the chunk query and
+/// `historical-metrics` stamp their buckets with (`date_trunc('hour', bucket, 'UTC') +
+/// (minute / interval) * interval`).
+fn coarse_bucket_start(t: Timestamp, interval: i32) -> Timestamp {
+    let secs = datetime::unix_secs(t);
+    let into_hour = secs.rem_euclid(3600);
+    let intervals = (into_hour / 60) / i64::from(interval.max(1));
+    datetime::from_unix(
+        secs - into_hour + intervals * i64::from(interval.max(1)) * 60,
+        0,
+    )
+    .unwrap_or(t)
+}
+
+/// The hourly chunks of the historical stream of one server (VEZHA-20): the available range
+/// (`earliest`, `latest` of `load_metrics_range`, the same as `metrics-range`) clamped to the
+/// optional window `from` / `to`, which has the semantics of `historical-metrics`: the buckets
+/// with `from <= bucket <= to`. A bound outside the range is clamped to it; no data, a window
+/// outside the range and `from > to` all plan NOTHING (a stream of the `done` event alone, 0 of
+/// 0, the way `historical-metrics` answers an empty window with an empty list). The scale is the
+/// one of the BUCKETS the chunks read (VEZHA-154): a chunk keeps the buckets
+/// `bucket >= chunk_start AND bucket < chunk_end` and a bucket is stamped with its START, so the
+/// grid starts on the coarse bucket that holds the first instant and ends at the END of the
+/// minute of the last one (a bucket stamped exactly at the newest sample, or the only sample of
+/// a server, is inside the range, not on its open end). Every chunk is a whole number of hours
+/// long, so every later boundary is a coarse bucket start as well: no coarse bucket is split
+/// between two chunks (and sent twice). Hours and minutes are taken in UTC, whatever the time
+/// zone of the database session is: in a zone that changes by 30 minutes inside the range
+/// (Australia/Lord_Howe) the zone's hours drift off the grid of fixed 3600 s chunks, so a coarse
+/// bucket of 45 or 60 minutes was cut between two chunks and sent twice (VEZHA-154 QA). Only the
+/// first chunk's lower bound is then moved up to the window's own `from`, so the first coarse
+/// bucket holds only the minutes at or after it.
+fn plan_history_stream(
+    earliest: Option<Timestamp>,
+    latest: Option<Timestamp>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+    interval: i32,
+) -> Vec<(Timestamp, Timestamp)> {
+    let (Some(earliest), Some(latest)) = (earliest, latest) else {
+        return Vec::new();
+    };
+    // the aggregate's buckets are stamped on whole minutes: a raw edge in the middle of a minute
+    // belongs to the bucket that starts at the minute
+    let first = floor_to_minute(earliest);
+    let lo = from.map_or(first, |f| f.max(first));
+    let hi = to.map_or(latest, |t| t.min(latest));
+    if lo > hi {
+        return Vec::new();
+    }
+    let end = datetime::plus_minutes(floor_to_minute(hi), 1);
+    let mut chunks = plan_history_chunks(coarse_bucket_start(lo, interval), end);
+    if let Some(first_chunk) = chunks.first_mut() {
+        first_chunk.0 = first_chunk.0.max(lo);
     }
     chunks
 }
@@ -15092,49 +15267,28 @@ async fn stream_historical_metrics(
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
     require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
 
+    // VEZHA-20: the optional window, read AFTER the gate (another cluster's path is refused like an
+    // unknown server whatever the query says). An empty value is an absent one, as in
+    // `historical-metrics`; a value that is no instant is a 400.
+    let from_dt = parse_history_bound(params.from.as_deref())?;
+    let to_dt = parse_history_bound(params.to.as_deref())?;
+
     let met_pool = state
         .metrics_db
         .as_ref()
         .ok_or_else(|| ApiError::internal(0x000E0003, "no metrics database"))?;
     let met_client = met_pool.get().await?;
 
-    // Query the time range ON THE SCALE OF THE BUCKETS the chunks read (VEZHA-154). A chunk keeps
-    // the buckets `bucket >= chunk_start AND bucket < chunk_end`, and a bucket is stamped with its
-    // START, so the bounds must be bucket bounds too: the lower bound is the coarse bucket (the
-    // expression of the chunk query below) that holds the oldest sample, not the sample's own
-    // time (a first sample at 10:00:30 lives in the bucket stamped 10:00:00, which a bound of
-    // 10:00:30 left out), and the upper bound is the END of the minute of the newest sample (a
-    // bucket stamped exactly at the newest sample, or the only sample of a server, is then inside
-    // the range, not on its open end). The grid starts on a coarse bucket and every chunk is a
-    // whole number of hours long, so every later chunk boundary is a coarse bucket start as well:
-    // no coarse bucket is split between two chunks (and sent twice). Every hour and minute here
-    // is taken in UTC, whatever the time zone of the database session is: `date_trunc('hour', x)`
-    // follows the session zone, and in a zone that changes by 30 minutes inside the range
-    // (Australia/Lord_Howe) the zone's hours drift off the grid of fixed 3600 s chunks, so a
-    // coarse bucket of 45 or 60 minutes was cut between two chunks and sent twice (VEZHA-154 QA).
-    // The chunk query and the historical-metrics route use the same UTC expression, so a
-    // bucket is stamped the same by both.
-    let range_row = met_client
-        .query_one(
-            "SELECT \
-                 date_trunc('hour', MIN(recorded_at), 'UTC') \
-                   + (EXTRACT(MINUTE FROM MIN(recorded_at) AT TIME ZONE 'UTC')::int / $2) \
-                     * ($2 || ' minutes')::interval AS min_ts, \
-                 date_trunc('minute', MAX(recorded_at), 'UTC') + interval '1 minute' AS max_ts \
-             FROM metric_samples WHERE server_id = $1",
-            &[&server_id_str, &interval],
-        )
+    // The span of history to stream is the one `metrics-range` reports (the ONE shared query
+    // `load_metrics_range`: the 1-minute aggregate the chunks read, extended by the freshest raw
+    // samples), clamped by `from`/`to`. It used to be planned from the RAW samples (7 days), so
+    // every day the range picker offers beyond that was never streamed.
+    let (earliest, latest) = load_metrics_range(&met_client, &server_id_str)
         .await
         .map_err(|e| db_error("failed to query time range", e))?;
 
-    let min_ts: Option<Timestamp> = range_row.get("min_ts");
-    let max_ts: Option<Timestamp> = range_row.get("max_ts");
-
-    // Split into 1-hour chunks from oldest to newest (empty if no data)
-    let chunks: Vec<(Timestamp, Timestamp)> = match (min_ts, max_ts) {
-        (Some(min_ts), Some(max_ts)) => plan_history_chunks(min_ts, max_ts),
-        _ => Vec::new(),
-    };
+    // Split into 1-hour chunks from oldest to newest (empty if no data or an empty window)
+    let chunks = plan_history_stream(earliest, latest, from_dt, to_dt, interval);
     let total_chunks = chunks.len();
 
     // Clone the pool for the async stream
