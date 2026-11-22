@@ -11255,12 +11255,37 @@ async fn delete_global_geo_block(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Writes the in-memory entry of a user a PUT has just committed (VEZHA-87). The cache write
+/// comes AFTER the UPDATE's commit, so two things can happen in between that a blind
+/// `users.insert(returned row)` would undo: a customer delete commits and evicts the entry (the
+/// insert would bring the tombstone back), and a second PUT commits and writes its row first (the
+/// insert would put the older row over the newer one). Both are closed by reading the row AGAIN
+/// while holding the store write lock and caching what that read shows: a delete that committed
+/// before the read is seen (no entry is written), one that commits after it evicts only once this
+/// lock is released, and a later commit's own cache write re-reads after ours. The read is one
+/// primary-key SELECT on the connection the handler already holds; it never waits for a row lock.
+/// The ANSWER stays the row the UPDATE returned.
+async fn cache_committed_user(
+    state: &AppState,
+    client: &tokio_postgres::Client,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let mut store = state.store.write().await;
+    if let Some(current) = load_user_by_id(client, user_id).await? {
+        if current.deleted_at.is_none() {
+            store.users.insert(current.id, current);
+        }
+    }
+    Ok(())
+}
+
 /// The four user PUTs (license, pause, ip-policy, role; VEZHA-87) share one shape: ONE UPDATE that
 /// skips a deleted account (`AND deleted_at IS NULL`, so a deleted or unknown id is the route's own
 /// 404 and nothing is written) and RETURNS the whole row with `blocked_at` / `deleted_at`. The
-/// answer and the in-memory user entry are both built from that row, so a blocked account shows
-/// its real `blockedAt` and the cache never gets a default for the two columns. The row lock the
-/// UPDATE takes makes a block or a delete that commits first visible to it.
+/// answer is built from that row, so a blocked account shows its real `blockedAt`; the in-memory
+/// user entry is written by `cache_committed_user` from a fresh read under the store lock, so it
+/// carries the real two columns too and is never written for an account deleted meanwhile. The
+/// row lock the UPDATE takes makes a block or a delete that commits first visible to it.
 async fn update_user_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -11296,9 +11321,7 @@ async fn update_user_license(
         let user = user_from_row(&row);
         ensure_legacy_user_row(client, user_id).await?;
 
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
+        cache_committed_user(&state, client, user.id).await?;
 
         return Ok(Json(admin_user_to_response(&user)));
     }
@@ -11346,9 +11369,7 @@ async fn update_user_pause(
         let user = user_from_row(&row);
         ensure_legacy_user_row(client, user_id).await?;
 
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
+        cache_committed_user(&state, client, user.id).await?;
 
         return Ok(Json(admin_user_to_response(&user)));
     }
@@ -11401,9 +11422,7 @@ async fn update_user_ip_policy(
         let user = user_from_row(&row);
         ensure_legacy_user_row(client, user_id).await?;
 
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
+        cache_committed_user(&state, client, user.id).await?;
 
         return Ok(Json(admin_user_to_response(&user)));
     }
@@ -11452,9 +11471,7 @@ async fn update_user_role(
         };
         let user = user_from_row(&row);
 
-        let mut store = state.store.write().await;
-        store.users.insert(user.id, user.clone());
-        drop(store);
+        cache_committed_user(&state, client, user.id).await?;
 
         return Ok(Json(admin_user_to_response(&user)));
     }
