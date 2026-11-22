@@ -32,6 +32,13 @@ export const OTP_MINT_ROLES: readonly string[] = ['Owner', 'Admin'];
  *  family: their route (`live-telemetry`) only needs membership. */
 export const REMOTE_CONTROL_ROLES: readonly string[] = ['Owner', 'Admin'];
 
+/** Cluster roles that may read the cluster audit log (VEZHA-207). Mirrors `get_audit_by_cluster`
+ *  (`GET /api/clusters/{id}/audit`), which answers 403 code 0x00070005 ("Admin or Owner role
+ *  required to read the audit log") to a Viewer or Manager. A platform admin and a legacy
+ *  access-grant holder (ranked as Owner) pass it too; `roleAllows` covers both. A list of its
+ *  own because it is its own backend gate (see `OTP_MINT_ROLES`). */
+export const AUDIT_READ_ROLES: readonly string[] = ['Owner', 'Admin'];
+
 /** The answer of `GET /api/clusters/{id}/my-role`. */
 export interface MyRole {
   role: string | null;
