@@ -153,6 +153,24 @@ async fn foreign_state(built: &Built) -> String {
 
 const FOREIGN_STATE: &str = "1 rules 85 300 | 1 groups foreign group 300 | 1 favourites | 0 acknowledged incidents | 1 rules in the group";
 
+/// The headers of an answer that can say anything about the object (the clock and a per-request
+/// id differ between any two calls and are left out).
+fn stable_headers(response: &crate::http_harness::HttpResponse) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = response
+        .headers
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "date" | "x-request-id" | "request-id"))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    headers.sort();
+    headers
+}
+
 /// Every route x every caller: the object of cluster B through the path of cluster A answers
 /// byte for byte what the unknown id answers, and writes nothing. Returns the rows that do not.
 async fn matrix(built: &Built, creator: &str) -> Vec<String> {
@@ -188,6 +206,14 @@ async fn matrix(built: &Built, creator: &str) -> Vec<String> {
                     other.text(),
                     unknown.status,
                     unknown.text()
+                ));
+            }
+            // the headers too (QA): an answer that differs only in a header is still an oracle
+            if stable_headers(&other) != stable_headers(&unknown) {
+                wrong.push(format!(
+                    "{row}: the headers of the object of cluster B ({:?}) are not those of an unknown id ({:?})",
+                    stable_headers(&other),
+                    stable_headers(&unknown)
                 ));
             }
             if other.status.is_success() {
@@ -566,4 +592,91 @@ async fn in_memory_a_rule_of_another_cluster_is_not_found_through_this_path() {
     )
     .await;
     assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text());
+}
+
+/// QA (VEZHA-121): the in-memory twins of GET incident and GET incident events, which the database
+/// matrix cannot reach. The caller owns BOTH clusters, so only the binding to the path refuses.
+#[tokio::test]
+async fn in_memory_an_incident_of_another_cluster_is_not_found_through_this_path() {
+    use crate::http_harness::{TestApp, TestRequest, next_client_ip};
+    use crate::oidc_stub::TokenSpec;
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("owner@vezha121.test"));
+    let send = |method: &'static str, path: String, body: Option<&'static str>| {
+        let (app, token) = (&app, token.clone());
+        async move {
+            let mut request = TestRequest::new(method, &path)
+                .client_ip(&next_client_ip())
+                .bearer(&token);
+            if let Some(body) = body {
+                request = request.json_body(body);
+            }
+            app.fetch(request).await
+        }
+    };
+    let mut clusters = Vec::new();
+    for body in [
+        r#"{"name":"a","offlineThresholdSeconds":300}"#,
+        r#"{"name":"b","offlineThresholdSeconds":300}"#,
+    ] {
+        let created = send("POST", "/api/clusters".to_string(), Some(body)).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+        clusters.push(created.json()["id"].as_str().unwrap().to_string());
+    }
+    let (a, b) = (&clusters[0], &clusters[1]);
+    let incident = uuid::Uuid::new_v4();
+    {
+        let mut store = app.state.store.write().await;
+        store.incidents.insert(
+            incident,
+            crate::Incident {
+                id: incident,
+                cluster_id: uuid::Uuid::parse_str(a).unwrap(),
+                server_id: None,
+                title: "in memory".to_string(),
+                incident_type: "MetricAlert".to_string(),
+                severity: "Warning".to_string(),
+                is_global: true,
+                started_at: Some(crate::datetime::now()),
+                ended_at: None,
+                metadata_json: None,
+                acknowledged_at: None,
+                acknowledged_by: None,
+                created_at: crate::datetime::now(),
+            },
+        );
+    }
+    for (suffix, code) in [("", "0x00040008"), ("/events", "0x0004000E")] {
+        let own = send(
+            "GET",
+            format!("/api/clusters/{a}/incidents/{incident}{suffix}"),
+            None,
+        )
+        .await;
+        assert_eq!(own.status, StatusCode::OK, "{suffix}: {}", own.text());
+        let other = send(
+            "GET",
+            format!("/api/clusters/{b}/incidents/{incident}{suffix}"),
+            None,
+        )
+        .await;
+        let unknown = send(
+            "GET",
+            format!("/api/clusters/{b}/incidents/{UNKNOWN}{suffix}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            other.status,
+            StatusCode::NOT_FOUND,
+            "{suffix}: {}",
+            other.text()
+        );
+        assert_eq!(code_of(&other).as_deref(), Some(code), "{suffix}");
+        assert_eq!(
+            (other.status, other.text(), stable_headers(&other)),
+            (unknown.status, unknown.text(), stable_headers(&unknown)),
+            "{suffix}"
+        );
+    }
 }

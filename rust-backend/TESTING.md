@@ -2659,13 +2659,17 @@ object is byte for byte the answer for an unknown id, nothing is written, 404 fo
 in A), `a_member_of_both_clusters_is_refused_the_object_of_b_through_the_path_of_a` (the same matrix with the
 callers also members of B and the creators of B's objects, then the same callers through B's own path:
 unchanged, 200 / 204) and `the_creator_of_an_object_who_has_no_access_to_its_cluster_is_refused_by_the_route`
-(five routes, the route's own 403, nothing written, the platform admin still succeeds). Plain tier, +2:
+(five routes, the route's own 403, nothing written, the platform admin still succeeds). Plain tier, +2 (+1 more from QA, below):
 `the_path_cluster_is_compared_as_a_uuid_and_anything_else_is_not_the_cluster` (upper case equals, nil id,
 garbage, empty and padded spellings do not; `path_cluster_owns_server` is the same comparison) and
 `in_memory_a_rule_of_another_cluster_is_not_found_through_this_path` (the in-memory store: PUT and DELETE
 through B's path equal the unknown id, `0x00050007` / `0x0005000B`, nothing changed; the in-memory
-`GET` incident and events carry the same one-line check, but the in-memory store has no way to create an
-incident through the API, so those two are covered by reading only). Counts in this file
+`GET` incident and events carry the same one-line check; the in-memory store has no way to create an
+incident through the API, so the QA test `in_memory_an_incident_of_another_cluster_is_not_found_through_this_path`
+puts one into the store directly and proves both: through B's path the incident and its events answer
+the unknown id's status, code, text and headers, through A's path 200). QA (VEZHA-121) also made the matrix
+compare the response HEADERS of B's object and of the unknown id (the dev's matrix compared status and
+body only), through the helper `stable_headers` (the clock and a request id left out). Counts in this file
 and in the baselines are NOT updated here (owner task at the gate). Checks on the final tree: the alerts
 snapshot case alone in normal mode, the related database tests (alerts file, incident visibility, rule
 references, rule validation, role refusals, clusters suite, route inventory, swagger), the plain tier
