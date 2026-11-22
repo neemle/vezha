@@ -747,8 +747,9 @@ How the runner behaves (details in the `characterization.rs` header):
   `PUT servers/{id}/unblock` `ServerUnblock` (`{}`); `PUT servers/{id}/ip-stick-mode`
   `ServerIpStickModeSet` (`{"enabled": <bool>}`); `POST servers/{id}/issue-license` `LicenseIssue`
   (`license_id`, `level`, `assignment_id`); `POST /api/clusters/{c}/servers/{id}/license-assignments`
-  `LicenseAssign` (`license_id`, `assignment_id`; written only when the caller is a platform admin,
-  the attach of a cluster owner or Admin writes no row, as before); `POST servers/{id}/clear-metrics`
+  `LicenseAssign` (`license_id`, `assignment_id`; written by the attach of EVERY caller since
+  VEZHA-194: see the VEZHA-194 paragraph below, VEZHA-82 wrote it only for a platform admin);
+  `POST servers/{id}/clear-metrics`
   `ServerMetricsClear` (VEZHA-90, a best-effort row of `audit_server_write`, unchanged). A repeated
   block of a blocked server is a successful write and writes a row each time. The actions are
   free text in the column and the list route returns them verbatim: no enum, whitelist or filter
@@ -759,7 +760,8 @@ How the runner behaves (details in the `characterization.rs` header):
   (`block_and_unblock_write_one_row_each_under_the_servers_cluster`,
   `the_ip_stick_mode_write_leaves_one_row_with_the_new_value_only`,
   `the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment`,
-  `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`,
+  `every_successful_attach_leaves_one_row` (VEZHA-194, was
+  `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`),
   `refused_unknown_invalid_and_failed_calls_leave_no_row`,
   `a_failing_audit_insert_fails_the_write_and_nothing_is_written`, and the plain
   `each_server_write_is_one_statement_with_its_audit_row_in_it`).
@@ -770,8 +772,9 @@ How the runner behaves (details in the `characterization.rs` header):
   change. `audit_log.cluster_id` is NOT NULL, so recording them needs an owner design choice: a
   separate platform audit table, or a nullable `cluster_id` (a migration, and the cluster audit
   list would then have to exclude those rows). Of VEZHA-194 item 2 the `LicenseAssign` row of a
-  platform admin's attach is done here; the audit row for the attach of a cluster owner or Admin
-  and one for a REFUSED attach (a refusal is a log line, VEZHA-226) are not.
+  platform admin's attach was done here; the row for the attach of a cluster owner or Admin was
+  added by VEZHA-194 (below), and a row for a REFUSED attach is settled as none (a refusal is a
+  log line, VEZHA-226).
 
   VEZHA-82 QA notes (owner notes, no change made). (1) A platform admin also passes the gates of
   the cluster-scoped server routes (`PUT .../servers/{id}`, `.../pause`, `DELETE .../servers/{id}`,
@@ -797,8 +800,8 @@ How the runner behaves (details in the `characterization.rs` header):
   successful write, metadata unchanged). Recording the previous value in the statement would need
   the old row read under a row lock (`FOR UPDATE`) to be right under concurrent writers; that is
   not cheap or safe enough for a pinned audit shape, and the row is truthful about the admin's
-  action. (b) The attach of an owner or Admin stays unaudited (the slice covers platform-admin
-  writes; the rest of VEZHA-194 item 2). (c) A failing audit insert fails the write with the 500
+  action. (b) The attach of an owner or Admin stayed unaudited in this slice (it covered platform-admin
+  writes); VEZHA-194 later audited it (see the VEZHA-194 paragraph). (c) A failing audit insert fails the write with the 500
   and writes nothing: kept (the convention of VEZHA-106, atomic; the best-effort
   `audit_server_write` of the agent-command rows is the other convention and stays for those). The
   insert cannot realistically violate a constraint here (the actor has no foreign key, the cluster
@@ -810,6 +813,96 @@ How the runner behaves (details in the `characterization.rs` header):
   reconnect-code rows), so the new rows reveal nothing the list does not already show. Masking
   platform-admin actors as a generic 'Platform administrator' would change the list route for
   every such row: a product decision for the owner (with slice B), not made here.
+
+  VEZHA-194 (follow-ups of the licence attach, VEZHA-73): EVERY successful `POST
+  /api/clusters/{c}/servers/{id}/license-assignments` (cluster owner, cluster Admin and platform
+  admin alike) writes exactly one `LicenseAssign` audit row, in the same ONE statement as the
+  attach (`ASSIGN_LICENSE_SQL`: the `audit` CTE of VEZHA-82 lost its platform-admin-only gate
+  `WHERE $4::uuid IS NOT NULL`, and the handler always binds the caller as the actor, `$4`). The row
+  is under the server's cluster, `resource_type` `Server`, `resource_id` the server, the caller as
+  the actor, metadata of the licence id and the assignment id only. REFUSALS WRITE NO ROW, settled:
+  a refused attach (403 role, 404 unknown or foreign licence, 404 unknown server, 400 malformed
+  id, 401) is a log line (`log_role_refusal`, VEZHA-226), never a row, and nothing was written for
+  it either. A failing audit insert fails the attach with the 500 and changes nothing (the
+  current assignment stays active, no new assignment), for an owner and an Admin as for a platform
+  admin. The VEZHA-67 tests (parallel attaches, the failure triggers, the one-statement pin) and the
+  other VEZHA-82 tests are unchanged and green; the one VEZHA-82 test that pinned the owner / Admin
+  attach as unaudited was renamed and flipped DELIBERATELY: `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`
+  became `every_successful_attach_leaves_one_row` (owner, Admin and platform admin: one row each,
+  the actor is the caller). New tests in `http_characterization_admin_tests/vezha82.rs`:
+  `refused_unknown_invalid_and_failed_calls_leave_no_row` now also covers an unknown server (404),
+  a malformed licence id and a malformed server id (400) for an owner, an Admin and a platform
+  admin; `a_failing_audit_insert_fails_the_write_and_nothing_is_written` now also fails the owner's
+  and the Admin's attach with the 500 and nothing written; the plain tests
+  `the_attach_statement_audits_every_caller_not_only_a_platform_admin` and
+  `swagger_documents_the_routed_license_assignments_path_and_its_answers`. No characterization
+  snapshot recorded an audit count for an attach (the assign cases record the assignment counts
+  only), so none changed for the audit. SWAGGER: the only license-assignments entry was
+  `/api/servers/{server_id}/license-assignments`, a path nothing routes; it is now
+  `/api/clusters/{cluster_id}/servers/{server_id}/license-assignments` (GET and POST, with the
+  `clusterId` parameter) and the POST documents the 201 and the answers of the route: 400
+  (`0x00FF0006` malformed id, `0x00080037` no database, malformed JSON), 401, 403 (`0x00FF0005`
+  member below Admin, `0x00FF0004` no access), 404 (`0x00080039` licence not found, the same answer
+  for an unknown and a foreign licence; `0x00FF0003` unknown server or a server of another
+  cluster), 422 (a body without `licenseId`, no code) and 500, and the audit row. The
+  `swagger_spec` digest was re-recorded DELIBERATELY, once, from the real file: 98086 bytes,
+  `50019738...3d4d` became 100566 bytes (CR-stripped, LF-normalised), sha256
+  `531cf66c6796879742f04b98d6752e5b9759da9dc0652c3e51e99ac54b909be6`
+  (`tr -d '\r' < src/swagger.json | wc -c` / `sha256sum`). There is no general
+  route-versus-swagger inventory test (most of swagger.json lists other paths than the router
+  serves, a wider cleanup nobody owns); the plain test above pins this one entry against
+  `route_inventory.snap` and the handler.
+
+  VEZHA-194 item 1, OWNER DECISION, NOT CHANGED: a platform admin still passes the licence-ownership
+  check of VEZHA-73 (`if auth.is_admin { return Ok(()) }` in `require_license_of_cluster_owner_db`)
+  and may attach any customer's licence to any server. `issue-license` always issues to the
+  cluster's owner and no UI uses the cross-attach path, so the owner decides: remove the exemption
+  (the platform-admin 201 snapshots would flip to 404) or keep it, now with the mandatory audit row
+  above and still without a stated reason. Until then the exemption is kept and every use of it is
+  audited.
+
+  VEZHA-194 QA. Two more tests in `http_characterization_admin_tests/vezha82.rs`:
+  `the_attach_answers_the_documented_refusals_and_leaves_no_row` (no token 401 `0x00010023`, a
+  blocked or deleted account 403 `0x00010017` / `0x00010016`, a body the extractor refuses for an
+  owner, an Admin and a platform admin: truncated JSON 400, `{}` / a number / `null` as `licenseId`
+  422, no body at all 415, each WITHOUT a `code`; a path cluster that is not the server's, or no
+  uuid, 404 `0x00FF0003`: nothing changes, no `LicenseAssign` row) and
+  `parallel_attaches_leave_one_audit_row_per_created_assignment` (three rounds of twelve parallel
+  attaches by an owner, an Admin and a platform admin, one unknown licence in four: exactly one row
+  per 201, none for the 404s, the actors are the callers answered 201, every row names an existing
+  assignment of that server and licence, every assignment but the fixture's has its row, one
+  active assignment). Owner notes, no change made: (a) the swagger entry names the codes of the
+  route and its helpers; the answers every authenticated route shares (403 `0x00010016` /
+  `0x00010017` for a deleted or blocked account, 503 when the account status cannot be read, the
+  401 codes of a bad token, 415 for a body without a JSON content type) are not listed in any entry
+  of `swagger.json` (none mentions `0x00010017`), so they are not listed here either: a documented
+  cross-cutting section would be a separate swagger change. (b) The old unrouted path
+  `/api/servers/{server_id}/license-assignments` was a documentation error only: the frontend
+  (`server.service.ts`, `basePath(clusterId, serverId)`) and every test already used the routed
+  cluster path; the same unrouted `/api/servers/...` shape is still the path of 11 other entries of
+  `swagger.json` (the router has no `/api/servers/` route at all). (c) MERGING VEZHA-194 WITH VEZHA-234: both change `swagger.json` and re-record
+  the `swagger_spec` pin. `swagger.json` itself merges without a conflict (VEZHA-194 edits the
+  license-assignments entry near line 887, VEZHA-234 one sentence of the send-otp 429 description
+  near line 1154, about 250 lines apart; `git merge-tree` of `vezha194-dev` and `vezha234-dev`
+  reports a conflict in exactly one file), but `snapshots/health_auth/swagger_spec.snap` conflicts
+  on its ONE digest line (both sides changed `<body not recorded: ...>`). Resolution: take either
+  side of that line, then on the MERGED tree run, once,
+  `VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec cargo test -p vezha-backend http_characterization`
+  and read the diff (it must be that one line). The merged file measured with
+  `git show <merge-tree>:...swagger.json | tr -d '\r' | wc -c` is 100751 bytes (100566 of
+  VEZHA-194 + 185 of VEZHA-234 over 98086), sha256
+  `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`; the recorded line must show
+  exactly these (an independent check of the re-record). Never take one side's digest as the
+  result: neither side's pin describes the merged file. DONE by the TL merge (VEZHA-194 with
+  VEZHA-234 on main): the conflict in `swagger_spec.snap` was taken from one side, the case was
+  re-recorded once on the merged tree, the diff was exactly that one digest line, and the pin is now
+  100751 bytes (CR-stripped, LF-normalised), sha256
+  `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`, equal to the figures
+  computed independently from the merged `swagger.json` with `tr -d '\r' | wc -c` and `sha256sum`.
+  The later merge of VEZHA-86 (`ccb84bcb`, licence delete / pause / cancel in other functions of
+  `main.rs`, swagger untouched) left the pin unchanged; the licence tests of 86 and 194 were run
+  together on the merged tree.
+
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give
@@ -6366,6 +6459,78 @@ cluster, so an incident made through the API with the id of a group of ANOTHER c
 never be found clear and stays open until closed by hand (it can only keep ITS OWN incident open: the verdicts of this
 server never hold a foreign rule, so it cannot close anything wrongly). Scoping the read is a one-clause change.
 
+### Retry-After of the per-address and per-user verification-mail caps (VEZHA-234)
+
+The 429 `0x00060019` (per address: 3 an hour, 10 a day) and the 429 `0x0006001C` (per user: 30 a day) of
+`send-otp` carry a `Retry-After` header: the seconds until the OLDEST send the tripped window counts leaves
+it, rounded up, at least 1; when both windows are full, the larger wait (`send_log_retry_after_secs`). The
+number comes from the same statement as the decision: `reserve_in_send_log` reads, in a CTE of the upsert (the
+log as it stood when the statement began), the count and the oldest send of each window, so there is no second
+query; the upsert's own `WHERE` still decides. The body and the codes are unchanged, no other answer gets the
+header, and `ApiError` carries the wait as an optional field (`with_retry_after`; its `Debug` text is unchanged
+without one). The frontend already shows a retry time for these codes when the header is present
+(`channel-list.component.ts`: "Try again after ..."); VEZHA-234 added specs for the two codes. Tests: the plain
+`a_send_cap_refusal_carries_the_wait_it_was_given` and
+`the_wait_of_a_refused_send_is_the_rounded_up_seconds_to_the_oldest_send_leaving_its_window`; database tier:
+`a_refused_address_send_reports_the_exact_wait_of_the_window_that_tripped` and
+`a_refused_user_send_reports_the_exact_wait_of_the_window_that_tripped` (the statement takes `now`, so the
+waits are exact), and, through the route with a seeded log (the route reads the system clock, so the answer is
+checked against the seeded wait less the whole seconds elapsed between two clock readings around the request,
+see the QA notes below),
+`the_address_cap_answers_with_retry_after_for_the_hour_the_day_and_both`,
+`the_user_cap_answers_with_retry_after_for_the_day_and_for_both_windows` and
+`the_other_answers_of_the_verification_routes_carry_no_retry_after`. The 429 of `send-otp` in `swagger.json` says so, so the pin of `snapshots/health_auth/swagger_spec.snap` moved
+deliberately (`VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec`) from 98086 bytes, `50019738...3d4d`, to 98271
+bytes, `8b627daf...cc58`; no other snapshot records these answers. A wait can be off only where a concurrent send
+won between the statement's snapshot and its upsert (then the shorter of the windows' oldest sends is
+reported, never more than the truth).
+
+Not done here (the owner decides, ticket VEZHA-234): options 1, 2 and 4 of the ticket stay open. Option 1
+(auto-verify, or exempt from the caps, the Email channel equal to the account's own login e-mail when the identity
+provider asserts `email_verified`) and the handling of `email_verified` generally, and option 4 (a per-(user,
+address) sub-cap) are policy decisions. Option 2 (an audited platform-admin reset of an address's row in
+`email_verification_sends`) depends on the audit helper of VEZHA-82 and is not built; until it is, an address whose
+allowance a third party used up is open to its owner again only when the window ends, which the header now says.
+
+QA of VEZHA-234 (independent check of the above; findings, tests added, notes for the owner):
+
+- The number was re-derived from the limiter's definitions: a send counts while `t > now - window` (strict), so it
+  leaves the window at `t + window`; the wait is that instant minus `now`, rounded up to whole seconds, at least
+  1. `now` is the app clock that also stamped the rows (`verification_mail.now()`, the clock of the decision and
+  of the rows alike; the database clock is not read), so the rows and the wait share a clock. A row exactly a window
+  old is not counted, and a send is admitted at `now + wait` and refused a millisecond earlier
+  (`a_send_is_admitted_exactly_when_the_reported_wait_has_passed`, added by QA, covers the hour, the day, both and
+  the user log). The per-user cap has the same value (30) for both windows, so when both are full the day's wait is
+  the larger; with several replicas whose clocks differ, a wait is computed by the replica that answers from rows
+  another replica stamped (the cap itself has the same property; the header can then be off by the skew).
+- One statement, one snapshot: the counts and oldest sends are read from the log as it stood at the start of the
+  statement, the upsert's `WHERE` decides on the latest committed row. A concurrent send can therefore make the
+  reported wait too SHORT (the fallback reports the shorter of the windows' oldest sends, the client asks again and
+  is told the rest), never too long, and it cannot admit an extra send. The test
+  `forty_connections_refused_at_the_cap_report_the_true_wait_and_admit_exactly_one` (added by QA) sends from 40
+  connections at once to an address with one place left (hour window, then day window): exactly one is admitted
+  and all 39 refusals report the oldest send's wait; the VEZHA-201 race tests pass unchanged.
+- The route-level tests no longer use a fixed 2 s tolerance (it fails when a loaded host stalls between seeding
+  the log and the request): the log is seeded at a whole second, the clock is read before and after the request,
+  and the header must be `expected - floor(elapsed)` for an elapsed time between the two readings
+  (`assert_wait`).
+- Headers: `ApiError::into_response` inserts (never appends) the header, so a response never carries two; the
+  wait set by `with_retry_after` takes precedence, the VEZHA-235 guard codes and the transient 503s keep their
+  values, and no other 429 producer of the app attaches a wait. The header is read by the browser because the
+  frontend is served from the same origin as the API (nginx proxies `/api/`, the dev server proxies it, and the
+  application has no CORS layer): if the API were ever served cross-origin, `Retry-After` would have to be listed
+  in `Access-Control-Expose-Headers` for this and for the VEZHA-235 guard codes alike. The frontend shows the end of
+  the wait as a date and time ("Try again after <date time>"), not as a duration.
+- Merge with VEZHA-194, which also edits `swagger.json` and re-records the swagger pin: the `swagger.json` hunks
+  do not overlap (VEZHA-234 changes the `send-otp` 429 description, around line 1154; VEZHA-194 the licence
+  assignment paths, around lines 887 to 909) and merge cleanly, but the pin line of
+  `snapshots/health_auth/swagger_spec.snap` (line 7, `<body not recorded: ...>`) is changed by both and WILL
+  conflict, and each pin is wrong for the merged document. Whichever lands second re-records the pin on top
+  (`VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec`); with both changes the served document is 100751 bytes,
+  `77007a05...b383` (computed by QA from a merge of the two `swagger.json` files). The `TESTING.md` hunks of the two
+  tickets are in different places and merge cleanly; the historical table of pins in this file (the row that lists
+  98086 bytes) is a record of an earlier change and is not updated by either.
+
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
 VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts
@@ -6641,7 +6806,7 @@ Every other database error, and the same SQLSTATE of any other constraint, is st
 first (400 `0x0008000D`, unchanged); the user vanishing between that check and the insert (23503) answers
 the same `0x0008000D`. The new codes were taken from a block unlikely to clash with branches in flight
 (the platform-admin module's next free code on the tip is `0x00080042`, and other branches are taking
-those): **`0x00080092`, `0x00080093`, `0x00080094`** (`0x00080095` and up are free for follow-ups).
+those): **`0x00080092`, `0x00080093`, `0x00080094`** (`0x00080095` was taken by VEZHA-86 for the 409 of pausing a cancelled licence; `0x00080096` and up are free for follow-ups).
 
 **Geo codes (d).** The ingress (`grpc_modes::matches_geo`) compares the stored code with the GeoIP
 database value EXACTLY (case-sensitive) and the admin UI sends upper-case ISO codes only, so a code is
@@ -6794,6 +6959,76 @@ fixture, `catch_unwind`, the state of licences, assignments, ingest mode and aud
 storable day still issued). The response shape is unchanged and the swagger text of that route lists only
 its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
 VEZHA-94 family).
+
+### VEZHA-86: defaults chosen for the licence lifecycle
+
+VEZHA-46 found that the state of a licence is kept consistently by no route. The ticket is the minimal
+slice with three DEFAULTS chosen by the TL, recorded here for the owner to overrule (a different rule is a
+small change of one statement each, with the snapshots below re-recorded). Defaults chosen: **(1)** deleting a
+licence deactivates its server assignments exactly as cancel does (`deactivated_at = CURRENT_DATE` on those
+not yet deactivated), in the SAME single statement (`DELETE_LICENSE_SQL`, a `WITH`; no `BEGIN` on the shared
+connection); the licence's `is_active` is left as it was. The server's effective level is unchanged by it
+(the resolver already ignored a deleted licence). **(2)** Pausing a CANCELLED licence is the 409
+`0x00080095` "license is cancelled and cannot be paused" (new, unique; the next free code of the
+platform-admin module after VEZHA-92's `0x00080092` to `0x00080094`); an unknown or a DELETED licence keeps
+the 404 `0x0008002E` (cancel also answers a deleted licence 404, so a deleted licence is "not found" on
+both routes, not a 409), and pausing a licence that is already paused is unchanged: the 404 `0x0008002E`
+"not found or already paused" with the first pause's time and reason left alone (idempotent in what it
+writes, not a 200). Pause still does not deactivate the assignments, and resume / un-pause, cancel, issue and
+assign are untouched. **(3)** `activeLicenseCount` of `GET /api/platform-admin/clusters` (both copies of the
+SQL: with and without `ownerId`) counts only the OWNER's licences that are `is_active` and not paused, not
+cancelled and not deleted (the entitlement check's "in force" of `licence_resolver::in_force` without its dates, which stay
+out of a count of rows); it is still the owner's count repeated on every cluster of that owner.
+
+Snapshots re-recorded on purpose: `platform_admin/delete_license_ok_deactivates_its_server_assignment`
+(was `..._leaves_its_server_assignment_active`: active assignments of web 2 -> 1),
+`platform_admin/pause_license_that_is_cancelled_is_a_conflict` (was `..._is_accepted`: 200 -> 409, paused
+licences 1 -> 1), `platform_admin/list_clusters_as_platform_admin` and, because it is the same SQL,
+`platform_admin/list_clusters_filtered_by_an_owner_with_inactive_licences` (the owner's count 3 -> 2: the
+paused licence no longer counts). Dedicated tests (`src/http_characterization_admin_tests.rs`):
+`the_licence_delete_is_one_statement_that_also_deactivates_the_assignments`,
+`deleting_a_licence_deactivates_its_assignments_and_only_those`,
+`a_failing_deactivation_leaves_the_licence_not_deleted` (a trigger on the assignment update: 500, nothing
+deleted),
+`deleting_a_licence_does_not_change_the_effective_level_of_its_server`,
+`a_cancelled_licence_cannot_be_paused_and_the_other_answers_are_unchanged`,
+`the_cluster_list_counts_only_the_licences_in_force`. `swagger.json` lists only the 200 of the pause route
+(no error code per route is documented there), so it is unchanged.
+
+**QA of VEZHA-86 (owner notes, tests added).** Added tests: a licence assigned in several clusters with a
+pending and an already deactivated assignment (`deleting_a_licence_assigned_to_several_servers_...`: all
+not-yet-deactivated ones are deactivated today, the old date of the deactivated one is kept, no other
+assignment is touched), a pause held at the row lock while a cancel commits
+(`a_pause_held_at_the_row_lock_while_the_licence_is_cancelled_answers_409_and_pauses_nothing`: the guard is in
+the same UPDATE, so there is no gap between check and write), the count with a licence cancelled but still
+`is_active` (`the_cluster_count_does_not_rely_on_is_active_for_cancelled_licences`), the HTTP server views
+(`the_server_views_do_not_change_with_the_deactivation_the_delete_adds`), and the plain shape test now pins the
+WHERE of both steps of `DELETE_LICENSE_SQL`. Findings, for the owner, none a defect of this ticket:
+(a) `activeLicenseCount` reads `is_active` and the three timestamps but NO dates and no assignment state, while
+the entitlement check (`licence_resolver::in_force`) also needs the assignment not deactivated and the
+licence started and not ended: an EXPIRED licence (`end_date` in the past) that is still `is_active` is counted
+(it was before this ticket; the licence list's `isActiveToday` would say false). The ticket's predicate
+("not paused, not cancelled, not deleted") was kept; counting only licences valid today is a one-line
+change (`start_date <= CURRENT_DATE AND end_date >= CURRENT_DATE`) the owner may want, with snapshots
+re-recorded. (b) `cancelled_at IS NULL` is redundant with `is_active` for rows written by cancel (it sets
+`is_active = false`) and matters for rows cancelled by hand or by an older version (tested). (c) Other
+licence counts: the customer list's `licenseCount` counts every NOT DELETED licence of the customer
+(paused and cancelled ones included): a total, not an "active" figure, left as it is; no other SQL counts
+licences by `is_active`, `paused_at` or `cancelled_at`. (d) Unlike cancel (an UPDATE and then a second
+statement for the assignments, so a failure between them leaves a cancelled licence with active
+assignments), the delete is one statement; cancel was not changed by this ticket. (e) A concurrent pause and
+cancel end sane: if the cancel commits first the pause is the 409; if the pause commits first the cancel
+(which does not look at `paused_at`) still succeeds and the licence is both paused and cancelled, which a
+later pause answers 409 and the resolver ignores. (f) The ticket text said a DELETED licence pause is a 409;
+the TL default (404 `0x0008002E`, as cancel answers a deleted licence) was kept and is tested.
+
+**TL review decisions on the two owner points.** (a) Expired licences stay counted: the ticket names the
+predicate ("not paused, cancelled or deleted"), the count never looked at dates, and what an "active licence"
+means for an expired but not cancelled one is a product choice, not a defect; the owner overrules it by adding `start_date <= CURRENT_DATE AND end_date >=
+CURRENT_DATE` to both copies of the count and re-recording the two cluster snapshots (the fixture's
+licences all end in 2099, so no snapshot changes with the date). (b) `cancel_license` stays two statements:
+the ticket says not to change cancel; making it one statement (the `WITH` shape of `DELETE_LICENSE_SQL`) is
+a separate, small follow-up if the owner wants a failure between the two to be impossible.
 
 ### Log filter and the Audit button: payloads out of the log, the button for those who may read (VEZHA-207)
 

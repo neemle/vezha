@@ -884,22 +884,35 @@
         }
       }
     },
-    "/api/servers/{server_id}/license-assignments": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments": {
       "get": {
         "summary": "List license assignments for a server",
         "tags": ["Server Licenses"],
-        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"}
+        ],
         "responses": {
           "200": {"description": "License assignment list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ServerLicenseAssignmentResponse"}}}}}
         }
       },
       "post": {
         "summary": "Assign a license to a server (activates tomorrow, deactivates previous)",
+        "description": "Needs the Admin or Owner role in the cluster, or a platform admin. The licence must belong to the cluster's owner; a platform admin may attach any licence. The new assignment activates on the day after the database's today and the server's current assignments are deactivated, in ONE statement: when anything fails, nothing is changed. Every successful attach (owner, cluster Admin and platform admin alike) leaves exactly one LicenseAssign audit row in the same statement (actor = the caller, target = the server, metadata of the licence id and the assignment id only); a refused or failed call leaves none, and a failing audit insert fails the attach with a 500 and changes nothing. Every error body is {\"error\": text, \"code\": \"0x........\"}, except the 422 and the malformed-JSON 400 of the body parser.",
         "tags": ["Server Licenses"],
-        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"}
+        ],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssignLicenseRequest"}}}},
         "responses": {
-          "201": {"description": "Assignment created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerLicenseAssignmentResponse"}}}}
+          "201": {"description": "Assignment created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerLicenseAssignmentResponse"}}}},
+          "400": {"description": "0x00FF0006 invalid server id or licence id (not a uuid); 0x00080037 license assignments require a database; a body that is not valid JSON is refused by the body parser without a code", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"description": "Missing or invalid bearer token", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "The caller's role in the cluster is too low or the caller is not a member: 0x00FF0005 a member below Admin (Manager, Viewer); 0x00FF0004 no access to the cluster's server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "0x00080039 licence not found: the licence does not exist, or (for an owner or an Admin) it belongs to another customer than the cluster's owner, the same answer for both, and nothing is changed; 0x00FF0003 server not found, or not in the cluster of the path", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "422": {"description": "The body is JSON but has no licenseId or it is not a string (refused by the body parser, no code)"},
+          "500": {"description": "The statement failed (including a failing audit insert); nothing was changed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1151,7 +1164,7 @@
           "200": {"description": "Verification code sent", "content": {"application/json": {"schema": {"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}}}}}},
           "400": {"description": "0x0006000D channel is not an Email channel; 0x0006000E channel already verified; 0x0006000F a code was sent less than 2 minutes ago, retry later; 0x00060010 no email address in the channel config; 0x00FF0006 invalid channel id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "0x0006000B channel not found, or a channel of another user (the same answer for both)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "429": {"description": "0x0006001B verification is locked for this channel for 24 h after 25 failed attempts (a new code does not clear it); 0x00060019 too many codes requested for this address (3 an hour, 10 a day); 0x0006001C too many codes requested for this user in a day; 0x0006001D too many codes requested from this client address in an hour; 0x0006001E too many codes requested for this address domain in a day; 0x0006001F the platform-wide daily ceiling on verification mails is used up (until 00:00 UTC). The last three carry a Retry-After header (seconds) and no count", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "0x0006001B verification is locked for this channel for 24 h after 25 failed attempts (a new code does not clear it); 0x00060019 too many codes requested for this address (3 an hour, 10 a day); 0x0006001C too many codes requested for this user in a day; 0x0006001D too many codes requested from this client address in an hour; 0x0006001E too many codes requested for this address domain in a day; 0x0006001F the platform-wide daily ceiling on verification mails is used up (until 00:00 UTC). 0x00060019 and 0x0006001C carry a Retry-After header too (seconds until the oldest counted send leaves the window that tripped, at least 1; the larger wait when both windows are full); the last three carry a Retry-After header (seconds) and no count", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "500": {"description": "0x00060009 SMTP not configured; 0x0006000A database not available; 0x00090001 database temporarily unavailable (the connection could not be re-established); 0x00FF0002 database error; 0x00FF0008..0x00FF000C the mail could not be built or sent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }

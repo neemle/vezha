@@ -183,7 +183,8 @@ fn a_refusal_is_a_fixed_429_with_retry_after_and_no_count() {
         [CODE_PER_SOURCE, CODE_PER_DOMAIN, CODE_CEILING],
         [0x0006_001D, 0x0006_001E, 0x0006_001F]
     );
-    // the existing per-user cap (0x0006001C) is untouched: no Retry-After
+    // the per-user cap (0x0006001C) answered by the plain constructor has none; its wait (VEZHA-234)
+    // is attached by the send log, see `a_send_cap_refusal_carries_the_wait_it_was_given`
     let existing = ApiError::too_many_requests(0x0006001C, "x").into_response();
     assert!(
         existing
@@ -908,6 +909,110 @@ fn retry_after_is_on_the_three_refusals_and_nowhere_else() {
     }
     // a transient 503 still has its own hint
     assert!(has(ApiError::service_unavailable(0x0009_0001, "x")).is_some());
+}
+
+/// VEZHA-234: the send logs attach the wait they computed to the per-address and the per-user 429
+/// (`with_retry_after`): that exact number goes into the header (at least 1), the status, the code
+/// and the JSON body stay what they were, and a plain answer with the same codes still has none.
+#[test]
+fn a_send_cap_refusal_carries_the_wait_it_was_given() {
+    use axum::http::header::RETRY_AFTER;
+    for code in [0x0006_0019_u64, 0x0006_001C] {
+        let refusal = |secs: u64| {
+            ApiError::too_many_requests(code, "try later")
+                .with_retry_after(secs)
+                .into_response()
+        };
+        for (given, sent) in [(1, "1"), (1800, "1800"), (86_400, "86400"), (0, "1")] {
+            let response = refusal(given);
+            assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                sent,
+                "{code:#x} {given}"
+            );
+        }
+        let plain = ApiError::too_many_requests(code, "try later").into_response();
+        assert!(plain.headers().get(RETRY_AFTER).is_none(), "{code:#x}");
+    }
+    // the log line of an error without a wait is unchanged (a gRPC test pins it); one with a wait names it
+    let plain = format!("{:?}", ApiError::too_many_requests(0x0006_0019, "m"));
+    assert!(!plain.contains("retry_after"), "{plain}");
+    let waiting = format!(
+        "{:?}",
+        ApiError::too_many_requests(0x0006_0019, "m").with_retry_after(7)
+    );
+    assert!(waiting.contains("retry_after: 7"), "{waiting}");
+}
+
+/// VEZHA-234: the wait of a refused send, from the oldest send each window counts (pure part of
+/// the statement's answer; the database tests pin the whole path): rounded UP to whole seconds, at
+/// least 1, the larger of the windows that tripped, and a cautious answer when the snapshot of the
+/// statement saw neither window full (a concurrent send won between the snapshot and the upsert).
+#[test]
+fn the_wait_of_a_refused_send_is_the_rounded_up_seconds_to_the_oldest_send_leaving_its_window() {
+    use super::datetime::test_support::minus_millis;
+    use super::send_log_retry_after_secs as wait;
+    let now = utc(2026, 11, 22, 12, 0, 0);
+    let ago = |secs: i64| super::datetime::minus_seconds(now, secs);
+
+    // the hour window alone: the oldest send is 1000 s old, 2600 s left
+    assert_eq!(
+        wait(now, Some(ago(1000)), None, Some(ago(1000)), None),
+        2600
+    );
+    // the day window alone: 80000 s old, 6400 s left
+    assert_eq!(
+        wait(now, None, Some(ago(80_000)), None, Some(ago(80_000))),
+        6400
+    );
+    // both: the larger, whichever it is
+    assert_eq!(
+        wait(
+            now,
+            Some(ago(300)),
+            Some(ago(80_000)),
+            Some(ago(300)),
+            Some(ago(80_000))
+        ),
+        6400
+    );
+    assert_eq!(
+        wait(
+            now,
+            Some(ago(300)),
+            Some(ago(86_000)),
+            Some(ago(300)),
+            Some(ago(86_000))
+        ),
+        3300
+    );
+    // rounded up, to the millisecond: an oldest send 1 ms younger than 1000 s leaves 1 ms over
+    // 2600 s from now (2601), one 1 ms older 1 ms short of it (2600)
+    assert_eq!(
+        wait(now, Some(minus_millis(ago(1000), -1)), None, None, None),
+        2601
+    );
+    assert_eq!(
+        wait(now, Some(minus_millis(ago(1000), 1)), None, None, None),
+        2600
+    );
+    // at least 1 s: an oldest send that is already out of the window (or exactly leaving)
+    assert_eq!(wait(now, Some(ago(3600)), None, None, None), 1);
+    assert_eq!(wait(now, Some(ago(5000)), None, None, None), 1);
+    assert_eq!(wait(now, Some(ago(3599)), None, None, None), 1);
+    // neither window seen full: the shorter of the oldest sends, 1 s when there is none
+    assert_eq!(
+        wait(now, None, None, Some(ago(600)), Some(ago(80_000))),
+        3000
+    );
+    assert_eq!(wait(now, None, None, None, Some(ago(80_000))), 6400);
+    assert_eq!(wait(now, None, None, None, None), 1);
 }
 
 /// The warning of an unusable source key names no header value the caller wrote and no address.

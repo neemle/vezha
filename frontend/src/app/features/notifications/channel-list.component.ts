@@ -358,7 +358,8 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   /**
    * Translated message for a verification limit, or null when the error is not one (the
    * caller then keeps its generic path). A retry time is appended only when the response
-   * carries a `Retry-After` header: the backend sends none today, so none is invented.
+   * carries a `Retry-After` header (the backend sends one for `0x00060019` and `0x0006001C`
+   * since VEZHA-234, whole seconds to the end of the window that tripped), so none is invented.
    */
   private verificationLimitText(
     err: HttpErrorResponse,
