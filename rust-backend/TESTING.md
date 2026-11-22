@@ -4677,8 +4677,8 @@ clear (`Verdicts`, built by `evaluate` from the same average that decides the tr
 An incident of a rule with a `dim_hash` in its metadata (VEZHA-110) is resolved when ITS dimension
 is clear: another label set of the rule breaching does not keep it open, and another being clear
 does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
-What does not change: the delay (the incident must be older than the rule's raw cooldown, VEZHA-113
-untouched), what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
+What does not change: the delay (the incident must be older than the rule's cooldown; since VEZHA-113 that is the effective cooldown, see its section below),
+what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
 that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
 metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
 
@@ -4896,6 +4896,88 @@ Tests: `alert_eval::tests` (`window_continues`, the Redis stub cases, the hash f
 `alert_eval::tests::dev115` (database), `alert_rule_validation_tests::threshold_order` (in memory
 in every `cargo test`, the database copies under `--ignored`). `swagger.json` documents the new
 400 on both routes; the `swagger_spec` digest snapshot is re-recorded for that one change.
+
+### Alert evaluator: one effective cooldown, one lifetime for an incident with no rule (VEZHA-113)
+
+`alert_eval.rs` had two definitions of "the cooldown". Firing (`fire_incident`, `fire_group_incident`)
+clamped the configured value to at least 60 s, auto-resolve (`resolve_stale_incidents`) compared the
+incident's age with the RAW `cooldown_seconds` of the rule: a rule with a 10 s cooldown closed its
+incident after 10 s although it could fire again only after 60 s. The incident of a rule that had been
+deleted closed after a literal 300 in two places of the resolve query. Both are one rule now:
+
+| Name | What | Value |
+| --- | --- | --- |
+| `effective_cooldown_secs(configured)` | THE window of a rule or group: the configured cooldown, at least `MIN_COOLDOWN_SECS`. Used by firing, by the window of the copied metric snapshots (`copy_metric_snapshots`) and by auto-resolve | `max(configured, 60)` |
+| `MIN_COOLDOWN_SECS` | the one minimum (it was `.max(60)` in three places) | 60 s |
+| `resolve_window_secs(rule_cooldown)` / `is_past_resolve_window(age, rule_cooldown)` | how old an open incident must be before auto-resolve may close it (strictly past, as before): `effective_cooldown_secs` of its rule, `ORPHAN_GRACE_SECS` when there is no rule | |
+| `ORPHAN_GRACE_SECS` | the lifetime of an incident that has no rule to ask | 300 s |
+
+**Decision on the orphan lifetime: keep 300 s, as the named constant `ORPHAN_GRACE_SECS`** (not "close at the
+next evaluation"). "No rule" in the resolve query (`LEFT JOIN alert_rules` on the `rule_id` of the metadata)
+is not only a deleted rule: it is also every GROUP incident (VEZHA-111: its metadata carries only the
+`group_id`, so the join finds no rule; the pin `a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers`
+stays) and an incident whose metadata is missing or unreadable. Closing those at the next evaluation would
+shorten the life of every group incident from 300 s to one message, which is a change of valid traffic and
+of group incidents (VEZHA-111's area), and telling a deleted rule from a group incident would mean reading
+the group metadata. The grace is never shorter than the minimum window of a rule (a compile-time
+assertion next to the constant: `ORPHAN_GRACE_SECS >= MIN_COOLDOWN_SECS`). The reason on the event stays the one fixed
+`AutoResolved` message, `Metric returned to normal range`. Owner note: a deleted rule's incident, and a
+group incident, still closes 300 s after it started whatever the metric does; changing that is a product
+decision for the group incidents (it needs the group's own cooldown to be read in the resolve query).
+
+What changed for traffic: only a rule with a stored cooldown BELOW 60 s (the API accepts 1 .. 86400 s,
+VEZHA-107): its incident now stays open for 60 s instead of its raw value. A cooldown of 60 s or more with
+a rule present closes at exactly the same age as before (the strict comparison is kept; the age is now taken
+from the database clock in the same statement, `EXTRACT(EPOCH FROM NOW() - started_at)`, and compared in Rust
+instead of in the `WHERE`). `ORPHAN_GRACE_SECS` is the old literal. The firing window and the snapshot window
+are unchanged.
+
+Tests (no test sleeps; the age of an incident is set on the database clock and the edges are placed 20 s
+either side of the window): `alert_eval::tests::dev113`. Plain (4): `the_effective_cooldown_is_what_is_configured_and_at_least_sixty_seconds`,
+`auto_resolve_uses_the_effective_cooldown_of_the_rule_for_10_60_and_600_seconds`,
+`an_incident_with_no_rule_follows_the_orphan_grace_of_300_seconds`,
+`firing_and_auto_resolve_ask_the_same_function_for_the_window_of_a_rule`. Database (2):
+`firing_and_auto_resolve_hold_the_same_window_for_cooldowns_of_10_60_and_600_seconds` (fires, resolves and
+fires again through `fire_incident` and `resolve_stale_incidents` for the three cooldowns),
+`an_incident_with_no_rule_closes_after_the_orphan_grace_whatever_the_metric_does` (deleted rule, group
+incident, no metadata: 280 s open, 320 s closed). On the tip, before the fix, the first database test failed
+at cooldown 10 (the 40 s old incident was closed while firing was still held back) and the second passed (it
+pins the 300 s). Two tests changed in place: `stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering`
+(the 40 s old incident of a 30 s rule now stays open, a 70 s old one closes) and the lifecycle test of suite 4
+`an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path` (a 1 s rule: it slept 1.3 s and
+now sets the incident's age to 70 s instead, since a 1 s cooldown is a 60 s window). The `PINNED_QUESTIONABLE`
+entry of suite 4 that pinned the defect now says FIXED and states the decision; no snapshot recorded it, so none
+was re-recorded. Planted failure: with the raw cooldown restored in `resolve_window_secs`, five tests fail (the
+three pure tests that compare the windows, the database test, and the stale-incidents test).
+
+QA of VEZHA-113 (`alert_eval::tests::qa113`, 6 more tests, 3 plain and 3 database, no sleeps). Both defects were
+reproduced on an export of the tip before the fix (a 40 s old incident of a 10 s rule was closed while firing was still
+held back; a deleted rule's incident stayed open at 280 s and closed at 320 s). The tests: a differential against the
+window the resolve query used to compute (every cooldown of 60 s or more, 60 .. `i32::MAX`, and the orphan: the same
+window and the same strict edge; the only windows that moved are the stored cooldowns below 60 s, to 60 s);
+ages that cannot be trusted (NaN, negative: clock skew) never close an incident; the old predicate
+(`started_at < NOW() - make_interval(..)`) and the new one (`EXTRACT(EPOCH FROM NOW() - started_at) > window`) agree
+in ONE statement at 1 s inside, exactly on and 1 s past the window up to `i32::MAX`; an incident with a NULL
+`started_at` or one in the future stays open, for a rule and for the orphan path; a stored cooldown of 0, a negative
+one or `i32::MAX` resolves on the clamped window (the column has no CHECK); and a scan of `alert_eval.rs` (comments
+excluded) that allows no raw `.max(60)`, no second `60`, only the three known `300` (the orphan grace and the two
+`unwrap_or(300)` that mirror the column DEFAULT 300 of an unreadable row) and that makes `fire_incident`,
+`fire_group_incident`, `copy_metric_snapshots` and `resolve_window_secs` name `effective_cooldown_secs`. Planted
+failures, each in a separate source copy and target directory: the raw cooldown restored in `resolve_window_secs` fails
+7 tests (4 plain, 3 database); the orphan treated as the minimum window (60 s) fails 3; the strict comparison flipped
+to `>=` at the edge fails 3 plain tests (the database tests keep a 20 s margin on purpose, the edge is the pure
+tests'); the group clamp written back as a raw `.max(60)` fails the scan. Owner notes: (1) a group incident still
+closes 300 s after it started whatever the group's own cooldown is (a group with a cooldown of 600 s is closed at
+300 s while firing stays held back for 600 s): the same inconsistency as the fixed one, left for groups because the
+resolve query does not read `alert_rule_groups`; (2) an incident whose `metadata_json` is not valid JSON makes the
+`::JSONB` cast of the resolve query fail, so no incident of that server is auto-resolved until it is fixed; the join
+expression is the one of before this ticket, so this is not a regression; (3) the resolve query now returns every
+open MetricAlert incident of the server on each message instead of only the stale ones (the index
+`idx_incidents_cooldown_window` covers `(cluster_id, server_id, type)`, the rows scanned are the same as before).
+Measured on a disposable Postgres with ONE server holding N young open incidents (the old and the new statement
+timed one after the other): N = 100: 9.7 ms old (0 rows), 5.9 ms new (100 rows); N = 1 000: 11.9 / 13.9 ms;
+N = 10 000: 61 / 87 ms; N = 50 000: 424 / 741 ms. One incident per rule and dimension per server is what the
+evaluator opens, so tens to a few hundreds in practice: the extra cost is a few milliseconds per message.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
