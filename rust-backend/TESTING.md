@@ -3637,6 +3637,38 @@ join, reconnect, hello, mint and the live stream, nothing consumed or created on
 closed, byte-identical refusals, a join race, source pins); four snapshots of suite 6 (`enrollment_join_matrix`,
 `enrollment_reconnect_matrix`, `handshake_matrix`, `enrollment_mint_matrix`) were re-recorded.
 
+### The hub enforces the ingest mode (VEZHA-160)
+
+The ingest mode (Active / Ignore, with the reasons licence expired, platform paused, geo blocked) used to be
+only TOLD to the agent, in the Welcome and in every 30 s PolicyUpdate; the hub stored and published whatever
+the stream sent. Now the hub records, per stream (`ingest_gate.rs`, bound to the stream's generation in the
+hub), the same value it tells: the Welcome's at the hello and each PolicyUpdate's at the refresh
+(`run_policy_loop` records it just before it sends the update). While the mode is not Active the telemetry of
+that stream is dropped in `handle_agent_message`, before `store_telemetry` and before any Redis / NATS publish
+(so it never reaches the alert evaluator or the metrics database either), and
+`vezha_telemetry_ingest_mode_dropped_total{reason}` counts it (`reason` is `license_expired`, `platform_paused`,
+`geo_blocked`, or `ignore_mode` for the server's own Ignore setting; the first reason the policy lists names
+it). Heartbeats, events and command results of the stream are not touched. The stream stays open and is stored
+again at the first refresh that says Active, with no reconnect. An Active stream is unchanged, and the metric
+has no series until the first drop. A sample the ingress rules of VEZHA-172 already refuse is counted there,
+not here.
+
+Spec BR-013 / BR-014 already say the telemetry of an ignored server is dropped, so this needed no owner
+decision. **Consequence to know: the telemetry of a server whose licence expired, that is paused, geo-blocked
+or set to Ignore is no longer stored server-side** (the hub, Redis, NATS and the metrics database), where
+before only a cooperating agent stopped sending it; the last sample the hub held before the mode changed stays
+as the server's latest until the stream ends. Enforcement follows the 30 s refresh (the hello's value counts
+until the first one).
+
+Out of scope, recorded and left to the owner's policy decision: `IP_MISMATCH_REJECTED` is still never produced
+(the owner's IP mismatch policy Reject / Ignore, and the server's pinned IP, are only told to the agent), and
+`ip_stick_mode` is still never read; `IgnoreReason IP_MISMATCH` stays unused. Admission and commands are not
+gated by the ingest mode. Tests: `src/grpc_ingress_tests/ingest_mode_tests.rs` (database tier: an Ignore stream
+stores and publishes nothing and counts, the control Active stream moves no counter, one stream dropped under
+two reasons and stored again after the refresh that says Active), `src/ingest_gate.rs` (plain: the mode and
+reason mapping), `handshake_policy_refresh` (re-recorded: the paused stream's telemetry is dropped and stored
+again after the resume).
+
 ### Hello refusals: one fixed text, one uniform answer (VEZHA-176)
 
 Two things an unauthenticated peer used to be told by the AgentControl handshake.

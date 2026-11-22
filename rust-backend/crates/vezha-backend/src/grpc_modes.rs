@@ -22,6 +22,7 @@ use crate::hello_text::{
     AGENT_VERSION_MAX_BYTES, HOSTNAME_MAX_BYTES, OTHER_TEXT_MAX_BYTES, sanitize_hello_text,
     stored_hello_text,
 };
+use crate::ingest_gate::IngestGate;
 use crate::ingress_guard::StreamPermit;
 pub(crate) use crate::ingress_guard::{IngressGuard, IngressLimits};
 use crate::licence_resolver::{
@@ -925,6 +926,13 @@ pub struct AgentHub {
     tunnel_relay: TunnelRelayCounters,
     /// What the ingress validation of agent telemetry dropped (VEZHA-172), process-lifetime.
     telemetry_ingest: TelemetryIngestCounters,
+    /// The telemetry samples dropped because their stream was not Active (VEZHA-160), shared with
+    /// the `/metrics` registry of the process.
+    ingest_mode_drops: crate::metrics::IngestModeDrops,
+    /// The recorded ingest mode of the stream that owns each server (VEZHA-160). A server with no
+    /// entry, or an entry of another generation, is Active (the streams the hub tests register
+    /// by hand). Held only for a lookup, never across an await.
+    ingest_gates: std::sync::Mutex<HashMap<Uuid, (StreamGeneration, Arc<IngestGate>)>>,
     /// The frames of the agent streams that nothing consumes, the `last_seen_at` refreshes and
     /// the streams ended by an unreadable message (VEZHA-173), process-lifetime. An `Arc`: the
     /// refresh of a stream is a detached task that counts its own outcome.
@@ -1033,6 +1041,8 @@ impl AgentHub {
             next_remote_session: AtomicU64::new(0),
             tunnel_relay: TunnelRelayCounters::default(),
             telemetry_ingest: TelemetryIngestCounters::default(),
+            ingest_mode_drops: Default::default(),
+            ingest_gates: std::sync::Mutex::new(HashMap::new()),
             agent_frames: Arc::new(AgentFrameCounters::default()),
             tunnel_out_requires_owner: AtomicBool::new(tunnel_out_requires_owner_from_env()),
             nats_relays: RwLock::new(HashMap::new()),
@@ -2534,6 +2544,48 @@ impl AgentHub {
         }
     }
 
+    /// Records the ingest mode gate of the stream `generation` of `sid` (VEZHA-160), replacing
+    /// the one of an older stream of the same server.
+    fn bind_ingest_gate(&self, sid: Uuid, generation: StreamGeneration, gate: Arc<IngestGate>) {
+        self.ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sid, (generation, gate));
+    }
+
+    /// Forgets the gate of the stream `generation` of `sid` when it is still the recorded one (a
+    /// newer stream's gate stays).
+    fn unbind_ingest_gate(&self, sid: Uuid, generation: StreamGeneration) {
+        let mut gates = self
+            .ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gates.get(&sid).is_some_and(|(g, _)| *g == generation) {
+            gates.remove(&sid);
+        }
+    }
+
+    /// Why the telemetry of the stream `generation` of `sid` must be dropped, `None` while the
+    /// mode the hub recorded for it is Active (or none is recorded).
+    fn ingest_drop_reason(
+        &self,
+        sid: Uuid,
+        generation: StreamGeneration,
+    ) -> Option<crate::metrics::IngestDropReason> {
+        self.ingest_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&sid)
+            .filter(|(g, _)| *g == generation)
+            .and_then(|(_, gate)| gate.dropping())
+    }
+
+    /// The counter of the telemetry dropped for a stream that is not Active (VEZHA-160); a clone
+    /// shares the counts (the `/metrics` registry is built with one).
+    pub(crate) fn ingest_mode_drops(&self) -> crate::metrics::IngestModeDrops {
+        self.ingest_mode_drops.clone()
+    }
+
     /// TEST ONLY: what the telemetry ingress validation dropped so far (VEZHA-172).
     #[cfg(test)]
     pub(crate) fn telemetry_ingest_stats(&self) -> TelemetryIngestStats {
@@ -4008,6 +4060,12 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 .authenticate(replaces_live)
                 .map_err(|refusal| refusal.status())?;
         }
+        // VEZHA-160: the ingest mode this stream is TOLD in the Welcome is the one the hub enforces
+        // (`IngestGate`); the policy refresh moves it with every PolicyUpdate it sends.
+        let ingest_gate = Arc::new(IngestGate::from_policy(
+            admitted.ingest_mode,
+            &admitted.ignore_reasons,
+        ));
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
             let hub = self.state.agent_hub.clone();
@@ -4026,6 +4084,8 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             tokio::spawn(async move {
                 let registration = hub.register_relaying(sid, tx.clone(), &nats).await;
                 let generation = registration.generation;
+                // (VEZHA-160: before the first frame is read, so none is judged by an older mode)
+                hub.bind_ingest_gate(sid, generation, ingest_gate.clone());
                 // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
                 let evicted = registration.cancel;
                 // the policy refresh ends the stream through the same token when the owner is out
@@ -4041,6 +4101,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let policy_db_limit = db_call_limit;
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let cancel_clone = cancel.clone();
+                let policy_gate = ingest_gate.clone();
                 let policy_task = tokio::spawn(async move {
                     run_policy_loop(
                         &policy_db,
@@ -4052,6 +4113,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                         cancel_clone,
                         owner_out,
                         policy_db_limit,
+                        &policy_gate,
                     )
                     .await;
                 });
@@ -4076,6 +4138,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 // in the hub, and evicted it: its loop above ended because of that) the
                 // newer registration stays (VEZHA-153, VEZHA-175).
                 hub.deregister_relaying(sid, generation, &nats).await;
+                hub.unbind_ingest_gate(sid, generation);
                 // the slot of the stream goes back last, after its registration is gone
                 drop(permit);
             });
@@ -4498,6 +4561,14 @@ async fn handle_agent_message(
     };
     match payload {
         grpc::agent_to_server::Payload::Telemetry(mut sample) => {
+            // VEZHA-160: a stream whose ingest mode is not Active (paused, unlicensed, ignored,
+            // geo-blocked: the mode it was told at the hello or at the last refresh) neither
+            // stores nor publishes its telemetry, whatever its agent does; the drop is counted.
+            // Heartbeats, events and command results of the stream do not come through here.
+            if let Some(reason) = hub.ingest_drop_reason(server_id, generation) {
+                hub.ingest_mode_drops.record(reason);
+                return;
+            }
             // The sample was screened by `screen_telemetry` in the read loop: whatever licence
             // metric the agent reported is already gone (VEZHA-172), so this one, computed by
             // the backend, is the only `license.*` the sample carries.
@@ -5339,6 +5410,7 @@ async fn run_policy_loop(
     cancel: tokio_util::sync::CancellationToken,
     owner_out: tokio_util::sync::CancellationToken,
     db_call_limit: StdDuration,
+    ingest_gate: &IngestGate,
 ) {
     let mut interval = tokio::time::interval(StdDuration::from_secs(30));
     interval.tick().await; // skip first immediate tick
@@ -5400,6 +5472,9 @@ async fn run_policy_loop(
             .await;
         hub.push_collection_config(server_id).await;
 
+        // VEZHA-160: the hub enforces the mode it tells (an Ignore stream is stored again at the
+        // first refresh that says Active, on the same stream)
+        ingest_gate.set(policy.ingest_mode, &policy.ignore_reasons);
         let update = grpc::PolicyUpdate {
             ingest_mode: policy.ingest_mode,
             ignore_reasons: policy.ignore_reasons,

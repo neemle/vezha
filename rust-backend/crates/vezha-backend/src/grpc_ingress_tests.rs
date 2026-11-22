@@ -64,6 +64,7 @@ use super::socket_harness::{
 };
 
 mod agent_frames_tests;
+mod ingest_mode_tests;
 mod message_limits_tests;
 mod telemetry_ingest_tests;
 
@@ -141,7 +142,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "the policy refresh at 30 s as the ONLY enforcement point of a paused / unlicensed / blocked state",
-        "the refresh is proved (`handshake_policy_refresh`); what the AGENT does with `ingest_mode = Ignore` (drop its own telemetry, send heartbeats) is the agent's contract, not the backend's",
+        "the refresh is proved (`handshake_policy_refresh`), and since VEZHA-160 the hub no longer depends on the agent for the ingest mode: it drops the telemetry of a stream whose mode is not Active (`ingest_mode_tests`); what the AGENT does with `ingest_mode = Ignore` (drop its own telemetry, send heartbeats) is the agent's contract, not the backend's",
     ),
     (
         "what the backend does with the content of `UserSessionEvent` and `RemovableStorageEvent` (nothing: no store, no incident)",
@@ -165,7 +166,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "handshake_matrix / handshake_licence_matrix / handshake_geo_matrix / telemetry_acceptance / handshake_policy_refresh",
-        "SEVERITY HIGH. Every policy the ingress computes (unlicensed, platform-paused, ingest mode Ignore, geo-blocked, the owner's IP mismatch policy Reject / Ignore, the server's pinned IP, `ip_stick_mode`) is only TOLD to the agent in the Welcome and every 30 s in a PolicyUpdate; nothing is enforced here. An agent that ignores it is admitted, registered, and its telemetry is held by the hub, published to NATS and written to the metrics database; a pinned server reached from another IP is admitted and `last_ip` follows it; `ip_stick_mode` is never read; RejectionReason INVALID_CERT / IP_MISMATCH_REJECTED / CLUSTER_DISABLED and IgnoreReason IP_MISMATCH exist in the proto and are never produced. Proof: snapshots and test (VEZHA-160)",
+        "SEVERITY MEDIUM (was HIGH: VEZHA-160 enforces the INGEST MODE at the hub, see `ingest_mode_tests`: the hub records the mode it tells at the hello and at every 30 s refresh, and while it is not Active the stream's telemetry is neither stored nor published to Redis / NATS, so not written to the metrics database either, and is counted in `vezha_telemetry_ingest_mode_dropped_total{reason}`; heartbeats, events and command results still pass, and the same stream is stored again at the refresh that says Active. What is left is listed here). (a) Admission, registration and commands are NOT gated: a paused, unlicensed, ignored or geo-blocked agent is admitted, registered and still receives commands; only its telemetry is dropped. (b) The owner's IP mismatch policy Reject / Ignore, the server's pinned IP and `ip_stick_mode` are only TOLD to the agent: a pinned server reached from another IP is admitted and `last_ip` follows it, `ip_stick_mode` is never read, and RejectionReason IP_MISMATCH_REJECTED and IgnoreReason IP_MISMATCH are never produced (owner policy semantics, not decided; INVALID_CERT was delivered by VEZHA-176 and CLUSTER_DISABLED by VEZHA-163). (c) The enforcement follows the 30 s refresh: a change in the database takes effect on a live stream at its next refresh (up to 30 s), the hello's value before that. (d) The telemetry of a server whose licence expired or that is ignored is no longer stored server-side (BR-013 / BR-014), and the last sample the hub held before the mode changed stays as the server's latest until the stream ends. Proof: snapshots and test (VEZHA-160)",
     ),
     (
         "handshake_geo_matrix / handshake_matrix",
@@ -7654,34 +7655,15 @@ async fn handshake_policy_refresh() {
             render_server_message(&world, &message)
         ));
     }
-    // the hub now injects the licence days into the telemetry it stores
-    let mut sample = sample_telemetry(server);
-    sample.seq = 5;
-    stream
-        .send(grpc::AgentToServer {
-            payload: Some(grpc::agent_to_server::Payload::Telemetry(sample)),
-        })
+    // VEZHA-160: the server is paused, so the hub no longer stores what the stream sends
+    ingest_mode_tests::send_and_settle(&hub, &stream, server, vec![telemetry_frame(server, 5)])
         .await;
-    let days = within("telemetry with the licence metric", STEP, async {
-        loop {
-            if let Some(t) = hub.latest_telemetry(server).await {
-                if t.seq == 5 {
-                    return t
-                        .metrics
-                        .iter()
-                        .filter(|m| m.metric_key == "license.days_until_expiry")
-                        .map(|m| m.value)
-                        .collect::<Vec<_>>();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    assert!(hub.latest_telemetry(server).await.is_none());
     lines.push(format!(
-        "telemetry stored after the first refresh carries license.days_until_expiry = {days:?} (30 days left)"
+        "telemetry sent after the first refresh (server paused): not stored ({} dropped by the hub)",
+        hub.ingest_mode_drops()
+            .get(crate::metrics::IngestDropReason::PlatformPaused)
     ));
-    assert_eq!(days, vec![30.0]);
 
     // the licence ends; the refresh at 60 s tells the agent again
     world
@@ -7701,17 +7683,40 @@ async fn handshake_policy_refresh() {
             render_server_message(&world, &message)
         ));
     }
-    let mut sample = sample_telemetry(server);
-    sample.seq = 6;
-    stream
-        .send(grpc::AgentToServer {
-            payload: Some(grpc::agent_to_server::Payload::Telemetry(sample)),
-        })
+    ingest_mode_tests::send_and_settle(&hub, &stream, server, vec![telemetry_frame(server, 6)])
         .await;
+    assert!(hub.latest_telemetry(server).await.is_none());
+    lines.push(format!(
+        "telemetry after the licence ended (the server still paused): not stored ({} dropped by the hub under the licence reason)",
+        hub.ingest_mode_drops()
+            .get(crate::metrics::IngestDropReason::LicenseExpired)
+    ));
+
+    // the server is resumed and the licence runs again: the same stream is stored again, and
+    // the hub injects the licence days the refresh cached into what it stores
+    world
+        .exec(&format!(
+            "UPDATE servers SET platform_paused = FALSE WHERE id = '{server}';
+             UPDATE licenses SET end_date = CURRENT_DATE + 30 WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{server}')"
+        ))
+        .await;
+    lines.push("database: the server resumed and the licence runs for 30 more days".to_string());
+    jump_clock(Duration::from_secs(30)).await;
+    for step in ["first", "second"] {
+        let message = match stream.next(STEP).await {
+            Inbound::Message(m) => m,
+            other => panic!("expected a refresh message, got {other:?}"),
+        };
+        lines.push(format!(
+            "after 95 s, {step} message: {}",
+            render_server_message(&world, &message)
+        ));
+    }
+    stream.send(telemetry_frame(server, 7)).await;
     let days = within("telemetry with the licence metric", STEP, async {
         loop {
             if let Some(t) = hub.latest_telemetry(server).await {
-                if t.seq == 6 {
+                if t.seq == 7 {
                     return t
                         .metrics
                         .iter()
@@ -7725,8 +7730,9 @@ async fn handshake_policy_refresh() {
     })
     .await;
     lines.push(format!(
-        "telemetry after the licence ended: license.days_until_expiry = {days:?}"
+        "telemetry stored again on the same stream carries license.days_until_expiry = {days:?} (30 days left)"
     ));
+    assert_eq!(days, vec![30.0]);
     // the agent was never disconnected by any of it
     lines.push(format!(
         "stream still open, agent still in the hub: {}",
@@ -7738,7 +7744,9 @@ async fn handshake_policy_refresh() {
          a ConfigUpdate (collectors from the cluster, `bogus` dropped) and then a PolicyUpdate,\n\
          re-reads licence and pause from the database (the geo recheck is NOT exercised here:\n\
          this ingress has no GeoIP reader), and caches the licence days that\n\
-         the ingress adds to the telemetry. A policy that stops the agent is TOLD, never enforced.\n\n{}",
+         the ingress adds to the telemetry. Since VEZHA-160 a policy that stops the agent is TOLD\n\
+         and ENFORCED: the hub drops the telemetry of a stream whose mode is not Active, and\n\
+         stores it again on the same stream once a refresh says Active.\n\n{}",
         lines.join("\n")
     );
     record("handshake_policy_refresh", &world.norm().text(&text));
@@ -8064,28 +8072,34 @@ async fn telemetry_acceptance() {
     );
     assert_eq!(admitted + rate_limited, 300);
 
-    // 6. a server told to IGNORE telemetry is still accepted, published and stored
+    // 6. VEZHA-160: a server told to IGNORE telemetry has it dropped by the hub (a heartbeat sent
+    // after the sample is counted once the sample has been handled)
     let paused = world.id("s_paused");
     let ignored = FakeAgent::connect(&t.ingress, paused, AgentScript::Obliging).await;
     assert_eq!(ignored.welcome.ingest_mode, grpc::IngestMode::Ignore as i32);
+    let published_before = t.accepted().len();
+    let heartbeats_before = hub.agent_frame_stats().heartbeats;
     let mut sample = sample_telemetry(paused);
     sample.seq = 77;
     sample.metrics = vec![metric("ignored.cpu", 5.0)];
     ignored.send_telemetry(sample).await;
-    wait_sample(&hub, paused, 77).await;
-    let rows = within("the ignored agent's row", STEP, async {
-        loop {
-            let rows = t.rows_of(paused).await;
-            if rows.iter().any(|(k, _)| k == "ignored.cpu") {
-                return rows;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    ignored
+        .send_payload(
+            ingest_mode_tests::heartbeat_frame(paused, 1)
+                .payload
+                .unwrap(),
+        )
+        .await;
+    ingest_mode_tests::wait_heartbeats(&hub, heartbeats_before).await;
+    assert!(hub.latest_telemetry(paused).await.is_none());
+    assert_eq!(t.accepted().len(), published_before);
+    assert!(t.rows_of(paused).await.is_empty());
     lines.push(format!(
-        "a platform-paused server (Welcome says ingest=Ignore) that sends telemetry anyway: held by the hub, published, and {} metric rows written (enforcement is the agent's)",
-        rows.len()
+        "a platform-paused server (Welcome says ingest=Ignore) that sends telemetry anyway: dropped by the hub ({} counted under the pause), not held, not published ({} NATS message(s) for it), {} metric rows written (the hub enforces the mode it tells, VEZHA-160)",
+        hub.ingest_mode_drops()
+            .get(crate::metrics::IngestDropReason::PlatformPaused),
+        t.accepted().len() - published_before,
+        t.rows_of(paused).await.len()
     ));
 
     // 7. what travels where: services, containers, web stats stay in the hub

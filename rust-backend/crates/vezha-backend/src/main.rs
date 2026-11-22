@@ -108,6 +108,7 @@ mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
 mod incident_visibility;
+mod ingest_gate;
 mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
@@ -4430,7 +4431,7 @@ async fn build_app_state_from(
         Some(url) => connect_nats_at(url).await,
         None => None,
     };
-    let vezha_metrics = metrics::VezhaMetrics::new();
+    let vezha_metrics = metrics::VezhaMetrics::new(agent_hub.ingest_mode_drops());
 
     let smtp_config = match smtp {
         Some(cfg) => {

@@ -1,5 +1,6 @@
 use prometheus_client::encoding::text::encode;
 use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 use std::sync::atomic::{AtomicI64, AtomicU64};
@@ -27,8 +28,59 @@ pub fn audit_write_failures() -> &'static Counter<u64, AtomicU64> {
     FAILURES.get_or_init(Counter::default)
 }
 
+/// Why the hub dropped a telemetry sample of a stream whose ingest mode is not Active
+/// (VEZHA-160). The label values are this fixed set, so the series stay bounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestDropReason {
+    /// the owner's licence of the server is out (`IGNORE_REASON_LICENSE_EXPIRED`)
+    LicenseExpired,
+    /// the platform paused the server (`IGNORE_REASON_PLATFORM_PAUSED`)
+    PlatformPaused,
+    /// the stream's address is geo-blocked (`IGNORE_REASON_GEO_BLOCKED`)
+    GeoBlocked,
+    /// the mode is not Active for any other reason: the server's own Ignore setting, or a reason
+    /// this build does not name
+    IgnoreMode,
+}
+
+impl IngestDropReason {
+    /// The value of the `reason` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LicenseExpired => "license_expired",
+            Self::PlatformPaused => "platform_paused",
+            Self::GeoBlocked => "geo_blocked",
+            Self::IgnoreMode => "ignore_mode",
+        }
+    }
+}
+
+/// `vezha_telemetry_ingest_mode_dropped_total{reason}`: telemetry samples the hub dropped because
+/// the ingest mode of their stream was not Active (VEZHA-160). One value per hub, shared with the
+/// scrape registry by [`VezhaMetrics::new`] (a clone shares the counts), so a test's hub counts
+/// alone and the recorded `/metrics` snapshots show only that hub's own drops.
+#[derive(Clone, Default)]
+pub struct IngestModeDrops(Family<Vec<(&'static str, &'static str)>, Counter<u64, AtomicU64>>);
+
+impl IngestModeDrops {
+    pub fn record(&self, reason: IngestDropReason) {
+        self.0
+            .get_or_create(&vec![("reason", reason.label())])
+            .inc();
+    }
+
+    /// The samples dropped so far for `reason`.
+    #[cfg(test)]
+    pub fn get(&self, reason: IngestDropReason) -> u64 {
+        // (a read creates no series: a series that was never counted is not in the scrape)
+        self.0
+            .get(&vec![("reason", reason.label())])
+            .map_or(0, |counter| counter.get())
+    }
+}
+
 impl VezhaMetrics {
-    pub fn new() -> Arc<Self> {
+    pub fn new(ingest_mode_drops: IngestModeDrops) -> Arc<Self> {
         let mut registry = Registry::default();
 
         let connected_agents = Gauge::<i64, AtomicI64>::default();
@@ -58,6 +110,11 @@ impl VezhaMetrics {
             "vezha_db_up",
             "1 when the last scrape could read the business database for the gauges, 0 when they are stale",
             db_up.clone(),
+        );
+        registry.register(
+            "vezha_telemetry_ingest_mode_dropped",
+            "Telemetry samples dropped at the hub because the ingest mode of the stream is not Active, by reason",
+            ingest_mode_drops.0,
         );
 
         Arc::new(Self {
