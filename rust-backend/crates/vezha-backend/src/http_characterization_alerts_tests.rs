@@ -197,7 +197,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "alert_eval::tests::a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_types_do_not_count / alert_eval::tests::stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering",
-        "firing clamps the cooldown to at least 60 s but auto-resolve uses the rule's raw cooldown_seconds (and 300 s when the rule is gone): a rule with a 30 s cooldown has its incident closed after 30 s, before the guard that prevents a duplicate has expired. An incident whose rule was deleted is closed 300 s later whatever the metric does. Proven by the evaluator tests (VEZHA-113)",
+        "FIXED by VEZHA-113 (this entry used to pin: firing clamped the cooldown to at least 60 s but auto-resolve used the rule's raw cooldown_seconds, so a rule with a 30 s cooldown had its incident closed after 30 s, before the guard that prevents a duplicate had expired): firing, the metric snapshots and auto-resolve all take the window from ONE function (`effective_cooldown_secs`, the configured cooldown, at least 60 s). What stays, by decision: an incident with no rule to ask (a deleted rule, a group incident, unreadable metadata) is closed 300 s after it started whatever the metric does; the 300 s is the named constant `ORPHAN_GRACE_SECS`, kept because group incidents take the same road (VEZHA-111 owns their metadata). Proven by `alert_eval::tests::dev113` and the evaluator tests above",
     ),
     (
         "alert_eval::tests::rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time",
@@ -8366,9 +8366,14 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     );
 
     // 7. the metric returns to normal under a new session: the window restarts,
-    //    the third sample gives avg 1 < 5, and the incident (older than the
-    //    rule's 1 s cooldown) is closed by the evaluator
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    //    the third sample gives avg 1 < 5, and the incident (older than the window of the
+    //    rule: its 1 s cooldown is raised to 60 s, VEZHA-113) is closed by the evaluator. The age
+    //    is set on the database clock, nothing sleeps.
+    run_sql(
+        &built,
+        "UPDATE incidents SET started_at = NOW() - interval '70 seconds' WHERE server_id = '{server_id}'",
+    )
+    .await;
     for seq in 1..=3u64 {
         pipeline.send(
             web,
