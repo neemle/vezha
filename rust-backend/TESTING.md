@@ -1581,7 +1581,7 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   that cluster: the dispatch's own check (`alert_eval::target_may_be_notified`, shared, not
   copied: owner, `cluster_members` row, holder of a `cluster_access_grants` row, platform admin).
   PUT checks against the cluster of the STORED rule (the cluster in the path is ignored, as
-  before) and checks `targetUserId` although it still does not store it (VEZHA-119). The group is
+  before) and checks `targetUserId` the same way (since VEZHA-119 it also stores it). The group is
   checked before the target. Order: the 401 / 404 / 403 gates and the older body checks
   (`0x0005001F`, `0x00050020` to `0x00050022`) come first, then the uuid parse (`0x00FF0006`, an
   empty string is no uuid, as before), then these checks, then the write. Absent and `null`
@@ -1615,8 +1615,8 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   ```
   Repair is the owner's: edit the rule (a PUT that names a good group), or delete it. A PUT
   whose `groupId` EQUALS the one the rule already stores is not checked (decided at TL review of
-  VEZHA-108: the edit form re-sends the stored group on every save and VEZHA-119 stops it from
-  clearing one, so a rule stored with a foreign or dangling group would otherwise never be
+  VEZHA-108: the edit form re-sends the stored group on every save and the PUT could not detach it (VEZHA-119 does),
+  so a rule stored with a foreign or dangling group would otherwise never be
   editable from the UI); any other group is checked as on create, and an unchanged group does
   not excuse a bad `targetUserId`. Test:
   `database_an_unchanged_stored_group_is_not_checked_again_on_update`. Frontend, not changed
@@ -1639,7 +1639,7 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   holds two rules (`update_group_ok_by_its_creator_answers_with_its_rules`, formerly
   `update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer`,
   `update_group_by_the_cluster_owner_is_accepted`, `update_group_by_a_platform_admin_is_accepted`,
-  `update_group_cannot_clear_the_channels`, `update_group_empty_body_changes_nothing`: their
+  `update_group_null_clears_the_channels` (renamed by VEZHA-119), `update_group_empty_body_changes_nothing`: their
   nested rules are byte for byte those of `get_group_ok_with_its_rules`; `create_group_ok` is
   unchanged, a new group has none), and four database tests
   in the alerts suite that compare the write answer with the GET bytes for every role
@@ -1665,6 +1665,98 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   sends the same one rules statement per group as before (the text is unchanged; the N+1 is the
   existing shape), and the rules of a group are ordered by `created_at` alone, so rules with an
   equal `created_at` have no defined order (the same for GET, the list and the writes).
+- **Clearing a reference on PUT (VEZHA-119).** PUT of an alert rule or of a rule group read its
+  body as plain `Option<T>`, so an explicit `null` and an absent field were the same "keep the
+  stored value": a rule could leave its group only by the group being deleted, `channelsJson`
+  (rule and group) could never be emptied (the group's UPDATE was `COALESCE($4, channels_json)`),
+  and the `targetUserId` of a rule update was checked (VEZHA-108) and then dropped.
+  *Step 0 on the tip (0e3b9b3), real routes over a disposable Postgres:* five of the new
+  database tests failed with the stored value unchanged (`groupId: null` left the group, the
+  PUT of another member answered the old target, `channelsJson: null` left the channels of a
+  rule and of a group); the three that guard what must not move passed. The decision per field:
+
+  | field | absent | `null` | text / value |
+  |---|---|---|---|
+  | rule `groupId` | keeps | detaches the rule | a group of the rule's cluster (`0x00050023` otherwise), as on create; the unchanged stored group is not looked at (VEZHA-108) |
+  | rule `targetUserId` | keeps | clears the target (the rule's creator is notified, as for a rule created without one) | a member of the rule's cluster (`0x00050024` otherwise, the very answer create gives), now STORED |
+  | rule `channelsJson` | keeps | clears (NULL) | blank text clears too; any other text (an empty list `[]` too) is stored as sent, as on create |
+  | group `channelsJson` | keeps | clears (NULL) | as the rule's |
+  | group `name`, `cooldownSeconds` | keep | keep (NOT NULL columns) | as before |
+
+  An empty text for an id is still no uuid (`0x00FF0006`), as before. **One mechanism:** the
+  tree had no double-option helper (the server alias uses "empty text clears", which would turn
+  `groupId: ""` from a 400 into a clear), so there is ONE small `present_or_null` serde helper
+  and `Option<Option<T>>` fields (`Some(None)` is the explicit null); the clearing text rule of
+  `channelsJson` is one function (`channels_json_change`). A refused request still applies
+  nothing, a clear included; the gates and the older body checks come first, unchanged. The
+  in-memory store follows the same rule (it has no groups). A full object that equals the stored
+  rule changes nothing (the stored row is byte for byte the same; test below).
+
+  **Decision, `targetUserId` of a rule GROUP.** The ticket named the group; the field that was
+  silently dropped is the RULE's. A group has no target (the table has no such column, create
+  takes no such field and no answer carries one), so there is nothing to honour or to refuse
+  and the same body field is ignored by create and by update alike: a test pins that the stored
+  group, the PUT answer and the GET answer are unaffected. Making a group target someone would
+  be a new feature (a column, the dispatch, the UI), not a bug fix; if the owner wants
+  `targetUserId` on a group refused instead, it is one more check in `update_alert_rule_group`
+  and in create (a new code is then the owner's call).
+
+  **Owner notes.** (1) The web form used to send `groupId: this.formState.groupId || undefined`
+  and `channelsJson: ... : undefined` on an edit, so an emptied group or a deselected channel list
+  was an ABSENT field and kept the old value. The QA of this ticket changed the edit (and only
+  the edit) in `alert-rule-list.component.ts` to send `null` for an emptied group and an emptied
+  channel selection (the DTO fields `UpdateAlertRuleDto.groupId` / `channelsJson` and
+  `UpdateAlertRuleGroupDto.channelsJson` are typed `string | null`; the create DTO and the
+  create call are unchanged); the form never sends `targetUserId` on an edit, and the group form
+  has no channel field. A side effect to know: a rule whose stored `channelsJson` the form cannot
+  read (not a JSON list) shows no selection, so saving it from the form now clears it (before, it
+  was kept). (2) A cleared `channelsJson` is "no selection", which the dispatch reads as
+  EVERY verified channel of the recipient (`parse_channel_selection`: NULL, blank, `[]` and
+  `null` are all `All`), not "no channel": there is still no way to say "notify nobody". (3)
+  A `targetUserId` that is a member today is stored; a target who later leaves the cluster
+  makes the rule notify nobody (VEZHA-132) and, because an update always checks a non-null
+  target, a form that re-sent that stale target would be refused `0x00050024` (the form does
+  not send it today). (4) `dimensionFilterJson` has the same "cannot be cleared" shape; it was
+  not in the ticket and is left as it was. (5) `swagger.json` documents the new meaning of
+  `null` and the stored target; the `swagger_spec` pin was re-recorded deliberately by running
+  the suite with `VEZHA_UPDATE_SNAPSHOTS=1` and checked against the real file: 97296 bytes
+  after CR stripping (`tr -d '\r'`) and LF normalisation, sha256
+  `8a00b15449ad50c47cb9de73c11df604c672752e43cc6e6279f4f142dd2c0157` (was 96797 bytes,
+  `3f443434...`).
+
+  Pins re-recorded (each diff line reviewed):
+
+  | row | before | after | why |
+  |---|---|---|---|
+  | `update_alert_rule_cannot_change_the_target_user_or_clear_the_group` (renamed `update_alert_rule_null_clears_the_target_user_and_the_group`), body `{"groupId":null,"targetUserId":null}` | answer `groupId` and `targetUserId` unchanged; rules attached to a group 3 -> 3, rules targeting the manager 1 -> 1 | answer both `null`; 3 -> 2 and 1 -> 0 | the pin recorded the defect |
+  | `update_group_cannot_clear_the_channels` (renamed `update_group_null_clears_the_channels`), body `{"channelsJson":null}` | `channelsJson: "[\"email\"]"` kept | `channelsJson: null`; the nested rules are unchanged | the pin recorded the defect |
+  | `swagger_spec` | 96797 bytes, `3f443434...` | 97296 bytes, `8a00b154...` | descriptions of `channelsJson`, `groupId`, `targetUserId` and the 400 text of PUT alert rule |
+  | the pin text of the alerts suite for these two cases and the VEZHA-108 sentence | "cannot clear" | FIXED by VEZHA-119 | text only |
+
+  Tests: `alert_rule_clear_tests.rs` (4 plain: the request reading of rule and group, the
+  clearing rule, the in-memory store; 8 database tests: `database_put_rule_group_id_absent_keeps_and_null_detaches`,
+  `database_put_rule_channels_json_absent_keeps_null_and_blank_clear`,
+  `database_put_rule_target_user_id_is_stored_checked_and_cleared_by_null`,
+  `database_put_rule_one_request_clears_all_three_and_edits_another_field`,
+  `database_put_rule_a_full_object_changes_only_what_it_sets`,
+  `database_put_rule_a_refused_request_clears_nothing_and_new_values_are_checked`,
+  `database_put_group_channels_json_absent_keeps_null_and_blank_clear`,
+  `database_put_group_has_no_target_user_id_and_one_in_the_body_changes_nothing`); in
+  `alert_rule_reference_tests.rs` the loop that expected `{"groupId":null,"targetUserId":null}`
+  to keep the references no longer lists it (that body clears now). Planted failure (the helper
+  reading `null` as absent again): 8 of the 12 new tests fail, among them the plain ones.
+  QA added two database tests to the same file:
+  `database_put_wrong_types_and_repeated_keys_apply_nothing_and_required_nulls_keep`
+  (a field of another type or a repeated key is refused as a whole and applies nothing, for the
+  rule and the group; a `null` of `metricKey`, `comparator`, `cooldownSeconds`, `warnEnabled`,
+  `critEnabled` or `dimensionFilterJson` keeps the stored row byte for byte) and
+  `database_put_group_a_refused_caller_or_unknown_group_clears_nothing` (a Manager who neither
+  created the group nor owns the cluster gets 403 `0x0005001B`, an unknown group 404, and the
+  stored group is the same row). Frontend: four specs in
+  `alert-rule-list.component.spec.ts` (an emptied group and channel selection are sent as `null`
+  on an edit, a kept one is sent as the value, `targetUserId` is never sent on an edit, the
+  create DTO still leaves the empty ones out).
+
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
@@ -4530,8 +4622,8 @@ clear (`Verdicts`, built by `evaluate` from the same average that decides the tr
 An incident of a rule with a `dim_hash` in its metadata (VEZHA-110) is resolved when ITS dimension
 is clear: another label set of the rule breaching does not keep it open, and another being clear
 does not close it. An incident from before VEZHA-110 (no `dim_hash`) needs the whole rule clear.
-What does not change: the delay (the incident must be older than the rule's raw cooldown, VEZHA-113
-untouched), what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
+What does not change: the delay (the incident must be older than the rule's cooldown; since VEZHA-113 that is the effective cooldown, see its section below),
+what a resolve does (event, snapshots, NATS, notice: byte for byte), and the incidents
 that have no rule to evaluate (a deleted rule's, a group incident's, one with unreadable
 metadata): they are closed as before (VEZHA-111, VEZHA-113 are other tickets).
 
@@ -4749,6 +4841,88 @@ Tests: `alert_eval::tests` (`window_continues`, the Redis stub cases, the hash f
 `alert_eval::tests::dev115` (database), `alert_rule_validation_tests::threshold_order` (in memory
 in every `cargo test`, the database copies under `--ignored`). `swagger.json` documents the new
 400 on both routes; the `swagger_spec` digest snapshot is re-recorded for that one change.
+
+### Alert evaluator: one effective cooldown, one lifetime for an incident with no rule (VEZHA-113)
+
+`alert_eval.rs` had two definitions of "the cooldown". Firing (`fire_incident`, `fire_group_incident`)
+clamped the configured value to at least 60 s, auto-resolve (`resolve_stale_incidents`) compared the
+incident's age with the RAW `cooldown_seconds` of the rule: a rule with a 10 s cooldown closed its
+incident after 10 s although it could fire again only after 60 s. The incident of a rule that had been
+deleted closed after a literal 300 in two places of the resolve query. Both are one rule now:
+
+| Name | What | Value |
+| --- | --- | --- |
+| `effective_cooldown_secs(configured)` | THE window of a rule or group: the configured cooldown, at least `MIN_COOLDOWN_SECS`. Used by firing, by the window of the copied metric snapshots (`copy_metric_snapshots`) and by auto-resolve | `max(configured, 60)` |
+| `MIN_COOLDOWN_SECS` | the one minimum (it was `.max(60)` in three places) | 60 s |
+| `resolve_window_secs(rule_cooldown)` / `is_past_resolve_window(age, rule_cooldown)` | how old an open incident must be before auto-resolve may close it (strictly past, as before): `effective_cooldown_secs` of its rule, `ORPHAN_GRACE_SECS` when there is no rule | |
+| `ORPHAN_GRACE_SECS` | the lifetime of an incident that has no rule to ask | 300 s |
+
+**Decision on the orphan lifetime: keep 300 s, as the named constant `ORPHAN_GRACE_SECS`** (not "close at the
+next evaluation"). "No rule" in the resolve query (`LEFT JOIN alert_rules` on the `rule_id` of the metadata)
+is not only a deleted rule: it is also every GROUP incident (VEZHA-111: its metadata carries only the
+`group_id`, so the join finds no rule; the pin `a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers`
+stays) and an incident whose metadata is missing or unreadable. Closing those at the next evaluation would
+shorten the life of every group incident from 300 s to one message, which is a change of valid traffic and
+of group incidents (VEZHA-111's area), and telling a deleted rule from a group incident would mean reading
+the group metadata. The grace is never shorter than the minimum window of a rule (a compile-time
+assertion next to the constant: `ORPHAN_GRACE_SECS >= MIN_COOLDOWN_SECS`). The reason on the event stays the one fixed
+`AutoResolved` message, `Metric returned to normal range`. Owner note: a deleted rule's incident, and a
+group incident, still closes 300 s after it started whatever the metric does; changing that is a product
+decision for the group incidents (it needs the group's own cooldown to be read in the resolve query).
+
+What changed for traffic: only a rule with a stored cooldown BELOW 60 s (the API accepts 1 .. 86400 s,
+VEZHA-107): its incident now stays open for 60 s instead of its raw value. A cooldown of 60 s or more with
+a rule present closes at exactly the same age as before (the strict comparison is kept; the age is now taken
+from the database clock in the same statement, `EXTRACT(EPOCH FROM NOW() - started_at)`, and compared in Rust
+instead of in the `WHERE`). `ORPHAN_GRACE_SECS` is the old literal. The firing window and the snapshot window
+are unchanged.
+
+Tests (no test sleeps; the age of an incident is set on the database clock and the edges are placed 20 s
+either side of the window): `alert_eval::tests::dev113`. Plain (4): `the_effective_cooldown_is_what_is_configured_and_at_least_sixty_seconds`,
+`auto_resolve_uses_the_effective_cooldown_of_the_rule_for_10_60_and_600_seconds`,
+`an_incident_with_no_rule_follows_the_orphan_grace_of_300_seconds`,
+`firing_and_auto_resolve_ask_the_same_function_for_the_window_of_a_rule`. Database (2):
+`firing_and_auto_resolve_hold_the_same_window_for_cooldowns_of_10_60_and_600_seconds` (fires, resolves and
+fires again through `fire_incident` and `resolve_stale_incidents` for the three cooldowns),
+`an_incident_with_no_rule_closes_after_the_orphan_grace_whatever_the_metric_does` (deleted rule, group
+incident, no metadata: 280 s open, 320 s closed). On the tip, before the fix, the first database test failed
+at cooldown 10 (the 40 s old incident was closed while firing was still held back) and the second passed (it
+pins the 300 s). Two tests changed in place: `stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering`
+(the 40 s old incident of a 30 s rule now stays open, a 70 s old one closes) and the lifecycle test of suite 4
+`an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path` (a 1 s rule: it slept 1.3 s and
+now sets the incident's age to 70 s instead, since a 1 s cooldown is a 60 s window). The `PINNED_QUESTIONABLE`
+entry of suite 4 that pinned the defect now says FIXED and states the decision; no snapshot recorded it, so none
+was re-recorded. Planted failure: with the raw cooldown restored in `resolve_window_secs`, five tests fail (the
+three pure tests that compare the windows, the database test, and the stale-incidents test).
+
+QA of VEZHA-113 (`alert_eval::tests::qa113`, 6 more tests, 3 plain and 3 database, no sleeps). Both defects were
+reproduced on an export of the tip before the fix (a 40 s old incident of a 10 s rule was closed while firing was still
+held back; a deleted rule's incident stayed open at 280 s and closed at 320 s). The tests: a differential against the
+window the resolve query used to compute (every cooldown of 60 s or more, 60 .. `i32::MAX`, and the orphan: the same
+window and the same strict edge; the only windows that moved are the stored cooldowns below 60 s, to 60 s);
+ages that cannot be trusted (NaN, negative: clock skew) never close an incident; the old predicate
+(`started_at < NOW() - make_interval(..)`) and the new one (`EXTRACT(EPOCH FROM NOW() - started_at) > window`) agree
+in ONE statement at 1 s inside, exactly on and 1 s past the window up to `i32::MAX`; an incident with a NULL
+`started_at` or one in the future stays open, for a rule and for the orphan path; a stored cooldown of 0, a negative
+one or `i32::MAX` resolves on the clamped window (the column has no CHECK); and a scan of `alert_eval.rs` (comments
+excluded) that allows no raw `.max(60)`, no second `60`, only the three known `300` (the orphan grace and the two
+`unwrap_or(300)` that mirror the column DEFAULT 300 of an unreadable row) and that makes `fire_incident`,
+`fire_group_incident`, `copy_metric_snapshots` and `resolve_window_secs` name `effective_cooldown_secs`. Planted
+failures, each in a separate source copy and target directory: the raw cooldown restored in `resolve_window_secs` fails
+7 tests (4 plain, 3 database); the orphan treated as the minimum window (60 s) fails 3; the strict comparison flipped
+to `>=` at the edge fails 3 plain tests (the database tests keep a 20 s margin on purpose, the edge is the pure
+tests'); the group clamp written back as a raw `.max(60)` fails the scan. Owner notes: (1) a group incident still
+closes 300 s after it started whatever the group's own cooldown is (a group with a cooldown of 600 s is closed at
+300 s while firing stays held back for 600 s): the same inconsistency as the fixed one, left for groups because the
+resolve query does not read `alert_rule_groups`; (2) an incident whose `metadata_json` is not valid JSON makes the
+`::JSONB` cast of the resolve query fail, so no incident of that server is auto-resolved until it is fixed; the join
+expression is the one of before this ticket, so this is not a regression; (3) the resolve query now returns every
+open MetricAlert incident of the server on each message instead of only the stale ones (the index
+`idx_incidents_cooldown_window` covers `(cluster_id, server_id, type)`, the rows scanned are the same as before).
+Measured on a disposable Postgres with ONE server holding N young open incidents (the old and the new statement
+timed one after the other): N = 100: 9.7 ms old (0 rows), 5.9 ms new (100 rows); N = 1 000: 11.9 / 13.9 ms;
+N = 10 000: 61 / 87 ms; N = 50 000: 424 / 741 ms. One incident per rule and dimension per server is what the
+evaluator opens, so tens to a few hundreds in practice: the extra cost is a few milliseconds per message.
 
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 

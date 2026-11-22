@@ -181,11 +181,11 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- silently dead or wrong alerts -------------------------------------
     (
         "create_alert_rule_defaults / create_alert_rule_unknown_comparator_is_rejected / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
-        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and auto-resolve still uses the raw value: VEZHA-113); (3) warn / crit ordering: refused by VEZHA-115 for new input (0x00050025), a rule stored with a reversed pair is untouched and still reports critical early (crit is checked first). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
+        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and, since VEZHA-113, auto-resolve waits the same 60 s: one effective cooldown); (3) warn / crit ordering: refused by VEZHA-115 for new input (0x00050025), a rule stored with a reversed pair is untouched and still reports critical early (crit is checked first). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
     ),
     (
         "create_alert_rule_refuses_a_group_of_another_cluster / create_alert_rule_refuses_a_group_that_does_not_exist / update_alert_rule_refuses_a_group_of_another_cluster / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_refuses_a_target_user_outside_the_cluster",
-        "FIXED for new input by VEZHA-108 (this entry used to pin the gaps: a rule accepted any groupId, a group of ANOTHER cluster or one that does not exist, and any targetUserId): POST and PUT alert-rules now answer 400 0x00050023 for a groupId that is not a group of the rule's cluster (one answer, the same bytes, for a group of another cluster and for one that does not exist) and 400 0x00050024 for a targetUserId who is not a member of the cluster (owner, member, access-grant holder or platform admin: the dispatch's own check, VEZHA-132), checked after the 401/403/404 gates and the older body checks, before anything is written; PUT checks the target but still does not store it (VEZHA-119). A rule STORED before the check with such a reference is untouched: the evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist still never fires and nothing reports it (TESTING.md has the read-only SQL that finds them)",
+        "FIXED for new input by VEZHA-108 (this entry used to pin the gaps: a rule accepted any groupId, a group of ANOTHER cluster or one that does not exist, and any targetUserId): POST and PUT alert-rules now answer 400 0x00050023 for a groupId that is not a group of the rule's cluster (one answer, the same bytes, for a group of another cluster and for one that does not exist) and 400 0x00050024 for a targetUserId who is not a member of the cluster (owner, member, access-grant holder or platform admin: the dispatch's own check, VEZHA-132), checked after the 401/403/404 gates and the older body checks, before anything is written; PUT checks the target the same way and, since VEZHA-119, stores it. A rule STORED before the check with such a reference is untouched: the evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist still never fires and nothing reports it (TESTING.md has the read-only SQL that finds them)",
     ),
     (
         "alert_eval::tests::a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity",
@@ -197,7 +197,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "alert_eval::tests::a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_types_do_not_count / alert_eval::tests::stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering",
-        "firing clamps the cooldown to at least 60 s but auto-resolve uses the rule's raw cooldown_seconds (and 300 s when the rule is gone): a rule with a 30 s cooldown has its incident closed after 30 s, before the guard that prevents a duplicate has expired. An incident whose rule was deleted is closed 300 s later whatever the metric does. Proven by the evaluator tests (VEZHA-113)",
+        "FIXED by VEZHA-113 (this entry used to pin: firing clamped the cooldown to at least 60 s but auto-resolve used the rule's raw cooldown_seconds, so a rule with a 30 s cooldown had its incident closed after 30 s, before the guard that prevents a duplicate had expired): firing, the metric snapshots and auto-resolve all take the window from ONE function (`effective_cooldown_secs`, the configured cooldown, at least 60 s). What stays, by decision: an incident with no rule to ask (a deleted rule, a group incident, unreadable metadata) is closed 300 s after it started whatever the metric does; the 300 s is the named constant `ORPHAN_GRACE_SECS`, kept because group incidents take the same road (VEZHA-111 owns their metadata). Proven by `alert_eval::tests::dev113` and the evaluator tests above",
     ),
     (
         "alert_eval::tests::rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time",
@@ -217,8 +217,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED by VEZHA-117 (this entry used to pin that POST notifications/channels echoed `displayName` in its answer but never stored it: the probe showed channels with a display name 2 -> 2 and the next list showed null): the same INSERT now stores it, so the probe shows 2 -> 3, the answer shows the stored value and the list shows the same. The display name has exactly the rules of PUT display-name, which are the JSON extractor's alone: a string (a number, boolean, array or object is refused with the extractor's 422; `null` or an absent field means no name and stays NULL), with no length, trim or character rule, so an empty name is stored as `\"\"`, as PUT stores it. Unchanged: the answer's shape, authorisation first, the VEZHA-127 validation order and codes, the per-user cap. Proven by the snapshot and the tests in channel_config_route_tests (VEZHA-117)",
     ),
     (
-        "update_alert_rule_cannot_change_the_target_user_or_clear_the_group / update_group_cannot_clear_the_channels",
-        "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots (VEZHA-119)",
+        "update_alert_rule_null_clears_the_target_user_and_the_group / update_group_null_clears_the_channels",
+        "FIXED by VEZHA-119 (these two cases used to pin the defect under the names `update_alert_rule_cannot_change_the_target_user_or_clear_the_group` and `update_group_cannot_clear_the_channels`: `groupId: null` and an absent groupId were the same, so a rule could leave a group only by the group being deleted; the `targetUserId` of a rule update was checked and dropped; a group's channelsJson could not be cleared, COALESCE kept the old value): PUT of a rule or a group now tells an ABSENT field (keep) from an explicit `null` (clear) for `groupId`, `channelsJson` and the rule's `targetUserId`, and a rule update STORES a `targetUserId` that passed create's check (0x00050024). The probes show rules attached to a group 3 -> 2 and rules targeting the manager 1 -> 0; the group answer shows `channelsJson: null`. What stays: a blank `channelsJson` text clears like `null`; an empty text is still no uuid for an id; a rule GROUP has no target user (no column, no field on create), so a `targetUserId` in a group body is not a field. Proven by the snapshots and alert_rule_clear_tests (VEZHA-119)",
     ),
     (
         "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_and_audits_once / the_same_incident_names_its_server_alike_on_the_list_the_read_and_the_acknowledge_for_every_role (dedicated test)",
@@ -1062,7 +1062,7 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .json("{}")
             .own_db(),
-        case("update_alert_rule_cannot_change_the_target_user_or_clear_the_group", "PUT",
+        case("update_alert_rule_null_clears_the_target_user_and_the_group", "PUT",
             "/api/clusters/{cluster_id}/alert-rules/{manager_rule_id}")
             .bearer_of(Manager)
             .json(r#"{"targetUserId":null,"groupId":null}"#)
@@ -1290,7 +1290,7 @@ fn group_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .json(UPDATE_GROUP_BODY)
             .own_db(),
-        case("update_group_cannot_clear_the_channels", "PUT", GROUP)
+        case("update_group_null_clears_the_channels", "PUT", GROUP)
             .bearer_of(Manager)
             .json(r#"{"channelsJson":null}"#)
             .own_db(),
@@ -8366,9 +8366,14 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     );
 
     // 7. the metric returns to normal under a new session: the window restarts,
-    //    the third sample gives avg 1 < 5, and the incident (older than the
-    //    rule's 1 s cooldown) is closed by the evaluator
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    //    the third sample gives avg 1 < 5, and the incident (older than the window of the
+    //    rule: its 1 s cooldown is raised to 60 s, VEZHA-113) is closed by the evaluator. The age
+    //    is set on the database clock, nothing sleeps.
+    run_sql(
+        &built,
+        "UPDATE incidents SET started_at = NOW() - interval '70 seconds' WHERE server_id = '{server_id}'",
+    )
+    .await;
     for seq in 1..=3u64 {
         pipeline.send(
             web,
