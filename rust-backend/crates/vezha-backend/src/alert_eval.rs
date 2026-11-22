@@ -20,11 +20,18 @@
 //! label sets of one rule breach in the same message, the WORST breach decides the incident's
 //! level, value and dimension (VEZHA-112), never the iteration order: see `is_worse_breach`
 //! (highest severity, then the largest breach distance, then the smallest dimension hash).
+//!
+//! Auto-resolve (VEZHA-133) closes an incident only when this message POSITIVELY established
+//! that its condition does not breach: the series was evaluated (a window average exists, the
+//! rule's metric and dimension filter matched) and the average is clear of the thresholds. A
+//! message that could not evaluate the series (the window of a new agent session reports nothing
+//! for its first two samples, the message carries no sample of the metric or dimension, ingest
+//! dropped the sample) is INDETERMINATE and resolves nothing: see `Verdicts`.
 
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -155,6 +162,83 @@ fn keep_worst_breach(triggers: &mut HashMap<Uuid, RuleTrigger>, candidate: RuleT
         }
         std::collections::hash_map::Entry::Vacant(slot) => {
             slot.insert(candidate);
+        }
+    }
+}
+
+/// What one message established about the conditions of the rules (VEZHA-133): the input of
+/// auto-resolve. `triggers` only says which rules breached; a rule that is absent from it may be
+/// clear or may simply not have been evaluated (the window of a new agent session reports no
+/// average for its first two samples, `update_window_and_get_avg`), and auto-resolve must tell
+/// the two apart.
+///
+/// A series (rule, dimension) is
+///
+/// * clear: evaluated on this message (the average exists and the rule's metric and dimension
+///   filter matched) and under every enabled threshold;
+/// * breaching: evaluated and at or past a threshold;
+/// * indeterminate: everything else; it has no entry at all.
+#[derive(Default)]
+struct Verdicts {
+    rules: HashMap<Uuid, RuleVerdict>,
+}
+
+#[derive(Default)]
+struct RuleVerdict {
+    /// Dimension hashes evaluated and breaching.
+    breaching: HashSet<String>,
+    /// Dimension hashes evaluated and not breaching.
+    clear: HashSet<String>,
+}
+
+impl Verdicts {
+    /// The rule's condition was evaluated for this dimension on this message.
+    fn record(&mut self, rule_id: Uuid, dim_hash: &str, breached: bool) {
+        let verdict = self.rules.entry(rule_id).or_default();
+        let side = if breached {
+            &mut verdict.breaching
+        } else {
+            &mut verdict.clear
+        };
+        side.insert(dim_hash.to_string());
+    }
+
+    /// This dimension of the rule was evaluated and does not breach.
+    fn dimension_is_clear(&self, rule_id: Uuid, dim_hash: &str) -> bool {
+        self.rules
+            .get(&rule_id)
+            .is_some_and(|v| v.clear.contains(dim_hash) && !v.breaching.contains(dim_hash))
+    }
+
+    /// The rule was evaluated on at least one dimension and none of them breaches.
+    fn rule_is_clear(&self, rule_id: Uuid) -> bool {
+        self.rules
+            .get(&rule_id)
+            .is_some_and(|v| v.breaching.is_empty() && !v.clear.is_empty())
+    }
+
+    /// May the incident described by `metadata_json` (of the rule `rule_id`, when the rule still
+    /// exists) be auto-resolved on this message?
+    ///
+    /// * a rule incident: when its dimension (the `dim_hash` of its metadata) is clear; an
+    ///   incident from before VEZHA-110 has no dimension and needs the whole rule clear;
+    /// * an incident with no rule to evaluate (a deleted rule, VEZHA-113; no readable metadata;
+    ///   a group incident, which carries no rule id, VEZHA-111): there is no condition to be
+    ///   indeterminate about, so it is resolved exactly as before this ticket.
+    fn may_resolve(&self, rule_id: Option<Uuid>, metadata_json: Option<&str>) -> bool {
+        let Some(rule_id) = rule_id else {
+            return true;
+        };
+        let dim_hash = metadata_json
+            .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+            .and_then(|m| {
+                m.get("dim_hash")
+                    .and_then(|d| d.as_str())
+                    .map(str::to_owned)
+            });
+        match dim_hash {
+            Some(dim_hash) => self.dimension_is_clear(rule_id, &dim_hash),
+            None => self.rule_is_clear(rule_id),
         }
     }
 }
@@ -640,6 +724,7 @@ async fn evaluate(
     rules: &[AlertRule],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut triggers: HashMap<Uuid, RuleTrigger> = HashMap::new();
+    let mut verdicts = Verdicts::default();
     let default_window = 10;
 
     for metric in &telemetry.metrics {
@@ -675,7 +760,9 @@ async fn evaluate(
             ) {
                 continue;
             }
-            if let Some(severity) = evaluate_threshold(rule, avg) {
+            let breach = evaluate_threshold(rule, avg);
+            verdicts.record(rule.id, &dim_hash, breach.is_some());
+            if let Some(severity) = breach {
                 keep_worst_breach(
                     &mut triggers,
                     RuleTrigger {
@@ -712,8 +799,9 @@ async fn evaluate(
     // AND-group logic
     evaluate_groups(db, nats, rules, &triggers, telemetry).await;
 
-    // Auto-resolve incidents past cooldown that are no longer triggering
-    resolve_stale_incidents(db, metrics_db, nats, telemetry, &triggers).await;
+    // Auto-resolve incidents past cooldown whose condition this message found clear (VEZHA-133:
+    // an indeterminate evaluation resolves nothing)
+    resolve_stale_incidents(db, metrics_db, nats, telemetry, &verdicts).await;
 
     Ok(())
 }
@@ -1219,7 +1307,7 @@ async fn resolve_stale_incidents(
     metrics_db: &PgClient,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
-    triggers: &HashMap<Uuid, RuleTrigger>,
+    verdicts: &Verdicts,
 ) {
     let cluster_id = match telemetry.cluster_id {
         Some(id) => id,
@@ -1256,11 +1344,10 @@ async fn resolve_stale_incidents(
         let incident_id: Uuid = row.get("id");
         let rule_id: Option<Uuid> = row.try_get("rule_id").ok().flatten();
 
-        let still_triggering = rule_id
-            .map(|rid| triggers.contains_key(&rid))
-            .unwrap_or(false);
-
-        if still_triggering {
+        // Only a series this message found clear is resolved (VEZHA-133); a breaching or an
+        // indeterminate one stays open.
+        let metadata_json: Option<String> = row.try_get("metadata_json").ok().flatten();
+        if !verdicts.may_resolve(rule_id, metadata_json.as_deref()) {
             continue;
         }
 

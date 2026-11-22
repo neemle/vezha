@@ -1,0 +1,38 @@
+== opened
+event AlertTriggered "Metric cpu.total Warning threshold breached: avg=99.00, threshold=80"
+incident title="cpu.total Warning threshold breached" type=MetricAlert severity=Warning global=false ended=false metadata={"rule_id":"<rule>","metric_key":"cpu.total","avg_value":99.0,"threshold":80,"dim_hash":"default"}
+nats vezha.incident.started {"avg_value":99.0,"cluster_id":"<cluster>","incident_id":"<incident-1>","metric_key":"cpu.total","server_id":"<server>","severity":"Warning","threshold":80,"user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Email","config_json":"{\"email\":\"owner@vezha.test\"}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Telegram","config_json":"{\"chat_id\":424242}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+== still breaching
+event AlertTriggered "Metric cpu.total Warning threshold breached: avg=99.00, threshold=80"
+incident title="cpu.total Warning threshold breached" type=MetricAlert severity=Warning global=false ended=false metadata={"rule_id":"<rule>","metric_key":"cpu.total","avg_value":99.0,"threshold":80,"dim_hash":"default"}
+nats vezha.incident.started {"avg_value":99.0,"cluster_id":"<cluster>","incident_id":"<incident-1>","metric_key":"cpu.total","server_id":"<server>","severity":"Warning","threshold":80,"user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Email","config_json":"{\"email\":\"owner@vezha.test\"}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Telegram","config_json":"{\"chat_id\":424242}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+== recovered, inside the cooldown
+event AlertTriggered "Metric cpu.total Warning threshold breached: avg=99.00, threshold=80"
+incident title="cpu.total Warning threshold breached" type=MetricAlert severity=Warning global=false ended=false metadata={"rule_id":"<rule>","metric_key":"cpu.total","avg_value":99.0,"threshold":80,"dim_hash":"default"}
+nats vezha.incident.started {"avg_value":99.0,"cluster_id":"<cluster>","incident_id":"<incident-1>","metric_key":"cpu.total","server_id":"<server>","severity":"Warning","threshold":80,"user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Email","config_json":"{\"email\":\"owner@vezha.test\"}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Telegram","config_json":"{\"chat_id\":424242}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+== resolved
+event AlertTriggered "Metric cpu.total Warning threshold breached: avg=99.00, threshold=80"
+event AutoResolved "Metric returned to normal range"
+incident title="cpu.total Warning threshold breached" type=MetricAlert severity=Warning global=false ended=true metadata={"rule_id":"<rule>","metric_key":"cpu.total","avg_value":99.0,"threshold":80,"dim_hash":"default"}
+nats vezha.incident.resolved {"cluster_id":"<cluster>","incident_id":"<incident-1>","server_id":"<server>"}
+nats vezha.incident.started {"avg_value":99.0,"cluster_id":"<cluster>","incident_id":"<incident-1>","metric_key":"cpu.total","server_id":"<server>","severity":"Warning","threshold":80,"user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Email","config_json":"{\"email\":\"owner@vezha.test\"}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Telegram","config_json":"{\"chat_id\":424242}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total returned to normal range\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Email","config_json":"{\"email\":\"owner@vezha.test\"}","subject":"Resolved: cpu.total","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total returned to normal range\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Telegram","config_json":"{\"chat_id\":424242}","subject":"Resolved: cpu.total","user_id":"<owner>"}
+== after
+event AlertTriggered "Metric cpu.total Warning threshold breached: avg=99.00, threshold=80"
+event AutoResolved "Metric returned to normal range"
+incident title="cpu.total Warning threshold breached" type=MetricAlert severity=Warning global=false ended=true metadata={"rule_id":"<rule>","metric_key":"cpu.total","avg_value":99.0,"threshold":80,"dim_hash":"default"}
+nats vezha.incident.resolved {"cluster_id":"<cluster>","incident_id":"<incident-1>","server_id":"<server>"}
+nats vezha.incident.started {"avg_value":99.0,"cluster_id":"<cluster>","incident_id":"<incident-1>","metric_key":"cpu.total","server_id":"<server>","severity":"Warning","threshold":80,"user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Email","config_json":"{\"email\":\"owner@vezha.test\"}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total avg=99.00, threshold=80\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Telegram","config_json":"{\"chat_id\":424242}","subject":"Alert: cpu.total Warning threshold","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total returned to normal range\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Email","config_json":"{\"email\":\"owner@vezha.test\"}","subject":"Resolved: cpu.total","user_id":"<owner>"}
+nats vezha.notification.request {"body":"Server web-01: cpu.total returned to normal range\nIncident ID: <incident-1>\n\nView incident: https://app.vezha.io/clusters/<cluster>/incidents/<incident-1>","channel_type":"Telegram","config_json":"{\"chat_id\":424242}","subject":"Resolved: cpu.total","user_id":"<owner>"}
