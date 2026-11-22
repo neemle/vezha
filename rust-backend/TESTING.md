@@ -6053,6 +6053,58 @@ route at all, so the new 400/409 of `POST global-geo-blocks` have no documented 
 `geo_blocks.customer_id` is NOT NULL and the global blocks live in their own table with their own raw
 `UNIQUE (level, code, block_type)`, so the NULL-customer case of the per-user index does not exist.
 
+### Licence duration: every boundary through the route (VEZHA-79)
+
+Found by VEZHA-46 (suite 3): `POST /api/platform-admin/licenses` cast `durationMonths` with `as u32` and
+the month addition panicked for -1, `i32::MIN`, 4000000 and `i32::MAX`. Step 0 on the tip
+(`09ce9f71`) read `create_license`, `src/license_duration.rs` and the pin, and ran every boundary through
+the real route: **the defect was already fixed by VEZHA-130** (the range, its 400 `0x0008003A`, the end date
+past the last supported date `0x0008003B`, and `datetime::add_months`, which returns `None` instead of
+panicking), so the duration needed no handler change (the only handler changes of VEZHA-79 are the
+start-date mappings below), no swagger and no snapshot. What it adds is the proof of
+every boundary in one database-tier test, `every_boundary_of_a_licence_duration_is_answered_and_none_panics`
+(`src/http_characterization_admin_tests.rs`), each request run under `catch_unwind` so a panic would fail
+the test by name.
+
+| `durationMonths` | answer (tip, unchanged) |
+| --- | --- |
+| -1, `i32::MIN`, 1201, 1202, 4000000, `i32::MAX` | 400 `0x0008003A` "durationMonths must be between 0 and 1200", one fixed text, the value is never echoed |
+| 0, 1, 1199, 1200 (with starts on the 29th to 31st, leap years) | 201; the stored row and the answer agree; the end date equals the one Postgres computes for the same month addition |
+| past the `i32` range (2147483648, -2147483649, `i64::MIN`/`MAX`, `u64::MAX`), fractions (`1.5`, `12.0`, `1e30`), string, `""`, `null`, `true`, array, object, field absent | 422 text/plain from the body extractor (it names the value; not in the `{code,error}` envelope, see the pin), before the handler and so before authentication |
+| -1 with no token / as a cluster owner | 401 / 403 (the duration is never looked at); -1 with an invalid level is still `0x0008002A`; 1201 for an unknown customer is `0x0008003A` (checked before the database); 12 for an unknown customer is still `0x00080092` |
+
+No refusal writes a row (the licence count is read before and after), and the accepted ones add exactly one
+row each. Decision: the range stays 0 to 1200 months (VEZHA-130: 0 is kept because it always was valid and
+the licence-label tests rely on it; the frontend offers 1 to 24, 1200 is the longest the fixtures use), and
+the code stays `0x0008003A` (nothing new was allocated). The `PINNED_QUESTIONABLE` row for
+`create_license_zero_months_ends_the_day_it_starts` already recorded the VEZHA-130 behaviour, no snapshot
+recorded the panic, so nothing was re-recorded. Planted failure: the `as u32` cast restored in place of the
+range check is caught by the new test (and by VEZHA-130's own).
+
+QA of VEZHA-79 probed the other input of the end-date arithmetic, the start date, and found one defect
+the duration range does not cover: a `startDate` earlier than the first date Postgres can store (24
+November 4714 BC; the facade accepts years down to -262143) passed the checks and the `INSERT` failed
+with SQLSTATE 22008, a **500** `0x00FF0002` "failed to create license". It is now the 400
+`0x0008002C` "invalid start_date" of any other start date that is not valid (`license_insert_error`
+maps 22008; nothing is written). The test `every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500`
+covers the start date forms (absent, `null`, the far past, 4714 BC and the day before it, the first and
+last supported years, text that is not a date, a non-string), every level (`Total`, `Level360`,
+`Level720`, `Free`) with 0 and 1200 months, the last supported start (`+262142-12-31`: 0 months fits,
+1 month is `0x0008003B`), and the default start (read back from the answer, so no clock dependence); it
+also pins that the extractor's 422 comes before authentication.
+
+The sibling route `POST /api/platform-admin/servers/{server_id}/issue-license` (VEZHA-85) parses its dates
+with the same reader and writes them in the one statement `ISSUE_LICENSE_SQL`; the TL review of VEZHA-79
+probed it and it had the same 500 for a start before 4714 BC (it does not share `license_insert_error`).
+`issue_license_error` now maps 22008 to that route's own 400 `0x00080035` "invalid start_date" (the end date
+is never before the start date, so a date out of range is always the start date; the statement is one, so
+nothing is written), pinned by
+`a_start_date_before_4714_bc_is_refused_by_the_issue_route_and_nothing_is_written` (both ids of the
+fixture, `catch_unwind`, the state of licences, assignments, ingest mode and audit unchanged, the first
+storable day still issued). The response shape is unchanged and the swagger text of that route lists only
+its 201 (not touched). Left alone: the 422 text/plain of the body extractor before authentication (the
+VEZHA-94 family).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

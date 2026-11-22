@@ -205,7 +205,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "create_license_zero_months_ends_the_day_it_starts / create_license_for_a_blocked_customer_is_accepted",
-        "durationMonths is validated only for a range since VEZHA-130 (0 to 1200, else 400 0x0008003A; 0 gives a licence that ends the day it starts) and there is no check of the customer's state (blocked and deleted customers can be given licences); CODE READING ONLY, no case omits startDate: the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made (VEZHA-79, VEZHA-92)",
+        "durationMonths is validated only for a range since VEZHA-130 (0 to 1200, else 400 0x0008003A; 0 gives a licence that ends the day it starts; anything that is not an i32 is the extractor's text/plain 422) and there is no check of the customer's state (blocked and deleted customers can be given licences); the panic on a negative or huge durationMonths that VEZHA-79 reported was already fixed by VEZHA-130 (no pin recorded it any more), and VEZHA-79 pins every boundary value in every_boundary_of_a_licence_duration_is_answered_and_none_panics; CODE READING ONLY, no case omits startDate: the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made (VEZHA-92)",
     ),
     (
         "create_geo_block_for_a_deleted_user_is_accepted / delete_geo_block_of_another_customer_is_accepted_by_id_alone",
@@ -3393,6 +3393,590 @@ async fn a_licence_that_would_end_past_the_last_supported_date_is_a_400() {
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     assert_eq!(created.json()["endDate"], "+262142-12-31");
+}
+
+/// VEZHA-79: every boundary value of `durationMonths` through the real route, on the tip (the
+/// defect itself, the `as u32` cast and the panicking month addition, was fixed by VEZHA-130
+/// and nothing here panics). Three kinds of answer, and in none of the refusals is a row
+/// written: the handler's own 400 for a number outside 0 to 1200 (code 0x0008003A, one fixed
+/// text, the value is never echoed); the extractor's text/plain 422 for what is not an `i32`
+/// at all (a number past the `i32` range, a fraction, a string, `null`, a boolean, an array,
+/// an object, no field), which runs before the handler and so before authentication (the serde
+/// message names the value: extractor errors are not in the `{code,error}` envelope, see
+/// PINNED_QUESTIONABLE); and the 201 of the range 0 to 1200 with an end date that equals the
+/// one Postgres computes for the same month addition (the arithmetic the licence has always
+/// had: the day is clamped to the end of a shorter month).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_boundary_of_a_licence_duration_is_answered_and_none_panics() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let count = || scalar(&built, "SELECT count(*)::text FROM licenses");
+    let body_with = |duration: &str| {
+        format!(
+            r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{duration},"startDate":"2020-01-01"}}"#
+        )
+    };
+    let post = |who: Option<Who>, body: String| {
+        let built = &built;
+        async move {
+            std::panic::AssertUnwindSafe(call(built, who, "POST", LICENSES, Some(&body)))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| panic!("the handler panicked on {body}"))
+        }
+    };
+    let before = count().await;
+
+    // 1. outside the range: the handler's 400, the same body for every value
+    for months in ["-1", "-2147483648", "1201", "1202", "4000000", "2147483647"] {
+        let refused = post(Some(Who::Admin), body_with(months)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{months}");
+        assert_eq!(
+            refused.json(),
+            serde_json::json!({
+                "code": "0x0008003A",
+                "error": "durationMonths must be between 0 and 1200"
+            }),
+            "{months}"
+        );
+    }
+
+    // 2. not an i32: the extractor's text/plain 422 (the serde message, which names the value)
+    for (duration, message) in [
+        (
+            "2147483648",
+            "invalid value: integer `2147483648`, expected i32",
+        ),
+        (
+            "-2147483649",
+            "invalid value: integer `-2147483649`, expected i32",
+        ),
+        (
+            "9223372036854775807",
+            "invalid value: integer `9223372036854775807`, expected i32",
+        ),
+        (
+            "-9223372036854775808",
+            "invalid value: integer `-9223372036854775808`, expected i32",
+        ),
+        (
+            "18446744073709551615",
+            "invalid value: integer `18446744073709551615`, expected i32",
+        ),
+        ("1e30", "invalid type: floating point `1e+30`, expected i32"),
+        ("1.5", "invalid type: floating point `1.5`, expected i32"),
+        ("12.0", "invalid type: floating point `12.0`, expected i32"),
+        ("\"12\"", "invalid type: string \"12\", expected i32"),
+        ("\"\"", "invalid type: string \"\", expected i32"),
+        ("null", "invalid type: null, expected i32"),
+        ("true", "invalid type: boolean `true`, expected i32"),
+        ("[12]", "invalid type: sequence, expected i32"),
+        ("{}", "invalid type: map, expected i32"),
+    ] {
+        let refused = post(Some(Who::Admin), body_with(duration)).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{duration}: {}",
+            refused.text()
+        );
+        assert_eq!(
+            refused.header("content-type"),
+            Some("text/plain; charset=utf-8"),
+            "{duration}"
+        );
+        let text = refused.text();
+        let expected_head = format!(
+            "Failed to deserialize the JSON body into the target type: durationMonths: {message} at line 1 column "
+        );
+        let column = text.strip_prefix(&expected_head);
+        assert!(
+            column.is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())),
+            "{duration}: {text}"
+        );
+    }
+    let absent = post(
+        Some(Who::Admin),
+        r#"{"customerId":"{owner_user_id}","level":"Total","startDate":"2020-01-01"}"#.to_string(),
+    )
+    .await;
+    assert_eq!(absent.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        absent.text().starts_with(
+            "Failed to deserialize the JSON body into the target type: missing field `durationMonths` at line 1 column "
+        ),
+        "{}",
+        absent.text()
+    );
+
+    // 3. the checks around it keep their order: authentication first, then the level, then the
+    // duration (before any database access: an unknown customer does not matter), then the
+    // customer
+    let anonymous = post(None, body_with("-1")).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_ne!(code_of(&anonymous).as_deref(), Some("0x0008003A"));
+    let owner = post(Some(Who::Owner), body_with("-1")).await;
+    assert_eq!(owner.status, StatusCode::FORBIDDEN);
+    assert_ne!(code_of(&owner).as_deref(), Some("0x0008003A"));
+    let bad_level = post(
+        Some(Who::Admin),
+        r#"{"customerId":"{owner_user_id}","level":"Platinum","durationMonths":-1,"startDate":"2020-01-01"}"#.to_string(),
+    )
+    .await;
+    assert_eq!(bad_level.status, StatusCode::BAD_REQUEST);
+    assert_eq!(code_of(&bad_level).as_deref(), Some("0x0008002A"));
+    let unknown_customer_bad_duration = post(
+        Some(Who::Admin),
+        r#"{"customerId":"00000000-0000-4000-8000-00000000dead","level":"Total","durationMonths":1201,"startDate":"2020-01-01"}"#.to_string(),
+    )
+    .await;
+    assert_eq!(
+        unknown_customer_bad_duration.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        code_of(&unknown_customer_bad_duration).as_deref(),
+        Some("0x0008003A")
+    );
+    let unknown_customer = post(
+        Some(Who::Admin),
+        r#"{"customerId":"00000000-0000-4000-8000-00000000dead","level":"Total","durationMonths":12,"startDate":"2020-01-01"}"#.to_string(),
+    )
+    .await;
+    assert_eq!(unknown_customer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(code_of(&unknown_customer).as_deref(), Some("0x00080092"));
+
+    assert_eq!(count().await, before, "no refusal wrote a licence");
+
+    // 4. inside the range: 201, the stored row and the answer agree, and the end date is the
+    // one Postgres computes (and the literal that was always the answer)
+    let valid = [
+        (0, "2020-06-15", "2020-06-15"),
+        (1, "2020-01-01", "2020-02-01"),
+        (1, "2020-01-31", "2020-02-29"),
+        (1, "2021-01-31", "2021-02-28"),
+        (2, "2020-12-31", "2021-02-28"),
+        (12, "2020-02-29", "2021-02-28"),
+        (24, "2020-02-29", "2022-02-28"),
+        (48, "2020-02-29", "2024-02-29"),
+        (1199, "2020-01-01", "2119-12-01"),
+        (1200, "2020-01-01", "2120-01-01"),
+        (1200, "2020-02-29", "2120-02-29"),
+    ];
+    for (months, start, end) in valid {
+        let body = format!(
+            r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months},"startDate":"{start}"}}"#
+        );
+        let created = post(Some(Who::Admin), body).await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{months} from {start}: {}",
+            created.text()
+        );
+        let json = created.json();
+        assert_eq!(json["durationMonths"], months, "{months} from {start}");
+        assert_eq!(json["startDate"], start, "{months} from {start}");
+        assert_eq!(json["endDate"], end, "{months} from {start}");
+        let id = json["id"].as_str().expect("the id");
+        let stored = scalar(
+            &built,
+            &format!(
+                "SELECT duration_months::text || ' ' || start_date::text || ' ' || end_date::text FROM licenses WHERE id = '{id}'"
+            ),
+        )
+        .await;
+        assert_eq!(stored, format!("{months} {start} {end}"), "the stored row");
+        let postgres = scalar(
+            &built,
+            &format!("SELECT (DATE '{start}' + interval '{months} months')::date::text"),
+        )
+        .await;
+        assert_eq!(
+            postgres, end,
+            "Postgres adds {months} months to {start} the same way"
+        );
+    }
+    assert_eq!(
+        count().await,
+        (before.parse::<usize>().unwrap() + valid.len()).to_string(),
+        "one row per accepted licence"
+    );
+}
+
+/// VEZHA-79 (QA): the start date is the other input of the end-date arithmetic. Every form of it
+/// (absent, `null`, the far past, the first and last supported dates, text that is not a date)
+/// through the real route, with every level and with durations at the ends of the range: no
+/// panic and no 500, and a 201 stores exactly the end date Postgres adds for the same months.
+/// Nothing here depends on the clock: the default start (tomorrow) is read back from the answer.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_start_date_form_of_a_licence_is_answered_without_a_panic_or_a_500() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let count = || scalar(&built, "SELECT count(*)::text FROM licenses");
+    let post = |body: String| {
+        let built = &built;
+        async move {
+            std::panic::AssertUnwindSafe(call(
+                built,
+                Some(Who::Admin),
+                "POST",
+                LICENSES,
+                Some(&body),
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| panic!("the handler panicked on {body}"))
+        }
+    };
+    let with = |level: &str, months: i64, start: &str| {
+        format!(
+            r#"{{"customerId":"{{owner_user_id}}","level":"{level}","durationMonths":{months},{start}}}"#
+        )
+    };
+    let before = count().await.parse::<usize>().unwrap();
+    let mut accepted = 0usize;
+
+    // 1. no start date at all, or `null`: the database's tomorrow; the end date is Postgres's
+    for (months, start) in [
+        (0, ""),
+        (1, ""),
+        (12, ""),
+        (1200, ""),
+        (0, r#""startDate":null"#),
+        (1200, r#""startDate":null"#),
+    ] {
+        let body = if start.is_empty() {
+            format!(
+                r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months}}}"#
+            )
+        } else {
+            with("Total", months, start)
+        };
+        let created = post(body).await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{months} {start}: {}",
+            created.text()
+        );
+        let json = created.json();
+        let start_date = json["startDate"]
+            .as_str()
+            .expect("the start date")
+            .to_string();
+        let postgres = scalar(
+            &built,
+            &format!("SELECT (DATE '{start_date}' + interval '{months} months')::date::text"),
+        )
+        .await;
+        assert_eq!(
+            json["endDate"],
+            postgres.as_str(),
+            "{months} months from the default start"
+        );
+        let tomorrow = scalar(&built, "SELECT (CURRENT_DATE + 1)::text").await;
+        let today = scalar(&built, "SELECT CURRENT_DATE::text").await;
+        assert!(
+            start_date == tomorrow || start_date == today,
+            "the default start is the database's tomorrow: {start_date}"
+        );
+        accepted += 1;
+    }
+
+    // 2. dates in the past and at both ends of the supported range, with the ends of the
+    // duration range: never a panic, never a 500; every 201 equals Postgres's own addition and
+    // every 400 is one of the route's own codes
+    for start in [
+        "1900-01-01",
+        "0001-01-01",
+        "0000-01-01",
+        "-0001-12-31",
+        "-4712-01-01",
+        "-4713-01-01",
+        "-100000-01-01",
+        "-262143-01-01",
+        "-262143-12-31",
+        "+262142-12-31",
+        "+262142-12-30",
+        "+262141-12-31",
+        "+262142-01-01",
+        "+262142-01-31",
+        "9999-12-31",
+        "+10000-01-31",
+    ] {
+        for months in [0, 1, 12, 13, 1199, 1200] {
+            let body = with("Total", months, &format!(r#""startDate":"{start}""#));
+            let answer = post(body).await;
+            match answer.status {
+                StatusCode::CREATED => {
+                    accepted += 1;
+                    let json = answer.json();
+                    assert_eq!(json["startDate"], start, "{months} from {start}");
+                    let id = json["id"].as_str().expect("the id");
+                    // the stored row reads back (the answer was built from it)
+                    assert_eq!(
+                        scalar(
+                            &built,
+                            &format!("SELECT count(*)::text FROM licenses WHERE id = '{id}'")
+                        )
+                        .await,
+                        "1"
+                    );
+                    // Postgres counts a date before year 1 as BC; the addition in days
+                    // is the same, so compare only where the spelling is the same
+                    if !start.starts_with('-')
+                        && !start.starts_with('+')
+                        && !start.starts_with("0000")
+                    {
+                        let postgres = scalar(
+                            &built,
+                            &format!(
+                                "SELECT (DATE '{start}' + interval '{months} months')::date::text"
+                            ),
+                        )
+                        .await;
+                        // the route signs a year past 9999 (+10000-01-31), Postgres does not
+                        let end = json["endDate"].as_str().expect("the end date");
+                        assert_eq!(
+                            end.trim_start_matches('+'),
+                            postgres,
+                            "{months} from {start}"
+                        );
+                    }
+                }
+                StatusCode::BAD_REQUEST => {
+                    let code = code_of(&answer);
+                    assert!(
+                        matches!(code.as_deref(), Some("0x0008003B") | Some("0x0008002C")),
+                        "{months} from {start}: {}",
+                        answer.text()
+                    );
+                }
+                other => panic!("{months} from {start}: {other} {}", answer.text()),
+            }
+        }
+    }
+
+    // 2b. a start before the first date Postgres can store (4714 BC) is the 400 of an
+    // invalid start date (it was a 500 from the database: found by this test), the first
+    // storable day is accepted
+    for start in [
+        "-4713-01-01",
+        "-4713-11-23",
+        "-100000-01-01",
+        "-262143-01-01",
+    ] {
+        for months in [0, 1, 1200] {
+            let refused = post(with("Total", months, &format!(r#""startDate":"{start}""#))).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::BAD_REQUEST,
+                "{months} from {start}: {}",
+                refused.text()
+            );
+            assert_eq!(
+                refused.json(),
+                serde_json::json!({"code": "0x0008002C", "error": "invalid start_date"}),
+                "{months} from {start}"
+            );
+        }
+    }
+    // (Postgres's first date is 24 November 4714 BC, year -4713 in this notation)
+    let earliest = post(with("Total", 1, r#""startDate":"-4713-11-24""#)).await;
+    assert_eq!(earliest.status, StatusCode::CREATED, "{}", earliest.text());
+    accepted += 1;
+
+    // 3. the last supported start: 0 months fits, 1 month does not (the end-date code)
+    let last = post(with("Total", 0, r#""startDate":"+262142-12-31""#)).await;
+    assert_eq!(last.status, StatusCode::CREATED, "{}", last.text());
+    accepted += 1;
+    let one_more = post(with("Total", 1, r#""startDate":"+262142-12-31""#)).await;
+    assert_eq!(one_more.status, StatusCode::BAD_REQUEST);
+    assert_eq!(code_of(&one_more).as_deref(), Some("0x0008003B"));
+    let widest = post(with("Total", 1200, r#""startDate":"+262142-12-31""#)).await;
+    assert_eq!(widest.status, StatusCode::BAD_REQUEST);
+    assert_eq!(code_of(&widest).as_deref(), Some("0x0008003B"));
+
+    // 4. text that is not a date is the route's 400 (0x0008002C), a non-string is the extractor's
+    for bad in [
+        r#""""#,
+        r#""abc""#,
+        r#""2020-13-01""#,
+        r#""2020-02-30""#,
+        r#""2019-02-29""#,
+        r#""2020-01-01T00:00:00Z""#,
+        r#""01/02/2020""#,
+        r#""+262143-01-01""#,
+        r#""-262144-01-01""#,
+        r#""+9999999999999999999-01-01""#,
+        r#""２０２０-01-01""#,
+        r#""2020-01-01\u0000""#,
+    ] {
+        let answer = post(with("Total", 1, &format!(r#""startDate":{bad}"#))).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::BAD_REQUEST,
+            "{bad}: {}",
+            answer.text()
+        );
+        assert_eq!(code_of(&answer).as_deref(), Some("0x0008002C"), "{bad}");
+    }
+    // the spellings the date reader is lenient about (chrono's `%m` took one digit; surrounding
+    // blanks are not asked about here): whichever way it goes, never a panic and never a 500
+    for odd in [r#""2020-1-1""#, r#"" 2020-01-01""#, r#""2020-01-01 ""#] {
+        let answer = post(with("Total", 1, &format!(r#""startDate":{odd}"#))).await;
+        match answer.status {
+            StatusCode::CREATED => accepted += 1,
+            StatusCode::BAD_REQUEST => {
+                assert_eq!(code_of(&answer).as_deref(), Some("0x0008002C"), "{odd}")
+            }
+            other => panic!("{odd}: {other} {}", answer.text()),
+        }
+    }
+    for bad in ["20200101", "true", "[]", "{}", "1.5"] {
+        let answer = post(with("Total", 1, &format!(r#""startDate":{bad}"#))).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            answer.text()
+        );
+    }
+    // the extractor runs before authentication: an unauthenticated caller gets the same 422
+    // text/plain for a body that does not fit (the owner note of VEZHA-94's family), not a 401
+    let anonymous = call(
+        &built,
+        None,
+        "POST",
+        LICENSES,
+        Some(&with("Total", 1, r#""startDate":true"#)),
+    )
+    .await;
+    assert_eq!(anonymous.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        anonymous.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+
+    // 5. every level with the shortest and the longest duration: the level is stored as given
+    for level in ["Total", "Level360", "Level720", "Free"] {
+        for months in [0, 1200] {
+            let created = post(with(level, months, r#""startDate":"2020-03-31""#)).await;
+            assert_eq!(
+                created.status,
+                StatusCode::CREATED,
+                "{level} {months}: {}",
+                created.text()
+            );
+            assert_eq!(created.json()["level"], level);
+            accepted += 1;
+        }
+    }
+    // the two spellings the other licence routes know (360, 720) are not accepted here, nor
+    // is any other text: the 400 of the level comes before the duration
+    for level in ["360", "720", "total", "", "Platinum", "Total "] {
+        let refused = post(with(level, 1, r#""startDate":"2020-03-31""#)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{level:?}");
+        assert_eq!(
+            code_of(&refused).as_deref(),
+            Some("0x0008002A"),
+            "{level:?}"
+        );
+    }
+
+    // 6. the licences written are exactly the accepted ones
+    let rows = count().await.parse::<usize>().unwrap();
+    assert_eq!(
+        rows,
+        before + accepted,
+        "the table holds one row per 201 and nothing else"
+    );
+}
+
+/// VEZHA-79 (TL): the sibling route reads the start date with the same reader and writes it in
+/// ONE statement (`ISSUE_LICENSE_SQL`), so a start before the first date Postgres can store
+/// (24 November 4714 BC) reached the database there too and was a 500 `0x00FF0002`. It is the
+/// route's own 400 `0x00080035` (the text of every other invalid start date), nothing is
+/// written (not the licence, the assignment, the deactivation of the current one, the ingest
+/// mode, the audit) and the first storable day is still issued. Every request runs under
+/// `catch_unwind`: a panic would be a failed test, not a dead test run.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_start_date_before_4714_bc_is_refused_by_the_issue_route_and_nothing_is_written() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = issue_state(&built).await;
+    let run = |path: &'static str, start: &str, end: &str| {
+        let (built, start, end) = (&built, start.to_string(), end.to_string());
+        async move {
+            std::panic::AssertUnwindSafe(issue(built, path, "Total", &start, &end))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| panic!("the handler panicked on {start}..{end}"))
+        }
+    };
+    for (start, end) in [
+        ("-4713-01-01", "2020-01-01"),
+        ("-4713-11-23", "2020-01-01"),
+        ("-4713-11-23", "-4713-11-23"),
+        ("-100000-01-01", "2020-01-01"),
+        ("-262143-01-01", "2020-01-01"),
+        ("-262143-01-01", "-262143-01-01"),
+        ("-262143-01-01", "-200000-01-01"),
+        ("-262143-01-01", "+262142-12-31"),
+    ] {
+        for path in [ISSUE_LICENSE, ISSUE_DB_SERVER] {
+            let refused = run(path, start, end).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::BAD_REQUEST,
+                "{start}..{end}: {}",
+                refused.text()
+            );
+            assert_eq!(
+                refused.json(),
+                serde_json::json!({"code": "0x00080035", "error": "invalid start_date"}),
+                "{start}..{end}"
+            );
+            assert_eq!(
+                issue_state(&built).await,
+                before,
+                "{start}..{end}: nothing was written"
+            );
+        }
+    }
+    // the other date refusals keep their own codes (the end date is read after the start date)
+    let bad_end = run(ISSUE_LICENSE, "-4713-01-01", "soon").await;
+    assert_eq!(code_of(&bad_end).as_deref(), Some("0x00080036"));
+    let reversed = run(ISSUE_LICENSE, "2021-01-01", "-262143-01-01").await;
+    assert_eq!(reversed.text(), END_BEFORE_START_BODY);
+    assert_eq!(issue_state(&built).await, before, "still nothing written");
+
+    // the first date Postgres can store is issued: a licence, an assignment, and the answer
+    // reads back what was stored
+    let first_day = run(ISSUE_LICENSE, "-4713-11-24", "2020-01-01").await;
+    assert_eq!(
+        first_day.status,
+        StatusCode::CREATED,
+        "{}",
+        first_day.text()
+    );
+    let json = first_day.json();
+    assert_eq!(json["startDate"], "-4713-11-24");
+    assert_eq!(json["endDate"], "2020-01-01");
+    let id = json["id"].as_str().expect("the id");
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT start_date::text FROM licenses WHERE id = '{id}'"),
+        )
+        .await,
+        "4714-11-24 BC"
+    );
+    assert_ne!(issue_state(&built).await, before, "the licence was written");
 }
 
 #[tokio::test]
