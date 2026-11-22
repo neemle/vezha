@@ -1367,7 +1367,8 @@ an agent that is really connected to the hub.
   grant holder across many ticks, a demoted member's SSE stream, an outage), for all three
   tunnels, over NATS and for the SSE stream, see "Session watchdog" above (VEZHA-139);
   revocation between two ticks; the terminal audit (typed secrets and who may read them, the cluster of the
-  path); the `?token=` query on every stream; the dashboard cadence and its counts;
+  path); the `?token=` query on every stream; the dashboard cadence and its counts (the live terminal and
+  VNC counts come from the hub's tunnel registry since VEZHA-149, see "Dashboard session counts");
   SSE: first event after 1 s, a new sample 1 s later, the on-demand collector
   config updates the hub pushes (and the 5 s debounce), the historical stream's
   chunks / done / end, the error event of a failed chunk (VEZHA-150) and the 15 s keep-alive; the hub
@@ -1381,7 +1382,9 @@ an agent that is really connected to the hub.
   in typing order and before the `TerminalClose` row, also when the watchdog ends the session; every
   queued row is counted when it cannot be written, and the drain at the end of a session is bounded,
   see `fail_silent_tests`) and the whole open / close audit
-  row, the dashboard's 24 h window (rows 2 h and 30 h old), the 1 s first event and
+  row, the dashboard's session counts (the 24 h window of audit rows, rows 2 h and 30 h old, was the
+  pin of the defect found here and is gone since VEZHA-149: `the_dashboard_ignores_terminal_audit_rows`
+  now says an open row with no tunnel counts for nothing), the 1 s first event and
   the 5 s collector-stop debounce (a lower bound of 4.5 s plus the step cap), the web-stats viewer flags,
   the NATS relay of the service / container / logs / prune commands and of the
   terminal's typed-line audit, and a server whose first metric sample is 30 s into a
@@ -3170,6 +3173,54 @@ the OTP mint is not part of it). Recorded, not fixed here (the VEZHA-156 order t
 a loaded machine (its burst bound scales with the elapsed windows); it is short on an idle runner. Follow-up for the
 owner, not implemented: the membership refusals and `require_admin` (about 40 sites) can use `log_role_refusal` with
 the same sweep classification.
+
+### Dashboard session counts (VEZHA-149)
+
+`activeTerminalSessions` and `activeVncSessions` of the platform-admin dashboard WebSocket (the payload,
+its field names and the 3 s cadence are unchanged) are the number of live sessions of that kind in the
+hub's tunnel registry (`AgentHub::live_session_counts`: one `tunnel_senders` entry per session, the kind
+read from the stop command it registered with, 9 terminal, 4 VNC, 17 docker exec) plus the sessions
+relayed over NATS whose browser socket is on this node (`AgentHub::track_remote_session`, a guard held by
+`run_terminal_nats_with_audit` and `run_tunnel_via_nats` until the relay ends, however it ends). A docker-exec
+session is counted by neither field (it never was). Found by VEZHA-48 and fixed here: `activeVncSessions`
+was the constant 0, and the terminal count paired a `TerminalClose` audit row with EVERY earlier `TerminalOpen`
+row of the same user and server, so closing one of two concurrent terminals made both stop counting; a
+session that died without a close row counted for 24 h. Reproduced on the tip first: the VEZHA-48 test over
+the dashboard WebSocket passed on the unfixed code BECAUSE it asserted the defect (VNC open, count 0; two
+terminals, one closed, count 0 with one still open).
+
+- No database, in every `cargo test`, `src/live_session_count_tests.rs`: two terminals of one server close
+  one (2, 1, 0); a VNC session counted while open and not as a terminal; docker-exec and unclassified tunnels
+  in the registry and in neither field; the counts per server and in total; an ended stream and a replaced
+  stream (the generation sweep) take their sessions off the count, a late drop of the old guards subtracts
+  nothing, and the sessions of the new stream and of other servers stay; a tunnel opened with no stream
+  registered is not counted; every one of the 24 orders of closing 3 terminals and a VNC session shows exactly
+  the open ones after each close; a storm of 12 tasks opening and closing three kinds on three servers
+  (the counts equal the registry at the points where every task stands still, 0 and 0 at the end); the
+  NATS-relayed guard counts until it is dropped, also when its task panics or is aborted; the kind table; a
+  source pin (both snapshot builders read the hub, none reads `audit_log` or has a constant field, both NATS
+  relays record their session).
+- Database tier (`--ignored`), `http_characterization_streaming_tests.rs`: over the real dashboard
+  WebSocket, two terminals and a VNC session read (2, 1), closing one terminal reads (1, 1), the VNC session
+  (1, 0), the last terminal (0, 0), and no snapshot in between shows any other pair
+  (`the_dashboard_counts_live_sessions_from_the_tunnel_registry`); the agent's stream ending with a terminal
+  and a VNC session open reads (0, 0) (`the_dashboard_drops_the_sessions_of_an_ended_agent_stream`);
+  audit rows of a terminal that was never closed count for nothing (`the_dashboard_ignores_terminal_audit_rows`,
+  re-recorded, and renamed from `the_dashboard_counts_terminal_opens_of_the_last_24_hours_only`).
+- Planted failures (each caught): a close that resets the count of its server and kind, and a kind that is
+  not counted (VNC), both fail the plain tests above and the database tier.
+- What stays: the counts are per backend node (a second business-api replica counts its own browser sockets
+  only; before, the audit log made them cluster-wide but wrong). A session is counted by the node its
+  browser socket is on (a registry entry when the agent's stream is on that node too, the NATS guard when it
+  is on another), never by the node that only holds the agent's stream for it (`nats_sessions` is not counted),
+  so no session is counted twice, but a dashboard WebSocket served by one replica of a multi-node deployment
+  shows only that replica's browser sessions: an owner who runs several replicas behind one balancer sees a
+  per-replica number, and a cluster-wide total would need a shared store or a NATS count request (not built).
+  A count can also trail a close by a moment: the entry is removed when the relay function returns (after the
+  bounded audit drain), and by a spawned task when the registry lock is contended. The per-server `activeSshSession` /
+  `activeVncSession` flags of the platform-admin server rows and the per-customer `activeSshSessions` /
+  `activeVncSessions` of the customer list are still the constants `false` and 0 (those handlers are not part
+  of this slice; the hub has the per-server count, `live_session_counts_of`).
 
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
