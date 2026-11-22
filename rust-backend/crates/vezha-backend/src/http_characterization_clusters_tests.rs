@@ -5123,3 +5123,82 @@ async fn a_server_of_another_cluster_through_this_path_is_refused_like_an_unknow
         through_b.text()
     );
 }
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn rows_of_other_servers_never_widen_or_fill_the_range_of_this_one() {
+    // VEZHA-20 QA: the query is per server (`WHERE server_id = $1` on BOTH tables). Rows of the other
+    // servers and of a server id that only looks like this one (another case, a suffix), older,
+    // newer and in the future than every row of this server, in the aggregate and in the raw table,
+    // must change neither end of its span, nor make a server without data report one.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let others = "INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count) VALUES
+             (now() - interval '60 days', '{db_server_id}', 'cpu.total', 1, 1, 1, 1),
+             (now() + interval '5 days',  '{db_server_id}', 'cpu.total', 1, 1, 1, 1),
+             (now() - interval '45 days', '{other_server_id}', 'cpu.total', 1, 1, 1, 1),
+             (now() - interval '50 days', upper('{server_id}'), 'cpu.total', 1, 1, 1, 1),
+             (now() + interval '6 days',  '{server_id}0', 'cpu.total', 1, 1, 1, 1);
+         INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+             ('{db_server_id}', 'cpu.total', 1, now() - interval '6 days'),
+             ('{other_server_id}', 'cpu.total', 1, now() + interval '1 day'),
+             (upper('{server_id}'), 'cpu.total', 1, now() - interval '6 days'),
+             ('{server_id}0', 'cpu.total', 1, now() + interval '2 days');";
+
+    // 1) this server has buckets from 3 days to 2 days ago and no raw sample: only those count
+    run_metrics_sql(
+        &built,
+        &format!(
+            "DELETE FROM metric_samples WHERE server_id = '{{server_id}}';
+             DELETE FROM metric_samples_1m WHERE server_id = '{{server_id}}';
+             INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT g, '{{server_id}}', 'cpu.total', 20, 10, 30, 6
+                 FROM generate_series(date_trunc('minute', now()) - interval '3 days',
+                                      date_trunc('minute', now()) - interval '2 days',
+                                      interval '1 hour') g;
+             {others}"
+        ),
+    )
+    .await;
+    let range = metrics_range_of_web(&built).await;
+    assert!(
+        answer_equals(&built, &range["earliest"], OLDEST_BUCKET_OF_WEB).await,
+        "{range}"
+    );
+    assert!(
+        answer_is_ago(&built, &range["earliest"], "3 days", "3 days 2 minutes").await,
+        "{range}"
+    );
+    assert!(
+        answer_equals(&built, &range["latest"], NEWEST_BUCKET_OF_WEB).await,
+        "{range}"
+    );
+    assert!(
+        answer_is_ago(&built, &range["latest"], "2 days", "2 days 2 minutes").await,
+        "{range}"
+    );
+    // RFC 3339 in UTC, the format of every date-time field of the API (unchanged by VEZHA-20)
+    for end in ["earliest", "latest"] {
+        let text = range[end].as_str().expect("a timestamp");
+        assert!(text.ends_with("+00:00") && text.contains('T'), "{range}");
+    }
+
+    // 2) this server has no row at all, the others still have theirs: no range
+    run_metrics_sql(
+        &built,
+        "DELETE FROM metric_samples WHERE server_id = '{server_id}';
+         DELETE FROM metric_samples_1m WHERE server_id = '{server_id}';",
+    )
+    .await;
+    let range = metrics_range_of_web(&built).await;
+    assert!(range["earliest"].is_null(), "{range}");
+    assert!(range["latest"].is_null(), "{range}");
+    assert_eq!(
+        metrics_scalar(
+            &built,
+            "SELECT count(*)::text FROM metric_samples_1m WHERE server_id <> '{server_id}'"
+        )
+        .await,
+        "5"
+    );
+}

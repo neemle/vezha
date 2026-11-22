@@ -1928,6 +1928,20 @@ an agent that is really connected to the hub.
   aggregate is a TimescaleDB continuous aggregate, and without it the range would have to be read from
   whatever table replaces it.
 
+  **Owner note (VEZHA-20 QA, open: not fixed in this slice).** `historical-metrics-stream` plans its
+  hourly chunks from `MIN`/`MAX(recorded_at)` of the RAW `metric_samples` (kept 7 days) and only then reads the
+  buckets of `metric_samples_1m` inside those chunks; it also does not read `from`/`to` (the view cuts the
+  buckets to its range itself). So the picker now offers the whole span of the aggregate (up to 90 days), but a
+  preset or custom day older than the oldest raw sample (about 7 days) is not carried by the stream: the view
+  draws a partial history, or the no-data state, for it. Follow-up: plan the chunks from the aggregate's
+  `MIN`/`MAX(bucket)` as `metrics-range` now does, and honour `from`/`to` in the stream. The streaming tier's
+  seeds (the fixture's buckets of 2026-01-01 next to raw samples of today) would then plan up to
+  `HISTORY_MAX_CHUNKS` chunks and every `historical-metrics-stream` snapshot would change, which is why this
+  slice leaves it. QA also pinned that the query of `metrics-range` is per server on both tables
+  (`rows_of_other_servers_never_widen_or_fill_the_range_of_this_one`) and made the view ask for the range
+  again when the server changes under it (a late answer of the server left behind is dropped) and stop
+  listening when it is destroyed.
+
 - **Historical stream: a failed chunk ends the stream (VEZHA-150).** Found by VEZHA-48: a chunk whose
   query failed was logged and sent as an EMPTY chunk (`metrics: []`), the next chunks and `done` followed,
   and the history view drew a silent gap. Now a chunk that cannot be read (its query fails, or the metrics

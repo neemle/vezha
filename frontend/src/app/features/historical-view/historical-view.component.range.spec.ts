@@ -1,6 +1,6 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ComponentRef, provideZonelessChangeDetection } from '@angular/core';
-import { NEVER, Observable, of, throwError } from 'rxjs';
+import { NEVER, Observable, Subject, of, throwError } from 'rxjs';
 import { TranslateModule } from '@ngx-translate/core';
 import { HistoricalViewComponent } from './historical-view.component';
 import { ServerService } from '../../core/api/server.service';
@@ -73,10 +73,13 @@ describe('HistoricalViewComponent: the available range (VEZHA-20)', () => {
     await settle();
   };
 
-  const open = async (range: Observable<unknown>): Promise<void> => {
+  const open = async (
+    range: Observable<unknown>,
+    perServer?: (clusterId: string, serverId: string) => Observable<unknown>,
+  ): Promise<void> => {
     FakeEventSource.instances = [];
     vi.stubGlobal('EventSource', FakeEventSource);
-    getMetricsRange = vi.fn(() => range);
+    getMetricsRange = vi.fn((c: string, s: string) => (perServer ? perServer(c, s) : range));
     await TestBed.configureTestingModule({
       imports: [HistoricalViewComponent, TranslateModule.forRoot()],
       providers: [
@@ -289,5 +292,99 @@ describe('HistoricalViewComponent: the available range (VEZHA-20)', () => {
     component.loadData();
     expect(query().has('from')).toBe(false);
     expect(query().has('to')).toBe(false);
+  });
+
+  it('asks for the whole local day when the same day is both from and to', async () => {
+    await open(of({ earliest: EARLIEST, latest: LATEST }));
+    await chooseCustom();
+    await typeDay('range-from', '2026-01-05');
+    await typeDay('range-to', '2026-01-05');
+
+    expect(component.customInvalid()).toBe(false);
+    component.loadData();
+
+    expect(query().get('from')).toBe(new Date(2026, 0, 5, 0, 0, 0, 0).toISOString());
+    expect(query().get('to')).toBe(new Date(2026, 0, 5, 23, 59, 59, 999).toISOString());
+  });
+
+  it('keeps the buckets stamped exactly on both ends of a custom day', async () => {
+    await open(of({ earliest: EARLIEST, latest: LATEST }));
+    await chooseCustom();
+    await typeDay('range-from', '2026-01-05');
+    await typeDay('range-to', '2026-01-05');
+    component.loadData();
+    const bucket = (at: Date) => ({
+      bucket: at.toISOString(),
+      metricKey: 'cpu.usage',
+      avg: 1,
+      min: 0,
+      max: 2,
+    });
+    const first = new Date(2026, 0, 5, 0, 0, 0, 0);
+    const last = new Date(2026, 0, 5, 23, 59, 0, 0);
+    source().emit({
+      chunk: 0,
+      totalChunks: 1,
+      done: false,
+      metrics: [
+        bucket(new Date(first.getTime() - 60_000)), // the minute before the day
+        bucket(first),
+        bucket(last),
+        bucket(new Date(last.getTime() + 60_000)), // the first minute of the next day
+      ],
+    });
+
+    const kept = (component as unknown as { accumulatedMetrics: { bucket: string }[] })
+      .accumulatedMetrics;
+    expect(kept.map((m) => m.bucket)).toEqual([first.toISOString(), last.toISOString()]);
+  });
+
+  it('asks again when the server changes and drops the range of the one left behind', async () => {
+    const first = new Subject<unknown>();
+    const second = new Subject<unknown>();
+    await open(NEVER, (_c, s) => (s === 's1' ? first : second));
+    expect(getMetricsRange).toHaveBeenCalledWith('c1', 's1');
+
+    fixture.componentRef.setInput('serverId', 's2');
+    await settle();
+    expect(getMetricsRange).toHaveBeenCalledWith('c1', 's2');
+
+    // the answer of the server left behind arrives late: it must not become the range shown
+    first.next({ earliest: EARLIEST, latest: LATEST });
+    await settle();
+    expect(component.metricsRange()).toBeNull();
+
+    second.next({ earliest: null, latest: null });
+    await settle();
+    expect(component.noRange()).toBe(true);
+  });
+
+  it('shows the range of the new server, not the one of the server left behind', async () => {
+    const other = { earliest: '2026-01-10T12:00:00.000Z', latest: LATEST };
+    await open(NEVER, (_c, s) => of(s === 's1' ? { earliest: EARLIEST, latest: LATEST } : other));
+    expect(component.customMin()).toBe(localDay(EARLIEST));
+
+    fixture.componentRef.setInput('serverId', 's2');
+    await settle();
+
+    expect(component.metricsRange()).toEqual(other);
+    expect(component.customMin()).toBe(localDay(other.earliest));
+    expect(component.customFrom()).toBe(localDay(other.earliest));
+  });
+
+  it('stops listening for the range when the view is destroyed', async () => {
+    let listening = 0;
+    const pending = new Observable<unknown>(() => {
+      listening++;
+      return () => {
+        listening--;
+      };
+    });
+    await open(pending);
+    expect(listening).toBe(1);
+
+    fixture.destroy();
+
+    expect(listening).toBe(0);
   });
 });

@@ -9,7 +9,9 @@ import {
   viewChildren,
   effect,
   computed,
+  untracked,
 } from '@angular/core';
+import { Subscription } from 'rxjs';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -187,8 +189,19 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   private charts = new Map<string, Chart>();
   private eventSource: EventSource | null = null;
   private accumulatedMetrics: HistoricalHostMetricDto[] = [];
+  /** The range call in flight, cancelled when the server changes and when the view is destroyed. */
+  private rangeRequest: Subscription | null = null;
 
   constructor() {
+    // The range belongs to ONE server: asked when the view opens and again when the route
+    // parameters change under it (the component is reused), so an answer for the server left
+    // behind can never set the range of the one now shown (VEZHA-20 QA).
+    effect(() => {
+      const clusterId = this.clusterId();
+      const serverId = this.serverId();
+      untracked(() => this.loadRange(clusterId, serverId));
+    });
+
     effect(() => {
       this.themeService.resolved();
       this.updateChartTheme();
@@ -204,7 +217,6 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.loadServer();
-    this.loadRange();
   }
 
   /** A preset longer than the history the server has cannot be chosen. */
@@ -243,9 +255,15 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     return value;
   }
 
-  private loadRange(): void {
-    this.serverService
-      .getMetricsRange(this.clusterId(), this.serverId())
+  private loadRange(clusterId: string, serverId: string): void {
+    // the previous server's range (and its answer, if still on the way) is dropped
+    this.rangeRequest?.unsubscribe();
+    this.metricsRange.set(null);
+    this.customFrom.set('');
+    this.customTo.set('');
+    this.selectedTimeRange.set(1);
+    this.rangeRequest = this.serverService
+      .getMetricsRange(clusterId, serverId)
       .subscribe({
         next: (range) => {
           this.metricsRange.set(range);
@@ -283,6 +301,8 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.rangeRequest?.unsubscribe();
+    this.rangeRequest = null;
     this.closeEventSource();
     this.destroyCharts();
   }
