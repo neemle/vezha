@@ -58,7 +58,16 @@ async fn a_policy_tick_on_a_database_that_never_answers_ends_at_the_bound_and_th
             (pool.clone(), hub.clone(), cancel.clone(), owner_out.clone());
         async move {
             run_policy_loop(
-                &pool, &hub, server, None, None, &tx, cancel, owner_out, BOUND,
+                &pool,
+                &hub,
+                server,
+                None,
+                None,
+                &tx,
+                cancel,
+                owner_out,
+                BOUND,
+                &IngestGate::from_policy(1, &[]),
             )
             .await;
         }

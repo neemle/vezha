@@ -1,0 +1,144 @@
+//! VEZHA-160 QA: the ingest gate of a stream is bound to the stream's GENERATION in the hub. The
+//! gate belongs to one stream: a newer stream's mode is never changed, replaced or removed by an
+//! older one, and nothing is left behind when the streams end.
+//!
+//! No database, no sockets, no sleeps: a real hub and the gates of the streams, bound and
+//! unbound the way the stream task does (`bind_ingest_gate` after `register_relaying`,
+//! `unbind_ingest_gate` after `deregister_relaying`).
+
+use super::*;
+use crate::metrics::IngestDropReason;
+
+const ACTIVE: i32 = grpc::IngestMode::Active as i32;
+const IGNORE: i32 = grpc::IngestMode::Ignore as i32;
+const PAUSED: i32 = grpc::IgnoreReason::PlatformPaused as i32;
+const LICENCE: i32 = grpc::IgnoreReason::LicenseExpired as i32;
+
+fn gate(mode: i32, reasons: &[i32]) -> Arc<IngestGate> {
+    Arc::new(IngestGate::from_policy(mode, reasons))
+}
+
+fn gates_held(hub: &AgentHub) -> usize {
+    hub.ingest_gates.lock().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_stream_with_no_gate_or_one_of_another_generation_reads_as_active() {
+    // (the hub tests register streams by hand and bind nothing)
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    assert_eq!(hub.ingest_drop_reason(server, 1), None);
+    hub.bind_ingest_gate(server, 1, gate(IGNORE, &[PAUSED]));
+    assert_eq!(
+        hub.ingest_drop_reason(server, 1),
+        Some(IngestDropReason::PlatformPaused)
+    );
+    assert_eq!(
+        hub.ingest_drop_reason(server, 2),
+        None,
+        "the gate of generation 1 says nothing about generation 2"
+    );
+    assert_eq!(
+        hub.ingest_drop_reason(Uuid::new_v4(), 1),
+        None,
+        "nor about another server"
+    );
+}
+
+#[tokio::test]
+async fn an_older_streams_late_bind_does_not_take_the_newer_streams_gate() {
+    // `register_relaying` awaits after the generation is handed out: the task of the older stream
+    // can come to bind its gate after the newer stream has bound its own
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let newer = gate(IGNORE, &[LICENCE]);
+    hub.bind_ingest_gate(server, 2, newer.clone());
+    hub.bind_ingest_gate(server, 1, gate(ACTIVE, &[])); // the late one
+    assert_eq!(
+        hub.ingest_drop_reason(server, 2),
+        Some(IngestDropReason::LicenseExpired),
+        "the newer stream is still judged by its own mode"
+    );
+    // and its policy refresh still reaches the gate the hub reads
+    newer.set(ACTIVE, &[]);
+    assert_eq!(hub.ingest_drop_reason(server, 2), None);
+    newer.set(IGNORE, &[PAUSED]);
+    assert_eq!(
+        hub.ingest_drop_reason(server, 2),
+        Some(IngestDropReason::PlatformPaused)
+    );
+    assert_eq!(gates_held(&hub), 1);
+}
+
+#[tokio::test]
+async fn a_newer_streams_bind_takes_over_and_the_older_streams_mode_cannot_move_it() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let older = gate(ACTIVE, &[]);
+    hub.bind_ingest_gate(server, 1, older.clone());
+    let newer = gate(IGNORE, &[PAUSED]);
+    hub.bind_ingest_gate(server, 2, newer.clone());
+    assert_eq!(
+        hub.ingest_drop_reason(server, 2),
+        Some(IngestDropReason::PlatformPaused)
+    );
+    // the older stream's policy loop is still running until it is cancelled: whatever it records
+    // is its own gate, never the newer stream's
+    older.set(ACTIVE, &[]);
+    older.set(IGNORE, &[LICENCE]);
+    assert_eq!(
+        hub.ingest_drop_reason(server, 2),
+        Some(IngestDropReason::PlatformPaused)
+    );
+    // and the older stream (its generation is no longer the recorded one) is not judged by the
+    // newer one's mode
+    assert_eq!(hub.ingest_drop_reason(server, 1), None);
+}
+
+#[tokio::test]
+async fn the_end_of_a_stream_removes_its_own_gate_only_and_nothing_is_left() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    hub.bind_ingest_gate(server, 1, gate(ACTIVE, &[]));
+    hub.bind_ingest_gate(server, 2, gate(IGNORE, &[PAUSED]));
+    // the older stream ends after the newer one took over: the newer gate stays
+    hub.unbind_ingest_gate(server, 1);
+    assert_eq!(gates_held(&hub), 1);
+    assert_eq!(
+        hub.ingest_drop_reason(server, 2),
+        Some(IngestDropReason::PlatformPaused)
+    );
+    // the newer stream ends: the map is empty (no entry per server is left behind)
+    hub.unbind_ingest_gate(server, 2);
+    assert_eq!(gates_held(&hub), 0);
+    // an unbind of a stream that was never bound, or twice, changes nothing
+    hub.unbind_ingest_gate(server, 2);
+    hub.unbind_ingest_gate(Uuid::new_v4(), 1);
+    assert_eq!(gates_held(&hub), 0);
+
+    // a reconnect cycle many times over leaves no entry
+    for generation in 1..=50 {
+        hub.bind_ingest_gate(server, generation, gate(IGNORE, &[]));
+        if generation > 1 {
+            hub.unbind_ingest_gate(server, generation - 1);
+        }
+    }
+    hub.unbind_ingest_gate(server, 50);
+    assert_eq!(gates_held(&hub), 0);
+}
+
+#[tokio::test]
+async fn a_reconnect_starts_from_the_mode_its_own_welcome_told() {
+    // an ignored stream is replaced by one whose Welcome says Active (and the other way round):
+    // each is judged by its own hello, never by the stream before it
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    hub.bind_ingest_gate(server, 1, gate(IGNORE, &[LICENCE]));
+    hub.bind_ingest_gate(server, 2, gate(ACTIVE, &[]));
+    assert_eq!(hub.ingest_drop_reason(server, 2), None);
+    hub.bind_ingest_gate(server, 3, gate(IGNORE, &[]));
+    assert_eq!(
+        hub.ingest_drop_reason(server, 3),
+        Some(IngestDropReason::IgnoreMode)
+    );
+}
