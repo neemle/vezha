@@ -1,17 +1,15 @@
-POST /api/notifications/channels
+PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
 > auth: bearer token of a cluster owner
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
-> body: {"configJson":"{\"email\":","type":"Email"}
+> body: {"groupId":"{foreign_group_id}"}
 
-200 OK
+400 Bad Request
 content-type: application/json
 
 {
-  "configJson": "{\"email\":",
-  "createdAt": "<ts>",
-  "displayName": null,
-  "id": "<uuid-1>",
-  "type": "Email",
-  "userId": "<owner>",
-  "verified": false
+  "code": "0x00050023",
+  "error": "groupId must be a group of this cluster"
 }
+
+database rows, before -> after the call:
+  rules attached to a group: 3 -> 3
