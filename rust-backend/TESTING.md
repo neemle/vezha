@@ -938,6 +938,22 @@ How the runner behaves (details in the `characterization.rs` header):
   (VEZHA-86); the loser would then get a 500 and nothing written. (2) THE DATE GAP. The old
   assignments end at `CURRENT_DATE` and the new one starts at `CURRENT_DATE + 1`, so the server
   has no licence for a day: the owner decision of VEZHA-76 (unchanged here).
+  VEZHA-67 QA added three database tests in `http_characterization_clusters_tests.rs`:
+  `the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` (the same licence
+  again, a pending row closed, closed history rows and every other server's rows byte for byte as
+  before, a server with no assignment, a licence that starts in the future or has ended: the new
+  row always activates on the database's tomorrow and the licence is not written),
+  `malformed_and_unknown_ids_write_nothing` (bad licence or server ids, an unknown server, for
+  an owner, an Admin and a platform admin) and
+  `parallel_assignments_to_one_server_leave_one_active_assignment` (eight parallel calls, valid
+  and unknown ids mixed, four rounds: one active row each time, one new row per 201, none for the
+  404). Inside ONE backend the parallel calls are serialised by the one connection, and the one
+  statement is atomic on it, so a parallel attach in one process never leaves two active rows
+  (with the old two statements, the closes and inserts of parallel calls could interleave); the
+  gap above is only between sessions (replicas). Recorded for the owners, unchanged by this
+  slice (the route never had such a condition): a PAUSED, CANCELLED or SOFT-DELETED licence of
+  the right customer is accepted and attached (201), for an owner, an Admin and a platform admin
+  alike.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
