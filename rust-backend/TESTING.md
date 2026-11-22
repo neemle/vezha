@@ -2532,9 +2532,10 @@ terminal through the paths of B and C and asserted the rows landed in A) is repl
 `tunnel_*_follows_the_cluster_of_the_server...` tests: the audit half of its claim is kept on the
 right path. Counts in this file are NOT updated here (owner task at the gate).
 
-Owner notes (further family members, NOT changed here): the alert rule, alert group, incident,
-process-favourite and agent-facing routes under `/api/clusters/{cluster_id}/...` still ignore the
-path cluster (about 35 handlers; VEZHA-121, a separate ticket). The platform-admin routes
+Owner notes (further family members, NOT changed here; the alert rule, alert group, incident and
+process-favourite routes were fixed by VEZHA-121, see the section after this one): the
+agent-facing routes under `/api/clusters/{cluster_id}/...` still ignore the
+path cluster (VEZHA-121 was a separate ticket). The platform-admin routes
 (`/api/platform-admin/servers/{server_id}/...`) and `/api/prometheus/server/{server_id}` have no
 cluster in the path and are not part of the family. `GET /api/clusters/{cluster_id}/servers` and
 `.../servers/generate-otp` use the path cluster as the subject already.
@@ -2580,6 +2581,99 @@ directly by `role_refusal_log_tests`). (4) Servers never change cluster in produ
 tests move one with SQL), so the lookup and the later role lookup cannot disagree. (5) The path
 cluster is parsed and then compared, so the other spellings `Uuid::parse_str` accepts (upper case,
 no hyphens, braces, `urn:uuid:`) name the owner too.
+
+### Alert, incident, favourite and rule-group routes and the cluster of the path (VEZHA-121)
+
+Found by the snapshots of VEZHA-47; STEP 0 of this ticket proved it on the tip (`0e3b9b3`) with real-route
+database cases (member of A only, then member of both, object in B, through the path of A): every id-addressed
+route below looked the object up by its own id and ignored `{cluster_id}`. Evidence (the three new database
+tests failed on the tip with 121, 113 and 10 wrong rows; the matrix is 10 routes x 6 callers):
+a member of both clusters read the incident, its events and its metrics, read, renamed and deleted the group,
+changed and deleted the rule and deleted the favourite of B through the path of A (200 / 204, and the
+objects changed); a platform admin did the same; a member of A only was answered 403 for B's incident,
+rule, group or favourite (and an unknown id 404), which tells whether the object exists (an oracle); the
+creator of a rule, group or favourite who has no access to the cluster could still change and delete
+it (the second defect of the ticket, proven with the Viewer of A as the creator of B's objects). Only
+`POST .../incidents/{id}/acknowledge` was already bound (the id is looked up with `AND cluster_id = $2`):
+it gets regression cases only (no wrong row on the tip), and `members/{user_id}` and
+`invitations/{invitation_id}` already carry the cluster in their SQL.
+
+**What changed.** ONE helper, `require_object_in_path_cluster(path_cluster, object_cluster, unknown)`, the
+comparison of VEZHA-145 generalised (`path_cluster_owns`; `path_cluster_owns_server` is now a one-line call
+of it, so there is one comparison): an object whose cluster is not the path's answers with `unknown()`, the
+route's OWN not-found answer, so the status, code and text are those of an unknown id, for every caller
+and before membership is looked at. It runs right after the object is loaded on `PUT` and `DELETE`
+alert-rules (database and in-memory store), `GET` incident, events and metrics (database; `GET` incident and
+events also in memory), `GET`, `PUT` and `DELETE` alert-rule-groups and `DELETE` process-favorites. A path id
+that is no UUID is refused the same way (it used to be ignored). For the write routes that gate on the
+creator (rule, group, favourite) the gate now also needs the caller to have access to the object's
+cluster (`require_cluster_access_db` for the rules, `has_cluster_access_db` where the cluster owner is
+already loaded: groups, favourites), with the route's own existing 403 (`0x00050006`, `0x0005000A`,
+`0x00050008`, `0x0005000C`, `0x0005001B`, `0x0005001E`, `0x000F0009`); the platform admin and the cluster owner
+pass as before. No error code is new, none changed meaning. No migration, no swagger change (no documented
+response changed: `swagger_spec` unchanged and passing).
+
+**Decisions (owner notes).** (1) The platform admin has no override through a wrong path: a path that is
+not the object's cluster answers 404 for an admin too ("every role"); an admin acts on the object through its
+own cluster's path, as everywhere else. (2) The creator who left the cluster: `PUT` of a group by such a
+creator used to be allowed and answered `rules: []` (VEZHA-118 QA, which left "should that PUT be allowed
+at all" to the owner); it is now refused 403 `0x0005001B` before anything is written, like the other four
+routes, and the VEZHA-118 `rules: []` guard (`may_read_rules`) is gone because nobody reaches the write
+without access. Reverting the choice is the removal of the five access checks (three `has_cluster_access_db`
+lines and `require_cluster_access_db`), nothing else. (3) A caller with no access to the PATH cluster who asks
+for an object that IS in it is still told the route's own 403 (as before); the 404 is only for an object of
+another cluster, which is the only thing that cannot be an oracle by construction. (4) The body
+`clusterId` of the create routes is still ignored (`create_alert_rule_ignores_the_cluster_id_of_the_body`,
+unchanged): the create routes take the cluster from the path and were not part of this ticket.
+(5) `GET .../incidents/{id}/metrics` has no in-memory path (500 `0x00040011` without a database), as before.
+
+**Pins (snapshots of the alerts suite; every diff line reviewed; exactly these nine files changed, all
+renamed because the old names said "accepted" / "denied"; nothing else moved).**
+
+| Row (old name -> new name) | Before | After | Why |
+|---|---|---|---|
+| `update_alert_rule_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_rule` | 200, rule changed | 404 `0x00050005` "alert rule not found" | the rule is not B's |
+| `delete_alert_rule_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_rule` | 204, alert rules 5 -> 4 | 404 `0x00050009`, 5 -> 5 | same |
+| `delete_favorite_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_favorite` | 204, favourites 4 -> 3 | 404 `0x000F0008`, 4 -> 4 | same |
+| `get_group_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_group` | 200 with the group and its rules | 404 `0x00050014` "group not found" | same |
+| `get_incident_through_another_clusters_path_is_accepted` -> `..._is_refused_like_an_unknown_incident` | 200 with the incident | 404 `0x00040005` "incident not found" | same |
+| `get_group_of_another_cluster_is_denied` -> `get_group_of_another_cluster_is_refused_like_an_unknown_group` | 403 `0x00050015` "cluster access denied" | 404 `0x00050014` | the oracle: B's group told apart from an unknown id |
+| `get_incident_of_another_cluster_is_denied` -> `..._is_refused_like_an_unknown_incident` | 403 `0x00040007` | 404 `0x00040005` | same |
+| `get_incident_events_of_another_cluster_is_denied` -> `..._is_refused_like_an_unknown_incident` | 403 `0x0004000D` | 404 `0x0004000B` | same |
+| `get_incident_metrics_of_another_cluster_is_denied` -> `..._is_refused_like_an_unknown_incident` | 403 `0x00040014` | 404 `0x00040012` | same |
+
+The two "not covered / pinned" entries of the suite that described this (the path ignored; the user who left the
+cluster) now say FIXED. Other tests that exercised the old behaviour: `a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules`
+(VEZHA-118) became `a_put_by_the_creator_of_a_group_who_left_the_cluster_is_denied_and_writes_nothing` (403
+`0x0005001B`, no write, the owner still reads the group with both rules), and three tests of VEZHA-108 in
+`alert_rule_reference_tests` used the path of another cluster to prove that references are checked against
+the STORED rule's cluster (`database_an_update_is_checked_against_the_cluster_of_the_stored_rule`,
+`database_an_update_checks_the_target_against_the_stored_rules_cluster`,
+`database_a_platform_admin_updating_someone_elses_rule_is_checked_like_anyone`): they now run the reference
+checks on the rule's own path and assert the other path is the 404 `0x00050005`.
+
+**Tests** (`src/http_characterization_alerts_tests/vezha121.rs`, a child module of the alerts suite):
+database tier (`#[ignore]`d), +3: `an_object_of_another_cluster_answers_like_an_unknown_id_on_every_route_for_every_role`
+(10 routes x 6 callers: owner, cluster Admin, Manager, Viewer, outsider, platform admin; the answer for B's
+object is byte for byte the answer for an unknown id, nothing is written, 404 for everybody who has a seat
+in A), `a_member_of_both_clusters_is_refused_the_object_of_b_through_the_path_of_a` (the same matrix with the
+callers also members of B and the creators of B's objects, then the same callers through B's own path:
+unchanged, 200 / 204) and `the_creator_of_an_object_who_has_no_access_to_its_cluster_is_refused_by_the_route`
+(five routes, the route's own 403, nothing written, the platform admin still succeeds). Plain tier, +2:
+`the_path_cluster_is_compared_as_a_uuid_and_anything_else_is_not_the_cluster` (upper case equals, nil id,
+garbage, empty and padded spellings do not; `path_cluster_owns_server` is the same comparison) and
+`in_memory_a_rule_of_another_cluster_is_not_found_through_this_path` (the in-memory store: PUT and DELETE
+through B's path equal the unknown id, `0x00050007` / `0x0005000B`, nothing changed; the in-memory
+`GET` incident and events carry the same one-line check, but the in-memory store has no way to create an
+incident through the API, so those two are covered by reading only). Counts in this file
+and in the baselines are NOT updated here (owner task at the gate). Checks on the final tree: the alerts
+snapshot case alone in normal mode, the related database tests (alerts file, incident visibility, rule
+references, rule validation, role refusals, clusters suite, route inventory, swagger), the plain tier
+of the same filters, `cargo fmt --check`, the clippy gate (156 findings in 24 groups, as on the tip, below
+the baseline 171 / 26). Planted failures (copy of the tree, never the real binary): the comparison always
+true fails 6 of the 8 tests that name this ticket or were edited for it (the matrix, the dual-member
+matrix, the in-memory test, the unit test and the two edited reference tests); the five access checks
+removed fail the creator test and the VEZHA-118 follow-up.
 
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
