@@ -792,6 +792,24 @@ How the runner behaves (details in the `characterization.rs` header):
   `a_server_always_has_a_cluster_so_the_audit_row_never_meets_a_null`), so the audit CTEs never
   meet a NULL; the audit list has no `action` filter (`?action=` is ignored, pinned by
   `the_audit_list_returns_the_new_actions_and_ignores_an_action_filter`).
+
+  VEZHA-82 TL decisions on the QA notes. (a) Repeated block / unblock: kept as is (a row per
+  successful write, metadata unchanged). Recording the previous value in the statement would need
+  the old row read under a row lock (`FOR UPDATE`) to be right under concurrent writers; that is
+  not cheap or safe enough for a pinned audit shape, and the row is truthful about the admin's
+  action. (b) The attach of an owner or Admin stays unaudited (the slice covers platform-admin
+  writes; the rest of VEZHA-194 item 2). (c) A failing audit insert fails the write with the 500
+  and writes nothing: kept (the convention of VEZHA-106, atomic; the best-effort
+  `audit_server_write` of the agent-command rows is the other convention and stays for those). The
+  insert cannot realistically violate a constraint here (the actor has no foreign key, the cluster
+  is the server's own, NOT NULL and the target of the cluster foreign key, the address is a parsed
+  `IpAddr` or NULL). (d) Disclosure: accepted, consistent
+  with the existing list. The audit list already returns the actor's e-mail and the address of
+  every row of a cluster to its owners and Admins, including the rows whose actor is a platform
+  admin (`ServerMetricsClear` since VEZHA-90; the terminal, VNC, exec, container, integrity and
+  reconnect-code rows), so the new rows reveal nothing the list does not already show. Masking
+  platform-admin actors as a generic 'Platform administrator' would change the list route for
+  every such row: a product decision for the owner (with slice B), not made here.
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give
@@ -1007,7 +1025,7 @@ How the runner behaves (details in the `characterization.rs` header):
   date is out of range") is about start + duration: dates more than 1200 months apart (up to
   `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
   wording. `the_issue_writes_one_audit_row_and_touches_no_other_server_or_licence` pins the rest
-  (no audit row, no other server, licence or assignment touched).
+  (one audit row since VEZHA-82, no other server, licence or assignment touched).
 - `POST .../license-assignments` (VEZHA-67, `assign_license_to_server`). The route used to
   deactivate the server's current assignments and then insert the new one in two statements: a
   platform admin, who is exempt from the licence-ownership rule of VEZHA-73, could post an unknown
