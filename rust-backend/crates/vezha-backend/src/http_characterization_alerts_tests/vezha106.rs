@@ -388,7 +388,15 @@ async fn a_refused_unknown_invalid_or_duplicate_write_leaves_no_audit_row() {
     let foreign_group_rule = r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":false,"groupId":"{foreign_group_id}"}"#;
 
     // (label, caller, method, path, body, the expected status)
-    let refused: Vec<(&str, Option<Who>, &str, String, Option<&str>, StatusCode)> = vec![
+    type Refused<'a> = (
+        &'a str,
+        Option<Who>,
+        &'a str,
+        String,
+        Option<&'a str>,
+        StatusCode,
+    );
+    let refused: Vec<Refused> = vec![
         (
             "anonymous POST rule",
             None,

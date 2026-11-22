@@ -7639,26 +7639,26 @@ fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiErro
     }
 }
 
-/// The audit rows of the writes of alert rules, rule groups and process favourites (VEZHA-106).
-///
-/// Every successful write is ONE statement that also writes its audit row, the shape of
-/// `ACKNOWLEDGE_INCIDENT_SQL` (VEZHA-124): the write is a data-modifying CTE and the
-/// `audit_log` row reads FROM its `RETURNING`, so the row exists if and only if the write
-/// changed a row (nothing for a refusal, a 404, a lost race, an `ON CONFLICT DO NOTHING`
-/// duplicate). The pool shares one connection and runs no transactions, so a second statement
-/// could not give "exactly one row" atomically. Policy on audit failure, as for acknowledge: a
-/// failing audit insert fails the statement, so the caller gets the 500 of the write and
-/// nothing was written (a retry is safe); it is not counted in `audit_write_failures`.
-///
-/// The row carries the cluster STORED on the written row (never the path's), the actor, the
-/// target id as `resource_id`, the client address (`extract_client_ip`, as acknowledge) and a
-/// fixed detail of at most 64 characters (`left(.., 64)`): the metric key of a rule, the name
-/// of a group or the display name of a favourite; never a channel config, a threshold, a
-/// filter, a command line pattern or the body. The action is free text in the column (no CHECK,
-/// no enum anywhere: the list route returns it verbatim, old rows are untouched), so the
-/// values are additive: `CreateAlertRule` (the fixture's), `UpdateAlertRule`,
-/// `DeleteAlertRule`, `CreateAlertRuleGroup`, `UpdateAlertRuleGroup`, `DeleteAlertRuleGroup`,
-/// `CreateProcessFavorite`, `DeleteProcessFavorite`.
+// The audit rows of the writes of alert rules, rule groups and process favourites (VEZHA-106).
+//
+// Every successful write is ONE statement that also writes its audit row, the shape of
+// `ACKNOWLEDGE_INCIDENT_SQL` (VEZHA-124): the write is a data-modifying CTE and the
+// `audit_log` row reads FROM its `RETURNING`, so the row exists if and only if the write
+// changed a row (nothing for a refusal, a 404, a lost race, an `ON CONFLICT DO NOTHING`
+// duplicate). The pool shares one connection and runs no transactions, so a second statement
+// could not give "exactly one row" atomically. Policy on audit failure, as for acknowledge: a
+// failing audit insert fails the statement, so the caller gets the 500 of the write and
+// nothing was written (a retry is safe); it is not counted in `audit_write_failures`.
+//
+// The row carries the cluster STORED on the written row (never the path's), the actor, the
+// target id as `resource_id`, the client address (`extract_client_ip`, as acknowledge) and a
+// fixed detail of at most 64 characters (`left(.., 64)`): the metric key of a rule, the name
+// of a group or the display name of a favourite; never a channel config, a threshold, a
+// filter, a command line pattern or the body. The action is free text in the column (no CHECK,
+// no enum anywhere: the list route returns it verbatim, old rows are untouched), so the
+// values are additive: `CreateAlertRule` (the fixture's), `UpdateAlertRule`,
+// `DeleteAlertRule`, `CreateAlertRuleGroup`, `UpdateAlertRuleGroup`, `DeleteAlertRuleGroup`,
+// `CreateProcessFavorite`, `DeleteProcessFavorite`.
 
 /// `$1`..`$15` as the former INSERT, `$16` the client address (or NULL). Returns the number of
 /// rows written (`1`).
