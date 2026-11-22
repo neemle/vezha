@@ -4707,6 +4707,65 @@ Tests: `alert_eval::tests` (`window_continues`, the Redis stub cases, the hash f
 in every `cargo test`, the database copies under `--ignored`). `swagger.json` documents the new
 400 on both routes; the `swagger_spec` digest snapshot is re-recorded for that one change.
 
+### Alert evaluator: the rule cache (VEZHA-114)
+
+Found by VEZHA-47, verified on the integration tip first (STEP 0, commit "VEZHA-114 STEP 0", two
+database tests that passed because they asserted the defective behaviour): the evaluator kept ONE
+slot `(cluster, fetched_at, rules)` with a 30 s TTL. (A) a rule edit, a deletion or a disable was
+not seen until the TTL ran out (the deleted rule kept firing, the edited threshold was not used);
+(B) two clusters evaluated in turn evicted each other, so every switch reloaded the rules from
+the database.
+
+**Now** (`alert_eval/rule_cache.rs`, one `RuleCache` per process, `rule_cache::global()`):
+
+* a map per cluster, bounded: **at most 256 clusters** (`RULE_CACHE_MAX_CLUSTERS`). A cluster that
+  is not in the map arrives at the bound: the entries past their TTL go first; if the map is still
+  full, the entry with the **oldest fetch time** goes (ties: the smaller cluster id). It is FIFO by
+  fetch, not LRU: a hit does not refresh an entry, so no cluster can hold its place for longer than
+  the TTL. Memory is at most 256 rule lists;
+* the TTL is unchanged (30 s, `RULE_CACHE_TTL_MS`) and is the upper bound of the staleness of
+  every entry. An entry stamped in the future (the clock stepped back) counts as expired. The
+  stamp is the START of the load, never later than the data it holds;
+* **invalidation**: the write handlers drop the entry of THEIR cluster after the write
+  (`alert_eval::invalidate_cached_rules`): `create_alert_rule` (the cluster of the rule),
+  `update_alert_rule` (the cluster of the STORED rule, not the one in the path, so it holds when
+  VEZHA-121 binds the path), `delete_alert_rule` (the delete now reads `cluster_id` with the owner),
+  `create_alert_rule_group`, `update_alert_rule_group`, `delete_alert_rule_group` (called after the
+  detach of the rules and again after the delete, also when the second statement fails). There is
+  no separate "enable" route: enabling and disabling a level is a `PUT`;
+* locking: a plain `std::sync::Mutex`, taken only inside the synchronous `lookup`, `install` and
+  `invalidate`, never across an await or a database call (`the_lock_is_not_held_across_an_await`
+  makes the future `Send`, which a held `MutexGuard` would forbid). A miss is reloaded outside the
+  lock and installed afterwards. Two reloads of one cluster at once both finish; the entry is
+  replaced whole, and a load that began EARLIER never overwrites one that began later. A load
+  that was in flight when an invalidation happened (the invalidation counter moved) is answered
+  to its caller but NOT installed, so a read that began before a write cannot put the pre-write
+  rules back. The counter is one for all clusters, so an invalidation of B also keeps the load of A
+  in flight out of the cache: conservative on purpose, the next read reloads.
+
+**Multi-node limitation (OWNER NOTE).** The invalidation reaches the cache of THIS process only.
+(1) Another node keeps serving a cluster's entry for up to 30 s after a write; the TTL is the
+bound there. (2) In the shipped topology (`stack/stack.yml`) the evaluator is its OWN service
+(`MODE=alert-evaluator`) and the API is `MODE=business-api`: the handlers of the API process
+invalidate the cache of the API process, which holds no entry, so in that topology the
+evaluator still sees an edit after up to 30 s. The hook takes effect at once only where the
+evaluator and the handlers share a process (a combined deployment, the tests). Closing (2) needs a
+signal between the processes (a NATS subject the evaluator subscribes to, or a revision column
+read cheaply per message): a design decision and, for a column, a migration; not done here.
+Not hooked either: rows removed by a cascade (a deleted cluster or user) and SQL run outside the
+API; the TTL covers them.
+
+Tests: `alert_eval::rule_cache::tests` (no database, in every `cargo test`: injected clock and a
+counting loader; alternation costs one load per cluster; the TTL edge 29.999 s / 30 s; the bound and
+the oldest-first rule; expired entries first; invalidation of A leaves B; a load racing with an
+invalidation is not installed; concurrent reloads; a failed load caches nothing),
+`alert_eval::tests::dev114` (database: the real `load_rules` behind an injected clock and a count,
+the real routes for create / edit / disable / enable / delete of a rule and create / update /
+delete of a group each seen at once through the cache of the process, invalidation of one
+cluster leaving the other, and the evaluator opening an incident with an edited threshold at
+once after the hook and not before), `alert_eval::tests::rules_are_cached_per_cluster_and_a_write_that_was_not_announced_waits_for_the_ttl`
+(the old single-slot pin, rewritten).
+
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
 VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts

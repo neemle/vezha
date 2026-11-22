@@ -7694,6 +7694,8 @@ async fn create_alert_rule(
             )
             .await
             .map_err(|err| db_error("failed to create alert rule", err))?;
+        // the evaluator of this node sees the new rule at once (VEZHA-114)
+        alert_eval::invalidate_cached_rules(rule.cluster_id);
 
         let mut store = state.store.write().await;
         store.alert_rules.insert(rule.id, rule.clone());
@@ -7886,6 +7888,9 @@ async fn update_alert_rule(
                 .execute(&sql, &param_refs)
                 .await
                 .map_err(|err| db_error("failed to update alert rule", err))?;
+            // an edit, a disable or an enable is seen by the evaluator of this node at once
+            // (VEZHA-114); the cluster is the one the STORED rule belongs to
+            alert_eval::invalidate_cached_rules(existing_rule.cluster_id);
         }
 
         let updated_row = client
@@ -7974,11 +7979,19 @@ async fn delete_alert_rule(
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
-            .query_opt("SELECT user_id FROM alert_rules WHERE id = $1", &[&rule_id])
+            .query_opt(
+                "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
+                &[&rule_id],
+            )
             .await
             .map_err(|err| db_error("failed to load alert rule owner", err))?;
-        let owner_id = owner_row
-            .map(|row| row.get::<_, Uuid>("user_id"))
+        let (owner_id, rule_cluster_id) = owner_row
+            .map(|row| {
+                (
+                    row.get::<_, Uuid>("user_id"),
+                    row.get::<_, Uuid>("cluster_id"),
+                )
+            })
             .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
 
         if owner_id != auth.user_id && !auth.is_admin {
@@ -7989,6 +8002,8 @@ async fn delete_alert_rule(
             .execute("DELETE FROM alert_rules WHERE id = $1", &[&rule_id])
             .await
             .map_err(|err| db_error("failed to delete alert rule", err))?;
+        // the evaluator of this node stops using the rule at once (VEZHA-114)
+        alert_eval::invalidate_cached_rules(rule_cluster_id);
 
         let mut store = state.store.write().await;
         store.alert_rules.remove(&rule_id);
@@ -13515,6 +13530,7 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to create group", e))?;
+    alert_eval::invalidate_cached_rules(cluster_id);
 
     let row = client
         .query_one(
@@ -13598,6 +13614,7 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
+    alert_eval::invalidate_cached_rules(row.get::<_, Uuid>("cluster_id"));
     // the answer nests the group's rules exactly as GET does (VEZHA-118), for a caller GET lets read them
     let rules = if may_read_rules {
         load_alert_rule_group_rules(client, group_id).await?
@@ -13633,7 +13650,7 @@ async fn delete_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
              JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
             &[&group_id],
         )
@@ -13643,21 +13660,25 @@ async fn delete_alert_rule_group(
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
+    let group_cluster_id: Uuid = meta.get("cluster_id");
     if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
     }
 
-    client
+    let detached = client
         .execute(
             "UPDATE alert_rules SET group_id = NULL WHERE group_id = $1",
             &[&group_id],
         )
-        .await
-        .map_err(|e| db_error("failed to detach rules from group", e))?;
-    client
+        .await;
+    // the detached rules changed even when the delete below fails (VEZHA-114)
+    alert_eval::invalidate_cached_rules(group_cluster_id);
+    detached.map_err(|e| db_error("failed to detach rules from group", e))?;
+    let deleted = client
         .execute("DELETE FROM alert_rule_groups WHERE id = $1", &[&group_id])
-        .await
-        .map_err(|e| db_error("failed to delete group", e))?;
+        .await;
+    alert_eval::invalidate_cached_rules(group_cluster_id);
+    deleted.map_err(|e| db_error("failed to delete group", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

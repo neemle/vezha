@@ -422,7 +422,6 @@ pub async fn run(
     };
 
     let mut sub = sub;
-    let mut rule_cache: Option<(Uuid, Timestamp, Vec<AlertRule>)> = None;
     // Cluster lookup cache. Capped + cleared periodically so it can't
     // grow unbounded under server churn. The bound is generous (10k
     // entries fits roughly 10k *distinct* servers seen since the last
@@ -501,8 +500,9 @@ pub async fn run(
                 warn!(%e, "failed to write metrics");
             }
 
-            // Load alert rules (cached for 30s per cluster)
-            let rules = load_rules_cached(&business_db, cluster_id, &mut rule_cache).await;
+            // Load alert rules (per-cluster cache: invalidated by the rule/group writers of
+            // this process, 30 s TTL as the upper bound; VEZHA-114)
+            let rules = load_rules_cached(&business_db, cluster_id).await;
 
             if rules.is_empty() {
                 continue;
@@ -652,29 +652,34 @@ async fn write_metrics(
     Ok(())
 }
 
-async fn load_rules_cached(
+/// The rules of a cluster through the cache of this process (see `rule_cache`).
+async fn load_rules_cached(db: &PgClient, cluster_id: Uuid) -> Vec<AlertRule> {
+    load_rules_cached_in(rule_cache::global(), db, cluster_id).await
+}
+
+/// [`load_rules_cached`] on a given cache (the tests use their own).
+async fn load_rules_cached_in(
+    cache: &rule_cache::RuleCache,
     db: &PgClient,
     cluster_id: Uuid,
-    cache: &mut Option<(Uuid, Timestamp, Vec<AlertRule>)>,
 ) -> Vec<AlertRule> {
-    if let Some((cached_id, fetched_at, rules)) = cache.as_ref() {
-        if *cached_id == cluster_id
-            && datetime::millis_between(datetime::now(), *fetched_at) < 30_000
-        {
-            return rules.clone();
-        }
-    }
-
-    match load_rules(db, cluster_id).await {
-        Ok(rules) => {
-            *cache = Some((cluster_id, datetime::now(), rules.clone()));
-            rules
-        }
+    match rule_cache::rules_through(cache, cluster_id, datetime::now, || {
+        load_rules(db, cluster_id)
+    })
+    .await
+    {
+        Ok(rules) => rules,
         Err(e) => {
             warn!(%e, "failed to load alert rules");
             Vec::new()
         }
     }
+}
+
+/// Drops the cached rules of `cluster_id` on this node. The write handlers of alert rules and
+/// groups call it after the write; other nodes keep their entry until the TTL.
+pub(crate) fn invalidate_cached_rules(cluster_id: Uuid) {
+    rule_cache::invalidate_cluster(cluster_id);
 }
 
 async fn load_rules(
@@ -2046,6 +2051,8 @@ pub(crate) fn validate_dimension_filter(filter_json: &str) -> Result<(), &'stati
     }
     Ok(())
 }
+
+mod rule_cache;
 
 #[cfg(test)]
 mod tests;
