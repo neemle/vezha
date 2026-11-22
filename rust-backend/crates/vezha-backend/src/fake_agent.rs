@@ -144,33 +144,90 @@ pub(crate) struct IngressOptions {
     pub(crate) redis: Option<redis::aio::ConnectionManager>,
 }
 
-/// Binds a free loopback port by binding and releasing a listener (the
-/// servers take an address, not a listener), starts `spawn` on it and waits
-/// until a TCP connect succeeds; retried up to 8 times on a lost port race.
+/// The stop signal a test server is run with: it resolves when the test sends (or drops) its end,
+/// and it tells [`start_on_free_port`] that the server is up. tonic binds the address before it
+/// first polls its stop future (`Server::serve_with_shutdown`), so the first poll proves that
+/// THIS server holds the port: a foreign listener on the same address makes the bind fail and
+/// the future is never polled (VEZHA-183).
+pub(crate) struct Shutdown {
+    rx: oneshot::Receiver<()>,
+    bound: Option<oneshot::Sender<()>>,
+}
+
+impl std::future::Future for Shutdown {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let this = self.get_mut();
+        if let Some(bound) = this.bound.take() {
+            let _ = bound.send(());
+        }
+        std::pin::Pin::new(&mut this.rx).poll(cx).map(|_| ())
+    }
+}
+
+/// A loopback port nobody holds at this moment: a listener is bound and released (the servers
+/// take an address, not a listener). Between the release and the server's own bind another
+/// process may take the port; [`start_on_free_port`] does not trust the port to be ours until
+/// the server says it has bound it.
+fn pick_free_loopback_port() -> SocketAddr {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free loopback port")
+        .local_addr()
+        .expect("its address")
+        .port();
+    ([127, 0, 0, 1], port).into()
+}
+
+/// Starts `spawn` on a free loopback port and returns when the server is KNOWN to hold it.
+///
+/// The servers take an address, not a listener, so a port is picked by binding and releasing a
+/// listener, and the server binds it itself a moment later. That leaves a window in which a
+/// foreign listener (another test's server, any process) can take the port. Counting the server
+/// ready on a successful TCP connect would then count the foreigner as ours; since VEZHA-183 the
+/// server is ready only when its [`Shutdown`] future is first polled (after tonic's bind, see
+/// there). A server whose bind failed has ended its task without ever being polled: the attempt
+/// is retried on a new port, up to 8 times.
 async fn start_on_free_port(
     what: &str,
-    spawn: impl Fn(SocketAddr, oneshot::Receiver<()>) -> JoinHandle<()>,
+    spawn: impl Fn(SocketAddr, Shutdown) -> JoinHandle<()>,
+) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+    start_on_port_from(what, pick_free_loopback_port, spawn).await
+}
+
+/// [`start_on_free_port`] with the port chosen by `pick` (a test hands it, first, a port that a
+/// foreign listener holds).
+async fn start_on_port_from(
+    what: &str,
+    mut pick: impl FnMut() -> SocketAddr,
+    spawn: impl Fn(SocketAddr, Shutdown) -> JoinHandle<()>,
 ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
     for attempt in 1..=8 {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("a free loopback port")
-            .local_addr()
-            .expect("its address")
-            .port();
-        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let addr = pick();
         let (tx, rx) = oneshot::channel::<()>();
-        let task = spawn(addr, rx);
-        // Ready when a TCP connect succeeds; a task that has already ended
-        // lost the port race.
+        let (bound_tx, bound_rx) = oneshot::channel::<()>();
+        let task = spawn(
+            addr,
+            Shutdown {
+                rx,
+                bound: Some(bound_tx),
+            },
+        );
+        // Ready when the server has bound the port; a task that has ended without that lost it.
         let ready = within(&format!("the {what} server to listen"), STEP, async {
+            tokio::pin!(bound_rx);
             loop {
-                if task.is_finished() {
-                    return false;
+                tokio::select! {
+                    bound = &mut bound_rx => return bound.is_ok(),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if task.is_finished() {
+                            return false;
+                        }
+                    }
                 }
-                if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
@@ -244,13 +301,10 @@ impl Ingress {
             )
             .with_ingress_guard(guard.clone()),
         );
-        let (addr, tx, task) = start_on_free_port("ingress", |addr, rx| {
+        let (addr, tx, task) = start_on_free_port("ingress", |addr, stop| {
             let runtime = runtime.clone();
             tokio::spawn(async move {
-                let _ = crate::grpc_modes::run_ingress_server(addr, runtime, async move {
-                    let _ = rx.await;
-                })
-                .await;
+                let _ = crate::grpc_modes::run_ingress_server(addr, runtime, stop).await;
             })
         })
         .await;
@@ -379,13 +433,10 @@ impl Enrollment {
         });
         runtime = runtime.with_enrolment_guard(guard);
         let runtime = Arc::new(runtime);
-        let (addr, tx, task) = start_on_free_port("enrollment", |addr, rx| {
+        let (addr, tx, task) = start_on_free_port("enrollment", |addr, stop| {
             let runtime = runtime.clone();
             tokio::spawn(async move {
-                let _ = crate::grpc_modes::run_enrollment_server(addr, runtime, async move {
-                    let _ = rx.await;
-                })
-                .await;
+                let _ = crate::grpc_modes::run_enrollment_server(addr, runtime, stop).await;
             })
         })
         .await;
@@ -1426,6 +1477,74 @@ mod tests {
     use super::*;
     use crate::http_harness::TestApp;
     use crate::pg_test_harness::TestDb;
+
+    /// A tiny server that binds `addr` the way tonic does (bind first, then poll the stop future)
+    /// and ends at once when the bind fails.
+    fn bind_then_serve(addr: SocketAddr, stop: Shutdown) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let Ok(listener) = tokio::net::TcpListener::bind(addr).await else {
+                return;
+            };
+            stop.await;
+            drop(listener);
+        })
+    }
+
+    #[tokio::test]
+    async fn a_port_held_by_a_foreign_listener_is_not_counted_as_ours() {
+        // VEZHA-183: the old readiness was "a TCP connect succeeds", which a foreign listener
+        // answers too (its backlog accepts the connection). The server whose bind failed must be
+        // retried on another port, and the foreign port must never be returned.
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").expect("a foreign listener");
+        let foreign_addr = foreign.local_addr().expect("its address");
+        let free = pick_free_loopback_port();
+        let mut picks = vec![free, foreign_addr];
+        let mut asked = 0;
+        let (addr, stop, task) = start_on_port_from(
+            "the test",
+            || {
+                asked += 1;
+                picks.pop().expect("a port")
+            },
+            bind_then_serve,
+        )
+        .await;
+        assert_eq!(asked, 2, "the foreign port was tried first and given up");
+        assert_ne!(
+            addr, foreign_addr,
+            "the foreign listener was counted as ours"
+        );
+        assert_eq!(addr, free);
+        assert!(!task.is_finished(), "our server is the one running");
+        // the foreign listener still holds its port: the server did not take it over
+        assert!(std::net::TcpStream::connect(foreign_addr).is_ok());
+        drop(stop);
+        within("the server to stop", STEP, task)
+            .await
+            .expect("the server task");
+    }
+
+    #[tokio::test]
+    async fn a_free_port_is_returned_with_a_server_that_listens_on_it() {
+        let (addr, stop, task) = start_on_free_port("the test", bind_then_serve).await;
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_ok(),
+            "the returned address answers"
+        );
+        stop.send(())
+            .expect("the server is still waiting for its stop");
+        within("the server to stop", STEP, task)
+            .await
+            .expect("the server task");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "could not bind a loopback port")]
+    async fn eight_foreign_ports_in_a_row_fail_the_start_with_a_message() {
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").expect("a foreign listener");
+        let foreign_addr = foreign.local_addr().expect("its address");
+        let _ = start_on_port_from("the test", || foreign_addr, bind_then_serve).await;
+    }
 
     async fn app_with_server() -> (TestApp, Uuid) {
         let db = TestDb::create().await.expect("create the test database");

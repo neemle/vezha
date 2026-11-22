@@ -5456,6 +5456,82 @@ NATS, and its agent kept the shells of the tunnels the hub had closed. Now `Agen
   at the registration, so they read `AgentHub::stream_cleanups` before the newer stream connects.
   The snapshot `grpc/duplicate_connection.snap` is the only one that changed (4 lines replaced by 6).
 
+### gRPC suite follow-ups: the policy refresh period and geo recheck, the stream direction, the free port (VEZHA-183)
+
+Test-only leftovers of the VEZHA-49 review. No production file changed, no cfg(test) seam was added
+(`grpc_modes.rs`, the proto files and `stack/`, `ci/`, `scripts/ci/` are untouched; the swagger pin is
+unchanged).
+
+- **Reconciled first.** Item 3 was written against `duplicate_connection_and_reconnect`, which
+  VEZHA-175 renamed (`a_second_stream_for_one_server_evicts_the_first`, same snapshot name
+  `duplicate_connection`); the multi-condition assert was still there. Items 1, 2, 4 and 5 were all
+  still open (VEZHA-158/160/168 touched none of them).
+- **1. Geo recheck in the 30 s loop** (`grpc_ingress_tests/policy_refresh_tests.rs`,
+  `the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported`, DB tier). The ingress has a
+  GeoIP reader built by the test (`build_geoip`); the agent reports a DE address (the loopback peer is RU,
+  which the seed blocks globally). A refresh with nothing changed says Active (the loop looks up the
+  IP of the hello, not the peer's); a global `Country DE / Ingress` block inserted after the hello makes
+  the next refresh say Ignore with `GeoBlocked`, the hub drops the stream's telemetry under the
+  `GeoBlocked` counter, and after the block is deleted the next refresh says Active and the same stream
+  is stored again. Planted: the policy loop's `geoip` replaced by `None` fails it at the Ignore check.
+- **2. The period, exactly** (`the_policy_refresh_period_is_exactly_30_seconds`, DB tier). The paused
+  clock stops at 29 s of a period (nothing is sent, waited for 200 ms of real time so the database reads
+  of a refresh would have arrived) and takes the 30th second (the refresh must arrive, and within 700 ms of
+  real time from the welcome), twice in a row. Planted `30 -> 29` fails at "a message after 29 s"; planted
+  `30 -> 31` still sends the refresh, but only after the resumed clock has run the missing second in real
+  time (it arrives about 1.0 s after the welcome, three attempts in a row), which the 700 ms bound refuses.
+  The ticket's own "+2 s" would NOT catch 31 (the timer fires at 31 on the jump), so the exact second is
+  taken instead. Both checks are only true while less than a second of real time has passed since the
+  policy loop started (the paused clock keeps running in real time once resumed), so an attempt that is
+  slower than 700 ms from the welcome is thrown away and repeated on a new stream (3 times, then the test
+  fails with a message that names both causes: a slow machine, or a period longer than 30 s) instead of
+  being judged. It is a dedicated test, so **no snapshot label changed**:
+  `handshake_policy_refresh` keeps its 25 s / 35 s / 65 s / 95 s labels (its 25 s + 10 s jumps still
+  accept any period from 26 to 35 s; this test is the pin), and its text still says the geo recheck is
+  not exercised there, which stays true.
+- **3. `a_second_stream_for_one_server_evicts_the_first`:** `assert!(admitted_second && old_commands == 0 &&
+  new_still_open)` is three asserts with a message each (and `routed_to_new` has one). Same coverage.
+- **4. Stream direction in the inventory guard** (`RpcShape`, `rpc_shape`, `shape_violations`).
+  `rpcs_of` now reads whether the REQUEST and the RESPONSE of an rpc stream, instead of `rest.contains("(stream ")`
+  (true for either side). `every_rpc_of_the_enrollment_and_agent_control_services_is_covered_or_listed`
+  asserts the shapes (three unary Enrollment methods, `AgentStream` bidirectional);
+  `the_stream_direction_of_an_rpc_is_read_from_its_line` pins the reader (spacing, `streamer.Req` is not the
+  keyword); a line the reader cannot parse panics instead of reading as unary; and
+  `a_planted_change_of_direction_in_the_protos_is_caught_by_the_guard` plants four changes in the proto text
+  (MintCert client-streaming, JoinWithOtp server-streaming, AgentStream server-only, AgentStream
+  client-only): each is reported against its own method. The old check let the last two through
+  (`AgentStream` was still "the one that streams"). Planted on a copy with a modified proto file read by
+  the guard (MintCert made client-streaming): the guard fails. `live_view.proto` (a server-streaming
+  `Subscribe`) is out of scope of this suite, which covers the Enrollment and AgentControl services only.
+- **5. `start_on_free_port`** (`fake_agent.rs`). The servers take an address, so the port is still
+  picked by binding and releasing a listener (a listener cannot be handed over without changing
+  `run_ingress_server` / `run_enrollment_server`, which are production signatures), but the start is no
+  longer "a TCP connect succeeds" (a foreign listener answers that too). The server is run with a
+  `Shutdown` future that reports its first poll, and tonic binds the address BEFORE it first polls that
+  future (`Server::serve_with_shutdown`, tonic 0.12), so the report means THIS server holds the port; a
+  server whose bind failed ends without it and the attempt is repeated on a new port (8 attempts).
+  Plain tests: `a_port_held_by_a_foreign_listener_is_not_counted_as_ours` (the foreign port is picked first,
+  the returned one is the second), `a_free_port_is_returned_with_a_server_that_listens_on_it`,
+  `eight_foreign_ports_in_a_row_fail_the_start_with_a_message`. The "uncovered" note in
+  `http_characterization_streaming_tests.rs` was updated.
+- **Owner notes (not done, by design).**
+  - *Splitting `grpc_ingress_tests.rs` (about 14 000 lines):* not done, it conflicts with every parallel
+    gRPC ticket. New tests of this ticket went into a submodule (`policy_refresh_tests.rs`) to add no
+    conflict. Do the split (enrollment, handshake, telemetry, transport) when the board is quiet; the
+    `THIS_FILE` guards (`COVERED_METHODS` checks `async fn <name>(` in the main file only) must then
+    read the submodules too.
+  - *Stale clone databases:* not swept. A clone name `vezha_t_<uuid>` carries no creation time, so
+    "older than N hours" cannot be told from the name, and a sweep at the start of a run would drop the
+    clones of a run in progress on a shared server. The safe cleanup is the whole disposable container
+    (see "Stale databases" above).
+  - *nextest partitioning:* not done; the DB tier is about 130 s locally (2 to 4 min expected on a CI runner
+    with a tmpfs Postgres), partition only past about 5 min.
+  - CI notes of the ticket for VEZHA-50 (already in section 6): `NO_PROXY=127.0.0.1`, a Postgres superuser URL,
+    `VEZHA_UPDATE_SNAPSHOTS`, `VEZHA_TOPN_DEFAULT` and `VEZHA_PROCESS_ENTRY_LIMIT` unset.
+  - The exact-period test depends on real time being short between the welcome and the 29 s check (see
+    item 2); on a machine so loaded that three attempts in a row take more than 700 ms the test fails
+    with that message and is not a finding about the period.
+
 ### Caller classes of the pool and its cooldown (VEZHA-251)
 
 `PgPool::get` is `get_as(CallerClass::Standard)`; the four unauthenticated gRPC entry points

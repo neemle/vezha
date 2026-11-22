@@ -109,7 +109,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "`Ingress::start` (fake agent): the loopback port is picked by binding and releasing a listener, then handed to `run_ingress_server`, which takes an address and not a listener",
-        "a test-harness race, not a product one: another process could take the port between the release and the rebind. Start-up is retried up to 8 times when the server ends at once, and a connect failure is bounded; no flake was seen at 2, 8 or 16 test threads. A bound listener cannot be handed over without changing `run_ingress_server` (a production signature)",
+        "a test-harness race, not a product one: another process could take the port between the release and the rebind. Since VEZHA-183 the start is not counted ready on a TCP connect (a foreign listener would pass): it is ready when the server has bound the port itself (tonic binds before it first polls the stop signal, which tells `start_on_free_port`), and an attempt whose bind failed is retried on a new port, up to 8 times (`a_port_held_by_a_foreign_listener_is_not_counted_as_ours`). A bound listener still cannot be handed over without changing `run_ingress_server` (a production signature)",
     ),
     (
         "terminal / VNC / exec sessions over NATS for the failure paths: a NATS publish that fails, a subscribe that fails",
