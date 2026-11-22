@@ -84,6 +84,8 @@ use super::mail_stub::MailMode;
 use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
+mod vezha121;
+
 const SUITE_NAME: &str = "alerts";
 
 /// In-scope routes that no case covers, as `("METHOD path", reason)`.
@@ -134,7 +136,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "alert rules of a user who has since left the cluster",
-        "update / delete check the rule's owner (or the platform admin), never the cluster membership, so such a user can still change or delete their rules; by code reading only: removing a member through the API is suite 2 and no case here combines the two",
+        "FIXED by VEZHA-121: update / delete of a rule, of a group and of a favourite check the creator (the cluster owner for groups and favourites, or the platform admin) AND that the caller has access to the object's cluster, so a creator who has left refuses with the route's own 403. Removing a member through the API is suite 2; the cases here seed the state in SQL (`the_creator_of_an_object_who_has_no_access_to_its_cluster_is_refused_by_the_route`, `a_put_by_the_creator_of_a_group_who_left_the_cluster_is_denied_and_writes_nothing`)",
     ),
     (
         "alert_eval::write_metrics: the batch size (MAX_ROWS_PER_BATCH = 8000 rows per INSERT)",
@@ -181,7 +183,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- silently dead or wrong alerts -------------------------------------
     (
         "create_alert_rule_defaults / create_alert_rule_unknown_comparator_is_rejected / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
-        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and auto-resolve still uses the raw value: VEZHA-113); (3) warn / crit ordering: refused by VEZHA-115 for new input (0x00050025), a rule stored with a reversed pair is untouched and still reports critical early (crit is checked first). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
+        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and, since VEZHA-113, auto-resolve waits the same 60 s: one effective cooldown); (3) warn / crit ordering: refused by VEZHA-115 for new input (0x00050025), a rule stored with a reversed pair is untouched and still reports critical early (crit is checked first). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
     ),
     (
         "create_alert_rule_refuses_a_group_of_another_cluster / create_alert_rule_refuses_a_group_that_does_not_exist / update_alert_rule_refuses_a_group_of_another_cluster / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_refuses_a_target_user_outside_the_cluster",
@@ -197,7 +199,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "alert_eval::tests::a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_types_do_not_count / alert_eval::tests::stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering",
-        "firing clamps the cooldown to at least 60 s but auto-resolve uses the rule's raw cooldown_seconds (and 300 s when the rule is gone): a rule with a 30 s cooldown has its incident closed after 30 s, before the guard that prevents a duplicate has expired. An incident whose rule was deleted is closed 300 s later whatever the metric does. Proven by the evaluator tests (VEZHA-113)",
+        "FIXED by VEZHA-113 (this entry used to pin: firing clamped the cooldown to at least 60 s but auto-resolve used the rule's raw cooldown_seconds, so a rule with a 30 s cooldown had its incident closed after 30 s, before the guard that prevents a duplicate had expired): firing, the metric snapshots and auto-resolve all take the window from ONE function (`effective_cooldown_secs`, the configured cooldown, at least 60 s). What stays, by decision: an incident with no rule to ask (a deleted rule, a group incident, unreadable metadata) is closed 300 s after it started whatever the metric does; the 300 s is the named constant `ORPHAN_GRACE_SECS`, kept because group incidents take the same road (VEZHA-111 owns their metadata). Proven by `alert_eval::tests::dev113` and the evaluator tests above",
     ),
     (
         "alert_eval::tests::rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time",
@@ -225,8 +227,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED by VEZHA-120 (the snapshots were re-recorded, see TESTING.md). An incident's server was named three ways: the list used alias, else hostname (`web-01.example.test`), else name (an EMPTY alias was kept as `\"\"`, list_incidents_of_an_empty_cluster); GET incident used alias (when not empty), else name (`web-01`); the acknowledge answer had `serverName: null`. Now ONE select (`INCIDENT_WITH_SERVER_NAME_SQL`) feeds all three: alias unless empty, else name, `null` only when the server row does not exist. Proven by the snapshots and the dedicated differential test of every route and role (VEZHA-120)",
     ),
     (
-        "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
-        "the {cluster_id} of an id-addressed route is ignored by rule, group, favorite, incident, integrity and forensic routes (access is decided from the object's own cluster, so nothing leaks), and the body `clusterId` that create requires is ignored too (create_alert_rule_ignores_the_cluster_id_of_the_body); only acknowledge also requires the incident to belong to the path's cluster. Update and delete of a rule and delete of a favorite check the creator or the platform admin and never the cluster at all. Proven by the snapshots (VEZHA-121)",
+        "update_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule / delete_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule / delete_favorite_through_another_clusters_path_is_refused_like_an_unknown_favorite / get_group_through_another_clusters_path_is_refused_like_an_unknown_group / get_incident_through_another_clusters_path_is_refused_like_an_unknown_incident / integrity_watch_list_through_another_clusters_path_is_refused_like_an_unknown_server / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
+        "FIXED by VEZHA-121 (the cases were re-recorded under new names: 200 / 204 -> 404 on the path of another cluster; the three `..._of_another_cluster_is_denied` incident and group reads 403 -> 404 and were renamed `..._is_refused_like_an_unknown_...` too; the integrity case was fixed by VEZHA-145). The {cluster_id} of the alert rule, rule group, process favourite and incident routes was ignored (access was decided from the object's own cluster, so nothing leaked, but a member of both clusters read, changed or deleted the object of B through the path of A, and a caller refused for B was told 403, which says the object exists); only acknowledge bound the incident to the path. Now ONE helper (`require_object_in_path_cluster`, the comparison of VEZHA-145's `path_cluster_owns_server`) makes an object of another cluster answer exactly like an unknown id of the route (its own 404 code and text), for every caller, before membership is looked at. The body `clusterId` that create requires is still ignored (create_alert_rule_ignores_the_cluster_id_of_the_body, unchanged: a separate decision). Proven by the snapshots and the matrix tests of `vezha121` (VEZHA-121)",
     ),
     // ---- roles are applied unevenly -----------------------------------------
     (
@@ -1079,7 +1081,7 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(ClusterAdmin)
             .json(UPDATE_RULE_BODY)
             .own_db(),
-        case("update_alert_rule_through_another_clusters_path_is_accepted", "PUT",
+        case("update_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule", "PUT",
             "/api/clusters/{other_cluster_id}/alert-rules/{rule_id}")
             .bearer_of(Owner)
             .json(UPDATE_RULE_BODY)
@@ -1146,7 +1148,7 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(ClusterAdmin)
             .own_db()
             .probe(P_RULES.0, P_RULES.1),
-        case("delete_alert_rule_through_another_clusters_path_is_accepted", "DELETE",
+        case("delete_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule", "DELETE",
             "/api/clusters/{other_cluster_id}/alert-rules/{rule_id}")
             .bearer_of(Owner)
             .own_db()
@@ -1194,14 +1196,14 @@ fn group_cases() -> Vec<Case> {
             .bearer_of(Viewer)
             .shared_db(),
         case(
-            "get_group_of_another_cluster_is_denied",
+            "get_group_of_another_cluster_is_refused_like_an_unknown_group",
             "GET",
             "/api/clusters/{cluster_id}/alert-rule-groups/{foreign_group_id}",
         )
         .bearer_of(Owner)
         .shared_db(),
         case(
-            "get_group_through_another_clusters_path_is_accepted",
+            "get_group_through_another_clusters_path_is_refused_like_an_unknown_group",
             "GET",
             "/api/clusters/{other_cluster_id}/alert-rule-groups/{group_id}",
         )
@@ -1405,7 +1407,7 @@ fn favorite_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .own_db()
             .probe(P_FAVORITES.0, P_FAVORITES.1),
-        case("delete_favorite_through_another_clusters_path_is_accepted", "DELETE",
+        case("delete_favorite_through_another_clusters_path_is_refused_like_an_unknown_favorite", "DELETE",
             "/api/clusters/{other_cluster_id}/process-favorites/{viewer_favorite_id}")
             .bearer_of(Viewer)
             .own_db()
@@ -1492,11 +1494,11 @@ fn incident_cases() -> Vec<Case> {
         case("get_incident_as_viewer_of_a_non_global_incident_is_not_found", "GET", INCIDENT)
             .bearer_of(Viewer)
             .shared_db(),
-        case("get_incident_through_another_clusters_path_is_accepted", "GET",
+        case("get_incident_through_another_clusters_path_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{other_cluster_id}/incidents/{incident_id}")
             .bearer_of(Owner)
             .shared_db(),
-        case("get_incident_of_another_cluster_is_denied", "GET",
+        case("get_incident_of_another_cluster_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}")
             .bearer_of(Owner)
             .shared_db(),
@@ -1520,7 +1522,7 @@ fn incident_cases() -> Vec<Case> {
             "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/events")
             .bearer_of(Viewer)
             .shared_db(),
-        case("get_incident_events_of_another_cluster_is_denied", "GET",
+        case("get_incident_events_of_another_cluster_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}/events")
             .bearer_of(Owner)
             .shared_db(),
@@ -1544,7 +1546,7 @@ fn incident_cases() -> Vec<Case> {
             "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/metrics")
             .bearer_of(Viewer)
             .shared_db(),
-        case("get_incident_metrics_of_another_cluster_is_denied", "GET",
+        case("get_incident_metrics_of_another_cluster_is_refused_like_an_unknown_incident", "GET",
             "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}/metrics")
             .bearer_of(Owner)
             .shared_db(),
@@ -8366,9 +8368,14 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     );
 
     // 7. the metric returns to normal under a new session: the window restarts,
-    //    the third sample gives avg 1 < 5, and the incident (older than the
-    //    rule's 1 s cooldown) is closed by the evaluator
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    //    the third sample gives avg 1 < 5, and the incident (older than the window of the
+    //    rule: its 1 s cooldown is raised to 60 s, VEZHA-113) is closed by the evaluator. The age
+    //    is set on the database clock, nothing sleeps.
+    run_sql(
+        &built,
+        "UPDATE incidents SET started_at = NOW() - interval '70 seconds' WHERE server_id = '{server_id}'",
+    )
+    .await;
     for seq in 1..=3u64 {
         pipeline.send(
             web,
@@ -11744,7 +11751,7 @@ async fn rules_made_through_the_api_show_in_the_put_answer_and_a_refused_write_c
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules() {
+async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_is_denied_and_writes_nothing() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let group = world_id(&built, "group_id");
@@ -11764,8 +11771,9 @@ async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules()
     assert_eq!(get.status, StatusCode::FORBIDDEN, "{}", get.text());
     assert_eq!(code_of(&get).as_deref(), Some("0x00050015"));
 
-    // ... and the PUT, which the creator is still allowed (unchanged: it never looked at the
-    // cluster), answers the group but must not hand them the rules GET refuses them
+    // ... and the PUT, which VEZHA-118 still let the creator make (answering `rules: []`: the gate
+    // never looked at the cluster), is refused by VEZHA-121 with the route's own 403: a creator
+    // who has no access to the cluster does not act in it, and nothing is written
     let put = call(
         &built,
         Some(Who::Manager),
@@ -11774,25 +11782,15 @@ async fn a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules()
         Some(UPDATE_GROUP_BODY),
     )
     .await;
-    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
-    assert_eq!(put.json()["name"], "renamed group");
-    assert_eq!(
-        put.json()["rules"],
-        serde_json::json!([]),
-        "rules read through a write by a caller GET refuses: {}",
-        put.text()
-    );
+    assert_eq!(put.status, StatusCode::FORBIDDEN, "{}", put.text());
+    assert_eq!(code_of(&put).as_deref(), Some("0x0005001B"));
+    assert!(put.json().get("rules").is_none(), "{}", put.text());
 
-    // the write happened, the rules were not touched, and the owner still reads both as GET nests them
+    // the refusal wrote nothing: the owner still reads the group as it was, with both rules
     let owner_get = get_group_as(&built, Who::Owner, &group).await;
     assert_eq!(owner_get.status, StatusCode::OK, "{}", owner_get.text());
-    assert_eq!(owner_get.json()["name"], "renamed group");
+    assert_eq!(owner_get.json()["name"], before.json()["name"]);
     assert_eq!(owner_get.json()["rules"].as_array().map(Vec::len), Some(2));
-    // every other field of the answer is what GET shows
-    let (mut written, mut read) = (put.json(), owner_get.json());
-    written["rules"] = serde_json::Value::Null;
-    read["rules"] = serde_json::Value::Null;
-    assert_eq!(written, read);
 }
 
 #[tokio::test]

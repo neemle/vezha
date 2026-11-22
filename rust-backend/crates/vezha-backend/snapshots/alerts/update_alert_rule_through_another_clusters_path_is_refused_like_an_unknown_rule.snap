@@ -1,11 +1,12 @@
-GET /api/clusters/{cluster_id}/incidents/{foreign_incident_id}/events
+PUT /api/clusters/{other_cluster_id}/alert-rules/{rule_id}
 > auth: bearer token of a cluster owner
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"comparator":"Below","cooldownSeconds":900,"critEnabled":false,"warnThreshold":65}
 
-403 Forbidden
+404 Not Found
 content-type: application/json
 
 {
-  "code": "0x0004000D",
-  "error": "incident access denied"
+  "code": "0x00050005",
+  "error": "alert rule not found"
 }
