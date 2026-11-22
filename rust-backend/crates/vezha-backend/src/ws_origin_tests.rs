@@ -1003,3 +1003,366 @@ async fn db_without_a_public_base_url_the_host_of_the_request_decides_on_all_fou
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// QA additions (VEZHA-144 QA): spellings, IPv6, IDN, the wire (header-name case, control bytes,
+// a very long value, a request that is no upgrade), the headers of a proxy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rule_qa_spellings_a_browser_never_sends_are_refused_although_the_url_parser_reads_them() {
+    // each of these normalises (by the URL parser) to the configured origin, and none of them is
+    // what a browser serialises: the header must BE the normalised origin (the default port may
+    // be spelled out, the case is free)
+    for value in [
+        "https://app.example.com:",
+        "https://app%2eexample.com",
+        "https://%61pp.example.com",
+        "https://app.example.com:0443",
+        "https://app.example.com:00443",
+        "https://app.example.com:+443",
+    ] {
+        assert!(!allowed(&origin(value), Some(BASE), false), "{value}");
+    }
+    for value in [
+        "http://2130706433:4200",
+        "http://0x7f.0.0.1:4200",
+        "http://127.1:4200",
+        "http://127.0.0.1:04200",
+        "http://127.0.0.1.:4200",
+        "http://localhost.:4200",
+        "http://localhost:",
+    ] {
+        assert!(!allowed(&origin(value), Some(BASE), true), "{value}");
+    }
+    // and the spellings of a browser keep passing
+    for value in [
+        "https://app.example.com",
+        "https://APP.EXAMPLE.COM",
+        "https://app.example.com:443",
+    ] {
+        assert!(allowed(&origin(value), Some(BASE), false), "{value}");
+    }
+    assert!(allowed(&origin("http://127.0.0.1:4200"), Some(BASE), true));
+}
+
+#[test]
+fn rule_qa_an_ipv6_literal_is_compared_in_its_canonical_spelling() {
+    let base = "http://[::1]:8080";
+    assert!(allowed(&origin("http://[::1]:8080"), Some(base), false));
+    assert!(allowed(&origin("HTTP://[::1]:8080"), Some(base), false));
+    for value in [
+        "http://[0:0:0:0:0:0:0:1]:8080",
+        "http://[::0001]:8080",
+        "http://[::1]",
+        "http://[::1]:80",
+        "http://[::1]:8081",
+        "http://[::2]:8080",
+        "http://::1:8080",
+        "http://[::1",
+        "http://::1]:8080",
+    ] {
+        assert!(!allowed(&origin(value), Some(base), false), "{value}");
+    }
+    // no base: the Host header decides, in its own bracketed form
+    let with_host = |host: &str, value: &str| {
+        headers_of(&[("host", host.as_bytes()), ("origin", value.as_bytes())])
+    };
+    assert!(allowed(
+        &with_host("[::1]:8080", "http://[::1]:8080"),
+        None,
+        false
+    ));
+    assert!(!allowed(
+        &with_host("[::1]", "http://[::1]:8080"),
+        None,
+        false
+    ));
+    assert!(!allowed(
+        &with_host("[::1]:8080", "http://[::1]:8081"),
+        None,
+        false
+    ));
+}
+
+#[test]
+fn rule_qa_an_internationalised_host_is_the_punycode_a_browser_sends() {
+    // PUBLIC_BASE_URL may be written with the Unicode host: it is stored as punycode (the parser's
+    // normal form), which is what a browser puts in `Origin`
+    let config = config_of(&[("PUBLIC_BASE_URL", "https://b\u{fc}cher.example")]);
+    let base = config.public_base_url.as_deref();
+    assert_eq!(base, Some("https://xn--bcher-kva.example"));
+    assert!(allowed(
+        &origin("https://xn--bcher-kva.example"),
+        base,
+        false
+    ));
+    assert!(allowed(
+        &origin("https://XN--BCHER-KVA.EXAMPLE"),
+        base,
+        false
+    ));
+    // the raw Unicode spelling is not visible ASCII: refused, and so are the lookalikes
+    let unicode = headers_of(&[("origin", "https://b\u{fc}cher.example".as_bytes())]);
+    assert!(!allowed(&unicode, base, false));
+    for value in [
+        "https://xn--bcher-kva.example.evil.test",
+        "https://xn--bcher-kvb.example",
+        "https://bucher.example",
+    ] {
+        assert!(!allowed(&origin(value), base, false), "{value}");
+    }
+}
+
+#[test]
+fn rule_qa_a_trailing_dot_is_a_different_host_in_both_modes() {
+    assert!(!allowed(
+        &origin("https://app.example.com."),
+        Some(BASE),
+        false
+    ));
+    let with_host = |host: &str, value: &str| {
+        headers_of(&[("host", host.as_bytes()), ("origin", value.as_bytes())])
+    };
+    // without a base: the host of the request, dot and all (a browser that was sent to
+    // `https://app.example.com./` sends both with the dot)
+    assert!(allowed(
+        &with_host("app.example.com.", "https://app.example.com."),
+        None,
+        false
+    ));
+    assert!(!allowed(
+        &with_host("app.example.com.", "https://app.example.com"),
+        None,
+        false
+    ));
+    assert!(!allowed(
+        &with_host("app.example.com", "https://app.example.com."),
+        None,
+        false
+    ));
+    // the default port in the Host is the same host
+    assert!(allowed(
+        &with_host("app.example.com:443", "https://app.example.com"),
+        None,
+        false
+    ));
+    assert!(allowed(
+        &with_host("app.example.com:80", "http://app.example.com"),
+        None,
+        false
+    ));
+}
+
+#[test]
+fn rule_qa_a_very_long_value_is_refused() {
+    let long_host = format!("https://{}.example", "a".repeat(100_000));
+    assert!(!allowed(&origin(&long_host), Some(BASE), false));
+    assert!(!allowed(&origin(&long_host), None, true));
+    let long_tail = format!("https://app.example.com{}", ":8".repeat(50_000));
+    assert!(!allowed(&origin(&long_tail), Some(BASE), false));
+}
+
+#[test]
+fn rule_qa_the_headers_of_a_proxy_decide_nothing() {
+    // the Host is the request's own, and the origin must be that one: `X-Forwarded-Host` and
+    // `X-Forwarded-Proto` (which a client of a naive proxy can set) are not read
+    let headers = headers_of(&[
+        ("host", b"10.0.0.7:8080"),
+        ("x-forwarded-host", b"app.example.com"),
+        ("x-forwarded-proto", b"https"),
+        ("forwarded", b"host=app.example.com;proto=https"),
+        ("origin", b"https://app.example.com"),
+    ]);
+    assert!(!allowed(&headers, None, false));
+    // a configured base: neither the Host nor the forwarded headers matter
+    let headers = headers_of(&[
+        ("host", b"evil.example"),
+        ("x-forwarded-host", b"evil.example"),
+        ("origin", b"https://evil.example"),
+    ]);
+    assert!(!allowed(&headers, Some(BASE), false));
+}
+
+/// A request of any shape written by hand, answered to its end (`Connection: close`): the status
+/// line and the whole body.
+async fn exchange(addr: SocketAddr, head: &[u8]) -> Reply {
+    let mut stream = within("the TCP connect", STEP, TcpStream::connect(addr))
+        .await
+        .expect("connect to the served router");
+    stream.write_all(head).await.expect("send the request");
+    let mut raw: Vec<u8> = Vec::new();
+    within("the answer to its end", STEP, stream.read_to_end(&mut raw))
+        .await
+        .expect("read the answer");
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {text:?}"));
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    Reply { status, body }
+}
+
+#[tokio::test]
+async fn routes_qa_the_name_of_the_header_is_case_free_and_duplicates_in_any_case_are_refused() {
+    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    for (route, template, code) in ROUTES {
+        let path = route_path(template);
+        for name in ["ORIGIN", "Origin", "oRiGiN"] {
+            let foreign = handshake(server.addr(), &path, &[h(name, "https://evil.example")]).await;
+            assert_refused(route, &format!("{name}: foreign"), &foreign);
+            let right = handshake(server.addr(), &path, &[h(name, BASE)]).await;
+            assert_passed_without_credential(route, &format!("{name}: right"), code, &right);
+        }
+        for (first, second) in [
+            ("Origin", "origin"),
+            ("ORIGIN", "oRIGIN"),
+            ("origin", "ORIGIN"),
+        ] {
+            let twice = handshake(server.addr(), &path, &[h(first, BASE), h(second, BASE)]).await;
+            assert_refused(route, &format!("{first} + {second}"), &twice);
+        }
+    }
+}
+
+#[tokio::test]
+async fn routes_qa_control_bytes_in_the_origin_are_never_an_upgrade() {
+    // whatever hyper makes of a NUL, a bare CR or a bare LF in the value (a 400 of its own, or the
+    // value as it is, which the rule refuses), the answer is not an upgrade and not the route's
+    // own 401 of an accepted origin, and it never echoes the value
+    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    for (route, template, _) in ROUTES {
+        let path = route_path(template);
+        for (label, value) in [
+            ("NUL at the end", &b"https://app.example.com\0"[..]),
+            ("NUL in the middle", &b"https://app.exa\0mple.com"[..]),
+            ("bare CR", &b"https://app.example.com\rX"[..]),
+            ("bare LF then junk", &b"https://app.example.com\nevil"[..]),
+            ("DEL", &b"https://app.example.com\x7f"[..]),
+        ] {
+            let reply = handshake(server.addr(), &path, &[("origin", value)]).await;
+            assert!(
+                reply.status == 400 || reply.status == 403,
+                "{route} / {label}: {reply:?}"
+            );
+            assert!(!reply.body.contains("evil"), "{route} / {label}: {reply:?}");
+            if reply.status == 403 {
+                assert_eq!(reply.body, REFUSED_BODY, "{route} / {label}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn routes_qa_a_very_long_origin_is_not_an_upgrade() {
+    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let long = format!("https://{}.example", "a".repeat(60_000));
+    for (route, template, _) in ROUTES {
+        let reply = handshake(server.addr(), &route_path(template), &[h("origin", &long)]).await;
+        assert!(
+            matches!(reply.status, 400 | 403 | 431),
+            "{route}: {reply:?}"
+        );
+        if reply.status == 403 {
+            assert_eq!(reply.body, REFUSED_BODY, "{route}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn routes_qa_the_origin_of_a_request_that_is_no_upgrade_changes_nothing() {
+    // the upgrade extractor answers first: with or without a foreign Origin the answer is the
+    // same bytes (so the Origin is no oracle on a route, and a plain GET is not a 403 of ours)
+    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    for (route, template, _) in ROUTES {
+        let path = route_path(template);
+        let request = |origin: Option<&str>| {
+            let mut head = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+                server.addr()
+            );
+            if let Some(origin) = origin {
+                head.push_str(&format!("Origin: {origin}\r\n"));
+            }
+            head.push_str("\r\n");
+            head.into_bytes()
+        };
+        let without = exchange(server.addr(), &request(None)).await;
+        let foreign = exchange(server.addr(), &request(Some("https://evil.example"))).await;
+        let right = exchange(server.addr(), &request(Some(BASE))).await;
+        assert_ne!(without.status, 101, "{route}");
+        assert_eq!(
+            without.status, foreign.status,
+            "{route}: {without:?} / {foreign:?}"
+        );
+        assert_eq!(without.body, foreign.body, "{route}");
+        assert_eq!(without.status, right.status, "{route}");
+        assert_ne!(foreign.body, REFUSED_BODY, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn routes_qa_a_plain_http_route_ignores_the_origin() {
+    // no CORS, no Origin rule outside the four upgrade routes: the health route answers the same
+    // with a foreign Origin as without one
+    let (server, _app) = in_memory_server(&[("PUBLIC_BASE_URL", BASE)]).await;
+    let request = |origin: Option<&str>| {
+        let mut head = format!(
+            "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            server.addr()
+        );
+        if let Some(origin) = origin {
+            head.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        head.push_str("\r\n");
+        head.into_bytes()
+    };
+    let without = exchange(server.addr(), &request(None)).await;
+    let foreign = exchange(server.addr(), &request(Some("https://evil.example"))).await;
+    let null = exchange(server.addr(), &request(Some("null"))).await;
+    assert_eq!(without.status, 200, "{without:?}");
+    assert_eq!(foreign.status, 200, "{foreign:?}");
+    assert_eq!(null.status, 200, "{null:?}");
+    assert_eq!(without.body, foreign.body);
+    assert_eq!(without.body, null.body);
+}
+
+#[tokio::test]
+async fn routes_qa_without_a_base_the_forwarded_headers_and_the_scheme_of_a_proxy_decide_nothing() {
+    let (server, _app) = in_memory_server(&[]).await;
+    let addr = server.addr();
+    for (route, template, code) in ROUTES {
+        let path = route_path(template);
+        // a proxy that forwards plain http and the public Host: the origin is https, the Host is
+        // the public name, the scheme is not compared
+        let behind_tls_proxy = handshake(
+            addr,
+            &path,
+            &[
+                h("host", "app.example.com"),
+                h("origin", "https://app.example.com"),
+                h("x-forwarded-proto", "http"),
+            ],
+        )
+        .await;
+        assert_passed_without_credential(route, "tls proxy", code, &behind_tls_proxy);
+        // a proxy that rewrites the Host to the upstream: another origin than the Host is refused,
+        // whatever X-Forwarded-Host says
+        let rewritten = handshake(
+            addr,
+            &path,
+            &[
+                h("host", "business-api:8080"),
+                h("x-forwarded-host", "app.example.com"),
+                h("origin", "https://app.example.com"),
+            ],
+        )
+        .await;
+        assert_refused(route, "rewritten Host", &rewritten);
+    }
+}

@@ -4105,6 +4105,39 @@ non-ASCII value):
 The requests are written by hand over TCP (the tungstenite client of `socket_harness` cannot send two `Origin`
 headers, a non-ASCII value or a chosen `Host`).
 
+**QA of VEZHA-144.**
+
+* *The `Host` fallback (no `PUBLIC_BASE_URL`) is kept, with this residual risk.* The check compares the `Origin` with
+  the request's own `Host`; it never decides that the `Host` is the right one. DNS rebinding (an attacker domain that
+  resolves to the server) therefore passes it: the page at `attacker.example` sends `Origin: http://attacker.example`
+  and `Host: attacker.example`, which match. What stops that attack is not this check: the auth cookies are host-only
+  (no `Domain` attribute, `set_auth_cookies`), so the browser does not send the `auth_token` of the real host to the
+  rebound name, and the page has no bearer token; the handshake reaches the route's own 401. What the check does add
+  over `SameSite=Strict`: a page of the same SITE but another ORIGIN (a sibling subdomain, another port of the same
+  host) is refused, because its `Origin` differs from the `Host` it is sent to. Removing the fallback would 403 every
+  browser of the default stack (`stack/stack.yml` ships `PUBLIC_BASE_URL` commented out; the frontend opens a same-origin
+  `ws(s)://window.location.host` socket), so it stays. **Owner note:** a production deployment should set
+  `PUBLIC_BASE_URL`; the allowed origin is then fixed by configuration and no longer depends on the `Host` header that
+  the proxy forwards (Traefik forwards it unchanged, the frontend nginx forwards `$host`, which has no port, as
+  `frontend/nginx.conf` shows). The fallback tries both schemes: behind a TLS-terminating proxy the browser's `https`
+  origin matches a plain-http hop, and `X-Forwarded-Host` / `X-Forwarded-Proto` / `Forwarded` are not read.
+* *Canonical spelling.* The URL parser accepts spellings a browser never sends and reads them as the configured origin
+  (`https://app%2eexample.com`, `https://host:`, `https://host:0443`, `http://127.1:4200`, `http://2130706433:4200`, an
+  IPv6 address written long). The rule now also requires the header to BE the normalised origin (any case; the default
+  port may be spelled out): no browser is affected, and "exact on the normalised origin" is no longer lenient. The
+  tests `rule_qa_*` pin the spellings; `routes_qa_*` pin the wire: the case of the header name, duplicates in any case,
+  NUL / bare CR / bare LF / DEL in the value (hyper answers 400 or the rule 403, never an upgrade), a 60 KB value,
+  a request that is not an upgrade (the extractor answers first, the same bytes with or without an `Origin`), a plain
+  HTTP route (ignores `Origin`), and the proxy headers.
+* Not an oracle: the `Origin` is read before the credential only after the route's extractors (the path, the query and
+  the `WebSocketUpgrade` itself), which answer a malformed path or a request that is no upgrade first; none of them
+  has a side effect.
+* A `PUBLIC_BASE_URL` written with a Unicode host is stored as punycode, which is what a browser sends; a trailing dot
+  is another host (`https://app.example.com.` is refused unless the request itself was sent to the dotted name).
+* Not proven: HTTP/2 (extended CONNECT) handshakes, which carry the authority in `:authority` and no `Host` header
+  (without `PUBLIC_BASE_URL` the fallback would refuse them: fail closed; the frontend nginx speaks HTTP/1.1 to the
+  backend), and a real browser.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`

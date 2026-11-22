@@ -20680,6 +20680,20 @@ fn ws_origin_allowed(
     let Ok(origin) = parse_public_base_url(raw) else {
         return false;
     };
+    // (VEZHA-144 QA) A browser serialises an origin canonically: lower-case scheme and host, the
+    // default port left out, an IP address in its canonical spelling. The URL parser is more
+    // lenient than that (`app%2eexample.com`, `host:`, `host:0443`, `127.1`, `2130706433`, an
+    // IPv6 address written long), and the check is "exactly the normalised origin": the header
+    // must BE the normalised origin (any case), or that origin with its default port spelled out.
+    let lowered = raw.to_ascii_lowercase();
+    let default_port = if origin.starts_with("https:") {
+        443
+    } else {
+        80
+    };
+    if lowered != origin && lowered != format!("{origin}:{default_port}") {
+        return false;
+    }
     if dev_origins && WS_DEV_ORIGINS.contains(&origin.as_str()) {
         return true;
     }
