@@ -1660,3 +1660,149 @@ async fn a_delivery_task_that_panics_is_counted_as_failed() {
     assert_eq!(count(&stats.delivered), 0);
     assert_eq!(count(&stats.timed_out), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Channels stored before the VEZHA-127 validation (QA)
+// ---------------------------------------------------------------------------
+
+/// Rows written before the channel validation (a type in another letter case, a config the
+/// validation would refuse today) reach the worker as they always did: the ones no consumer can
+/// read are dropped without a panic and without a delivery (the worker compares the type with
+/// `Email` / `Telegram` letter for letter, so a lower-case legacy type is "unsupported"), one the
+/// sender cannot mail is a counted failure, and the request behind them is delivered.
+#[tokio::test]
+async fn legacy_channel_rows_are_dropped_or_failed_without_a_panic_and_the_next_mail_goes() {
+    let mail = SmtpStub::start().await;
+    let bot = TelegramStub::start().await;
+    let worker = start_bounded(
+        short_limits(1000, 3000, 8),
+        Some(smtp_config(&mail)),
+        Some(bot.token.clone()),
+    )
+    .await;
+    for (channel_type, config) in [
+        ("email", r#"{"email":"legacy@vezha.test"}"#),
+        ("EMAIL", r#"{"email":"legacy@vezha.test"}"#),
+        ("telegram", r#"{"chat_id":7}"#),
+        ("TELEGRAM", r#"{"chat_id":7}"#),
+        ("Webhook", "{}"),
+        ("", ""),
+        ("Telegram", "{}"),
+        ("Telegram", r#"{"chat_id":"7"}"#),
+        ("Telegram", r#"{"chat_id":1e3}"#),
+        ("Telegram", r#"{"chat_id":0.5}"#),
+        ("Telegram", "not json"),
+        ("Telegram", ""),
+        ("Email", r#"{"email":"#),
+        ("Email", ""),
+        ("Email", "[]"),
+        ("Email", r#"{"email":5}"#),
+        ("Email", r#"{"email":null}"#),
+    ] {
+        worker
+            .nats
+            .inject(SUBJECT, &request(channel_type, config, "legacy", "b"));
+    }
+    // an address the sender cannot parse is a delivery that fails (counted), not a panic
+    worker.nats.inject(
+        SUBJECT,
+        &request("Email", r#"{"email":"not an address"}"#, "legacy", "b"),
+    );
+    worker
+        .nats
+        .inject(SUBJECT, &email_request("after@vezha.test", "after"));
+
+    wait_until("the mail behind the legacy rows", || {
+        !mail.messages().is_empty()
+    })
+    .await;
+    wait_until("the unmailable address to be counted", || {
+        count(&worker.stats.failed) == 1
+    })
+    .await;
+    assert_eq!(
+        mail.messages().len(),
+        1,
+        "only the valid request was mailed"
+    );
+    assert_eq!(mail.messages()[0].rcpt_to, ["after@vezha.test"]);
+    assert!(
+        bot.calls_of("sendMessage").is_empty(),
+        "no legacy Telegram row reached the Bot API: {:?}",
+        bot.calls()
+    );
+    assert_eq!(count(&worker.stats.failed), 1);
+    assert_eq!(count(&worker.stats.timed_out), 0);
+    assert!(
+        !worker.task.is_finished(),
+        "the worker is still running after the legacy rows"
+    );
+}
+
+/// What the create route accepts is what the worker reads, both ways, for Telegram: a config is
+/// accepted by `channel_config` exactly when `resolve_telegram_chat_id` yields a non-zero chat id
+/// (a group id is negative, the i64 limits count, an exponent or a fraction is not an integer to
+/// either side). For Email, an accepted raw config always yields the address `send_email` is
+/// given, and the type the route stores is the spelling `prepare` dispatches on.
+#[test]
+fn what_the_create_route_accepts_is_what_the_worker_reads() {
+    use crate::channel_config::validate_new_channel;
+    for config in [
+        r#"{"chat_id":-1001234567890}"#,
+        r#"{"chat_id":1}"#,
+        r#"{"chat_id":-1}"#,
+        r#"{"chat_id":9223372036854775807}"#,
+        r#"{"chat_id":-9223372036854775808}"#,
+        r#"{"chat_id":0}"#,
+        r#"{"chat_id":-0}"#,
+        r#"{"chat_id":1e3}"#,
+        r#"{"chat_id":5.0}"#,
+        r#"{"chat_id":1.5}"#,
+        r#"{"chat_id":9223372036854775808}"#,
+        r#"{"chat_id":-9223372036854775809}"#,
+        r#"{"chat_id":18446744073709551615}"#,
+        r#"{"chat_id":"7"}"#,
+        r#"{"chat_id":null}"#,
+        r#"{"chat_id":[7]}"#,
+        r#"{"chatId":7}"#,
+        r#"{}"#,
+        r#"[]"#,
+        r#"[{"chat_id":7}]"#,
+        r#"7"#,
+        r#"not json"#,
+        "",
+    ] {
+        let accepted = validate_new_channel("telegram", None, config).is_ok();
+        let read = resolve_telegram_chat_id(config).is_some_and(|id| id != 0);
+        assert_eq!(accepted, read, "{config:?}");
+    }
+    for config in [
+        r#"{"email":"ops@vezha.test"}"#,
+        r#"{ "email" : "Name <ops@vezha.test>", "x": 1 }"#,
+        r#"{"email":"ops@vezha.test","email":"b@vezha.test"}"#,
+    ] {
+        let valid = validate_new_channel("EMAIL", None, config).expect(config);
+        // the type the route stores is the one `prepare` dispatches on
+        assert_eq!(valid.channel_type, "Email");
+        let request = NotificationRequest {
+            user_id: Uuid::new_v4(),
+            channel_type: valid.channel_type.to_string(),
+            config_json: valid.config_json.clone(),
+            subject: "s".into(),
+            body: "b".into(),
+        };
+        let smtp = SmtpConfig {
+            host: "localhost".into(),
+            port: 25,
+            user: "u".into(),
+            pass: "p".into(),
+            from: "Vezha <alerts@vezha.test>".into(),
+        };
+        let delivery = prepare(Some(&smtp), None, request).expect("a delivery");
+        let Delivery::Email { to, .. } = delivery else {
+            panic!("an email delivery");
+        };
+        assert_eq!(Some(to.clone()), resolve_email(config), "{config}");
+        assert!(crate::channel_config::is_mailable_address(&to), "{to}");
+    }
+}

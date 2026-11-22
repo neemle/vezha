@@ -449,10 +449,12 @@
       },
       "CreateNotificationChannelRequest": {
         "type": "object",
-        "required": ["type", "configJson"],
+        "required": ["type"],
         "properties": {
-          "type": {"type": "string", "enum": ["telegram", "email"]},
-          "configJson": {"type": "string", "description": "JSON config e.g. {\"email\":\"user@example.com\"} or {}"}
+          "type": {"type": "string", "description": "Email or Telegram, in any ASCII letter case; stored and returned as Email or Telegram"},
+          "email": {"type": "string", "description": "Email channels: the address (the config is built from it)"},
+          "displayName": {"type": "string", "nullable": true},
+          "configJson": {"type": "string", "description": "JSON text, at most 8192 bytes. Email (when no email is sent): {\"email\":\"user@example.com\"}. Telegram: {\"chat_id\":-1001234567890}, a non-zero integer that fits a signed 64-bit number. Refusals (400, fixed texts that never repeat the input): 0x00060001 unknown type; 0x00060002 invalid address in email; 0x00060003 no address or config for an Email channel; 0x00060021 config too large; 0x00060022 invalid Email config; 0x00060023 invalid Telegram config"}
         }
       },
       "NotificationChannelResponse": {
@@ -461,7 +463,7 @@
         "properties": {
           "id": {"type": "string", "format": "uuid"},
           "userId": {"type": "string", "format": "uuid"},
-          "type": {"type": "string", "enum": ["telegram", "email"]},
+          "type": {"type": "string", "enum": ["Email", "Telegram"]},
           "configJson": {"type": "string"},
           "displayName": {"type": "string", "nullable": true},
           "verified": {"type": "boolean"},
