@@ -22,15 +22,12 @@ pub async fn run_agent_loop(config: AgentConfig) -> Result<(), Box<dyn std::erro
     // One attempt = the certificate check, then one stream to its end. The pacing between attempts
     // (VEZHA-250) lives in `reconnect`: a pure policy plus the loop with an injectable clock.
     let config = &config;
-    match super::reconnect::reconnect_loop(
-        || async move {
-            check_cert_renewal(config).await;
-            run_stream(config).await
-        },
-        || rand::Rng::random::<f64>(&mut rand::rng()),
-    )
-    .await
-    {}
+    let attempt = || async move {
+        check_cert_renewal(config).await;
+        run_stream(config).await
+    };
+    let jitter = || rand::Rng::random::<f64>(&mut rand::rng());
+    match super::reconnect::reconnect_loop(attempt, jitter).await {}
 }
 
 async fn check_cert_renewal(config: &AgentConfig) {
