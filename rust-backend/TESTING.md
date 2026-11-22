@@ -776,6 +776,68 @@ How the runner behaves (details in the `characterization.rs` header):
   cache; and, without a database, a blocked user in the store shows its `blockedAt` and a deleted one
   is the 404 (plain tier). Left alone, each a ticket of its own: the role PUT's lack of lasting effect
   (VEZHA-84), `platformPaused` never being read (VEZHA-91), VEZHA-88.
+- The pool connection of the customer block / unblock / delete handlers (VEZHA-97). What
+  `_pool_guard` was: not a semaphore permit and not a checkout. `PgPool` owns ONE shared
+  connection (`Arc<tokio_postgres::Client>` behind an `RwLock`; there is no connection count and
+  no queue), and `pool.get()` returns a `PgConn`, a clone of that `Arc` that "holds no lock of
+  the pool, only a share of the connection" (its own doc). The handlers bound it to `_pool_guard`
+  and let it live to the end of the function, across the admin-token call and the user call (10 s
+  client timeout each, so up to 20 s). Nothing else could wait on it: no other handler, no
+  VEZHA-251 caller class and not the VEZHA-214 hold-off / outage contract looks at who holds a
+  `PgConn`; any number of requests use the one connection at the same time (the driver pipelines
+  them), and the handlers ran no transaction. So the held guard blocked no other request. Its one
+  effect was a leak of lifetime: a connection the pool had replaced meanwhile (reconnect after an
+  outage, the stalled-connection condemnation) stayed open, with its backend, for as long as
+  Keycloak took to answer. It also did not serialise the handler against itself (two blocks of
+  one customer ran their UPDATEs side by side, ordered by the row lock the UPDATE takes, as
+  VEZHA-89's tests pin), so no explicit serialisation was added: the base behaviour never
+  depended on one. Now each handler takes the connection in a block around its one UPDATE and
+  gives it back before the first Keycloak call; nothing after Keycloak needs the database
+  (delete's eviction is the in-memory store), so there is no second acquisition. The order of
+  effects (UPDATE, then the token call, then the user call), the one-statement UPDATEs, the
+  answers and every Keycloak failure mode are unchanged: no VEZHA-46 snapshot changed.
+  The stub (`oidc_stub.rs`) gained `hold_admin_call(AdminHoldPoint::Token | User)`: the call is
+  recorded and then parked, unanswered, until the returned `AdminHold` is released (or dropped,
+  so a failing test cannot leave a handler parked); the test waits for the call to ARRIVE, no
+  sleep decides anything. The database-tier tests of `http_characterization_admin_tests.rs`
+  (`a_block_parked_in_keycloak_...`, `an_unblock_parked_in_keycloak_...`,
+  `a_delete_parked_in_keycloak_...`, each for the token call and the user call) park the call
+  and prove, while it is parked: the row is already written and the Keycloak calls so far are
+  the handler's; the customer list (another request that needs the database) is served within
+  3 s; and the connection the pool replaces on `force_reconnect` is released at once (a weak
+  reference to it dies; a handler that kept its `PgConn` keeps it alive, which is the
+  observable of "pinned"). After the release the answer, the row and the call sequence are those
+  of an unparked call. The plain test
+  `the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call` reads the
+  three handlers' source: one `pool.get()`, in a scope that has closed before the first Keycloak
+  call, and no `_pool_guard` binding. Caveat that is not proven here: whether a slow Keycloak
+  ever delayed another request in production (it could not, by the reading above); the change
+  removes the pinned connection, nothing more. VEZHA-88 (the only guard on block / delete
+  is "not yourself") is a separate ticket and is untouched.
+  QA of VEZHA-97: the finding above was checked against the pool code independently
+  (`PgPool`, `PgConn`, `get_as`, `force_reconnect_as`, `mark_stalled`, `usable_connection`):
+  there is no `Drop` for `PgConn`, no count of holders anywhere (nothing reads
+  `Arc::strong_count`), `install()` swaps the `Arc` under a write lock that no `PgConn` holds, and
+  the VEZHA-251 hold-off / class bounds look at attempts and failures, never at holders. So the
+  ticket's premise (a pinned connection starving other requests) did not hold, and the one
+  defect the held clone did cause is the lifetime leak described above, which the database tests
+  show on the unfixed tree (the three parked-call tests fail there on the replaced-connection
+  check, the same run passes with the change). Not changed by this ticket and left as it is:
+  `sync_keycloak_users_once` keeps its own connection across a loop of up to one Keycloak call
+  per customer (a background sync, not a request handler, and outside the three handlers of the
+  ticket). The Keycloak failure modes the corpus did not cover for the three handlers now have
+  a case each (unblock: the admin credentials refused, the user unknown to Keycloak, Keycloak
+  unreachable; delete: the admin credentials refused); their snapshots were recorded on the tree
+  BEFORE the connection change and are unchanged by it. A Keycloak call that never answers
+  was compared once by hand, outside the suite: a test build gives the client a 300 s bound
+  (`OIDC_HTTP_TIMEOUT`), so a test of the 10 s production timeout would cost five minutes per
+  case; the answers (status 500, `application/json`, the codes `0x00010001` for the token call
+  and `0x0001000B` for the user call of block and unblock, `0x0001000D` for that of delete) and the
+  Keycloak calls were identical before and after the change.
+  Decision of the tech lead of VEZHA-97: the ticket's acceptance text assumed a defect (a pinned
+  pooled connection starving other requests) that does not exist, so the ticket is closed as
+  "tidy-up + pinned": the connection is given back before the Keycloak calls, the tests above pin
+  that, and there was no behavioural defect to fix. `sync_keycloak_users_once` stays an owner note.
 - Issuing a licence to a server (VEZHA-85): `POST servers/{id}/issue-license` refuses before it
   writes: a level outside the create route's set (`Total`, `Level360`, `Level720`, `Free`, the
   same `is_valid_license_level`) is a 400 `0x00080040`, an end date before the start date a 400
