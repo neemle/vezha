@@ -162,10 +162,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success (VEZHA-80; the pool connection held across both Keycloak calls is VEZHA-97, code reading only)",
     ),
     (
-        "update_user_license_of_a_deleted_user_still_works / update_user_role_promotes_a_blocked_user",
-        "the four PUT users/{id}/... routes RETURN a column list without blocked_at / deleted_at, so their response says blockedAt: null, deletedAt: null for a blocked or deleted account; proven by snapshots: the licence route edits a deleted account (200, the tombstone is edited) and the role route promotes a blocked one; that the pause and ip-policy routes behave the same and that the stale row is written into the in-memory user cache is CODE READING ONLY (VEZHA-87)",
-    ),
-    (
         "a_role_change_is_overwritten_by_the_next_request_of_that_user (dedicated test, no snapshot) / update_user_role_promotes_a_user",
         "PUT users/{id}/role sets app_users.is_admin, but the platform-admin claim of the user's token is authoritative and every authenticated request overwrites the flag from it: the promoted user is still refused (403 0x00080038) and the flag is false again after their next request. The route has no lasting effect on privileges (they live in Keycloak) while the customer list keeps showing the stale flag in between (VEZHA-84)",
     ),
@@ -900,7 +896,7 @@ fn user_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .json(LICENSE_BODY)
             .shared_db(),
-        case("update_user_license_of_a_deleted_user_still_works", "PUT", "/api/platform-admin/users/{deleted_user_id}/license")
+        case("update_user_license_of_a_deleted_user_is_not_found", "PUT", "/api/platform-admin/users/{deleted_user_id}/license")
             .bearer_of(Admin)
             .json(LICENSE_BODY)
             .own_db()
@@ -4708,4 +4704,442 @@ fn the_admin_server_summary_carries_last_seen_at_when_the_server_has_one() {
     );
     let never = crate::admin_server_summary_to_response(&server(None));
     assert_eq!(never.last_seen_at, None, "a server never heard stays null");
+}
+
+// ---- VEZHA-87: the four user PUTs answer the real blockedAt / deletedAt, skip a deleted account and
+// ---- write the row the UPDATE returned into the in-memory user cache ------------------------------
+
+/// `(route suffix, body, the start of the route's UPDATE as Postgres shows it while it waits, the
+/// code of the route's own "user not found" answer)`.
+const USER_PUTS: [(&str, &str, &str, &str); 4] = [
+    (
+        "license",
+        LICENSE_BODY,
+        "UPDATE app_users SET license_level",
+        "0x00080016",
+    ),
+    (
+        "pause",
+        PAUSE_BODY,
+        "UPDATE app_users SET platform_paused",
+        "0x00080018",
+    ),
+    (
+        "ip-policy",
+        IP_POLICY_BODY,
+        "UPDATE app_users SET ip_mismatch_policy",
+        "0x0008001B",
+    ),
+    (
+        "role",
+        ROLE_BODY,
+        "UPDATE app_users SET is_admin",
+        "0x0008001E",
+    ),
+];
+
+fn user_put_path(id: impl std::fmt::Display, suffix: &str) -> String {
+    format!("/api/platform-admin/users/{id}/{suffix}")
+}
+
+fn user_not_found_body(code: &str) -> String {
+    format!(r#"{{"code":"{code}","error":"user not found"}}"#)
+}
+
+/// The columns a user PUT may write, as one text; `blocked_at` / `deleted_at` are shown too.
+async fn user_columns(built: &Built, id: Uuid) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT concat_ws(' | ', license_level, coalesce(license_expires_at::text, '-'), \
+             platform_paused::text, ip_mismatch_policy, is_admin::text, \
+             coalesce(blocked_at::text, '-'), coalesce(deleted_at::text, '-')) \
+             FROM app_users WHERE id = '{id}'"
+        ),
+    )
+    .await
+}
+
+/// The user's entry of the in-memory cache (`None` = no entry).
+async fn cached_user(built: &Built, id: Uuid) -> Option<crate::User> {
+    built.app.state.store.read().await.users.get(&id).cloned()
+}
+
+/// The entry as the JSON an admin answer carries.
+fn cached_json(user: &Option<crate::User>) -> Option<serde_json::Value> {
+    user.as_ref()
+        .map(|user| serde_json::to_value(crate::admin_user_to_response(user)).unwrap())
+}
+
+/// `PUT route` as the platform admin while its UPDATE is held at the row lock of user `id` by
+/// another session; once the handler's UPDATE (a statement starting with `waiting_statement`) is
+/// queued behind the lock, the other session runs `rival_sql` and commits. Deterministic: the
+/// order of the two writers is fixed by the lock, not by timing. The lock is always released, so a
+/// failed wait cannot hang the handler.
+async fn put_held_at_the_row_lock(
+    built: &Built,
+    id: Uuid,
+    route: &str,
+    body: &str,
+    waiting_statement: &str,
+    rival_sql: &str,
+) -> crate::http_harness::HttpResponse {
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let rival = connect_postgres(&url, "admin-suite-rival").await.unwrap();
+    let watcher = connect_postgres(&url, "admin-suite-watcher").await.unwrap();
+    rival
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM app_users WHERE id = '{id}' FOR UPDATE;"
+        ))
+        .await
+        .unwrap();
+    let request = call(built, Some(Who::Admin), "PUT", route, Some(body));
+    let rival_commits = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND query LIKE $1",
+                    &[&format!("{waiting_statement}%")],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n == 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        rival
+            .batch_execute(&format!("{rival_sql}; COMMIT;"))
+            .await
+            .unwrap();
+        assert!(
+            waiting,
+            "the handler's UPDATE never queued behind the row lock"
+        );
+    };
+    let (answer, ()) = tokio::join!(request, rival_commits);
+    answer
+}
+
+/// A blocked account: each of the four PUTs answers its real `blockedAt` (the instant the customer
+/// list shows, formatted by the same helper) and a null `deletedAt`, and the user cache entry
+/// carries the same two values, not the defaults of a row that was never asked for them.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_four_user_puts_answer_the_real_blocked_at_of_a_blocked_account_and_cache_it() {
+    assert_clean_environment();
+    for (suffix, body, _, _) in USER_PUTS {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let blocked = built.fixture.as_ref().unwrap().id("blocked_user_id");
+        let listed = listed_blocked_at(&built, blocked)
+            .await
+            .expect("the fixture user is listed as blocked");
+        assert!(listed.starts_with("2025-01-01T00:00:00"), "{listed}");
+
+        let answer = call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            &user_put_path(blocked, suffix),
+            Some(body),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{suffix}: {}", answer.text());
+        let json = answer.json();
+        assert_eq!(
+            json["blockedAt"].as_str(),
+            Some(listed.as_str()),
+            "{suffix}: the answer shows the account's blockedAt"
+        );
+        assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
+        assert_eq!(json["id"].as_str(), Some(blocked.to_string().as_str()));
+
+        let cached = cached_user(&built, blocked)
+            .await
+            .unwrap_or_else(|| panic!("{suffix}: no cache entry"));
+        assert_eq!(
+            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
+            Some(listed.as_str()),
+            "{suffix}: the cache entry carries the real blocked_at"
+        );
+        assert!(cached.deleted_at.is_none(), "{suffix}");
+        assert_eq!(
+            cached_json(&Some(cached)).unwrap(),
+            json,
+            "{suffix}: the cache entry is the row the answer was built from"
+        );
+        assert!(
+            blocked_at_is_first_block(&built, blocked).await,
+            "{suffix}: the write left the stored time alone"
+        );
+    }
+}
+
+/// A deleted account is not modified by any of the four PUTs: the route's own 404 for an unknown
+/// user (the same status, code and text as for an id that never existed), the row is exactly as it
+/// was (still deleted) and no cache entry appears for it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_deleted_account_is_not_modified_by_the_four_user_puts_and_answers_the_unknown_user_404()
+{
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let deleted = built.fixture.as_ref().unwrap().id("deleted_user_id");
+    let before = user_columns(&built, deleted).await;
+    assert!(
+        !before.ends_with(" | -"),
+        "the fixture user is deleted: {before}"
+    );
+    assert!(cached_user(&built, deleted).await.is_none());
+    let unknown = "00000000-0000-4000-8000-00000000dead";
+
+    for (suffix, body, _, code) in USER_PUTS {
+        let answer = call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            &user_put_path(deleted, suffix),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{suffix}: {}",
+            answer.text()
+        );
+        assert_eq!(answer.text(), user_not_found_body(code), "{suffix}");
+        let never_existed = call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            &user_put_path(unknown, suffix),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            (answer.status, answer.text()),
+            (never_existed.status, never_existed.text()),
+            "{suffix}: a deleted user answers like an unknown one"
+        );
+        assert_eq!(
+            user_columns(&built, deleted).await,
+            before,
+            "{suffix}: the deleted row is untouched"
+        );
+        assert!(
+            cached_user(&built, deleted).await.is_none(),
+            "{suffix}: no cache entry for a deleted account"
+        );
+    }
+}
+
+/// An active account is updated as before: the answer shows the new value with null blockedAt and
+/// deletedAt, the row has it, and the cache entry is the answer.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_active_account_is_updated_by_the_four_user_puts_and_its_cache_entry_is_the_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    let expected = [
+        ("licenseLevel", serde_json::json!("Level360")),
+        ("platformPaused", serde_json::json!(true)),
+        ("ipMismatchPolicy", serde_json::json!("Deny")),
+        ("isPlatformAdmin", serde_json::json!(true)),
+    ];
+    for ((suffix, body, _, _), (field, value)) in USER_PUTS.into_iter().zip(expected) {
+        let answer = call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            &user_put_path(outsider, suffix),
+            Some(body),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{suffix}: {}", answer.text());
+        let json = answer.json();
+        assert_eq!(json[field], value, "{suffix}");
+        assert!(json["blockedAt"].is_null(), "{suffix}: {json}");
+        assert!(json["deletedAt"].is_null(), "{suffix}: {json}");
+        assert_eq!(
+            cached_json(&cached_user(&built, outsider).await),
+            Some(json),
+            "{suffix}: the cache entry is the answer"
+        );
+    }
+    let columns = user_columns(&built, outsider).await;
+    assert!(
+        columns.starts_with("Level360 | 2030-01-01") && columns.ends_with(" | true | Deny | true | - | -"),
+        "{columns}"
+    );
+}
+
+/// The race, without luck: each PUT's UPDATE is held at the row lock while another session BLOCKS
+/// the account and commits. The held statement must then answer, and the cache must hold, the
+/// blocked_at that session wrote (an UPDATE that returned no such column, or a cache entry made
+/// from a row read before the lock, shows no block).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_user_put_held_at_the_row_lock_answers_and_caches_the_block_committed_meanwhile() {
+    assert_clean_environment();
+    for (suffix, body, waiting, _) in USER_PUTS {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+        assert_eq!(listed_blocked_at(&built, outsider).await, None);
+        let answer = put_held_at_the_row_lock(
+            &built,
+            outsider,
+            &user_put_path(outsider, suffix),
+            body,
+            waiting,
+            &format!(
+                "UPDATE app_users SET blocked_at = TIMESTAMPTZ '{FIRST_BLOCK}' WHERE id = '{outsider}'"
+            ),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{suffix}: {}", answer.text());
+        let json = answer.json();
+        let listed = listed_blocked_at(&built, outsider)
+            .await
+            .expect("the block is committed");
+        assert_eq!(
+            json["blockedAt"].as_str(),
+            Some(listed.as_str()),
+            "{suffix}: the answer shows the block that committed first"
+        );
+        let cached = cached_user(&built, outsider).await.expect("cache entry");
+        assert_eq!(
+            cached.blocked_at.map(crate::to_rfc3339).as_deref(),
+            Some(listed.as_str()),
+            "{suffix}: the cache entry shows it too"
+        );
+        assert!(
+            blocked_at_is_first_block(&built, outsider).await,
+            "{suffix}: the PUT did not move the block time"
+        );
+    }
+}
+
+/// The other half: another session DELETES the account and commits while the PUT's UPDATE waits at
+/// the row lock. The statement re-checks `deleted_at IS NULL` after the lock, so it writes nothing,
+/// the answer is the 404, and the cache entry is not touched.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_user_put_held_at_the_row_lock_does_not_touch_an_account_deleted_meanwhile() {
+    assert_clean_environment();
+    for (suffix, body, waiting, code) in USER_PUTS {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+        let cache_before = cached_json(&cached_user(&built, outsider).await);
+        let columns_before = user_columns(&built, outsider).await;
+        let answer = put_held_at_the_row_lock(
+            &built,
+            outsider,
+            &user_put_path(outsider, suffix),
+            body,
+            waiting,
+            &format!("UPDATE app_users SET deleted_at = NOW() WHERE id = '{outsider}'"),
+        )
+        .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{suffix}: {}",
+            answer.text()
+        );
+        assert_eq!(answer.text(), user_not_found_body(code), "{suffix}");
+        let after = user_columns(&built, outsider).await;
+        let deleted_at = after.rsplit(" | ").next().unwrap();
+        assert_ne!(deleted_at, "-", "{suffix}: the delete committed: {after}");
+        assert_eq!(
+            after.strip_suffix(deleted_at),
+            columns_before.strip_suffix("-"),
+            "{suffix}: the PUT wrote nothing: {columns_before} -> {after}"
+        );
+        assert_eq!(
+            cached_json(&cached_user(&built, outsider).await),
+            cache_before,
+            "{suffix}: the cache entry was not written"
+        );
+    }
+}
+
+/// Without a database (the dev fallback) the same rules hold for the in-memory store: a blocked
+/// user's answer shows its blockedAt, a deleted one is the route's own 404 and is left as it was.
+#[tokio::test]
+async fn the_four_user_puts_without_a_database_show_blocked_at_and_skip_a_deleted_user() {
+    assert_clean_environment();
+    let built = build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let token = built.app.stub.mint(&token_spec(Who::Admin, None));
+    let at = crate::datetime::from_unix(1_700_000_000, 0).expect("a valid instant");
+    let user = |name: &str, blocked_at, deleted_at| crate::User {
+        id: Uuid::new_v4(),
+        email: format!("{name}@vezha.test"),
+        password: String::new(),
+        name: name.to_string(),
+        is_admin: false,
+        created_at: at,
+        license_level: "Total".to_string(),
+        license_expires_at: None,
+        platform_paused: false,
+        ip_mismatch_policy: "Allow".to_string(),
+        blocked_at,
+        deleted_at,
+    };
+    let blocked = user("blocked", Some(at), None);
+    let deleted = user("deleted", None, Some(at));
+    let (blocked_id, deleted_id) = (blocked.id, deleted.id);
+    {
+        let mut store = built.app.state.store.write().await;
+        store.users.insert(blocked_id, blocked);
+        store.users.insert(deleted_id, deleted);
+    }
+    let put = |id: Uuid, suffix: &str, body: &str| {
+        let request = TestRequest::new("PUT", &user_put_path(id, suffix))
+            .client_ip(&next_client_ip())
+            .bearer(&token)
+            .json_body(body);
+        built.app.fetch(request)
+    };
+    for (suffix, body, _, _) in USER_PUTS {
+        let answer = put(blocked_id, suffix, body).await;
+        assert_eq!(answer.status, StatusCode::OK, "{suffix}: {}", answer.text());
+        assert_eq!(
+            answer.json()["blockedAt"].as_str(),
+            Some("2023-11-14T22:13:20+00:00"),
+            "{suffix}"
+        );
+        assert!(answer.json()["deletedAt"].is_null(), "{suffix}");
+    }
+    let in_memory_code = |suffix: &str| match suffix {
+        "license" => "0x00080017",
+        "pause" => "0x00080019",
+        "ip-policy" => "0x0008001C",
+        _ => "0x0008001F",
+    };
+    let before = cached_json(&cached_user(&built, deleted_id).await);
+    for (suffix, body, _, _) in USER_PUTS {
+        let answer = put(deleted_id, suffix, body).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{suffix}: {}",
+            answer.text()
+        );
+        assert_eq!(
+            answer.text(),
+            user_not_found_body(in_memory_code(suffix)),
+            "{suffix}"
+        );
+        assert_eq!(
+            cached_json(&cached_user(&built, deleted_id).await),
+            before,
+            "{suffix}: the deleted user is as it was"
+        );
+    }
 }

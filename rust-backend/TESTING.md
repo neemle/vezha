@@ -747,6 +747,26 @@ How the runner behaves (details in the `characterization.rs` header):
   unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
   still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
   separate ticket and is untouched.
+- The four user PUTs (VEZHA-87): `PUT users/{id}/license|pause|ip-policy|role` are each ONE
+  statement, `UPDATE app_users SET ... WHERE id = $1 AND deleted_at IS NULL RETURNING <the whole row
+  with blocked_at and deleted_at>`, and both the answer and the in-memory user entry are built from
+  the returned row. A blocked account's answer shows its real `blockedAt` (the instant the customer
+  list shows), a deleted account is not modified and gets the route's own "user not found" 404
+  (0x00080016 / 0x00080018 / 0x0008001B / 0x0008001E; without a database 0x00080017 / 0x00080019 /
+  0x0008001C / 0x0008001F), the same as an id that never existed, and no cache entry is written for
+  it. Two VEZHA-46 snapshots changed on purpose and nothing else: the case
+  `update_user_license_of_a_deleted_user_still_works` (200, the tombstone edited) is now
+  `update_user_license_of_a_deleted_user_is_not_found` (404), and `update_user_role_promotes_a_blocked_user`
+  shows the blocked user's `blockedAt` instead of null; the matching `PINNED_QUESTIONABLE` entry is gone.
+  Dedicated tests at the end of `http_characterization_admin_tests.rs` prove the rest for all four
+  routes: a blocked account's answer and cache entry carry the stored `blockedAt`; a deleted account
+  answers the unknown-user 404, keeps its row and gets no cache entry; an active account is updated
+  and its cache entry is the answer; a PUT held at the row lock (waiting in `pg_stat_activity`, as in
+  VEZHA-89's block test) answers and caches the block another session committed while it waited, and
+  one that waited for a rival that deleted the account answers 404 and writes neither the row nor the
+  cache; and, without a database, a blocked user in the store shows its `blockedAt` and a deleted one
+  is the 404 (plain tier). Left alone, each a ticket of its own: the role PUT's lack of lasting effect
+  (VEZHA-84), `platformPaused` never being read (VEZHA-91), VEZHA-88.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
