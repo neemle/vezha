@@ -42,6 +42,8 @@ const FIXED_DECODE: &str = "[0x000C0007] failed to read first message";
 /// reach an unauthenticated caller.
 const DECODER_WORDS: &[&str] = &[
     "status:",
+    "code:",
+    "Internal error",
     "message:",
     "details",
     "metadata",

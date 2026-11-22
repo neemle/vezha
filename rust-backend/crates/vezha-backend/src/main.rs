@@ -190,6 +190,8 @@ mod telemetry_redaction_tests;
 mod terminal_audit_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
+#[cfg(test)]
+mod upstream_text_guard_tests;
 mod vacuum_gate;
 #[cfg(test)]
 mod vacuum_gate_tests;
@@ -198,6 +200,8 @@ mod vacuum_route_tests;
 mod verification_mail_guard;
 #[cfg(test)]
 mod verification_mail_guard_tests;
+#[cfg(test)]
+mod wire_compat_tests;
 #[cfg(test)]
 mod ws_origin_tests;
 #[cfg(test)]
