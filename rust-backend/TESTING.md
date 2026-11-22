@@ -3517,6 +3517,57 @@ non-joiner in a Persian or Indic name is dropped too, and a subdivision flag sho
 black flag. Not covered: other blank-looking code points (U+2800 braille blank, the spaces of
 U+2000..U+200A inside a name are kept), and confusable letters of other scripts.
 
+### Server alias on `PUT .../servers/{id}`: one rule, pinned per value (VEZHA-66)
+
+The ticket (found by the VEZHA-45 characterization suite) said `{"alias":""}` answered 500: the
+`alias = NULL` statement had three placeholders and the call bound four parameters. Step 0 on the tip
+found the defect already fixed by VEZHA-169 (commit `b6492559`): `update_server` runs two explicit
+statements, one that sets `alias = NULL` (placeholders `$1..$3`, three parameters) and one that does
+`alias = COALESCE($4, alias)` (four parameters); no value is concatenated into SQL. VEZHA-66 therefore
+adds no production change, only the regression matrix
+`the_alias_of_a_server_put_follows_one_rule_for_every_value_and_every_role_that_may_write` (database
+tier, `http_characterization_clusters_tests`), which runs every value below as the owner, a cluster
+Admin and a platform admin and checks the exact status, the DTO, the stored value read back from
+`servers.alias`, the rest of the row unchanged, the by-id read and the list showing the same alias,
+and the name an incident of the server shows (VEZHA-120: the alias unless empty, else the name).
+
+| body | answer | stored | DTO `alias` | name an incident shows |
+| --- | --- | --- | --- | --- |
+| `{"alias":""}` | 200 | NULL | `null` | the server's name |
+| `{"alias":"   \t  "}` (only whitespace) | 200 | NULL | `null` | the server's name |
+| `{"alias":null}` | 200 | kept | the old alias | the old alias |
+| `{}` (absent) | 200 | kept | the old alias | the old alias |
+| `{"alias":"frontend"}` | 200 | `frontend` | `"frontend"` | `frontend` |
+| `{"alias":"  Front End  "}` | 200 | `Front End` (trimmed) | `"Front End"` | `Front End` |
+| 300 characters | 200 | the first 253 bytes (cut, never refused) | the same | the same |
+
+Decisions: `alias` is an `Option<String>`, so an explicit `null` reads as "not sent", exactly like an
+absent key: it keeps the alias (an empty string clears it). Whitespace, and text that is empty once the
+control, bidi and invisible format characters are dropped (`sanitize_label_text`, VEZHA-169), count as
+empty. The same matrix refuses a Manager, a Viewer, an outsider and a caller with no token (403
+`0x00FF0005` / `0x00FF0005` / `0x00FF0004`, 401 `0x00010023`) and answers 404 `0x00FF0003` for a path
+cluster that does not own the server (owner, Admin and platform admin alike), each leaving the alias
+alone. Snapshot: `clusters_servers/update_server_empty_alias_clears_it` flipped from 500 to 200 with
+`"alias": null` under VEZHA-169 (the pin is gone from `PINNED_QUESTIONABLE`); nothing flips here. No
+swagger text changed.
+
+QA additions (text only, no counts): `update_server` runs ONE statement per call, chosen by the
+body, never two in a row: the set-null statement (`$1..$3`) when the alias is to be cleared, the
+`COALESCE($4, alias)` statement otherwise, so there is no half-applied update to worry about (a
+single statement is atomic). A static census of every `execute` / `query*` call with literal (or
+`concat!`) SQL in the backend counted the highest `$n` of the text against the parameters of the
+call and found no mismatch; the dynamic builders (the alert rule `UPDATE`, whose `= NULL` clauses
+bind nothing) are index-driven. `a_multibyte_or_dirty_alias_is_cut_on_a_character_boundary_and_cleaned_never_refused`
+(database tier) puts 300 characters of 2-, 3- and 4-byte text and the two byte-boundary edge cases
+(the 253rd byte inside a character, exactly 253 bytes) and reads the stored value and its
+`octet_length` back (never above 253 bytes, never a split character), shows that a NUL, a bidi
+override and invisible characters are dropped from the middle of an alias, and that an alias made
+only of dropped characters clears like `""`.
+`the_alias_of_a_server_put_follows_the_same_rule_in_the_in_memory_twin` (plain) applies the value
+table to the in-memory branch for the owner, a member Admin and a platform admin and checks that a
+Manager and an outsider are refused. Known and left alone: a `name` that is only whitespace or
+invisible text is stored as `""` (VEZHA-169 open point; the ticket is about the alias).
+
 ### Join redeem: one statement spends the code and makes the server (VEZHA-166)
 
 `JoinWithOtp` used to check the code, insert the server, delete the code and issue the trial licence as
