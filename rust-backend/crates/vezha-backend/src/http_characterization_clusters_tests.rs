@@ -115,10 +115,6 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "needs a NATS server; the suite pins the not-connected answer (502) and the direct dispatch to a connected agent",
     ),
     (
-        "POST .../servers/{id}/upgrade: Ed25519 signature sidecar (`/app/downloads/<file>.sig`)",
-        "the path is the fixed /app/downloads (not configurable without a production change); the signature is empty in every case",
-    ),
-    (
         "GET .../servers/{id}: web-discovery enrichment from the latest telemetry sample",
         "the sample lives in the in-process agent hub, written by the gRPC ingest path; no telemetry is fed here, so the optional fields are absent",
     ),
@@ -142,12 +138,10 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
     // left deactivated on failure), 68 (otps rows left behind), 69 ({cluster_id}
     // ignored in the path), 70 (invitations), 71 (dropped response fields),
-    // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade sidecar/500/debug text), 75 (stats and
-    // metrics without a metrics DB), 76 (licence date gap).
-    (
-        "upgrade_agent_binary_not_installed / upgrade_agent_unsupported_os",
-        "a missing agent binary answers 500 0x000D0006 (a state problem, not a server fault) and the unsupported-OS error leaks Rust debug text (`os=Some(\"freebsd\") arch=None`); the signature sidecar is read from the fixed /app/downloads (VEZHA-74)",
-    ),
+    // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade
+    // sidecar path / 500 / debug text: fixed in VEZHA-74, `upgrade_agent_binary_not_installed`
+    // is now a 503 `0x000D0017` and `upgrade_agent_unsupported_os` has plain text; the pin is
+    // gone), 75 (stats and metrics without a metrics DB), 76 (licence date gap).
     (
         "stats_as_viewer / stats_counts_servers_online_from_the_metrics_database",
         "onlineServers is 1 without a metrics database (last_seen_at) and 2 with one (metric samples); a paused, ingest-ignored server counts as online; with a business DB but no metrics DB the metrics routes answer 200 empty (VEZHA-75)",
@@ -1869,6 +1863,125 @@ async fn upgrade_hands_the_connected_agent_command_19_with_the_checksum_of_the_i
         "no .sig sidecar installed"
     );
     assert!(rx.try_recv().is_err(), "exactly one message");
+}
+
+/// (VEZHA-74) The signature sidecar is read from the configured agent binary directory, the one
+/// the binary and its checksum come from (here a temporary directory, never `/app/downloads`),
+/// and trimmed; the answer and the command are otherwise those of an unsigned install.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_signature_sidecar_is_read_from_the_configured_agent_binary_directory() {
+    assert_clean_environment();
+    let dirs = TestDirs::create();
+    let signature = "c2lnbmF0dXJlLW9mLXRoZS1jb25maWd1cmVkLWRpcmVjdG9yeQ==";
+    std::fs::write(
+        dirs.agents_dir().join(format!("{LINUX_AGENT_FILE}.sig")),
+        format!("  {signature}\n"),
+    )
+    .unwrap();
+    let mut built = build_database_app(&SUITE, Env::AgentOnline, &dirs).await;
+    let response = call(&built, Some(Who::Owner), "POST", UPGRADE, None).await;
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text());
+    let params = upgrade_params_sent(&mut built).expect("the agent got command 19");
+    assert_eq!(
+        params["signature_b64"], signature,
+        "the sidecar next to the binary in the configured directory, trimmed"
+    );
+    assert_eq!(
+        params["expected_sha256"],
+        format!("{:x}", Sha256::digest(FAKE_AGENT_BINARY)),
+        "the binary of the same directory"
+    );
+    assert_eq!(params["expected_size"], FAKE_AGENT_BINARY.len().to_string());
+    assert_eq!(
+        params["download_url"],
+        format!("{PUBLIC_BASE_URL}/api/downloads/{LINUX_AGENT_FILE}")
+    );
+}
+
+/// (VEZHA-74) A sidecar that cannot be read as text (here a directory in its place) is no reason
+/// to refuse or to fail the upgrade: the agent is sent an empty signature, as for an absent one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_unreadable_signature_sidecar_is_sent_as_an_empty_signature() {
+    assert_clean_environment();
+    let dirs = TestDirs::create();
+    std::fs::create_dir(dirs.agents_dir().join(format!("{LINUX_AGENT_FILE}.sig"))).unwrap();
+    let mut built = build_database_app(&SUITE, Env::AgentOnline, &dirs).await;
+    let response = call(&built, Some(Who::Owner), "POST", UPGRADE, None).await;
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text());
+    let params = upgrade_params_sent(&mut built).expect("the agent got command 19");
+    assert_eq!(params["signature_b64"], "");
+}
+
+/// (VEZHA-74) A missing binary in the configured directory is a 503 with the code of its own
+/// (it was a 500 `0x000D0006`), no retry hint (nothing changes until the binary is installed),
+/// and the agent is sent nothing, whether or not a sidecar is there.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_missing_agent_binary_answers_503_with_its_own_code_and_sends_nothing() {
+    assert_clean_environment();
+    let dirs = TestDirs::create();
+    std::fs::remove_file(dirs.agents_dir().join(LINUX_AGENT_FILE)).unwrap();
+    std::fs::write(
+        dirs.agents_dir().join(format!("{LINUX_AGENT_FILE}.sig")),
+        "c2ln",
+    )
+    .unwrap();
+    let mut built = build_database_app(&SUITE, Env::AgentOnline, &dirs).await;
+    let response = call(&built, Some(Who::Owner), "POST", UPGRADE, None).await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("0x000D0017")),
+        "{}",
+        response.text()
+    );
+    assert_eq!(
+        response.json()["error"],
+        format!("agent binary {LINUX_AGENT_FILE} is not installed on the server").as_str()
+    );
+    assert!(
+        response.header("retry-after").is_none(),
+        "a retry changes nothing until the binary is installed"
+    );
+    assert!(
+        upgrade_params_sent(&mut built).is_none(),
+        "nothing was sent to the agent"
+    );
+    // the role check still comes first: a Manager is told 403, not that the binary is missing
+    let manager = call(&built, Some(Who::Manager), "POST", UPGRADE, None).await;
+    assert_eq!(manager.status, StatusCode::FORBIDDEN, "{}", manager.text());
+}
+
+/// (VEZHA-74) The unsupported-OS answer names the stored os and arch as plain text ("unknown"
+/// for one that is not stored), with none of Rust's debug syntax (`Some(..)`, `None`, quotes).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_unsupported_os_message_has_no_rust_debug_syntax() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::AgentOffline, &TestDirs::create()).await;
+    let response = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{db_server_id}/upgrade",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x000D0005")),
+        "{}",
+        response.text()
+    );
+    let message = response.json()["error"].as_str().unwrap().to_string();
+    assert_eq!(
+        message,
+        "no agent binary available for os=freebsd arch=unknown"
+    );
+    for debug in ["Some(", "None", "\"", "\\"] {
+        assert!(!message.contains(debug), "{debug:?} in {message:?}");
+    }
 }
 
 /// What the agent was sent after one upgrade request: the parameters of its command 19.
