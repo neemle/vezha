@@ -1492,13 +1492,7 @@ async fn tunnel_terminal_drops_data_for_another_session_or_from_another_agent() 
 
     // a second agent (the server db-01 of the same cluster) tries to inject into
     // the session of web-01's agent: dropped (TASK-039-B), nothing reaches the client
-    let ingress_b = built.ingress.as_ref().unwrap();
-    let other = fake_agent::FakeAgent::connect(
-        ingress_b,
-        built.fixture.as_ref().unwrap().id("db_server_id"),
-        AgentScript::Obliging,
-    )
-    .await;
+    let other = connect_db_server_agent(&built).await;
     other
         .send_terminal(&session, b"INJECTED BY ANOTHER AGENT", 1)
         .await;
@@ -1914,6 +1908,28 @@ impl Revoke {
             ),
         }
     }
+}
+
+/// A fake agent of db-01 (a second agent next to web-01's). db-01 has no identity secret and the
+/// fixture has never seen it; since VEZHA-158 a bare-id hello for such a server is refused, so the
+/// row is first marked seen, as a legacy server in service is (web-01 has a fixture
+/// `last_seen_at`).
+async fn connect_db_server_agent(built: &Built) -> fake_agent::FakeAgent {
+    let server = built.fixture.as_ref().unwrap().id("db_server_id");
+    run_sql(
+        built,
+        "db-01 seen",
+        &format!(
+            "UPDATE servers SET last_seen_at = NOW() - interval '1 day' WHERE id = '{server}'"
+        ),
+    )
+    .await;
+    fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await
 }
 
 /// Runs `statement` on the test database behind `built`.
@@ -3922,8 +3938,6 @@ fn the_path_cluster_owns_the_server_only_when_it_is_the_same_uuid() {
 async fn tunnel_terminal_needs_no_licence_and_ignores_a_paused_server() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     // db-01 is paused, ingest mode Ignore and has no licence assignment at all
-    let fixture = built.fixture.as_ref().unwrap();
-    let db_server = fixture.id("db_server_id");
     let paused = scalar(
         &built,
         "SELECT platform_paused::text FROM servers WHERE id = '{db_server_id}'",
@@ -3935,12 +3949,7 @@ async fn tunnel_terminal_needs_no_licence_and_ignores_a_paused_server() {
     )
     .await;
     assert_eq!((paused.as_str(), assignments.as_str()), ("true", "0"));
-    let other = fake_agent::FakeAgent::connect(
-        built.ingress.as_ref().unwrap(),
-        db_server,
-        AgentScript::Obliging,
-    )
-    .await;
+    let other = connect_db_server_agent(&built).await;
     let mark = other.mark();
     let addr = built.socket().await.addr();
     let outcome = ws_connect(
@@ -4082,12 +4091,7 @@ async fn tunnel_vnc_relays_opaque_bytes_unchanged_in_both_directions() {
 async fn tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are_dropped() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, session) = open_tunnel(&built, Who::Owner, VNC, 3).await;
-    let other = fake_agent::FakeAgent::connect(
-        built.ingress.as_ref().unwrap(),
-        built.fixture.as_ref().unwrap().id("db_server_id"),
-        AgentScript::Obliging,
-    )
-    .await;
+    let other = connect_db_server_agent(&built).await;
     other.send_vnc(&session, b"INJECTED FRAME", 1).await;
     built
         .agent

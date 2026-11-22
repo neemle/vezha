@@ -3748,6 +3748,54 @@ TL review (VEZHA-176 TL, merged onto the tip with VEZHA-163 and VEZHA-170):
   `0x000C0016` and `0x000C0017` are unique on the merged tree (`0x000C0013` to `0x000C0015` belong
   to VEZHA-170).
 
+### Hello of a server without an identity secret: slice A, and the owner note for slice B (VEZHA-158)
+
+Slice A (this change, `verify_hello_identity`): a hello for a server whose `identity_secret` IS NULL
+and that was NEVER seen (`servers.last_seen_at IS NULL`) is refused with the uniform
+`identity_refusal()` (the one answer of VEZHA-176: no new oracle). It is checked like an unknown id
+(the same single query, one MAC under the fixed dummy key, one comparison), and only the log tells
+it apart: cause `no identity secret and never seen (enrolment not completed)`
+(`IdentityCause::NoSecretNeverSeen`, bounded by the same `WarnThrottle` as the unknown-id line; no
+proof, nonce or secret in the line). A NULL-secret server that HAS been seen keeps
+`HelloIdentity::Legacy`; a server that completed MintCert has a secret and connects with its proof.
+So the takeover by a bare UUID is closed for a server that never finished its enrolment
+(JoinWithOtp done, MintCert not), and stays open for a legacy server in service until slice B.
+
+The never-seen marker is `last_seen_at`, not `agent_version`: verified by grep that nothing sets
+`servers.last_seen_at` before the first hello. Its only writers are the hello itself
+(`resolve_admission`, AFTER `verify_hello_identity`) and the presence refresh of a stream that
+already passed the identity check (`agent_frames.rs`); JoinWithOtp, MintCert, the reconnect OTP and
+the migrations never write it (the column is added NULL).
+
+Test seed: the world of `grpc_ingress_tests` stamps `last_seen_at` (2000-01-01) on every seeded
+server WITHOUT a secret (a legacy server in service), so the hello tests that use a
+bare id keep their admission; `reset_server_row` resets to the same marker (not NULL) and the
+"stamped" reads count a row as stamped only when `last_seen_at` is after 2001. Tests:
+`a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_proof` (never-seen row refused
+with the answer of a wrong proof and of an unknown id, also with proof fields, nothing registered or
+written, the log line with the distinct cause and without proof/nonce/secret; seen row admitted; the
+production enrolment: JoinWithOtp alone refused, MintCert completed connects with its proof and a
+bare id is refused),
+`the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_server` (the never-seen
+row: `NoSecretNeverSeen`, one MAC under the dummy key; the seen row: `Legacy`, no MAC),
+`a_legacy_server_id_alone_takes_over_the_commands` (the seen legacy server, still pinned) and, in
+the plain tier,
+`the_never_seen_no_secret_refusal_has_its_own_logged_cause_and_is_throttled`.
+
+OWNER NOTE, slice B (NOT part of this change; needs the owner): reject EVERY hello of a NULL-secret
+server (remove `HelloIdentity::Legacy`) and backfill the secrets by a reconnect OTP (the agent's
+reconnect path runs MintCert, which writes the secret) before the cut. It cannot be decided by an
+agent, because it depends on production data that agents must not touch. Before anything is done
+the OWNER runs, READ-ONLY, in production:
+
+    SELECT count(*) FROM servers WHERE identity_secret IS NULL;
+
+If the count is 0 the cutover is free. If it is not, each of those servers needs a reconnect OTP
+issued and redeemed (or the owner accepts that it is cut off), and the cutover is then an env
+switch (default off) or a dated one, so that an operator can turn it on after the backfill and
+back off. Out of scope here: the MintCert renewal that cannot work (VEZHA-178) and client
+certificates (VEZHA-177).
+
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
 `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request a second time whenever it failed
