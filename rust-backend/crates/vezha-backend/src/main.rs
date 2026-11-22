@@ -1130,11 +1130,30 @@ struct OtpRecord {
     expires_at: Timestamp,
 }
 
-#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: u64,
     message: String,
+    /// A wait (seconds) the answer itself computed, sent as `Retry-After` (VEZHA-234: the two
+    /// verification-mail caps). `None` for every other answer, whose header (if any) is decided by
+    /// `ApiError::retry_after_secs` from the status and the code.
+    retry_after: Option<u64>,
+}
+
+// By hand so that the `Debug` text (logged by `grpc_modes` and pinned there) stays
+// `ApiError { status, code, message }` unless a wait was attached.
+impl std::fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("ApiError");
+        shown
+            .field("status", &self.status)
+            .field("code", &self.code)
+            .field("message", &self.message);
+        if let Some(secs) = self.retry_after {
+            shown.field("retry_after", &secs);
+        }
+        shown.finish()
+    }
 }
 
 #[derive(Clone)]
@@ -9688,8 +9707,9 @@ fn fold_domain(domain: &str) -> String {
 enum SendReservation {
     /// The send is recorded; it may go ahead.
     Reserved,
-    /// The address has had its share of mails in the last hour or day; nothing was recorded.
-    Refused,
+    /// The address has had its share of mails in the last hour or day; nothing was recorded. The
+    /// seconds until the window that tripped lets its oldest send go (VEZHA-234, `Retry-After`).
+    Refused { retry_after_secs: u64 },
 }
 
 /// Records one verification mail to `address`, unless the address has already had
@@ -9795,19 +9815,35 @@ async fn reserve_in_send_log(
     per_day: i64,
 ) -> Result<SendReservation, ApiError> {
     let (table, key_column) = log.names();
-    let hour_ago = datetime::minus_seconds(now, 60 * 60);
-    let day_ago = datetime::minus_seconds(now, 24 * 60 * 60);
-    let reserved = client
-        .query_opt(
+    let hour_ago = datetime::minus_seconds(now, SEND_LOG_HOUR_SECS);
+    let day_ago = datetime::minus_seconds(now, SEND_LOG_DAY_SECS);
+    // VEZHA-234: the same statement also reads, from the log as it stood when the statement began
+    // (`prior`: one aggregate row whether or not the key has a row), how many sends each window
+    // counts and the oldest of them, so a refusal can say when the window that tripped lets one
+    // go. No second round trip, and the decision is still the upsert's `WHERE` alone: the CTE only
+    // informs the wait.
+    let row = client
+        .query_one(
             &format!(
-                "INSERT INTO {table} AS s ({key_column}, sent_at, last_sent_at) \
-                 VALUES ($1, ARRAY[$2::timestamptz], $2) \
-                 ON CONFLICT ({key_column}) DO UPDATE \
-                 SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
-                     last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
-                 WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
-                   AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
-                 RETURNING 1"
+                "WITH prior AS ( \
+                   SELECT count(*) FILTER (WHERE t > $3::timestamptz) AS hour_count, \
+                          min(t) FILTER (WHERE t > $3::timestamptz) AS hour_oldest, \
+                          count(*) FILTER (WHERE t > $4::timestamptz) AS day_count, \
+                          min(t) FILTER (WHERE t > $4::timestamptz) AS day_oldest \
+                   FROM {table} AS p CROSS JOIN LATERAL unnest(p.sent_at) AS t \
+                   WHERE p.{key_column} = $1), \
+                 attempt AS ( \
+                   INSERT INTO {table} AS s ({key_column}, sent_at, last_sent_at) \
+                   VALUES ($1, ARRAY[$2::timestamptz], $2) \
+                   ON CONFLICT ({key_column}) DO UPDATE \
+                   SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
+                       last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
+                   WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
+                     AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
+                   RETURNING 1) \
+                 SELECT EXISTS (SELECT 1 FROM attempt) AS reserved, \
+                        prior.hour_count, prior.hour_oldest, prior.day_count, prior.day_oldest \
+                 FROM prior"
             ),
             &[key, &now, &hour_ago, &day_ago, &per_hour, &per_day],
         )
@@ -9823,11 +9859,63 @@ async fn reserve_in_send_log(
     {
         warn!(%e, "failed to purge old verification-mail records");
     }
-    Ok(if reserved.is_some() {
-        SendReservation::Reserved
-    } else {
-        SendReservation::Refused
+    if row.get::<_, bool>("reserved") {
+        return Ok(SendReservation::Reserved);
+    }
+    let hour_count: i64 = row.get("hour_count");
+    let day_count: i64 = row.get("day_count");
+    let hour_oldest: Option<Timestamp> = row.get("hour_oldest");
+    let day_oldest: Option<Timestamp> = row.get("day_oldest");
+    Ok(SendReservation::Refused {
+        retry_after_secs: send_log_retry_after_secs(
+            now,
+            hour_oldest.filter(|_| hour_count >= per_hour),
+            day_oldest.filter(|_| day_count >= per_day),
+            hour_oldest,
+            day_oldest,
+        ),
     })
+}
+
+/// The window of the hourly and of the daily cap, in seconds.
+const SEND_LOG_HOUR_SECS: i64 = 60 * 60;
+const SEND_LOG_DAY_SECS: i64 = 24 * 60 * 60;
+
+/// `Retry-After` of a refused send (VEZHA-234): the seconds until the OLDEST send the window that
+/// tripped counts leaves that window, rounded up, at least 1. `hour_tripped` / `day_tripped` hold
+/// that window's oldest counted send when its cap is reached, else `None`; when both are, the
+/// larger wait wins (a send is admitted only with both windows below their caps). The caps keep a
+/// window at or below its cap, so the oldest send is the one whose leaving frees a place.
+///
+/// Neither tripped (the upsert refused although the snapshot of the same statement counted below
+/// both caps: a concurrent send committed in between): the wait is the shorter of the windows'
+/// oldest sends, so never more than the truth, and 1 s when the log holds nothing older.
+fn send_log_retry_after_secs(
+    now: Timestamp,
+    hour_tripped: Option<Timestamp>,
+    day_tripped: Option<Timestamp>,
+    hour_oldest: Option<Timestamp>,
+    day_oldest: Option<Timestamp>,
+) -> u64 {
+    let wait = |oldest: Timestamp, window_secs: i64| -> u64 {
+        let remaining_ms = window_secs * 1000 - datetime::millis_between(now, oldest);
+        u64::try_from((remaining_ms + 999).div_euclid(1000)).unwrap_or(0)
+    };
+    let tripped = [
+        hour_tripped.map(|oldest| wait(oldest, SEND_LOG_HOUR_SECS)),
+        day_tripped.map(|oldest| wait(oldest, SEND_LOG_DAY_SECS)),
+    ];
+    let secs = tripped.into_iter().flatten().max().unwrap_or_else(|| {
+        [
+            hour_oldest.map(|oldest| wait(oldest, SEND_LOG_HOUR_SECS)),
+            day_oldest.map(|oldest| wait(oldest, SEND_LOG_DAY_SECS)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(1)
+    });
+    secs.max(1)
 }
 
 /// What `take_lifetime_verify_attempt` found.
@@ -10042,12 +10130,13 @@ async fn send_channel_otp(
         .await?;
     match reserve_user_verify_send(client, user_id, now).await {
         Ok(SendReservation::Reserved) => {}
-        Ok(SendReservation::Refused) => {
+        Ok(SendReservation::Refused { retry_after_secs }) => {
             guard.release(client, permit).await;
             return Err(ApiError::too_many_requests(
                 0x0006001C,
                 "too many verification codes requested, try again later",
-            ));
+            )
+            .with_retry_after(retry_after_secs));
         }
         Err(e) => {
             guard.release(client, permit).await;
@@ -10056,13 +10145,14 @@ async fn send_channel_otp(
     }
     match reserve_email_verify_send(client, &email, now).await {
         Ok(SendReservation::Reserved) => {}
-        Ok(SendReservation::Refused) => {
+        Ok(SendReservation::Refused { retry_after_secs }) => {
             refund_user_verify_send(client, user_id, now).await;
             guard.release(client, permit).await;
             return Err(ApiError::too_many_requests(
                 0x00060019,
                 "too many verification codes requested for this address, try again later",
-            ));
+            )
+            .with_retry_after(retry_after_secs));
         }
         Err(e) => {
             // Nothing was recorded for the address, nothing is mailed.
@@ -19408,6 +19498,7 @@ async fn upgrade_agent(
                 status: StatusCode::BAD_GATEWAY,
                 code: 0x000D000F,
                 message: e,
+                retry_after: None,
             })?;
     } else if let Some(ref nats) = state.nats_client {
         let payload = serde_json::json!({
@@ -19424,6 +19515,7 @@ async fn upgrade_agent(
             status: StatusCode::BAD_GATEWAY,
             code: 0x000D0010,
             message: "Agent not connected".into(),
+            retry_after: None,
         });
     }
 
@@ -19481,6 +19573,7 @@ fn upgrade_download_base(state: &AppState, headers: &HeaderMap) -> Result<String
         code: ERR_UPGRADE_BASE_URL_UNSET,
         message: "agent upgrade is not available: the server has no PUBLIC_BASE_URL configured"
             .into(),
+        retry_after: None,
     })
 }
 
@@ -19518,6 +19611,7 @@ async fn execute_agent_command(
         status: StatusCode::BAD_GATEWAY,
         code: 0x000D0011,
         message: "Agent not connected".into(),
+        retry_after: None,
     })
 }
 
@@ -19549,11 +19643,13 @@ async fn execute_agent_command_local(
             status: StatusCode::BAD_GATEWAY,
             code: 0x000D0012,
             message: e,
+            retry_after: None,
         }),
         Err(e) if e.contains("timed out") => Err(ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
             code: 0x000D0013,
             message: e,
+            retry_after: None,
         }),
         Err(e) => Err(ApiError::internal(0x000D0008, e)),
     }
@@ -19592,11 +19688,13 @@ async fn execute_command_via_nats(
                 status: StatusCode::BAD_GATEWAY,
                 code: 0x000D0014,
                 message: "Agent not connected".into(),
+                retry_after: None,
             }),
             Err(_) => Err(ApiError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 code: 0x000D0015,
                 message: "Command timed out".into(),
+                retry_after: None,
             }),
         }
     }
@@ -22845,6 +22943,7 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22853,6 +22952,7 @@ impl ApiError {
             status: StatusCode::UNAUTHORIZED,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22861,6 +22961,7 @@ impl ApiError {
             status: StatusCode::FORBIDDEN,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22869,6 +22970,7 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22877,6 +22979,7 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22885,6 +22988,7 @@ impl ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22893,6 +22997,7 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22901,6 +23006,7 @@ impl ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -22934,9 +23040,20 @@ const NOT_TRANSIENT_503_CODES: &[u64] =
     &[ERR_UPGRADE_BASE_URL_UNSET, ERR_AGENT_BINARY_NOT_INSTALLED];
 
 impl ApiError {
-    /// The `Retry-After` of this answer in seconds: a transient 503, and the three 429s of the
-    /// platform-wide verification-mail limits (VEZHA-235, `verification_mail_guard`).
+    /// Attaches the wait to send as `Retry-After` (VEZHA-234), at least 1 second.
+    fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs.max(1));
+        self
+    }
+
+    /// The `Retry-After` of this answer in seconds: the wait the answer carries (VEZHA-234: the
+    /// per-address and the per-user verification-mail caps, computed from their send logs), a
+    /// transient 503, and the three 429s of the platform-wide verification-mail limits
+    /// (VEZHA-235, `verification_mail_guard`).
     fn retry_after_secs(&self) -> Option<u64> {
+        if self.retry_after.is_some() {
+            return self.retry_after;
+        }
         if self.status == StatusCode::TOO_MANY_REQUESTS
             && verification_mail_guard::REFUSAL_CODES.contains(&self.code)
         {

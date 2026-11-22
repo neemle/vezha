@@ -4537,6 +4537,540 @@ async fn the_send_log_holds_hashes_one_row_per_address_and_forgets_idle_addresse
     assert_eq!((rows, longest), (1, 8), "one row, a day of send times");
 }
 
+// ---- VEZHA-234: the Retry-After of the per-address and the per-user send caps ------------------
+
+/// The seconds a refused reservation reports, `None` when the send was recorded.
+fn wait_of(result: Result<super::SendReservation, super::ApiError>) -> Option<u64> {
+    match result
+        .map_err(|err| format!("{err:?}"))
+        .expect("the statement runs")
+    {
+        super::SendReservation::Reserved => None,
+        super::SendReservation::Refused { retry_after_secs } => Some(retry_after_secs),
+    }
+}
+
+/// An instant on a whole second: Postgres keeps microseconds, so a whole second cannot be
+/// rounded and every expected wait below is exact.
+fn whole_second_now() -> crate::datetime::Timestamp {
+    crate::datetime::from_unix(crate::datetime::unix_secs(crate::datetime::now()), 0)
+        .expect("an instant")
+}
+
+/// Records one send per entry of `seconds` (offsets from `t0`) for `address`; each must be admitted.
+async fn fill_address(
+    client: &tokio_postgres::Client,
+    address: &str,
+    t0: crate::datetime::Timestamp,
+    seconds: &[i64],
+) {
+    for second in seconds {
+        let now = crate::datetime::plus_seconds(t0, *second);
+        assert_eq!(
+            wait_of(super::reserve_email_verify_send(client, address, now).await),
+            None,
+            "{address} at {second}"
+        );
+    }
+}
+
+/// `n` sends of the same offsets, for the lists below.
+fn times(second: i64, n: usize) -> Vec<i64> {
+    vec![second; n]
+}
+
+/// Per ADDRESS, at a clock the test fixes (the statement takes `now`): the wait is the seconds until
+/// the OLDEST send the tripped window counts leaves it, rounded UP, at least 1, EXACT; the hour
+/// window, the day window, and both (the larger wait wins, whichever window it is).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_refused_address_send_reports_the_exact_wait_of_the_window_that_tripped() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "address-retry-after").await;
+    let t0 = whole_second_now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+    let refused = |address: &'static str, now: crate::datetime::Timestamp| {
+        let client = &client;
+        async move { wait_of(super::reserve_email_verify_send(client, address, now).await) }
+    };
+    let hours = |h: i64| h * 3600;
+
+    // the hour window: three sends, the oldest at 0 leaves at 3600
+    let hourly = "hour-wait@vezha.test";
+    fill_address(&client, hourly, t0, &[0, 600, 1200]).await;
+    assert_eq!(refused(hourly, at(1800)).await, Some(1800));
+    assert_eq!(refused(hourly, at(3000)).await, Some(600));
+    assert_eq!(refused(hourly, at(3599)).await, Some(1), "one second left");
+    // rounded up: a millisecond short of 1800 s left is 1800 s, a millisecond over is 1801 s
+    let ms = crate::datetime::test_support::minus_millis;
+    assert_eq!(refused(hourly, ms(at(1801), 999)).await, Some(1800));
+    assert_eq!(refused(hourly, ms(at(1800), 1)).await, Some(1801));
+    // a refusal recorded nothing: the same wait again
+    assert_eq!(refused(hourly, at(1800)).await, Some(1800));
+
+    // the day window alone (the hour is empty): ten sends, the oldest at 0 leaves at 24 h
+    let daily = "day-wait@vezha.test";
+    let mut day = times(0, 3);
+    day.extend(times(hours(2), 3));
+    day.extend(times(hours(4), 3));
+    day.push(hours(6));
+    fill_address(&client, daily, t0, &day).await;
+    assert_eq!(refused(daily, at(hours(8))).await, Some(16 * 3600));
+    assert_eq!(
+        refused(daily, at(hours(6) + 60)).await,
+        Some(86_400 - 21_660)
+    );
+    assert_eq!(refused(daily, at(hours(24) - 1)).await, Some(1));
+
+    // both tripped, the DAY wait is the larger: ten in the day, three in the last hour (the oldest
+    // of them at 19 h 55 min): the hour frees a place in 3300 s at 20 h, the day in 14400 s
+    let both_day = "both-day-wait@vezha.test";
+    let mut sends = times(0, 3);
+    sends.extend(times(hours(2), 3));
+    sends.push(hours(4));
+    sends.extend([71_700, 71_760, 71_820]);
+    fill_address(&client, both_day, t0, &sends).await;
+    assert_eq!(refused(both_day, at(72_000)).await, Some(14_400));
+
+    // both tripped, the HOUR wait is the larger: the oldest send of the day is 82900 s old at the
+    // refusal (leaves in 3500 s), the oldest of the hour 90 s old (leaves in 3510 s)
+    let both_hour = "both-hour-wait@vezha.test";
+    let mut sends = times(0, 3);
+    sends.extend(times(hours(2), 3));
+    sends.push(hours(4));
+    sends.extend([82_810, 82_820, 82_830]);
+    fill_address(&client, both_hour, t0, &sends).await;
+    assert_eq!(refused(both_hour, at(82_900)).await, Some(3510));
+}
+
+/// Per USER (30 a day, and the same 30 for the hour): the day window decides because it holds the
+/// hour's sends too, and the wait is exact like the address's. The hour window alone cannot be
+/// the shorter answer: when both are full the larger wait is the day's.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_refused_user_send_reports_the_exact_wait_of_the_window_that_tripped() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "user-retry-after").await;
+    let t0 = whole_second_now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+    let reserve = |user: Uuid, now: crate::datetime::Timestamp| {
+        let client = &client;
+        async move { wait_of(super::reserve_user_verify_send(client, user, now).await) }
+    };
+    let cap = super::EMAIL_VERIFY_SENDS_PER_USER_PER_DAY;
+    assert_eq!(cap, 30);
+
+    // thirty sends in the first half hour: at 2000 s both windows are full, the hour frees a place
+    // in 1600 s and the day in 84400 s: the larger
+    let burst = Uuid::new_v4();
+    for k in 0..cap {
+        assert_eq!(reserve(burst, at(k * 60)).await, None, "send {k}");
+    }
+    assert_eq!(reserve(burst, at(2000)).await, Some(84_400));
+    // an hour on, the hour window holds 29: only the day is full, the wait is the day's
+    assert_eq!(reserve(burst, at(3600)).await, Some(82_800));
+    assert_eq!(reserve(burst, at(86_399)).await, Some(1));
+
+    // thirty sends 40 minutes apart (the last at 69600 s): at 72000 s the hour holds one, the day
+    // all thirty, and the oldest leaves in 14400 s
+    let spread = Uuid::new_v4();
+    for k in 0..cap {
+        assert_eq!(reserve(spread, at(k * 2400)).await, None, "send {k}");
+    }
+    assert_eq!(reserve(spread, at(72_000)).await, Some(14_400));
+    // another user's log is another row: it is not refused at all
+    assert_eq!(reserve(Uuid::new_v4(), at(72_000)).await, None);
+}
+
+/// Where the clock cannot be fixed (the route reads the system clock): the log is SEEDED with sends
+/// whose ages are exact at a WHOLE-second instant `seeded`, so the wait the route computes at its own
+/// instant `t` is exactly `expected - floor(t - seeded)` (whole seconds, rounded up). The test reads
+/// the clock before and after the request (`t` lies between), so the header must lie in
+/// `[expected - floor(after - seeded), expected - floor(before - seeded)]` however slowly a loaded
+/// host runs the request (VEZHA-234 QA: a fixed 2 s tolerance fails when the host stalls longer).
+fn assert_wait(
+    response: &HttpResponse,
+    expected: u64,
+    seeded: crate::datetime::Timestamp,
+    before: crate::datetime::Timestamp,
+    after: crate::datetime::Timestamp,
+) {
+    let wait =
+        retry_after_of(response).unwrap_or_else(|| panic!("no Retry-After: {}", response.text()));
+    let whole = |t: crate::datetime::Timestamp| {
+        u64::try_from(crate::datetime::millis_between(t, seeded).div_euclid(1000)).unwrap_or(0)
+    };
+    let (low, high) = (
+        expected.saturating_sub(whole(after)),
+        expected.saturating_sub(whole(before)),
+    );
+    assert!(
+        (low.max(1)..=high.max(1)).contains(&wait),
+        "Retry-After {wait}, expected {expected} less the whole seconds since the seeding ({low}..={high}): {}",
+        response.text()
+    );
+}
+
+/// The send-otp answer of `channel` with the clock read before and after it.
+async fn timed_send(
+    built: &Built,
+    channel: &str,
+) -> (
+    HttpResponse,
+    crate::datetime::Timestamp,
+    crate::datetime::Timestamp,
+) {
+    let before = built.app.state.verification_mail.now();
+    let response = send_to(built, Who::Owner, channel).await;
+    let after = built.app.state.verification_mail.now();
+    (response, before, after)
+}
+
+/// Seeds `table` (a send log) with one row for `key_sql`, holding a send per entry of `ages` (seconds
+/// before the instant returned: a whole second of the app's own clock).
+async fn seed_sends(
+    built: &Built,
+    table: &str,
+    key_column: &str,
+    key_sql: &str,
+    ages: &[i64],
+) -> crate::datetime::Timestamp {
+    let now = crate::datetime::from_unix(
+        crate::datetime::unix_secs(built.app.state.verification_mail.now()),
+        0,
+    )
+    .expect("an instant");
+    let stamp = |age: i64| {
+        format!(
+            "'{}'::timestamptz",
+            crate::datetime::to_rfc3339(crate::datetime::plus_seconds(now, -age))
+        )
+    };
+    let all: Vec<String> = ages.iter().map(|age| stamp(*age)).collect();
+    let newest = ages.iter().min().copied().unwrap_or(0);
+    run_sql(
+        built,
+        &format!(
+            "INSERT INTO {table} ({key_column}, sent_at, last_sent_at) \
+             VALUES ({key_sql}, ARRAY[{}]::timestamptz[], {})",
+            all.join(", "),
+            stamp(newest)
+        ),
+    )
+    .await;
+    now
+}
+
+async fn seed_address_sends(
+    built: &Built,
+    address: &str,
+    ages: &[i64],
+) -> crate::datetime::Timestamp {
+    let key = format!("'{}'", super::email_verify_address_key(address));
+    seed_sends(
+        built,
+        "email_verification_sends",
+        "address_hash",
+        &key,
+        ages,
+    )
+    .await
+}
+
+async fn seed_owner_sends(built: &Built, ages: &[i64]) -> crate::datetime::Timestamp {
+    seed_sends(
+        built,
+        "email_verification_user_sends",
+        "user_id",
+        "'{owner_user_id}'",
+        ages,
+    )
+    .await
+}
+
+const ADDRESS_CAP_TEXT: &str =
+    "too many verification codes requested for this address, try again later";
+const USER_CAP_TEXT: &str = "too many verification codes requested, try again later";
+
+/// Through the route, per ADDRESS: the 429 `0x00060019` carries `Retry-After` for the hour window,
+/// the day window, and both (the larger), the JSON body and the code are what they were, nobody is
+/// mailed and nothing is recorded.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_address_cap_answers_with_retry_after_for_the_hour_the_day_and_both() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let cases: [(&str, Vec<i64>, u64); 4] = [
+        // hour window: the oldest of the three is 3000 s old
+        ("hour@vezha.test", vec![3000, 2000, 1000], 600),
+        // day window: ten sends, the oldest 80000 s old, the hour empty
+        (
+            "day@vezha.test",
+            vec![
+                80_000, 80_000, 80_000, 40_000, 40_000, 40_000, 20_000, 20_000, 20_000, 10_000,
+            ],
+            6400,
+        ),
+        // both, the day larger (the hour's oldest 300 s old: 3300 s; the day's 80000 s old: 6400 s)
+        (
+            "both-day@vezha.test",
+            vec![
+                80_000, 80_000, 80_000, 40_000, 40_000, 40_000, 20_000, 300, 200, 100,
+            ],
+            6400,
+        ),
+        // both, the hour larger (the day's oldest 86000 s old: 400 s; the hour's: 3300 s)
+        (
+            "both-hour@vezha.test",
+            vec![
+                86_000, 86_000, 86_000, 40_000, 40_000, 40_000, 20_000, 300, 200, 100,
+            ],
+            3300,
+        ),
+    ];
+    for (n, (address, ages, expected)) in cases.iter().enumerate() {
+        let n = n as u32 + 1;
+        add_email_channel(&built, n, "owner_user_id", address).await;
+        let seeded = seed_address_sends(&built, address, ages).await;
+        let (refused, before, after) = timed_send(&built, &channel_uuid(n)).await;
+        assert!(is_address_capped(&refused), "{address}: {}", refused.text());
+        assert_wait(&refused, *expected, seeded, before, after);
+        assert_eq!(
+            refused.json(),
+            serde_json::json!({"error": ADDRESS_CAP_TEXT, "code": "0x00060019"}),
+            "{address}: the body is unchanged"
+        );
+    }
+    assert_eq!(mails(&built), 0, "nobody was mailed");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT sum(cardinality(sent_at))::text FROM email_verification_sends"
+        )
+        .await,
+        "33",
+        "a refused send recorded nothing: the seeded 3 + 10 + 10 + 10 are all there is"
+    );
+}
+
+/// Through the route, per USER: the 429 `0x0006001C` carries `Retry-After`, the body and the code
+/// are what they were, the address is neither mailed nor recorded.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_user_cap_answers_with_retry_after_for_the_day_and_for_both_windows() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    add_email_channel(&built, 1, "owner_user_id", "user-cap@vezha.test").await;
+
+    // day window only: thirty sends 1000 s apart, the oldest 50000 s old, the hour empty
+    let spread: Vec<i64> = (0..30).map(|k| 50_000 - k * 1000).collect();
+    let seeded = seed_owner_sends(&built, &spread).await;
+    let (refused, before, after) = timed_send(&built, &channel_uuid(1)).await;
+    assert!(is_user_capped(&refused), "{}", refused.text());
+    assert_wait(&refused, 36_400, seeded, before, after);
+    assert_eq!(
+        refused.json(),
+        serde_json::json!({"error": USER_CAP_TEXT, "code": "0x0006001C"}),
+        "the body is unchanged"
+    );
+
+    // both windows full (thirty sends in the last hour, the oldest 3000 s old): the hour would free
+    // a place in 600 s, the day in 83400 s: the larger
+    run_sql(&built, "DELETE FROM email_verification_user_sends").await;
+    let burst: Vec<i64> = (0..30).map(|k| 3000 - k * 100).collect();
+    let seeded = seed_owner_sends(&built, &burst).await;
+    skip_resend_guard(&built, Uuid::parse_str(&channel_uuid(1)).unwrap()).await;
+    let (refused, before, after) = timed_send(&built, &channel_uuid(1)).await;
+    assert!(is_user_capped(&refused), "{}", refused.text());
+    assert_wait(&refused, 83_400, seeded, before, after);
+
+    assert_eq!(mails(&built), 0, "nobody was mailed");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "0",
+        "nothing was recorded for the address"
+    );
+}
+
+/// Nothing else gets the header: a successful send, the resend guard (400), the channel lock
+/// (429 `0x0006001B`) and the unverified-channels cap (429 `0x0006001A`) answer as they did.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_other_answers_of_the_verification_routes_carry_no_retry_after() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+
+    let sent = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(retry_after_of(&sent), None);
+    let too_soon = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(code_of(&too_soon).as_deref(), Some("0x0006000F"));
+    assert_eq!(retry_after_of(&too_soon), None);
+
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET verify_locked_until = NOW() + interval '1 hour' \
+         WHERE id = '{owner_unverified_channel_id}'",
+    )
+    .await;
+    let locked = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert!(is_channel_locked(&locked), "{}", locked.text());
+    assert_eq!(retry_after_of(&locked), None);
+
+    for n in 1..=7 {
+        add_email_channel(&built, n, "owner_user_id", &format!("filler{n}@vezha.test")).await;
+    }
+    let capped = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        CHANNELS,
+        Some(EMAIL_CHANNEL_BODY),
+    )
+    .await;
+    assert!(is_channel_capped(&capped), "{}", capped.text());
+    assert_eq!(retry_after_of(&capped), None);
+}
+
+/// VEZHA-234 QA: the number IS the moment. A refused send that is told to wait `W` s is admitted at
+/// `now + W` (the oldest counted send has left the window: a send exactly a window old no longer
+/// counts), and is still refused a millisecond earlier (then the wait is the 1 s minimum). The
+/// hour window, the day window, both (the hour the larger) and the user's log.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_send_is_admitted_exactly_when_the_reported_wait_has_passed() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "retry-after-moment").await;
+    let t0 = whole_second_now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+    let ms = crate::datetime::test_support::minus_millis;
+    let hours = |h: i64| h * 3600;
+
+    let address_cases: [(&str, Vec<i64>, i64, u64); 3] = [
+        ("moment-hour@vezha.test", vec![0, 600, 1200], 1800, 1800),
+        (
+            "moment-day@vezha.test",
+            vec![0, 0, 0, 7200, 7200, 7200, 14_400, 14_400, 14_400, 21_600],
+            hours(8),
+            57_600,
+        ),
+        (
+            "moment-both@vezha.test",
+            vec![0, 0, 0, 7200, 7200, 7200, 14_400, 82_810, 82_820, 82_830],
+            82_900,
+            3510,
+        ),
+    ];
+    for (address, sends, refused_at, expected) in address_cases {
+        fill_address(&client, address, t0, &sends).await;
+        let now = at(refused_at);
+        let wait = wait_of(super::reserve_email_verify_send(&client, address, now).await);
+        assert_eq!(wait, Some(expected), "{address}");
+        let moment = crate::datetime::plus_seconds(now, expected as i64);
+        assert_eq!(
+            wait_of(super::reserve_email_verify_send(&client, address, ms(moment, 1)).await),
+            Some(1),
+            "{address}: a millisecond early is refused, one second to go"
+        );
+        assert_eq!(
+            wait_of(super::reserve_email_verify_send(&client, address, moment).await),
+            None,
+            "{address}: admitted at the moment the wait ends"
+        );
+    }
+
+    let user = Uuid::new_v4();
+    for k in 0..30 {
+        let reserved = super::reserve_user_verify_send(&client, user, at(k * 60)).await;
+        assert_eq!(wait_of(reserved), None, "send {k}");
+    }
+    let now = at(2000);
+    assert_eq!(
+        wait_of(super::reserve_user_verify_send(&client, user, now).await),
+        Some(84_400)
+    );
+    let moment = crate::datetime::plus_seconds(now, 84_400);
+    assert_eq!(
+        wait_of(super::reserve_user_verify_send(&client, user, ms(moment, 1)).await),
+        Some(1)
+    );
+    assert_eq!(
+        wait_of(super::reserve_user_verify_send(&client, user, moment).await),
+        None
+    );
+}
+
+/// VEZHA-234 QA: the concurrency claim. Forty connections send at once to an address that has room
+/// for ONE more send: exactly one is admitted (the cap is not weakened by the CTE) and every
+/// refusal reports a wait that is the truth or less (never more): here the oldest send of the
+/// full window, whether the statement's snapshot saw the winner (window full) or not (the
+/// fallback: the shorter of the windows' oldest sends). Hour window, then day window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_connections_refused_at_the_cap_report_the_true_wait_and_admit_exactly_one() {
+    assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
+    let db = TestDb::create().await.expect("create the test database");
+    let admin = raw_client(&db, "wait-race-setup").await;
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push(raw_client(&db, &format!("wait-race-{n}")).await);
+    }
+    let t0 = whole_second_now();
+    // (address, earlier sends, the instant of the race, the wait of every refusal)
+    let cases: [(&'static str, Vec<i64>, i64, u64); 2] = [
+        // hour: two of three used, the oldest 3000 s old at the race: 600 s (the day's: 83400 s)
+        ("wait-race-hour@vezha.test", vec![0, 2000], 3000, 600),
+        // day: nine of ten used, the hour empty, the oldest 28800 s old: 57600 s
+        (
+            "wait-race-day@vezha.test",
+            vec![0, 0, 0, 7200, 7200, 7200, 14_400, 14_400, 14_400],
+            28_800,
+            57_600,
+        ),
+    ];
+    for (address, earlier, race_at, expected) in cases {
+        fill_address(&admin, address, t0, &earlier).await;
+        let now = crate::datetime::plus_seconds(t0, race_at);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+        let tasks: Vec<_> = clients
+            .drain(..)
+            .map(|client| {
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    let answer =
+                        wait_of(super::reserve_email_verify_send(&client, address, now).await);
+                    (client, answer)
+                })
+            })
+            .collect();
+        let mut admitted = 0;
+        let mut waits = Vec::new();
+        for task in tasks {
+            let (client, answer) = task.await.unwrap();
+            clients.push(client);
+            match answer {
+                None => admitted += 1,
+                Some(wait) => waits.push(wait),
+            }
+        }
+        assert_eq!(admitted, 1, "{address}: the cap is exact");
+        assert_eq!(waits.len(), 39, "{address}");
+        assert!(
+            waits.iter().all(|wait| *wait == expected),
+            "{address}: every refusal says {expected} s: {waits:?}"
+        );
+    }
+}
+
 // ---- cap 2: unverified email channels per user -------------------------------------------
 
 /// The owner has three unverified email channels in the fixture: seven more are accepted (ten),

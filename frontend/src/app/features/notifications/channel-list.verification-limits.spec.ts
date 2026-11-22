@@ -262,6 +262,43 @@ describe('ChannelListComponent verification 429 codes (VEZHA-237)', () => {
       );
     });
 
+    // VEZHA-234: the backend sends the header on these two codes, whole seconds until the OLDEST
+    // counted send leaves the window that tripped (at least 1, at most 86400), on send-otp.
+    it.each([
+      [ADDRESS, 'address', '600', 600],
+      [ADDRESS, 'address', '3300', 3300],
+      [ADDRESS, 'address', '6400', 6400],
+      [DAILY, 'daily', '1', 1],
+      [DAILY, 'daily', '36400', 36400],
+      [DAILY, 'daily', '86400', 86400],
+    ] as const)(
+      'VEZHA-234: %s (%s) with the backend wait of %s s shows the time it ends',
+      (code, key, header, seconds) => {
+        service['sendVerifyOtp'].mockReturnValue(
+          throwError(() => limitError(code, 429, { 'Retry-After': header })),
+        );
+        component.sendOtp(emailChannel);
+
+        expect(lastError()).toBe(`${enText(key)} Try again after ${expectedTime(seconds)}.`);
+        expect(component.verifyingChannelId).toBe('');
+        expect(component.isLocked('ch-email')).toBe(false);
+      },
+    );
+
+    it('VEZHA-234: the wait is read from the header of THIS answer, per code and per answer', () => {
+      service['sendVerifyOtp']
+        .mockReturnValueOnce(throwError(() => limitError(ADDRESS, 429, { 'Retry-After': '120' })))
+        .mockReturnValueOnce(throwError(() => limitError(DAILY, 429, { 'Retry-After': '7200' })))
+        .mockReturnValueOnce(throwError(() => limitError(ADDRESS, 429)));
+      component.sendOtp(emailChannel);
+      expect(lastError()).toBe(`${enText('address')} Try again after ${expectedTime(120)}.`);
+      component.sendOtp(emailChannel);
+      expect(lastError()).toBe(`${enText('daily')} Try again after ${expectedTime(7200)}.`);
+      // an answer without the header (an older backend) promises nothing
+      component.sendOtp(emailChannel);
+      expect(lastError()).toBe(enText('address'));
+    });
+
     it('shown when Retry-After carries an HTTP date', () => {
       const at = new Date(NOW.getTime() + 3600 * 1000).toUTCString();
       service['sendVerifyOtp'].mockReturnValue(
@@ -312,7 +349,7 @@ describe('ChannelListComponent verification 429 codes (VEZHA-237)', () => {
       expect(lastError()).not.toContain('Try again after');
     });
 
-    it('a body field is not read as a retry time (the backend has none)', () => {
+    it('a body field is not read as a retry time (the backend sends it in the header only)', () => {
       const err = new HttpErrorResponse({
         error: { error: BACKEND_TEXT, code: ADDRESS, retry_after: 30, retryAfter: 30 },
         status: 429,
