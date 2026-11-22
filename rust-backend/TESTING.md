@@ -4701,10 +4701,12 @@ licence stay 500) and the geo rule without a database. Plain tier:
 the tests run. The snapshots of the platform-admin suite changed only where they pinned the defect: five cases
 renamed and re-recorded (`create_license_for_an_unknown_customer_is_a_bad_request`,
 `create_global_geo_block_duplicate_is_a_conflict`, `create_geo_block_duplicate_is_a_conflict`,
-`create_geo_block_empty_code_is_a_bad_request`, `create_global_geo_block_empty_code_is_a_bad_request`), four
+`create_geo_block_empty_code_is_a_bad_request`, `create_global_geo_block_total_type_and_a_city`), three
 added (`create_geo_block_invalid_code`, `create_global_geo_block_invalid_code`,
-`create_global_geo_block_total_type_and_a_city`), and the `swagger_spec` pin re-recorded from the new
-`swagger.json` (two documented routes gained their 4xx entries).
+`create_global_geo_block_empty_code_is_a_bad_request`), and the `swagger_spec` pin re-recorded from the
+merged `swagger.json` (two documented routes gained their 4xx entries; recorded by the tech lead on the
+merged tree from the CR-stripped, LF-normalised file, not from a test run: 96328 bytes, sha256
+`c998a692...`, the swagger.json of the integration tip plus exactly this ticket's lines).
 
 **QA addendum (VEZHA-92).** The foreign-key race the dev reported as not reproduced is now pinned end to
 end (`src/platform_admin_race_qa_tests.rs`, database tier): a second session holds the user's `app_users`

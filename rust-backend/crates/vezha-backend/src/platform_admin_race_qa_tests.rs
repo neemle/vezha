@@ -51,11 +51,12 @@ async fn answer_when_the_user_vanishes_at_the_insert(
     let request = call(built, Some(Who::Admin), "POST", path, Some(body));
     let rival_deletes = async {
         let mut waiting = false;
-        for _ in 0..200 {
+        for _ in 0..400 {
             let n: i64 = watcher
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND query LIKE $1",
+                     WHERE wait_event_type = 'Lock' AND datname = current_database() \
+                     AND query LIKE $1",
                     &[&format!("{queued_statement}%")],
                 )
                 .await
