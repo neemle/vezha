@@ -7561,7 +7561,7 @@ VEZHA-52 phase 2 did this against the candidate build).
 `cargo update`): `tonic` 0.12.3 -> 0.14.9, `tonic-build` 0.12.3 -> 0.14.9 (now only behind `tonic-prost-build`), `prost`, `prost-build`, `prost-derive`, `prost-types` 0.13.5 -> 0.14.6, `petgraph` 0.7.1 ->
 0.8.3, `hashbrown` 0.12.3 -> 0.15.5 (via petgraph); added `tonic-prost` 0.14.9, `tonic-prost-build` 0.14.9,
 `prettyplease` 0.3.0, `pulldown-cmark` 0.13.6, `pulldown-cmark-to-cmark` 22.0.3, `foldhash` 0.1.5; removed `axum` 0.7.9,
-`axum-core` 0.4.5, `matchit` 0.7.1, `tower` 0.4.13, `async-stream` and `async-stream-impl` 0.3.6, `indexmap` 1.9.3 (all
+`axum-core` 0.4.5, `matchit` 0.7.3, `tower` 0.4.13, `async-stream` and `async-stream-impl` 0.3.6, `indexmap` 1.9.3 (all
 of them dependencies of tonic 0.12 only). `uuid` stays at 1.23.1 (the hold-back of VEZHA-189 is untouched).
 
 **Audit delta** (`scripts/ci/audit-gate.sh`, advisory database of the day of the run; `ci/baselines` not touched):
@@ -7619,7 +7619,79 @@ tonic texts of those compression answers ("Content is compressed with `gzip` whi
 received message with compressed-flag but no grpc-encoding was specified") and `Missing request message.` /
 `Unexpected EOF decoding stream.` / `Timeout expired` reach an unauthenticated caller unscrubbed on both servers, in
 both versions (the scrub of Enrollment covers decode errors and the size limit only); they name no code path of ours.
-The dev's note above says `matchit` 0.7.1 was removed; the lock had 0.7.3.
+
+**TL review of VEZHA-192** (merged with the tip 8ec741de: VEZHA-77, 168, 142, 94, 183).
+
+* *Merge.* One textual conflict, this file (both sides kept); `main.rs`, `fake_agent.rs` and `grpc_ingress_tests.rs`
+  merged without conflict and keep both intents (the 183 readiness proof of `start_on_free_port` relies on tonic
+  binding the address before it first polls the stop future: still so in 0.14.9, `serve_with_shutdown` binds, then
+  `serve_internal` polls the signal). `Cargo.lock` did not change on the tip, so it is the QA's lock as it was; the
+  package diff against the tip is the tonic / prost family and the packages named in "Cargo.lock" above, nothing
+  else (`h2` and `tonic-prost` appear only as new entries of the `vezha-backend` dependency list; `hyper`, `h2`, `tower`
+  0.5 and `axum` 0.8 keep their versions). `policy_refresh_tests`
+  (VEZHA-183) and the VEZHA-94 / 142 tests compile against tonic 0.14 unchanged.
+* *Production behaviour.* The production diff is the manifests, the two `build.rs`, one type name in the Enrollment
+  scrub layer (`BoxBody` -> `Body`) and the `mod` lines. Read against the sources of tonic 0.12.3 and 0.14.9: the
+  server defaults that matter are the same (`tcp_nodelay` on, `accept_http1` off, keep-alive timeout 20 s, no
+  concurrency limit, no timeout, no compression feature, decode limit 4 MiB / encode unlimited unless set, and both
+  are set here); the status texts tonic itself produces are the same set (new in 0.14: `client cancelled`, a client
+  text); the log events of the server path are the same (trace and debug only). One behaviour DOES change and is
+  pinned now: on the stop signal tonic 0.14 drops the listen socket at once and drains the open connections; 0.12 kept
+  the port bound until the drain was over (a new client completed the TCP handshake and then waited). Open calls
+  finish in both. `grpc_wire_probe_tests::a_stopped_server_closes_its_listener_at_once_and_lets_the_open_call_finish`
+  (plain tier) holds the 0.14 behaviour; planted: the Enrollment server given a signal that never fires fails it
+  ("still accepts new connections"). An agent that loses its stream reconnects either way (the agent's
+  `reconnect_loop`; the refusal case itself was not exercised with a real agent); a rolling restart now sees a refusal
+  instead of a hang.
+* *Unscrubbed tonic texts (QA's note), decision: not scrubbed here.* The texts are constants of the library
+  (`Content is compressed with <encoding> which isn't supported` echoes the caller's own header value back to the
+  caller; the others hold no value at all), name no message type, field, size or code path of ours, and are the
+  same in 0.12; what VEZHA-176 scrubbed was the text that DID describe the build (the decoder's message and field
+  names, the size limit). A generic scrub ("replace every status whose text does not start with `[0x`") would change
+  the answer a deployed agent gets on the wire, in a dependency bump, with no owner decision behind it, and `Timeout
+  expired` / `Missing request message.` would then be hidden from an operator debugging a client. Owner note: if
+  the policy is "an unauthenticated caller reads no tonic text at all", it is one more branch in
+  `scrub_decode_status` plus a wrapper of the ingress service (the same `ScrubDecodeStatus`, made generic over the
+  service), tested by the probe table of the QA.
+* *Deployed agents.* `agent/Cargo.lock` is on tonic 0.14.9 / prost 0.14.6 / h2 0.4.20 (since VEZHA-52 phase 2,
+  commit e94457e3, 2026-11-18); agents built before that are on tonic 0.11 / 0.12 and prost 0.12 / 0.13. Judgement:
+  the agent side of the new backend is the same code as the agent side of the OLD backend's peer for every agent
+  built from now on (both ends on 0.14), and the fixtures recorded on 0.12 / 0.13 prove the bytes for the older
+  agents; the one wire difference the raw probe found (no `content-length: 0` on a Trailers-Only error, `content-type`
+  on the `Timeout expired` answer) is not something a gRPC client reads. The earlier real-binary run of
+  VEZHA-52 phase 2 (an agent on 0.14 and one on 0.11, each enrolled and streamed against a 0.14 backend) is the only
+  evidence with real agent binaries and was made on the candidate branch, not on this tree: NOT repeated here.
+* *Build and delivery.* The two `build.rs` set `PROTOC` from `protoc-bin-vendored` (unchanged), so the backend needs
+  no system `protoc`: `Dockerfile.production` / `Dockerfile.services` / `Dockerfile.tests` install none and need
+  none; `tonic-prost-build` adds only pure-Rust build crates (`prettyplease`, `pulldown-cmark`,
+  `pulldown-cmark-to-cmark`, `petgraph` 0.8). The CI jobs that install `protoc` (`ci.yml`, `release.yml`) are the
+  agent's. One stale line: `Dockerfile.production` says "build.rs invokes tonic_build" (it is `tonic_prost_build`
+  now); a comment, left for the owner (root Dockerfiles are not edited here). `ci/README.md` "Held-back dependency
+  update: backend tonic 0.12 / prost 0.13" describes the old state (owner, `ci/` is not edited here).
+* *Clippy policy.* tonic 0.14 boxes `Status` (8 bytes, `struct Status(Box<StatusInner>)`), so
+  `large-error-threshold = 177` in `clippy.toml` and its canary no longer have a `Status` to tolerate; the value is kept
+  (the agent's is the same) and the comment of `clippy.toml` now says so. Owner decision (already named in `ci/README.md`):
+  go back to the default 128 and drop both canaries, or keep 177.
+* *Audit delta* (`cargo audit` 0.23.0, the advisory database of the day, both lockfiles scanned, tip 8ec741de and this
+  tree): both show exactly RUSTSEC-2026-0592 `url` 2.5.8 and nothing else (no yanked crate, no other warning). New:
+  none; removed: none. `scripts/ci/audit-gate.sh backend` fails against the baseline 0 on that one entry, on the tip as
+  well. `ci/baselines` untouched.
+* *Corrected here:* the removed `matchit` was 0.7.3 (the dev text said 0.7.1); the line is fixed above and QA's
+  correction sentence is gone.
+* *Results on the merged tree* (Docker `vezha165-live:1`, rust 1.100.0, pg.lite `max_connections=100`):
+  plain tier `cargo test --workspace --locked` 1415 passed, 0 failed (floor 1288), plus the new test of this review
+  (1416); the WHOLE DB tier `cargo test -p vezha-backend --locked -- --ignored --test-threads 8` 1098 passed, 0
+  failed, 0 ignored (floor 977; 725 s); snapshot directory and `route_inventory.snap` byte-identical to the tree
+  (no snapshot re-recorded, among them `grpc/handshake_first_message_matrix`); swagger 100751 bytes, sha256
+  77007a05...b383, unchanged; fmt clean; clippy gate 154 in 24 groups (bound 155 / 24), nothing new.
+* *Planted mutations on a copy* (all caught, each restored): the ingress connection window 8 MiB -> 4 MiB
+  (`the_servers_announce_the_http2_settings_the_agent_was_built_against`); the Enrollment decode scrub never matching
+  (`enrollment_reads_unknown_fields_and_scrubs_every_kind_of_unreadable_request` and
+  `hello_refusal_tests::an_unreadable_enrolment_request_gets_one_fixed_text_and_nothing_of_the_decoder`); the Enrollment
+  decode limit 1 MiB -> 4 MiB (`message_limits_tests::the_limits_are_the_documented_values`; a pin of the constant, the
+  behaviour tests of the limit are in the DB tier, which was not run against this plant); one flipped hex digit in
+  `server_welcome_full.frame.hex` (`the_encoded_frames_are_the_recorded_bytes`); the Enrollment server never stopping
+  (the new stop test).
 
 ### Authentication before extractor errors (VEZHA-94)
 

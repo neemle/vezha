@@ -494,3 +494,100 @@ async fn the_servers_announce_the_http2_settings_the_agent_was_built_against() {
         state.window_updates
     );
 }
+
+/// VEZHA-192 TL: what `serve_with_shutdown` does when the stop signal fires, as the servers use it
+/// on SIGTERM (`MODE=enrollment`, `MODE=ingress`). tonic 0.12 kept the listen socket bound until
+/// every connection had drained (a new client completed the TCP handshake and then waited);
+/// tonic 0.14 drops the listener the moment the signal fires and drains the connections that are
+/// open. Both ways an open call is finished, which is what an agent in the middle of an answer
+/// needs; the first is what a rolling restart sees as a refused connection instead of a hang.
+#[tokio::test]
+async fn a_stopped_server_closes_its_listener_at_once_and_lets_the_open_call_finish() {
+    let (_fake, _app, _ingress, state) = ingress_without_a_database().await;
+    let helper = crate::fake_agent::Enrollment::start(&state).await;
+    let runtime = helper.runtime().clone();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free loopback port")
+        .local_addr()
+        .expect("its address")
+        .port();
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::grpc_modes::run_enrollment_server(
+        addr,
+        runtime,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let mut tcp = None;
+    for _ in 0..200 {
+        match TcpStream::connect(addr).await {
+            Ok(connected) => {
+                tcp = Some(connected);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    let tcp = tcp.expect("the server listens");
+    let (send, connection) = h2::client::handshake(tcp).await.expect("an h2 handshake");
+    let connection = tokio::spawn(connection);
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}{MINT}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("a request");
+    // the call is open (its body is not finished) when the server is told to stop
+    let (response, mut body) = send
+        .ready()
+        .await
+        .expect("a ready connection")
+        .send_request(request, false)
+        .expect("a request");
+    stop.send(())
+        .expect("the server still waits for its signal");
+
+    let mut refused = false;
+    for _ in 0..200 {
+        if TcpStream::connect(addr).await.is_err() {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        refused,
+        "a server that was told to stop still accepts new connections"
+    );
+
+    // the call that was open is answered all the same
+    body.send_data(Bytes::from(recorded_frame("enrol_mint_cert_request")), true)
+        .expect("the open call takes its body");
+    let response = tokio::time::timeout(Duration::from_secs(8), response)
+        .await
+        .expect("the open call is answered in time")
+        .expect("a response");
+    assert_eq!(response.status(), 200);
+    let (parts, mut received) = response.into_parts();
+    let mut answered = parts.headers.contains_key("grpc-status");
+    while let Some(chunk) = received.data().await {
+        let chunk = chunk.expect("a DATA frame");
+        let _ = received.flow_control().release_capacity(chunk.len());
+    }
+    if let Some(trailers) = received.trailers().await.expect("the trailers") {
+        answered |= trailers.contains_key("grpc-status");
+    }
+    assert!(answered, "the open call ended without a gRPC status");
+
+    // and the server ends once its last connection has gone
+    drop(body);
+    let ended = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the server ends after its connections are gone")
+        .expect("the server task did not panic");
+    assert!(ended.is_ok(), "{ended:?}");
+    connection.abort();
+}
