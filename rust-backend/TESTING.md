@@ -1916,8 +1916,18 @@ an agent that is really connected to the hub.
   production aggregate stamps a bucket with `time_bucket('1 minute', recorded_at)`, which on a
   timestamptz is the same UTC minute `date_trunc('minute')` gives, but TimescaleDB itself (real-time
   union of the aggregate with the raw table, refresh lag, compression) is not exercised (VEZHA-31).
-  The raw-sample min/max routes (`metrics-range`, the admin disk usage) only report instants and
-  feed no bucket query; `metrics-range` is not called by the frontend.
+  The admin disk usage reports an instant of the raw samples and feeds no bucket query.
+  `metrics-range` (VEZHA-20) reports the span of the 1-minute aggregate (MIN and MAX bucket of
+  `metric_samples_1m`), extended by the freshest raw sample, and the historical view calls it to bound its
+  range picker; DB tests in the clusters suite (`the_metrics_range_of_a_server_with_30_days_of_buckets_...`,
+  `a_server_with_no_metrics_has_no_range`, `raw_samples_newer_than_the_newest_bucket_...`,
+  `a_server_with_raw_samples_and_no_bucket_yet_...`, `a_server_of_another_cluster_through_this_path_...`)
+  seed the buckets and the raw samples they need.
+
+  VEZHA-31 (dropping TimescaleDB) would supersede the `metric_samples_1m` source of `metrics-range`: the
+  aggregate is a TimescaleDB continuous aggregate, and without it the range would have to be read from
+  whatever table replaces it.
+
 - **Historical stream: a failed chunk ends the stream (VEZHA-150).** Found by VEZHA-48: a chunk whose
   query failed was logged and sent as an EMPTY chunk (`metrics: []`), the next chunks and `done` followed,
   and the history view drew a silent gap. Now a chunk that cannot be read (its query fails, or the metrics

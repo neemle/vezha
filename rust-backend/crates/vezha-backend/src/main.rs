@@ -14841,13 +14841,21 @@ async fn get_metrics_range(
     };
     let met_client = met_pool.get().await?;
 
+    // VEZHA-20: the range the history can show is the one of the 1-minute aggregate the
+    // historical routes read (`metric_samples_1m`, kept 90 days), not the 7 days of raw samples.
+    // The raw table only adds the freshest edge the aggregate has not materialised yet. LEAST and
+    // GREATEST skip a NULL side, so a server known to only one table reports that table's span
+    // and a server with no data in either gets two NULLs.
     let row = met_client
         .query_one(
             "SELECT \
-                 MIN(recorded_at) AS earliest, \
-                 MAX(recorded_at) AS latest \
-             FROM metric_samples \
-             WHERE server_id = $1",
+                 LEAST(agg.earliest, raw.earliest) AS earliest, \
+                 GREATEST(agg.latest, raw.latest) AS latest \
+             FROM \
+                 (SELECT MIN(bucket) AS earliest, MAX(bucket) AS latest \
+                    FROM metric_samples_1m WHERE server_id = $1) agg, \
+                 (SELECT MIN(recorded_at) AS earliest, MAX(recorded_at) AS latest \
+                    FROM metric_samples WHERE server_id = $1) raw",
             &[&server_id],
         )
         .await
