@@ -8,11 +8,11 @@ content-type: application/json
 
 {
   "code": "0x00FF000C",
-  "error": "failed to send email: response error: incomplete response"
+  "error": "failed to send the verification email, try again later"
 }
 
 database rows, before -> after the call:
-  stored email verification codes: 2 -> 3
+  stored email verification codes: 2 -> 2
 
 smtp messages the backend delivered:
   (none)

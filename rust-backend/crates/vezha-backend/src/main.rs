@@ -32,6 +32,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[cfg(test)]
+mod admin_server_licence_tests;
+#[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_hub_tests;
@@ -849,6 +851,11 @@ struct AppState {
     /// The platform-wide bounds on verification mail: per source, per recipient domain and a
     /// global daily ceiling (VEZHA-235).
     verification_mail: Arc<verification_mail_guard::VerificationMailGuard>,
+    /// The channels a `send-otp` is mailing right now (VEZHA-103): the code is stored only after
+    /// the relay accepted the mail, so the 2-minute resend guard (which reads the stored code) is
+    /// blind to a send that is still on its way; this is the part of it that covers that time. One
+    /// per process, like the guard it completes.
+    otp_sends_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     /// Single flight, run bound and minimum interval of `POST /api/platform-admin/vacuum-metrics`
     /// (VEZHA-83, see `vacuum_gate`). One per process.
     metrics_vacuum: Arc<vacuum_gate::VacuumGate>,
@@ -4375,6 +4382,7 @@ async fn build_app_state_from(
         verification_mail: Arc::new(verification_mail_guard::VerificationMailGuard::new(
             verification_mail_limits,
         )),
+        otp_sends_in_flight: Arc::default(),
         metrics_vacuum: vacuum_gate::VacuumGate::production(),
     }))
 }
@@ -8694,7 +8702,7 @@ enum ChannelInsert {
 /// types are not counted).
 ///
 /// The column set follows the table the database really has (a `config_json` or a `config` column,
-/// with or without `created_at` and `verified`), as before VEZHA-201.
+/// with or without `created_at`, `verified` and (VEZHA-117) `display_name`), as before VEZHA-201.
 ///
 /// Check and insert are ONE statement (`INSERT ... SELECT ... WHERE count < N`): within one backend
 /// process, whose requests share one database connection, the statements run one after the other
@@ -8709,6 +8717,7 @@ async fn insert_notification_channel(
 ) -> Result<ChannelInsert, ApiError> {
     let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
     let has_verified = column_exists(client, "notification_channels", "verified").await?;
+    let has_display_name = column_exists(client, "notification_channels", "display_name").await?;
     let (config_column, config_value) =
         if column_exists(client, "notification_channels", "config_json").await? {
             ("config_json", "$4::text")
@@ -8745,6 +8754,13 @@ async fn insert_notification_channel(
         columns.push("created_at");
         params.push(&channel.created_at);
         values.push(format!("${}::timestamptz", params.len()));
+    }
+    // VEZHA-117: the display name given at create is stored by this same INSERT (it used to be
+    // echoed in the answer and dropped; only PUT display-name stored one). NULL when none was sent.
+    if has_display_name {
+        columns.push("display_name");
+        params.push(&channel.display_name);
+        values.push(format!("${}::text", params.len()));
     }
     params.push(&cap);
     // A table without a `verified` column (a shape the start-up script never leaves behind, but
@@ -9188,10 +9204,12 @@ enum SendReservation {
 /// from the row. Rows of addresses idle for a day are then deleted (any send does it; the table
 /// is bounded by the addresses mailed in the last day).
 ///
-/// A send counts when it is ATTEMPTED, before the code is stored and the mail is handed to SMTP
-/// (VEZHA-103: a refused mail has already stored its code and started the resend guard, so the
-/// attempt is what costs the platform and the address owner something; a failed delivery is not
-/// refunded). `now` is a parameter so the sliding window can be tested without waiting.
+/// A send counts when it is ATTEMPTED, before the mail is handed to SMTP (and so before the code
+/// is stored, which VEZHA-103 moved to after the mail): the attempt is what costs the platform and
+/// the address owner something, so a failed delivery is not refunded (the code of a refused mail
+/// is no longer stored and does not start the resend guard, but the cap still counts it: a relay
+/// that refuses must not be a free probe). `now` is a parameter so the sliding window can be
+/// tested without waiting.
 async fn reserve_email_verify_send(
     client: &tokio_postgres::Client,
     address: &str,
@@ -9376,6 +9394,37 @@ struct MessageResponse {
     message: String,
 }
 
+/// The right to mail a verification code for one channel (VEZHA-103). Taken before the mail
+/// goes out and given back when the value is dropped, on every path out of `send_channel_otp`,
+/// the dropping of a cancelled request included.
+struct OtpSendSlot {
+    in_flight: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+    channel_id: Uuid,
+}
+
+impl OtpSendSlot {
+    /// `None` while another send for the channel is on its way.
+    fn take(
+        in_flight: &Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+        channel_id: Uuid,
+    ) -> Option<Self> {
+        let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(channel_id).then(|| Self {
+            in_flight: Arc::clone(in_flight),
+            channel_id,
+        })
+    }
+}
+
+impl Drop for OtpSendSlot {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.channel_id);
+    }
+}
+
 async fn send_channel_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -9428,6 +9477,21 @@ async fn send_channel_otp(
     if locked_until.is_some_and(|until| until > datetime::now()) {
         return Err(email_verify_locked_error());
     }
+
+    // VEZHA-103: the code is stored only AFTER the relay accepted the mail (below), so the guard
+    // below cannot see a send that is still on its way. One send per channel at a time closes that
+    // gap: a second request for the channel while one is mailing gets the guard's own answer, and
+    // (like any refusal of the guard) takes nothing from the caps. Held until this function ends,
+    // however it ends (an error, or the client giving up and the request being dropped), so
+    // after the code is stored. Taken BEFORE the guard is read (QA): a request that read the guard
+    // while no code was stored and took the slot only after the send ahead of it had stored its
+    // code and given the slot back would mail a second code.
+    let Some(_send_slot) = OtpSendSlot::take(&state.otp_sends_in_flight, channel_id) else {
+        return Err(ApiError::bad_request(
+            0x0006000F,
+            "verification code already sent, please wait",
+        ));
+    };
 
     // Rate limit: check if OTP was sent recently
     {
@@ -9510,6 +9574,30 @@ async fn send_channel_otp(
     }
 
     let otp = generate_numeric_otp();
+
+    // VEZHA-103: MAIL FIRST, STORE AFTER. A code is valid only once it is stored, so it is stored
+    // only once the relay has accepted the mail: a refused, dropped or timed-out delivery leaves no
+    // code that nobody received and does not start the resend guard (the user can ask again at
+    // once). No rollback is needed, because nothing was written before the mail went out (the pool
+    // shares one connection and has no transactions to roll back in).
+    //
+    // The caps above are NOT given back for a failed delivery (decision, unchanged since
+    // VEZHA-201/235: a send counts when it is attempted, see `reserve_email_verify_send`): a relay
+    // that refuses or stalls must not be a way to probe or use the platform's mail limits for free.
+    // The retry the user can now make at once is therefore paid for like any other attempt.
+    //
+    // The window the other way round: the relay accepted the mail and storing the code then fails
+    // (the database errors, or the client goes away and the request is dropped between the two
+    // steps). The user holds a code that is not stored, so it never verifies anything (`verify-otp`
+    // reads the stored code only); the answer to a failed store is the usual 500, the resend guard
+    // is not started, and asking again mails a new code. The unsafe direction (a valid code nobody
+    // received) cannot happen.
+    let body = format!(
+        "Your Vezha verification code is: {otp}\n\n\
+         This code expires in 10 minutes."
+    );
+    send_verification_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
+
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
 
     // Persist OTP
@@ -9534,13 +9622,6 @@ async fn send_channel_otp(
             },
         );
     }
-
-    // Send email
-    let body = format!(
-        "Your Vezha verification code is: {otp}\n\n\
-         This code expires in 10 minutes."
-    );
-    send_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
 
     Ok(Json(MessageResponse {
         message: "Verification code sent".to_string(),
@@ -10195,36 +10276,7 @@ async fn list_admin_servers_db(
          s.ingest_mode, s.created_at, \
          c.name AS cluster_name, \
          c.owner_id, \
-         u.email AS owner_email, \
-         (\
-           SELECT l.level FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS active_license_level, \
-         (\
-           SELECT sla.license_id \
-           FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS active_license_id, \
-         (\
-           SELECT (l.end_date - CURRENT_DATE)::BIGINT \
-           FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS license_days_remaining \
+         u.email AS owner_email \
          FROM servers s \
          JOIN clusters c ON c.id = s.cluster_id \
          JOIN app_users u ON u.id = c.owner_id \
@@ -10238,14 +10290,102 @@ async fn list_admin_servers_db(
         .await
         .map_err(|e| db_error("failed to list admin servers", e))?;
 
+    let server_ids: Vec<Uuid> = rows.iter().map(|row| row.get::<_, Uuid>("id")).collect();
+    let mut licences = listed_licences_of_servers(client, &server_ids)
+        .await
+        .map_err(|e| db_error("failed to list admin servers", e))?;
+
     let results = rows
         .iter()
-        .map(|row| admin_server_row_from_db(row))
+        .map(|row| {
+            let licence = licences.remove(&row.get::<_, Uuid>("id"));
+            admin_server_row_from_db(row, licence)
+        })
         .collect();
     Ok(Json(results))
 }
 
-fn admin_server_row_from_db(row: &tokio_postgres::Row) -> AdminServerRow {
+/// The licence the admin server list shows as a server's active one (VEZHA-100).
+struct ListedLicence {
+    /// `licenses.level` as stored (`Level360` and `360` are both in the data).
+    level: String,
+    license_id: Uuid,
+    /// `licenses.end_date` minus the database's today.
+    days_remaining: i64,
+}
+
+/// The active licence of each of `server_ids` that holds one (the others are absent from the map).
+///
+/// The assignments of all the servers come in ONE statement, newest activation first, together
+/// with the database's own `CURRENT_DATE` (VEZHA-180: the day the agent handshake judges by), and
+/// the active one is the first that is in force by
+/// [`licence_resolver::first_in_force`], the predicate of the entitlement check: an assignment
+/// that has not begun (`activates_at` in the future) is not the active licence, nor is a licence
+/// that has not started or has ended, or one that is paused, cancelled, deleted or deactivated.
+async fn listed_licences_of_servers(
+    client: &tokio_postgres::Client,
+    server_ids: &[Uuid],
+) -> Result<HashMap<Uuid, ListedLicence>, tokio_postgres::Error> {
+    use licence_resolver::{Assignment, first_in_force};
+
+    if server_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = client
+        .query(
+            "SELECT sla.server_id, sla.license_id, CURRENT_DATE AS db_date, l.level, \
+                    l.start_date, l.end_date, l.is_active, \
+                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
+                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = ANY($1) \
+             ORDER BY sla.server_id, sla.activates_at DESC, sla.created_at DESC, sla.id",
+            &[&server_ids],
+        )
+        .await?;
+
+    let mut by_server: HashMap<Uuid, (Vec<Assignment>, Vec<Uuid>)> = HashMap::new();
+    let mut db_date: Option<Day> = None;
+    for row in &rows {
+        db_date = Some(row.get("db_date"));
+        let (assignments, license_ids) = by_server.entry(row.get("server_id")).or_default();
+        assignments.push(Assignment {
+            level: row.get("level"),
+            start_date: row.get("start_date"),
+            end_date: row.get("end_date"),
+            is_active: row.get("is_active"),
+            paused: row.get("paused"),
+            deleted: row.get("deleted"),
+            activates_at: row.get("activates_at"),
+            deactivated: row.get("deactivated"),
+        });
+        license_ids.push(row.get("license_id"));
+    }
+    let Some(db_date) = db_date else {
+        return Ok(HashMap::new());
+    };
+    Ok(by_server
+        .into_iter()
+        .filter_map(|(server_id, (assignments, license_ids))| {
+            let at = first_in_force(&assignments, db_date)?;
+            let held = &assignments[at];
+            Some((
+                server_id,
+                ListedLicence {
+                    level: held.level.clone(),
+                    license_id: license_ids[at],
+                    days_remaining: datetime::days_between(held.end_date, db_date),
+                },
+            ))
+        })
+        .collect())
+}
+
+fn admin_server_row_from_db(
+    row: &tokio_postgres::Row,
+    licence: Option<ListedLicence>,
+) -> AdminServerRow {
     AdminServerRow {
         id: row.get::<_, Uuid>("id").to_string(),
         name: row.get::<_, String>("name"),
@@ -10261,12 +10401,9 @@ fn admin_server_row_from_db(row: &tokio_postgres::Row) -> AdminServerRow {
         ingest_mode: row
             .try_get("ingest_mode")
             .unwrap_or_else(|_| "Active".to_string()),
-        active_license_level: row.try_get("active_license_level").ok().flatten(),
-        active_license_id: row
-            .try_get::<_, Uuid>("active_license_id")
-            .ok()
-            .map(|id| id.to_string()),
-        license_days_remaining: row.try_get("license_days_remaining").ok().flatten(),
+        active_license_level: licence.as_ref().map(|l| l.level.clone()),
+        active_license_id: licence.as_ref().map(|l| l.license_id.to_string()),
+        license_days_remaining: licence.as_ref().map(|l| l.days_remaining),
         active_ssh_session: false,
         active_vnc_session: false,
         created_at: to_rfc3339(row.get("created_at")),
@@ -13022,6 +13159,39 @@ async fn update_channel_display_name(
 
 // ── TASK-029-D: Alert rule groups CRUD ──────────────────────────
 
+/// The rules of one group as every answer that carries a group nests them (VEZHA-118): the
+/// list, the single GET, and the POST / PUT write responses all read them here, so they cannot
+/// drift apart. Same DTO as the rule list (`AlertRuleResponse`), oldest rule first, and every
+/// rule of the group: neither GET nor a write filters the nested rules by caller (access to the
+/// cluster, decided before this is called, is the only gate).
+///
+/// A write response reads them with this statement AFTER the write, on the connection the
+/// handler already holds. The pool shares ONE connection and no handler runs a transaction
+/// (another request's statements may interleave on that connection), so one statement cannot
+/// carry both the write and the read as a unit; the write has completed before this statement
+/// is sent on the same connection, so it never sees a state older than the write.
+async fn load_alert_rule_group_rules(
+    client: &tokio_postgres::Client,
+    group_id: Uuid,
+) -> Result<Vec<AlertRuleResponse>, ApiError> {
+    let rule_rows = client
+        .query(
+            "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
+                    comparator, warn_enabled, warn_threshold, crit_enabled, \
+                    crit_threshold, cooldown_seconds, channels_json, \
+                    target_user_id, group_id, created_at \
+             FROM alert_rules WHERE group_id = $1 ORDER BY created_at ASC",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list group rules", e))?;
+    Ok(rule_rows
+        .iter()
+        .map(alert_rule_from_row)
+        .map(|r| alert_rule_to_response(&r))
+        .collect())
+}
+
 async fn list_alert_rule_groups(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13065,23 +13235,7 @@ async fn list_alert_rule_groups(
     let mut groups = Vec::new();
     for row in &rows {
         let group_id: Uuid = row.get("id");
-        let rule_rows = client
-            .query(
-                "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
-                        comparator, warn_enabled, warn_threshold, crit_enabled, \
-                        crit_threshold, cooldown_seconds, channels_json, \
-                        target_user_id, group_id, created_at \
-                 FROM alert_rules WHERE group_id = $1 \
-                 ORDER BY created_at ASC",
-                &[&group_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to list group rules", e))?;
-        let rules: Vec<AlertRuleResponse> = rule_rows
-            .iter()
-            .map(alert_rule_from_row)
-            .map(|r| alert_rule_to_response(&r))
-            .collect();
+        let rules = load_alert_rule_group_rules(client, group_id).await?;
 
         groups.push(AlertRuleGroupResponse {
             id: group_id.to_string(),
@@ -13131,23 +13285,7 @@ async fn get_alert_rule_group(
         return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
     }
 
-    let rule_rows = client
-        .query(
-            "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
-                    comparator, warn_enabled, warn_threshold, crit_enabled, \
-                    crit_threshold, cooldown_seconds, channels_json, \
-                    target_user_id, group_id, created_at \
-             FROM alert_rules WHERE group_id = $1 ORDER BY created_at ASC",
-            &[&group_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to list group rules", e))?;
-
-    let rules: Vec<AlertRuleResponse> = rule_rows
-        .iter()
-        .map(alert_rule_from_row)
-        .map(|r| alert_rule_to_response(&r))
-        .collect();
+    let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -13219,6 +13357,8 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load created group", e))?;
+    // a new group answers what GET would: its rules, none of which exist yet (VEZHA-118)
+    let rules = load_alert_rule_group_rules(client, id).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -13230,7 +13370,7 @@ async fn create_alert_rule_group(
             cooldown_seconds: row.get("cooldown_seconds"),
             channels_json: row.try_get("channels_json").ok().flatten(),
             created_at: to_rfc3339(row.get("created_at")),
-            rules: vec![],
+            rules,
         }),
     ))
 }
@@ -13252,7 +13392,7 @@ async fn update_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
              JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
             &[&group_id],
         )
@@ -13265,6 +13405,12 @@ async fn update_alert_rule_group(
     if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001B, "group update denied"));
     }
+    // The update is allowed to the group's creator whether or not they still have access to the
+    // cluster, but GET refuses a caller without it (0x00050015): such a caller must not read the
+    // nested rules (other users' rules, their targets and channels) through the write answer
+    // (VEZHA-118 QA). Decided before the write, with the gate GET uses.
+    let may_read_rules =
+        has_cluster_access_db(client, meta.get::<_, Uuid>("cluster_id"), owner_id, &auth).await?;
 
     let row = client
         .query_one(
@@ -13284,6 +13430,12 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
+    // the answer nests the group's rules exactly as GET does (VEZHA-118), for a caller GET lets read them
+    let rules = if may_read_rules {
+        load_alert_rule_group_rules(client, group_id).await?
+    } else {
+        Vec::new()
+    };
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -13293,7 +13445,7 @@ async fn update_alert_rule_group(
         cooldown_seconds: row.get("cooldown_seconds"),
         channels_json: row.try_get("channels_json").ok().flatten(),
         created_at: to_rfc3339(row.get("created_at")),
-        rules: vec![],
+        rules,
     }))
 }
 
@@ -15918,6 +16070,36 @@ fn smtp_dialogue_timeout() -> StdDuration {
         return bound;
     }
     SMTP_DIALOGUE_TIMEOUT
+}
+
+/// What the caller of `send-otp` is told when the mail could not be built or sent (VEZHA-103).
+/// Fixed: the failure's own text (an SMTP server's reply, which may quote the recipient or name the
+/// relay, a relay host, the stored address) goes to the server log only, never into the answer.
+const MAIL_FAILURE_TEXT: &str = "failed to send the verification email, try again later";
+
+/// The mail of `send-otp`: [`send_email`] with the failure the CALLER sees reduced to its code
+/// (`0x00FF0008..C`, 500) and `MAIL_FAILURE_TEXT`. The SMTP failure and the timeout are logged
+/// where they happen (domain only, the reply scrubbed of the address); the failures that happen
+/// before any network (a configured sender or a stored recipient that does not parse, the relay
+/// setup) are logged here, with their text scrubbed of the recipient the same way.
+async fn send_verification_email(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    send_email(config, to, subject, body).await.map_err(|e| {
+        if e.code != 0x00FF000C {
+            error!(
+                recipient_domain = %mail_log_recipient(to),
+                %subject,
+                code = format_args!("{:#010X}", e.code),
+                error = %redact_mail_address(&e.message, to),
+                "failed to send email: the message could not be prepared"
+            );
+        }
+        ApiError::internal(e.code, MAIL_FAILURE_TEXT)
+    })
 }
 
 async fn send_email(
