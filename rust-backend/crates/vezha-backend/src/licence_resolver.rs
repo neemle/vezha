@@ -140,6 +140,18 @@ fn in_force(a: &Assignment, now: Day) -> bool {
         && a.end_date >= now
 }
 
+/// The index of the assignment a licence LIST shows as a server's active one on `now` (the
+/// platform-admin server list, VEZHA-100): the FIRST of `assignments`, in the caller's order
+/// (newest activation first), that is in force. "In force" is [`in_force`], the predicate
+/// of the entitlement check above: an assignment that has not begun, a licence that has not
+/// started or has ended, a paused, deleted, cancelled or deactivated one is never listed as
+/// active. Unlike [`resolve_effective_licence`] it looks at no level (a `Free` licence or a
+/// level text nobody knows that is in force is listed as it always was) and it keeps the
+/// newest-activation order of the list instead of ranking levels.
+pub(crate) fn first_in_force(assignments: &[Assignment], now: Day) -> Option<usize> {
+    assignments.iter().position(|a| in_force(a, now))
+}
+
 /// The licence a server holds on `now`, or `None` when it holds none (see the module rules).
 pub(crate) fn resolve_effective_licence(
     assignments: &[Assignment],
