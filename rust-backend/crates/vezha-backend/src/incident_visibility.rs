@@ -7,9 +7,9 @@
 //! ([`incident_not_found`], the same error value for both), never as a 403 that confirms it.
 //!
 //! The ladder is the list's own: a Viewer sees the global incidents, a Manager the global ones and
-//! those of a server of a cluster where some alert rule targets them (VEZHA-122: the join is on
-//! the cluster, not on the server; the predicate carries that behaviour unchanged for the list and
-//! the by-id reads alike), an Admin, the Owner and a platform admin everything.
+//! the non-global ones that an alert rule of the cluster targeting them opened (VEZHA-122: the join
+//! is on the incident's rule or rule group, not on the cluster; rule in `rust-backend/TESTING.md`),
+//! an Admin, the Owner and a platform admin everything.
 
 use uuid::Uuid;
 
@@ -22,8 +22,8 @@ pub(crate) enum IncidentVisibility {
     All,
     /// Global incidents only (Viewer).
     GlobalOnly,
-    /// Global incidents and those of the servers the Manager is targeted on (the user id the
-    /// condition binds).
+    /// Global incidents and those opened by a rule (or rule group) of the cluster that targets
+    /// the Manager (the user id the condition binds).
     ManagerScope(Uuid),
 }
 
@@ -52,13 +52,30 @@ impl IncidentVisibility {
         match self {
             Self::All => "TRUE".to_string(),
             Self::GlobalOnly => "is_global = TRUE".to_string(),
+            // VEZHA-122: the join is on the incident's own rule (or rule group), never on the
+            // cluster. `incidents` has no `rule_id` column; the evaluator stores the rule as
+            // `metadata_json.rule_id` and the AND-group as `metadata_json.group_id`. The metadata
+            // text is cast only when it is valid JSON (a malformed row hides itself instead of
+            // failing the whole list); `->>` of a non-object is NULL, which matches nothing.
+            //
+            // Shape (VEZHA-122 QA): `(cluster, id text) IN (SELECT ...)` over the rules that target
+            // the Manager is an UNCORRELATED subquery, so Postgres builds it once as a hash
+            // (`hashed SubPlan`) and the list only probes it, one JSON read per incident. The first
+            // version was a correlated `EXISTS` that re-scanned `alert_rules` and re-parsed the
+            // metadata for every (incident, rule) pair: 3 s for the list of 6,000 incidents against
+            // 400 rules, quadratic in both. A NULL on the left (no usable id) compares to nothing.
             Self::ManagerScope(_) => format!(
                 "(is_global = TRUE \
-                 OR server_id IN ( \
-                   SELECT DISTINCT s.id FROM servers s \
-                   JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                   WHERE ar.target_user_id = ${user_param} \
-                   AND s.cluster_id = incidents.cluster_id))"
+                 OR (incidents.cluster_id, \
+                     CASE WHEN pg_input_is_valid(incidents.metadata_json, 'jsonb') \
+                          THEN incidents.metadata_json::JSONB ->> 'rule_id' END) \
+                    IN (SELECT ar.cluster_id, ar.id::TEXT FROM alert_rules ar \
+                        WHERE ar.target_user_id = ${user_param}) \
+                 OR (incidents.cluster_id, \
+                     CASE WHEN pg_input_is_valid(incidents.metadata_json, 'jsonb') \
+                          THEN incidents.metadata_json::JSONB ->> 'group_id' END) \
+                    IN (SELECT ar.cluster_id, ar.group_id::TEXT FROM alert_rules ar \
+                        WHERE ar.target_user_id = ${user_param} AND ar.group_id IS NOT NULL))"
             ),
         }
     }
@@ -138,6 +155,39 @@ mod tests {
                 "{role}"
             );
         }
+    }
+
+    #[test]
+    fn the_manager_condition_joins_on_the_incidents_rule_or_group_and_never_on_the_cluster() {
+        // VEZHA-122: the cluster-level join (alert_rules joined to servers on the cluster, so one
+        // targeting rule revealed every server's incidents) must not come back
+        let sql = IncidentVisibility::ManagerScope(Uuid::new_v4()).condition(2);
+        assert!(sql.contains("is_global = TRUE"), "{sql}");
+        assert!(sql.contains("ar.target_user_id = $2"), "{sql}");
+        // the rule must be of the incident's own cluster (the join key is the pair)
+        assert!(
+            sql.matches("(incidents.cluster_id,").count() == 2
+                && sql.matches("SELECT ar.cluster_id,").count() == 2,
+            "{sql}"
+        );
+        // uncorrelated, so Postgres hashes it once: a reference to `incidents` inside either
+        // subquery brings back the per-incident rescan of `alert_rules` (VEZHA-122 QA)
+        for subquery in sql.split("(SELECT ").skip(1) {
+            let subquery = subquery.split(')').next().unwrap();
+            assert!(
+                !subquery.contains("incidents"),
+                "a correlated subquery rescans alert_rules per incident: {sql}"
+            );
+        }
+        assert!(
+            sql.contains("->> 'rule_id'") && sql.contains("->> 'group_id'"),
+            "{sql}"
+        );
+        assert!(sql.contains("pg_input_is_valid"), "{sql}");
+        assert!(
+            !sql.contains("servers") && !sql.contains("server_id"),
+            "the join does not go through the server: {sql}"
+        );
     }
 
     #[test]

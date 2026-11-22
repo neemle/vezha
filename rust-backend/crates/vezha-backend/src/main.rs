@@ -7828,7 +7828,7 @@ async fn list_incidents_by_cluster(
 
         // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
         // Viewer: only global incidents
-        // Manager: global + incidents of the servers they are targeted on
+        // Manager: global + incidents of the rules (or rule groups) that target them (VEZHA-122)
         // Admin/Owner: all
         let visibility =
             incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
@@ -13567,6 +13567,54 @@ async fn delete_license(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The statement of `issue_license_to_server`. Parameters: `$1` server, `$2` licence id, `$3`
+/// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
+/// date, `$8` the admin, `$9` assignment id.
+///
+/// ONE statement, so the issue is one atomic unit without a transaction (the pool's single
+/// connection is shared by every task, a `BEGIN` on it would capture their statements; the
+/// precedent is `redeem_join_otp_sql`, VEZHA-166):
+///
+/// * `locked` is the activation of ingestion (`ingest_mode = 'Active'`, what the issue always
+///   did) and, being an UPDATE of the server's row, also takes that row's lock and proves the
+///   server still exists: every later step reads FROM it, so a server deleted since the lookup
+///   gets nothing written.
+/// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`,
+///   as `assign_license_to_server` does), so the new one is the only active assignment. It does
+///   not see the assignment inserted below: a statement has one snapshot.
+/// * `new_license` and `new_assignment` insert the licence and its assignment (activating on the
+///   licence's start date, as before). An error in any step undoes the others: no licence is
+///   left without its assignment and no assignment is deactivated for a licence that was not
+///   issued.
+///
+/// The one row returned is the licence as the response shows it (its columns and
+/// `is_active_today`, judged on the database's date); it exists if and only if the assignment
+/// was inserted.
+const ISSUE_LICENSE_SQL: &str = concat!(
+    "WITH locked AS ( \
+       UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id \
+     ), released AS ( \
+       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
+       WHERE server_id = (SELECT id FROM locked) AND deactivated_at IS NULL \
+       RETURNING id \
+     ), new_license AS ( \
+       INSERT INTO licenses \
+         (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
+       SELECT $2::uuid, $3::uuid, $4::text, $5::date, $6::int4, $7::date, $8::uuid \
+       FROM locked \
+       RETURNING * \
+     ), new_assignment AS ( \
+       INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+       SELECT $9::uuid, locked.id, new_license.id, $5::date FROM locked, new_license \
+       RETURNING id \
+     ) \
+     SELECT id, customer_id, level, start_date, duration_months, end_date, paused_at, \
+            pause_reason, created_by_user_id, created_at, is_active, cancelled_at, \
+            cancel_reason, cancel_comment, deleted_at, ",
+    license_is_active_today!(),
+    " FROM new_license WHERE EXISTS (SELECT 1 FROM new_assignment)"
+);
+
 async fn issue_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13593,23 +13641,34 @@ async fn issue_license_to_server(
         .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
     let customer_id: Uuid = server_meta.get("owner_id");
 
+    // every refusal comes before the first write (VEZHA-85); the level is one of the set the
+    // create route accepts
+    if !is_valid_license_level(&payload.level) {
+        return Err(ApiError::bad_request(0x00080040, "invalid license level"));
+    }
     let start_date = datetime::parse_day(&payload.start_date)
         .ok_or_else(|| ApiError::bad_request(0x00080035, "invalid start_date"))?;
     let end_date = datetime::parse_day(&payload.end_date)
         .ok_or_else(|| ApiError::bad_request(0x00080036, "invalid end_date"))?;
+    // the same day is a licence of 0 months, as the create route's 0 months is; only an end
+    // BEFORE the start is refused
+    if end_date < start_date {
+        return Err(ApiError::bad_request(
+            0x00080041,
+            "end_date must not be before start_date",
+        ));
+    }
     let (end_year, end_month) = datetime::year_month(end_date);
     let (start_year, start_month) = datetime::year_month(start_date);
-    let duration_months =
-        ((end_year - start_year) * 12 + (end_month as i32 - start_month as i32)).max(0);
+    let duration_months = (end_year - start_year) * 12 + (end_month as i32 - start_month as i32);
 
     let license_id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO licenses \
-             (id, customer_id, level, start_date, duration_months, end_date, \
-              created_by_user_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    let assignment_id = Uuid::new_v4();
+    let row = client
+        .query_opt(
+            ISSUE_LICENSE_SQL,
             &[
+                &server_id,
                 &license_id,
                 &customer_id,
                 &payload.level,
@@ -13617,45 +13676,13 @@ async fn issue_license_to_server(
                 &duration_months,
                 &end_date,
                 &auth.user_id,
+                &assignment_id,
             ],
         )
         .await
-        .map_err(|e| db_error("failed to create license", e))?;
-
-    let assignment_id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO server_license_assignments \
-             (id, server_id, license_id, activates_at) \
-             VALUES ($1, $2, $3, $4)",
-            &[&assignment_id, &server_id, &license_id, &start_date],
-        )
-        .await
-        .map_err(|e| db_error("failed to assign license to server", e))?;
-
-    // Activate ingestion when a license is issued
-    client
-        .execute(
-            "UPDATE servers SET ingest_mode = 'Active' WHERE id = $1",
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to activate server ingest mode", e))?;
-
-    let row = client
-        .query_one(
-            concat!(
-                "SELECT id, customer_id, level, start_date, duration_months, \
-                        end_date, paused_at, pause_reason, created_by_user_id, \
-                        created_at, is_active, cancelled_at, cancel_reason, \
-                        cancel_comment, deleted_at, ",
-                license_is_active_today!(),
-                " FROM licenses WHERE id = $1"
-            ),
-            &[&license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load license", e))?;
+        .map_err(|e| db_error("failed to issue license", e))?
+        // the server was deleted between the lookup and the statement: nothing was written
+        .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
 
     Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
 }
