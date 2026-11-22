@@ -3764,6 +3764,20 @@ the newer stream with no gate, read as Active whatever its policy said); `ingest
 no-licence server that is stored after a licence is assigned, the freshly joined server, and the reconnect
 that starts from the mode of its own Welcome.
 
+On deploy (TL review of VEZHA-160). No owner switch (feature flag) was added, on purpose: the agent of this
+repository already stops sending telemetry when it is told Ignore (`agent/src/grpc/stream.rs`), so for a
+current agent the hub now only holds it to what it already does; the change bites an agent that does not
+comply (an old build, a modified or hostile one), which is what the slice is for. **What an owner will see on
+the first deploy: every server whose licence is not in force that day (never licensed, which is typically a
+server enrolled before the join issued a trial; ended; not begun; deactivated; owner not allowed to run
+agents) has its telemetry no longer stored, from the first frame of a stream that starts after the new hub is
+up (the Welcome's value) and, on a stream that stays connected, from its next 30 s refresh.** It no longer
+reaches the hub's latest sample, Redis, NATS, the alert evaluator or the metrics database; heartbeats and
+events still arrive, so the server still shows as connected. The last sample before the change stays as its
+latest until the stream ends. Before deploying, list the servers that have no licence in force and are
+expected to be monitored (the licence resolver's date test, `licence_resolver.rs`) and licence them; to undo
+the enforcement the previous hub has to be redeployed.
+
 ### Hello refusals: one fixed text, one uniform answer (VEZHA-176)
 
 Two things an unauthenticated peer used to be told by the AgentControl handshake.
