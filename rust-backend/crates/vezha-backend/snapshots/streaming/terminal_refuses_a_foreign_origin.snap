@@ -5,15 +5,13 @@ GET /api/clusters/{cluster_id}/servers/{server_id}/terminal
 > database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 > transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
 
-101 Switching Protocols
+403 Forbidden
+content-type: application/json
 
-<empty body>
-
-websocket, as the client saw it:
-  handshake: 101, Upgrade: websocket, Sec-WebSocket-Accept verified by the client
-  after the upgrade: the server kept the socket open (it answered a ping)
-  the client sent close 1000 "case done"; the server then: the connection was dropped without a close frame (EOF or reset)
+{
+  "code": "0x000B0004",
+  "error": "WebSocket origin is not allowed"
+}
 
 messages the agent received over its gRPC stream during the call:
-  command 8 {"session_id":"<uuid-1>"}
-  command 9 {"session_id":"<uuid-1>"}
+  (none)
