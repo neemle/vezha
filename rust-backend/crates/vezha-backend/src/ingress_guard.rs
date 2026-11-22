@@ -57,9 +57,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
+use tonic::Code;
 use tracing::warn;
 
 use crate::client_ip::{ClientIpPolicy, IndistinctPeer};
+use crate::fixed_status::fixed;
 
 /// How long a stream may take to deliver its first message (the `AgentHello`): 10 s. A real agent
 /// sends it as the first frame of the call; 10 s is far above a slow link (the agent's own
@@ -168,12 +170,14 @@ impl Refusal {
     /// The status the refused stream is answered with: `RESOURCE_EXHAUSTED`, a fixed message.
     pub(crate) fn status(self) -> tonic::Status {
         match self {
-            Refusal::TooManyUnauthenticated => tonic::Status::resource_exhausted(
+            Refusal::TooManyUnauthenticated => fixed(
+                Code::ResourceExhausted,
                 "[0x000C0014] too many unauthenticated streams from this client",
             ),
-            Refusal::TooManyStreams => {
-                tonic::Status::resource_exhausted("[0x000C0015] too many streams from this client")
-            }
+            Refusal::TooManyStreams => fixed(
+                Code::ResourceExhausted,
+                "[0x000C0015] too many streams from this client",
+            ),
         }
     }
 }

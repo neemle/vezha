@@ -633,6 +633,10 @@ impl tonic::codec::Decoder for ServerMessageDecoder {
     type Item = grpc::ServerToAgent;
     type Error = tonic::Status;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test double (the fake agent's decoder): its text may name the decode error"
+    )]
     fn decode(
         &mut self,
         src: &mut tonic::codec::DecodeBuf<'_>,
