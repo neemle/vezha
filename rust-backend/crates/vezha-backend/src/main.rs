@@ -16618,6 +16618,7 @@ async fn stream_live_telemetry(
         redis,
         server_id,
         TelemetrySections {
+            processes: incl_proc,
             services: incl_svc,
             containers: incl_ctr,
             web_stats: incl_ws,
@@ -16674,6 +16675,7 @@ impl Drop for ViewerGuard {
 /// flags).
 #[derive(Clone, Copy)]
 struct TelemetrySections {
+    processes: bool,
     services: bool,
     containers: bool,
     web_stats: bool,
@@ -16783,6 +16785,7 @@ fn build_telemetry_dto(
     full_command_lines: bool,
 ) -> TelemetryEventDto {
     let TelemetrySections {
+        processes: include_processes,
         services: include_services,
         containers: include_containers,
         web_stats: include_web_stats,
@@ -16798,20 +16801,33 @@ fn build_telemetry_dto(
         seq: sample.seq,
         timestamp: ts,
         metrics: sample.metrics.iter().map(convert_metric_point).collect(),
-        process_groups: Some(
-            sample
-                .process_groups
-                .iter()
-                .map(convert_process_group)
-                .collect(),
-        ),
-        process_entries: Some(
-            sample
-                .process_entries
-                .iter()
-                .map(|p| convert_process_entry(p, full_command_lines))
-                .collect(),
-        ),
+        // VEZHA-152: like every other optional section, the process sections are in the event
+        // only when the stream asked for them (`includeProcesses`); before, both keys were in
+        // every event and carried the sample's process data whatever the flag said. When asked
+        // for, an empty sample section is still an empty array (the key answers the flag, not
+        // the data).
+        process_groups: if include_processes {
+            Some(
+                sample
+                    .process_groups
+                    .iter()
+                    .map(convert_process_group)
+                    .collect(),
+            )
+        } else {
+            None
+        },
+        process_entries: if include_processes {
+            Some(
+                sample
+                    .process_entries
+                    .iter()
+                    .map(|p| convert_process_entry(p, full_command_lines))
+                    .collect(),
+            )
+        } else {
+            None
+        },
         services: if include_services {
             Some(sample.services.iter().map(convert_service_info).collect())
         } else {
