@@ -2973,6 +2973,39 @@ then repaired: nothing was recorded while broken, a row again afterwards), next 
 - **`upgrade_agent` is unaudited** (see the allow-list above).
 - Rows per call are unbounded for an Admin (retention is VEZHA-206).
 
+**QA additions (VEZHA-142 QA).**
+- The inventory guard reads source text, so it is proven on planted source, not only on `main.rs`:
+  `the_sweep_finds_a_new_handler_however_it_reaches_the_agent` plants handlers that reach the agent
+  through `agent_hub.send_command`, `fire_command_on_tunnel`, the NATS relay sender, a `pub(crate)` /
+  `pub` signature, a name that began like a sender (`run_terminal_...`: the sender exemption is by exact name
+  now, not by prefix) and an `impl` block, and each is a finding. The first version of the guard (sender
+  markers `execute_agent_command(`, `run_agent_json_command*(`, `.fire_command(`, the three session runners; a
+  name-prefix exemption; `fn` / `async fn` at column zero only) was defeated by a planted
+  `state.agent_hub.send_command(..)` handler (green). `only_main_rs_and_the_hub_module_touch_the_agent_hub`
+  closes the other hole: a handler in a new production module is outside `main.rs`, so only `main.rs`
+  and `grpc_modes` (the hub) may name the hub. What the guard still cannot see: a handler that reaches
+  the agent only through a NEW sender function it calls (the sender itself is then flagged, and is to be
+  added to `INFRASTRUCTURE` and its call to `REACHES_AN_AGENT`, or its callers go unswept), and an audit row that is written but whose condition
+  is wrong in a way no textual check can tell (that is the database tier's job).
+- The service control row follows the agent's `success` flag only, over the local stream
+  and over the NATS relay (`service_control_over_the_nats_relay_writes_its_row_only_for_a_success`). A reply
+  of `success: true` that carries an error text, or an output of `{"ok": false}`, writes a row: the
+  integrity writes would call that a refusal (`agent_reply_accepted`), these four routes do not read the
+  text. The real agent never sends that mix (every failure is `success: false` with an error text, `agent/src/grpc/stream.rs`),
+  so nothing is lost today; if a future agent answers in the integrity style on these commands,
+  use `agent_reply_accepted` here too.
+- A container start or stop the Docker API answers with 304 (already started, already stopped) is
+  `success: true` at the agent (`docker_post` accepts 304), so it leaves a row although nothing
+  changed; the integrity writes skip an answered no-op (VEZHA-211). Kept: it is an honest record of an
+  accepted attempt.
+- The OpenAPI text of the service control route does not mention the audit row (the sibling container
+  and integrity routes do) and the route is listed there without the cluster segment. Left as it is: the
+  swagger spec is pinned (100751 bytes) and this ticket does not change a contract.
+- Name edge cases: `the_audited_service_name_is_the_validated_name_whole_and_a_refused_name_writes_nothing`
+  (256 characters recorded whole; 257 / 600 characters, non-ASCII, a right-to-left override, NUL, a line
+  feed, a space, a leading `-` and `/` are refused with 400 before anything is sent or written). The 256
+  character cap of `audit_service_name` is therefore a second line of defence that no request can reach.
+
 ### Server sub-resource routes and the cluster of the path (VEZHA-145)
 
 Until VEZHA-145 every route of `/api/clusters/{cluster_id}/servers/{server_id}/...` bound the path's

@@ -15626,3 +15626,101 @@ async fn a_remote_action_that_times_out_writes_no_audit_row() {
     }
     assert_eq!(scalar(&built, REMOTE_ACTION_AUDIT_ROWS).await, "0");
 }
+
+/// VEZHA-142 QA: service control over the NATS relay (an agent on another node), the other way a
+/// command reaches the agent. The row follows the agent's `success` exactly as over the local
+/// stream: a success (a JSON output, a text output or none) leaves one row, an agent that failed
+/// (`success: false`) and a reply that is not a command result (500, `0x00FF000D`) leave none.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn service_control_over_the_nats_relay_writes_its_row_only_for_a_success() {
+    use super::characterization::AgentReply;
+    for (reply, status, row) in [
+        (AgentReply::Json, StatusCode::OK, "1"),
+        (AgentReply::NotJson, StatusCode::OK, "1"),
+        (AgentReply::Empty, StatusCode::OK, "1"),
+        (AgentReply::Failure, StatusCode::OK, "0"),
+        (
+            AgentReply::BadEnvelope,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "0",
+        ),
+    ] {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::Nats(reply), &dirs).await;
+        let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+        assert_eq!(response.status, status, "{reply:?}: {}", response.text());
+        assert_eq!(
+            scalar(&built, SERVICE_AUDIT_ROWS).await,
+            row,
+            "{reply:?}: {}",
+            response.text()
+        );
+        if row == "1" {
+            assert_eq!(
+                audit_metadata(&built, "ServiceRestart").await,
+                vec![serde_json::json!({ "service_name": "nginx.service" })],
+                "{reply:?}"
+            );
+        }
+    }
+}
+
+/// VEZHA-142 QA: the service name of a row. A name at the edge of the charset (256 characters,
+/// `@`, `\`, `:`) is recorded verbatim and whole; a name outside it (257 or 600 characters, a
+/// non-ASCII letter, a right-to-left override, NUL, a line feed, a space, a leading `-`, a `/`) is
+/// refused with 400 BEFORE anything is sent or written, so no such name ever reaches a row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audited_service_name_is_the_validated_name_whole_and_a_refused_name_writes_nothing() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let base = "/api/clusters/{cluster_id}/servers/{server_id}/services";
+    let mark = built.agent.as_ref().unwrap().mark();
+    let longest = format!("a{}", "b".repeat(255));
+    let refused = [
+        format!("{longest}b"),
+        "c".repeat(600),
+        "caf%C3%A9.service".to_string(),
+        "nginx%E2%80%AE.service".to_string(),
+        "nginx%00.service".to_string(),
+        "nginx%0A.service".to_string(),
+        "nginx%20.service".to_string(),
+        "-nginx.service".to_string(),
+        "a%2Fb.service".to_string(),
+    ];
+    for name in &refused {
+        let path = format!("{base}/{name}/restart");
+        let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{name}");
+    }
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
+    assert!(
+        sent_since(built.agent.as_ref().unwrap(), mark).is_empty(),
+        "a refused name was sent to the agent"
+    );
+    let kept = [
+        longest.clone(),
+        "a".to_string(),
+        "getty@tty1.service".to_string(),
+        "systemd-fsck@dev-disk-by%5Cx2duuid.service".to_string(),
+        "com.apple.metadata.mds".to_string(),
+    ];
+    for name in &kept {
+        let path = format!("{base}/{name}/stop");
+        let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{name}: {}",
+            response.text()
+        );
+    }
+    let recorded: Vec<String> = audit_metadata(&built, "ServiceStop")
+        .await
+        .iter()
+        .map(|row| row["service_name"].as_str().expect("a name").to_string())
+        .collect();
+    let expected: Vec<String> = kept.iter().map(|name| name.replace("%5C", "\\")).collect();
+    assert_eq!(recorded, expected, "the names of the rows");
+    assert_eq!(recorded[0].len(), 256);
+}
