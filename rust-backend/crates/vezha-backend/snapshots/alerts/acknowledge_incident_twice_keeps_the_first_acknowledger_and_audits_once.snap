@@ -23,4 +23,5 @@ content-type: application/json
 
 database rows, before -> after the call:
   acknowledged incidents: 1 -> 1
-  audit rows AcknowledgeIncident: 1 -> 2
+  audit rows AcknowledgeIncident: 1 -> 1
+  incident events Acknowledged: 0 -> 0
