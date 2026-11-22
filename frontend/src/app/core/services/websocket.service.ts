@@ -90,6 +90,17 @@ export interface ReconnectingOptions {
    * caller shows the reason. Not called by `close()`.
    */
   onRevoked?: () => void;
+  /**
+   * VEZHA-147: called once when the socket closed with the SESSION_ENDED close
+   * reason: the agent reported the session itself over (the shell exited, the
+   * docker exec ended, the VNC capture stopped). The service has already
+   * stopped (no reconnect, no access probe), because a reconnect would open a
+   * NEW session that ends at once for a shell that cannot start: a respawn
+   * loop. The caller shows "[session ended]". Every other close (the agent's
+   * connection ended, network loss, 1006, a stale socket) still reconnects.
+   * Not called by `close()`.
+   */
+  onSessionEnded?: () => void;
 }
 
 export interface ReconnectingConnection {
@@ -116,6 +127,16 @@ export const REFRESH_WAIT_CAP_MS = 5_000;
  * the failed upgrades the ladder makes.
  */
 export const ACCESS_PROBE_MIN_GAP_MS = 15_000;
+
+/**
+ * VEZHA-147: the reason of the close frame (code 1000) the backend sends when
+ * the AGENT reported the tunnel's session over. It is the one close the
+ * reconnecting socket does not retry. The backend's other tunnel close
+ * ("the agent's connection ended": the agent's stream ended, e.g. an agent
+ * restart) carries a different reason and is retried. Keep in step with
+ * `SESSION_ENDED_CLOSE_REASON` in rust-backend grpc_modes.rs.
+ */
+export const SESSION_ENDED_CLOSE_REASON = 'the session ended';
 
 @Injectable({ providedIn: 'root' })
 export class WebSocketService {
@@ -332,6 +353,24 @@ export class WebSocketService {
       opts.onRevoked?.();
     };
 
+    /** Stop for good: the agent reported the session over (VEZHA-147). */
+    const giveUpSessionEnded = () => {
+      if (disposed) return;
+      disposed = true;
+      cancelStale();
+      cancelFirstByte();
+      cancelKeepalive();
+      cancelReconnect();
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws = null;
+      }
+      opts.onSessionEnded?.();
+    };
+
     const armWatchdog = () => {
       if (staleThresholdMs <= 0) return;
       cancelStale();
@@ -457,10 +496,17 @@ export class WebSocketService {
         opts.onMessage?.(ev);
       };
 
-      sock.onclose = () => {
+      sock.onclose = (ev?: CloseEvent) => {
         cancelStale();
         cancelFirstByte();
         cancelKeepalive();
+        // VEZHA-147: the agent ended the session: stop for good. Only a
+        // normal close (1000) with exactly this reason counts; the stale
+        // watchdog's own close and every other reason keep reconnecting.
+        if (ev && ev.code === 1000 && ev.reason === SESSION_ENDED_CLOSE_REASON) {
+          giveUpSessionEnded();
+          return;
+        }
         const idleMs = Date.now() - lastRxAt;
         if (opts.accessProbeUrl) {
           void probeThenReconnect('close', idleMs);

@@ -3870,7 +3870,8 @@ Two defects of the browser socket of a tunnel (terminal, VNC, docker exec), both
   is read nowhere else and the registry entry lives there): a local entry is removed with its
   `stream_ended` flag set first (the relay then reads the queued bytes, a closed channel, sends the close frame
   above and sends NO stop to an agent that ended the session itself); a NATS-relayed session of that agent leaves
-  the record and its browser node is told with the VEZHA-240 `closed` message, published AFTER the payload.
+  the record and its browser node is told with an `ended` message (the shape of the VEZHA-240 `closed`
+  message, with its own reason, see the TL decision below), published AFTER the payload.
   Only the agent the session was opened for can end it. The audit rows of a terminal are written around the
   relay exactly as before (the relay returns, `TerminalClose` follows); the hub's generation and sweep logic and
   the size limits are untouched.
@@ -3886,7 +3887,7 @@ Two defects of the browser socket of a tunnel (terminal, VNC, docker exec), both
   exited frame racing the user's close (15 rounds per kind: nothing left, at most one stop, never two), a storm of
   exited frames (every one twice, at once, 24 sessions of three kinds: the counts go 8/8/8 to 0/8/0 to 0/0/0,
   never negative, the other kind untouched and still relaying, no stop), and a repeated exited frame of a relayed
-  session (one `closed` message, the late frame is not published, both nodes hold nothing). Database tier:
+  session (one `ended` message, no `closed`, the late frame is not published, both nodes hold nothing). Database tier:
   `tunnel_terminal_audit_rows_are_the_same_whichever_side_ends_the_session` (four sessions ended by the user, by
   an exited frame with and without a payload and by the end of the stream: one open, one command and one close
   row each, the rows identical but for their time). Decisions for the owner, none of them a defect of this
@@ -3900,6 +3901,42 @@ Two defects of the browser socket of a tunnel (terminal, VNC, docker exec), both
   that ended the session itself gets one redundant stop (a no-op in the agent); the local path sends none.
   (3) The frame's kind is not checked: an exited frame of a terminal naming a VNC session of the SAME agent ends
   that session (the data frames never checked it either).
+- **TL decision (VEZHA-147): a shell that exits must not respawn, an agent restart must reconnect.** Decision
+  (1) of the QA note above was decided in this ticket, because closing the socket correctly turned a dead tab
+  into a respawn loop (the frontend reopens after every close and a successful open resets its back-off).
+  Options considered: (a) stop the reconnect on any close with code 1000: refused, the stream-end close (an
+  agent restart) is also 1000 and MUST reconnect, and the code is the same for both; (b) a new close code (a
+  4000-range code) for the session end: refused, proxies and the browser handle application codes unevenly and
+  the reason text is already the fixed, visible discriminator; (c) the frontend counts quick re-ends and gives
+  up: refused, it still opens and audits a few shells and guesses; (d) chosen: the two ends carry DIFFERENT fixed
+  reasons and the frontend stops only on the session one. Backend: a session the agent reported over closes with
+  code 1000 and the reason `the session ended` (`SESSION_ENDED_CLOSE_REASON`); the end of the agent's stream
+  keeps `the agent's connection ended` (both bounded to 1 s as before). Locally the second hub flag is
+  `StallSignal::session_over` (the struct every holder of the entry already shares), set by
+  `end_session_of_agent` together with `stream_ended`, read only by the relay through
+  `TunnelGuard::agent_ended_session`; the generation, sweep and live-count logic do not read it. On NATS the
+  node of the agent publishes the new message `vezha.tunnel-out.<session>.ended.<server id>` (empty body,
+  `TUNNEL_OUT_ENDED_KIND`, after the payload) instead of `closed` for a session end, and
+  `classify_tunnel_out` answers `TunnelOutVerdict::Ended`, which needs the owner token exactly as `closed`
+  does. Wire compatibility between nodes of different versions: an old browser node has no kind `ended`, takes
+  the message for one empty payload frame (what a `closed` was before VEZHA-240: a no-op for the clients) and
+  keeps the pre-change behaviour for a session end (the socket stays until the silence watchdog, about 209 s);
+  an old agent node publishes `closed` for everything, which a new browser node ends with the stream-end reason
+  (reconnect). Neither mix produces a loop or a wrong close. Frontend (`websocket.service.ts`):
+  `connectReconnecting` stops for good, without a probe or a retry, when the close is exactly 1000 with the
+  reason `the session ended` and calls the new `onSessionEnded` (terminal and docker exec print
+  `[session ended]` and keep the scrollback; VNC shows the disconnected state); every other close (the stream-end
+  reason, 1006, the stale watchdog's `stale`, any other text or code) still reconnects. Proof: backend plain
+  `a_session_end_and_a_stream_end_close_with_distinct_reasons_on_the_local_and_the_nats_path` (the pair for the
+  three kinds, locally and relayed, with the `ended` and `closed` subjects), `an_ended_message_needs_the_sessions_owner_like_a_closed_one`,
+  and the B tests of `tunnel_end_tests.rs` now assert the new reason (the A tests the old one); frontend
+  `websocket.session-ended.spec.ts` (no new socket and no probe after a session end, a shell that exits at once
+  does not respawn over three rounds, six kinds of other closes still reconnect, an agent restart reconnects and
+  the reconnected session may still end for good) and one case in `terminal.reconnect.spec.ts`. Owner notes
+  (text only, nothing changed): the silence watchdog of about 209 s still ends a relayed tunnel whose agent node
+  dies without publishing anything (the reconnect then follows, as for any non-session close); a browser that
+  does not read can leave the relay inside `socket.send` of the close frame (the 1 s bound ends the send, the
+  rest of the queue is not flushed), the same as the stall notice of VEZHA-241.
 
 #### Evicting a replaced stream (VEZHA-175, spec BR-022)
 

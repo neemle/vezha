@@ -186,6 +186,18 @@ describe('TerminalComponent reconnect keeps context (VEZHA-242)', () => {
     expect(t.endsWith('\x1b[H')).toBe(true); // new PTY starts at the viewport origin
   });
 
+  it('VEZHA-147: an ended session says so, keeps the buffer and is not connected', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    expect(fixture.componentInstance.connected()).toBe(true);
+    opts.onSessionEnded?.();
+    expect(text()).toContain('[session ended]');
+    expect(text()).not.toContain('reconnecting');
+    expect(term().resetCount).toBe(0);
+    expect(term().disposed).toBe(false);
+    expect(fixture.componentInstance.connected()).toBe(false);
+  });
+
   it('a revoked session shows no separator and keeps the buffer', () => {
     firstOpen();
     opts.onMessage?.(frame());
