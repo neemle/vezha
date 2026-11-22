@@ -366,3 +366,103 @@ async fn callers_racing_registrations_and_stream_ends_are_all_answered_and_leave
         agent.abort();
     }
 }
+
+/// A caller that is cancelled (its future dropped: an HTTP client that went away) never reaches
+/// the removal in `await_result`: its entry stays registered. That is not new (the base left it
+/// for ever); since VEZHA-248 the end of its stream removes it, and a result that arrives for it
+/// is taken out (the receiver is gone: nothing is delivered, nothing panics, nothing is kept).
+#[tokio::test(start_paused = true)]
+async fn the_entry_of_a_cancelled_caller_goes_with_its_stream_or_with_its_late_result() {
+    let hub = Arc::new(AgentHub::new());
+    let server = Uuid::new_v4();
+    let (registration, mut rx) = open(&hub, server).await;
+
+    // cancelled, then answered by the agent: the result removes the entry
+    let (caller, id) = in_flight(&hub, server, &mut rx).await;
+    caller.abort();
+    assert!(caller.await.expect_err("cancelled").is_cancelled());
+    assert_eq!(
+        waiters(&hub).await,
+        1,
+        "premise: the cancelled caller left its entry"
+    );
+    hub.deliver_command_result(&id, result_of(&id, "nobody listens"), server)
+        .await;
+    assert_eq!(waiters(&hub).await, 0);
+
+    // cancelled and never answered: the end of the stream removes the entry
+    let (caller, _id) = in_flight(&hub, server, &mut rx).await;
+    caller.abort();
+    let _ = caller.await;
+    assert_eq!(waiters(&hub).await, 1);
+    assert!(
+        hub.deregister_if_current(server, registration.generation)
+            .await
+    );
+    assert_eq!(
+        waiters(&hub).await,
+        0,
+        "the entry did not outlive its stream"
+    );
+}
+
+/// A command sent while a registration holds the `connections` write lock goes to the stream the
+/// registration installs, never to the one it replaces: the generation recorded with the waiter
+/// is the one of the sender it is sent on, and the sweep of the OLD generation (which a
+/// registration runs after the lock is released) does not take it.
+#[tokio::test(start_paused = true)]
+async fn a_command_that_waits_for_a_registration_is_sent_to_and_recorded_for_the_new_stream() {
+    let hub = Arc::new(AgentHub::new());
+    let server = Uuid::new_v4();
+    let (old, mut old_rx) = open(&hub, server).await;
+    let (old_caller, _old_id) = in_flight(&hub, server, &mut old_rx).await;
+
+    let (new_tx, mut new_rx) = mpsc::channel(16);
+    let mut held = hub.connections.write().await;
+    let late_caller = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.send_command(server, 9, HashMap::new()).await })
+    };
+    settle().await;
+    assert!(
+        !late_caller.is_finished() && waiters(&hub).await == 1,
+        "the sender waits for the registry: it has no waiter yet"
+    );
+    // what a registration does under its write lock
+    held.insert(
+        server,
+        Registration {
+            generation: old.generation + 100,
+            tx: new_tx,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        },
+    );
+    drop(held);
+    // and right after it, with the lock released: the sweep of the generation it replaced
+    assert_eq!(hub.fail_command_waiters(server, old.generation).await, 1);
+    let answer = answer_at_once(old_caller, "the replaced generation").await;
+    assert_eq!(answer.unwrap_err(), COMMAND_WAITER_DROPPED);
+
+    let new_id = loop {
+        match new_rx.recv().await {
+            Some(Ok(grpc::ServerToAgent {
+                payload: Some(grpc::server_to_agent::Payload::Command(command)),
+            })) => break command.command_id,
+            Some(_) => continue,
+            None => panic!("the command did not go to the new stream"),
+        }
+    };
+    assert!(old_rx.try_recv().is_err(), "nothing went to the old stream");
+    assert!(!late_caller.is_finished());
+    assert_eq!(
+        waiters(&hub).await,
+        1,
+        "the new generation's waiter survived the sweep"
+    );
+    hub.deliver_command_result(&new_id, result_of(&new_id, "new"), server)
+        .await;
+    answer_at_once(late_caller, "the command of the new stream")
+        .await
+        .expect("delivered");
+    assert_eq!(waiters(&hub).await, 0);
+}

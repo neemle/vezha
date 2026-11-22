@@ -4157,8 +4157,20 @@ accident). Now:
   Owner note: a command that went to a stream that is REPLACED but not evicted (the flap breaker refused: two live
   processes with one server id) fails at once too, although that old stream is still open and could in theory
   answer (on the base such a late result was still delivered while the caller waited). The agent that replaced it
-  owns the server and the hub no longer routes to the old stream, and the caller is better served by an immediate
-  answer it can retry than by 30 s of waiting. Say so if the old behaviour is wanted for that case.
+  owns the server and the hub no longer routes to the old stream (it already closed that stream's tunnels and
+  refuses its telemetry), and the caller is told at once that the way back is lost, which is all a 30 s wait would
+  have told it unless the old process happened to answer. The route does not retry: an integrity or forensic write
+  leaves its `reply_lost` row, so the outcome is recorded as unknown. Say so if the old behaviour is wanted for that
+  case (the change would be to sweep in `register_relaying` only when the verdict is an eviction: the stream's own end
+  still drops its waiters).
+  QA of VEZHA-248 added two plain tests: a cancelled caller (its future dropped, as for an HTTP client that went away;
+  the entry is left by `await_result`, which is not new) loses its entry with its late result or with the end of its
+  stream, and a command that waits for a registration is sent to AND recorded for the new stream, so the sweep of the
+  replaced generation cannot take it. Owner notes (not changed here): on the NATS relay (`handle_nats_command`) a
+  dropped waiter reaches the HTTP node as the reply `success: false` with the text `Command waiter dropped` (as every
+  hub error already did there: the base answered `Command timed out` the same way), so a forensic or integrity write
+  through the relay that loses its stream leaves no `reply_lost` row on that path (the HTTP node maps the reply to
+  the agent's own `success: false`, `0x000D0033`, which is unaudited).
 - **Tests:** 12 in `agent_hub_tests.rs` (every end order of three streams, the reference model over random
   lives of streams and tunnels, two stress tests: tunnels opened while streams register and end, and stale
   cleanups against a newer stream's tunnel) and 6 in suite 5 (all three kinds on the old stream, on the new

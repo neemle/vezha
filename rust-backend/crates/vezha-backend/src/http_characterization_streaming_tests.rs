@@ -84,8 +84,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "`read_telemetry_from_redis` does a Redis `GET` of a protobuf sample; the Redis stub (suite 4) speaks only the evaluator's HMGET / HSET / EXPIRE, so only the hub path (this node's agent) and the no-sample answer are recorded",
     ),
     (
-        "hub errors: `Agent not connected` 502 0x000D0012, `Send to agent failed` 500 0x000D0008, `Command waiter dropped`",
-        "each needs the agent to vanish between `is_online` and the send, or its receiving half to close while the hub still lists it: a race a test cannot force deterministically. What is recorded: no agent (502 0x000D0011, every route), the 30 s timeout (504 0x000D0013, by moving the paused clock in `a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504` for the service command; the same `execute_agent_command_local` serves docker, forensic and integrity), an agent that answers success=false, and an agent that disappeared before the call",
+        "hub errors: `Agent not connected` 502 0x000D0012, `Send to agent failed` 500 0x000D0008",
+        "each needs the agent to vanish between `is_online` and the send, or its receiving half to close while the hub still lists it: a race a test cannot force deterministically. (`Command waiter dropped` 500 0x000D0008 is not in this list any more: since VEZHA-248 an agent that disconnects while a command is out ends the call at once, recorded by `an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500`.) What is recorded: no agent (502 0x000D0011, every route), the 30 s timeout (504 0x000D0013, by moving the paused clock in `a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504` for the service command; the same `execute_agent_command_local` serves docker, forensic and integrity), an agent that answers success=false, and an agent that disappeared before the call",
     ),
     (
         "forensic-report and integrity routes: the 504 timeout and the agent's own error mapping beyond 'success=false'",
