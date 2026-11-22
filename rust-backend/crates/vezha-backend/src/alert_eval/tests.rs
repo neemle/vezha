@@ -3416,3 +3416,7 @@ mod worst112;
 mod qa112;
 // VEZHA-133: auto-resolve closes an incident only when the condition is positively clear
 mod dev133;
+// VEZHA-133 independent QA: filters, legacy incidents, comparators, servers, notices
+mod qa133;
+// VEZHA-133 QA: the standard lifecycle's traces (runs unchanged on the tip before the fix)
+mod qa133_lifecycle;

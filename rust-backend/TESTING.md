@@ -3629,6 +3629,31 @@ longer reports, a rule whose metric or filter was edited) stays open until the s
 clear; and an open incident older than its cooldown still lets the next warm message open another
 one while the metric breaches (the steady-state behaviour, unchanged).
 
+QA of VEZHA-133 (`alert_eval/tests/qa133.rs`): the branches of the verdict in `evaluate`, each pinned:
+window `None` (first two samples of a session, after a gap) and no sample of the metric or the
+dimension: no entry; the rule's metric differs, the dimension filter selects nothing or does not
+parse (VEZHA-109): no entry (the rule is skipped before the verdict is recorded); an average
+at or past a threshold (at-or-past, so exactly the threshold breaches), for `Above` and `Below`:
+breaching; an average clear of every enabled threshold, or a rule with no enabled threshold: clear
+(it cannot breach, so its incident closes); a sample ingest drops (a non-finite value) never reaches
+the evaluator, so it is the same as no sample. One message's verdicts only resolve the incidents of
+that message's server. A multi-dimension recovery sends one "Resolved" notice per incident and
+channel and one `vezha.incident.resolved` per incident, none twice, none missing.
+
+OWNER NOTE, stuck open (decided not to bound it here): an incident whose series is never evaluated
+again (a mount that no longer reports, a rule edited to another metric or filter, an unparseable
+dimension filter) stays open until the series reports clear or somebody closes it by hand. Before
+VEZHA-133 every such incident was closed by the first message after its cooldown, whether or not
+the metric had recovered. A bound needs a "last evaluated" fact per incident, and there is none:
+the age of the incident cannot be it (an incident older than the bound would be closed by the first
+two samples after a reconnect, the very flapping this ticket removes), and a new column or table is
+out of scope. The only state that exists is the Redis window of the series (`win:...`, EXPIRE
+600 s): an incident with no verdict, past its cooldown, whose window key is gone has not been
+sampled for ten minutes. A bound built on it (distinct event text, a decision whether the closing
+sends a notice) is a design decision for the owner, with one Redis lookup per unresolved incident
+and message. Also: an incident from before VEZHA-110 (no `dim_hash`) is closed when the rule was
+evaluated on at least one label set and none breaches, even if its own label set was not reported.
+
 ### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
 
 A rule over a dimensioned metric (per mount, per interface) is evaluated once per label set. The

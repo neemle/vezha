@@ -14,29 +14,31 @@
 use super::*;
 
 /// A metric of a message: key, labels, value.
-type Point<'a> = (&'a str, &'a [(&'a str, &'a str)], f64);
+pub(super) type Point<'a> = (&'a str, &'a [(&'a str, &'a str)], f64);
 
-const CPU: Point<'static> = ("cpu.total", &[], 99.0);
-const ROOT: &[(&str, &str)] = &[("mount", "/")];
-const DATA: &[(&str, &str)] = &[("mount", "/data")];
+pub(super) const CPU: Point<'static> = ("cpu.total", &[], 99.0);
+pub(super) const ROOT: &[(&str, &str)] = &[("mount", "/")];
+pub(super) const DATA: &[(&str, &str)] = &[("mount", "/data")];
 
-fn dim_of(mount: &str) -> String {
+pub(super) fn dim_of(mount: &str) -> String {
     compute_dim_hash(&labels(&[("mount", mount)]))
 }
 
 /// One agent: a session and a sequence number, sending messages to `evaluate` with one Redis
 /// stub (the windows) and one set of rules.
-struct Feed<'a> {
+pub(super) struct Feed<'a> {
     w: &'a World,
     _stub: RedisStub,
     redis: redis::aio::ConnectionManager,
     rules: Vec<AlertRule>,
     session: u32,
     seq: u64,
+    /// The fixture server the messages come from (`server_id` unless `on` says otherwise).
+    server: &'static str,
 }
 
 impl<'a> Feed<'a> {
-    async fn start(w: &'a World, rules: Vec<AlertRule>) -> Feed<'a> {
+    pub(super) async fn start(w: &'a World, rules: Vec<AlertRule>) -> Feed<'a> {
         let stub = RedisStub::start().await;
         let redis = redis_connection(&stub).await;
         Feed {
@@ -46,23 +48,30 @@ impl<'a> Feed<'a> {
             rules,
             session: 1,
             seq: 0,
+            server: "server_id",
         }
     }
 
+    /// The messages come from another server of the fixture (QA of VEZHA-133).
+    pub(super) fn on(mut self, server: &'static str) -> Self {
+        self.server = server;
+        self
+    }
+
     /// The agent reconnects: a new session, the sequence starts over.
-    fn reconnect(&mut self) {
+    pub(super) fn reconnect(&mut self) {
         self.session += 1;
         self.seq = 0;
     }
 
     /// `lost` messages never arrive: the next one has a gap in the sequence.
-    fn lose(&mut self, lost: u64) {
+    pub(super) fn lose(&mut self, lost: u64) {
         self.seq += lost;
     }
 
-    async fn send(&mut self, points: &[Point<'_>]) {
+    pub(super) async fn send(&mut self, points: &[Point<'_>]) {
         self.seq += 1;
-        let mut telemetry = self.w.telemetry("server_id", self.seq, points);
+        let mut telemetry = self.w.telemetry(self.server, self.seq, points);
         telemetry.session_id = format!("session-{}", self.session);
         evaluate(
             &self.w.biz,
@@ -76,30 +85,30 @@ impl<'a> Feed<'a> {
         .unwrap();
     }
 
-    async fn send_n(&mut self, n: usize, points: &[Point<'_>]) {
+    pub(super) async fn send_n(&mut self, n: usize, points: &[Point<'_>]) {
         for _ in 0..n {
             self.send(points).await;
         }
     }
 }
 
-async fn open(w: &World) -> i64 {
+pub(super) async fn open(w: &World) -> i64 {
     w.count("SELECT count(*) FROM incidents WHERE ended_at IS NULL")
         .await
 }
 
-async fn closed(w: &World) -> i64 {
+pub(super) async fn closed(w: &World) -> i64 {
     w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
         .await
 }
 
-async fn auto_resolved_events(w: &World) -> i64 {
+pub(super) async fn auto_resolved_events(w: &World) -> i64 {
     w.count("SELECT count(*) FROM incident_events WHERE event_type = 'AutoResolved'")
         .await
 }
 
 /// "Resolved" notification requests (one per verified channel of the recipient).
-async fn resolved_notices(w: &World) -> usize {
+pub(super) async fn resolved_notices(w: &World) -> usize {
     w.published("vezha.notification.request")
         .await
         .iter()
@@ -113,7 +122,7 @@ async fn resolved_notices(w: &World) -> usize {
 
 /// Everything that tells a human an incident was resolved: the closed rows, the events, the NATS
 /// message and the notifications. All four must stay at zero while nothing recovered.
-async fn nothing_was_resolved(w: &World, when: &str) {
+pub(super) async fn nothing_was_resolved(w: &World, when: &str) {
     assert_eq!(closed(w).await, 0, "{when}: no incident is closed");
     assert_eq!(
         auto_resolved_events(w).await,
@@ -132,7 +141,7 @@ async fn nothing_was_resolved(w: &World, when: &str) {
 }
 
 /// Makes every open incident older than any cooldown of these tests (300 s).
-async fn age(w: &World) {
+pub(super) async fn age(w: &World) {
     w.biz
         .execute(
             "UPDATE incidents SET started_at = NOW() - interval '400 seconds' WHERE ended_at IS NULL",
@@ -143,7 +152,7 @@ async fn age(w: &World) {
 }
 
 /// The `dim_hash` of every closed incident, sorted.
-async fn closed_dims(w: &World) -> Vec<String> {
+pub(super) async fn closed_dims(w: &World) -> Vec<String> {
     let mut dims: Vec<String> = w
         .biz
         .query(
@@ -160,7 +169,7 @@ async fn closed_dims(w: &World) -> Vec<String> {
 }
 
 /// An open incident of `rule` for `dim`, as `fire_incident` stores it, `age_secs` old.
-async fn stored(w: &World, rule: &AlertRule, dim: &str, age_secs: f64) {
+pub(super) async fn stored(w: &World, rule: &AlertRule, dim: &str, age_secs: f64) {
     let metadata = serde_json::json!({
         "rule_id": rule.id.to_string(),
         "metric_key": rule.metric_key,
