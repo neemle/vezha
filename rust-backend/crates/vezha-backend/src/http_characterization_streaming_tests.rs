@@ -84,8 +84,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "`read_telemetry_from_redis` does a Redis `GET` of a protobuf sample; the Redis stub (suite 4) speaks only the evaluator's HMGET / HSET / EXPIRE, so only the hub path (this node's agent) and the no-sample answer are recorded",
     ),
     (
-        "hub errors: `Agent not connected` 502 0x000D0012, `Send to agent failed` 500 0x000D0008, `Command waiter dropped`",
-        "each needs the agent to vanish between `is_online` and the send, or its receiving half to close while the hub still lists it: a race a test cannot force deterministically. What is recorded: no agent (502 0x000D0011, every route), the 30 s timeout (504 0x000D0013, by moving the paused clock in `a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504` for the service command; the same `execute_agent_command_local` serves docker, forensic and integrity), an agent that answers success=false, and an agent that disappeared before the call",
+        "hub errors: `Agent not connected` 502 0x000D0012, `Send to agent failed` 500 0x000D0008",
+        "each needs the agent to vanish between `is_online` and the send, or its receiving half to close while the hub still lists it: a race a test cannot force deterministically. (`Command waiter dropped` 500 0x000D0008 is not in this list any more: since VEZHA-248 an agent that disconnects while a command is out ends the call at once, recorded by `an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500`.) What is recorded: no agent (502 0x000D0011, every route), the 30 s timeout (504 0x000D0013, by moving the paused clock in `a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504` for the service command; the same `execute_agent_command_local` serves docker, forensic and integrity), an agent that answers success=false, and an agent that disappeared before the call",
     ),
     (
         "forensic-report and integrity routes: the 504 timeout and the agent's own error mapping beyond 'success=false'",
@@ -12827,13 +12827,15 @@ async fn a_manager_reaches_only_the_non_blinding_commands_and_a_create_never_nam
     }
 }
 
-/// An agent that goes away while a command is out does NOT make the hub drop the waiter (it
-/// stays registered until the 30 s timer ends it): the call ends in the 504 `0x000D0013` and
-/// leaves the `timeout` row. The 500 `0x000D0008` "Command waiter dropped" is only produced when
-/// the hub itself is dropped.
+/// An agent that goes away while a command is out makes the hub drop the waiter of its stream at
+/// once (VEZHA-248; before, the waiter stayed registered until the 30 s timer ended the call in the
+/// 504 `0x000D0013` and a `timeout` row): the call ends in the 500 `0x000D0008` "Command waiter
+/// dropped", with the same shape as every other hub error of that code, and leaves the `reply_lost`
+/// row (the command was sent, the way back is lost). The clock is NOT moved: a hub that left the
+/// waiter to its timer would fail the bound of the wait.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_agent_that_disconnects_mid_command_leaves_a_timeout_row() {
+async fn an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500() {
     let (mut built, _dirs) = agent_app(AgentScript::Silent).await;
     let mut agent = built.agent.take().expect("the fake agent");
     let route = INTEGRITY_WRITES
@@ -12841,23 +12843,46 @@ async fn an_agent_that_disconnects_mid_command_leaves_a_timeout_row() {
         .find(|r| r.action == "IntegrityWatchUpdate")
         .unwrap();
     let mark = agent.mark();
-    let response = call_through_the_command_timeout(&built, route, async {
-        agent
-            .wait_for("the command at the silent agent", mark, STEP, |r| {
-                matches!(r, Received::Command { command_type, .. } if *command_type == route.command_type)
-                    .then_some(())
-            })
-            .await;
-        agent.disconnect();
-    })
-    .await;
+    let request = call(
+        &built,
+        Some(Who::Owner),
+        route.method,
+        route.path,
+        route.body,
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        response = &mut request => panic!(
+            "{}: the route answered before the command was sent: {}",
+            route.path,
+            response.status
+        ),
+        _ = async {
+            agent
+                .wait_for("the command at the silent agent", mark, STEP, |r| {
+                    matches!(r, Received::Command { command_type, .. } if *command_type == route.command_type)
+                        .then_some(())
+                })
+                .await;
+            agent.disconnect();
+        } => {}
+    }
+    // real time, a bound far below the 30 s of the command timer
+    let response = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("the call did not end at once: the waiter of the ended stream was not dropped");
     assert_eq!(
         (response.status, code_of(&response).as_deref()),
-        (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0013")),
+        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x000D0008")),
         "{}",
         response.text()
     );
-    assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
+    assert!(
+        response.text().contains("Command waiter dropped"),
+        "{}",
+        response.text()
+    );
+    assert_unknown_outcome_row(&built, route, "reply_lost", "Command waiter dropped").await;
     // and the row reads back through the audit route as the platform admin and the Owner, with the
     // fixed vocabulary only; a Manager may not read the log at all
     for who in [Who::Admin, Who::Owner] {
@@ -12884,8 +12909,8 @@ async fn an_agent_that_disconnects_mid_command_leaves_a_timeout_row() {
             .find(|item| item["action"] == route.action)
             .unwrap_or_else(|| panic!("{who:?}: no {} row in {items:?}", route.action));
         assert_eq!(row["metadata"]["outcome"], "unknown", "{who:?}: {row}");
-        assert_eq!(row["metadata"]["reason"], "timeout", "{who:?}: {row}");
-        assert!(!row.to_string().contains("Command timed out"), "{row}");
+        assert_eq!(row["metadata"]["reason"], "reply_lost", "{who:?}: {row}");
+        assert!(!row.to_string().contains("Command waiter dropped"), "{row}");
     }
     let response = call(
         &built,
