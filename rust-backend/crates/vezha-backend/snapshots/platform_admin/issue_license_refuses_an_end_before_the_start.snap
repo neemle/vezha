@@ -1,0 +1,17 @@
+POST /api/platform-admin/servers/{server_id}/issue-license
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
+> body: {"endDate":"<date>","level":"Total","startDate":"<date>"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x00080041",
+  "error": "end_date must not be before start_date"
+}
+
+database rows, before -> after the call:
+  licenses rows: 8 -> 8
+  license assignments of server web: 2 -> 2
+  active license assignments of server web: 2 -> 2

@@ -3,10 +3,24 @@ PUT /api/clusters/{cluster_id}/servers/{db_server_id}
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 > body: {"alias":""}
 
-500 Internal Server Error
+200 OK
 content-type: application/json
 
 {
-  "code": "0x00FF0002",
-  "error": "failed to update server"
+  "agentVersion": "0.8.20",
+  "alias": null,
+  "arch": null,
+  "clusterId": "<cluster-a>",
+  "createdAt": "<ts>",
+  "effectiveLicenseLevel": null,
+  "hostname": "db-01.example.test",
+  "id": "<server-db>",
+  "ingestMode": "Ignore",
+  "ipStickMode": true,
+  "lastIp": null,
+  "latestAgentVersion": "<latest-agent-version>",
+  "name": "db-01",
+  "os": "freebsd",
+  "pinnedIp": "",
+  "platformPaused": true
 }

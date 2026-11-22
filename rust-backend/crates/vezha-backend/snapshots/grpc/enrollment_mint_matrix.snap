@@ -31,16 +31,16 @@ token from ReconnectWithOtp, the server already has an identity secret
   db: identity_secret rotated
 
 valid token, the server was deleted meanwhile
-  -> NotFound [0x000C000B] Server not found
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
   db: no server to look at
 
-the same token after that (consumed even though the mint failed)
+the same token after that (it went with the server)
   -> Unauthenticated [0x000C0004] Invalid bootstrap token
   db: no server to look at
 
 two concurrent mints of one token
   -> exactly 1 OK, the other: Unauthenticated [0x000C0004] Invalid bootstrap token
 
-token of a server whose owner is BLOCKED
-  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
-  db: identity_secret none -> set (32 bytes)
+token of a server whose owner was BLOCKED after the join
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged

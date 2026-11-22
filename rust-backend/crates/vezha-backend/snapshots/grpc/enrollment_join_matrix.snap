@@ -5,7 +5,7 @@ listed did not change). `<new>` is the id of the server created.
 valid OTP
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
     row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 20 -> 21 | join otp rows 1 -> 0 | licences of the owner 21 -> 22 | licence assignments 20 -> 21
+  db: servers 20 -> 21 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 21 -> 22 | licence assignments 20 -> 21 | audit rows 0 -> 1
 
 the same OTP again (it was consumed)
   -> NotFound [0x000C0002] Invalid or expired OTP
@@ -14,32 +14,32 @@ the same OTP again (it was consumed)
 valid OTP, hostname empty (the server is named `unknown`)
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
     row: name="unknown" hostname="unknown" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 21 -> 22 | join otp rows 1 -> 0 | licences of the owner 22 -> 23 | licence assignments 21 -> 22
+  db: servers 21 -> 22 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 22 -> 23 | licence assignments 21 -> 22 | audit rows 1 -> 2
 
 valid OTP, hostname only blanks
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
     row: name="unknown" hostname="unknown" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 22 -> 23 | join otp rows 1 -> 0 | licences of the owner 23 -> 24 | licence assignments 22 -> 23
+  db: servers 22 -> 23 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 23 -> 24 | licence assignments 22 -> 23 | audit rows 2 -> 3
 
-valid OTP, hostname 100000 bytes (no length limit)
+valid OTP, hostname 100000 bytes (cut to 253, VEZHA-169)
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
-    row: name=<100000 bytes> hostname=<100000 bytes> os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 23 -> 24 | join otp rows 1 -> 0 | licences of the owner 24 -> 25 | licence assignments 23 -> 24
+    row: name=<253 bytes> hostname=<253 bytes> os="linux" pinned_ip="" paused=false ingest=Active
+  db: servers 23 -> 24 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 24 -> 25 | licence assignments 23 -> 24 | audit rows 3 -> 4
 
-valid OTP, hostname with a newline and markup
+valid OTP, hostname with a newline and markup (the newline is dropped, the markup kept as text)
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
-    row: name="a\n<b>" hostname="a\n<b>" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 24 -> 25 | join otp rows 1 -> 0 | licences of the owner 25 -> 26 | licence assignments 24 -> 25
+    row: name="a<b>" hostname="a<b>" os="linux" pinned_ip="" paused=false ingest=Active
+  db: servers 24 -> 25 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 25 -> 26 | licence assignments 24 -> 25 | audit rows 4 -> 5
 
 valid OTP, os empty
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
     row: name="joiner-01" hostname="joiner-01" os="" pinned_ip="" paused=false ingest=Active
-  db: servers 25 -> 26 | join otp rows 1 -> 0 | licences of the owner 26 -> 27 | licence assignments 25 -> 26
+  db: servers 25 -> 26 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 26 -> 27 | licence assignments 25 -> 26 | audit rows 5 -> 6
 
 valid OTP, cluster id in upper case
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_main"
     row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 26 -> 27 | join otp rows 1 -> 0 | licences of the owner 27 -> 28 | licence assignments 26 -> 27
+  db: servers 26 -> 27 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 27 -> 28 | licence assignments 26 -> 27 | audit rows 6 -> 7
 
 wrong OTP (6 digits)
   -> NotFound [0x000C0002] Invalid or expired OTP
@@ -82,21 +82,18 @@ cluster id empty
   db: no change
 
 valid OTP, owner BLOCKED
-  -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_blocked"
-    row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 1 -> 2 | join otp rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2
+  -> NotFound [0x000C0002] Invalid or expired OTP
+  db: no change
 
 valid OTP, owner DELETED
-  -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_deleted"
-    row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 1 -> 2 | join otp rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2
+  -> NotFound [0x000C0002] Invalid or expired OTP
+  db: no change
 
 valid OTP, owner platform-paused with a bogus licence level
-  -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_paused"
-    row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 1 -> 2 | join otp rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2
+  -> NotFound [0x000C0002] Invalid or expired OTP
+  db: no change
 
 valid OTP, owner with the Reject IP policy
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_reject"
     row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 1 -> 2 | join otp rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2
+  db: servers 1 -> 2 | join otp rows 1 -> 0 | unified otps rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2 | audit rows 0 -> 1

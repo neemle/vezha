@@ -15,7 +15,7 @@ content-type: application/json
   "isGlobal": false,
   "metadataJson": null,
   "serverId": "<server-web>",
-  "serverName": null,
+  "serverName": "web-01",
   "severity": "Warning",
   "startedAt": "<ts>",
   "type": "MetricAlert"
@@ -24,4 +24,5 @@ content-type: application/json
 database rows, before -> after the call:
   acknowledged incidents: 1 -> 2
   audit rows AcknowledgeIncident: 1 -> 2
+  incident events Acknowledged: 0 -> 1
   audit_log rows: 3 -> 4

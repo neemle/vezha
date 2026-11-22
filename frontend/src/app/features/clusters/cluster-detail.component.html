@@ -15,10 +15,12 @@
           <span nz-icon nzType="warning"></span>
           {{ 'dashboard.incidents' | translate }}
         </button>
-        <button nz-button (click)="navigateToAudit()">
-          <span nz-icon nzType="clock-circle"></span>
-          {{ 'audit.title' | translate }}
-        </button>
+        @if (canReadAudit()) {
+          <button nz-button data-testid="cluster-audit-button" (click)="navigateToAudit()">
+            <span nz-icon nzType="clock-circle"></span>
+            {{ 'audit.title' | translate }}
+          </button>
+        }
       </div>
     </div>
 
@@ -89,7 +91,7 @@
 
     <!-- Monitored Metrics Section -->
     <nz-card nzTitle="Monitored Metrics" class="metrics-card">
-      <p class="charts-hint">Select which system metrics the agent collects. Unchecked metrics won't be monitored or stored.</p>
+      <p class="charts-hint">Select which system metrics the agent collects. Unchecked metrics won't be monitored or stored. Web Stats is also collected while someone has a live Web Stats or Stream Web page open, but then its first figures take about a minute to appear; keep it checked for continuous data.</p>
       <div class="chart-checkboxes">
         @for (item of collectorOptions; track item.id) {
           <label nz-checkbox

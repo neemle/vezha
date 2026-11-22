@@ -1,0 +1,15 @@
+POST /api/clusters/{cluster_id}/alert-rules
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"clusterId":"{cluster_id}","comparator":"Above","critEnabled":false,"groupId":"{foreign_group_id}","metricKey":"cpu.total","warnEnabled":true,"warnThreshold":80}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x00050023",
+  "error": "groupId must be a group of this cluster"
+}
+
+database rows, before -> after the call:
+  rules in groups: 1 -> 1

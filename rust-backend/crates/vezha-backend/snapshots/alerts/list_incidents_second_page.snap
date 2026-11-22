@@ -32,7 +32,7 @@ content-type: application/json
       "isGlobal": false,
       "metadataJson": null,
       "serverId": "<server-web>",
-      "serverName": "web-01.example.test",
+      "serverName": "web-01",
       "severity": "Warning",
       "startedAt": "<ts>",
       "type": "MetricAlert"

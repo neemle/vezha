@@ -83,6 +83,18 @@ a {
   font-size: 14px;
 }
 
+// VEZHA-242: "agent restarted: new session" notice (role="status") above the
+// terminal-like views after a reconnect opened a new agent-side session.
+.restart-banner {
+  margin: 8px 0;
+  padding: 6px 12px;
+  font-size: 14px;
+  color: var(--vzh-text);
+  background: var(--vzh-bg-subtle);
+  border-left: 3px solid var(--vzh-accent);
+  border-radius: 2px;
+}
+
 .clickable-row {
   cursor: pointer;
 }

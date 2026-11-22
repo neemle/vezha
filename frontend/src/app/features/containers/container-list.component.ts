@@ -28,8 +28,19 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
+import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
+import { getApiErrorMessage } from '../../core/utils/type-guards';
+import {
+  isGrantHolderAnswer,
+  MyRole,
+  roleAllows,
+  SERVER_ADMIN_ROLES,
+  SERVER_MANAGER_ROLES,
+} from '../../core/utils/server-roles';
 import { Server } from '../../core/models/server.model';
 import { ContainerInfo } from '../../core/models/container.model';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 interface ContainerGroup {
   stackName: string;
@@ -59,6 +70,7 @@ interface ContainerGroup {
 })
 export class ContainerListComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
+  private readonly clusterService = inject(ClusterService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
   private readonly router = inject(Router);
@@ -72,11 +84,29 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly licenseError = signal(false);
+  /** VEZHA-221: the live stream was refused because access to the server was revoked. */
+  readonly accessRevoked = signal(false);
   readonly connected = signal(false);
   readonly containers = signal<ContainerInfo[]>([]);
   readonly searchTerm = signal('');
   readonly actionLoading = signal<string | null>(null);
   readonly pruneLoading = signal(false);
+
+  /** VEZHA-217: the caller's role in the server's cluster; null until known (or if it failed). */
+  private readonly myRole = signal<MyRole | null>(null);
+  /** `my-role` answered 403 after the server loaded: a legacy access-grant holder (Owner rank). */
+  private readonly grantHolder = signal(false);
+  /** Start / stop / restart and prune images: the backend's Manager gate (0x000B000A). */
+  readonly canControl = computed(() =>
+    roleAllows(this.myRole(), SERVER_MANAGER_ROLES, this.grantHolder()),
+  );
+  /** Logs (0x000B000C) and exec (0x000B0009): the backend's Admin gate. */
+  readonly canReadLogs = computed(() =>
+    roleAllows(this.myRole(), SERVER_ADMIN_ROLES, this.grantHolder()),
+  );
+  readonly canExec = computed(() =>
+    roleAllows(this.myRole(), SERVER_ADMIN_ROLES, this.grantHolder()),
+  );
 
   readonly logsVisible = signal(false);
   readonly logsLoading = signal(false);
@@ -86,6 +116,8 @@ export class ContainerListComponent implements OnInit, OnDestroy {
 
   searchTermValue = '';
   private eventSource: EventSource | null = null;
+  /** VEZHA-221: explains a CLOSED stream with one access probe (shared helper). */
+  private readonly closedStream = new ClosedStreamExplainer();
 
   readonly filteredContainers = computed(() => {
     const term = this.searchTerm().toLowerCase();
@@ -118,6 +150,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.closedStream.destroy();
     this.closeEventSource();
   }
 
@@ -152,7 +185,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   onStop(c: ContainerInfo): void {
     this.modal.confirm({
       nzTitle: 'Stop Container',
-      nzContent: `Are you sure you want to stop <b>${this.escapeHtml(c.name)}</b>?`,
+      nzContent: `Are you sure you want to stop <b>${escapeHtml(c.name)}</b>?`,
       nzOkText: 'Stop',
       nzOkDanger: true,
       nzOnOk: () => this.executeAction(c, 'stop'),
@@ -162,7 +195,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   onRestart(c: ContainerInfo): void {
     this.modal.confirm({
       nzTitle: 'Restart Container',
-      nzContent: `Are you sure you want to restart <b>${this.escapeHtml(c.name)}</b>?`,
+      nzContent: `Are you sure you want to restart <b>${escapeHtml(c.name)}</b>?`,
       nzOkText: 'Restart',
       nzOnOk: () => this.executeAction(c, 'restart'),
     });
@@ -215,9 +248,13 @@ export class ContainerListComponent implements OnInit, OnDestroy {
                 this.message.error(result.error || 'Prune failed');
               }
             },
-            error: () => {
+            error: (err: unknown) => {
               this.pruneLoading.set(false);
-              this.message.error('Prune failed');
+              this.message.error(
+                err instanceof HttpErrorResponse
+                  ? getApiErrorMessage(err.error, 'Prune failed')
+                  : 'Prune failed',
+              );
             },
           });
       },
@@ -237,14 +274,16 @@ export class ContainerListComponent implements OnInit, OnDestroy {
           if (result.success) {
             this.message.success(`Container ${action} successful`);
           } else {
-            this.message.error(result.error || `Container ${action} failed`);
+            // the text the agent reported is shown as text: a message renders a string as HTML
+            this.message.error(escapeHtml(result.error || `Container ${action} failed`));
           }
         },
         error: (err: unknown) => {
           this.actionLoading.set(null);
           if (err instanceof HttpErrorResponse) {
-            const body = err.error as { error?: string } | null;
-            this.message.error(body?.error || `Container ${action} failed`);
+            this.message.error(
+              escapeHtml(getApiErrorMessage(err.error, `Container ${action} failed`)),
+            );
           } else {
             this.message.error(`Container ${action} failed`);
           }
@@ -262,20 +301,16 @@ export class ContainerListComponent implements OnInit, OnDestroy {
           this.logsLoading.set(false);
           this.logsContent.set(result.output || result.error || 'No logs available');
         },
-        error: () => {
+        error: (err: unknown) => {
           this.logsLoading.set(false);
-          this.logsContent.set('Failed to load logs');
+          // The server's own text (e.g. the 403 of the Admin gate), not a blanket failure.
+          this.logsContent.set(
+            err instanceof HttpErrorResponse
+              ? getApiErrorMessage(err.error, 'Failed to load logs')
+              : 'Failed to load logs',
+          );
         },
       });
-  }
-
-  private escapeHtml(text: string): string {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
   }
 
   private loadServer(): void {
@@ -289,6 +324,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
         next: (server) => {
           this.server.set(server);
           this.loading.set(false);
+          this.loadMyRole(server.clusterId);
           this.connectSSE();
         },
         error: (err: unknown) => {
@@ -298,6 +334,29 @@ export class ContainerListComponent implements OnInit, OnDestroy {
           } else {
             this.errorMessage.set('Failed to load server.');
           }
+        },
+      });
+  }
+
+  /**
+   * VEZHA-217: which actions to offer. No answer (an error) offers none of the gated ones; the
+   * server decides in any case.
+   */
+  private loadMyRole(clusterId: string): void {
+    this.clusterService
+      .getMyRole(clusterId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (me) => {
+          this.grantHolder.set(false);
+          this.myRole.set(me);
+        },
+        error: (err: unknown) => {
+          // Reached only after the server itself loaded, so a 403 can only be a legacy
+          // access-grant holder (see `isGrantHolderAnswer`, shared with the server list); any
+          // other failure offers nothing gated (the server decides anyway).
+          this.myRole.set(null);
+          this.grantHolder.set(isGrantHolderAnswer(err));
         },
       });
   }
@@ -325,10 +384,27 @@ export class ContainerListComponent implements OnInit, OnDestroy {
       this.zone.run(() => {
         this.connected.set(false);
         if (this.eventSource?.readyState === EventSource.CLOSED) {
-          this.licenseError.set(true);
+          void this.explainClosedStream();
         }
       });
     };
+  }
+
+  /**
+   * VEZHA-221: the EventSource ended CLOSED, i.e. the browser got a refusal
+   * (403/404/...) and gave up. The browser hides which, and the backend ends a
+   * revoked stream without a final event, so ask the server's detail route
+   * ONCE: 403/404 means access was revoked (say so); anything else keeps the
+   * licence message this screen always showed for a refused stream. Runs at
+   * most once per component: a CLOSED source never reopens.
+   */
+  private async explainClosedStream(): Promise<void> {
+    const verdict = await this.closedStream.explain(this.clusterId(), this.serverId());
+    if (verdict === null) return;
+    this.zone.run(() => {
+      if (verdict === 'revoked') this.accessRevoked.set(true);
+      else this.licenseError.set(true);
+    });
   }
 
   private closeEventSource(): void {

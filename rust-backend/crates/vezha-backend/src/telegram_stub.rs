@@ -16,7 +16,7 @@
 //! poller does not spin.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -25,7 +25,8 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use tokio::net::TcpListener;
+
+use crate::stub_net::{StubTask, bind_loopback, serve_http};
 
 /// How `sendMessage` (and every other method) answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub(crate) enum TelegramMode {
     /// Accept the request and never answer it (an hour), like a peer that
     /// stopped responding.
     Hang,
+    /// Answer `200 {"ok":true,...}` after this long (a slow but working peer, VEZHA-134).
+    Slow(Duration),
 }
 
 /// One request the stub received.
@@ -58,22 +61,43 @@ impl TelegramCall {
 }
 
 struct Inner {
-    dropping: AtomicBool,
+    dropping: Arc<AtomicBool>,
     mode: Mutex<TelegramMode>,
     calls: Mutex<Vec<TelegramCall>>,
     updates: Mutex<Vec<serde_json::Value>>,
+    /// Requests being handled right now, and the most there ever were at once (VEZHA-134).
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+}
+
+/// Counts one request in flight for as long as it lives (hyper drops the handler when the
+/// client closes the connection, which is how a timed-out request stops counting).
+struct InFlightGuard(Arc<Inner>);
+
+impl InFlightGuard {
+    fn new(inner: &Arc<Inner>) -> InFlightGuard {
+        let now = inner.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        inner.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+        InFlightGuard(inner.clone())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct TelegramStub {
     inner: Arc<Inner>,
     pub(crate) token: String,
-    task: tokio::task::JoinHandle<()>,
+    // Dropped after the registry entry is removed: aborts the server task.
+    _task: StubTask,
 }
 
 impl Drop for TelegramStub {
     fn drop(&mut self) {
         registry().lock().unwrap().remove(&self.token);
-        self.task.abort();
     }
 }
 
@@ -105,6 +129,7 @@ async fn handle(
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     inner.calls.lock().unwrap().push(call.clone());
+    let _in_flight = InFlightGuard::new(&inner);
     let mode = inner.mode.lock().unwrap().clone();
     match mode {
         // `Drop` is handled by the listener (connections are closed before a
@@ -113,6 +138,14 @@ async fn handle(
         TelegramMode::Hang => {
             tokio::time::sleep(Duration::from_secs(3600)).await;
             StatusCode::GATEWAY_TIMEOUT.into_response()
+        }
+        TelegramMode::Slow(delay) => {
+            tokio::time::sleep(delay).await;
+            (
+                [("content-type", "application/json")],
+                r#"{"ok":true,"result":true}"#,
+            )
+                .into_response()
         }
         TelegramMode::Fixed(status, text) => (
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -149,54 +182,22 @@ async fn handle(
     }
 }
 
-/// A plain listener that closes every connection at once while the stub is in
-/// [`TelegramMode::Drop`] (the pattern of `oidc_stub`).
-struct StubListener {
-    inner: TcpListener,
-    state: Arc<Inner>,
-}
-
-impl axum::serve::Listener for StubListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = std::net::SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
-            if self.state.dropping.load(Ordering::SeqCst) {
-                drop(io);
-                continue;
-            }
-            return (io, addr);
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
-    }
-}
-
 impl TelegramStub {
-    /// Starts the stub and registers it under a fresh bot token.
+    /// Starts the stub and registers it under a fresh bot token. In
+    /// [`TelegramMode::Drop`] the listener closes every new connection at once.
     pub(crate) async fn start() -> TelegramStub {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the Telegram stub on a loopback port");
-        let port = listener.local_addr().unwrap().port();
+        let (listener, addr) = bind_loopback("Telegram").await;
+        let port = addr.port();
         let inner = Arc::new(Inner {
-            dropping: AtomicBool::new(false),
+            dropping: Arc::new(AtomicBool::new(false)),
             mode: Mutex::new(TelegramMode::Ok),
             calls: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
         });
         let router = Router::new().fallback(handle).with_state(inner.clone());
-        let listener = StubListener {
-            inner: listener,
-            state: inner.clone(),
-        };
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
+        let task = serve_http(listener, inner.dropping.clone(), router);
         // 123456:ABC-style, but unique per stub and obviously fake.
         let token = format!(
             "{}:TEST-{}",
@@ -207,7 +208,11 @@ impl TelegramStub {
             .lock()
             .unwrap()
             .insert(token.clone(), format!("http://127.0.0.1:{port}"));
-        TelegramStub { inner, token, task }
+        TelegramStub {
+            inner,
+            token,
+            _task: task,
+        }
     }
 
     pub(crate) fn set_mode(&self, mode: TelegramMode) {
@@ -220,6 +225,16 @@ impl TelegramStub {
     /// Queues an update for the next `getUpdates`.
     pub(crate) fn push_update(&self, update: serde_json::Value) {
         self.inner.updates.lock().unwrap().push(update);
+    }
+
+    /// Requests being handled right now.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.inner.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// The most requests that were ever being handled at the same time.
+    pub(crate) fn peak_in_flight(&self) -> usize {
+        self.inner.peak_in_flight.load(Ordering::SeqCst)
     }
 
     pub(crate) fn calls(&self) -> Vec<TelegramCall> {

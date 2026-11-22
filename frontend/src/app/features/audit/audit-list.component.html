@@ -43,6 +43,8 @@
                   <code class="cmd">{{ row.metadata!['command'] }}</code>
                 } @else if (row.metadata?.['user_email']) {
                   {{ row.metadata!['user_email'] }}
+                } @else if (row.metadata?.['metric'] || row.metadata?.['name']) {
+                  {{ row.resourceType }}: {{ row.metadata!['metric'] || row.metadata!['name'] }}
                 } @else {
                   {{ row.resourceType }}
                   @if (row.resourceId) {

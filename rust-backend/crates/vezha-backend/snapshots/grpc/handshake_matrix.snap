@@ -25,11 +25,11 @@ server_id with surrounding spaces
       hub: not registered
 
 server_id is the nil UUID
-  -> REJECTED reason=ServerNotFound message="Server not found"
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
       hub: not registered
 
 server_id unknown (random UUID)
-  -> REJECTED reason=ServerNotFound message="Server not found"
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
       hub: not registered
 
 server_id in upper case
@@ -70,11 +70,11 @@ has_gui = true
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(true) last_seen_at=set
 
-agent_version of 100000 bytes (stored as sent)
+agent_version of 100000 bytes (cut to 64, VEZHA-169)
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
-  db: agent_version=<100000 bytes> arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  db: agent_version=<64 bytes> arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
 hostname, os, os_version, proxy fields, local_ips and an empty session_id (none is stored or used)
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
@@ -159,22 +159,16 @@ agent_public_ip is an IPv6 address
 == owner and server state ==
 
 owner BLOCKED
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
 
 owner DELETED
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
 
 owner platform-paused (app_users.platform_paused) with a bogus app_users.license_level
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
 
 server platform-paused (servers.platform_paused)
   -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""

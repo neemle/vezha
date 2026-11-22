@@ -6,8 +6,8 @@
 //! cluster/server route can be asked about. Everything is inserted with ONE
 //! multi-statement batch, with the column lists of `BUSINESS_SCHEMA_SQL`; the
 //! rows are the ones the production creation paths make (`create_cluster`,
-//! `add_cluster_member`, the gRPC enrolment's `create_server_record` and
-//! `issue_trial_license`, `generate_join_otp`, ...), except that servers,
+//! `add_cluster_member`, the gRPC enrolment's `redeem_join_otp` (server and
+//! trial licence), `generate_join_otp`, ...), except that servers,
 //! incidents and audit rows have no HTTP creation path in scope and are
 //! inserted directly (as the agent enrolment / alert evaluator would).
 //!

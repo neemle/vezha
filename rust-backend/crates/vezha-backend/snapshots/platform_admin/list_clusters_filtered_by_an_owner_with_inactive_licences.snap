@@ -7,7 +7,7 @@ content-type: application/json
 
 [
   {
-    "activeLicenseCount": 3,
+    "activeLicenseCount": 2,
     "alertCount": 1,
     "createdAt": "<ts>",
     "customerId": "<owner>",
@@ -34,7 +34,7 @@ content-type: application/json
     ]
   },
   {
-    "activeLicenseCount": 3,
+    "activeLicenseCount": 2,
     "alertCount": 0,
     "createdAt": "<ts>",
     "customerId": "<owner>",
@@ -59,11 +59,11 @@ content-type: application/json
         "os": "freebsd"
       },
       {
-        "activeLicenseId": null,
-        "activeLicenseLevel": null,
+        "activeLicenseId": "<license-total>",
+        "activeLicenseLevel": "Total",
         "hostname": "web-01.example.test",
         "id": "<server-web>",
-        "lastSeenAt": null,
+        "lastSeenAt": "<ts>",
         "name": "web-01",
         "os": "linux"
       }

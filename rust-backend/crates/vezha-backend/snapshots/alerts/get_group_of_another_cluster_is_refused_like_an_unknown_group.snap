@@ -1,0 +1,11 @@
+GET /api/clusters/{cluster_id}/alert-rule-groups/{foreign_group_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00050014",
+  "error": "group not found"
+}

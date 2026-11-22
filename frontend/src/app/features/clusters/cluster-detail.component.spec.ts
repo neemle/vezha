@@ -5,13 +5,22 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { ClusterDetailComponent } from './cluster-detail.component';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Cluster } from '../../core/models/cluster.model';
 
-describe('ClusterDetailComponent', () => {
+// The FIRST render of this page in a worker pays the lazy-load and JIT cost, 3-10x a warm one,
+// and under CPU load (cargo beside containers, load average 20+) the first rendering case
+// ('shows a Web Stats checkbox on the page') crossed the 5 s default. The first render is done
+// once in beforeAll, outside the budget of any assertion; the cases keep a ceiling a loaded host
+// cannot reach. Neither changes what is asserted.
+const CASE_TIMEOUT_MS = 20_000;
+const WARM_UP_TIMEOUT_MS = 60_000;
+
+describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
   let component: ClusterDetailComponent;
   let fixture: ComponentFixture<ClusterDetailComponent>;
   let componentRef: ComponentRef<ClusterDetailComponent>;
@@ -30,21 +39,34 @@ describe('ClusterDetailComponent', () => {
     enabledCollectors: null,
   };
 
-  beforeEach(async () => {
+  beforeAll(async () => {
+    await setUp();
+    component.ngOnInit();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.destroy();
+    TestBed.resetTestingModule();
+  }, WARM_UP_TIMEOUT_MS);
+
+  beforeEach(setUp);
+
+  async function setUp(): Promise<void> {
     clusterServiceSpy = {
       getById: vi.fn(),
       update: vi.fn(),
       getMembers: vi.fn(),
       getInvitations: vi.fn(),
+      getMyRole: vi.fn(),
     };
     messageSpy = { success: vi.fn(), error: vi.fn() };
     modalSpy = { confirm: vi.fn() };
     clusterServiceSpy.getById.mockReturnValue(of(mockCluster));
     clusterServiceSpy.getMembers.mockReturnValue(of([]));
     clusterServiceSpy.getInvitations.mockReturnValue(of([]));
+    clusterServiceSpy.getMyRole.mockReturnValue(of({ role: 'Owner', isPlatformAdmin: false }));
 
     await TestBed.configureTestingModule({
-      imports: [ClusterDetailComponent],
+      imports: [ClusterDetailComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
@@ -62,7 +84,7 @@ describe('ClusterDetailComponent', () => {
     router = TestBed.inject(Router);
 
     componentRef.setInput('id', 'cluster-1');
-  });
+  }
 
   it('should create', () => {
     expect(component).toBeTruthy();
@@ -146,5 +168,154 @@ describe('ClusterDetailComponent', () => {
 
     expect(component.saving()).toBe(false);
     expect(messageSpy.error).toHaveBeenCalledWith('Failed to update: Bad Request');
+  });
+
+  // VEZHA-155: the web collectors (agent feature 16, backend name `web_stats`) were missing from the
+  // list, so saving the metric selection from this page removed them from the cluster's policy.
+  describe('monitored metrics (collectors)', () => {
+    const savedIds = (): string[] => clusterServiceSpy.update.mock.calls.at(-1)[1].enabledCollectors;
+
+    beforeEach(() => {
+      clusterServiceSpy.update.mockReturnValue(of(mockCluster));
+    });
+
+    it('offers Web Stats as the backend name web_stats', () => {
+      expect(component.collectorOptions).toContainEqual({ id: 'web_stats', label: 'Web Stats' });
+    });
+
+    it('defaults to every offered collector, web_stats included, from one list', () => {
+      expect(component.ALL_COLLECTORS).toEqual(component.collectorOptions.map((o) => o.id));
+      expect(component.ALL_COLLECTORS).toContain('web_stats');
+      expect([...component.enabledCollectorSet()].sort()).toEqual([...component.ALL_COLLECTORS].sort());
+    });
+
+    it('shows a Web Stats checkbox on the page', () => {
+      component.ngOnInit();
+      fixture.detectChanges();
+      const labels = Array.from<HTMLElement>(
+        fixture.nativeElement.querySelectorAll('.metrics-card label[nz-checkbox]'),
+      ).map((l) => l.textContent?.trim());
+      expect(labels).toContain('Web Stats');
+      expect(labels).toHaveLength(component.collectorOptions.length);
+    });
+
+    it('saves web_stats for a cluster that never saved its metrics (null = all)', () => {
+      component.ngOnInit();
+      component.saveCollectors();
+      expect(savedIds().sort()).toEqual([...component.ALL_COLLECTORS].sort());
+      expect(savedIds()).toContain('web_stats');
+    });
+
+    it('keeps web_stats when another metric is unchecked and saved', () => {
+      component.ngOnInit();
+      component.toggleCollector('ssl', false);
+      component.saveCollectors();
+      expect(savedIds()).toContain('web_stats');
+      expect(savedIds()).not.toContain('ssl');
+    });
+
+    it('shows web_stats unchecked for a saved list without it, and saves it once checked', () => {
+      clusterServiceSpy.getById.mockReturnValue(
+        of({ ...mockCluster, enabledCollectors: ['cpu', 'memory'] }),
+      );
+      component.ngOnInit();
+      expect(component.enabledCollectorSet().has('web_stats')).toBe(false);
+      component.toggleCollector('web_stats', true);
+      component.saveCollectors();
+      expect(savedIds().sort()).toEqual(['cpu', 'memory', 'web_stats']);
+    });
+
+    it('saving does not drop an id the page does not know (round trip of unknown ids)', () => {
+      clusterServiceSpy.getById.mockReturnValue(
+        of({ ...mockCluster, enabledCollectors: ['cpu', 'web_stats', 'some_future_collector'] }),
+      );
+      component.ngOnInit();
+      component.toggleCollector('cpu', false);
+      component.saveCollectors();
+      expect(savedIds().sort()).toEqual(['some_future_collector', 'web_stats']);
+    });
+  });
+
+  // VEZHA-169: a string `nzContent` is rendered as HTML, and a cluster name is text a user typed
+  describe('the delete confirmation shows the cluster name as text', () => {
+    it('escapes markup in the name', () => {
+      componentRef.setInput('id', 'cluster-1');
+      component.cluster.set({ ...mockCluster, name: '<img src=x onerror=alert(1)>"&\'' });
+
+      component.confirmDeleteCluster();
+
+      const html = modalSpy.confirm.mock.calls[0][0].nzContent as string;
+      expect(html).not.toMatch(/<img/i);
+      expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;&quot;&amp;&#39;');
+    });
+
+    it('shows an ordinary name unchanged', () => {
+      component.cluster.set(mockCluster);
+
+      component.confirmDeleteCluster();
+
+      expect(modalSpy.confirm.mock.calls[0][0].nzContent).toBe(
+        'Are you sure you want to delete "Production"? This action cannot be undone.',
+      );
+    });
+  });
+
+  // VEZHA-207: the Audit button is offered only to a caller the backend lets read the audit
+  // (`get_audit_by_cluster`: Owner, Admin, platform admin, legacy grant holder; 403 0x00070005
+  // for a Viewer or Manager). The server stays the authority; this only keeps the UI from
+  // offering a click into a refusal.
+  describe('Audit button gating (VEZHA-207)', () => {
+    const auditButton = (): HTMLElement | null =>
+      fixture.nativeElement.querySelector('[data-testid="cluster-audit-button"]');
+
+    function render(
+      role: { role: string | null; isPlatformAdmin: boolean } | Error | HttpErrorResponse,
+    ): void {
+      clusterServiceSpy.getMyRole.mockReturnValue(
+        role instanceof Error || role instanceof HttpErrorResponse
+          ? throwError(() => role)
+          : of(role),
+      );
+      component.ngOnInit();
+      fixture.detectChanges();
+    }
+
+    it('shows the button to an Owner', () => {
+      render({ role: 'Owner', isPlatformAdmin: false });
+      expect(clusterServiceSpy.getMyRole).toHaveBeenCalledWith('cluster-1');
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('shows the button to an Admin', () => {
+      render({ role: 'Admin', isPlatformAdmin: false });
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('hides the button from a Manager', () => {
+      render({ role: 'Manager', isPlatformAdmin: false });
+      expect(component.canReadAudit()).toBe(false);
+      expect(auditButton()).toBeNull();
+    });
+
+    it('hides the button from a Viewer', () => {
+      render({ role: 'Viewer', isPlatformAdmin: false });
+      expect(component.canReadAudit()).toBe(false);
+      expect(auditButton()).toBeNull();
+    });
+
+    it('shows the button to a platform admin who is not a member', () => {
+      render({ role: null, isPlatformAdmin: true });
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('shows the button to a legacy grant holder (my-role 403 after the cluster loaded)', () => {
+      render(new HttpErrorResponse({ status: 403 }));
+      expect(auditButton()).not.toBeNull();
+    });
+
+    it('hides the button while the role is unknown or cannot be read (fail closed)', () => {
+      render(new HttpErrorResponse({ status: 500 }));
+      expect(auditButton()).toBeNull();
+    });
   });
 });

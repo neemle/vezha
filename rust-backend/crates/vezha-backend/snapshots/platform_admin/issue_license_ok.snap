@@ -27,5 +27,5 @@ content-type: application/json
 database rows, before -> after the call:
   licenses rows: 8 -> 9
   license assignments of server web: 2 -> 3
-  active license assignments of server web: 2 -> 3
-  audit_log rows: 3 -> 3
+  active license assignments of server web: 2 -> 1
+  audit_log rows: 3 -> 4

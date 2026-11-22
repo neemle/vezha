@@ -41,6 +41,8 @@ const ERR_MISSING_TOKEN: &str = "0x00010023";
 const ERR_METRICS_MISSING_TOKEN: &str = "0x000A0001";
 /// `PgPool::get` could not reconnect (answered by the FIRST lookup).
 const ERR_POOL_UNAVAILABLE: &str = "0x00090001";
+/// The `Retry-After` of every 503 an `ApiError` answers (VEZHA-214).
+const RETRY_AFTER: &str = "5";
 /// A statement of the FIRST lookup failed.
 const ERR_FIRST_LOOKUP_FAILED: &str = "0x00FF0002";
 
@@ -87,7 +89,7 @@ async fn no_business_database_means_no_status_lookup() {
 /// Collects what is logged at warn level or above on THIS thread (the tests run
 /// on a current-thread runtime, so the whole call is on it).
 #[derive(Clone, Default)]
-struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for LogBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -107,12 +109,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
 }
 
 impl LogBuffer {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
 
-fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+pub(crate) fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
     let buffer = LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buffer.clone())
@@ -193,6 +195,109 @@ async fn a_failing_query_refuses_the_account() {
         log.contains("fault-endpoint-secret"),
         "the cause is in the log: {log}"
     );
+}
+
+/// VEZHA-214: the pool that cannot hand out a connection answers the same kind of 503 as the
+/// status lookup, with the pool's own code kept and a `Retry-After`; it used to be a 500.
+#[tokio::test]
+async fn a_pool_that_cannot_connect_answers_503_with_retry_after() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "outage-test").await.unwrap();
+    fake.cut();
+    wait_until_closed(&pool).await;
+    let err = pool
+        .get()
+        .await
+        .err()
+        .expect("the pool cannot get a client");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.code, 0x0009_0001);
+    assert_eq!(err.message, "database temporarily unavailable");
+    let response = err.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers().get("retry-after").map(|v| v.as_bytes()),
+        Some(RETRY_AFTER.as_bytes())
+    );
+}
+
+/// `Retry-After` belongs to the 503 only: no other `ApiError` carries it.
+#[test]
+fn only_a_503_carries_retry_after() {
+    for (error, expected) in [
+        (ApiError::service_unavailable(1, "x"), true),
+        (ApiError::pool_unavailable(), true),
+        (account_status_unavailable(), true),
+        (ApiError::internal(1, "x"), false),
+        (ApiError::forbidden(1, "x"), false),
+        (ApiError::too_many_requests(1, "x"), false),
+    ] {
+        let status = error.status;
+        let response = error.into_response();
+        assert_eq!(
+            response.headers().get("retry-after").is_some(),
+            expected,
+            "{status}"
+        );
+    }
+}
+
+/// QA (VEZHA-214): a 503 that is a CONFIGURATION error (the agent upgrade without a
+/// `PUBLIC_BASE_URL`, VEZHA-225) is not a passing condition and carries no retry hint; every
+/// transient 503 (the pool, the account status, the license level) does. The refusal is the real
+/// one `upgrade_download_base` builds, not a stand-in.
+#[tokio::test]
+async fn a_configuration_503_carries_no_retry_after_and_the_transient_ones_do() {
+    let mut state = (*TestApp::in_memory().await.state).clone();
+    state.public_base_url = None;
+    state.dev_upgrade_url_from_headers = false;
+    let refusal = upgrade_download_base(&state, &HeaderMap::new()).expect_err("no base URL");
+    assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal.code, ERR_UPGRADE_BASE_URL_UNSET);
+    assert_eq!(refusal.retry_after_secs(), None);
+    let response = refusal.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        response.headers().get("retry-after").is_none(),
+        "a retry changes nothing until an operator sets PUBLIC_BASE_URL"
+    );
+    // VEZHA-74: the upgrade whose agent binary is not installed is the second of them
+    let not_installed = ApiError::service_unavailable(ERR_AGENT_BINARY_NOT_INSTALLED, "x");
+    assert_eq!(not_installed.retry_after_secs(), None);
+    assert!(
+        not_installed
+            .into_response()
+            .headers()
+            .get("retry-after")
+            .is_none()
+    );
+    for transient in [
+        ApiError::pool_unavailable(),
+        account_status_unavailable(),
+        ApiError::service_unavailable(ERR_LICENSE_LEVEL_UNAVAILABLE, "x"),
+    ] {
+        let code = transient.code;
+        assert_eq!(transient.retry_after_secs(), Some(5), "{code:#x}");
+        assert_eq!(
+            transient
+                .into_response()
+                .headers()
+                .get("retry-after")
+                .map(|v| v.as_bytes()),
+            Some(RETRY_AFTER.as_bytes()),
+            "{code:#x}"
+        );
+    }
+    // the exemption list names only 503s that exist, and never a transient one
+    for code in NOT_TRANSIENT_503_CODES {
+        for transient in [
+            crate::ERR_POOL_UNAVAILABLE,
+            ERR_ACCOUNT_STATUS_UNAVAILABLE,
+            ERR_LICENSE_LEVEL_UNAVAILABLE,
+        ] {
+            assert_ne!(*code, transient);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +500,7 @@ fn assert_refused_as_unavailable(response: &HttpResponse, what: &str) {
         body["error"], "account status temporarily unavailable",
         "{what}"
     );
+    assert_eq!(response.header("retry-after"), Some(RETRY_AFTER), "{what}");
     let text = response.text().to_lowercase();
     for marker in LEAK_MARKERS {
         assert!(!text.contains(marker), "{what}: {marker:?} in {text}");
@@ -500,13 +606,15 @@ async fn db_an_outage_before_the_request_is_already_refused_by_the_first_lookup(
     for (email, token) in &tokens {
         for route in [ME_ROUTE, USER_ROUTE, ADMIN_ROUTE, METRICS_ROUTE] {
             let response = world.get(route, token).await;
+            // VEZHA-214: a 503 with Retry-After (it was a 500), the pool's own code kept
             assert_eq!(
                 response.status,
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "{email} {route}: {}",
                 response.text()
             );
             assert_eq!(response.json()["code"], ERR_POOL_UNAVAILABLE);
+            assert_eq!(response.header("retry-after"), Some(RETRY_AFTER));
             bodies.insert(response.text());
         }
     }
@@ -551,6 +659,168 @@ async fn db_an_outage_before_the_request_is_already_refused_by_the_first_lookup(
             }
         }
     }
+}
+
+/// VEZHA-214: one outage, one kind of answer. The database that is gone BEFORE the request (the
+/// first lookup meets it: the pool's `0x00090001`) and the one that goes BETWEEN the lookups (the
+/// status lookup meets it: `0x00010028`) both answer 503 with the same `Retry-After`; the first
+/// used to be a 500.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_one_outage_answers_503_with_retry_after_whichever_lookup_meets_it() {
+    let world = World::new().await;
+    let token = world.token(&world.fx.outsider);
+    let between = world
+        .get_during(Fault::ConnectionLost, ME_ROUTE, &token)
+        .await;
+    assert!(between.fired, "the fault must have happened");
+    world.endpoint.cut();
+    wait_until_closed(&world.pool()).await;
+    let before = world.get(ME_ROUTE, &token).await;
+    world.endpoint.restore();
+    for (what, response, code) in [
+        ("between the lookups", &between.response, "0x00010028"),
+        ("before the request", &before, ERR_POOL_UNAVAILABLE),
+    ] {
+        assert_eq!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{what}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["code"], code, "{what}");
+        assert_eq!(response.header("retry-after"), Some(RETRY_AFTER), "{what}");
+    }
+}
+
+/// VEZHA-214: `/metrics` keeps serving when the gauge statement fails and says the gauges are
+/// stale (`vezha_db_up 0`) with the last values still under their own names; the next good
+/// scrape says `vezha_db_up 1` again. (The statement fails by a lock on `servers` plus the
+/// pool's 500 ms `statement_timeout`: the lookups of the authentication use `app_users`, so the
+/// request itself is still authenticated.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_metrics_keep_serving_and_say_so_while_the_gauges_cannot_be_read() {
+    let world = World::new().await;
+    let token = world.token(&world.fx.platform_admin);
+    let fresh = world.get(METRICS_ROUTE, &token).await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.text());
+    assert!(fresh.text().contains("vezha_db_up 1"), "{}", fresh.text());
+    let users_line = fresh
+        .text()
+        .lines()
+        .find(|line| line.starts_with("vezha_total_users "))
+        .expect("the users gauge")
+        .to_string();
+
+    world
+        .pool()
+        .get()
+        .await
+        .expect("healthy pool")
+        .batch_execute("SET statement_timeout = '500ms'")
+        .await
+        .expect("set the statement timeout");
+    world
+        .direct
+        .batch_execute("BEGIN; LOCK TABLE servers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock servers");
+    let stale = world.get(METRICS_ROUTE, &token).await;
+    world
+        .direct
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("release the lock");
+    assert_eq!(
+        stale.status,
+        StatusCode::OK,
+        "still served: {}",
+        stale.text()
+    );
+    let text = stale.text();
+    assert!(text.contains("vezha_db_up 0"), "{text}");
+    for gauge in [
+        "vezha_connected_agents",
+        "vezha_total_servers",
+        "vezha_total_clusters",
+    ] {
+        assert!(text.contains(gauge), "{gauge} keeps its name: {text}");
+    }
+    assert!(
+        text.contains(&users_line),
+        "the last value is served: {text}"
+    );
+
+    let healed = world.get(METRICS_ROUTE, &token).await;
+    assert_eq!(healed.status, StatusCode::OK, "{}", healed.text());
+    assert!(healed.text().contains("vezha_db_up 1"), "{}", healed.text());
+}
+
+/// VEZHA-214: the Total-license gate against the real database. No active license is still Free
+/// (a 403, `0x000D0032`); a level lookup that FAILS (the table is locked, the statement times
+/// out) and a connection that is lost are 503s of the outage contract, never that 403; the gate
+/// decides as before once the database answers.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_license_that_cannot_be_read_is_503_and_no_license_is_still_free() {
+    let world = World::new().await;
+    let state = &world.app.state;
+    let server = Uuid::new_v4();
+    let shape = |err: ApiError| (err.status, err.code);
+    let decided = (StatusCode::FORBIDDEN, 0x000D_0032);
+    assert_eq!(
+        shape(
+            require_total_license(state, server)
+                .await
+                .expect_err("Free")
+        ),
+        decided
+    );
+
+    world
+        .pool()
+        .get()
+        .await
+        .expect("healthy pool")
+        .batch_execute("SET statement_timeout = '500ms'")
+        .await
+        .expect("set the statement timeout");
+    world
+        .direct
+        .batch_execute("BEGIN; LOCK TABLE server_license_assignments IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock the assignments");
+    let failed = require_total_license(state, server).await;
+    world
+        .direct
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("release the lock");
+    assert_eq!(
+        shape(failed.expect_err("a failed lookup is not Free")),
+        (StatusCode::SERVICE_UNAVAILABLE, 0x000D_0047)
+    );
+
+    world.endpoint.cut();
+    wait_until_closed(&world.pool()).await;
+    assert_eq!(
+        shape(
+            require_total_license(state, server)
+                .await
+                .expect_err("no connection")
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001)
+    );
+    world.endpoint.restore();
+    assert_eq!(
+        shape(
+            require_total_license(state, server)
+                .await
+                .expect_err("Free again")
+        ),
+        decided
+    );
 }
 
 /// A user the database does not know yet is created by the first lookup, which

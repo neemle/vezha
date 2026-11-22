@@ -121,6 +121,7 @@
     "expires": "Expires:",
     "dismiss": "Dismiss",
     "runOnServer": "Run this on the server you are enrolling:",
+    "otpHelp": "A code is valid for 10 minutes. A wrong, expired or locked code all look the same to the agent (\"Invalid or expired code\"): if that happens, ask an Admin for a new one.",
     "copy": "Copy",
     "searchServers": "Search servers",
     "noServers": "No servers",
@@ -285,6 +286,7 @@
     "verified": "Verified",
     "unverified": "Unverified",
     "sendVerification": "Send Verification Code",
+    "sendNewCode": "Send a new code",
     "enterCode": "Enter code",
     "verify": "Verify",
     "alias": "Alias",
@@ -292,7 +294,18 @@
     "delete": "Delete",
     "expires": "Expires:",
     "dismiss": "Dismiss",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "limit": {
+      "address": "Too many verification codes have been requested for this email address. Wait before requesting another.",
+      "unverified": "You have too many unverified email channels. Verify or delete some before adding another.",
+      "locked": "Verification is locked for this channel after too many failed attempts. No code can be sent or entered for now.",
+      "lockedNote": "Verification is locked for this channel after too many failed attempts.",
+      "attempts": "Too many wrong attempts for this code. Request a new verification code.",
+      "attemptsNote": "Too many wrong attempts for this code. Send a new code to try again.",
+      "resendWait": "A verification code was sent a moment ago. Wait about 2 minutes, then request a new one.",
+      "daily": "You have reached the daily limit of verification codes. Wait before requesting another.",
+      "retryAfter": "Try again after {{time}}."
+    }
   },
   "processes": {
     "title": "Processes:",
@@ -375,6 +388,14 @@
     "actions": "Actions",
     "agent": "Agent"
   },
+  "accessRevoked": {
+    "title": "Access to this server was revoked.",
+    "hint": "Your account was removed from the cluster or blocked, or the server was deleted. A change takes effect within about a minute. Ask a cluster owner if you need access again, then reload this page.",
+    "terminalNote": "[access to this server was revoked, session ended]"
+  },
+  "sessionRestart": {
+    "banner": "agent restarted: new session"
+  },
   "terminal": {
     "title": "Terminal:",
     "connected": "Connected",
@@ -406,7 +427,11 @@
     "range6h": "Last 6 hours",
     "range24h": "Last 24 hours",
     "range7d": "Last 7 days",
-    "range30d": "Last 30 days"
+    "range30d": "Last 30 days",
+    "rangeCustom": "Custom range",
+    "rangeFrom": "From",
+    "rangeTo": "To",
+    "noRangeHint": "This server has not reported any metrics yet, so there is no history to show."
   },
   "vnc": {
     "title": "Remote Desktop:",
@@ -596,6 +621,7 @@
     "errorReport": "7-day Error Report",
     "errorReportHint": "Scan access logs for 4xx/5xx errors over the last 7 days and download a PDF of the IPs and endpoints they hit.",
     "errorReportTotalOnly": "Available on the Total plan.",
+    "errorReportManagerOnly": "Requires the Manager, Admin or Owner role in the cluster.",
     "errorReportStarting": "Starting scan…",
     "errorReportScanning": "Scanning access logs…",
     "errorReportDownloading": "Downloading report…",
@@ -607,6 +633,8 @@
     "title": "Directory Integrity",
     "licenseRequired": "Total license required",
     "licenseHint": "Directory integrity checking is available on the Total plan.",
+    "roleRequired": "Manager role required",
+    "roleHint": "Watches, snapshots and diffs of this server can be read by a Manager, Admin or Owner of the cluster. Ask one of them to change your role.",
     "addWatch": "Add watch",
     "editWatch": "Edit watch",
     "noWatch": "No watched directory",

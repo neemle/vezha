@@ -12,7 +12,7 @@ content-type: application/json
 }
 
 database rows, before -> after the call:
-  audit_log rows: 3 -> 3
+  audit_log rows: 3 -> 4
 
 messages the agent received over its gRPC stream during the call:
   command 14 {"container_id":"c0ffee0123"}

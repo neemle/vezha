@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
+
+use crate::stub_net::{StubTask, accept_loop, bind_loopback};
 
 #[derive(Default)]
 struct Data {
@@ -24,18 +26,23 @@ struct Data {
     /// Every `SET key value ...` as received, in order: the key only (the ingress publishes its
     /// telemetry samples with `SET vezha:telemetry:<server> <protobuf> EX 30`, VEZHA-175).
     sets: Vec<String>,
+    /// Values a test put under a key, as bytes: what `GET key` answers (VEZHA-215: the sample of
+    /// another node's agent, which the live-telemetry stream reads from Redis).
+    blobs: HashMap<String, Vec<u8>>,
+    /// When set, a `SET` is received (and recorded) but never answered (VEZHA-171: a Redis that
+    /// accepted the command and hangs; the real connection manager has no response timeout).
+    stall_sets: bool,
+    /// When set, a `SET` is recorded and answered with an error (VEZHA-159).
+    error_sets: bool,
+    /// Keys written by `SET .. NX` and the `EX` they were given (VEZHA-159).
+    nx_keys: HashMap<String, Option<u64>>,
 }
 
 pub(crate) struct RedisStub {
     data: Arc<Mutex<Data>>,
     port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for RedisStub {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    // Held for its drop: aborts the accept loop.
+    _task: StubTask,
 }
 
 fn bulk(value: Option<&str>) -> Vec<u8> {
@@ -76,10 +83,35 @@ fn execute(data: &mut Data, args: &[String]) -> Vec<u8> {
         }
         "SET" if args.len() >= 3 => {
             data.sets.push(args[1].clone());
+            if data.error_sets {
+                return b"-ERR simulated failure\r\n".to_vec();
+            }
+            // `SET key value NX [EX n]` (VEZHA-159, the hello nonce memory): a key that exists
+            // is answered with nil and left as it is; the stub never expires anything
+            let nx = args[3..].iter().any(|a| a.eq_ignore_ascii_case("NX"));
+            if nx {
+                if data.nx_keys.contains_key(&args[1]) {
+                    return bulk(None);
+                }
+                let ttl = args
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case("EX"))
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|n| n.parse().ok());
+                data.nx_keys.insert(args[1].clone(), ttl);
+            }
             b"+OK\r\n".to_vec()
         }
-        // `redis::cmd("GET")` of a telemetry key: nothing stored.
-        "GET" => bulk(None),
+        // `redis::cmd("GET")` of a telemetry key: what a test put there, else nothing stored.
+        "GET" => match args.get(1).and_then(|key| data.blobs.get(key)) {
+            Some(bytes) => {
+                let mut out = format!("${}\r\n", bytes.len()).into_bytes();
+                out.extend(bytes);
+                out.extend(b"\r\n");
+                out
+            }
+            None => bulk(None),
+        },
         "PING" => b"+PONG\r\n".to_vec(),
         "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
         other => format!("-ERR unknown command '{other}'\r\n").into_bytes(),
@@ -121,7 +153,15 @@ async fn serve(data: Arc<Mutex<Data>>, stream: TcpStream) {
             }
             args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
         }
-        let reply = execute(&mut data.lock().unwrap(), &args);
+        let (reply, stalled) = {
+            let mut data = data.lock().unwrap();
+            let reply = execute(&mut data, &args);
+            let is_set = args.first().is_some_and(|c| c.eq_ignore_ascii_case("SET"));
+            (reply, is_set && data.stall_sets)
+        };
+        if stalled {
+            continue;
+        }
         if write.write_all(&reply).await.is_err() {
             return;
         }
@@ -130,18 +170,18 @@ async fn serve(data: Arc<Mutex<Data>>, stream: TcpStream) {
 
 impl RedisStub {
     pub(crate) async fn start() -> RedisStub {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the Redis stub on a loopback port");
-        let port = listener.local_addr().unwrap().port();
+        let (listener, addr) = bind_loopback("Redis").await;
+        let port = addr.port();
         let data = Arc::new(Mutex::new(Data::default()));
         let accept_data = data.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(accept_data.clone(), stream));
-            }
+        let task = accept_loop(listener, move |stream| {
+            tokio::spawn(serve(accept_data.clone(), stream));
         });
-        RedisStub { data, port, task }
+        RedisStub {
+            data,
+            port,
+            _task: task,
+        }
     }
 
     /// `redis://127.0.0.1:<port>`.
@@ -170,6 +210,40 @@ impl RedisStub {
             .iter()
             .filter(|set| set.as_str() == key)
             .count()
+    }
+
+    /// From now on a `SET` is received but never answered (VEZHA-171). The connection's replies
+    /// are matched to commands in order, so use a stalled stub for that test only.
+    pub(crate) fn stall_sets(&self) {
+        self.data.lock().unwrap().stall_sets = true;
+    }
+
+    /// From now on every `SET` is answered with an error (VEZHA-159).
+    pub(crate) fn error_sets(&self) {
+        self.data.lock().unwrap().error_sets = true;
+    }
+
+    /// The keys `SET .. NX` wrote, with the `EX` each was given, sorted (VEZHA-159).
+    pub(crate) fn nx_keys(&self) -> Vec<(String, Option<u64>)> {
+        let mut keys: Vec<_> = self
+            .data
+            .lock()
+            .unwrap()
+            .nx_keys
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Makes `GET key` answer `bytes`.
+    pub(crate) fn put_blob(&self, key: &str, bytes: Vec<u8>) {
+        self.data
+            .lock()
+            .unwrap()
+            .blobs
+            .insert(key.to_string(), bytes);
     }
 
     /// The `EXPIRE` seconds recorded for `key`.

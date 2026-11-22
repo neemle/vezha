@@ -1,7 +1,10 @@
 POST /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report
 > body: {"days":-1}
 
-422 Unprocessable Entity
-content-type: text/plain; charset=utf-8
+401 Unauthorized
+content-type: application/json
 
-Failed to deserialize the JSON body into the target type: days: invalid value: integer `-1`, expected u32 at line 1 column 10
+{
+  "code": "0x00010023",
+  "error": "missing bearer token"
+}

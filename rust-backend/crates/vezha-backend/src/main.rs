@@ -4,6 +4,7 @@ use std::env;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,6 +19,7 @@ use base64::Engine;
 use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
+use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[cfg(test)]
+mod admin_server_licence_tests;
+#[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_hub_tests;
@@ -37,15 +41,33 @@ mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;
 #[cfg(test)]
+mod alert_rule_clear_tests;
+#[cfg(test)]
+mod alert_rule_reference_tests;
+#[cfg(test)]
+mod alert_rule_validation_tests;
+#[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
 mod auth_admin_sync_tests;
 #[cfg(test)]
 mod auth_db_outage_tests;
+mod auth_first;
+#[cfg(test)]
+mod auth_first_qa_tests;
+#[cfg(test)]
+mod auth_first_tests;
 #[cfg(test)]
 mod auth_tests;
 mod browser_socket;
 mod ca;
+mod channel_config;
+#[cfg(test)]
+mod channel_config_qa_tests;
+#[cfg(test)]
+mod channel_config_route_tests;
+#[cfg(test)]
+mod channel_config_tests;
 #[cfg(test)]
 mod characterization;
 mod client_ip;
@@ -53,6 +75,8 @@ mod client_ip;
 mod client_ip_tests;
 #[cfg(test)]
 mod cluster_fixture;
+#[cfg(test)]
+mod connection_string_tests;
 mod datetime;
 #[cfg(test)]
 mod datetime_tests;
@@ -60,13 +84,24 @@ mod datetime_tests;
 mod db_fault_harness;
 #[cfg(test)]
 mod docker_input_tests;
+mod enrolment_guard;
+#[cfg(test)]
+mod enrolment_lockout_tests;
 #[cfg(test)]
 mod enrolment_otp_tests;
 #[cfg(test)]
+mod fail_silent_tests;
+#[cfg(test)]
 mod fake_agent;
+mod fixed_status;
 #[cfg(test)]
 mod grpc_ingress_tests;
 mod grpc_modes;
+#[cfg(test)]
+mod grpc_wire_probe_tests;
+mod hello_text;
+#[cfg(test)]
+mod hello_text_tests;
 #[cfg(test)]
 mod http_characterization_admin_tests;
 #[cfg(test)]
@@ -79,31 +114,107 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod incident_visibility;
+mod ingest_gate;
+mod ingress_guard;
+#[cfg(test)]
+mod ingress_guard_tests;
+mod integrity_input;
+#[cfg(test)]
+mod integrity_input_tests;
+mod licence_resolver;
+#[cfg(test)]
+mod licence_resolver_tests;
+mod license_duration;
+#[cfg(test)]
+mod license_duration_tests;
+#[cfg(test)]
+mod live_session_count_tests;
+mod log_filter;
+#[cfg(test)]
+mod log_filter_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
 #[cfg(test)]
 mod nats_stub;
+mod nonce_cache;
+#[cfg(test)]
+mod nonce_cache_tests;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
 #[cfg(test)]
+mod owner_gate_tests;
+mod owner_standing;
+mod pagination;
+#[cfg(test)]
+mod pagination_route_tests;
+#[cfg(test)]
+mod pagination_tests;
+#[cfg(test)]
 mod pg_test_harness;
+#[cfg(test)]
+mod platform_admin_constraint_tests;
+#[cfg(test)]
+mod platform_admin_error_mapping_tests;
+#[cfg(test)]
+mod platform_admin_race_qa_tests;
+#[cfg(test)]
+mod pool_backoff_tests;
+mod prom_text;
+#[cfg(test)]
+mod prom_text_tests;
 mod proto;
 #[cfg(test)]
+mod raw_h2;
+#[cfg(test)]
 mod redis_stub;
+#[cfg(test)]
+mod remote_action_audit_tests;
+#[cfg(test)]
+mod role_refusal_corpus_tests;
+#[cfg(test)]
+mod role_refusal_log_tests;
+#[cfg(test)]
+mod role_refusal_qa_tests;
 #[cfg(test)]
 mod route_inventory_tests;
 #[cfg(test)]
 mod server_role_gate_tests;
 #[cfg(test)]
+mod session_grace_tests;
+#[cfg(test)]
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
 #[cfg(test)]
+mod stub_net;
+#[cfg(test)]
 mod telegram_stub;
+mod telemetry_ingest;
+#[cfg(test)]
+mod telemetry_redaction_tests;
+#[cfg(test)]
+mod terminal_audit_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
+#[cfg(test)]
+mod upstream_text_guard_tests;
+mod vacuum_gate;
+#[cfg(test)]
+mod vacuum_gate_tests;
+#[cfg(test)]
+mod vacuum_route_tests;
+mod verification_mail_guard;
+#[cfg(test)]
+mod verification_mail_guard_tests;
+#[cfg(test)]
+mod wire_compat_edge_tests;
+#[cfg(test)]
+mod wire_compat_tests;
+#[cfg(test)]
+mod ws_origin_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;
 #[cfg(test)]
@@ -208,16 +319,204 @@ struct PoolHealth {
     /// the last of them minutes late (VEZHA-218: a condemned connection makes every caller
     /// try, and the database it stalled on is likely to be the one that does not answer).
     connect_failures: std::sync::atomic::AtomicU64,
+    /// The short hold-off after a reconnect that FAILED (VEZHA-214, see [`ReconnectBackoff`]).
+    backoff: ReconnectBackoff,
+    /// The bound of one reconnect attempt: `POSTGRES_CONNECT_TIMEOUT`, except in a test that
+    /// needs a short one (`PgPool::with_reconnect_settings`).
+    connect_limit: StdDuration,
+    /// The same bound for a caller that has not authenticated (`CallerClass::Unauthenticated`,
+    /// VEZHA-251): `UNAUTHENTICATED_CONNECT_TIMEOUT`, never longer than `connect_limit`.
+    unauthenticated_limit: StdDuration,
+    /// The failures of attempts that stopped at the SHORT bound of an unauthenticated caller
+    /// (VEZHA-251 QA). Such an attempt proves nothing about a database that needs longer than
+    /// that bound, which a standard caller would have served, so it must not turn standard
+    /// callers away (anybody on the network can make one every few seconds: the hold-off every
+    /// class shares would be a way to keep an authenticated request from a slow-but-alive
+    /// database). It is held against the unauthenticated class only: `unauthenticated_backoff`
+    /// is its window, this counter lets the unauthenticated callers that queued on the attempt
+    /// share its failure (`PoolHealth::failures_for`). A failure that does not depend on the
+    /// short bound (refused, closed, a standard attempt's own timeout) is every class's:
+    /// `backoff` and `connect_failures`.
+    unauthenticated_failures: std::sync::atomic::AtomicU64,
+    unauthenticated_backoff: ReconnectBackoff,
+    /// One `ERROR` line of the pool per hold-off window, with the count of the failures it
+    /// stands for (VEZHA-251): the line of a reconnect that failed.
+    reconnect_log: WarnThrottle,
+    /// The same for the line a CALLER logs when the pool could not hand it a connection
+    /// (`PgPool::admit_unavailable_log`): without it every call that is turned away during the
+    /// hold-off would add a line of its own.
+    unavailable_log: WarnThrottle,
 }
 
 impl PoolHealth {
     fn new() -> Arc<PoolHealth> {
+        Self::with_backoff(
+            ReconnectBackoff::new(RECONNECT_BACKOFF, Arc::new(Instant::now)),
+            POSTGRES_CONNECT_TIMEOUT,
+        )
+    }
+
+    fn with_backoff(backoff: ReconnectBackoff, connect_limit: StdDuration) -> Arc<PoolHealth> {
+        Self::with_limits(
+            backoff,
+            connect_limit,
+            connect_limit.min(UNAUTHENTICATED_CONNECT_TIMEOUT),
+        )
+    }
+
+    fn with_limits(
+        backoff: ReconnectBackoff,
+        connect_limit: StdDuration,
+        unauthenticated_limit: StdDuration,
+    ) -> Arc<PoolHealth> {
         Arc::new(PoolHealth {
+            connect_limit,
+            unauthenticated_limit,
+            unauthenticated_failures: std::sync::atomic::AtomicU64::new(0),
+            unauthenticated_backoff: backoff.sibling(),
             generation: std::sync::atomic::AtomicU64::new(1),
             stalled: std::sync::atomic::AtomicU64::new(0),
             reconnecting: tokio::sync::Mutex::new(()),
             connect_failures: std::sync::atomic::AtomicU64::new(0),
+            reconnect_log: WarnThrottle::new(),
+            unavailable_log: WarnThrottle::new(),
+            backoff,
         })
+    }
+
+    /// The bound of one reconnect attempt, and of a wait for the attempt of another caller, for
+    /// a caller of this class.
+    fn limit_for(&self, class: CallerClass) -> StdDuration {
+        match class {
+            CallerClass::Standard => self.connect_limit,
+            CallerClass::Unauthenticated => self.unauthenticated_limit,
+        }
+    }
+
+    /// Is a caller of this class inside the hold-off window of a failed reconnect? Every class
+    /// is held off by a failure of every class; the unauthenticated class is also held off by
+    /// its own short-bound failures, which the other class never sees (VEZHA-251 QA).
+    fn holding_off_for(&self, class: CallerClass) -> bool {
+        self.backoff.holding_off()
+            || (class == CallerClass::Unauthenticated && self.unauthenticated_backoff.holding_off())
+    }
+
+    /// The count of failed attempts a caller of this class would share the answer of, read before
+    /// it queues for the reconnect lock and again after it got it: a change in between means the
+    /// attempt it waited for failed, and that is its answer too.
+    fn failures_for(&self, class: CallerClass) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        let shared = self.connect_failures.load(SeqCst);
+        match class {
+            CallerClass::Standard => shared,
+            CallerClass::Unauthenticated => shared + self.unauthenticated_failures.load(SeqCst),
+        }
+    }
+
+    /// An attempt made for a caller of `class` failed with `error`. It is held against the
+    /// unauthenticated class alone when the attempt stopped at that class's bound and the bound
+    /// is shorter than the standard one (a database that is merely slow); against everybody
+    /// otherwise.
+    fn attempt_failed(&self, class: CallerClass, error: &anyhow::Error) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let cut_short = class == CallerClass::Unauthenticated
+            && self.unauthenticated_limit < self.connect_limit
+            && error.downcast_ref::<ConnectTimedOut>().is_some();
+        if cut_short {
+            self.unauthenticated_failures.fetch_add(1, SeqCst);
+            self.unauthenticated_backoff.failed();
+        } else {
+            self.connect_failures.fetch_add(1, SeqCst);
+            self.backoff.failed();
+        }
+    }
+}
+
+/// Who is asking `PgPool` for a connection (VEZHA-251). It decides how long the caller may wait
+/// for a reconnect, its own or another caller's: a caller that has not authenticated is not
+/// worth a long wait (anybody on the network can make one, and each holds a request open while
+/// it waits), so against a database that does not answer it is let go after
+/// `UNAUTHENTICATED_CONNECT_TIMEOUT` and not after `POSTGRES_CONNECT_TIMEOUT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallerClass {
+    /// Everything else (an authenticated request, a background task): `PgPool::get`.
+    Standard,
+    /// A gRPC method an agent calls before it has any credential (`JoinWithOtp`,
+    /// `ReconnectWithOtp`, `MintCert`, the hello admission of `AgentStream`).
+    Unauthenticated,
+}
+
+/// How long `PgPool::get` refuses to try the database again after a reconnect FAILED
+/// (VEZHA-214; 1 s then, 3 s since VEZHA-251, which asked for 2-5 s). The callers that queued on
+/// the failing attempt already share its failure (`PoolHealth::connect_failures`); this covers
+/// the ones that ask just AFTER it: against a database that does not answer each of them would
+/// make an attempt of its own, a whole connect bound (10 s) long, one after another under the
+/// reconnect lock (N callers: about N x 10 s, the last of them minutes late). Within this window
+/// they get the pool's 503 at once instead, and the first caller after it tries for all. It
+/// is also the window of the pool's log lines about an outage (`PoolHealth::reconnect_log`,
+/// `PgPool::admit_unavailable_log`): one line per window, with a count of those held back.
+/// Short on purpose: a database that comes back is never masked for longer than this (the
+/// `Retry-After` of the 503, 5 s, is longer, so a client that obeys it finds the pool willing
+/// to try). The owner may change it here (one place).
+#[cfg(not(test))]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(3);
+/// No hold-off in a test process, unless the test asks for one (`PgPool::with_reconnect_settings`):
+/// the suites cut a database and restore it and expect the very next request to reconnect, which
+/// the production window would refuse for a second (the same remedy as `POSTGRES_CONNECT_TIMEOUT`).
+/// The window itself is tested with its own value and a clock the test moves; a source check pins
+/// the production value.
+#[cfg(test)]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::ZERO;
+
+/// The source of time of [`ReconnectBackoff`]: `Instant::now` in production, a test's own
+/// clock in the tests (they move it by hand instead of waiting).
+type BackoffClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// A negative cache for the reconnect of a [`PgPool`]: remembers when the last reconnect failed
+/// and says, for `window` after that, that no new attempt should be made. A success clears it
+/// (`succeeded`), so a recovered database is used at once.
+struct ReconnectBackoff {
+    window: StdDuration,
+    clock: BackoffClock,
+    failed_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl ReconnectBackoff {
+    fn new(window: StdDuration, clock: BackoffClock) -> Self {
+        Self {
+            window,
+            clock,
+            failed_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Is the last failure younger than the window?
+    fn holding_off(&self) -> bool {
+        let now = (self.clock)();
+        let failed_at = self.failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        failed_at.is_some_and(|at| now.saturating_duration_since(at) < self.window)
+    }
+
+    /// A reconnect failed just now.
+    fn failed(&self) {
+        let now = (self.clock)();
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+
+    /// A connection was made: no memory of failures.
+    fn succeeded(&self) {
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A hold-off of its own with this one's window and clock (VEZHA-251 QA).
+    fn sibling(&self) -> Self {
+        Self::new(self.window, self.clock.clone())
+    }
+
+    /// Lets `gate` pass one log line per window of this hold-off, by this hold-off's clock:
+    /// `Some(held_back)` = log now, `held_back` lines were swallowed since the last one.
+    fn admit_log(&self, gate: &WarnThrottle) -> Option<u64> {
+        gate.admit((self.clock)(), self.window)
     }
 }
 
@@ -251,14 +550,58 @@ impl PgPool {
         })
     }
 
+    /// TEST-ONLY: the same pool with its own reconnect bound, hold-off window and clock (a test
+    /// cannot wait 10 s per attempt, nor wait out the window, and moves the clock by hand).
+    #[cfg(test)]
+    fn with_reconnect_settings(
+        mut self,
+        connect_limit: StdDuration,
+        backoff_window: StdDuration,
+        clock: BackoffClock,
+    ) -> Self {
+        self.health =
+            PoolHealth::with_backoff(ReconnectBackoff::new(backoff_window, clock), connect_limit);
+        self
+    }
+
+    /// TEST-ONLY: [`with_reconnect_settings`](Self::with_reconnect_settings) and a bound of
+    /// its own for `CallerClass::Unauthenticated` (VEZHA-251).
+    #[cfg(test)]
+    fn with_reconnect_limits(
+        mut self,
+        connect_limit: StdDuration,
+        unauthenticated_limit: StdDuration,
+        backoff_window: StdDuration,
+        clock: BackoffClock,
+    ) -> Self {
+        self.health = PoolHealth::with_limits(
+            ReconnectBackoff::new(backoff_window, clock),
+            connect_limit,
+            unauthenticated_limit,
+        );
+        self
+    }
+
+    /// Whether the caller of `get_as` that could not get a connection should write its own log
+    /// line about it NOW (VEZHA-251): `Some(held_back)` once per hold-off window, with the
+    /// number of such failures swallowed since the last line, `None` for the rest. The pool
+    /// logs its own cause once per attempt; a caller that is turned away logs through this so
+    /// that an outage is one line per window and not one per call.
+    fn admit_unavailable_log(&self) -> Option<u64> {
+        self.health.backoff.admit_log(&self.health.unavailable_log)
+    }
+
     /// Puts `new_client` in place of the connection of the pool (a brief write lock: no
-    /// statement runs under it).
+    /// statement runs under it). A connection was made, so the hold-off after a failed
+    /// reconnect is over.
     async fn install(&self, new_client: tokio_postgres::Client) {
         let mut guard = self.client.write().await;
         *guard = Arc::new(new_client);
         self.health
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.health.backoff.succeeded();
+        self.health.unauthenticated_backoff.succeeded();
     }
 
     /// The identity of the connection the pool holds now (it changes with every replacement).
@@ -310,6 +653,20 @@ impl PgPool {
 
     /// Get a working client, reconnecting if the connection was lost or stalled.
     async fn get(&self) -> Result<PgConn, ApiError> {
+        self.get_as(CallerClass::Standard).await
+    }
+
+    /// [`get`](Self::get) for a caller of the given class (VEZHA-251). With a live connection
+    /// the class changes nothing. When a reconnect is needed it sets how long this caller waits:
+    ///
+    /// * inside the hold-off window of a failed reconnect: not at all (the pool's error at once);
+    /// * for the reconnect another caller is making: at most the class's bound (the attempt
+    ///   itself has the bound of ITS caller's class, which may be longer), then the same error;
+    /// * for an attempt of its own: the class's bound.
+    ///
+    /// No lock is held for longer than that: the one `reconnecting` lock is the single-attempt
+    /// token, and a caller that cannot have it within its bound gives up instead of queueing.
+    async fn get_as(&self, class: CallerClass) -> Result<PgConn, ApiError> {
         // Fast path: connection alive
         {
             let current = self.client.read().await;
@@ -318,11 +675,24 @@ impl PgPool {
             }
         }
         // Slow path: reconnect, one caller at a time
-        let failures_before = self
-            .health
-            .connect_failures
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let _reconnecting = self.health.reconnecting.lock().await;
+        if self.health.holding_off_for(class) {
+            // a reconnect failed a moment ago: this caller does not even queue for the attempt
+            // another caller may be making (it fails at once, as it would after waiting for it)
+            tracing::debug!("database reconnect held off after a recent failure");
+            return Err(ApiError::pool_unavailable());
+        }
+        let failures_before = self.health.failures_for(class);
+        let limit = self.health.limit_for(class);
+        let Ok(_reconnecting) = tokio::time::timeout(limit, self.health.reconnecting.lock()).await
+        else {
+            // another caller's attempt outlasted this caller's bound (a database that does not
+            // answer, an attempt made for a longer-lived caller): no attempt of its own either
+            tracing::debug!(
+                ?class,
+                "gave up waiting for another caller's database reconnect"
+            );
+            return Err(ApiError::pool_unavailable());
+        };
         {
             // somebody else may have replaced it while this caller waited its turn
             let current = self.client.read().await;
@@ -330,21 +700,22 @@ impl PgPool {
                 return Ok(Self::handed_out(&current, self.generation()));
             }
         }
-        if self
-            .health
-            .connect_failures
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != failures_before
-        {
+        if self.health.failures_for(class) != failures_before {
             // the reconnect this caller waited for failed: that is its answer too (see
-            // `PoolHealth::connect_failures`); the next caller after it tries again
-            return Err(ApiError::internal(
-                0x00090001,
-                "database temporarily unavailable",
-            ));
+            // `PoolHealth::connect_failures`); the next caller after it tries again. (An
+            // unauthenticated attempt that stopped at its short bound is not the answer of a
+            // standard caller: it counts for its own class only, `failures_for`.)
+            return Err(ApiError::pool_unavailable());
+        }
+        if self.health.holding_off_for(class) {
+            // a reconnect failed a moment ago (`RECONNECT_BACKOFF`): no attempt of this caller's
+            // own, which against a database that does not answer would last the whole connect
+            // bound; the first caller after the window tries for everybody
+            tracing::debug!("database reconnect held off after a recent failure");
+            return Err(ApiError::pool_unavailable());
         }
         info!("reconnecting to database");
-        match connect_postgres(&self.conn_str, "reconnect").await {
+        match connect_postgres_within(&self.conn_str, "reconnect", limit).await {
             Ok(new_client) => {
                 self.install(new_client).await;
                 info!("database reconnected");
@@ -354,18 +725,49 @@ impl PgPool {
                 // (connection refused, a refused password, a missing database). The chain of a
                 // connect error carries the driver's and the server's messages, never the
                 // connection string or the password; a test pins it (VEZHA-182 TL review).
-                error!(e = %format_args!("{e:#}"), "database reconnect failed");
-                self.health
-                    .connect_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(ApiError::internal(
-                    0x00090001,
-                    "database temporarily unavailable",
-                ));
+                // One line per hold-off window, with the count of the failures it stands for
+                // (VEZHA-251; an attempt is made at most once per window, so this only holds
+                // back the attempts of `force_reconnect` that come on top).
+                match self.health.backoff.admit_log(&self.health.reconnect_log) {
+                    Some(0) => {
+                        error!(e = %format_args!("{e:#}"), "database reconnect failed");
+                    }
+                    Some(held_back) => {
+                        error!(
+                            e = %format_args!("{e:#}"),
+                            held_back,
+                            "database reconnect failed"
+                        );
+                    }
+                    None => {
+                        tracing::debug!(e = %format_args!("{e:#}"), "database reconnect failed (line held back)");
+                    }
+                }
+                self.health.attempt_failed(class, &e);
+                return Err(ApiError::pool_unavailable());
             }
         }
         let current = self.client.read().await;
         Ok(Self::handed_out(&current, self.generation()))
+    }
+
+    /// Is the pool in its hold-off after a failed reconnect (VEZHA-214)? A caller that does not
+    /// need an answer (the `last_seen_at` refresh of an agent stream, VEZHA-173) asks this first
+    /// and does not touch the pool while it is true.
+    fn cooling_down(&self) -> bool {
+        self.health.backoff.holding_off()
+    }
+
+    /// The connection the pool holds, only if it is usable now; `None` otherwise. Unlike
+    /// [`PgPool::get`] it NEVER reconnects: for the callers that must not make an attempt of
+    /// their own (a best-effort statement of an agent stream, VEZHA-173), so that they can never
+    /// queue on the reconnect lock or add attempts against a database that is down.
+    async fn usable_connection(&self) -> Option<PgConn> {
+        let current = self.client.read().await;
+        if self.is_unusable(&current) {
+            return None;
+        }
+        Some(Self::handed_out(&current, self.generation()))
     }
 
     /// Get raw client reference (for code that holds its own lock).
@@ -377,15 +779,77 @@ impl PgPool {
     /// Force-reconnect the pool regardless of current is_closed() state.
     /// Used as recovery after a transient query failure (e.g. "Closed"
     /// error from a connection that died mid-operation).
+    ///
+    /// Only the tests call it (the standard class); production's one caller, the enrolment
+    /// retry, asks for its own class through `force_reconnect_as` (VEZHA-251).
+    #[cfg(test)]
     pub async fn force_reconnect(&self) {
-        let _reconnecting = self.health.reconnecting.lock().await;
-        match connect_postgres(&self.conn_str, "force-reconnect").await {
+        self.force_reconnect_as(CallerClass::Standard).await;
+    }
+
+    /// [`force_reconnect`](Self::force_reconnect) for a caller of the given class (VEZHA-251).
+    /// Callers that found a connection closed at the same moment (a database that goes away
+    /// takes every statement in flight with it) must not make one attempt each, one after the
+    /// other, against a database that does not answer (5 callers x the connect bound, the last
+    /// of them 50 s late):
+    ///
+    /// * the wait for the attempt another caller is making, and the attempt itself, have the
+    ///   bound of the class (`CallerClass`);
+    /// * a caller that waited for an attempt that FAILED does not make one of its own: that
+    ///   failure is its answer too (as in `get_as`; the step it retries then meets the
+    ///   hold-off and fails at once);
+    /// * an `Unauthenticated` caller makes no attempt inside the hold-off window of a failed
+    ///   one. A `Standard` caller still does: forcing is the point of this call (the recovery
+    ///   after a statement failed on a connection the pool had not noticed was dead), and the
+    ///   callers of this class are few and authenticated.
+    pub(crate) async fn force_reconnect_as(&self, class: CallerClass) {
+        if class == CallerClass::Unauthenticated && self.health.holding_off_for(class) {
+            tracing::debug!("database force-reconnect held off after a recent failure");
+            return;
+        }
+        let failures_before = self.health.failures_for(class);
+        let generation_before = self.generation();
+        let limit = self.health.limit_for(class);
+        let Ok(_reconnecting) = tokio::time::timeout(limit, self.health.reconnecting.lock()).await
+        else {
+            tracing::debug!(
+                ?class,
+                "gave up waiting for another caller's database reconnect"
+            );
+            return;
+        };
+        if self.health.failures_for(class) != failures_before {
+            return;
+        }
+        if self.generation() != generation_before {
+            // the caller it waited for replaced the connection, which is what this caller came
+            // for: N callers that found the connection closed together make ONE reconnect, not
+            // N one after the other (each replacing the connection the one before it just made)
+            tracing::debug!("database force-reconnect not needed: another caller reconnected");
+            return;
+        }
+        match connect_postgres_within(&self.conn_str, "force-reconnect", limit).await {
             Ok(new_client) => {
                 self.install(new_client).await;
                 info!("database force-reconnected");
             }
             Err(e) => {
-                warn!(e = %format_args!("{e:#}"), "database force-reconnect failed");
+                self.health.attempt_failed(class, &e);
+                match self.health.backoff.admit_log(&self.health.reconnect_log) {
+                    Some(0) => {
+                        warn!(e = %format_args!("{e:#}"), "database force-reconnect failed");
+                    }
+                    Some(held_back) => {
+                        warn!(
+                            e = %format_args!("{e:#}"),
+                            held_back,
+                            "database force-reconnect failed"
+                        );
+                    }
+                    None => {
+                        tracing::debug!(e = %format_args!("{e:#}"), "database force-reconnect failed (line held back)");
+                    }
+                }
             }
         }
     }
@@ -407,6 +871,10 @@ struct AppState {
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     agent_binary_checksums: HashMap<String, (String, u64)>,
+    /// The directory the agent binaries (and their `.sig` sidecars) are read from: the one the
+    /// checksums above were computed in (VEZHA-74: the upgrade used to read the sidecar from the
+    /// literal `/app/downloads` whatever this was).
+    agent_binary_dir: PathBuf,
     /// The public base URL (`PUBLIC_BASE_URL`, scheme and authority, no path) the agents download
     /// their upgrade from. The download URL of an upgrade command is built from this and from
     /// nothing a request carries (VEZHA-225). `None`: upgrades are refused.
@@ -415,9 +883,26 @@ struct AppState {
     /// request's `X-Forwarded-Host` / `Host` as before. Development only; never set under
     /// `PRODUCTION` (the configuration drops it there).
     dev_upgrade_url_from_headers: bool,
+    /// `INSECURE_DEV_COOKIES` (already false under `PRODUCTION`): a WebSocket handshake from the
+    /// origin of the frontend dev server ([`WS_DEV_ORIGINS`]) is accepted too (VEZHA-144).
+    ws_dev_origins: bool,
     /// Who counts as the caller of an HTTP request: the TCP peer, or an entry of
     /// `X-Forwarded-For` counted from the right (`TRUSTED_PROXY_COUNT`, VEZHA-209).
     client_ip: Arc<client_ip::ClientIpPolicy>,
+    /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): consecutive watchdog ticks that could not
+    /// reach the database after which a non-administrator's session ends; 0 = no bound.
+    session_unanswered_tick_limit: u32,
+    /// The platform-wide bounds on verification mail: per source, per recipient domain and a
+    /// global daily ceiling (VEZHA-235).
+    verification_mail: Arc<verification_mail_guard::VerificationMailGuard>,
+    /// The channels a `send-otp` is mailing right now (VEZHA-103): the code is stored only after
+    /// the relay accepted the mail, so the 2-minute resend guard (which reads the stored code) is
+    /// blind to a send that is still on its way; this is the part of it that covers that time. One
+    /// per process, like the guard it completes.
+    otp_sends_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+    /// Single flight, run bound and minimum interval of `POST /api/platform-admin/vacuum-metrics`
+    /// (VEZHA-83, see `vacuum_gate`). One per process.
+    metrics_vacuum: Arc<vacuum_gate::VacuumGate>,
 }
 
 #[derive(Clone)]
@@ -461,7 +946,7 @@ struct WarnThrottle {
 }
 
 impl WarnThrottle {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             state: std::sync::Mutex::new((None, 0)),
         }
@@ -660,11 +1145,30 @@ struct OtpRecord {
     expires_at: Timestamp,
 }
 
-#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: u64,
     message: String,
+    /// A wait (seconds) the answer itself computed, sent as `Retry-After` (VEZHA-234: the two
+    /// verification-mail caps). `None` for every other answer, whose header (if any) is decided by
+    /// `ApiError::retry_after_secs` from the status and the code.
+    retry_after: Option<u64>,
+}
+
+// By hand so that the `Debug` text (logged by `grpc_modes` and pinned there) stays
+// `ApiError { status, code, message }` unless a wait was attached.
+impl std::fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("ApiError");
+        shown
+            .field("status", &self.status)
+            .field("code", &self.code)
+            .field("message", &self.message);
+        if let Some(secs) = self.retry_after {
+            shown.field("retry_after", &secs);
+        }
+        shown.finish()
+    }
 }
 
 #[derive(Clone)]
@@ -907,12 +1411,34 @@ struct CreateAlertRuleGroupRequest {
     channels_json: Option<String>,
 }
 
+/// For a field of an UPDATE body that can be cleared (VEZHA-119): `Option<Option<T>>` with
+/// `#[serde(default, deserialize_with = "present_or_null")]` tells an ABSENT field (`None`: keep
+/// the stored value) from an explicit `null` (`Some(None)`: clear it) and from a value
+/// (`Some(Some(v))`). A plain `Option<T>` reads absent and `null` alike.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// What an update does with a `channelsJson` (VEZHA-119): `null` and a blank text (nothing but
+/// whitespace, which the dispatch reads as no selection too) clear it, so the column is NULL;
+/// any other text is stored as sent. `None`: the field was absent, keep the stored value.
+fn channels_json_change(field: Option<Option<String>>) -> Option<Option<String>> {
+    field.map(|value| value.filter(|text| !text.trim().is_empty()))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateAlertRuleGroupRequest {
     name: Option<String>,
     cooldown_seconds: Option<i32>,
-    channels_json: Option<String>,
+    /// Absent keeps, `null` or a blank text clears (VEZHA-119). A group has no `targetUserId`
+    /// (no column, nothing on create or in any answer), so one in the body is not a field.
+    #[serde(default, deserialize_with = "present_or_null")]
+    channels_json: Option<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -980,11 +1506,12 @@ struct CreateAlertRuleRequest {
     dimension_filter_json: Option<String>,
     comparator: String,
     warn_enabled: bool,
-    #[serde(default)]
-    warn_threshold: i32,
+    /// Absent (or `null`) is refused when `warnEnabled` is true (VEZHA-107); a disabled level
+    /// stores 0.
+    warn_threshold: Option<i32>,
     crit_enabled: bool,
-    #[serde(default)]
-    crit_threshold: i32,
+    /// As `warn_threshold`.
+    crit_threshold: Option<i32>,
     cooldown_seconds: Option<i32>,
     channels_json: Option<String>,
     target_user_id: Option<String>,
@@ -1002,8 +1529,17 @@ struct UpdateAlertRuleRequest {
     crit_enabled: Option<bool>,
     crit_threshold: Option<i32>,
     cooldown_seconds: Option<i32>,
-    channels_json: Option<String>,
-    group_id: Option<String>,
+    /// Absent keeps; `null` or a blank text clears (VEZHA-119).
+    #[serde(default, deserialize_with = "present_or_null")]
+    channels_json: Option<Option<String>>,
+    /// Absent keeps; `null` detaches the rule from its group (VEZHA-119); a value is checked as
+    /// on create (VEZHA-108).
+    #[serde(default, deserialize_with = "present_or_null")]
+    group_id: Option<Option<String>>,
+    /// Absent keeps; `null` clears the target (the rule's creator is notified again); a value is
+    /// checked as on create (VEZHA-108) and stored (VEZHA-119).
+    #[serde(default, deserialize_with = "present_or_null")]
+    target_user_id: Option<Option<String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1268,8 +1804,16 @@ struct UserLicenseResponse {
     platform_paused: bool,
     ip_mismatch_policy: String,
     created_at: String,
+    /// Always `false`: the live platform has no definition of a customer grace period (owner
+    /// decision, VEZHA-93, TESTING.md). Kept for the contract; nothing in the UI reads it.
     is_in_grace_period: bool,
+    /// Always the stored `licenseLevel`: no customer-level effective-level resolver exists (the
+    /// resolver is per server). Owner decision, VEZHA-93, TESTING.md.
     effective_license_level: String,
+    /// When a platform admin blocked the account (the value `PUT .../users/{id}/...` answers
+    /// carry as `blockedAt`, one mapper of the instant: VEZHA-93); `null` when not blocked. A
+    /// deleted account is not listed at all, so there is no `deletedAt` here.
+    blocked_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1354,11 +1898,6 @@ struct AdminDashboardSnapshotResponse {
     active_vnc_sessions: i64,
 }
 
-#[derive(Deserialize)]
-struct DashboardTokenQuery {
-    token: Option<String>,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LicenseResponse {
@@ -1427,6 +1966,11 @@ fn default_interval_minutes() -> i32 {
 #[serde(rename_all = "camelCase")]
 struct HistoricalMetricsStreamQuery {
     token: Option<String>,
+    /// VEZHA-20: the first and the last instant the stream carries (RFC 3339, or a UTC time
+    /// without an offset, the formats of `historical-metrics`); absent or empty = the whole
+    /// available range, one outside the range is clamped to it.
+    from: Option<String>,
+    to: Option<String>,
     #[serde(default = "default_interval_minutes")]
     interval_minutes: i32,
 }
@@ -1509,8 +2053,9 @@ async fn main() -> Result<()> {
 }
 
 fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // VEZHA-207: RUST_LOG on top of a pin that keeps the targets that log payloads (statement
+    // parameters, WebSocket frames) at `info`: `log_filter`
+    let filter = log_filter::env_filter(env::var("RUST_LOG").ok().as_deref());
 
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
@@ -1614,17 +2159,87 @@ async fn run_db_migrator_mode() -> Result<()> {
 
 async fn run_enrollment_mode() -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
-    let state = build_grpc_runtime_state().await?;
+    // VEZHA-230: the lock-out protection of the enrolment codes, from the environment; a value
+    // that is not a number in range stops the start, before the database is touched.
+    let guard = enrolment_guard_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
+    let state = build_grpc_runtime_state(Some(guard), None).await?;
     grpc_modes::run_enrollment_server(bind_addr, state, shutdown_signal()).await
+}
+
+/// The enrolment lock-out protection (`ENROLMENT_LOCK_COOLDOWN_SECONDS`,
+/// `ENROLMENT_PEER_FAILURE_LIMIT`, `ENROLMENT_PEER_FAILURE_WINDOW_SECONDS`, and the
+/// `TRUSTED_PROXY_COUNT` that decides who a peer is) and what it says about it at start.
+fn enrolment_guard_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<grpc_modes::EnrolmentGuard>, String> {
+    let limits = grpc_modes::EnrolmentLimits::from_lookup(lookup)?;
+    let trusted_proxy_count =
+        client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())?;
+    info!(
+        lock_cooldown_seconds = limits.lock_cooldown_seconds,
+        peer_failure_limit = limits.peer_failure_limit,
+        peer_window_seconds = limits.peer_window_seconds,
+        trusted_proxy_count,
+        "enrolment code lock-out protection"
+    );
+    if trusted_proxy_count == 0 && limits.peer_failure_limit != 0 {
+        warn!(
+            "TRUSTED_PROXY_COUNT is 0 (unset) on the enrollment service: behind a reverse proxy the \
+             callers cannot be told apart, so the per-peer limit on wrong enrolment codes is skipped \
+             for every request that carries X-Forwarded-For and only the per-code cooldown protects \
+             the codes. Set TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md)"
+        );
+    }
+    Ok(Arc::new(grpc_modes::EnrolmentGuard::new(
+        limits,
+        trusted_proxy_count,
+    )))
 }
 
 async fn run_ingress_mode() -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
-    let state = build_grpc_runtime_state().await?;
+    // VEZHA-170: the hello deadline and the per-peer stream limits; a value that is not a number
+    // in range stops the start, before the database is touched.
+    let guard = ingress_guard_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
+    let state = build_grpc_runtime_state(None, Some(guard)).await?;
     grpc_modes::run_ingress_server(bind_addr, state, shutdown_signal()).await
 }
 
-async fn build_grpc_runtime_state() -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
+/// The ingress protection (`INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER`,
+/// `INGRESS_MAX_STREAMS_PER_PEER`, and the `TRUSTED_PROXY_COUNT` that decides who a peer is) and
+/// what it says about it at start.
+fn ingress_guard_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<grpc_modes::IngressGuard>, String> {
+    let limits = grpc_modes::IngressLimits::from_lookup(lookup)?;
+    let trusted_proxy_count =
+        client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())?;
+    info!(
+        hello_timeout_seconds = limits.hello_timeout.as_secs(),
+        reject_linger_seconds = limits.reject_linger.as_secs(),
+        max_unauthenticated_streams_per_peer = limits.max_unauthenticated,
+        max_streams_per_peer = limits.max_streams,
+        trusted_proxy_count,
+        "agent ingress protection"
+    );
+    if trusted_proxy_count == 0 {
+        warn!(
+            "TRUSTED_PROXY_COUNT is 0 (unset) on the ingress service: behind a reverse proxy the \
+             callers cannot be told apart, so the per-peer stream limits are skipped for every \
+             call that carries X-Forwarded-For and only the hello deadline protects the ingress. \
+             Set TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md)"
+        );
+    }
+    Ok(Arc::new(grpc_modes::IngressGuard::new(
+        limits,
+        trusted_proxy_count,
+    )))
+}
+
+async fn build_grpc_runtime_state(
+    enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
+    ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
+) -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
     let business_conn = required_business_connection_string()?;
     apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
     let pool = PgPool::new(&business_conn, "business").await?;
@@ -1632,32 +2247,49 @@ async fn build_grpc_runtime_state() -> Result<Arc<grpc_modes::GrpcRuntimeState>>
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
     let nats_client = connect_nats().await;
-    Ok(Arc::new(grpc_modes::GrpcRuntimeState::new(
-        pool,
-        agent_hub,
-        geoip_reader,
-        redis_conn,
-        nats_client,
-    )))
+    let mut state =
+        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
+    if let Some(guard) = enrolment_guard {
+        state = state.with_enrolment_guard(guard);
+    }
+    if let Some(guard) = ingress_guard {
+        state = state.with_ingress_guard(guard);
+    }
+    Ok(Arc::new(state))
 }
 
-async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::AgentHub>) {
+async fn start_embedded_grpc(
+    state: &Arc<AppState>,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+) -> Result<()> {
     let Some(pool) = state.business_db.clone() else {
         warn!("no business DB; embedded gRPC ingress disabled");
-        return;
+        return Ok(());
     };
     let grpc_port: u16 = env::var("VEZHA_GRPC_PORT")
         .unwrap_or_else(|_| "5002".to_string())
         .parse()
         .unwrap_or(5002);
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], grpc_port));
-    let grpc_state = Arc::new(grpc_modes::GrpcRuntimeState::new(
-        pool,
-        agent_hub,
-        state.geoip_reader.clone(),
-        state.redis_conn.clone(),
-        state.nats_client.clone(),
+    // the embedded ingress reads the same INGRESS_MAX_* overrides as MODE=ingress (a value that is
+    // not a number in range stops the start) and decides who a peer is as the HTTP API of this
+    // process does (its TRUSTED_PROXY_COUNT)
+    let limits =
+        grpc_modes::IngressLimits::from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
+    let ingress_guard = Arc::new(grpc_modes::IngressGuard::new(
+        limits,
+        state.client_ip.trusted_proxy_count(),
     ));
+    let grpc_state = Arc::new(
+        grpc_modes::GrpcRuntimeState::new(
+            pool,
+            agent_hub,
+            state.geoip_reader.clone(),
+            state.redis_conn.clone(),
+            state.nats_client.clone(),
+        )
+        .with_ingress_guard(ingress_guard),
+    );
     tokio::spawn(async move {
         if let Err(e) =
             grpc_modes::run_ingress_server(grpc_addr, grpc_state, shutdown_signal()).await
@@ -1666,6 +2298,7 @@ async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::A
         }
     });
     info!(%grpc_addr, "embedded gRPC ingress server started");
+    Ok(())
 }
 
 fn validate_migrate_args(args: &[String]) -> Result<()> {
@@ -2014,7 +2647,9 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
             Ok(true) => {}
             Ok(false) => {
                 missing += 1;
-                warn!(%id, %email, "user exists in Vezha but not in Keycloak (use admin UI to delete)");
+                // the account's address is personal data: the id finds the user, the domain tells
+                // which tenant (VEZHA-239)
+                warn!(%id, email_domain = %mail_log_recipient(&email), "user exists in Vezha but not in Keycloak (use admin UI to delete)");
             }
             Err(_) => {
                 errors += 1;
@@ -2230,12 +2865,53 @@ const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 #[cfg(test)]
 const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
+/// The same bound for a RECONNECT made for, or waited for by, a caller that has not
+/// authenticated (`CallerClass::Unauthenticated`: `JoinWithOtp`, `ReconnectWithOtp`, `MintCert`
+/// and the hello admission of the agent stream; VEZHA-251). Anybody on the network can make
+/// such a call, and each one holds a request open for as long as the pool makes it wait: against
+/// a database that accepts TCP and never answers, 10 s per call is a cheap way to tie up the
+/// enrolment service. A healthy database answers a connect in milliseconds, so 2 s is generous
+/// there. A consequence the QA of VEZHA-251 took out again: an attempt that an unauthenticated
+/// caller makes and gives up on at THIS bound (a database that needs 3 s to answer) is held
+/// against the unauthenticated class only (`PoolHealth::attempt_failed`). Were it to start the
+/// hold-off of every caller, anybody on the network could keep that window open with a call every
+/// few seconds and turn every authenticated request away from a slow-but-alive database. The
+/// owner may change it here (one place).
+#[cfg(not(test))]
+const UNAUTHENTICATED_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(2);
+/// No shorter than `POSTGRES_CONNECT_TIMEOUT` in a test process, for the reason that one has
+/// (CPU load of the database tier); the bound is tested with its own value
+/// (`PgPool::with_reconnect_limits`) and the production value is pinned by a source check.
+#[cfg(test)]
+const UNAUTHENTICATED_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
 pub(crate) async fn connect_postgres(
     connection: &str,
     label: &str,
 ) -> Result<tokio_postgres::Client> {
     connect_postgres_within(connection, label, POSTGRES_CONNECT_TIMEOUT).await
 }
+
+/// A connect that ran out of its bound (as opposed to one that failed before it: refused,
+/// refused password, closed). The pool tells the two apart (`PoolHealth::attempt_failed`); the
+/// text is the one the error always had.
+#[derive(Debug)]
+struct ConnectTimedOut {
+    limit: StdDuration,
+    label: String,
+}
+
+impl std::fmt::Display for ConnectTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timed out after {:?} connecting to {} database",
+            self.limit, self.label
+        )
+    }
+}
+
+impl std::error::Error for ConnectTimedOut {}
 
 /// `connect_postgres` with the bound as a parameter (the tests use a short one).
 pub(crate) async fn connect_postgres_within(
@@ -2246,7 +2922,12 @@ pub(crate) async fn connect_postgres_within(
     let normalized = normalize_pg_connection_string(connection)?;
     let (client, task) = tokio::time::timeout(limit, tokio_postgres::connect(&normalized, NoTls))
         .await
-        .map_err(|_| anyhow!("timed out after {limit:?} connecting to {label} database"))?
+        .map_err(|_| {
+            anyhow::Error::new(ConnectTimedOut {
+                limit,
+                label: label.to_string(),
+            })
+        })?
         .with_context(|| format!("failed to connect to {label} database"))?;
 
     tokio::spawn(async move {
@@ -2364,15 +3045,22 @@ fn normalize_pg_connection_string(raw: &str) -> Result<String> {
 fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
 
-    for segment in raw.split(';') {
+    for (index, segment) in raw.split(';').enumerate() {
         let part = segment.trim();
         if part.is_empty() {
             continue;
         }
 
-        let (key, value) = part
-            .split_once('=')
-            .ok_or_else(|| anyhow!("invalid connection string segment: {part}"))?;
+        // VEZHA-253: the error names the POSITION of the segment (1-based, counting every
+        // `;`-separated segment, empty ones too) and never any part of the value: a password that
+        // itself contains a `;` splits into a segment that is a password fragment, and this error
+        // reaches the start-up log (`service startup failed`).
+        let (key, value) = part.split_once('=').ok_or_else(|| {
+            anyhow!(
+                "invalid connection string: segment {} has no `key=value` form",
+                index + 1
+            )
+        })?;
         values.insert(key.trim().to_lowercase(), value.trim().to_string());
     }
 
@@ -2450,6 +3138,11 @@ CREATE TABLE IF NOT EXISTS cluster_join_otps (
 -- VEZHA-165: guesses taken by the stored code (grpc_modes::ENROLMENT_OTP_MAX_ATTEMPTS). The
 -- mint upsert resets it to 0 together with the code. Same shape as otps.attempts (VEZHA-102).
 ALTER TABLE cluster_join_otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+-- VEZHA-230: when the last guess was counted. A code whose attempts are used up stays locked until
+-- ENROLMENT_LOCK_COOLDOWN_SECONDS after it (then the count starts again). Nullable, no default: NULL
+-- = no guess counted yet, or the code was re-minted (the mint upsert clears it); a used-up row that
+-- has NULL (locked by an older build) counts as expired.
+ALTER TABLE cluster_join_otps ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ NULL;
 
 CREATE TABLE IF NOT EXISTS server_reconnect_otps (
     server_id UUID PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
@@ -2458,6 +3151,21 @@ CREATE TABLE IF NOT EXISTS server_reconnect_otps (
 );
 -- VEZHA-165: as cluster_join_otps.attempts.
 ALTER TABLE server_reconnect_otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+-- VEZHA-230: as cluster_join_otps.last_attempt_at.
+ALTER TABLE server_reconnect_otps ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ NULL;
+
+-- VEZHA-168: the bootstrap tokens of the enrolment (JoinWithOtp / ReconnectWithOtp issue one,
+-- MintCert takes it). ONLY the SHA-256 of the token is stored, never the token. One row is taken
+-- by one `DELETE ... WHERE token_hash = $1 AND server_id = $2 AND expires_at > now() RETURNING`
+-- (single use, the database clock), so a token issued by one process is valid on any other and
+-- across a restart. The server's deletion removes its tokens (the cascade).
+CREATE TABLE IF NOT EXISTS bootstrap_tokens (
+    token_hash BYTEA PRIMARY KEY,
+    server_id UUID NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS bootstrap_tokens_server_id_idx ON bootstrap_tokens (server_id);
 
 CREATE TABLE IF NOT EXISTS alert_rules (
     id UUID PRIMARY KEY,
@@ -2487,6 +3195,26 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- VEZHA-116: one row for every notification the worker could not deliver (a permanent failure, or the
+-- last of its attempts failed). No message text, no address, no chat id, no bot token, no error text:
+-- the channel id (NULL when the channel was deleted or never found), the incident id (NULL when the
+-- message names none), the kind (alert / group_alert / resolved / other), the channel type, the number of
+-- attempts and the CLASS of the last error (a fixed word). No foreign keys, so a record outlives its
+-- channel and incident. The worker keeps the newest 1000 rows (every insert prunes the older ones,
+-- `notify::retry::DEAD_LETTER_MAX_ROWS`). A plain CREATE ... IF NOT EXISTS is the whole migration: the
+-- table is new, so there are no existing rows for an index to fail on (the DO block of VEZHA-135/92 guards
+-- UNIQUE indexes over data that may already hold duplicates).
+CREATE TABLE IF NOT EXISTS notification_dead_letters (
+    id BIGSERIAL PRIMARY KEY,
+    channel_id UUID NULL,
+    incident_id UUID NULL,
+    kind TEXT NOT NULL,
+    channel_type TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    error_class TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS geo_blocks (
     id UUID PRIMARY KEY,
     customer_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -2494,6 +3222,25 @@ CREATE TABLE IF NOT EXISTS geo_blocks (
     code TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- VEZHA-92: one geo block per customer, level and code (byte for byte), exactly the shape of
+-- VEZHA-135 above: POST geo-blocks/by-user inserts with ON CONFLICT DO NOTHING and answers 409, so
+-- the insert is the check for concurrent requests (the route's SELECT answers the sequential
+-- duplicate). Additive and idempotent; it NEVER fails the start-up and never deletes anything:
+-- when a database already holds a block twice, the index is skipped with a WARNING and an
+-- operator removes the surplus rows by hand (the SQL is in rust-backend/TESTING.md). The index
+-- is on the MD5 of the code, not on the code (a btree entry cannot exceed about 2.7 kB and the
+-- column has no length limit; rows saved before the code was validated may be long).
+DO $vezha92$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_geo_blocks_customer_level_code
+        ON geo_blocks (customer_id, level, md5(code));
+EXCEPTION WHEN unique_violation THEN
+    RAISE WARNING 'VEZHA-92: idx_geo_blocks_customer_level_code was NOT created: geo_blocks holds % customer/level/code triple(s) more than once, or another start-up is creating it right now; no row was changed; remove the duplicates (SQL in rust-backend/TESTING.md) and restart, until then concurrent creates of one geo block can still duplicate',
+        (SELECT count(*) FROM (SELECT 1 FROM geo_blocks
+                               GROUP BY customer_id, level, code HAVING count(*) > 1) AS d);
+END
+$vezha92$;
 
 CREATE TABLE IF NOT EXISTS global_geo_blocks (
     id UUID PRIMARY KEY,
@@ -2535,6 +3282,11 @@ ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS metadata_json TEXT NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by UUID NULL;
+-- VEZHA-110: the alert evaluator's cooldown window query (every incident of one server and type
+-- started inside the window) was a sequential scan, about 210 ms at 250,000 incidents. Additive
+-- and idempotent; no data change.
+CREATE INDEX IF NOT EXISTS idx_incidents_cooldown_window
+    ON incidents (cluster_id, server_id, type, started_at);
 ALTER TABLE app_users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ NULL;
 ALTER TABLE app_users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
 
@@ -2567,6 +3319,15 @@ CREATE TABLE IF NOT EXISTS email_verification_user_sends (
     last_sent_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS email_verification_user_sends_last_sent_idx ON email_verification_user_sends (last_sent_at);
+
+-- VEZHA-235: the verification mails the platform sent in each UTC day, all users and addresses:
+-- the global daily ceiling (VERIFICATION_MAIL_DAILY_CEILING). One row per day, keyed by 00:00 UTC
+-- of the day (a timestamptz, so no database time zone is involved); the next send after a week
+-- deletes the older rows, so the table never holds more than about eight rows.
+CREATE TABLE IF NOT EXISTS email_verification_daily_total (
+    day_start TIMESTAMPTZ PRIMARY KEY,
+    sent BIGINT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS incident_events (
     id UUID PRIMARY KEY,
@@ -2603,6 +3364,30 @@ CREATE TABLE IF NOT EXISTS process_favorites (
     display_name TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- VEZHA-135: one favourite per cluster and command-line pattern (byte for byte: `NGINX` and `nginx`
+-- stay two), whoever saved it. POST process-favorites checked that with a SELECT followed by an
+-- INSERT, so concurrent requests could both pass; the index makes the insert itself the check
+-- (the route inserts with ON CONFLICT DO NOTHING and answers the same 409). Additive and
+-- idempotent. It NEVER fails the start-up and never deletes anything: when a database already
+-- holds the same pattern twice in one cluster, the index is skipped with a WARNING (the route then
+-- still refuses a sequential duplicate through its SELECT), and an operator removes the surplus
+-- rows by hand (the SQL is in rust-backend/TESTING.md) and restarts. A concurrent start-up that
+-- creates the index at the same moment lands in the same handler (also 23505) and skips.
+-- The index is on the MD5 of the pattern, not on the pattern: a btree entry cannot exceed about
+-- 2.7 kB (a longer command line, a Java class path for one, fails the INSERT with 54000 and, in a
+-- database that already holds one, fails the CREATE INDEX itself, which is not a unique violation
+-- and would stop the start-up), and the column has no length limit. Two patterns count as one
+-- only when their MD5 is equal, which for patterns nobody crafted is the same as being equal.
+DO $vezha135$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_process_favorites_cluster_pattern
+        ON process_favorites (cluster_id, md5(cmdline_pattern));
+EXCEPTION WHEN unique_violation THEN
+    RAISE WARNING 'VEZHA-135: idx_process_favorites_cluster_pattern was NOT created: process_favorites holds % cluster/pattern pair(s) more than once, or another start-up is creating it right now; no row was changed; remove the duplicates (SQL in rust-backend/TESTING.md) and restart, until then concurrent creates of one favourite can still duplicate',
+        (SELECT count(*) FROM (SELECT 1 FROM process_favorites
+                               GROUP BY cluster_id, cmdline_pattern HAVING count(*) > 1) AS d);
+END
+$vezha135$;
 
 CREATE TABLE IF NOT EXISTS licenses (
     id UUID PRIMARY KEY,
@@ -2785,6 +3570,10 @@ SELECT add_retention_policy('metric_samples_1m',
 
 async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
+    if matches!(mode, ServiceMode::AlertEvaluator) {
+        // VEZHA-116: the host of the incident link; a value that is not a base URL stops the start
+        notify::incident_link::configure(&env_lookup).map_err(|message| anyhow!(message))?;
+    }
     let aux_state = Arc::new(build_aux_mode_state(mode).await?);
     let mode_name = aux_state.mode;
 
@@ -3034,7 +3823,7 @@ async fn run_business_api() -> Result<()> {
     if let Some(ref nats) = state.nats_client {
         agent_hub.set_nats_for_config(nats.clone()).await;
     }
-    start_embedded_grpc(&state, agent_hub).await;
+    start_embedded_grpc(&state, agent_hub).await?;
     // Spawn a background task that reconciles app_users with Keycloak,
     // tombstoning rows whose Keycloak user has been deleted out-of-band.
     {
@@ -3048,6 +3837,13 @@ async fn run_business_api() -> Result<()> {
     // PRODUCTION unset exposes the swagger UI, so `!expose_swagger` is "PRODUCTION is set".
     if let Some(advice) = client_ip::startup_advice(!expose_swagger, trusted_proxy_count) {
         warn!("{advice}");
+    }
+    if let Some(note) = state
+        .verification_mail
+        .limits()
+        .startup_note(trusted_proxy_count)
+    {
+        info!("{note}");
     }
 
     let app = build_router(state, expose_swagger);
@@ -3440,13 +4236,21 @@ fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
     //
     // The client-address layer is the OUTERMOST one: it runs before everything else and
     // is the only place that decides which address a request is attributed to (VEZHA-209).
+    //
+    // VEZHA-94: the innermost layer answers an extractor's refusal (a text/plain 400 / 422 for a
+    // body or query that does not fit) with the route's own 401 when the caller has no valid
+    // credential, so that nothing about the shape of the API is told before authentication.
     let client_ip_policy = state.client_ip.clone();
-    app.layer(axum::middleware::from_fn(csrf_guard))
-        .layer(axum::middleware::from_fn_with_state(
-            client_ip_policy,
-            client_ip::stamp_client_ip,
-        ))
-        .with_state(state)
+    app.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth_first::authenticate_before_extractor_errors,
+    ))
+    .layer(axum::middleware::from_fn(csrf_guard))
+    .layer(axum::middleware::from_fn_with_state(
+        client_ip_policy,
+        client_ip::stamp_client_ip,
+    ))
+    .with_state(state)
 }
 
 /// Everything `build_app_state` needs from the outside world, as plain
@@ -3467,11 +4271,19 @@ struct AppConfig {
     public_base_url: Option<String>,
     /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`, already false under `PRODUCTION`.
     dev_upgrade_url_from_headers: bool,
+    /// `INSECURE_DEV_COOKIES`, already false under `PRODUCTION` (VEZHA-144).
+    ws_dev_origins: bool,
     /// Any spelling of `PRODUCTION` says so (see [`PRODUCTION_KEYS`]).
     production: bool,
     /// `TRUSTED_PROXY_COUNT` (VEZHA-209): the number of reverse proxies in front of the
     /// HTTP API; 0 (the default) trusts no forwarded header.
     trusted_proxy_count: usize,
+    /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214, see [`DEFAULT_SESSION_UNANSWERED_TICK_LIMIT`]):
+    /// 5 when unset, 0 = no bound.
+    session_unanswered_tick_limit: u32,
+    /// `VERIFICATION_MAIL_DAILY_CEILING`, `VERIFICATION_MAIL_PER_IP_PER_HOUR` and
+    /// `VERIFICATION_MAIL_PER_DOMAIN_PER_DAY` (VEZHA-235); a typo stops the start.
+    verification_mail_limits: verification_mail_guard::VerificationMailLimits,
 }
 
 /// What the start-up says about where the agents download their upgrade from.
@@ -3579,12 +4391,24 @@ impl AppConfig {
             && first_present(lookup, &["INSECURE_DEV_UPGRADE_URL_FROM_HEADERS"])
                 .as_deref()
                 .is_some_and(is_truthy_env_flag);
+        let ws_dev_origins = !production
+            && first_present(lookup, &["INSECURE_DEV_COOKIES"])
+                .as_deref()
+                .is_some_and(is_truthy_env_flag);
         let trusted_proxy_count =
             client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())
+                .map_err(|message| anyhow!(message))?;
+        let session_unanswered_tick_limit =
+            parse_session_unanswered_tick_limit(lookup("SESSION_UNANSWERED_TICK_LIMIT").as_deref())
+                .map_err(|message| anyhow!(message))?;
+        let verification_mail_limits =
+            verification_mail_guard::VerificationMailLimits::from_lookup(lookup)
                 .map_err(|message| anyhow!(message))?;
         Ok(Self {
             oidc,
             trusted_proxy_count,
+            session_unanswered_tick_limit,
+            verification_mail_limits,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
             metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
             redis_addr: lookup("REDIS_CONNECTION"),
@@ -3594,6 +4418,7 @@ impl AppConfig {
             agent_binary_dir: PathBuf::from(AGENT_BINARY_DIR),
             public_base_url,
             dev_upgrade_url_from_headers,
+            ws_dev_origins,
             production,
         })
     }
@@ -3622,8 +4447,11 @@ async fn build_app_state_from(
         agent_binary_dir,
         public_base_url,
         dev_upgrade_url_from_headers,
+        ws_dev_origins,
         production,
         trusted_proxy_count,
+        session_unanswered_tick_limit,
+        verification_mail_limits,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -3676,7 +4504,7 @@ async fn build_app_state_from(
         Some(url) => connect_nats_at(url).await,
         None => None,
     };
-    let vezha_metrics = metrics::VezhaMetrics::new();
+    let vezha_metrics = metrics::VezhaMetrics::new(agent_hub.ingest_mode_drops());
 
     let smtp_config = match smtp {
         Some(cfg) => {
@@ -3731,9 +4559,17 @@ async fn build_app_state_from(
         metrics: vezha_metrics,
         smtp_config,
         agent_binary_checksums,
+        agent_binary_dir,
         public_base_url,
         dev_upgrade_url_from_headers,
+        ws_dev_origins,
         client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
+        session_unanswered_tick_limit,
+        verification_mail: Arc::new(verification_mail_guard::VerificationMailGuard::new(
+            verification_mail_limits,
+        )),
+        otp_sends_in_flight: Arc::default(),
+        metrics_vacuum: vacuum_gate::VacuumGate::production(),
     }))
 }
 
@@ -4250,28 +5086,7 @@ async fn serve_metrics(
     let agent_count = state.agent_hub.connected_count().await;
     state.metrics.connected_agents.set(agent_count as i64);
 
-    // Update DB-derived gauges
-    if let Some(ref pool) = state.business_db {
-        if let Ok(client) = pool.get().await {
-            if let Ok(row) = client
-                .query_one(
-                    "SELECT \
-                     (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
-                     (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
-                     (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
-                    &[],
-                )
-                .await
-            {
-                let servers: i64 = row.get("servers");
-                let clusters: i64 = row.get("clusters");
-                let users: i64 = row.get("users");
-                state.metrics.total_servers.set(servers);
-                state.metrics.total_clusters.set(clusters);
-                state.metrics.total_users.set(users);
-            }
-        }
-    }
+    refresh_db_gauges(&state).await;
 
     let body = state.metrics.encode();
     Ok((
@@ -4282,6 +5097,50 @@ async fn serve_metrics(
         )],
         body,
     ))
+}
+
+/// Update the DB-derived gauges of `/metrics` from the business database (no database, no
+/// update). A scrape that cannot read them (VEZHA-214: the pool has no connection or the
+/// statement fails) keeps serving, as before, the LAST values of the gauges, and now says so:
+/// `vezha_db_up` is 0 while they are stale and 1 when the last scrape could read them. The
+/// existing gauges keep their names and values. The first failure after a good scrape is
+/// logged once at warn, and the recovery at info, not one line per scrape of an outage.
+async fn refresh_db_gauges(state: &AppState) {
+    let Some(ref pool) = state.business_db else {
+        return;
+    };
+    let read = async {
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| format!("pool: 0x{:08X}", e.code))?;
+        let row = client
+            .query_one(
+                "SELECT \
+                 (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
+                 (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
+                 (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
+                &[],
+            )
+            .await
+            .map_err(|e| format!("query: {e}"))?;
+        Ok::<(i64, i64, i64), String>((row.get("servers"), row.get("clusters"), row.get("users")))
+    };
+    match read.await {
+        Ok((servers, clusters, users)) => {
+            state.metrics.total_servers.set(servers);
+            state.metrics.total_clusters.set(clusters);
+            state.metrics.total_users.set(users);
+            if state.metrics.db_up.set(1) == 0 {
+                info!("metrics: the database answers again; the gauges are fresh");
+            }
+        }
+        Err(cause) => {
+            if state.metrics.db_up.set(0) != 0 {
+                warn!(%cause, "metrics: the database could not be read; serving the last gauges (vezha_db_up 0)");
+            }
+        }
+    }
 }
 
 async fn metrics_empty() -> (StatusCode, &'static str) {
@@ -4656,11 +5515,10 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
         account_status_unavailable()
     })?;
     let client: &tokio_postgres::Client = &*guard;
-    let row = client
-        .query_opt(
-            "SELECT blocked_at, deleted_at, is_admin FROM app_users WHERE id = $1",
-            &[user_id],
-        )
+    // The statement and the classification are the shared ones (`owner_standing`, VEZHA-163):
+    // the agent side asks the same question about the owner of a cluster. This side refuses
+    // deleted and blocked accounts; it has never refused a platform-paused one.
+    let standing = owner_standing::read_user(client, user_id)
         .await
         .map_err(|err| {
             warn!(
@@ -4670,20 +5528,20 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
             );
             account_status_unavailable()
         })?;
-    let Some(row) = row else {
-        return Ok(AccountRow::Missing);
-    };
-    let blocked: Option<Timestamp> = row.get("blocked_at");
-    let deleted: Option<Timestamp> = row.get("deleted_at");
-    if deleted.is_some() {
-        return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
+    match standing.state {
+        owner_standing::OwnerState::Missing => Ok(AccountRow::Missing),
+        owner_standing::OwnerState::Deleted => {
+            Err(ApiError::forbidden(0x00010016, "account has been deleted"))
+        }
+        owner_standing::OwnerState::Blocked => {
+            Err(ApiError::forbidden(0x00010017, "account has been blocked"))
+        }
+        owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
+            Ok(AccountRow::Stored {
+                is_admin: standing.is_admin,
+            })
+        }
     }
-    if blocked.is_some() {
-        return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
-    }
-    Ok(AccountRow::Stored {
-        is_admin: row.get("is_admin"),
-    })
 }
 
 async fn exchange_oidc_token(
@@ -5528,7 +6386,14 @@ async fn update_cluster(
                 .map_err(|e| db_error("failed to check cluster membership", e))?
                 .is_some();
             if !is_cluster_admin {
-                return Err(ApiError::forbidden(0x00020008, "cluster update denied"));
+                return Err(refuse_role(
+                    &auth,
+                    GateResource::Cluster(cluster_id),
+                    "Admin",
+                    "unknown",
+                    0x00020008,
+                    "cluster update denied",
+                ));
             }
         }
 
@@ -5571,7 +6436,14 @@ async fn update_cluster(
         .ok_or_else(|| ApiError::not_found(0x00020009, "cluster not found"))?;
 
     if cluster.owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x0002000A, "cluster update denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Owner",
+            "unknown",
+            0x0002000A,
+            "cluster update denied",
+        ));
     }
 
     if let Some(name) = name {
@@ -5592,6 +6464,17 @@ async fn update_cluster(
 
     Ok(Json(cluster_to_response(cluster)))
 }
+
+/// The one statement of `delete_cluster` (VEZHA-68). `otps` is polymorphic (`otp_type`,
+/// `subject_id`: no foreign key can point at two tables), so the cluster's `cluster_join` code
+/// is removed explicitly, in the same statement as the cluster's row: an error in either step
+/// undoes the other. Everything else of the cluster goes by foreign-key cascade, as before. No
+/// `BEGIN`: the pool's one connection is shared by every task (the precedent is
+/// `ISSUE_LICENSE_SQL`).
+const DELETE_CLUSTER_SQL: &str = "WITH dead_otps AS ( \
+       DELETE FROM otps WHERE otp_type = 'cluster_join' AND subject_id = $1 RETURNING 1 \
+     ) \
+     DELETE FROM clusters WHERE id = $1";
 
 async fn delete_cluster(
     State(state): State<Arc<AppState>>,
@@ -5615,7 +6498,14 @@ async fn delete_cluster(
             .map(|row| row.get::<_, Uuid>("owner_id"))
             .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
         if owner_id != auth.user_id {
-            return Err(ApiError::forbidden(0x0002000C, "cluster delete denied"));
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Owner",
+                "unknown",
+                0x0002000C,
+                "cluster delete denied",
+            ));
         }
 
         let has_server = client
@@ -5633,10 +6523,14 @@ async fn delete_cluster(
             ));
         }
 
+        // ONE statement: the cluster's join code of the unified `otps` table goes with its row
+        // (VEZHA-68), all or nothing (see `DELETE_CLUSTER_SQL`)
         client
-            .execute("DELETE FROM clusters WHERE id = $1", &[&cluster_id])
+            .execute(DELETE_CLUSTER_SQL, &[&cluster_id])
             .await
             .map_err(|err| db_error("failed to delete cluster", err))?;
+        // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
         let mut store = state.store.write().await;
         store.clusters.remove(&cluster_id);
@@ -5658,7 +6552,14 @@ async fn delete_cluster(
         .map(|cluster| cluster.owner_id)
         .ok_or_else(|| ApiError::not_found(0x0002000E, "cluster not found"))?;
     if owner_id != auth.user_id {
-        return Err(ApiError::forbidden(0x0002000F, "cluster delete denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Owner",
+            "unknown",
+            0x0002000F,
+            "cluster delete denied",
+        ));
     }
 
     let has_server = store
@@ -5706,13 +6607,21 @@ async fn add_cluster_member(
             .await?
             .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x00020013,
                 "cluster membership change denied",
             ));
         }
         if requested_rank < caller_rank {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:grant_not_above_own",
+                role_label(Some(caller_rank)),
                 0x00020014,
                 "cannot grant role higher than own",
             ));
@@ -5783,13 +6692,21 @@ async fn add_cluster_member(
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
         .ok_or_else(|| ApiError::not_found(0x00020017, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x00020018,
             "cluster membership change denied",
         ));
     }
     if requested_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:grant_not_above_own",
+            role_label(Some(caller_rank)),
             0x00020019,
             "cannot grant role higher than own",
         ));
@@ -5827,7 +6744,11 @@ async fn remove_cluster_member(
             .await?
             .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x0002001D,
                 "cluster membership change denied",
             ));
@@ -5843,7 +6764,14 @@ async fn remove_cluster_member(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(0x0002001E, "owner cannot be removed"));
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:owner_is_not_removable",
+                role_label(Some(caller_rank)),
+                0x0002001E,
+                "owner cannot be removed",
+            ));
         }
 
         // Check target role — cannot remove equal or higher role
@@ -5860,7 +6788,11 @@ async fn remove_cluster_member(
         let target_role: String = target_row.get("role");
         let target_rank = cluster_role_rank(&target_role);
         if target_rank <= caller_rank && user_id != auth.user_id {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:target_below_caller",
+                role_label(Some(caller_rank)),
                 0x00020020,
                 "cannot remove member with equal or higher role",
             ));
@@ -5887,7 +6819,11 @@ async fn remove_cluster_member(
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
         .ok_or_else(|| ApiError::not_found(0x00020021, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x00020022,
             "cluster membership change denied",
         ));
@@ -5898,7 +6834,14 @@ async fn remove_cluster_member(
         .get(&cluster_id)
         .ok_or_else(|| ApiError::not_found(0x00020023, "cluster not found"))?;
     if user_id == cluster.owner_id {
-        return Err(ApiError::forbidden(0x00020024, "owner cannot be removed"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:owner_is_not_removable",
+            role_label(Some(caller_rank)),
+            0x00020024,
+            "owner cannot be removed",
+        ));
     }
 
     let members = store.cluster_members.entry(cluster_id).or_default();
@@ -5907,7 +6850,11 @@ async fn remove_cluster_member(
         .ok_or_else(|| ApiError::not_found(0x00020025, "cluster member not found"))?;
     let target_rank = cluster_role_rank(target_role);
     if target_rank <= caller_rank && user_id != auth.user_id {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:target_below_caller",
+            role_label(Some(caller_rank)),
             0x00020026,
             "cannot remove member with equal or higher role",
         ));
@@ -5941,7 +6888,11 @@ async fn update_member_role(
             .await?
             .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x00020029,
                 "cluster membership change denied",
             ));
@@ -5957,12 +6908,23 @@ async fn update_member_role(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(0x0002002A, "cannot change owner role"));
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:owner_role_is_fixed",
+                role_label(Some(caller_rank)),
+                0x0002002A,
+                "cannot change owner role",
+            ));
         }
 
         // Cannot assign role higher than own
         if new_rank < caller_rank {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "rule:grant_not_above_own",
+                role_label(Some(caller_rank)),
                 0x0002002B,
                 "cannot assign role higher than own",
             ));
@@ -6003,7 +6965,11 @@ async fn update_member_role(
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
         .ok_or_else(|| ApiError::not_found(0x0002002E, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x0002002F,
             "cluster membership change denied",
         ));
@@ -6013,10 +6979,21 @@ async fn update_member_role(
         .get(&cluster_id)
         .ok_or_else(|| ApiError::not_found(0x00020030, "cluster not found"))?;
     if user_id == cluster.owner_id {
-        return Err(ApiError::forbidden(0x00020031, "cannot change owner role"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:owner_role_is_fixed",
+            role_label(Some(caller_rank)),
+            0x00020031,
+            "cannot change owner role",
+        ));
     }
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:grant_not_above_own",
+            role_label(Some(caller_rank)),
             0x00020032,
             "cannot assign role higher than own",
         ));
@@ -6111,7 +7088,7 @@ async fn list_servers_by_cluster(
 async fn get_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -6127,6 +7104,10 @@ async fn get_server(
             return Err(ApiError::not_found(0x00030005, "server not found"));
         };
         let server = server_from_row(&server_row);
+        // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
+        if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+            return Err(ApiError::not_found(0x00030005, "server not found"));
+        }
 
         let cluster_row = client
             .query_opt(
@@ -6146,10 +7127,7 @@ async fn get_server(
             return Err(ApiError::forbidden(0x00030007, "server access denied"));
         }
 
-        let mut resp = server_to_response(&server);
-        resp.effective_license_level = resolve_effective_license_level(client, server_id).await;
-        enrich_web_discovery(&mut resp, &state, server_id).await;
-        return Ok(Json(resp));
+        return Ok(Json(server_response_db(client, &state, &server).await));
     }
 
     let store = state.store.read().await;
@@ -6157,6 +7135,9 @@ async fn get_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030008, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030008, "server not found"));
+    }
 
     let cluster = store
         .clusters
@@ -6168,43 +7149,6 @@ async fn get_server(
     }
 
     Ok(Json(server_to_response(server)))
-}
-
-/// Every error of the source chain of `err`, as its `Display`, joined with `: ` (VEZHA-229). The
-/// `Display` of a `tokio_postgres::Error` alone is only `db error`: the server's message is its
-/// cause. The `Display` of a `DbError` is its severity and message FOLLOWED BY its `DETAIL` and
-/// `HINT` lines (tokio-postgres 0.7.18), and the detail of a constraint failure carries the failing
-/// row or key (`Key (otp)=(123456) already exists`, `Failing row contains (..., 123456, ...)`): a
-/// log line made of the plain `Display` would print a code. A `DbError` is therefore written as its
-/// severity, message, SQLSTATE and (when there is one) constraint NAME, on one line, and never its
-/// `DETAIL`, `HINT`, `WHERE`, column or datatype (VEZHA-229 QA and TL; pinned by the database
-/// tests that use a real unique and a real check violation). The `Debug` form of the same error
-/// carries all of those, so no log line may use `?err` for a database error: this is THE helper
-/// for every one (`db_error`, `db_status` and the other database-error log sites use it).
-fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut parts = Vec::new();
-    let mut current = Some(err);
-    while let Some(cause) = current {
-        parts.push(
-            match cause.downcast_ref::<tokio_postgres::error::DbError>() {
-                Some(db) => {
-                    let mut text = format!("{}: {}", db.severity(), db.message());
-                    match db.constraint() {
-                        Some(constraint) => text.push_str(&format!(
-                            " (SQLSTATE {}, constraint {constraint})",
-                            db.code().code()
-                        )),
-                        None => text.push_str(&format!(" (SQLSTATE {})", db.code().code())),
-                    }
-                    // one line: a message of a RAISE in a trigger may hold a line break
-                    text.replace(['\r', '\n'], " ")
-                }
-                None => cause.to_string(),
-            },
-        );
-        current = cause.source();
-    }
-    parts.join(": ")
 }
 
 async fn generate_join_otp(
@@ -6239,7 +7183,13 @@ async fn generate_join_otp(
         // checked before any code is generated or stored.
         let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
         if !caller_may_mint_otp(caller_rank) {
-            return Err(otp_role_denied(0x0003002A, "generate a server join OTP"));
+            return Err(otp_role_denied(
+                &auth,
+                GateResource::Cluster(cluster.id),
+                caller_rank,
+                0x0003002A,
+                "generate a server join OTP",
+            ));
         }
 
         let otp = generate_numeric_otp();
@@ -6250,7 +7200,7 @@ async fn generate_join_otp(
         client
             .execute(
                 "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
                 &[&cluster_id, &otp, &expires_at],
             )
             .await
@@ -6272,6 +7222,21 @@ async fn generate_join_otp(
         {
             warn!(error = %error_chain(&e), %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
         }
+
+        // VEZHA-226: a SUCCESSFUL mint of a code that enrols a server is a sensitive allowed
+        // action like the exec / VNC / container / integrity rows (VEZHA-211, VEZHA-217): one
+        // row with the ids and never the code. A refusal is only logged (`refuse_role`).
+        write_audit_log(
+            client,
+            cluster.id,
+            auth.user_id,
+            "JoinOtpGenerate",
+            "Cluster",
+            Some(cluster.id),
+            None,
+            extract_client_ip(&headers).as_deref(),
+        )
+        .await;
 
         let mut store = state.store.write().await;
         store.otps.insert(
@@ -6298,8 +7263,15 @@ async fn generate_join_otp(
         return Err(ApiError::forbidden(0x0003000E, "cluster access denied"));
     }
     // VEZHA-197, as on the database path, with its own code.
-    if !caller_may_mint_otp(get_caller_cluster_role_mem(&store, cluster_id, &auth)) {
-        return Err(otp_role_denied(0x0003002B, "generate a server join OTP"));
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth);
+    if !caller_may_mint_otp(caller_rank) {
+        return Err(otp_role_denied(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            caller_rank,
+            0x0003002B,
+            "generate a server join OTP",
+        ));
     }
 
     let otp = generate_numeric_otp();
@@ -6321,7 +7293,7 @@ async fn generate_join_otp(
 async fn generate_reconnect_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<OtpResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -6337,6 +7309,10 @@ async fn generate_reconnect_otp(
             return Err(ApiError::not_found(0x0003000F, "server not found"));
         };
         let server = server_from_row(&server_row);
+        // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
+        if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+            return Err(ApiError::not_found(0x0003000F, "server not found"));
+        }
 
         let cluster_row = client
             .query_opt(
@@ -6358,10 +7334,13 @@ async fn generate_reconnect_otp(
         // VEZHA-197: a reconnect code lets an agent take the server record over and rotate
         // its identity secret (see `OTP_MINT_MIN_ROLE`). The role is the caller's role in the
         // cluster of the SERVER (`cluster`, loaded from the server row), never the path's
-        // {cluster_id}, which this route ignores. Checked before any code is generated.
+        // {cluster_id}, which must be the server's own (VEZHA-145). Checked before any code is generated.
         let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
         if !caller_may_mint_otp(caller_rank) {
             return Err(otp_role_denied(
+                &auth,
+                GateResource::Server(server_id),
+                caller_rank,
                 0x0003002C,
                 "generate a server reconnect OTP",
             ));
@@ -6374,7 +7353,7 @@ async fn generate_reconnect_otp(
         client
             .execute(
                 "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
                 &[&server_id, &otp, &expires_at],
             )
             .await
@@ -6392,6 +7371,19 @@ async fn generate_reconnect_otp(
         {
             warn!(error = %error_chain(&e), %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
         }
+
+        // VEZHA-226: see `generate_join_otp`; the row is under the cluster of the SERVER.
+        write_audit_log(
+            client,
+            cluster.id,
+            auth.user_id,
+            "ReconnectOtpGenerate",
+            "Server",
+            Some(server_id),
+            None,
+            extract_client_ip(&headers).as_deref(),
+        )
+        .await;
 
         let mut store = state.store.write().await;
         store.otps.insert(
@@ -6414,6 +7406,9 @@ async fn generate_reconnect_otp(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030012, "server not found"))?
         .clone();
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030012, "server not found"));
+    }
 
     let cluster = store
         .clusters
@@ -6427,6 +7422,9 @@ async fn generate_reconnect_otp(
     let caller_rank = get_caller_cluster_role_mem(&store, server.cluster_id, &auth);
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
+            &auth,
+            GateResource::Server(server_id),
+            caller_rank,
             0x0003002D,
             "generate a server reconnect OTP",
         ));
@@ -6448,6 +7446,501 @@ async fn generate_reconnect_otp(
     }))
 }
 
+/// Lower bound of an alert rule's `cooldownSeconds` (VEZHA-107). The evaluator raises anything
+/// below 60 s to 60 s when it fires (`fire_incident`), so 1 .. 59 are accepted but behave as 60;
+/// 0 and negative numbers used to be stored and are what this bound refuses.
+const ALERT_COOLDOWN_MIN_SECONDS: i32 = 1;
+/// Upper bound of an alert rule's `cooldownSeconds` (VEZHA-107): one day.
+const ALERT_COOLDOWN_MAX_SECONDS: i32 = 86_400;
+
+/// What one alert level (warning or critical) of a create or update request says.
+#[derive(Clone, Copy)]
+struct AlertLevelInput {
+    /// The request switches the level on: on create, `enabled` is true; on update, the request
+    /// says `enabled: true` for a level that is stored as off (a level that is already on keeps
+    /// its stored threshold, so a request that only repeats `enabled: true` is not "enabling").
+    enabling: bool,
+    /// The request carries a threshold for the level (an explicit 0 counts; absent and `null`
+    /// do not).
+    threshold_given: bool,
+}
+
+/// The fields of a create or update request that [`validate_alert_rule_input`] looks at; `None`
+/// means "not in the request" (always the case for `comparator` and `cooldown_seconds` on
+/// create, where the cooldown defaults to 300 s).
+struct AlertRuleInput<'a> {
+    comparator: Option<&'a str>,
+    cooldown_seconds: Option<i32>,
+    warn: AlertLevelInput,
+    crit: AlertLevelInput,
+}
+
+impl<'a> AlertRuleInput<'a> {
+    fn for_create(payload: &'a CreateAlertRuleRequest) -> Self {
+        Self {
+            comparator: Some(payload.comparator.as_str()),
+            cooldown_seconds: payload.cooldown_seconds,
+            warn: AlertLevelInput {
+                enabling: payload.warn_enabled,
+                threshold_given: payload.warn_threshold.is_some(),
+            },
+            crit: AlertLevelInput {
+                enabling: payload.crit_enabled,
+                threshold_given: payload.crit_threshold.is_some(),
+            },
+        }
+    }
+
+    /// `stored_warn_enabled` / `stored_crit_enabled` are the flags of the rule being updated.
+    fn for_update(
+        payload: &'a UpdateAlertRuleRequest,
+        stored_warn_enabled: bool,
+        stored_crit_enabled: bool,
+    ) -> Self {
+        Self {
+            comparator: payload.comparator.as_deref(),
+            cooldown_seconds: payload.cooldown_seconds,
+            warn: AlertLevelInput {
+                enabling: payload.warn_enabled == Some(true) && !stored_warn_enabled,
+                threshold_given: payload.warn_threshold.is_some(),
+            },
+            crit: AlertLevelInput {
+                enabling: payload.crit_enabled == Some(true) && !stored_crit_enabled,
+                threshold_given: payload.crit_threshold.is_some(),
+            },
+        }
+    }
+}
+
+/// Reject an alert rule the evaluator could not run as written (VEZHA-107), for the create and
+/// the update route alike and on both storage paths. Each refusal is a 400 whose text names the
+/// field and never repeats what the caller sent:
+///
+/// * `0x00050020` the comparator is not one the evaluator knows ([`alert_eval::Comparator`]: the
+///   list is the evaluator's own constant, there is no second copy); such a rule never fired,
+///   silently;
+/// * `0x00050021` the cooldown is outside [`ALERT_COOLDOWN_MIN_SECONDS`] ..=
+///   [`ALERT_COOLDOWN_MAX_SECONDS`];
+/// * `0x00050022` a level is enabled without a threshold in the request. A threshold used to
+///   default to 0, so "warning on, no threshold" meant "fire as soon as the average reaches 0".
+///   An explicit 0 is still a threshold.
+///
+/// The order of the thresholds is the next check, [`validate_alert_rule_threshold_order`]
+/// (VEZHA-115). Rules stored before these checks are not re-validated; the evaluator is unchanged.
+fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError> {
+    if let Some(comparator) = input.comparator
+        && alert_eval::Comparator::parse(comparator).is_none()
+    {
+        return Err(ApiError::bad_request(
+            0x00050020,
+            format!(
+                "comparator must be one of: {}",
+                alert_eval::Comparator::spellings()
+            ),
+        ));
+    }
+    if let Some(cooldown) = input.cooldown_seconds
+        && !(ALERT_COOLDOWN_MIN_SECONDS..=ALERT_COOLDOWN_MAX_SECONDS).contains(&cooldown)
+    {
+        return Err(ApiError::bad_request(
+            0x00050021,
+            format!(
+                "cooldownSeconds must be between {ALERT_COOLDOWN_MIN_SECONDS} and \
+                 {ALERT_COOLDOWN_MAX_SECONDS}"
+            ),
+        ));
+    }
+    for (level, enabled_field, threshold_field) in [
+        (input.warn, "warnEnabled", "warnThreshold"),
+        (input.crit, "critEnabled", "critThreshold"),
+    ] {
+        if level.enabling && !level.threshold_given {
+            return Err(ApiError::bad_request(
+                0x00050022,
+                format!("{threshold_field} is required when {enabled_field} is true"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The thresholds of a rule as the evaluator reads them (`alert_eval::evaluate_threshold`): the
+/// direction, and the threshold of each level that is switched on (`None`: the level is off, its
+/// stored threshold is not looked at).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AlertThresholds {
+    /// `None` for a text the evaluator does not know (a rule stored before VEZHA-107: it never
+    /// fires, so there is no order to keep).
+    comparator: Option<alert_eval::Comparator>,
+    warn: Option<i32>,
+    crit: Option<i32>,
+}
+
+impl AlertThresholds {
+    fn of_create(payload: &CreateAlertRuleRequest) -> Self {
+        Self {
+            comparator: alert_eval::Comparator::parse(&payload.comparator),
+            // a level that is on has a threshold here (0x00050022 refused it before otherwise)
+            warn: payload
+                .warn_enabled
+                .then(|| payload.warn_threshold.unwrap_or(0)),
+            crit: payload
+                .crit_enabled
+                .then(|| payload.crit_threshold.unwrap_or(0)),
+        }
+    }
+
+    fn of_rule(rule: &AlertRule) -> Self {
+        Self {
+            comparator: alert_eval::Comparator::parse(&rule.comparator),
+            warn: rule.warn_enabled.then_some(rule.warn_threshold),
+            crit: rule.crit_enabled.then_some(rule.crit_threshold),
+        }
+    }
+
+    /// What the rule will be once the update is applied: a field the request leaves out keeps
+    /// its stored value.
+    fn after_update(payload: &UpdateAlertRuleRequest, stored: &AlertRule) -> Self {
+        let comparator = payload.comparator.as_deref().unwrap_or(&stored.comparator);
+        let warn_enabled = payload.warn_enabled.unwrap_or(stored.warn_enabled);
+        let crit_enabled = payload.crit_enabled.unwrap_or(stored.crit_enabled);
+        Self {
+            comparator: alert_eval::Comparator::parse(comparator),
+            warn: warn_enabled.then(|| payload.warn_threshold.unwrap_or(stored.warn_threshold)),
+            crit: crit_enabled.then(|| payload.crit_threshold.unwrap_or(stored.crit_threshold)),
+        }
+    }
+
+    /// Both levels are on and the warning level is not strictly on the inner side of the
+    /// critical one, so the evaluator could never report it. It tests critical first and both
+    /// comparisons include the threshold (`>=` for Above, `<=` for Below): with warning at or
+    /// above critical (Above), or at or below it (Below), every average that reaches the warning
+    /// threshold has already reached the critical one. EQUAL thresholds are therefore refused
+    /// too: the warning level would be unreachable exactly as when it is misordered.
+    fn warning_is_unreachable(self) -> bool {
+        match (self.comparator, self.warn, self.crit) {
+            (Some(alert_eval::Comparator::Above), Some(warn), Some(crit)) => warn >= crit,
+            (Some(alert_eval::Comparator::Below), Some(warn), Some(crit)) => warn <= crit,
+            _ => false,
+        }
+    }
+}
+
+/// `0x00050025` (VEZHA-115): both levels of the rule are on and the warning threshold is not
+/// strictly below the critical one for an `Above` rule (strictly above it for a `Below` rule),
+/// equal values included ([`AlertThresholds::warning_is_unreachable`]). The text is fixed: it
+/// names the fields and repeats nothing the caller sent. A level that is off is not looked at.
+///
+/// `stored` is the rule being updated (`None` on create): a request that leaves the thresholds,
+/// the comparator and the switches as the stored rule has them is not refused, so a rule that
+/// was stored misordered before this check stays editable in its other fields (the edit form
+/// sends every field back, as it does for the group of VEZHA-108), and it is never rewritten.
+fn validate_alert_rule_threshold_order(
+    after: AlertThresholds,
+    stored: Option<AlertThresholds>,
+) -> Result<(), ApiError> {
+    if after.warning_is_unreachable() && stored != Some(after) {
+        return Err(ApiError::bad_request(
+            0x00050025,
+            "warnThreshold must be below critThreshold for an Above rule and above critThreshold \
+             for a Below rule when both levels are enabled",
+        ));
+    }
+    Ok(())
+}
+
+/// Every body check of an alert-rule UPDATE, in one place so the two storage paths can not
+/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107), then
+/// the order of the thresholds of the rule as it will be stored (VEZHA-115).
+/// Called only after the 404 and 403 gates, so a caller who may not touch the rule is never told
+/// what is wrong with the body. `stored` is the rule as it is stored now.
+fn validate_alert_rule_update(
+    payload: &UpdateAlertRuleRequest,
+    stored: &AlertRule,
+) -> Result<(), ApiError> {
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
+    validate_alert_rule_input(&AlertRuleInput::for_update(
+        payload,
+        stored.warn_enabled,
+        stored.crit_enabled,
+    ))?;
+    validate_alert_rule_threshold_order(
+        AlertThresholds::after_update(payload, stored),
+        Some(AlertThresholds::of_rule(stored)),
+    )
+}
+
+/// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
+/// one text for a group that does not exist and for a group of another cluster, so the answer
+/// never tells a caller whether a group id exists in a cluster that is not theirs. The text
+/// does not repeat the id.
+fn alert_rule_group_refusal() -> ApiError {
+    ApiError::bad_request(0x00050023, "groupId must be a group of this cluster")
+}
+
+/// The refusal of a `targetUserId` that is not a member of the rule's cluster (VEZHA-108); the
+/// text does not repeat the id.
+fn alert_rule_target_refusal() -> ApiError {
+    ApiError::bad_request(0x00050024, "targetUserId must be a member of this cluster")
+}
+
+/// What an alert-rule UPDATE does with a reference (`groupId`, `targetUserId`): the outer `None`
+/// is "not in the request" (keep the stored value), `Some(None)` is an explicit `null` (clear it),
+/// `Some(Some(id))` is a new value (VEZHA-119).
+type ReferenceChange = Option<Option<Uuid>>;
+
+/// The `groupId` and `targetUserId` of an alert-rule UPDATE as uuids; a value that is no uuid
+/// (an empty text included) is the same `invalid uuid` 400 the create route answers.
+fn parse_alert_rule_update_references(
+    payload: &UpdateAlertRuleRequest,
+) -> Result<(ReferenceChange, ReferenceChange), ApiError> {
+    let parse = |field: &Option<Option<String>>| -> Result<ReferenceChange, ApiError> {
+        field
+            .as_ref()
+            .map(|value| value.as_deref().map(parse_uuid).transpose())
+            .transpose()
+    };
+    Ok((parse(&payload.group_id)?, parse(&payload.target_user_id)?))
+}
+
+/// VEZHA-108, database store: a rule of `cluster_id` may only name a group of that cluster
+/// (`0x00050023`, the group first) and a target user who is a member of it (`0x00050024`).
+/// The membership is [`alert_eval::target_may_be_notified`], the very check the dispatch makes
+/// when the rule fires (owner, member, access-grant holder, platform admin), so a target this
+/// accepts is a target the dispatch will notify. Absent references are not looked at. Runs after
+/// the access gates and before anything is written.
+async fn check_alert_rule_references_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    group_id: Option<Uuid>,
+    target_user_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if let Some(group_id) = group_id {
+        let group = client
+            .query_opt(
+                "SELECT 1 FROM alert_rule_groups WHERE id = $1 AND cluster_id = $2",
+                &[&group_id, &cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to check the alert rule group", err))?;
+        if group.is_none() {
+            return Err(alert_rule_group_refusal());
+        }
+    }
+    if let Some(target) = target_user_id {
+        let member = alert_eval::target_may_be_notified(client, cluster_id, target)
+            .await
+            .map_err(|err| db_error("failed to check the alert rule target", err))?;
+        if !member {
+            return Err(alert_rule_target_refusal());
+        }
+    }
+    Ok(())
+}
+
+/// VEZHA-108, in-memory store (the same rules as [`check_alert_rule_references_db`]): the store
+/// has no rule groups at all (the group routes need the database), so every group id is
+/// unknown; a target is a member when it owns the cluster, is listed in it or is a platform
+/// admin (the store has no access grants).
+fn check_alert_rule_references_in_memory(
+    store: &Store,
+    cluster_id: Uuid,
+    group_id: Option<Uuid>,
+    target_user_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if group_id.is_some() {
+        return Err(alert_rule_group_refusal());
+    }
+    if let Some(target) = target_user_id {
+        let owner = store
+            .clusters
+            .get(&cluster_id)
+            .is_some_and(|cluster| cluster.owner_id == target);
+        let listed = store
+            .cluster_members
+            .get(&cluster_id)
+            .is_some_and(|members| members.contains_key(&target));
+        let platform_admin = store.users.get(&target).is_some_and(|user| user.is_admin);
+        if !(owner || listed || platform_admin) {
+            return Err(alert_rule_target_refusal());
+        }
+    }
+    Ok(())
+}
+
+/// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
+/// update route alike. A filter that does not parse used to be stored and then matched every
+/// label set. The message is a fixed reason and never echoes the filter. On create it runs
+/// before any lookup, so the in-memory and the database stores answer alike; on update it runs
+/// after the 404 / 403 gates with the rest of the body checks (VEZHA-107 TL).
+fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiError> {
+    match filter.map(alert_eval::validate_dimension_filter) {
+        Some(Err(reason)) => Err(ApiError::bad_request(
+            0x0005001F,
+            format!("invalid dimensionFilterJson: it {reason}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+// The audit rows of the writes of alert rules, rule groups and process favourites (VEZHA-106).
+//
+// Every successful write is ONE statement that also writes its audit row, the shape of
+// `ACKNOWLEDGE_INCIDENT_SQL` (VEZHA-124): the write is a data-modifying CTE and the
+// `audit_log` row reads FROM its `RETURNING`, so the row exists if and only if the write
+// changed a row (nothing for a refusal, a 404, a lost race, an `ON CONFLICT DO NOTHING`
+// duplicate). The pool shares one connection and runs no transactions, so a second statement
+// could not give "exactly one row" atomically. Policy on audit failure, as for acknowledge: a
+// failing audit insert fails the statement, so the caller gets the 500 of the write and
+// nothing was written (a retry is safe); it is not counted in `audit_write_failures`.
+//
+// The row carries the cluster STORED on the written row (never the path's), the actor, the
+// target id as `resource_id`, the client address (`extract_client_ip`, as acknowledge) and a
+// fixed detail of at most 64 characters (`left(.., 64)`): the metric key of a rule, the name
+// of a group or the display name of a favourite; never a channel config, a threshold, a
+// filter, a command line pattern or the body. The action is free text in the column (no CHECK,
+// no enum anywhere: the list route returns it verbatim, old rows are untouched), so the
+// values are additive: `CreateAlertRule` (the fixture's), `UpdateAlertRule`,
+// `DeleteAlertRule`, `CreateAlertRuleGroup`, `UpdateAlertRuleGroup`, `DeleteAlertRuleGroup`,
+// `CreateProcessFavorite`, `DeleteProcessFavorite`.
+
+/// `$1`..`$15` as the former INSERT, `$16` the client address (or NULL). Returns the number of
+/// rows written (`1`).
+const CREATE_ALERT_RULE_SQL: &str = "\
+WITH ins AS ( \
+  INSERT INTO alert_rules \
+  (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, \
+   warn_enabled, warn_threshold, crit_enabled, crit_threshold, \
+   cooldown_seconds, channels_json, target_user_id, group_id, created_at) \
+  VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::TEXT)::NUMERIC, $9, \
+          ($10::TEXT)::NUMERIC, $11, $12, $13, $14, $15) \
+  RETURNING id, user_id, cluster_id, metric_key \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), ins.cluster_id, ins.user_id, 'CreateAlertRule', 'AlertRule', ins.id, \
+         jsonb_build_object('metric', left(ins.metric_key, 64)), $16::text \
+  FROM ins \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// The update of a rule: `$1` the rule, the SET list of the route's own parameters, then the
+/// actor (`$actor_param`) and the client address (`$ip_param`). Written once the SET list is
+/// not empty (an empty one writes nothing, so no row).
+fn alert_rule_update_sql(set_clauses: &str, actor_param: u32, ip_param: u32) -> String {
+    format!(
+        "WITH upd AS ( \
+           UPDATE alert_rules SET {set_clauses} WHERE id = $1 \
+           RETURNING id, cluster_id, metric_key \
+         ), audit AS ( \
+           INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+           SELECT gen_random_uuid(), upd.cluster_id, ${actor_param}::uuid, 'UpdateAlertRule', 'AlertRule', upd.id, \
+                  jsonb_build_object('metric', left(upd.metric_key, 64)), ${ip_param}::text \
+           FROM upd \
+           RETURNING id \
+         ) \
+         SELECT count(*)::bigint AS written FROM audit"
+    )
+}
+
+/// `$1` the rule, `$2` the actor, `$3` the client address.
+const DELETE_ALERT_RULE_SQL: &str = "\
+WITH del AS ( \
+  DELETE FROM alert_rules WHERE id = $1::uuid \
+  RETURNING id, cluster_id, metric_key \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), del.cluster_id, $2::uuid, 'DeleteAlertRule', 'AlertRule', del.id, \
+         jsonb_build_object('metric', left(del.metric_key, 64)), $3::text \
+  FROM del \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// `$1`..`$6` the group (id, user, cluster, name, cooldown, channels), `$7` the client address.
+const CREATE_ALERT_RULE_GROUP_SQL: &str = "\
+WITH ins AS ( \
+  INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds, channels_json) \
+  VALUES ($1, $2, $3, $4, $5, $6) \
+  RETURNING id, user_id, cluster_id, name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), ins.cluster_id, ins.user_id, 'CreateAlertRuleGroup', 'AlertRuleGroup', ins.id, \
+         jsonb_build_object('name', left(ins.name, 64)), $7::text \
+  FROM ins \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// `$1` the group, `$2` name, `$3` cooldown, `$4` set channels, `$5` channels, `$6` the actor,
+/// `$7` the client address. Returns the updated group row (the audit row is written from it).
+/// A body that changes nothing (no name, no cooldown, no channels key: the UPDATE then only
+/// rewrites the row with its own values) is a no-op and writes no audit row, as an empty update
+/// of a rule writes no statement at all.
+const UPDATE_ALERT_RULE_GROUP_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE alert_rule_groups SET \
+      name = COALESCE($2, name), \
+      cooldown_seconds = COALESCE($3, cooldown_seconds), \
+      channels_json = CASE WHEN $4::BOOLEAN THEN $5::TEXT ELSE channels_json END \
+  WHERE id = $1 \
+  RETURNING id, user_id, cluster_id, name, cooldown_seconds, channels_json, created_at \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $6::uuid, 'UpdateAlertRuleGroup', 'AlertRuleGroup', upd.id, \
+         jsonb_build_object('name', left(upd.name, 64)), $7::text \
+  FROM upd \
+  WHERE $2::text IS NOT NULL OR $3::int IS NOT NULL OR $4::boolean \
+  RETURNING id \
+) \
+SELECT id, user_id, cluster_id, name, cooldown_seconds, channels_json, created_at FROM upd";
+
+/// `$1` the group, `$2` the actor, `$3` the client address.
+const DELETE_ALERT_RULE_GROUP_SQL: &str = "\
+WITH del AS ( \
+  DELETE FROM alert_rule_groups WHERE id = $1::uuid \
+  RETURNING id, cluster_id, name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), del.cluster_id, $2::uuid, 'DeleteAlertRuleGroup', 'AlertRuleGroup', del.id, \
+         jsonb_build_object('name', left(del.name, 64)), $3::text \
+  FROM del \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// `$1`..`$5` the favourite (id, user, cluster, pattern, display name), `$6` the client
+/// address. `ON CONFLICT DO NOTHING` inserts nothing for a duplicate and then writes no audit
+/// row; the number of rows written (`0` or `1`) is the route's "was it inserted".
+const CREATE_PROCESS_FAVORITE_SQL: &str = "\
+WITH ins AS ( \
+  INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name) \
+  VALUES ($1, $2, $3, $4, $5) \
+  ON CONFLICT DO NOTHING \
+  RETURNING id, user_id, cluster_id, display_name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), ins.cluster_id, ins.user_id, 'CreateProcessFavorite', 'ProcessFavorite', ins.id, \
+         jsonb_build_object('name', left(ins.display_name, 64)), $6::text \
+  FROM ins \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM ins";
+
+/// `$1` the favourite, `$2` the actor, `$3` the client address.
+const DELETE_PROCESS_FAVORITE_SQL: &str = "\
+WITH del AS ( \
+  DELETE FROM process_favorites WHERE id = $1::uuid \
+  RETURNING id, cluster_id, display_name \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), del.cluster_id, $2::uuid, 'DeleteProcessFavorite', 'ProcessFavorite', del.id, \
+         jsonb_build_object('name', left(del.display_name, 64)), $3::text \
+  FROM del \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
 async fn create_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6456,6 +7949,10 @@ async fn create_alert_rule(
 ) -> Result<(StatusCode, Json<AlertRuleResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
+    // Before any lookup, so the in-memory and the database stores answer alike (VEZHA-107, VEZHA-109).
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
+    validate_alert_rule_input(&AlertRuleInput::for_create(&payload))?;
+    validate_alert_rule_threshold_order(AlertThresholds::of_create(&payload), None)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -6485,6 +7982,7 @@ async fn create_alert_rule(
             .map(parse_uuid)
             .transpose()?;
         let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+        check_alert_rule_references_db(client, cluster_id, group_id, target_user_id).await?;
         let rule = AlertRule {
             id: Uuid::new_v4(),
             user_id: auth.user_id,
@@ -6493,9 +7991,9 @@ async fn create_alert_rule(
             dimension_filter_json: payload.dimension_filter_json,
             comparator: payload.comparator,
             warn_enabled: payload.warn_enabled,
-            warn_threshold: payload.warn_threshold,
+            warn_threshold: payload.warn_threshold.unwrap_or(0),
             crit_enabled: payload.crit_enabled,
-            crit_threshold: payload.crit_threshold,
+            crit_threshold: payload.crit_threshold.unwrap_or(0),
             cooldown_seconds: payload.cooldown_seconds.unwrap_or(300),
             channels_json: payload.channels_json,
             target_user_id,
@@ -6505,14 +8003,10 @@ async fn create_alert_rule(
         let warn_threshold_text = rule.warn_threshold.to_string();
         let crit_threshold_text = rule.crit_threshold.to_string();
 
+        let client_ip = extract_client_ip(&headers);
         client
             .execute(
-                "INSERT INTO alert_rules \
-                 (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, \
-                  warn_enabled, warn_threshold, crit_enabled, crit_threshold, \
-                  cooldown_seconds, channels_json, target_user_id, group_id, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::TEXT)::NUMERIC, $9, \
-                         ($10::TEXT)::NUMERIC, $11, $12, $13, $14, $15)",
+                CREATE_ALERT_RULE_SQL,
                 &[
                     &rule.id,
                     &rule.user_id,
@@ -6529,10 +8023,13 @@ async fn create_alert_rule(
                     &rule.target_user_id,
                     &rule.group_id,
                     &rule.created_at,
+                    &client_ip,
                 ],
             )
             .await
             .map_err(|err| db_error("failed to create alert rule", err))?;
+        // the evaluator of this node sees the new rule at once (VEZHA-114)
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule.cluster_id).await;
 
         let mut store = state.store.write().await;
         store.alert_rules.insert(rule.id, rule.clone());
@@ -6558,6 +8055,7 @@ async fn create_alert_rule(
         .map(parse_uuid)
         .transpose()?;
     let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+    check_alert_rule_references_in_memory(&store, cluster_id, group_id, target_user_id)?;
     let rule = AlertRule {
         id: Uuid::new_v4(),
         user_id: auth.user_id,
@@ -6566,9 +8064,9 @@ async fn create_alert_rule(
         dimension_filter_json: payload.dimension_filter_json,
         comparator: payload.comparator,
         warn_enabled: payload.warn_enabled,
-        warn_threshold: payload.warn_threshold,
+        warn_threshold: payload.warn_threshold.unwrap_or(0),
         crit_enabled: payload.crit_enabled,
-        crit_threshold: payload.crit_threshold,
+        crit_threshold: payload.crit_threshold.unwrap_or(0),
         cooldown_seconds: payload.cooldown_seconds.unwrap_or(300),
         channels_json: payload.channels_json,
         target_user_id,
@@ -6622,7 +8120,7 @@ async fn list_my_alert_rules(
 async fn update_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, rule_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, rule_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateAlertRuleRequest>,
 ) -> Result<Json<AlertRuleResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -6639,10 +8137,37 @@ async fn update_alert_rule(
             return Err(ApiError::not_found(0x00050005, "alert rule not found"));
         };
         let existing_rule = alert_rule_from_row(&existing);
+        // VEZHA-121: a rule of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, existing_rule.cluster_id, || {
+            ApiError::not_found(0x00050005, "alert rule not found")
+        })?;
 
         if existing_rule.user_id != auth.user_id && !auth.is_admin {
             return Err(ApiError::forbidden(0x00050006, "alert rule update denied"));
         }
+        require_cluster_access_db(client, existing_rule.cluster_id, &auth, || {
+            ApiError::forbidden(0x00050006, "alert rule update denied")
+        })
+        .await?;
+        // After the access check, on the request merged with the stored flags; nothing is
+        // written before it passes (VEZHA-107).
+        validate_alert_rule_update(&payload, &existing_rule)?;
+        // The references of the request, against the cluster the STORED rule belongs to
+        // (VEZHA-108); nothing is written before they pass. A groupId that is the one the rule
+        // already stores is not looked at: the edit form re-sends it, and a rule stored before
+        // the check (a foreign or dangling group) would otherwise never be editable again.
+        // A `null` clears and has nothing to check; a new non-empty value is checked as on create.
+        let (group_change, target_change) = parse_alert_rule_update_references(&payload)?;
+        let group_to_check = group_change
+            .flatten()
+            .filter(|group| existing_rule.group_id != Some(*group));
+        check_alert_rule_references_db(
+            client,
+            existing_rule.cluster_id,
+            group_to_check,
+            target_change.flatten(),
+        )
+        .await?;
 
         let mut set_clauses = Vec::new();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
@@ -6689,30 +8214,53 @@ async fn update_alert_rule(
             params.push(Box::new(v));
             idx += 1;
         }
-        if let Some(ref v) = payload.channels_json {
-            set_clauses.push(format!("channels_json = ${idx}"));
-            params.push(Box::new(v.clone()));
-            idx += 1;
+        // Absent keeps the column; an explicit null (or a blank channelsJson) writes NULL
+        // (VEZHA-119); a value is bound.
+        match channels_json_change(payload.channels_json.clone()) {
+            Some(Some(v)) => {
+                set_clauses.push(format!("channels_json = ${idx}"));
+                params.push(Box::new(v));
+                idx += 1;
+            }
+            Some(None) => set_clauses.push("channels_json = NULL".to_string()),
+            None => {}
         }
-        if let Some(ref v) = payload.group_id {
-            let gid = parse_uuid(v)?;
-            set_clauses.push(format!("group_id = ${idx}"));
-            params.push(Box::new(gid));
-            idx += 1;
+        match group_change {
+            Some(Some(gid)) => {
+                set_clauses.push(format!("group_id = ${idx}"));
+                params.push(Box::new(gid));
+                idx += 1;
+            }
+            Some(None) => set_clauses.push("group_id = NULL".to_string()),
+            None => {}
         }
-        let _ = idx;
-
+        match target_change {
+            Some(Some(target)) => {
+                set_clauses.push(format!("target_user_id = ${idx}"));
+                params.push(Box::new(target));
+                idx += 1;
+            }
+            Some(None) => set_clauses.push("target_user_id = NULL".to_string()),
+            None => {}
+        }
         if !set_clauses.is_empty() {
-            let sql = format!(
-                "UPDATE alert_rules SET {} WHERE id = $1",
-                set_clauses.join(", ")
-            );
+            // VEZHA-106: the update and its audit row are one statement (`alert_rule_update_sql`)
+            params.push(Box::new(auth.user_id));
+            params.push(Box::new(extract_client_ip(&headers)));
+            let sql = alert_rule_update_sql(&set_clauses.join(", "), idx, idx + 1);
             let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
                 params.iter().map(|p| p.as_ref() as _).collect();
             client
                 .execute(&sql, &param_refs)
                 .await
                 .map_err(|err| db_error("failed to update alert rule", err))?;
+            // an edit, a disable or an enable is seen by the evaluator of this node at once
+            // (VEZHA-114); the cluster is the one the STORED rule belongs to
+            alert_eval::announce_rules_changed(
+                state.nats_client.as_ref(),
+                existing_rule.cluster_id,
+            )
+            .await;
         }
 
         let updated_row = client
@@ -6731,14 +8279,48 @@ async fn update_alert_rule(
     }
 
     let mut store = state.store.write().await;
+    // Read first: the references are checked against the clusters of the store, which a
+    // mutable borrow of the rule would block (VEZHA-108).
+    let store = &mut *store;
     let rule = store
         .alert_rules
-        .get_mut(&rule_id)
+        .get(&rule_id)
         .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, rule.cluster_id, || {
+        ApiError::not_found(0x00050007, "alert rule not found")
+    })?;
 
     if rule.user_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
+    if !store
+        .clusters
+        .get(&rule.cluster_id)
+        .is_some_and(|cluster| has_cluster_access(store, cluster, &auth))
+    {
+        return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
+    }
+    // Same checks as the database path, before the first field is applied (VEZHA-107).
+    validate_alert_rule_update(&payload, rule)?;
+    // A group id that is no uuid is refused here too, not after the fields above it were
+    // applied (the database path parses it before it writes).
+    let (group_change, target_change) = parse_alert_rule_update_references(&payload)?;
+    // An unchanged groupId is not looked at (as on the database path); a `null` has nothing to
+    // check.
+    let group_to_check = group_change
+        .flatten()
+        .filter(|group| rule.group_id != Some(*group));
+    check_alert_rule_references_in_memory(
+        store,
+        rule.cluster_id,
+        group_to_check,
+        target_change.flatten(),
+    )?;
+    let rule = store
+        .alert_rules
+        .get_mut(&rule_id)
+        .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
 
     if let Some(v) = payload.metric_key {
         rule.metric_key = v;
@@ -6764,11 +8346,14 @@ async fn update_alert_rule(
     if let Some(v) = payload.cooldown_seconds {
         rule.cooldown_seconds = v;
     }
-    if let Some(v) = payload.channels_json {
-        rule.channels_json = Some(v);
+    if let Some(v) = channels_json_change(payload.channels_json) {
+        rule.channels_json = v;
     }
-    if let Some(ref v) = payload.group_id {
-        rule.group_id = Some(parse_uuid(v)?);
+    if let Some(v) = group_change {
+        rule.group_id = v;
+    }
+    if let Some(v) = target_change {
+        rule.target_user_id = v;
     }
 
     Ok(Json(alert_rule_to_response(rule)))
@@ -6777,7 +8362,7 @@ async fn update_alert_rule(
 async fn delete_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, rule_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, rule_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
@@ -6786,21 +8371,38 @@ async fn delete_alert_rule(
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
-            .query_opt("SELECT user_id FROM alert_rules WHERE id = $1", &[&rule_id])
+            .query_opt(
+                "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
+                &[&rule_id],
+            )
             .await
-            .map_err(|err| db_error("failed to load alert rule owner", err))?;
-        let owner_id = owner_row
-            .map(|row| row.get::<_, Uuid>("user_id"))
+            .map_err(|err| db_error("failed to load alert rule owner", err))?
             .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
+        let owner_id: Uuid = owner_row.get("user_id");
+        let rule_cluster: Uuid = owner_row.get("cluster_id");
+        // VEZHA-121: a rule of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, rule_cluster, || {
+            ApiError::not_found(0x00050009, "alert rule not found")
+        })?;
 
         if owner_id != auth.user_id && !auth.is_admin {
             return Err(ApiError::forbidden(0x0005000A, "alert rule delete denied"));
         }
+        require_cluster_access_db(client, rule_cluster, &auth, || {
+            ApiError::forbidden(0x0005000A, "alert rule delete denied")
+        })
+        .await?;
 
+        // VEZHA-106: the delete and its audit row are one statement
         client
-            .execute("DELETE FROM alert_rules WHERE id = $1", &[&rule_id])
+            .execute(
+                DELETE_ALERT_RULE_SQL,
+                &[&rule_id, &auth.user_id, &extract_client_ip(&headers)],
+            )
             .await
             .map_err(|err| db_error("failed to delete alert rule", err))?;
+        // the evaluator of this node stops using the rule at once (VEZHA-114)
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule_cluster).await;
 
         let mut store = state.store.write().await;
         store.alert_rules.remove(&rule_id);
@@ -6808,13 +8410,24 @@ async fn delete_alert_rule(
     }
 
     let mut store = state.store.write().await;
-    let owner_id = store
+    let (owner_id, rule_cluster) = store
         .alert_rules
         .get(&rule_id)
-        .map(|rule| rule.user_id)
+        .map(|rule| (rule.user_id, rule.cluster_id))
         .ok_or_else(|| ApiError::not_found(0x0005000B, "alert rule not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, rule_cluster, || {
+        ApiError::not_found(0x0005000B, "alert rule not found")
+    })?;
 
     if owner_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
+    }
+    if !store
+        .clusters
+        .get(&rule_cluster)
+        .is_some_and(|cluster| has_cluster_access(&store, cluster, &auth))
+    {
         return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
     }
 
@@ -6896,9 +8509,13 @@ async fn list_incidents_by_cluster(
 ) -> Result<Json<IncidentListResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * page_size;
+    let window = pagination::page_window(
+        query.page,
+        query.page_size,
+        20,
+        pagination::INCIDENT_MAX_PAGE_SIZE,
+    );
+    let (page, page_size, offset) = (window.page, window.page_size, window.offset);
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -6920,117 +8537,44 @@ async fn list_incidents_by_cluster(
             .await?
             .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
 
-        // Role-based filtering:
+        // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
         // Viewer: only global incidents
-        // Manager: global + own server incidents
+        // Manager: global + incidents of the rules (or rule groups) that target them (VEZHA-122)
         // Admin/Owner: all
-        let (total, rows) = match role.as_str() {
-            "Viewer" => {
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1 AND is_global = TRUE",
-                        &[&cluster_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents \
-                         WHERE cluster_id = $1 AND is_global = TRUE \
-                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-                        &[&cluster_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-            "Manager" => {
-                let user_id = auth.user_id;
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1 AND (is_global = TRUE \
-                         OR server_id IN ( \
-                           SELECT DISTINCT s.id FROM servers s \
-                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1))",
-                        &[&cluster_id, &user_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents \
-                         WHERE cluster_id = $1 AND (is_global = TRUE \
-                         OR server_id IN ( \
-                           SELECT DISTINCT s.id FROM servers s \
-                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1)) \
-                         ORDER BY created_at DESC LIMIT $3 OFFSET $4",
-                        &[&cluster_id, &user_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-            _ => {
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1",
-                        &[&cluster_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents WHERE cluster_id = $1 \
-                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-                        &[&cluster_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-        };
-
-        let mut items: Vec<IncidentResponse> = rows
-            .iter()
-            .map(incident_from_row)
-            .map(|incident| incident_to_response(&incident))
-            .collect();
-
-        // Resolve server display names
-        let server_ids: Vec<Uuid> = items
-            .iter()
-            .filter_map(|i| i.server_id.as_ref())
-            .filter_map(|s| Uuid::parse_str(s).ok())
-            .collect();
-        if !server_ids.is_empty() {
-            let name_rows = client
-                .query(
-                    "SELECT id, COALESCE(alias, hostname, name) AS display_name \
-                     FROM servers WHERE id = ANY($1)",
-                    &[&server_ids],
-                )
-                .await
-                .unwrap_or_default();
-            let name_map: HashMap<String, String> = name_rows
-                .iter()
-                .map(|r| {
-                    (
-                        r.get::<_, Uuid>("id").to_string(),
-                        r.get::<_, String>("display_name"),
-                    )
-                })
-                .collect();
-            for item in &mut items {
-                if let Some(ref sid) = item.server_id {
-                    item.server_name = name_map.get(sid).cloned();
-                }
-            }
+        let visibility =
+            incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
+        let filter = visibility.condition(2);
+        let bound_user = visibility.bound_user();
+        let mut filter_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&cluster_id];
+        if let Some(ref user_id) = bound_user {
+            filter_params.push(user_id);
         }
+        let count_sql = format!(
+            "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+             WHERE cluster_id = $1 AND {filter}"
+        );
+        let t = client
+            .query_one(count_sql.as_str(), &filter_params)
+            .await
+            .map_err(|err| db_error("count incidents", err))?;
+        let total = t.get::<_, i64>("total");
+        let list_sql = format!(
+            "{INCIDENT_WITH_SERVER_NAME_SQL} WHERE cluster_id = $1 AND {filter} \
+             ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
+            filter_params.len() + 1,
+            filter_params.len() + 2
+        );
+        let mut list_params = filter_params.clone();
+        list_params.push(&page_size);
+        list_params.push(&offset);
+        let rows = client
+            .query(list_sql.as_str(), &list_params)
+            .await
+            .map_err(|err| db_error("list incidents", err))?;
+
+        // VEZHA-120: the server name comes with the row (`INCIDENT_WITH_SERVER_NAME_SQL`), as on
+        // the by-id read and the acknowledge answer
+        let items: Vec<IncidentResponse> = rows.iter().map(incident_response_from_row).collect();
 
         return Ok(Json(IncidentListResponse {
             total,
@@ -7059,8 +8603,8 @@ async fn list_incidents_by_cluster(
     let total = all.len() as i64;
     let items = all
         .into_iter()
-        .skip(offset as usize)
-        .take(page_size as usize)
+        .skip(window.skip())
+        .take(window.take())
         .map(|i| incident_to_response(i))
         .collect();
 
@@ -7075,7 +8619,7 @@ async fn list_incidents_by_cluster(
 async fn get_incident(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<IncidentResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -7084,13 +8628,20 @@ async fn get_incident(
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         let incident_row = client
-            .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+            .query_opt(
+                format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
+                &[&incident_id],
+            )
             .await
             .map_err(|err| db_error("failed to load incident", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found(0x00040005, "incident not found"));
+            return Err(incident_visibility::incident_not_found(0x00040005));
         };
         let incident = incident_from_row(&incident_row);
+        // VEZHA-121: an incident of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+            incident_visibility::incident_not_found(0x00040005)
+        })?;
 
         let cluster_row = client
             .query_opt(
@@ -7112,18 +8663,18 @@ async fn get_incident(
         if !has_access {
             return Err(ApiError::forbidden(0x00040007, "incident access denied"));
         }
+        // VEZHA-123: what the list hides from this caller does not exist for them either
+        incident_visibility::ensure_incident_visible(
+            client,
+            &incident,
+            cluster.owner_id,
+            &auth,
+            0x00040005,
+            0x00040007,
+        )
+        .await?;
 
-        let mut resp = incident_to_response(&incident);
-        // Resolve server alias/name
-        if let Some(sid) = incident.server_id {
-            if let Ok(Some(srow)) = client.query_opt(
-                "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name FROM servers WHERE id = $1",
-                &[&sid],
-            ).await {
-                resp.server_name = Some(srow.get::<_, String>("display_name"));
-            }
-        }
-        return Ok(Json(resp));
+        return Ok(Json(incident_response_from_row(&incident_row)));
     }
 
     let store = state.store.read().await;
@@ -7131,6 +8682,10 @@ async fn get_incident(
         .incidents
         .get(&incident_id)
         .ok_or_else(|| ApiError::not_found(0x00040008, "incident not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+        ApiError::not_found(0x00040008, "incident not found")
+    })?;
 
     let cluster = store
         .clusters
@@ -7147,7 +8702,7 @@ async fn get_incident(
 async fn get_incident_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<IncidentEventResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -7160,9 +8715,13 @@ async fn get_incident_events(
             .await
             .map_err(|err| db_error("failed to load incident for events", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found(0x0004000B, "incident not found"));
+            return Err(incident_visibility::incident_not_found(0x0004000B));
         };
         let incident = incident_from_row(&incident_row);
+        // VEZHA-121: an incident of another cluster is an unknown id of this one
+        require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+            incident_visibility::incident_not_found(0x0004000B)
+        })?;
 
         let cluster_row = client
             .query_opt(
@@ -7184,6 +8743,16 @@ async fn get_incident_events(
         if !has_access {
             return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
         }
+        // VEZHA-123: what the list hides from this caller does not exist for them either
+        incident_visibility::ensure_incident_visible(
+            client,
+            &incident,
+            cluster.owner_id,
+            &auth,
+            0x0004000B,
+            0x0004000D,
+        )
+        .await?;
 
         let event_rows = client
             .query(
@@ -7212,6 +8781,10 @@ async fn get_incident_events(
         .incidents
         .get(&incident_id)
         .ok_or_else(|| ApiError::not_found(0x0004000E, "incident not found"))?;
+    // VEZHA-121: as on the database path
+    require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+        ApiError::not_found(0x0004000E, "incident not found")
+    })?;
 
     let cluster = store
         .clusters
@@ -7228,7 +8801,7 @@ async fn get_incident_events(
 async fn get_incident_metric_snapshots(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<IncidentMetricSnapshotResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -7245,9 +8818,13 @@ async fn get_incident_metric_snapshots(
         .await
         .map_err(|e| db_error("load incident for metrics", e))?;
     let Some(incident_row) = incident_row else {
-        return Err(ApiError::not_found(0x00040012, "incident not found"));
+        return Err(incident_visibility::incident_not_found(0x00040012));
     };
     let incident = incident_from_row(&incident_row);
+    // VEZHA-121: an incident of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&cluster_id, incident.cluster_id, || {
+        incident_visibility::incident_not_found(0x00040012)
+    })?;
 
     let cluster_row = client
         .query_opt(
@@ -7266,6 +8843,16 @@ async fn get_incident_metric_snapshots(
     if !has_access {
         return Err(ApiError::forbidden(0x00040014, "incident access denied"));
     }
+    // VEZHA-123: what the list hides from this caller does not exist for them either
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x00040012,
+        0x00040014,
+    )
+    .await?;
 
     // Determine cooldown from the alert rule that triggered this incident
     let cooldown_seconds: i64 = {
@@ -7368,6 +8955,46 @@ async fn get_incident_metric_snapshots(
     Ok(Json(snapshots))
 }
 
+/// The statement of `acknowledge_incident` (VEZHA-124). Parameters: `$1` incident, `$2` its
+/// cluster, `$3` the acknowledging user, `$4` the trusted client address of the audit row (or
+/// NULL).
+///
+/// ONE statement, so the acknowledgement and what records it are one atomic unit without a
+/// transaction (the pool's single connection is shared by every task, a `BEGIN` on it would
+/// capture their statements; the precedents are `ISSUE_LICENSE_SQL` and `redeem_join_otp_sql`):
+///
+/// * `acked` is the guarded UPDATE: it changes the row only while `acknowledged_at IS NULL`, so
+///   a second acknowledge (sequential, or a parallel session that waited on the row lock and
+///   re-checks the guard after the first commit) changes nothing and the first acknowledger and
+///   time stay.
+/// * `event` (the incident event of the kind `Acknowledged`, the evaluator's naming:
+///   `AlertTriggered`, `GroupAlertTriggered`, `AutoResolved`; the message names the user, as the
+///   incident's own `acknowledgedBy` does) and `audit` (the `AcknowledgeIncident` row the route
+///   always wrote) read FROM `acked`, so they are written if and only if the UPDATE changed a
+///   row: exactly once per incident, whatever the number of calls or sessions.
+///
+/// It returns one row, `changed` (1 for the call that acknowledged, 0 for every other). The
+/// answer of the route is the incident re-read by a following statement (a statement does not
+/// see its own writes, and a call that lost a race must see the winner's).
+const ACKNOWLEDGE_INCIDENT_SQL: &str = "\
+WITH acked AS ( \
+  UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $3::uuid \
+  WHERE id = $1::uuid AND cluster_id = $2::uuid AND acknowledged_at IS NULL \
+  RETURNING id \
+), event AS ( \
+  INSERT INTO incident_events (id, incident_id, event_type, message) \
+  SELECT gen_random_uuid(), acked.id, 'Acknowledged', 'Acknowledged by ' || $3::uuid::text \
+  FROM acked \
+  RETURNING id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), $2::uuid, $3::uuid, 'AcknowledgeIncident', 'Incident', acked.id, \
+         NULL, $4::text \
+  FROM acked \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS changed FROM acked";
+
 async fn acknowledge_incident(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -7421,13 +9048,21 @@ async fn acknowledge_incident(
     // Viewer cannot acknowledge
     match role.as_str() {
         "Viewer" => {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Manager",
+                "Viewer",
                 0x00040019,
                 "viewers cannot acknowledge incidents",
             ));
         }
         "Manager" if incident.is_global => {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                "Manager",
                 0x0004001A,
                 "managers cannot acknowledge global incidents",
             ));
@@ -7435,37 +9070,42 @@ async fn acknowledge_incident(
         _ => {}
     }
 
+    // VEZHA-124: what the list hides from this caller does not exist for them either (the
+    // role gates above answer first, as on the by-id reads)
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x00040018,
+        0x00040017,
+    )
+    .await?;
+
+    // VEZHA-124: the acknowledgement, its incident event and its audit row are ONE statement
+    // that writes the event and the row only if it changed the incident: a second acknowledge
+    // (or a parallel one) changes and records nothing
+    let ip = extract_client_ip(&headers);
     client
-        .execute(
-            "UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $1 \
-             WHERE id = $2 AND acknowledged_at IS NULL",
-            &[&auth.user_id, &incident_id],
+        .query_one(
+            ACKNOWLEDGE_INCIDENT_SQL,
+            &[&incident_id, &cluster_id, &auth.user_id, &ip],
         )
         .await
         .map_err(|err| db_error("failed to acknowledge incident", err))?;
 
-    // Re-read updated incident
+    // Re-read the incident (the statement does not see its own writes; a call that lost a race
+    // reads the winner's acknowledgement)
     let updated_row = client
-        .query_one("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+        .query_one(
+            format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
+            &[&incident_id],
+        )
         .await
         .map_err(|err| db_error("failed to reload incident", err))?;
-    let updated = incident_from_row(&updated_row);
 
-    // Audit log
-    let ip = extract_client_ip(&headers);
-    write_audit_log(
-        client,
-        cluster_id,
-        auth.user_id,
-        "AcknowledgeIncident",
-        "Incident",
-        Some(incident_id),
-        None,
-        ip.as_deref(),
-    )
-    .await;
-
-    Ok(Json(incident_to_response(&updated)))
+    // VEZHA-120: the same server name as the list and the by-id read (one select)
+    Ok(Json(incident_response_from_row(&updated_row)))
 }
 
 async fn get_cluster_stats(
@@ -7602,7 +9242,7 @@ enum ChannelInsert {
 /// types are not counted).
 ///
 /// The column set follows the table the database really has (a `config_json` or a `config` column,
-/// with or without `created_at` and `verified`), as before VEZHA-201.
+/// with or without `created_at`, `verified` and (VEZHA-117) `display_name`), as before VEZHA-201.
 ///
 /// Check and insert are ONE statement (`INSERT ... SELECT ... WHERE count < N`): within one backend
 /// process, whose requests share one database connection, the statements run one after the other
@@ -7617,6 +9257,7 @@ async fn insert_notification_channel(
 ) -> Result<ChannelInsert, ApiError> {
     let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
     let has_verified = column_exists(client, "notification_channels", "verified").await?;
+    let has_display_name = column_exists(client, "notification_channels", "display_name").await?;
     let (config_column, config_value) =
         if column_exists(client, "notification_channels", "config_json").await? {
             ("config_json", "$4::text")
@@ -7653,6 +9294,13 @@ async fn insert_notification_channel(
         columns.push("created_at");
         params.push(&channel.created_at);
         values.push(format!("${}::timestamptz", params.len()));
+    }
+    // VEZHA-117: the display name given at create is stored by this same INSERT (it used to be
+    // echoed in the answer and dropped; only PUT display-name stored one). NULL when none was sent.
+    if has_display_name {
+        columns.push("display_name");
+        params.push(&channel.display_name);
+        values.push(format!("${}::text", params.len()));
     }
     params.push(&cap);
     // A table without a `verified` column (a shape the start-up script never leaves behind, but
@@ -7711,36 +9359,20 @@ async fn create_notification_channel(
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if !is_valid_channel_type(&payload.channel_type) {
-        return Err(ApiError::bad_request(
-            0x00060001,
-            "invalid notification channel type",
-        ));
-    }
-
-    // For Email channels, auto-build config_json from email field
-    let config_json = if payload.channel_type == "Email" {
-        if let Some(ref email) = payload.email {
-            if !email.contains('@') || !email.contains('.') {
-                return Err(ApiError::bad_request(0x00060002, "invalid email address"));
-            }
-            // TASK-039-K — use serde_json instead of hand-building the
-            // JSON. The previous `format!("{{\"email\":\"{}\"}}", ...)`
-            // only stripped `"` and would leave backslashes (or any
-            // future surrogate-pair input) breaking the parser when
-            // read back. serde_json escapes correctly per RFC 8259.
-            serde_json::json!({ "email": email }).to_string()
-        } else if !payload.config_json.is_empty() {
-            payload.config_json.clone()
-        } else {
-            return Err(ApiError::bad_request(
-                0x00060003,
-                "email address is required for Email channels",
-            ));
-        }
-    } else {
-        payload.config_json.clone()
-    };
+    // VEZHA-127: the type (any ASCII case, stored as `Email` / `Telegram`), the size of the config
+    // and the config of that type are decided by `channel_config` before anything is stored. For an
+    // Email channel the config is built from the `email` field when it is sent (TASK-039-K: with
+    // serde_json, which escapes per RFC 8259). The refusals are fixed texts: nothing the caller
+    // submitted is repeated in them.
+    let channel_config::ValidChannel {
+        channel_type,
+        config_json,
+    } = channel_config::validate_new_channel(
+        &payload.channel_type,
+        payload.email.as_deref(),
+        &payload.config_json,
+    )
+    .map_err(|refusal| ApiError::bad_request(refusal.code(), refusal.message()))?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -7749,7 +9381,7 @@ async fn create_notification_channel(
         let channel = NotificationChannel {
             id: Uuid::new_v4(),
             user_id: auth.user_id,
-            channel_type: payload.channel_type,
+            channel_type: channel_type.to_string(),
             config_json,
             display_name: payload.display_name.clone(),
             verified: false,
@@ -7775,7 +9407,7 @@ async fn create_notification_channel(
     let channel = NotificationChannel {
         id: Uuid::new_v4(),
         user_id: auth.user_id,
-        channel_type: payload.channel_type,
+        channel_type: channel_type.to_string(),
         config_json,
         display_name: payload.display_name,
         verified: false,
@@ -7826,6 +9458,39 @@ async fn list_notification_channels(
     Ok(Json(channels))
 }
 
+/// VEZHA-126: the ONE ownership decision of the four routes that take a channel id (delete,
+/// PUT display-name, send-otp, verify-otp). A channel that exists but belongs to someone else is
+/// answered exactly like an unknown id (same status, code and text: there is no existence oracle),
+/// for every caller that is not its owner. `channel_owner` is `None` for an unknown id.
+/// `platform_admin_may` is the delete route's override, which is pinned and is not given to the
+/// other three (a platform admin mailing a code to, or verifying one for, a user's address is an
+/// owner decision, see TESTING.md). `not_found_code` is the route's own code for "no such channel",
+/// so a route's answer for an unknown id is exactly what it was before.
+fn require_channel_owner(
+    channel_owner: Option<Uuid>,
+    auth: &AuthContext,
+    platform_admin_may: bool,
+    not_found_code: u64,
+) -> Result<(), ApiError> {
+    match channel_owner {
+        Some(owner) if owner == auth.user_id || (platform_admin_may && auth.is_admin) => Ok(()),
+        _ => Err(ApiError::not_found(not_found_code, "channel not found")),
+    }
+}
+
+/// `require_channel_owner` for a channel row loaded with its `user_id` column: the row of a
+/// channel the caller may act on.
+fn owned_channel_row(
+    row: Option<tokio_postgres::Row>,
+    auth: &AuthContext,
+    platform_admin_may: bool,
+    not_found_code: u64,
+) -> Result<tokio_postgres::Row, ApiError> {
+    let owner = row.as_ref().map(|row| row.get::<_, Uuid>("user_id"));
+    require_channel_owner(owner, auth, platform_admin_may, not_found_code)?;
+    row.ok_or_else(|| ApiError::not_found(not_found_code, "channel not found"))
+}
+
 async fn delete_notification_channel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -7844,13 +9509,7 @@ async fn delete_notification_channel(
             )
             .await
             .map_err(|err| db_error("failed to load channel owner", err))?;
-        let owner_id = owner_row
-            .map(|row| row.get::<_, Uuid>("user_id"))
-            .ok_or_else(|| ApiError::not_found(0x00060005, "channel not found"))?;
-
-        if owner_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden(0x00060006, "channel delete denied"));
-        }
+        owned_channel_row(owner_row, &auth, true, 0x00060005)?;
 
         client
             .execute(
@@ -7881,15 +9540,11 @@ async fn delete_notification_channel(
     }
 
     let mut store = state.store.write().await;
-    let channel = store
+    let channel_owner = store
         .notification_channels
         .get(&channel_id)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found(0x00060007, "channel not found"))?;
-
-    if channel.user_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x00060008, "channel delete denied"));
-    }
+        .map(|channel| channel.user_id);
+    require_channel_owner(channel_owner, &auth, true, 0x00060007)?;
 
     store.notification_channels.remove(&channel_id);
     Ok(StatusCode::NO_CONTENT)
@@ -8047,10 +9702,11 @@ fn email_verify_address_key(address: &str) -> String {
 /// the dots of the local part and the `googlemail.com` alias. Over-folding is harmless (a
 /// verification mail is delayed, never lost; two real mailboxes `a+x@corp` and `a+y@corp` share an
 /// allowance); under-folding is the hole. What is NOT folded, because its meaning belongs to the
-/// provider: dots elsewhere, `-tag` or sub-domain addressing, Unicode and punycode spellings of a
-/// domain; the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those.
+/// provider: dots elsewhere, `-tag` or sub-domain addressing (Workspace dots, an owner decision,
+/// VEZHA-236); the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those. The
+/// Unicode spelling of a domain IS folded to its punycode spelling (`fold_domain`, VEZHA-236).
 fn canonical_mailbox(local: &str, domain: &str) -> String {
-    let mut domain = domain.to_lowercase();
+    let mut domain = fold_domain(domain);
     let mut local = local.to_lowercase();
     let unquoted = local
         .strip_prefix('"')
@@ -8070,12 +9726,35 @@ fn canonical_mailbox(local: &str, domain: &str) -> String {
     format!("{local}@{domain}")
 }
 
+/// The domain of a mailbox as the per-address cap sees it (VEZHA-236): lower case, and a Unicode
+/// domain in its ASCII (punycode) spelling, so `bücher.example` and `xn--bcher-kva.example` are one
+/// domain (lettre validates a domain with IDNA but keeps the text as written, so without this each
+/// spelling of one domain was an address of its own with its own allowance).
+///
+/// An all-ASCII domain is only lower-cased, exactly as before: no stored key of an ASCII address
+/// changes, and an `xn--` label that is not valid punycode stays as it stands (the same key as
+/// today). A trailing dot never gets here: the `Mailbox` parser refuses it, so that text is never
+/// mailed and is keyed as it stands, as before (the key test pins it). Only a
+/// domain with a non-ASCII character goes through IDNA (UTS 46: it folds case, composed and
+/// decomposed forms, full-width characters). The raw text is converted, not the lower-cased one,
+/// because the UTS 46 mapping is the one that knows the final sigma and the like. A domain IDNA
+/// refuses cannot be mailed (lettre refused it too, or `Mailbox` parsing failed and this is never
+/// reached) and keeps the lower-cased text, the key it had before.
+fn fold_domain(domain: &str) -> String {
+    let lower = domain.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    idna::domain_to_ascii(domain).unwrap_or(lower)
+}
+
 /// What `reserve_email_verify_send` decided.
 enum SendReservation {
     /// The send is recorded; it may go ahead.
     Reserved,
-    /// The address has had its share of mails in the last hour or day; nothing was recorded.
-    Refused,
+    /// The address has had its share of mails in the last hour or day; nothing was recorded. The
+    /// seconds until the window that tripped lets its oldest send go (VEZHA-234, `Retry-After`).
+    Refused { retry_after_secs: u64 },
 }
 
 /// Records one verification mail to `address`, unless the address has already had
@@ -8089,10 +9768,12 @@ enum SendReservation {
 /// from the row. Rows of addresses idle for a day are then deleted (any send does it; the table
 /// is bounded by the addresses mailed in the last day).
 ///
-/// A send counts when it is ATTEMPTED, before the code is stored and the mail is handed to SMTP
-/// (VEZHA-103: a refused mail has already stored its code and started the resend guard, so the
-/// attempt is what costs the platform and the address owner something; a failed delivery is not
-/// refunded). `now` is a parameter so the sliding window can be tested without waiting.
+/// A send counts when it is ATTEMPTED, before the mail is handed to SMTP (and so before the code
+/// is stored, which VEZHA-103 moved to after the mail): the attempt is what costs the platform and
+/// the address owner something, so a failed delivery is not refunded (the code of a refused mail
+/// is no longer stored and does not start the resend guard, but the cap still counts it: a relay
+/// that refuses must not be a free probe). `now` is a parameter so the sliding window can be
+/// tested without waiting.
 async fn reserve_email_verify_send(
     client: &tokio_postgres::Client,
     address: &str,
@@ -8179,19 +9860,35 @@ async fn reserve_in_send_log(
     per_day: i64,
 ) -> Result<SendReservation, ApiError> {
     let (table, key_column) = log.names();
-    let hour_ago = datetime::minus_seconds(now, 60 * 60);
-    let day_ago = datetime::minus_seconds(now, 24 * 60 * 60);
-    let reserved = client
-        .query_opt(
+    let hour_ago = datetime::minus_seconds(now, SEND_LOG_HOUR_SECS);
+    let day_ago = datetime::minus_seconds(now, SEND_LOG_DAY_SECS);
+    // VEZHA-234: the same statement also reads, from the log as it stood when the statement began
+    // (`prior`: one aggregate row whether or not the key has a row), how many sends each window
+    // counts and the oldest of them, so a refusal can say when the window that tripped lets one
+    // go. No second round trip, and the decision is still the upsert's `WHERE` alone: the CTE only
+    // informs the wait.
+    let row = client
+        .query_one(
             &format!(
-                "INSERT INTO {table} AS s ({key_column}, sent_at, last_sent_at) \
-                 VALUES ($1, ARRAY[$2::timestamptz], $2) \
-                 ON CONFLICT ({key_column}) DO UPDATE \
-                 SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
-                     last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
-                 WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
-                   AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
-                 RETURNING 1"
+                "WITH prior AS ( \
+                   SELECT count(*) FILTER (WHERE t > $3::timestamptz) AS hour_count, \
+                          min(t) FILTER (WHERE t > $3::timestamptz) AS hour_oldest, \
+                          count(*) FILTER (WHERE t > $4::timestamptz) AS day_count, \
+                          min(t) FILTER (WHERE t > $4::timestamptz) AS day_oldest \
+                   FROM {table} AS p CROSS JOIN LATERAL unnest(p.sent_at) AS t \
+                   WHERE p.{key_column} = $1), \
+                 attempt AS ( \
+                   INSERT INTO {table} AS s ({key_column}, sent_at, last_sent_at) \
+                   VALUES ($1, ARRAY[$2::timestamptz], $2) \
+                   ON CONFLICT ({key_column}) DO UPDATE \
+                   SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
+                       last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
+                   WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
+                     AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
+                   RETURNING 1) \
+                 SELECT EXISTS (SELECT 1 FROM attempt) AS reserved, \
+                        prior.hour_count, prior.hour_oldest, prior.day_count, prior.day_oldest \
+                 FROM prior"
             ),
             &[key, &now, &hour_ago, &day_ago, &per_hour, &per_day],
         )
@@ -8207,11 +9904,63 @@ async fn reserve_in_send_log(
     {
         warn!(%e, "failed to purge old verification-mail records");
     }
-    Ok(if reserved.is_some() {
-        SendReservation::Reserved
-    } else {
-        SendReservation::Refused
+    if row.get::<_, bool>("reserved") {
+        return Ok(SendReservation::Reserved);
+    }
+    let hour_count: i64 = row.get("hour_count");
+    let day_count: i64 = row.get("day_count");
+    let hour_oldest: Option<Timestamp> = row.get("hour_oldest");
+    let day_oldest: Option<Timestamp> = row.get("day_oldest");
+    Ok(SendReservation::Refused {
+        retry_after_secs: send_log_retry_after_secs(
+            now,
+            hour_oldest.filter(|_| hour_count >= per_hour),
+            day_oldest.filter(|_| day_count >= per_day),
+            hour_oldest,
+            day_oldest,
+        ),
     })
+}
+
+/// The window of the hourly and of the daily cap, in seconds.
+const SEND_LOG_HOUR_SECS: i64 = 60 * 60;
+const SEND_LOG_DAY_SECS: i64 = 24 * 60 * 60;
+
+/// `Retry-After` of a refused send (VEZHA-234): the seconds until the OLDEST send the window that
+/// tripped counts leaves that window, rounded up, at least 1. `hour_tripped` / `day_tripped` hold
+/// that window's oldest counted send when its cap is reached, else `None`; when both are, the
+/// larger wait wins (a send is admitted only with both windows below their caps). The caps keep a
+/// window at or below its cap, so the oldest send is the one whose leaving frees a place.
+///
+/// Neither tripped (the upsert refused although the snapshot of the same statement counted below
+/// both caps: a concurrent send committed in between): the wait is the shorter of the windows'
+/// oldest sends, so never more than the truth, and 1 s when the log holds nothing older.
+fn send_log_retry_after_secs(
+    now: Timestamp,
+    hour_tripped: Option<Timestamp>,
+    day_tripped: Option<Timestamp>,
+    hour_oldest: Option<Timestamp>,
+    day_oldest: Option<Timestamp>,
+) -> u64 {
+    let wait = |oldest: Timestamp, window_secs: i64| -> u64 {
+        let remaining_ms = window_secs * 1000 - datetime::millis_between(now, oldest);
+        u64::try_from((remaining_ms + 999).div_euclid(1000)).unwrap_or(0)
+    };
+    let tripped = [
+        hour_tripped.map(|oldest| wait(oldest, SEND_LOG_HOUR_SECS)),
+        day_tripped.map(|oldest| wait(oldest, SEND_LOG_DAY_SECS)),
+    ];
+    let secs = tripped.into_iter().flatten().max().unwrap_or_else(|| {
+        [
+            hour_oldest.map(|oldest| wait(oldest, SEND_LOG_HOUR_SECS)),
+            day_oldest.map(|oldest| wait(oldest, SEND_LOG_DAY_SECS)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(1)
+    });
+    secs.max(1)
 }
 
 /// What `take_lifetime_verify_attempt` found.
@@ -8277,6 +10026,37 @@ struct MessageResponse {
     message: String,
 }
 
+/// The right to mail a verification code for one channel (VEZHA-103). Taken before the mail
+/// goes out and given back when the value is dropped, on every path out of `send_channel_otp`,
+/// the dropping of a cancelled request included.
+struct OtpSendSlot {
+    in_flight: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+    channel_id: Uuid,
+}
+
+impl OtpSendSlot {
+    /// `None` while another send for the channel is on its way.
+    fn take(
+        in_flight: &Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+        channel_id: Uuid,
+    ) -> Option<Self> {
+        let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(channel_id).then(|| Self {
+            in_flight: Arc::clone(in_flight),
+            channel_id,
+        })
+    }
+}
+
+impl Drop for OtpSendSlot {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.channel_id);
+    }
+}
+
 async fn send_channel_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -8305,13 +10085,7 @@ async fn send_channel_otp(
         )
         .await
         .map_err(|e| db_error("failed to load channel", e))?;
-    let Some(row) = row else {
-        return Err(ApiError::not_found(0x0006000B, "channel not found"));
-    };
-    let ch_user_id: Uuid = row.get("user_id");
-    if ch_user_id != auth.user_id {
-        return Err(ApiError::forbidden(0x0006000C, "channel access denied"));
-    }
+    let row = owned_channel_row(row, &auth, false, 0x0006000B)?;
     let ch_type: String = row.get("type");
     if ch_type != "Email" {
         return Err(ApiError::bad_request(
@@ -8335,6 +10109,21 @@ async fn send_channel_otp(
     if locked_until.is_some_and(|until| until > datetime::now()) {
         return Err(email_verify_locked_error());
     }
+
+    // VEZHA-103: the code is stored only AFTER the relay accepted the mail (below), so the guard
+    // below cannot see a send that is still on its way. One send per channel at a time closes that
+    // gap: a second request for the channel while one is mailing gets the guard's own answer, and
+    // (like any refusal of the guard) takes nothing from the caps. Held until this function ends,
+    // however it ends (an error, or the client giving up and the request being dropped), so
+    // after the code is stored. Taken BEFORE the guard is read (QA): a request that read the guard
+    // while no code was stored and took the slot only after the send ahead of it had stored its
+    // code and given the slot back would mail a second code.
+    let Some(_send_slot) = OtpSendSlot::take(&state.otp_sends_in_flight, channel_id) else {
+        return Err(ApiError::bad_request(
+            0x0006000F,
+            "verification code already sent, please wait",
+        ));
+    };
 
     // Rate limit: check if OTP was sent recently
     {
@@ -8364,31 +10153,85 @@ async fn send_channel_otp(
     // nobody costs the user nothing; if the address is taken first and the user then refuses, the
     // address would lose an allowance to a mail that was never sent. The answers carry neither the
     // address nor the counts.
-    let now = datetime::now();
+    //
+    // VEZHA-235, BEFORE those: the platform-wide limits (per source, per recipient domain, and the
+    // global daily ceiling; see `verification_mail_guard`), cheapest first. A request they refuse
+    // has taken nothing from the user's allowance, and what they took is given back when the
+    // user's or the address's cap then refuses the request, so a mail that is never sent does not
+    // use up the ceiling everybody shares.
+    let guard = &state.verification_mail;
+    let now = guard.now();
     let user_id = auth.user_id;
-    if let SendReservation::Refused = reserve_user_verify_send(client, user_id, now).await? {
-        return Err(ApiError::too_many_requests(
-            0x0006001C,
-            "too many verification codes requested, try again later",
-        ));
+    let source_key = guard.source_key(&state.client_ip, &headers, now);
+    let domain_key = verification_mail_guard::recipient_domain_key(&email);
+    let permit = guard
+        .admit(
+            client,
+            source_key.as_deref(),
+            domain_key.as_deref(),
+            user_id,
+            now,
+        )
+        .await?;
+    match reserve_user_verify_send(client, user_id, now).await {
+        Ok(SendReservation::Reserved) => {}
+        Ok(SendReservation::Refused { retry_after_secs }) => {
+            guard.release(client, permit).await;
+            return Err(ApiError::too_many_requests(
+                0x0006001C,
+                "too many verification codes requested, try again later",
+            )
+            .with_retry_after(retry_after_secs));
+        }
+        Err(e) => {
+            guard.release(client, permit).await;
+            return Err(e);
+        }
     }
     match reserve_email_verify_send(client, &email, now).await {
         Ok(SendReservation::Reserved) => {}
-        Ok(SendReservation::Refused) => {
+        Ok(SendReservation::Refused { retry_after_secs }) => {
             refund_user_verify_send(client, user_id, now).await;
+            guard.release(client, permit).await;
             return Err(ApiError::too_many_requests(
                 0x00060019,
                 "too many verification codes requested for this address, try again later",
-            ));
+            )
+            .with_retry_after(retry_after_secs));
         }
         Err(e) => {
             // Nothing was recorded for the address, nothing is mailed.
             refund_user_verify_send(client, user_id, now).await;
+            guard.release(client, permit).await;
             return Err(e);
         }
     }
 
     let otp = generate_numeric_otp();
+
+    // VEZHA-103: MAIL FIRST, STORE AFTER. A code is valid only once it is stored, so it is stored
+    // only once the relay has accepted the mail: a refused, dropped or timed-out delivery leaves no
+    // code that nobody received and does not start the resend guard (the user can ask again at
+    // once). No rollback is needed, because nothing was written before the mail went out (the pool
+    // shares one connection and has no transactions to roll back in).
+    //
+    // The caps above are NOT given back for a failed delivery (decision, unchanged since
+    // VEZHA-201/235: a send counts when it is attempted, see `reserve_email_verify_send`): a relay
+    // that refuses or stalls must not be a way to probe or use the platform's mail limits for free.
+    // The retry the user can now make at once is therefore paid for like any other attempt.
+    //
+    // The window the other way round: the relay accepted the mail and storing the code then fails
+    // (the database errors, or the client goes away and the request is dropped between the two
+    // steps). The user holds a code that is not stored, so it never verifies anything (`verify-otp`
+    // reads the stored code only); the answer to a failed store is the usual 500, the resend guard
+    // is not started, and asking again mails a new code. The unsafe direction (a valid code nobody
+    // received) cannot happen.
+    let body = format!(
+        "Your Vezha verification code is: {otp}\n\n\
+         This code expires in 10 minutes."
+    );
+    send_verification_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
+
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
 
     // Persist OTP
@@ -8413,13 +10256,6 @@ async fn send_channel_otp(
             },
         );
     }
-
-    // Send email
-    let body = format!(
-        "Your Vezha verification code is: {otp}\n\n\
-         This code expires in 10 minutes."
-    );
-    send_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
 
     Ok(Json(MessageResponse {
         message: "Verification code sent".to_string(),
@@ -8452,13 +10288,7 @@ async fn verify_channel_otp(
         )
         .await
         .map_err(|e| db_error("failed to load channel", e))?;
-    let Some(row) = row else {
-        return Err(ApiError::not_found(0x00060012, "channel not found"));
-    };
-    let ch_user_id: Uuid = row.get("user_id");
-    if ch_user_id != auth.user_id {
-        return Err(ApiError::forbidden(0x00060013, "channel access denied"));
-    }
+    let row = owned_channel_row(row, &auth, false, 0x00060012)?;
 
     // VEZHA-201: a locked channel is refused before anything is read or counted (no per-code
     // attempt is spent on it), the same for the right code and a wrong one. This read only saves
@@ -8606,14 +10436,23 @@ async fn get_audit_by_cluster(
             .await?
             .unwrap_or(u8::MAX);
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster_id),
+                "Admin",
+                role_label(Some(caller_rank)),
                 0x00070005,
                 "Admin or Owner role required to read the audit log",
             ));
         }
 
-        let page = query.page.unwrap_or(1).max(1);
-        let page_size = query.page_size.unwrap_or(50).max(1);
+        let window = pagination::page_window_u32(
+            query.page,
+            query.page_size,
+            50,
+            pagination::LIST_MAX_PAGE_SIZE,
+        );
+        let (page, page_size) = (window.page_u32(), window.page_size_u32());
         let from = parse_optional_datetime(query.from.as_deref())?;
         let to = parse_optional_datetime(query.to.as_deref())?;
 
@@ -8640,8 +10479,7 @@ async fn get_audit_by_cluster(
             .map_err(|err| db_error("failed to count audit entries", err))?;
         let total_count = total_row.get::<_, i64>("total");
         let total = total_count.clamp(0, i64::from(u32::MAX)) as u32;
-        let limit = i64::from(page_size);
-        let offset = i64::from(page.saturating_sub(1)) * limit;
+        let (limit, offset) = (window.page_size, window.offset);
 
         let rows = client
             .query(
@@ -8703,17 +10541,28 @@ async fn get_audit_by_cluster(
     }
     let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).unwrap_or(u8::MAX);
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
             0x00070006,
             "Admin or Owner role required to read the audit log",
         ));
     }
 
     let _ = (&query.from, &query.to);
+    // the same clamps as the database path echo (VEZHA-130)
+    let window = pagination::page_window_u32(
+        query.page,
+        query.page_size,
+        50,
+        pagination::LIST_MAX_PAGE_SIZE,
+    );
     let response = AuditResponse {
         total: 0,
-        page: query.page.unwrap_or(1),
-        page_size: query.page_size.unwrap_or(50),
+        page: window.page_u32(),
+        page_size: window.page_size_u32(),
         items: Vec::new(),
     };
 
@@ -8804,6 +10653,8 @@ async fn list_admin_clusters_db(
                  (SELECT COUNT(*) FROM licenses l \
                   WHERE l.customer_id = c.owner_id \
                   AND l.is_active = true \
+                  AND l.paused_at IS NULL \
+                  AND l.cancelled_at IS NULL \
                   AND l.deleted_at IS NULL) \
                   AS active_license_count, \
                  (SELECT COUNT(*) FROM alert_rules ar \
@@ -8828,6 +10679,8 @@ async fn list_admin_clusters_db(
                  (SELECT COUNT(*) FROM licenses l \
                   WHERE l.customer_id = c.owner_id \
                   AND l.is_active = true \
+                  AND l.paused_at IS NULL \
+                  AND l.cancelled_at IS NULL \
                   AND l.deleted_at IS NULL) \
                   AS active_license_count, \
                  (SELECT COUNT(*) FROM alert_rules ar \
@@ -8887,12 +10740,27 @@ async fn list_admin_clusters_db(
         .await
         .map_err(|e| db_error("failed to list admin cluster servers", e))?;
 
+    // The active licence of each listed server is the one the admin server list shows
+    // (VEZHA-100: `listed_licences_of_servers`, the entitlement check's predicate), in the same
+    // spelling; a server that holds none stays `null` (VEZHA-93).
+    let listed_server_ids: Vec<Uuid> = server_rows
+        .iter()
+        .filter(|row| indices.contains_key(&row.get::<_, Uuid>("cluster_id")))
+        .map(|row| row.get::<_, Uuid>("id"))
+        .collect();
+    let mut licences = listed_licences_of_servers(client, &listed_server_ids)
+        .await
+        .map_err(|e| db_error("failed to list admin cluster servers", e))?;
+
     for row in &server_rows {
         let server = server_from_row(row);
         if let Some(index) = indices.get(&server.cluster_id) {
-            clusters[*index]
-                .servers
-                .push(admin_server_summary_to_response(&server));
+            let mut summary = admin_server_summary_to_response(&server);
+            if let Some(licence) = licences.remove(&server.id) {
+                summary.active_license_level = Some(licence.level);
+                summary.active_license_id = Some(licence.license_id.to_string());
+            }
+            clusters[*index].servers.push(summary);
         }
     }
 
@@ -9036,13 +10904,34 @@ async fn list_admin_servers(
     let owner_id = query.owner_id.as_deref();
     let cluster_id = query.cluster_id.as_deref();
 
-    if let Some(ref pool) = state.business_db {
+    let Json(mut rows) = if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        return list_admin_servers_db(client, owner_id, cluster_id).await;
-    }
+        list_admin_servers_db(client, owner_id, cluster_id).await?
+    } else {
+        list_admin_servers_in_memory(state.clone(), owner_id, cluster_id).await?
+    };
 
-    list_admin_servers_in_memory(state, owner_id, cluster_id).await
+    // The live sessions come from the hub of THIS node, whatever the store (VEZHA-93).
+    mark_live_sessions(&state.agent_hub, &mut rows).await;
+    Ok(Json(rows))
+}
+
+/// Sets `activeSshSession` / `activeVncSession` of each row from the hub's live sessions of that
+/// server on this node ([`grpc_modes::AgentHub::live_session_counts_of`], VEZHA-149: the terminal
+/// and VNC tunnels of the registry plus the sessions relayed over NATS whose browser socket is
+/// here): true when at least one is open. A session whose browser socket is on another node of a
+/// multi-node deployment is that node's to show, so this is a per-node view (as the dashboard's
+/// counters are). Docker-exec tunnels are in neither field (as on the dashboard).
+async fn mark_live_sessions(hub: &grpc_modes::AgentHub, rows: &mut [AdminServerRow]) {
+    for row in rows {
+        let Ok(server_id) = Uuid::parse_str(&row.id) else {
+            continue;
+        };
+        let live = hub.live_session_counts_of(server_id).await;
+        row.active_ssh_session = live.terminals > 0;
+        row.active_vnc_session = live.vnc > 0;
+    }
 }
 
 async fn list_admin_servers_db(
@@ -9061,36 +10950,7 @@ async fn list_admin_servers_db(
          s.ingest_mode, s.created_at, \
          c.name AS cluster_name, \
          c.owner_id, \
-         u.email AS owner_email, \
-         (\
-           SELECT l.level FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS active_license_level, \
-         (\
-           SELECT sla.license_id \
-           FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS active_license_id, \
-         (\
-           SELECT (l.end_date - CURRENT_DATE)::BIGINT \
-           FROM server_license_assignments sla \
-           JOIN licenses l ON l.id = sla.license_id \
-           WHERE sla.server_id = s.id \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = true \
-             AND l.deleted_at IS NULL \
-           ORDER BY sla.activates_at DESC LIMIT 1\
-         ) AS license_days_remaining \
+         u.email AS owner_email \
          FROM servers s \
          JOIN clusters c ON c.id = s.cluster_id \
          JOIN app_users u ON u.id = c.owner_id \
@@ -9104,14 +10964,102 @@ async fn list_admin_servers_db(
         .await
         .map_err(|e| db_error("failed to list admin servers", e))?;
 
+    let server_ids: Vec<Uuid> = rows.iter().map(|row| row.get::<_, Uuid>("id")).collect();
+    let mut licences = listed_licences_of_servers(client, &server_ids)
+        .await
+        .map_err(|e| db_error("failed to list admin servers", e))?;
+
     let results = rows
         .iter()
-        .map(|row| admin_server_row_from_db(row))
+        .map(|row| {
+            let licence = licences.remove(&row.get::<_, Uuid>("id"));
+            admin_server_row_from_db(row, licence)
+        })
         .collect();
     Ok(Json(results))
 }
 
-fn admin_server_row_from_db(row: &tokio_postgres::Row) -> AdminServerRow {
+/// The licence the admin server list shows as a server's active one (VEZHA-100).
+struct ListedLicence {
+    /// `licenses.level` as stored (`Level360` and `360` are both in the data).
+    level: String,
+    license_id: Uuid,
+    /// `licenses.end_date` minus the database's today.
+    days_remaining: i64,
+}
+
+/// The active licence of each of `server_ids` that holds one (the others are absent from the map).
+///
+/// The assignments of all the servers come in ONE statement, newest activation first, together
+/// with the database's own `CURRENT_DATE` (VEZHA-180: the day the agent handshake judges by), and
+/// the active one is the first that is in force by
+/// [`licence_resolver::first_in_force`], the predicate of the entitlement check: an assignment
+/// that has not begun (`activates_at` in the future) is not the active licence, nor is a licence
+/// that has not started or has ended, or one that is paused, cancelled, deleted or deactivated.
+async fn listed_licences_of_servers(
+    client: &tokio_postgres::Client,
+    server_ids: &[Uuid],
+) -> Result<HashMap<Uuid, ListedLicence>, tokio_postgres::Error> {
+    use licence_resolver::{Assignment, first_in_force};
+
+    if server_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = client
+        .query(
+            "SELECT sla.server_id, sla.license_id, CURRENT_DATE AS db_date, l.level, \
+                    l.start_date, l.end_date, l.is_active, \
+                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
+                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = ANY($1) \
+             ORDER BY sla.server_id, sla.activates_at DESC, sla.created_at DESC, sla.id",
+            &[&server_ids],
+        )
+        .await?;
+
+    let mut by_server: HashMap<Uuid, (Vec<Assignment>, Vec<Uuid>)> = HashMap::new();
+    let mut db_date: Option<Day> = None;
+    for row in &rows {
+        db_date = Some(row.get("db_date"));
+        let (assignments, license_ids) = by_server.entry(row.get("server_id")).or_default();
+        assignments.push(Assignment {
+            level: row.get("level"),
+            start_date: row.get("start_date"),
+            end_date: row.get("end_date"),
+            is_active: row.get("is_active"),
+            paused: row.get("paused"),
+            deleted: row.get("deleted"),
+            activates_at: row.get("activates_at"),
+            deactivated: row.get("deactivated"),
+        });
+        license_ids.push(row.get("license_id"));
+    }
+    let Some(db_date) = db_date else {
+        return Ok(HashMap::new());
+    };
+    Ok(by_server
+        .into_iter()
+        .filter_map(|(server_id, (assignments, license_ids))| {
+            let at = first_in_force(&assignments, db_date)?;
+            let held = &assignments[at];
+            Some((
+                server_id,
+                ListedLicence {
+                    level: held.level.clone(),
+                    license_id: license_ids[at],
+                    days_remaining: datetime::days_between(held.end_date, db_date),
+                },
+            ))
+        })
+        .collect())
+}
+
+fn admin_server_row_from_db(
+    row: &tokio_postgres::Row,
+    licence: Option<ListedLicence>,
+) -> AdminServerRow {
     AdminServerRow {
         id: row.get::<_, Uuid>("id").to_string(),
         name: row.get::<_, String>("name"),
@@ -9127,12 +11075,9 @@ fn admin_server_row_from_db(row: &tokio_postgres::Row) -> AdminServerRow {
         ingest_mode: row
             .try_get("ingest_mode")
             .unwrap_or_else(|_| "Active".to_string()),
-        active_license_level: row.try_get("active_license_level").ok().flatten(),
-        active_license_id: row
-            .try_get::<_, Uuid>("active_license_id")
-            .ok()
-            .map(|id| id.to_string()),
-        license_days_remaining: row.try_get("license_days_remaining").ok().flatten(),
+        active_license_level: licence.as_ref().map(|l| l.level.clone()),
+        active_license_id: licence.as_ref().map(|l| l.license_id.to_string()),
+        license_days_remaining: licence.as_ref().map(|l| l.days_remaining),
         active_ssh_session: false,
         active_vnc_session: false,
         created_at: to_rfc3339(row.get("created_at")),
@@ -9238,9 +11183,9 @@ async fn admin_block_server(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
-    set_server_platform_paused(&state, server_id, true).await?;
+    set_server_platform_paused(&state, &headers, &auth, server_id, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -9249,26 +11194,71 @@ async fn admin_unblock_server(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
-    set_server_platform_paused(&state, server_id, false).await?;
+    set_server_platform_paused(&state, &headers, &auth, server_id, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+// The audit rows of the server-scoped writes of a platform admin (VEZHA-82, slice A): block,
+// unblock, the IP-stick mode, the licence issue and the licence assignment of a platform
+// admin. The shape is that of the alert writes (VEZHA-106): ONE statement in which the write
+// is a data-modifying CTE and the `audit_log` row reads FROM its `RETURNING`, so the row exists
+// if and only if the write changed a row (nothing for a refusal, a 404, an unknown id, a
+// failed write), and exactly one per write, atomically, with no `BEGIN` on the shared
+// connection. A failing audit insert fails the statement: the caller gets the 500 of the write
+// and nothing was written. The row is `resource_type` "Server", `resource_id` the server, under
+// the cluster STORED on the server's row (never a path's), the admin as the actor, the client
+// address, and metadata of ids and fixed values only (never a caller's text, never a secret).
+// Actions: `ServerBlock`, `ServerUnblock`, `ServerIpStickModeSet`, `LicenseIssue`,
+// `LicenseAssign` (and `ServerMetricsClear`, VEZHA-90, which is written by `audit_server_write`).
+// The platform-level writes that have no cluster (customer block / unblock / delete, create
+// licence, role change) are not audited: `audit_log.cluster_id` is NOT NULL (TESTING.md).
+
+/// `$1` server, `$2` the new `platform_paused`, `$3` the actor, `$4` the client address.
+const SET_SERVER_PLATFORM_PAUSED_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE servers SET platform_paused = $2::boolean WHERE id = $1::uuid \
+  RETURNING id, cluster_id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $3::uuid, \
+         CASE WHEN $2::boolean THEN 'ServerBlock' ELSE 'ServerUnblock' END, \
+         'Server', upd.id, '{}'::jsonb, $4::text \
+  FROM upd \
+  RETURNING id \
+) \
+SELECT id FROM upd";
+
+/// `$1` server, `$2` the new `ip_stick_mode`, `$3` the actor, `$4` the client address.
+const SET_SERVER_IP_STICK_MODE_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE servers SET ip_stick_mode = $2::boolean WHERE id = $1::uuid \
+  RETURNING id, cluster_id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $3::uuid, 'ServerIpStickModeSet', \
+         'Server', upd.id, jsonb_build_object('enabled', $2::boolean), $4::text \
+  FROM upd \
+  RETURNING id \
+) \
+SELECT id FROM upd";
+
 async fn set_server_platform_paused(
     state: &AppState,
+    headers: &HeaderMap,
+    auth: &AuthContext,
     server_id: Uuid,
     paused: bool,
 ) -> Result<(), ApiError> {
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
+        let ip = extract_client_ip(headers);
         let row = client
             .query_opt(
-                "UPDATE servers SET platform_paused = $2 \
-                 WHERE id = $1 \
-                 RETURNING id",
-                &[&server_id, &paused],
+                SET_SERVER_PLATFORM_PAUSED_SQL,
+                &[&server_id, &paused, &auth.user_id, &ip],
             )
             .await
             .map_err(|e| db_error("failed to update server", e))?;
@@ -9297,17 +11287,17 @@ async fn admin_set_ip_stick_mode(
     AxumPath(server_id): AxumPath<String>,
     Json(payload): Json<IpStickModeRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
+        let ip = extract_client_ip(&headers);
         let row = client
             .query_opt(
-                "UPDATE servers SET ip_stick_mode = $2 \
-                 WHERE id = $1 RETURNING id",
-                &[&server_id, &payload.enabled],
+                SET_SERVER_IP_STICK_MODE_SQL,
+                &[&server_id, &payload.enabled, &auth.user_id, &ip],
             )
             .await
             .map_err(|e| db_error("failed to set ip stick mode", e))?;
@@ -9407,28 +11397,40 @@ async fn cancel_license(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let existing = client
-        .query_opt(
-            "SELECT cancelled_at FROM licenses WHERE id = $1 \
-             AND deleted_at IS NULL",
-            &[&license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to look up license", e))?
-        .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
-
-    let already: Option<Timestamp> = existing.try_get("cancelled_at").ok().flatten();
-    if already.is_some() {
-        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
-    }
 
     let reason = payload
         .reason
         .unwrap_or_else(|| "Cancelled by admin".to_string());
     let comment = payload.comment;
 
-    let row = client
-        .query_one(
+    // A NUL byte in the reason or the comment is refused by Postgres when the UPDATE is bound,
+    // before its WHERE decides anything, so on this one input the statement below would answer
+    // 500 for an unknown, a deleted and an already cancelled licence alike. The code before
+    // VEZHA-98 read the licence first and answered 404 / 409 for those; it is kept for them (a
+    // licence that is still to be cancelled stays the 500 it always was, nothing is written).
+    // Plain input never takes this branch, and it writes nothing, so it opens no race.
+    if reason.contains('\0') || comment.as_deref().is_some_and(|c| c.contains('\0')) {
+        let existing = client
+            .query_opt(
+                "SELECT cancelled_at FROM licenses WHERE id = $1 AND deleted_at IS NULL",
+                &[&license_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up license", e))?
+            .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
+        let already: Option<Timestamp> = existing.try_get("cancelled_at").ok().flatten();
+        if already.is_some() {
+            return Err(ApiError::conflict(0x00080009, "license already cancelled"));
+        }
+    }
+
+    // One conditional statement (VEZHA-98): the guard `cancelled_at IS NULL` is part of the
+    // UPDATE itself, so there is no gap between a read and the write in which a second cancel
+    // could pass the same check. A concurrent cancel waits on the row lock, re-evaluates the
+    // WHERE against the row the first one committed, matches nothing and answers 409: the time
+    // and the reason of the FIRST cancellation are never overwritten.
+    let cancelled = client
+        .query_opt(
             concat!(
                 "UPDATE licenses \
                  SET cancelled_at = NOW(), \
@@ -9436,6 +11438,8 @@ async fn cancel_license(
                      cancel_comment = $3, \
                      is_active = false \
                  WHERE id = $1 \
+                   AND deleted_at IS NULL \
+                   AND cancelled_at IS NULL \
                  RETURNING *, ",
                 license_is_active_today!()
             ),
@@ -9443,6 +11447,20 @@ async fn cancel_license(
         )
         .await
         .map_err(|e| db_error("failed to cancel license", e))?;
+
+    let Some(row) = cancelled else {
+        // Nothing was written. Tell an unknown (or deleted) licence from one that is already
+        // cancelled; a licence is never un-cancelled, so a row that is still there was cancelled.
+        client
+            .query_opt(
+                "SELECT 1 FROM licenses WHERE id = $1 AND deleted_at IS NULL",
+                &[&license_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up license", e))?
+            .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
+        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
+    };
 
     client
         .execute(
@@ -9498,10 +11516,14 @@ async fn list_admin_customers_db(
     client: &tokio_postgres::Client,
     query: &CustomerListQuery,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(50).max(1).min(200);
-    let limit = i64::from(page_size);
-    let offset = i64::from(page.saturating_sub(1)) * limit;
+    let window = pagination::page_window_u32(
+        query.page,
+        query.page_size,
+        50,
+        pagination::LIST_MAX_PAGE_SIZE,
+    );
+    let (page, page_size) = (window.page_u32(), window.page_size_u32());
+    let (limit, offset) = (window.page_size, window.offset);
     let search: Option<String> = query
         .search
         .as_deref()
@@ -9628,8 +11650,13 @@ async fn list_admin_customers_mem(
     state: &AppState,
     query: &CustomerListQuery,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(50).max(1).min(200);
+    let window = pagination::page_window_u32(
+        query.page,
+        query.page_size,
+        50,
+        pagination::LIST_MAX_PAGE_SIZE,
+    );
+    let (page, page_size) = (window.page_u32(), window.page_size_u32());
     let search_lower = query
         .search
         .as_deref()
@@ -9672,11 +11699,10 @@ async fn list_admin_customers_mem(
     });
 
     let total = users.len() as u32;
-    let skip = ((page - 1) * page_size) as usize;
     let page_users: Vec<&User> = users
         .into_iter()
-        .skip(skip)
-        .take(page_size as usize)
+        .skip(window.skip())
+        .take(window.take())
         .collect();
 
     let items = page_users
@@ -9764,10 +11790,16 @@ async fn list_customer_licenses(
 async fn stream_admin_dashboard(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<DashboardTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = extract_dashboard_token(&headers, &query)
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
+    // VEZHA-143 (and VEZHA-99): the credential is the Authorization header or the auth cookie,
+    // read by the function the tunnels use (`extract_bearer_token`, via `extract_streaming_token`).
+    // The `?token=` query string is not read at all: a request that carries its token only there
+    // is a request without a credential (401, nothing upgraded), and the token never reaches a
+    // response or a log line because nothing here touches the query.
+    let token = extract_bearer_token(&headers)
         .ok_or_else(|| ApiError::unauthorized(0x0008000A, "missing bearer token"))?;
     let auth = require_user_from_token(&state, token).await?;
     if !auth.is_admin {
@@ -9790,20 +11822,6 @@ async fn stream_admin_dashboard(
             )
         })
         .into_response())
-}
-
-fn extract_dashboard_token<'a>(
-    headers: &'a HeaderMap,
-    query: &'a DashboardTokenQuery,
-) -> Option<&'a str> {
-    if let Some(token) = extract_bearer_token(headers) {
-        return Some(token);
-    }
-
-    query
-        .token
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
 }
 
 async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppState>) {
@@ -9872,6 +11890,10 @@ async fn build_admin_dashboard_snapshot(
         *entry += 1;
     }
 
+    // the same registry the database snapshot counts (VEZHA-149): the in-memory store keeps no
+    // audit rows, but the tunnels are the hub's in every mode
+    let live = state.agent_hub.live_session_counts().await;
+
     Ok(AdminDashboardSnapshotResponse {
         total_users,
         total_admins,
@@ -9880,8 +11902,8 @@ async fn build_admin_dashboard_snapshot(
         total_servers,
         online_servers: 0,
         servers_by_license,
-        active_terminal_sessions: 0,
-        active_vnc_sessions: 0,
+        active_terminal_sessions: live.terminals,
+        active_vnc_sessions: live.vnc,
     })
 }
 
@@ -9939,26 +11961,11 @@ async fn build_admin_dashboard_snapshot_db(
         0
     };
 
-    // Count active terminal/VNC sessions from audit log (open but not closed)
-    let active_terminal_sessions = client
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS cnt FROM audit_log \
-             WHERE action = 'TerminalOpen' \
-             AND created_at > NOW() - INTERVAL '24 hours' \
-             AND id NOT IN ( \
-                SELECT o.id FROM audit_log o \
-                JOIN audit_log c ON c.action = 'TerminalClose' \
-                  AND c.actor_id = o.actor_id \
-                  AND c.resource_id = o.resource_id \
-                  AND c.created_at > o.created_at \
-                WHERE o.action = 'TerminalOpen' \
-                  AND o.created_at > NOW() - INTERVAL '24 hours' \
-             )",
-            &[],
-        )
-        .await
-        .map(|r| r.get::<_, i64>("cnt"))
-        .unwrap_or(0);
+    // The live terminal / VNC sessions are counted from the hub's tunnel registry, one entry per
+    // session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
+    // concurrent sessions of one user and server apart, VNC writes no audit row, and a session
+    // that died with its process never got a close row.
+    let live = state.agent_hub.live_session_counts().await;
 
     Ok(AdminDashboardSnapshotResponse {
         total_users,
@@ -9968,8 +11975,8 @@ async fn build_admin_dashboard_snapshot_db(
         total_servers,
         online_servers,
         servers_by_license,
-        active_terminal_sessions,
-        active_vnc_sessions: 0,
+        active_terminal_sessions: live.terminals,
+        active_vnc_sessions: live.vnc,
     })
 }
 
@@ -10038,6 +12045,7 @@ async fn create_geo_block_by_user(
     if !is_valid_geo_level(&payload.level) {
         return Err(ApiError::bad_request(0x0008000C, "invalid geo block level"));
     }
+    validate_geo_code(&payload.level, &payload.code)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -10062,10 +12070,28 @@ async fn create_geo_block_by_user(
             created_at: datetime::now(),
         };
 
-        client
+        // VEZHA-92 (the VEZHA-135 shape): the SELECT answers the sequential duplicate, also in a
+        // database whose unique index could not be created (LIMIT 1: such a database may hold the
+        // pair several times); the insert is the check for the concurrent one: a request that
+        // lost the race inserts nothing (no conflict target: it works with or without the
+        // index) and is refused with the same 409. The user vanishing between the check above
+        // and the insert (foreign key, 23503) is the same 400 as the check.
+        let existing = client
+            .query_opt(
+                "SELECT id FROM geo_blocks \
+                 WHERE customer_id = $1 AND level = $2 AND code = $3 LIMIT 1",
+                &[&block.customer_id, &block.level, &block.code],
+            )
+            .await
+            .map_err(|err| db_error("failed to check duplicate geo block", err))?;
+        if existing.is_some() {
+            return Err(geo_block_exists());
+        }
+        let inserted = client
             .execute(
                 "INSERT INTO geo_blocks (id, customer_id, level, code, created_at) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT DO NOTHING",
                 &[
                     &block.id,
                     &block.customer_id,
@@ -10075,7 +12101,15 @@ async fn create_geo_block_by_user(
                 ],
             )
             .await
-            .map_err(|err| db_error("failed to create geo block", err))?;
+            .map_err(|err| {
+                if is_foreign_key_violation(&err) {
+                    return ApiError::bad_request(0x0008000D, "user for geo block was not found");
+                }
+                db_error("failed to create geo block", err)
+            })?;
+        if inserted == 0 {
+            return Err(geo_block_exists());
+        }
 
         let mut store = state.store.write().await;
         store.geo_blocks.insert(block.id, block.clone());
@@ -10187,6 +12221,7 @@ async fn create_global_geo_block(
     if !is_valid_global_block_type(&payload.block_type) {
         return Err(ApiError::bad_request(0x00080012, "invalid block type"));
     }
+    validate_geo_code(&payload.level, &payload.code)?;
 
     let block = GlobalGeoBlock {
         id: Uuid::new_v4(),
@@ -10213,7 +12248,7 @@ async fn create_global_geo_block(
                 ],
             )
             .await
-            .map_err(|e| db_error("failed to create global geo block", e))?;
+            .map_err(|e| geo_block_insert_error("failed to create global geo block", e))?;
 
         let mut store = state.store.write().await;
         store.global_geo_blocks.insert(block.id, block.clone());
@@ -10268,6 +12303,16 @@ async fn delete_global_geo_block(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The four user PUTs (license, pause, ip-policy, role; VEZHA-87) share one shape: ONE UPDATE that
+/// skips a deleted account (`AND deleted_at IS NULL`, so a deleted or unknown id is the route's own
+/// 404 and nothing is written) and RETURNS the whole row with `blocked_at` / `deleted_at`. The
+/// answer and the in-memory user entry are both built from that row, so a blocked account shows
+/// its real `blockedAt` and the cache never gets a default for the two columns. The row lock the
+/// UPDATE takes makes a block or a delete that commits first visible to it. The cache write comes
+/// AFTER the UPDATE's commit and is a blind insert on purpose: re-reading the row under the store
+/// write lock would hold that lock across a database round trip (a stalled connection would then
+/// freeze every request that touches the store), so the two out-of-order cache writes this leaves
+/// open are an OWNER NOTE in `TESTING.md` (VEZHA-87 TL review), not a fix.
 async fn update_user_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -10289,9 +12334,10 @@ async fn update_user_license(
             .query_opt(
                 "UPDATE app_users \
                  SET license_level = $2, license_expires_at = $3 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.license_level, &license_expires_at],
             )
             .await
@@ -10313,6 +12359,7 @@ async fn update_user_license(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x00080017, "user not found"))?;
 
     user.license_level = payload.license_level;
@@ -10337,9 +12384,10 @@ async fn update_user_pause(
             .query_opt(
                 "UPDATE app_users \
                  SET platform_paused = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.paused],
             )
             .await
@@ -10361,6 +12409,7 @@ async fn update_user_pause(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x00080019, "user not found"))?;
 
     user.platform_paused = payload.paused;
@@ -10390,9 +12439,10 @@ async fn update_user_ip_policy(
             .query_opt(
                 "UPDATE app_users \
                  SET ip_mismatch_policy = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, created_at, license_level, \
-                           license_expires_at, platform_paused, ip_mismatch_policy",
+                           license_expires_at, platform_paused, ip_mismatch_policy, \
+                           blocked_at, deleted_at",
                 &[&user_id, &payload.ip_mismatch_policy],
             )
             .await
@@ -10414,6 +12464,7 @@ async fn update_user_ip_policy(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x0008001C, "user not found"))?;
 
     user.ip_mismatch_policy = payload.ip_mismatch_policy;
@@ -10439,11 +12490,11 @@ async fn update_user_role(
         let row = client
             .query_opt(
                 "UPDATE app_users SET is_admin = $2 \
-                 WHERE id = $1 \
+                 WHERE id = $1 AND deleted_at IS NULL \
                  RETURNING id, email, password, name, is_admin, \
                            created_at, license_level, \
                            license_expires_at, platform_paused, \
-                           ip_mismatch_policy",
+                           ip_mismatch_policy, blocked_at, deleted_at",
                 &[&user_id, &payload.is_platform_admin],
             )
             .await
@@ -10464,6 +12515,7 @@ async fn update_user_role(
     let user = store
         .users
         .get_mut(&user_id)
+        .filter(|user| user.deleted_at.is_none())
         .ok_or_else(|| ApiError::not_found(0x0008001F, "user not found"))?;
 
     user.is_admin = payload.is_platform_admin;
@@ -10471,8 +12523,13 @@ async fn update_user_role(
 }
 
 /// Block a customer: sets `app_users.blocked_at = NOW()` and disables the
-/// user in Keycloak so token exchange is rejected. Safe to call multiple
-/// times; already-blocked users are refreshed to the current NOW().
+/// user in Keycloak so token exchange is rejected. Idempotent: an already
+/// blocked customer keeps the time of the FIRST block (VEZHA-89). The keeping
+/// is done by the one statement (`COALESCE(blocked_at, NOW())`), not by a read
+/// before it: the row lock the UPDATE takes makes a second block, concurrent or
+/// not, see the value the first one wrote. The answer and the Keycloak calls
+/// are those of a first block; unblock clears the column, so the next block
+/// starts a new time.
 async fn admin_block_customer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -10488,18 +12545,22 @@ async fn admin_block_customer(
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080021, "DB required"));
     };
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let row = client
-        .query_opt(
-            "UPDATE app_users SET blocked_at = NOW() \
-             WHERE id = $1 AND deleted_at IS NULL \
-             RETURNING id",
-            &[&customer_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to block customer", e))?;
+    // The connection is held for the one statement only and given back BEFORE the Keycloak
+    // calls (VEZHA-97): they can take up to 10 s each, and a share of the pool's connection kept
+    // across them keeps a replaced connection open for that long (see `PgConn`).
+    let row = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        client
+            .query_opt(
+                "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING id",
+                &[&customer_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to block customer", e))?
+    };
     if row.is_none() {
         return Err(ApiError::not_found(0x00080022, "customer not found"));
     }
@@ -10523,18 +12584,20 @@ async fn admin_unblock_customer(
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080023, "DB required"));
     };
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let row = client
-        .query_opt(
-            "UPDATE app_users SET blocked_at = NULL \
-             WHERE id = $1 AND deleted_at IS NULL \
-             RETURNING id",
-            &[&customer_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to unblock customer", e))?;
+    // Given back before the Keycloak calls (VEZHA-97), as in `admin_block_customer`.
+    let row = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        client
+            .query_opt(
+                "UPDATE app_users SET blocked_at = NULL \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING id",
+                &[&customer_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to unblock customer", e))?
+    };
     if row.is_none() {
         return Err(ApiError::not_found(0x00080024, "customer not found"));
     }
@@ -10564,18 +12627,21 @@ async fn admin_delete_customer(
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080026, "DB required"));
     };
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let row = client
-        .query_opt(
-            "UPDATE app_users SET deleted_at = NOW() \
-             WHERE id = $1 AND deleted_at IS NULL \
-             RETURNING id",
-            &[&customer_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to delete customer", e))?;
+    // Given back before the Keycloak calls (VEZHA-97), as in `admin_block_customer`; nothing
+    // after them touches the database (the eviction below is the in-memory store).
+    let row = {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        client
+            .query_opt(
+                "UPDATE app_users SET deleted_at = NOW() \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING id",
+                &[&customer_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to delete customer", e))?
+    };
     if row.is_none() {
         return Err(ApiError::not_found(0x00080027, "customer not found"));
     }
@@ -10701,23 +12767,63 @@ async fn admin_clear_server_metrics(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
+    // VEZHA-90: the id is a UUID and names a server that exists before any metrics are
+    // touched: the answers are those of the sibling `servers/{id}/...` routes (400
+    // `invalid uuid`, 404 `server not found`). It used to be free text, always a 204.
+    let server_id = parse_uuid(&server_id)?;
 
     let met_pool = state
         .metrics_db
         .as_ref()
         .ok_or_else(|| ApiError::internal(0x00080028, "metrics DB not available"))?;
+
+    // The server's cluster is the scope of the audit row below.
+    let cluster_id = if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &_pool_guard;
+        let row = client
+            .query_opt(
+                "SELECT cluster_id FROM servers WHERE id = $1",
+                &[&server_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up server", e))?
+            .ok_or_else(|| ApiError::not_found(0x0008003E, "server not found"))?;
+        row.get::<_, Uuid>("cluster_id")
+    } else {
+        let store = state.store.read().await;
+        store
+            .servers
+            .get(&server_id)
+            .map(|s| s.cluster_id)
+            .ok_or_else(|| ApiError::not_found(0x0008003F, "server not found"))?
+    };
+
     let met_client = met_pool.get().await?;
 
     let deleted = met_client
         .execute(
             "DELETE FROM metric_samples WHERE server_id = $1",
-            &[&server_id],
+            &[&server_id.to_string()],
         )
         .await
         .map_err(|e| db_error("failed to delete server metrics", e))?;
 
     info!(%server_id, deleted, "cleared server metrics");
+
+    // VEZHA-90: one audit row for the clear (who, from where, which server; never the
+    // metrics, not even their count). Best-effort like every audit row of this API.
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "ServerMetricsClear",
+        serde_json::json!({}),
+    )
+    .await;
 
     // VACUUM in background (can take time, don't block the response)
     let pool_clone = met_pool.clone();
@@ -10741,15 +12847,81 @@ async fn admin_vacuum_metrics(
         .metrics_db
         .as_ref()
         .ok_or_else(|| ApiError::internal(0x00080029, "metrics DB not available"))?;
-    let pool_clone = met_pool.clone();
-    tokio::spawn(async move {
-        if let Ok(client) = pool_clone.get().await {
-            let _ = client.execute("VACUUM FULL metric_samples", &[]).await;
-            info!("VACUUM FULL metric_samples completed");
-        }
-    });
+    // One run at a time, bounded, not back to back (VEZHA-83): a refused call spawns nothing. The
+    // run owns the gate's permit, ends in a logged and counted outcome and gives the gate back on
+    // every way out; the 202 below is the answer of the call that started it.
+    let conn_str = met_pool.conn_str.clone();
+    state
+        .metrics_vacuum
+        .spawn(move |limits| vacuum_full_metric_samples(conn_str, limits))
+        .map_err(|refusal| match refusal {
+            vacuum_gate::Refusal::AlreadyRunning => {
+                ApiError::conflict(0x0008003C, "a metrics vacuum is already running")
+            }
+            vacuum_gate::Refusal::TooSoon => {
+                ApiError::too_many_requests(0x0008003D, "a metrics vacuum ran recently")
+            }
+        })?;
 
     Ok(StatusCode::ACCEPTED)
+}
+
+/// `VACUUM FULL metric_samples` on a connection of its own (VEZHA-83). The pool of the metrics
+/// database is ONE shared connection and a server runs one statement at a time per connection, so
+/// on it a long `VACUUM FULL` would queue every other metrics statement behind it; here it is a
+/// new connection (bounded connect), outside any transaction (`VACUUM` cannot run inside one),
+/// that is closed when the run ends, however it ends (dropping the client closes it). The
+/// database enforces the bounds itself (`statement_timeout`, `lock_timeout`); the gate's tokio
+/// timeout around this future is the backstop. The errors carry the database's text, never a
+/// parameter (the statement has none).
+async fn vacuum_full_metric_samples(
+    conn_str: String,
+    limits: vacuum_gate::VacuumLimits,
+) -> Result<(), vacuum_gate::RunError> {
+    use vacuum_gate::RunError;
+
+    const CONNECT_LIMIT: StdDuration = StdDuration::from_secs(10);
+    let client = connect_postgres_within(&conn_str, "metrics-vacuum", CONNECT_LIMIT)
+        .await
+        .map_err(|e| RunError::Failed(format!("{e:#}")))?;
+    // a timeout of 0 means "none" to the server: never send one
+    let ms = |d: StdDuration| d.as_millis().max(1);
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}; SET lock_timeout = {}",
+            ms(limits.run_limit),
+            ms(limits.lock_wait_limit)
+        ))
+        .await
+        .map_err(|e| {
+            RunError::Failed(format!(
+                "could not set the run bounds: {}",
+                vacuum_error_text(&e)
+            ))
+        })?;
+    match client.execute("VACUUM FULL metric_samples", &[]).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => Err(RunError::TimedOut),
+        Err(e) => Err(RunError::Failed(vacuum_error_text(&e))),
+    }
+}
+
+/// What the database said, for the log: severity, message and SQLSTATE of its error (the driver's
+/// own `Display` of a database error is just "db error"). Never the error's detail or hint, which
+/// may quote data; the statement has no parameters in any case.
+fn vacuum_error_text(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => format!(
+            "{}: {} (SQLSTATE {})",
+            db.severity(),
+            db.message(),
+            db.code().code()
+        ),
+        None => match std::error::Error::source(e) {
+            Some(source) => format!("{e}: {source}"),
+            None => e.to_string(),
+        },
+    }
 }
 
 /// Query parameters for the Prometheus scrape endpoint.
@@ -10761,6 +12933,13 @@ struct PrometheusQuery {
 
 fn default_prometheus_minutes() -> i64 {
     5
+}
+
+/// Is `presented` the configured static scrape token? An empty configured token never matches
+/// (an unset-looking variable must not let an empty bearer in), and the comparison has no early
+/// exit on the first differing byte (`constant_time_eq`, VEZHA-214: it was a plain `==`).
+fn is_static_prometheus_token(configured: &str, presented: &str) -> bool {
+    !configured.is_empty() && constant_time_eq(configured.as_bytes(), presented.as_bytes())
 }
 
 /// Authenticate for Prometheus endpoints.
@@ -10777,7 +12956,7 @@ async fn require_prometheus_auth(
 
     // Check if this is a static Prometheus token
     if let Ok(static_token) = std::env::var("PROMETHEUS_BEARER_TOKEN") {
-        if !static_token.is_empty() && token == static_token {
+        if is_static_prometheus_token(&static_token, token) {
             // Static token matches — return a synthetic admin auth context
             // The caller is responsible for scoping by user_id / server_id in the URL
             return Ok(AuthContext {
@@ -10868,13 +13047,10 @@ async fn get_prometheus_user_metrics(
                 let value: f64 = row.get("metric_value");
                 let ts_ms: i64 = row.get("ts_ms");
 
-                let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+                let prom_key = prom_text::exposed_metric_name(&metric_key);
 
                 if !seen_keys.contains(&prom_key) {
-                    out.push_str(&format!(
-                        "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                        prom_key, metric_key, prom_key,
-                    ));
+                    out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                     seen_keys.insert(prom_key.clone());
                 }
 
@@ -10884,9 +13060,9 @@ async fn get_prometheus_user_metrics(
                     .unwrap_or_else(|| (server_id.clone(), "unknown".to_string()));
 
                 let mut label_parts = vec![
-                    format!("server_id=\"{}\"", server_id),
-                    format!("server=\"{}\"", display_name.replace('"', "\\\"")),
-                    format!("cluster=\"{}\"", cluster_name.replace('"', "\\\"")),
+                    prom_text::label_pair("server_id", &server_id),
+                    prom_text::label_pair("server", &display_name),
+                    prom_text::label_pair("cluster", &cluster_name),
                 ];
 
                 if !labels_json.is_empty() {
@@ -10896,13 +13072,10 @@ async fn get_prometheus_user_metrics(
                     {
                         let mut sorted: Vec<_> = labels.into_iter().collect();
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for (k, v) in sorted {
-                            label_parts.push(format!(
-                                "{}=\"{}\"",
-                                k.replace(['.', '-'], "_"),
-                                v.replace('"', "\\\""),
-                            ));
-                        }
+                        label_parts.extend(prom_text::agent_label_pairs(
+                            &prom_text::ROUTE_LABELS,
+                            sorted,
+                        ));
                     }
                 }
 
@@ -10951,7 +13124,7 @@ async fn get_prometheus_server_metrics(
         let met_client: &tokio_postgres::Client = &*_met_guard;
         // Verify user can access this server (skip for static token — already admin)
         if !auth.is_admin || auth.user_id != Uuid::nil() {
-            require_server_cluster_admin_db(&biz_client, server_uuid, &auth).await?;
+            require_server_cluster_admin_db(&biz_client, None, server_uuid, &auth).await?;
         }
 
         let srow = biz_client
@@ -10987,8 +13160,8 @@ async fn get_prometheus_server_metrics(
 
         let mut out = String::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let esc_display = display.replace('"', "\\\"");
-        let esc_cluster = cluster_name.replace('"', "\\\"");
+        let server_label = prom_text::label_pair("server", &display);
+        let cluster_label = prom_text::label_pair("cluster", &cluster_name);
 
         for row in &metric_rows {
             let metric_key: String = row.get("metric_key");
@@ -10996,20 +13169,17 @@ async fn get_prometheus_server_metrics(
             let value: f64 = row.get("metric_value");
             let ts_ms: i64 = row.get("ts_ms");
 
-            let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
+            let prom_key = prom_text::exposed_metric_name(&metric_key);
 
             if !seen_keys.contains(&prom_key) {
-                out.push_str(&format!(
-                    "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
-                    prom_key, metric_key, prom_key,
-                ));
+                out.push_str(&prom_text::gauge_header(&prom_key, &metric_key));
                 seen_keys.insert(prom_key.clone());
             }
 
             let mut label_parts = vec![
-                format!("server_id=\"{}\"", sid),
-                format!("server=\"{}\"", esc_display),
-                format!("cluster=\"{}\"", esc_cluster),
+                prom_text::label_pair("server_id", &sid),
+                server_label.clone(),
+                cluster_label.clone(),
             ];
 
             if !labels_json.is_empty() {
@@ -11018,13 +13188,10 @@ async fn get_prometheus_server_metrics(
                 {
                     let mut sorted: Vec<_> = labels.into_iter().collect();
                     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (k, v) in sorted {
-                        label_parts.push(format!(
-                            "{}=\"{}\"",
-                            k.replace(['.', '-'], "_"),
-                            v.replace('"', "\\\""),
-                        ));
-                    }
+                    label_parts.extend(prom_text::agent_label_pairs(
+                        &prom_text::ROUTE_LABELS,
+                        sorted,
+                    ));
                 }
             }
 
@@ -11239,7 +13406,14 @@ async fn list_cluster_invitations(
         .await?
         .ok_or_else(|| ApiError::not_found(0x0002003D, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x0002003E, "admin access required"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x0002003E,
+            "admin access required",
+        ));
     }
 
     let rows = client
@@ -11290,11 +13464,22 @@ async fn update_cluster_invitation(
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020041, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00020042, "admin access required"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00020042,
+            "admin access required",
+        ));
     }
     let new_rank = cluster_role_rank(&payload.role);
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "rule:grant_not_above_own",
+            role_label(Some(caller_rank)),
             0x00020043,
             "cannot assign role higher than own",
         ));
@@ -11340,7 +13525,14 @@ async fn cancel_cluster_invitation(
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020046, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00020047, "admin access required"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00020047,
+            "admin access required",
+        ));
     }
 
     let removed = client
@@ -11361,7 +13553,7 @@ async fn cancel_cluster_invitation(
 async fn update_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateServerRequest>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -11373,15 +13565,23 @@ async fn update_server(
         }
     }
 
-    // Normalize empty alias to None
-    let alias_value: Option<Option<String>> = payload
-        .alias
-        .map(|a| if a.is_empty() { None } else { Some(a) });
+    // VEZHA-169: a name or alias an admin types is bounded and cleaned like the text an agent
+    // sends (control and bidi characters dropped, cut at 253 bytes on a character boundary): it
+    // is never rejected, so a client that sent a plain name sees no change.
+    let mut payload = payload;
+    payload.name = payload
+        .name
+        .map(|n| sanitize_label_text(&n, SERVER_LABEL_MAX_BYTES));
+    // Normalize empty alias (also one that is empty once cleaned) to None
+    let alias_value: Option<Option<String>> = payload.alias.take().map(|a| {
+        let clean = sanitize_label_text(&a, SERVER_LABEL_MAX_BYTES);
+        if clean.is_empty() { None } else { Some(clean) }
+    });
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, server_id, &auth).await?;
+        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
         // Build nullable alias for SQL
         let alias_param: Option<&str> = match &alias_value {
@@ -11399,7 +13599,7 @@ async fn update_server(
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                        platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch"
+                       agent_version, arch, last_ip, last_seen_at, has_gui"
         } else {
             "UPDATE servers SET \
                  name = COALESCE($2, name), \
@@ -11408,25 +13608,36 @@ async fn update_server(
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                        platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch"
+                       agent_version, arch, last_ip, last_seen_at, has_gui"
         };
 
-        let updated = client
-            .query_one(
-                sql,
-                &[
-                    &server_id,
-                    &payload.name,
-                    &payload.ingest_mode,
-                    &alias_param,
-                ],
-            )
-            .await
-            .map_err(|e| db_error("failed to update server", e))?;
+        // The set-null statement has three placeholders (id, name, ingest_mode): passing the
+        // alias as a fourth parameter made the driver refuse it and the call answered 500
+        // (VEZHA-169), so an empty alias never cleared.
+        let updated = if set_alias_null {
+            client
+                .query_one(sql, &[&server_id, &payload.name, &payload.ingest_mode])
+                .await
+        } else {
+            client
+                .query_one(
+                    sql,
+                    &[
+                        &server_id,
+                        &payload.name,
+                        &payload.ingest_mode,
+                        &alias_param,
+                    ],
+                )
+                .await
+        }
+        .map_err(|e| db_error("failed to update server", e))?;
         let server = server_from_row(&updated);
+        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
+        let resp = server_response_db(client, &state, &server).await;
         let mut store = state.store.write().await;
-        store.servers.insert(server.id, server.clone());
-        return Ok(Json(server_to_response(&server)));
+        store.servers.insert(server.id, server);
+        return Ok(Json(resp));
     }
 
     // In-memory fallback
@@ -11435,11 +13646,29 @@ async fn update_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030016, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030016, "server not found"));
+    }
     let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::forbidden(0x00030017, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+        refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(None),
+            0x00030017,
+            "server access denied",
+        )
+    })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00030018, "server access denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00030018,
+            "server access denied",
+        ));
     }
     let server = store.servers.get_mut(&server_id).unwrap();
     if let Some(name) = payload.name {
@@ -11458,7 +13687,7 @@ async fn update_server(
 async fn pause_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<PauseServerRequest>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -11467,21 +13696,23 @@ async fn pause_server(
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, server_id, &auth).await?;
+        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
         let row = client
             .query_one(
                 "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
                  RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                            platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                           agent_version, arch",
+                           agent_version, arch, last_ip, last_seen_at, has_gui",
                 &[&server_id, &payload.platform_paused],
             )
             .await
             .map_err(|e| db_error("failed to pause server", e))?;
         let server = server_from_row(&row);
+        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
+        let resp = server_response_db(client, &state, &server).await;
         let mut store = state.store.write().await;
-        store.servers.insert(server.id, server.clone());
-        return Ok(Json(server_to_response(&server)));
+        store.servers.insert(server.id, server);
+        return Ok(Json(resp));
     }
 
     let mut store = state.store.write().await;
@@ -11489,21 +13720,90 @@ async fn pause_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030019, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x00030019, "server not found"));
+    }
     let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::forbidden(0x0003001A, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+        refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(None),
+            0x0003001A,
+            "server access denied",
+        )
+    })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x0003001B, "server access denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x0003001B,
+            "server access denied",
+        ));
     }
     let server = store.servers.get_mut(&server_id).unwrap();
     server.platform_paused = payload.platform_paused;
     Ok(Json(server_to_response(server)))
 }
 
+/// The one statement of `delete_server` (VEZHA-68), the dependents in the order the handler
+/// always used: the events of the server's incidents, the incidents, the server's
+/// `server_reconnect` code of the unified `otps` table (polymorphic, no foreign key can reach
+/// it), then the server's row. An error in any step undoes the others, so a failure leaves
+/// nothing deleted. No `BEGIN`: the pool's one connection is shared by every task (the
+/// precedent is `ISSUE_LICENSE_SQL`). The rest of the server (its licence assignments, its
+/// per-table reconnect code, the incident snapshots) goes by foreign-key cascade, as before.
+const DELETE_SERVER_SQL: &str = "WITH dead_events AS ( \
+       DELETE FROM incident_events \
+       WHERE incident_id IN (SELECT id FROM incidents WHERE server_id = $1) RETURNING 1 \
+     ), dead_incidents AS ( \
+       DELETE FROM incidents WHERE server_id = $1 RETURNING 1 \
+     ), dead_otps AS ( \
+       DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = $1 RETURNING 1 \
+     ) \
+     DELETE FROM servers WHERE id = $1";
+
+/// Is the legacy `enrollment_otps` table there? Only a database created by the retired .NET
+/// migrations (`InitialCreate`) has it: this repository's schema script never creates it. The
+/// probe keeps the statement below from ever naming a table that is missing (VEZHA-68 TL).
+const LEGACY_ENROLLMENT_OTPS_PROBE_SQL: &str = "SELECT to_regclass('enrollment_otps') IS NOT NULL";
+/// `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON DELETE action), so a
+/// leftover row would fail the server's delete: the row goes first, as in the handler before
+/// VEZHA-68. (`server_certificates.server_id` cascades; `enrollment_otps.cluster_id` cascades.)
+const LEGACY_ENROLLMENT_OTPS_DELETE_SQL: &str = "DELETE FROM enrollment_otps WHERE server_id = $1";
+
+/// Best effort and OUTSIDE the one statement of `DELETE_SERVER_SQL` (a missing table cannot be
+/// part of it): on a database without the legacy table nothing runs but the probe; an error of
+/// either query is logged and ignored, like the old handler's ignored deletes.
+async fn delete_legacy_enrollment_otps(client: &tokio_postgres::Client, server_id: Uuid) {
+    let present = match client
+        .query_one(LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[])
+        .await
+    {
+        Ok(row) => row.get::<_, bool>(0),
+        Err(err) => {
+            warn!(error = %err, "legacy enrollment_otps probe failed; skipping its cleanup");
+            return;
+        }
+    };
+    if !present {
+        return;
+    }
+    if let Err(err) = client
+        .execute(LEGACY_ENROLLMENT_OTPS_DELETE_SQL, &[&server_id])
+        .await
+    {
+        warn!(error = %err, %server_id, "legacy enrollment_otps cleanup failed");
+    }
+}
+
 async fn delete_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -11511,49 +13811,15 @@ async fn delete_server(
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        require_server_cluster_admin_db(client, server_id, &auth).await?;
+        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
-        // Cascade: delete dependent rows before server
-        let incident_ids: Vec<Uuid> = client
-            .query(
-                "SELECT id FROM incidents WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to list incidents for cascade", e))?
-            .iter()
-            .map(|r| r.get("id"))
-            .collect();
-        if !incident_ids.is_empty() {
-            client
-                .execute(
-                    "DELETE FROM incident_events \
-                     WHERE incident_id = ANY($1)",
-                    &[&incident_ids],
-                )
-                .await
-                .map_err(|e| db_error("failed to cascade delete incident events", e))?;
-            client
-                .execute("DELETE FROM incidents WHERE server_id = $1", &[&server_id])
-                .await
-                .map_err(|e| db_error("failed to cascade delete incidents", e))?;
-        }
-        // Ignore errors for optional tables (may not exist)
-        let _ = client
-            .execute(
-                "DELETE FROM enrollment_otps WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await;
-        let _ = client
-            .execute(
-                "DELETE FROM server_certificates WHERE server_id = $1",
-                &[&server_id],
-            )
-            .await;
+        // a database built by the retired .NET migrations may still hold the legacy table that
+        // blocks the server's row (best effort, before the one statement, as it always was)
+        delete_legacy_enrollment_otps(client, server_id).await;
 
+        // ONE statement (VEZHA-68): all or nothing (see `DELETE_SERVER_SQL`)
         client
-            .execute("DELETE FROM servers WHERE id = $1", &[&server_id])
+            .execute(DELETE_SERVER_SQL, &[&server_id])
             .await
             .map_err(|e| db_error("failed to delete server", e))?;
 
@@ -11574,11 +13840,29 @@ async fn delete_server(
         .servers
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x0003001C, "server not found"))?;
+    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+        return Err(ApiError::not_found(0x0003001C, "server not found"));
+    }
     let cluster_id = server.cluster_id;
-    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-        .ok_or_else(|| ApiError::forbidden(0x0003001D, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+        refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(None),
+            0x0003001D,
+            "server access denied",
+        )
+    })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x0003001E, "server access denied"));
+        return Err(refuse_role(
+            &auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x0003001E,
+            "server access denied",
+        ));
     }
     store.servers.remove(&server_id);
     store
@@ -11614,6 +13898,9 @@ async fn update_channel_display_name(
             )
             .await
             .map_err(|e| db_error("failed to update channel", e))?
+            // the UPDATE only matches the caller's own channel (`AND user_id`), so an unknown id
+            // and someone else's channel are the one refusal here, built like the other routes'
+            // (VEZHA-126); the in-memory path below goes through `require_channel_owner`
             .ok_or_else(|| ApiError::not_found(0x00060015, "channel not found"))?;
         let channel = notification_channel_from_row(&row);
         let mut store = state.store.write().await;
@@ -11624,18 +13911,53 @@ async fn update_channel_display_name(
     }
 
     let mut store = state.store.write().await;
+    let channel_owner = store
+        .notification_channels
+        .get(&channel_id)
+        .map(|channel| channel.user_id);
+    require_channel_owner(channel_owner, &auth, false, 0x00060016)?;
     let channel = store
         .notification_channels
         .get_mut(&channel_id)
         .ok_or_else(|| ApiError::not_found(0x00060016, "channel not found"))?;
-    if channel.user_id != auth.user_id {
-        return Err(ApiError::not_found(0x00060017, "channel not found"));
-    }
     channel.display_name = Some(payload.display_name);
     Ok(Json(notification_channel_to_response(channel)))
 }
 
 // ── TASK-029-D: Alert rule groups CRUD ──────────────────────────
+
+/// The rules of one group as every answer that carries a group nests them (VEZHA-118): the
+/// list, the single GET, and the POST / PUT write responses all read them here, so they cannot
+/// drift apart. Same DTO as the rule list (`AlertRuleResponse`), oldest rule first, and every
+/// rule of the group: neither GET nor a write filters the nested rules by caller (access to the
+/// cluster, decided before this is called, is the only gate).
+///
+/// A write response reads them with this statement AFTER the write, on the connection the
+/// handler already holds. The pool shares ONE connection and no handler runs a transaction
+/// (another request's statements may interleave on that connection), so one statement cannot
+/// carry both the write and the read as a unit; the write has completed before this statement
+/// is sent on the same connection, so it never sees a state older than the write.
+async fn load_alert_rule_group_rules(
+    client: &tokio_postgres::Client,
+    group_id: Uuid,
+) -> Result<Vec<AlertRuleResponse>, ApiError> {
+    let rule_rows = client
+        .query(
+            "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
+                    comparator, warn_enabled, warn_threshold, crit_enabled, \
+                    crit_threshold, cooldown_seconds, channels_json, \
+                    target_user_id, group_id, created_at \
+             FROM alert_rules WHERE group_id = $1 ORDER BY created_at ASC",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list group rules", e))?;
+    Ok(rule_rows
+        .iter()
+        .map(alert_rule_from_row)
+        .map(|r| alert_rule_to_response(&r))
+        .collect())
+}
 
 async fn list_alert_rule_groups(
     State(state): State<Arc<AppState>>,
@@ -11680,23 +14002,7 @@ async fn list_alert_rule_groups(
     let mut groups = Vec::new();
     for row in &rows {
         let group_id: Uuid = row.get("id");
-        let rule_rows = client
-            .query(
-                "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
-                        comparator, warn_enabled, warn_threshold, crit_enabled, \
-                        crit_threshold, cooldown_seconds, channels_json, \
-                        target_user_id, group_id, created_at \
-                 FROM alert_rules WHERE group_id = $1 \
-                 ORDER BY created_at ASC",
-                &[&group_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to list group rules", e))?;
-        let rules: Vec<AlertRuleResponse> = rule_rows
-            .iter()
-            .map(alert_rule_from_row)
-            .map(|r| alert_rule_to_response(&r))
-            .collect();
+        let rules = load_alert_rule_group_rules(client, group_id).await?;
 
         groups.push(AlertRuleGroupResponse {
             id: group_id.to_string(),
@@ -11715,7 +14021,7 @@ async fn list_alert_rule_groups(
 async fn get_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, group_id)): AxumPath<(String, String)>,
 ) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
@@ -11741,28 +14047,16 @@ async fn get_alert_rule_group(
 
     let owner_id: Uuid = row.get("owner_id");
     let cluster_id: Uuid = row.get("cluster_id");
+    // VEZHA-121: a group of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, cluster_id, || {
+        ApiError::not_found(0x00050014, "group not found")
+    })?;
     let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
     }
 
-    let rule_rows = client
-        .query(
-            "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
-                    comparator, warn_enabled, warn_threshold, crit_enabled, \
-                    crit_threshold, cooldown_seconds, channels_json, \
-                    target_user_id, group_id, created_at \
-             FROM alert_rules WHERE group_id = $1 ORDER BY created_at ASC",
-            &[&group_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to list group rules", e))?;
-
-    let rules: Vec<AlertRuleResponse> = rule_rows
-        .iter()
-        .map(alert_rule_from_row)
-        .map(|r| alert_rule_to_response(&r))
-        .collect();
+    let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -11808,11 +14102,10 @@ async fn create_alert_rule_group(
     }
 
     let id = Uuid::new_v4();
+    // VEZHA-106: the insert and its audit row are one statement
     client
         .execute(
-            "INSERT INTO alert_rule_groups \
-             (id, user_id, cluster_id, name, cooldown_seconds, channels_json) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            CREATE_ALERT_RULE_GROUP_SQL,
             &[
                 &id,
                 &auth.user_id,
@@ -11820,10 +14113,12 @@ async fn create_alert_rule_group(
                 &payload.name,
                 &cooldown,
                 &payload.channels_json,
+                &extract_client_ip(&headers),
             ],
         )
         .await
         .map_err(|e| db_error("failed to create group", e))?;
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
     let row = client
         .query_one(
@@ -11834,6 +14129,8 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load created group", e))?;
+    // a new group answers what GET would: its rules, none of which exist yet (VEZHA-118)
+    let rules = load_alert_rule_group_rules(client, id).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -11845,7 +14142,7 @@ async fn create_alert_rule_group(
             cooldown_seconds: row.get("cooldown_seconds"),
             channels_json: row.try_get("channels_json").ok().flatten(),
             created_at: to_rfc3339(row.get("created_at")),
-            rules: vec![],
+            rules,
         }),
     ))
 }
@@ -11853,7 +14150,7 @@ async fn create_alert_rule_group(
 async fn update_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, group_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateAlertRuleGroupRequest>,
 ) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -11867,7 +14164,7 @@ async fn update_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
              JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
             &[&group_id],
         )
@@ -11877,28 +14174,49 @@ async fn update_alert_rule_group(
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
+    // VEZHA-121: a group of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, meta.get::<_, Uuid>("cluster_id"), || {
+        ApiError::not_found(0x0005001A, "group not found")
+    })?;
     if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001B, "group update denied"));
     }
+    // VEZHA-121: the creator of a group who has left its cluster no longer updates it (VEZHA-118
+    // let them, and answered `rules: []` so that they could not read the nested rules; a caller
+    // without access is now refused, with the gate GET uses, before anything is written).
+    if !has_cluster_access_db(client, meta.get::<_, Uuid>("cluster_id"), owner_id, &auth).await? {
+        return Err(ApiError::forbidden(0x0005001B, "group update denied"));
+    }
 
+    // `name` and `cooldownSeconds` are NOT NULL, so a `null` there keeps (as absent does);
+    // `channelsJson` is nullable: absent keeps, `null` or a blank text clears (VEZHA-119).
+    let (set_channels, channels_json) = match channels_json_change(payload.channels_json) {
+        Some(value) => (true, value),
+        None => (false, None),
+    };
+    // VEZHA-106: the update and its audit row are one statement
     let row = client
         .query_one(
-            "UPDATE alert_rule_groups SET \
-                 name = COALESCE($2, name), \
-                 cooldown_seconds = COALESCE($3, cooldown_seconds), \
-                 channels_json = COALESCE($4, channels_json) \
-             WHERE id = $1 \
-             RETURNING id, user_id, cluster_id, name, cooldown_seconds, \
-                       channels_json, created_at",
+            UPDATE_ALERT_RULE_GROUP_SQL,
             &[
                 &group_id,
                 &payload.name,
                 &payload.cooldown_seconds,
-                &payload.channels_json,
+                &set_channels,
+                &channels_json,
+                &auth.user_id,
+                &extract_client_ip(&headers),
             ],
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
+    alert_eval::announce_rules_changed(
+        state.nats_client.as_ref(),
+        row.get::<_, Uuid>("cluster_id"),
+    )
+    .await;
+    // the answer nests the group's rules exactly as GET does (VEZHA-118)
+    let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -11908,14 +14226,14 @@ async fn update_alert_rule_group(
         cooldown_seconds: row.get("cooldown_seconds"),
         channels_json: row.try_get("channels_json").ok().flatten(),
         created_at: to_rfc3339(row.get("created_at")),
-        rules: vec![],
+        rules,
     }))
 }
 
 async fn delete_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, group_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
@@ -11928,7 +14246,7 @@ async fn delete_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
              JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
             &[&group_id],
         )
@@ -11938,21 +14256,36 @@ async fn delete_alert_rule_group(
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
+    let group_cluster: Uuid = meta.get("cluster_id");
+    // VEZHA-121: a group of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, group_cluster, || {
+        ApiError::not_found(0x0005001D, "group not found")
+    })?;
     if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
     }
+    if !has_cluster_access_db(client, group_cluster, owner_id, &auth).await? {
+        return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
+    }
 
-    client
+    let detached = client
         .execute(
             "UPDATE alert_rules SET group_id = NULL WHERE group_id = $1",
             &[&group_id],
         )
-        .await
-        .map_err(|e| db_error("failed to detach rules from group", e))?;
-    client
-        .execute("DELETE FROM alert_rule_groups WHERE id = $1", &[&group_id])
-        .await
-        .map_err(|e| db_error("failed to delete group", e))?;
+        .await;
+    // the detached rules changed even when the delete below fails (VEZHA-114)
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
+    detached.map_err(|e| db_error("failed to detach rules from group", e))?;
+    // VEZHA-106: the delete and its audit row are one statement
+    let deleted = client
+        .execute(
+            DELETE_ALERT_RULE_GROUP_SQL,
+            &[&group_id, &auth.user_id, &extract_client_ip(&headers)],
+        )
+        .await;
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
+    deleted.map_err(|e| db_error("failed to delete group", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -11987,6 +14320,13 @@ async fn list_process_favorites(
         return Err(ApiError::forbidden(0x000F0002, "cluster access denied"));
     }
 
+    // VEZHA-215: a favourite stored before the fix may hold a FULL command line (the page used
+    // to save `cmdline || exe || name`), and the list is read by every member. Below
+    // `FULL_COMMAND_LINE_MIN_ROLE` such a pattern is shown as its executable only.
+    let full_command_lines = get_caller_cluster_role_db(client, cluster_id, &auth)
+        .await?
+        .is_some_and(|rank| rank <= cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE));
+
     let rows = client
         .query(
             "SELECT id, user_id, cluster_id, cmdline_pattern, display_name, \
@@ -12004,12 +14344,55 @@ async fn list_process_favorites(
             id: row.get::<_, Uuid>("id").to_string(),
             user_id: row.get::<_, Uuid>("user_id").to_string(),
             cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
-            cmdline_pattern: row.get("cmdline_pattern"),
+            cmdline_pattern: favorite_pattern_for_reader(
+                row.get::<_, String>("cmdline_pattern"),
+                full_command_lines,
+            ),
             display_name: row.get("display_name"),
             created_at: to_rfc3339(row.get("created_at")),
         })
         .collect();
     Ok(Json(favorites))
+}
+
+/// Whether a stored favourite pattern looks like a command line WITH arguments (VEZHA-215)
+/// rather than a name or an executable: an absolute path followed by anything, or a later word
+/// that is an option (`-x`, `--password=...`), an assignment (`KEY=value`), an address
+/// (`user@host`) or a URL. A heuristic by design: a pattern is free text, and a secret passed as
+/// a bare positional argument is not recognised (the reviewed cleanup of TESTING.md is for
+/// those). Titles such as `nginx: master` carry no argument and are left alone: alert rules
+/// are keyed by the pattern.
+fn favorite_pattern_carries_arguments(pattern: &str) -> bool {
+    let mut words = pattern.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = words.collect();
+    if rest.is_empty() {
+        return false;
+    }
+    first.starts_with('/')
+        || rest.iter().any(|word| {
+            word.starts_with('-')
+                || word.contains('=')
+                || word.contains('@')
+                || word.contains("://")
+        })
+}
+
+/// The pattern of a favourite as the reader of the list may see it (VEZHA-215): as stored for
+/// Owner, Admin and platform admin (`full`), and for everyone below only its first word (the
+/// executable) when it looks like a command line with arguments. Its id, name, owner and
+/// date stay, so the entry can still be listed and deleted.
+fn favorite_pattern_for_reader(pattern: String, full: bool) -> String {
+    if full || !favorite_pattern_carries_arguments(&pattern) {
+        return pattern;
+    }
+    pattern
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 async fn create_process_favorite(
@@ -12045,7 +14428,7 @@ async fn create_process_favorite(
     let existing = client
         .query_opt(
             "SELECT id FROM process_favorites \
-             WHERE cluster_id = $1 AND cmdline_pattern = $2",
+             WHERE cluster_id = $1 AND cmdline_pattern = $2 LIMIT 1",
             &[&cluster_id, &payload.cmdline_pattern],
         )
         .await
@@ -12054,22 +14437,32 @@ async fn create_process_favorite(
         return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
     }
 
+    // VEZHA-135: the SELECT above answers the sequential duplicate (and the one a database
+    // without the unique index still gets, LIMIT 1 because such a database may hold the pair
+    // several times and `query_opt` fails on a second row); the insert is the check for the
+    // concurrent one: a request that lost the race inserts nothing (no conflict target: it
+    // works with or without the index) and is refused with the same answer.
     let id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO process_favorites \
-             (id, user_id, cluster_id, cmdline_pattern, display_name) \
-             VALUES ($1, $2, $3, $4, $5)",
+    // VEZHA-106: the insert and its audit row are one statement; `written` is 1 only when the
+    // row was inserted (a duplicate inserts nothing and writes no audit row).
+    let inserted: i64 = client
+        .query_one(
+            CREATE_PROCESS_FAVORITE_SQL,
             &[
                 &id,
                 &auth.user_id,
                 &cluster_id,
                 &payload.cmdline_pattern,
                 &payload.display_name,
+                &extract_client_ip(&headers),
             ],
         )
         .await
-        .map_err(|e| db_error("failed to create favorite", e))?;
+        .map_err(|e| db_error("failed to create favorite", e))?
+        .get("written");
+    if inserted == 0 {
+        return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
+    }
 
     let row = client
         .query_one(
@@ -12097,7 +14490,7 @@ async fn create_process_favorite(
 async fn delete_process_favorite(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, favorite_id)): AxumPath<(String, String)>,
+    AxumPath((path_cluster, favorite_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let favorite_id = parse_uuid(&favorite_id)?;
@@ -12110,7 +14503,7 @@ async fn delete_process_favorite(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT pf.user_id, c.owner_id \
+            "SELECT pf.user_id, pf.cluster_id, c.owner_id \
              FROM process_favorites pf \
              JOIN clusters c ON c.id = pf.cluster_id \
              WHERE pf.id = $1",
@@ -12122,14 +14515,23 @@ async fn delete_process_favorite(
 
     let fav_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
+    let fav_cluster: Uuid = meta.get("cluster_id");
+    // VEZHA-121: a favourite of another cluster is an unknown id of this one
+    require_object_in_path_cluster(&path_cluster, fav_cluster, || {
+        ApiError::not_found(0x000F0008, "favorite not found")
+    })?;
     if fav_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
     }
+    if !has_cluster_access_db(client, fav_cluster, owner_id, &auth).await? {
+        return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
+    }
 
+    // VEZHA-106: the delete and its audit row are one statement
     client
         .execute(
-            "DELETE FROM process_favorites WHERE id = $1",
-            &[&favorite_id],
+            DELETE_PROCESS_FAVORITE_SQL,
+            &[&favorite_id, &auth.user_id, &extract_client_ip(&headers)],
         )
         .await
         .map_err(|e| db_error("failed to delete favorite", e))?;
@@ -12137,6 +14539,23 @@ async fn delete_process_favorite(
 }
 
 // ── TASK-029-F: Platform admin license lifecycle ────────────────
+
+/// The 400 of a refused licence duration: a fixed text per cause, never the value (VEZHA-130).
+fn license_duration_error(refusal: license_duration::DurationRefusal) -> ApiError {
+    match refusal {
+        license_duration::DurationRefusal::MonthsOutOfRange => ApiError::bad_request(
+            0x0008003A,
+            format!(
+                "durationMonths must be between {} and {}",
+                license_duration::MIN_DURATION_MONTHS,
+                license_duration::MAX_DURATION_MONTHS
+            ),
+        ),
+        license_duration::DurationRefusal::EndDateOutOfRange => {
+            ApiError::bad_request(0x0008003B, "license end date is out of range")
+        }
+    }
+}
 
 async fn create_license(
     State(state): State<Arc<AppState>>,
@@ -12149,6 +14568,8 @@ async fn create_license(
     if !is_valid_license_level(&payload.level) {
         return Err(ApiError::bad_request(0x0008002A, "invalid license level"));
     }
+    // a client-controlled count: checked before anything else is touched (VEZHA-130)
+    license_duration::months(payload.duration_months).map_err(license_duration_error)?;
 
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x0008002B, "DB required"));
@@ -12167,7 +14588,9 @@ async fn create_license(
             .map_err(|e| db_error("failed to read the database date", e))?
             .get::<_, Day>(0)
     };
-    let end_date = datetime::add_months(start_date, payload.duration_months as u32);
+    // a start date near the last supported date can still push the end date out of range
+    let end_date = license_duration::end_date(start_date, payload.duration_months)
+        .map_err(license_duration_error)?;
 
     let id = Uuid::new_v4();
     client
@@ -12187,7 +14610,7 @@ async fn create_license(
             ],
         )
         .await
-        .map_err(|e| db_error("failed to create license", e))?;
+        .map_err(license_insert_error)?;
 
     let row = client
         .query_one(
@@ -12227,6 +14650,7 @@ async fn pause_license(
             concat!(
                 "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
                  WHERE id = $1 AND paused_at IS NULL AND deleted_at IS NULL \
+                   AND cancelled_at IS NULL \
                  RETURNING id, customer_id, level, start_date, duration_months, \
                            end_date, paused_at, pause_reason, created_by_user_id, \
                            created_at, is_active, cancelled_at, cancel_reason, \
@@ -12236,8 +14660,32 @@ async fn pause_license(
             &[&license_id, &payload.reason],
         )
         .await
-        .map_err(|e| db_error("failed to pause license", e))?
-        .ok_or_else(|| ApiError::not_found(0x0008002E, "license not found or already paused"))?;
+        .map_err(|e| db_error("failed to pause license", e))?;
+
+    let Some(row) = row else {
+        // Nothing was written (the guard `cancelled_at IS NULL` is part of the UPDATE, VEZHA-86).
+        // A licence that is cancelled and not deleted is a conflict; an unknown or deleted one,
+        // and one that is already paused, keep the 404 they always had (cancel answers a deleted
+        // licence 404 as well).
+        let cancelled = client
+            .query_opt(
+                "SELECT 1 FROM licenses \
+                 WHERE id = $1 AND deleted_at IS NULL AND cancelled_at IS NOT NULL",
+                &[&license_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up license", e))?;
+        if cancelled.is_some() {
+            return Err(ApiError::conflict(
+                0x00080095,
+                "license is cancelled and cannot be paused",
+            ));
+        }
+        return Err(ApiError::not_found(
+            0x0008002E,
+            "license not found or already paused",
+        ));
+    };
 
     Ok(Json(license_response_from_row(&row)))
 }
@@ -12290,19 +14738,94 @@ async fn delete_license(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let updated = client
-        .execute(
-            "UPDATE licenses SET deleted_at = NOW() \
-             WHERE id = $1 AND deleted_at IS NULL",
-            &[&license_id],
-        )
+    let deleted = client
+        .query_opt(DELETE_LICENSE_SQL, &[&license_id])
         .await
         .map_err(|e| db_error("failed to delete license", e))?;
-    if updated == 0 {
+    if deleted.is_none() {
         return Err(ApiError::not_found(0x00080032, "license not found"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// The one statement of `delete_license` (VEZHA-86). Deleting a licence deactivates its server
+/// assignments exactly as `cancel_license` does (`deactivated_at = CURRENT_DATE` on the ones not
+/// yet deactivated), in the SAME statement: an error in either step undoes the other, so no
+/// licence is deleted with its assignments left active and none is deactivated for a licence
+/// that stayed. No `BEGIN`: the pool's one connection is shared by every task (the precedent is
+/// `ISSUE_LICENSE_SQL` / `DELETE_SERVER_SQL`). The row returned exists if and only if the
+/// licence was deleted now (an unknown or an already deleted one returns nothing and writes
+/// nothing). The licence's `is_active` is left alone, as before; the server's effective level
+/// does not change (the resolver already ignores a deleted licence).
+const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
+       UPDATE licenses SET deleted_at = NOW() \
+       WHERE id = $1 AND deleted_at IS NULL RETURNING id \
+     ), released AS ( \
+       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
+       WHERE license_id IN (SELECT id FROM deleted) AND deactivated_at IS NULL RETURNING id \
+     ) \
+     SELECT id FROM deleted";
+
+/// The statement of `issue_license_to_server`. Parameters: `$1` server, `$2` licence id, `$3`
+/// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
+/// date, `$8` the admin, `$9` assignment id, `$10` the client address of the audit row (or NULL).
+///
+/// ONE statement, so the issue is one atomic unit without a transaction (the pool's single
+/// connection is shared by every task, a `BEGIN` on it would capture their statements; the
+/// precedent is `redeem_join_otp_sql`, VEZHA-166):
+///
+/// * `locked` is the activation of ingestion (`ingest_mode = 'Active'`, what the issue always
+///   did) and, being an UPDATE of the server's row, also takes that row's lock and proves the
+///   server still exists: every later step reads FROM it, so a server deleted since the lookup
+///   gets nothing written. It also returns the server's cluster, the scope of the audit row.
+/// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`,
+///   as `assign_license_to_server` does), so the new one is the only active assignment. It does
+///   not see the assignment inserted below: a statement has one snapshot.
+/// * `new_license` and `new_assignment` insert the licence and its assignment (activating on the
+///   licence's start date, as before). An error in any step undoes the others: no licence is
+///   left without its assignment and no assignment is deactivated for a licence that was not
+///   issued.
+/// * `audit` (VEZHA-82) is the one `LicenseIssue` row of the issue, written FROM `new_assignment`
+///   and so if and only if the assignment was inserted: under the server's cluster, the admin as
+///   the actor, the server as the target, metadata of the licence's id, its level (one of the
+///   fixed set) and the assignment's id.
+///
+/// The one row returned is the licence as the response shows it (its columns and
+/// `is_active_today`, judged on the database's date); it exists if and only if the assignment
+/// was inserted.
+const ISSUE_LICENSE_SQL: &str = concat!(
+    "WITH locked AS ( \
+       UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id, cluster_id \
+     ), released AS ( \
+       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
+       WHERE server_id = (SELECT id FROM locked) AND deactivated_at IS NULL \
+       RETURNING id \
+     ), new_license AS ( \
+       INSERT INTO licenses \
+         (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
+       SELECT $2::uuid, $3::uuid, $4::text, $5::date, $6::int4, $7::date, $8::uuid \
+       FROM locked \
+       RETURNING * \
+     ), new_assignment AS ( \
+       INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+       SELECT $9::uuid, locked.id, new_license.id, $5::date FROM locked, new_license \
+       RETURNING id \
+     ), audit AS ( \
+       INSERT INTO audit_log \
+         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+       SELECT gen_random_uuid(), locked.cluster_id, $8::uuid, 'LicenseIssue', 'Server', locked.id, \
+              jsonb_build_object('license_id', new_license.id, 'level', new_license.level, \
+                                 'assignment_id', new_assignment.id), \
+              $10::text \
+       FROM locked, new_license, new_assignment \
+       RETURNING id \
+     ) \
+     SELECT id, customer_id, level, start_date, duration_months, end_date, paused_at, \
+            pause_reason, created_by_user_id, created_at, is_active, cancelled_at, \
+            cancel_reason, cancel_comment, deleted_at, ",
+    license_is_active_today!(),
+    " FROM new_license WHERE EXISTS (SELECT 1 FROM new_assignment)"
+);
 
 async fn issue_license_to_server(
     State(state): State<Arc<AppState>>,
@@ -12330,23 +14853,35 @@ async fn issue_license_to_server(
         .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
     let customer_id: Uuid = server_meta.get("owner_id");
 
+    // every refusal comes before the first write (VEZHA-85); the level is one of the set the
+    // create route accepts
+    if !is_valid_license_level(&payload.level) {
+        return Err(ApiError::bad_request(0x00080040, "invalid license level"));
+    }
     let start_date = datetime::parse_day(&payload.start_date)
         .ok_or_else(|| ApiError::bad_request(0x00080035, "invalid start_date"))?;
     let end_date = datetime::parse_day(&payload.end_date)
         .ok_or_else(|| ApiError::bad_request(0x00080036, "invalid end_date"))?;
+    // the same day is a licence of 0 months, as the create route's 0 months is; only an end
+    // BEFORE the start is refused
+    if end_date < start_date {
+        return Err(ApiError::bad_request(
+            0x00080041,
+            "end_date must not be before start_date",
+        ));
+    }
     let (end_year, end_month) = datetime::year_month(end_date);
     let (start_year, start_month) = datetime::year_month(start_date);
-    let duration_months =
-        ((end_year - start_year) * 12 + (end_month as i32 - start_month as i32)).max(0);
+    let duration_months = (end_year - start_year) * 12 + (end_month as i32 - start_month as i32);
 
     let license_id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO licenses \
-             (id, customer_id, level, start_date, duration_months, end_date, \
-              created_by_user_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    let assignment_id = Uuid::new_v4();
+    let ip = extract_client_ip(&headers);
+    let row = client
+        .query_opt(
+            ISSUE_LICENSE_SQL,
             &[
+                &server_id,
                 &license_id,
                 &customer_id,
                 &payload.level,
@@ -12354,45 +14889,14 @@ async fn issue_license_to_server(
                 &duration_months,
                 &end_date,
                 &auth.user_id,
+                &assignment_id,
+                &ip,
             ],
         )
         .await
-        .map_err(|e| db_error("failed to create license", e))?;
-
-    let assignment_id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO server_license_assignments \
-             (id, server_id, license_id, activates_at) \
-             VALUES ($1, $2, $3, $4)",
-            &[&assignment_id, &server_id, &license_id, &start_date],
-        )
-        .await
-        .map_err(|e| db_error("failed to assign license to server", e))?;
-
-    // Activate ingestion when a license is issued
-    client
-        .execute(
-            "UPDATE servers SET ingest_mode = 'Active' WHERE id = $1",
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to activate server ingest mode", e))?;
-
-    let row = client
-        .query_one(
-            concat!(
-                "SELECT id, customer_id, level, start_date, duration_months, \
-                        end_date, paused_at, pause_reason, created_by_user_id, \
-                        created_at, is_active, cancelled_at, cancel_reason, \
-                        cancel_comment, deleted_at, ",
-                license_is_active_today!(),
-                " FROM licenses WHERE id = $1"
-            ),
-            &[&license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load license", e))?;
+        .map_err(issue_license_error)?
+        // the server was deleted between the lookup and the statement: nothing was written
+        .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
 
     Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
 }
@@ -12402,7 +14906,7 @@ async fn issue_license_to_server(
 async fn list_server_license_assignments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -12413,7 +14917,7 @@ async fn list_server_license_assignments(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, server_id, &auth).await?;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
     let rows = client
         .query(
@@ -12437,10 +14941,62 @@ async fn list_server_license_assignments(
     ))
 }
 
+/// The statement of `assign_license_to_server` (VEZHA-67). Parameters: `$1` server, `$2` licence
+/// id, `$3` the new assignment's id, `$4` the CALLER who attaches (an owner, an Admin of the
+/// cluster or a platform admin: always bound, the actor of the audit row), `$5` the client address
+/// of the audit row (or NULL).
+///
+/// ONE statement, so closing the current assignment and creating the new one are one atomic unit
+/// without a transaction (the pool's single connection is shared by every task, a `BEGIN` on it
+/// would capture their statements; the precedent is `ISSUE_LICENSE_SQL`):
+///
+/// * `new_assignment` inserts the assignment FROM the licence's row, so a licence id that does
+///   not exist inserts nothing (the check of the licence's existence lives in the statement; a
+///   platform admin is not asked whose licence it is). It activates on the day after the
+///   DATABASE's today, the date the licence checks use (VEZHA-180).
+/// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`)
+///   only when `new_assignment` produced its row. It does not see the row inserted above (a
+///   statement has one snapshot). An error anywhere, a failing insert included, undoes the
+///   other step: the current assignment stays active.
+/// * `audit` (VEZHA-82, extended by VEZHA-194) is the one `LicenseAssign` row of EVERY successful
+///   attach (owner, cluster Admin and platform admin alike), written FROM `new_assignment` (so
+///   only when the assignment was inserted; a refusal or an unknown licence writes none). Under
+///   the server's cluster (read from the server's row), the caller as the actor, the server as
+///   the target, metadata of the licence's id and the assignment's id. A failing audit insert
+///   fails the whole statement: the attach answers 500 and nothing changed.
+///
+/// The one row returned is the assignment as the response shows it; no row means the licence
+/// does not exist (and nothing was changed).
+const ASSIGN_LICENSE_SQL: &str = concat!(
+    "WITH new_assignment AS ( \
+       INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+       SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE + 1 FROM licenses l WHERE l.id = $2::uuid \
+       RETURNING id, server_id, license_id, activates_at, deactivated_at \
+     ), released AS ( \
+       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
+       WHERE server_id = $1::uuid AND deactivated_at IS NULL \
+         AND EXISTS (SELECT 1 FROM new_assignment) \
+       RETURNING id \
+     ), audit AS ( \
+       INSERT INTO audit_log \
+         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+       SELECT gen_random_uuid(), s.cluster_id, $4::uuid, 'LicenseAssign', 'Server', s.id, \
+              jsonb_build_object('license_id', new_assignment.license_id, \
+                                 'assignment_id', new_assignment.id), \
+              $5::text \
+       FROM new_assignment JOIN servers s ON s.id = new_assignment.server_id \
+       RETURNING id \
+     ) \
+     SELECT sla.id, sla.server_id, sla.license_id, sla.activates_at, sla.deactivated_at, ",
+    assignment_is_pending_today!(),
+    ", l.level, l.duration_months, l.end_date \
+     FROM new_assignment sla JOIN licenses l ON l.id = sla.license_id"
+);
+
 async fn assign_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<AssignLicenseRequest>,
 ) -> Result<(StatusCode, Json<ServerLicenseAssignmentResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -12456,49 +15012,25 @@ async fn assign_license_to_server(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, server_id, &auth).await?;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
     // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
     require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
 
-    // Deactivate existing pending assignments
-    client
-        .execute(
-            "UPDATE server_license_assignments \
-             SET deactivated_at = CURRENT_DATE \
-             WHERE server_id = $1 AND deactivated_at IS NULL",
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to deactivate pending assignments", e))?;
-
-    // Create new assignment: it activates on the day after the DATABASE's today, the date the
-    // licence checks use (VEZHA-180)
+    // ONE statement (VEZHA-67): the licence's existence, the new assignment and the closing of
+    // the current ones stand or fall together. No row at all means the licence does not exist
+    // and nothing was written (the answer owners and Admins already get from the check above).
     let assignment_id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO server_license_assignments \
-             (id, server_id, license_id, activates_at) \
-             VALUES ($1, $2, $3, CURRENT_DATE + 1)",
-            &[&assignment_id, &server_id, &license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to create license assignment", e))?;
-
+    // VEZHA-194: every successful attach leaves one audit row, the caller (owner, cluster Admin
+    // or platform admin) as the actor.
+    let ip = extract_client_ip(&headers);
     let row = client
-        .query_one(
-            concat!(
-                "SELECT sla.id, sla.server_id, sla.license_id, \
-                        sla.activates_at, sla.deactivated_at, ",
-                assignment_is_pending_today!(),
-                ", l.level, l.duration_months, l.end_date \
-                 FROM server_license_assignments sla \
-                 JOIN licenses l ON l.id = sla.license_id \
-                 WHERE sla.id = $1"
-            ),
-            &[&assignment_id],
+        .query_opt(
+            ASSIGN_LICENSE_SQL,
+            &[&server_id, &license_id, &assignment_id, &auth.user_id, &ip],
         )
         .await
-        .map_err(|e| db_error("failed to load new assignment", e))?;
+        .map_err(|e| db_error("failed to create license assignment", e))?
+        .ok_or_else(|| ApiError::not_found(0x00080039, "license not found"))?;
 
     Ok((
         StatusCode::CREATED,
@@ -12509,7 +15041,7 @@ async fn assign_license_to_server(
 async fn get_server_license_log(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<DailyLicenseLogResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -12521,7 +15053,7 @@ async fn get_server_license_log(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, server_id, &auth).await?;
+    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
 
     // Check if daily_license_logs table exists
     if !table_exists(client, "daily_license_logs").await? {
@@ -12601,10 +15133,37 @@ struct MetricsRangeResponse {
     latest: Option<String>,
 }
 
+/// The span of history one server has, as `(earliest, latest)`: the ONE source of both the
+/// `metrics-range` route (what the range picker offers) and the chunk plan of the historical
+/// stream (what the stream delivers), so the picker can never offer a day the stream does not
+/// carry (VEZHA-20). It is the range of the 1-minute aggregate the historical routes read
+/// (`metric_samples_1m`, kept 90 days), not the 7 days of raw samples; the raw table only adds
+/// the freshest edge the aggregate has not materialised yet. LEAST and GREATEST skip a NULL
+/// side, so a server known to only one table reports that table's span and a server with no
+/// data in either gets two NULLs. Always for ONE server (`server_id = $1` on both tables).
+const METRICS_RANGE_SQL: &str = "SELECT \
+         LEAST(agg.earliest, raw.earliest) AS earliest, \
+         GREATEST(agg.latest, raw.latest) AS latest \
+     FROM \
+         (SELECT MIN(bucket) AS earliest, MAX(bucket) AS latest \
+            FROM metric_samples_1m WHERE server_id = $1) agg, \
+         (SELECT MIN(recorded_at) AS earliest, MAX(recorded_at) AS latest \
+            FROM metric_samples WHERE server_id = $1) raw";
+
+async fn load_metrics_range(
+    met_client: &tokio_postgres::Client,
+    server_id: &str,
+) -> Result<(Option<Timestamp>, Option<Timestamp>), tokio_postgres::Error> {
+    let row = met_client
+        .query_one(METRICS_RANGE_SQL, &[&server_id])
+        .await?;
+    Ok((row.get("earliest"), row.get("latest")))
+}
+
 async fn get_metrics_range(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<MetricsRangeResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_uuid = parse_uuid(&server_id)?;
@@ -12618,7 +15177,7 @@ async fn get_metrics_range(
 
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
-    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(MetricsRangeResponse {
@@ -12628,20 +15187,9 @@ async fn get_metrics_range(
     };
     let met_client = met_pool.get().await?;
 
-    let row = met_client
-        .query_one(
-            "SELECT \
-                 MIN(recorded_at) AS earliest, \
-                 MAX(recorded_at) AS latest \
-             FROM metric_samples \
-             WHERE server_id = $1",
-            &[&server_id],
-        )
+    let (earliest, latest) = load_metrics_range(&met_client, &server_id)
         .await
         .map_err(|e| db_error("failed to query metrics range", e))?;
-
-    let earliest: Option<Timestamp> = row.get("earliest");
-    let latest: Option<Timestamp> = row.get("latest");
 
     Ok(Json(MetricsRangeResponse {
         earliest: earliest.map(to_rfc3339),
@@ -12654,7 +15202,7 @@ async fn get_metrics_range(
 async fn get_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HistoricalMetricsQuery>,
 ) -> Result<Json<HistoricalMetricsResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -12673,7 +15221,7 @@ async fn get_historical_metrics(
 
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
-    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(HistoricalMetricsResponse {
@@ -12710,8 +15258,8 @@ async fn get_historical_metrics(
             met_client
                 .query(
                     "SELECT \
-                         date_trunc('hour', bucket) \
-                           + (EXTRACT(MINUTE FROM bucket)::int / $4) \
+                         date_trunc('hour', bucket, 'UTC') \
+                           + (EXTRACT(MINUTE FROM bucket AT TIME ZONE 'UTC')::int / $4) \
                              * ($4 || ' minutes')::interval AS coarse, \
                          metric_key, \
                          SUM(avg_val * sample_count) \
@@ -12731,8 +15279,8 @@ async fn get_historical_metrics(
             met_client
                 .query(
                     "SELECT \
-                         date_trunc('hour', bucket) \
-                           + (EXTRACT(MINUTE FROM bucket)::int / $2) \
+                         date_trunc('hour', bucket, 'UTC') \
+                           + (EXTRACT(MINUTE FROM bucket AT TIME ZONE 'UTC')::int / $2) \
                              * ($2 || ' minutes')::interval AS coarse, \
                          metric_key, \
                          SUM(avg_val * sample_count) \
@@ -12770,10 +15318,138 @@ async fn get_historical_metrics(
 
 // ── Historical metrics SSE streaming (Splunk-style chunked) ───────
 
+/// The most hourly chunks one historical stream plans: 100 days. The 1-minute aggregate the chunks
+/// read, and the range is planned from, keeps 90 days (its retention policy in
+/// `METRICS_SCHEMA_SQL`), so in production nothing is cut; the bound stops a database whose
+/// retention was lifted from making one request run for as many hours as the history is old.
+const HISTORY_MAX_CHUNKS: i64 = 24 * 100;
+
+/// The hourly chunks `[start, end)` of the historical stream, oldest first and contiguous (each
+/// one starts where the one before ended); the last one ends at `end`. `start` and `end` are
+/// bucket bounds (see `stream_historical_metrics`); `end <= start` plans nothing.
+///
+/// A range longer than `HISTORY_MAX_CHUNKS` hours is planned from its NEWEST end: whole hours
+/// are skipped at the old end, so the grid stays on a bucket start and the chunks stay
+/// contiguous (VEZHA-154 QA: a history with one sample 400 days back and one now streamed
+/// 9600 chunks, 9599 of them empty, for 20 s on one metrics connection).
+fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Timestamp)> {
+    let mut chunks = Vec::new();
+    let hours = (datetime::seconds_between(end, start) + 3599) / 3600;
+    let mut cursor = datetime::plus_hours(start, (hours - HISTORY_MAX_CHUNKS).max(0));
+    while cursor < end {
+        let chunk_end = datetime::plus_hours(cursor, 1).min(end);
+        chunks.push((cursor, chunk_end));
+        cursor = chunk_end;
+    }
+    chunks
+}
+
+/// The 400 of a `from` or `to` of the historical stream that is no instant (VEZHA-20; the next
+/// free code of the 0x000E family after `ERR_HISTORY_STREAM_CHUNK`).
+const ERR_HISTORY_STREAM_BOUND: u64 = 0x000E0006;
+
+/// One optional bound of the historical stream: absent or empty = `None`, RFC 3339 or a UTC time
+/// without an offset (the formats `historical-metrics` reads) = the instant, anything else a 400.
+fn parse_history_bound(value: Option<&str>) -> Result<Option<Timestamp>, ApiError> {
+    match value {
+        Some(s) if !s.is_empty() => datetime::parse_rfc3339(s)
+            .or_else(|| datetime::parse_naive_utc(s))
+            .map(Some)
+            .ok_or_else(|| ApiError::bad_request(ERR_HISTORY_STREAM_BOUND, "invalid datetime")),
+        _ => Ok(None),
+    }
+}
+
+/// The start of the minute of `t` (UTC).
+fn floor_to_minute(t: Timestamp) -> Timestamp {
+    let secs = datetime::unix_secs(t);
+    datetime::from_unix(secs - secs.rem_euclid(60), 0).unwrap_or(t)
+}
+
+/// The start of the coarse bucket of `interval` minutes that holds `t`: the hour of `t` plus a
+/// whole number of intervals into it, all in UTC, the expression the chunk query and
+/// `historical-metrics` stamp their buckets with (`date_trunc('hour', bucket, 'UTC') +
+/// (minute / interval) * interval`).
+fn coarse_bucket_start(t: Timestamp, interval: i32) -> Timestamp {
+    let secs = datetime::unix_secs(t);
+    let into_hour = secs.rem_euclid(3600);
+    let intervals = (into_hour / 60) / i64::from(interval.max(1));
+    datetime::from_unix(
+        secs - into_hour + intervals * i64::from(interval.max(1)) * 60,
+        0,
+    )
+    .unwrap_or(t)
+}
+
+/// The hourly chunks of the historical stream of one server (VEZHA-20): the available range
+/// (`earliest`, `latest` of `load_metrics_range`, the same as `metrics-range`) clamped to the
+/// optional window `from` / `to`, which has the semantics of `historical-metrics`: the buckets
+/// with `from <= bucket <= to`. A bound outside the range is clamped to it; no data, a window
+/// outside the range and `from > to` all plan NOTHING (a stream of the `done` event alone, 0 of
+/// 0, the way `historical-metrics` answers an empty window with an empty list). The scale is the
+/// one of the BUCKETS the chunks read (VEZHA-154): a chunk keeps the buckets
+/// `bucket >= chunk_start AND bucket < chunk_end` and a bucket is stamped with its START, so the
+/// grid starts on the coarse bucket that holds the first instant and ends at the END of the
+/// minute of the last one (a bucket stamped exactly at the newest sample, or the only sample of
+/// a server, is inside the range, not on its open end). Every chunk is a whole number of hours
+/// long, so every later boundary is a coarse bucket start as well: no coarse bucket is split
+/// between two chunks (and sent twice). Hours and minutes are taken in UTC, whatever the time
+/// zone of the database session is: in a zone that changes by 30 minutes inside the range
+/// (Australia/Lord_Howe) the zone's hours drift off the grid of fixed 3600 s chunks, so a coarse
+/// bucket of 45 or 60 minutes was cut between two chunks and sent twice (VEZHA-154 QA). Only the
+/// first chunk's lower bound is then moved up to the window's own `from`, so the first coarse
+/// bucket holds only the minutes at or after it.
+fn plan_history_stream(
+    earliest: Option<Timestamp>,
+    latest: Option<Timestamp>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+    interval: i32,
+) -> Vec<(Timestamp, Timestamp)> {
+    let (Some(earliest), Some(latest)) = (earliest, latest) else {
+        return Vec::new();
+    };
+    // the aggregate's buckets are stamped on whole minutes: a raw edge in the middle of a minute
+    // belongs to the bucket that starts at the minute
+    let first = floor_to_minute(earliest);
+    let lo = from.map_or(first, |f| f.max(first));
+    let hi = to.map_or(latest, |t| t.min(latest));
+    if lo > hi {
+        return Vec::new();
+    }
+    let end = datetime::plus_minutes(floor_to_minute(hi), 1);
+    let mut chunks = plan_history_chunks(coarse_bucket_start(lo, interval), end);
+    if let Some(first_chunk) = chunks.first_mut() {
+        first_chunk.0 = first_chunk.0.max(lo);
+    }
+    chunks
+}
+
+/// Code of the error event that ends the historical stream when a chunk cannot be read
+/// (VEZHA-150; the next free code of the 0x000E family after `0x000E0004`).
+const ERR_HISTORY_STREAM_CHUNK: u64 = 0x000E0005;
+
+/// The text of that event: fixed, never the database's own text and never SQL.
+const HISTORY_STREAM_CHUNK_ERROR: &str = "failed to read historical metrics";
+
+/// The event that ends a historical stream whose chunk failed (VEZHA-150): an SSE event NAMED
+/// `error` whose data has the body of an [`ApiError`] (`{"error": text, "code": "0x000E0005"}`).
+/// The name is what the browser's `EventSource` routes to its `onerror` handler (an unnamed
+/// event would reach `onmessage` and be read as a chunk), the handler the history view already
+/// has for a stream that ends without `done`: it keeps the partial chart and says it is not the
+/// whole history, or says the load failed when nothing was drawn.
+fn history_stream_error_event() -> SseEvent {
+    let body = serde_json::json!({
+        "error": HISTORY_STREAM_CHUNK_ERROR,
+        "code": format!("0x{:08X}", ERR_HISTORY_STREAM_CHUNK),
+    });
+    SseEvent::default().event("error").data(body.to_string())
+}
+
 async fn stream_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HistoricalMetricsStreamQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &params.token)
@@ -12790,7 +15466,13 @@ async fn stream_historical_metrics(
         .ok_or_else(|| ApiError::internal(0x000E0002, "no database"))?;
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
-    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+
+    // VEZHA-20: the optional window, read AFTER the gate (another cluster's path is refused like an
+    // unknown server whatever the query says). An empty value is an absent one, as in
+    // `historical-metrics`; a value that is no instant is a 400.
+    let from_dt = parse_history_bound(params.from.as_deref())?;
+    let to_dt = parse_history_bound(params.to.as_deref())?;
 
     let met_pool = state
         .metrics_db
@@ -12798,32 +15480,16 @@ async fn stream_historical_metrics(
         .ok_or_else(|| ApiError::internal(0x000E0003, "no metrics database"))?;
     let met_client = met_pool.get().await?;
 
-    // Query the time range
-    let range_row = met_client
-        .query_one(
-            "SELECT MIN(recorded_at) AS min_ts, MAX(recorded_at) AS max_ts \
-             FROM metric_samples WHERE server_id = $1",
-            &[&server_id_str],
-        )
+    // The span of history to stream is the one `metrics-range` reports (the ONE shared query
+    // `load_metrics_range`: the 1-minute aggregate the chunks read, extended by the freshest raw
+    // samples), clamped by `from`/`to`. It used to be planned from the RAW samples (7 days), so
+    // every day the range picker offers beyond that was never streamed.
+    let (earliest, latest) = load_metrics_range(&met_client, &server_id_str)
         .await
         .map_err(|e| db_error("failed to query time range", e))?;
 
-    let min_ts: Option<Timestamp> = range_row.get("min_ts");
-    let max_ts: Option<Timestamp> = range_row.get("max_ts");
-
-    // Split into 1-hour chunks from oldest to newest (empty if no data)
-    let mut chunks: Vec<(Timestamp, Timestamp)> = Vec::new();
-    if let (Some(min_ts), Some(max_ts)) = (min_ts, max_ts) {
-        let mut cursor = min_ts;
-        while cursor < max_ts {
-            let chunk_end = datetime::plus_hours(cursor, 1).min(max_ts);
-            chunks.push((cursor, chunk_end));
-            cursor = chunk_end;
-        }
-        if chunks.is_empty() {
-            chunks.push((min_ts, max_ts));
-        }
-    }
+    // Split into 1-hour chunks from oldest to newest (empty if no data or an empty window)
+    let chunks = plan_history_stream(earliest, latest, from_dt, to_dt, interval);
     let total_chunks = chunks.len();
 
     // Clone the pool for the async stream
@@ -12843,7 +15509,12 @@ async fn stream_historical_metrics(
             if idx > chunks.len() {
                 return None;
             }
-            // After processing all chunks, send the final done event
+            // After processing all chunks, send the final done event. Its `chunk` is `idx ==
+            // totalChunks`, the index one past the last data chunk, and it is kept as it is
+            // (VEZHA-150): the history view reads `chunk` of data events only (progress =
+            // (chunk + 1) / totalChunks) and ends on `done` without reading it, and a stream
+            // with no data has `chunk` 0 of 0, which a "last index" could not express. A stream
+            // that failed has no `done` at all: it ends with the error event.
             if idx == chunks.len() {
                 let chunk = HistoricalMetricsStreamChunk {
                     chunk: idx,
@@ -12867,12 +15538,21 @@ async fn stream_historical_metrics(
             // the RwLockReadGuard is released before we move pool.
             let metrics: Vec<MetricBucket> = {
                 let query_result = async {
-                    let met_client = pool.get().await.map_err(|_| ())?;
+                    let met_client = pool.get().await.map_err(|e| {
+                        // the pool's own answer: a fixed text and code, no SQL, no parameter
+                        error!(
+                            chunk = idx,
+                            total_chunks = total,
+                            code = %format!("0x{:08X}", e.code),
+                            "historical stream chunk: no metrics connection: {}",
+                            e.message
+                        );
+                    })?;
                     met_client
                         .query(
                             "SELECT \
-                                 date_trunc('hour', bucket) \
-                                   + (EXTRACT(MINUTE FROM bucket)::int / $4) \
+                                 date_trunc('hour', bucket, 'UTC') \
+                                   + (EXTRACT(MINUTE FROM bucket AT TIME ZONE 'UTC')::int / $4) \
                                      * ($4 || ' minutes')::interval AS coarse, \
                                  metric_key, \
                                  SUM(avg_val * sample_count) \
@@ -12888,7 +15568,14 @@ async fn stream_historical_metrics(
                         )
                         .await
                         .map_err(|e| {
-                            error!(%e, "historical stream chunk query failed");
+                            // the cause WITHOUT the parameters (VEZHA-182, VEZHA-239: never the
+                            // Debug form, it carries the DETAIL); the client gets the fixed event
+                            error!(
+                                chunk = idx,
+                                total_chunks = total,
+                                error = %error_chain(&e),
+                                "historical stream chunk query failed"
+                            );
                         })
                 }
                 .await;
@@ -12903,7 +15590,18 @@ async fn stream_historical_metrics(
                             max: row.get("max_val"),
                         })
                         .collect(),
-                    Err(()) => vec![],
+                    // VEZHA-150: a chunk that cannot be read ENDS the stream with an error event.
+                    // Before, it was sent as an empty chunk and the stream went on to `done`: a
+                    // client drew a silent gap and could not tell it from an hour with no data.
+                    // The index after the `done` slot is past the end of the stream (`idx >
+                    // chunks.len()` above returns `None`), so nothing follows the error: no
+                    // more chunks and no `done`, as for a stream the watchdog cut.
+                    Err(()) => {
+                        return Some((
+                            Ok(history_stream_error_event()),
+                            (chunks.len() + 1, chunks, pool, sid, interval, total),
+                        ));
+                    }
                 }
             };
 
@@ -13075,7 +15773,53 @@ async fn write_audit_log(
     .await;
 
     if let Err(e) = result {
-        warn!(%e, %action, "audit_log write failed on primary connection");
+        record_audit_write_failure(action, &format!("insert failed: {e}"));
+    }
+}
+
+/// An audit row that could not be written (VEZHA-214): counted (`metrics::audit_write_failures`,
+/// the running total is in the line) and logged at ERROR, so a gap in the audit trail is
+/// visible to an operator instead of silent. Never fails the request or the session that asked
+/// for the row, and never carries the row's content (the metadata of a terminal row is the
+/// typed command line): only the action, the cause and the count. `cause` must not hold
+/// content either: it is the pool's message or the database's own error text.
+fn record_audit_write_failure(action: &str, cause: &str) {
+    let total = metrics::audit_write_failures().inc() + 1;
+    error!(%action, %cause, failures_total = total, "audit row NOT written");
+}
+
+/// `write_audit_log` on a connection of `pool`: the three terminal rows (open, close, typed
+/// command) used to be written only `if let Ok(db) = pool.get().await`, so a pool that could
+/// not connect dropped them without a trace. Now that failure is recorded like a failed
+/// insert (see [`record_audit_write_failure`]); the session is never failed by either.
+async fn write_audit_log_on_pool(
+    pool: &PgPool,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) {
+    match pool.get().await {
+        Ok(db) => {
+            write_audit_log(
+                &db,
+                cluster_id,
+                actor_id,
+                action,
+                resource_type,
+                resource_id,
+                metadata_json,
+                ip,
+            )
+            .await;
+        }
+        Err(e) => record_audit_write_failure(
+            action,
+            &format!("no database connection (code 0x{:08X})", e.code),
+        ),
     }
 }
 
@@ -13517,15 +16261,113 @@ async fn column_exists(
     Ok(row.get::<_, bool>(0))
 }
 
+/// An error and its causes as one log line, with a database error reduced to what is safe to log.
+/// The `Debug` form of a `tokio_postgres::Error` carries the server's `DETAIL`, `HINT` and `WHERE`,
+/// and the detail of a constraint failure holds the failing row or key (`Key (email)=(p@x) already
+/// exists`, `Failing row contains (..., 123456, ...)`): an address or a one-time code in the log.
+/// A `DbError` is therefore written as its severity, message, SQLSTATE and (when there is one)
+/// constraint NAME, on one line, and never its detail, hint, context, column or datatype. No log
+/// line may use `?err` for a database error: `db_error` and `db_status` use this (VEZHA-239, from
+/// the VEZHA-229 TL branch's shared helper).
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = Vec::new();
+    let mut current = Some(err);
+    while let Some(cause) = current {
+        parts.push(
+            match cause.downcast_ref::<tokio_postgres::error::DbError>() {
+                Some(db) => {
+                    let mut text = format!("{}: {}", db.severity(), db.message());
+                    match db.constraint() {
+                        Some(constraint) => text.push_str(&format!(
+                            " (SQLSTATE {}, constraint {constraint})",
+                            db.code().code()
+                        )),
+                        None => text.push_str(&format!(" (SQLSTATE {})", db.code().code())),
+                    }
+                    // one line: a message of a RAISE in a trigger may hold a line break
+                    text.replace(['\r', '\n'], " ")
+                }
+                // one line as well: no cause of a chain may split a log line in two
+                None => cause.to_string().replace(['\r', '\n'], " "),
+            },
+        );
+        current = cause.source();
+    }
+    parts.join(": ")
+}
+
 fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {
-    // never the Debug form of the error: it carries the DETAIL (the failing row or key, a one-time
-    // code included); the response text is the fixed `message` (VEZHA-182, VEZHA-229)
+    // never the Debug form of the error: it carries the DETAIL (the failing row or key); the
+    // response text is the fixed `message` (VEZHA-182, VEZHA-239)
     error!(error = %error_chain(&err), "{message}");
     ApiError::internal(0x00FF0002, message)
 }
 
 fn is_unique_violation(err: &tokio_postgres::Error) -> bool {
     err.code() == Some(&SqlState::UNIQUE_VIOLATION)
+}
+
+/// SQLSTATE 23503. Like [`is_unique_violation`] it reads the SQLSTATE only; no other database
+/// error is ever read as a refusal of the caller (they all stay the 500 of [`db_error`]).
+fn is_foreign_key_violation(err: &tokio_postgres::Error) -> bool {
+    err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION)
+}
+
+/// The name of the constraint a failed statement violated, when the server named one.
+fn violated_constraint(err: &tokio_postgres::Error) -> Option<&str> {
+    err.as_db_error().and_then(|e| e.constraint())
+}
+
+/// The foreign key of `licenses.customer_id` (the name PostgreSQL gives the inline
+/// `REFERENCES app_users(id)` of `BUSINESS_SCHEMA_SQL`). The table has a second foreign key
+/// (`created_by_user_id`, the calling admin); only a violation of THIS one means the customer is
+/// unknown, a violation of the other is the server's own inconsistency and stays a 500.
+const LICENSES_CUSTOMER_FK: &str = "licenses_customer_id_fkey";
+
+/// The refusal of the issue statement that the validation before it cannot see: a start date
+/// before the first date Postgres can store (4714 BC; the supported range of the dates is wider)
+/// is the 400 of any other start date that is not valid, the route's own code and text, not a
+/// 500 (VEZHA-79). The statement is one, so nothing was written. The end date is never earlier
+/// than the start date (refused before), so a date out of range is always the start date.
+fn issue_license_error(err: tokio_postgres::Error) -> ApiError {
+    if err.code() == Some(&SqlState::DATETIME_FIELD_OVERFLOW) {
+        return ApiError::bad_request(0x00080035, "invalid start_date");
+    }
+    db_error("failed to issue license", err)
+}
+
+/// VEZHA-92: `POST licenses` for a customer that does not exist (SQLSTATE 23503 on
+/// [`LICENSES_CUSTOMER_FK`]) is the 400 the sibling `POST geo-blocks/by-user` already gives an
+/// unknown user in the body (an id in the body, not in the path: the path routes answer 404),
+/// with a fixed text that echoes neither the id nor the constraint. Every other database error
+/// is the 500 of [`db_error`], untouched.
+fn license_insert_error(err: tokio_postgres::Error) -> ApiError {
+    if is_foreign_key_violation(&err) && violated_constraint(&err) == Some(LICENSES_CUSTOMER_FK) {
+        return ApiError::bad_request(0x00080092, "customer for license was not found");
+    }
+    // a start date before the first date Postgres can store (4714 BC; the supported range of the
+    // dates is wider): the 400 of any other start date that is not valid, one fixed text, not a
+    // 500 (VEZHA-79 QA). The end date is never earlier than the start date, so it cannot be the
+    // cause.
+    if err.code() == Some(&SqlState::DATETIME_FIELD_OVERFLOW) {
+        return ApiError::bad_request(0x0008002C, "invalid start_date");
+    }
+    db_error("failed to create license", err)
+}
+
+/// VEZHA-92: a geo block that already exists (SQLSTATE 23505: the unique index of
+/// `global_geo_blocks`, or the per-user one) is a 409 with one fixed text for both routes; the
+/// INSERT of the per-user route answers the same through `ON CONFLICT DO NOTHING`
+/// ([`geo_block_exists`]). Every other database error is the 500 of [`db_error`], untouched.
+fn geo_block_insert_error(message: &str, err: tokio_postgres::Error) -> ApiError {
+    if is_unique_violation(&err) {
+        return geo_block_exists();
+    }
+    db_error(message, err)
+}
+
+fn geo_block_exists() -> ApiError {
+    ApiError::conflict(0x00080093, "geo block already exists")
 }
 
 fn is_undefined_table(err: &tokio_postgres::Error) -> bool {
@@ -13790,8 +16632,13 @@ fn is_valid_ingest_mode(mode: &str) -> bool {
 
 /// Get the caller's cluster role rank for a server's cluster (DB path).
 /// Loads cluster_id from the server row, then delegates to role check.
+///
+/// `path_cluster` is the `{cluster_id}` of a `/api/clusters/{cluster_id}/servers/{server_id}`
+/// route (`None` on a route that has none): a path that is not the server's own cluster
+/// answers like an unknown server (VEZHA-145), before the caller's role is looked at.
 async fn require_server_cluster_admin_db(
     client: &tokio_postgres::Client,
+    path_cluster: Option<&str>,
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
@@ -13806,11 +16653,30 @@ async fn require_server_cluster_admin_db(
         .map_err(|e| db_error("failed to load server", e))?
         .ok_or_else(|| ApiError::not_found(0x00FF0003, "server not found"))?;
     let cluster_id: Uuid = row.get("cluster_id");
+    if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
+        return Err(ApiError::not_found(0x00FF0003, "server not found"));
+    }
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, auth)
         .await?
-        .ok_or_else(|| ApiError::forbidden(0x00FF0004, "server access denied"))?;
+        .ok_or_else(|| {
+            refuse_role(
+                auth,
+                GateResource::Server(server_id),
+                "Admin",
+                role_label(None),
+                0x00FF0004,
+                "server access denied",
+            )
+        })?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00FF0005, "server access denied"));
+        return Err(refuse_role(
+            auth,
+            GateResource::Server(server_id),
+            "Admin",
+            role_label(Some(caller_rank)),
+            0x00FF0005,
+            "server access denied",
+        ));
     }
     Ok(cluster_id)
 }
@@ -13822,8 +16688,10 @@ async fn require_server_cluster_admin_db(
 /// (0x00080039), whether it belongs to someone else or does not exist, so the
 /// denial does not tell the caller which of the two it is, and an unknown id
 /// never reaches the statement that closes the current assignment. Platform
-/// admins are exempt, as before the check existed (for them an unknown id still
-/// fails at the INSERT after the current assignment was closed: VEZHA-67).
+/// admins are exempt, as before the check existed; their unknown id is stopped by
+/// the one statement of `assign_license_to_server` (`ASSIGN_LICENSE_SQL`: the
+/// insert reads the licence's row, no row means the same 404 0x00080039 with
+/// nothing written, VEZHA-67).
 async fn require_license_of_cluster_owner_db(
     client: &tokio_postgres::Client,
     server_id: Uuid,
@@ -13846,14 +16714,16 @@ async fn require_license_of_cluster_owner_db(
         .map_err(|e| db_error("failed to check license ownership", e))?
         .map(|row| row.get::<_, bool>("owned"));
     if owned != Some(true) {
-        // A log line, not an audit_log row: no other refusal of this API is recorded
-        // there. It is what an operator can search for (audit rows: follow-up).
-        warn!(
-            user_id = %auth.user_id,
-            %server_id,
-            %license_id,
-            exists_and_foreign = owned == Some(false),
-            "license attach refused: the license is not the cluster owner's"
+        // A log line, not an audit_log row (VEZHA-226: a row per refusal would let a
+        // probing user fill the audit table), through the helper of every role refusal. The
+        // license id is a request input, so it is no longer in the line; whether it exists
+        // and is foreign is not logged either (the 404 hides it from the caller on purpose).
+        log_role_refusal(
+            auth,
+            GateResource::Server(server_id),
+            "rule:license_of_cluster_owner",
+            "unknown",
+            0x00080039,
         );
         return Err(ApiError::not_found(0x00080039, "license not found"));
     }
@@ -13893,11 +16763,188 @@ fn caller_may_mint_otp(caller_rank: Option<u8>) -> bool {
 
 /// The 403 of a caller whose role is below [`OTP_MINT_MIN_ROLE`]. `code` is the route's
 /// own code for its storage path; the text names the role, not anything the caller sent.
-fn otp_role_denied(code: u64, what: &str) -> ApiError {
-    ApiError::forbidden(
+/// The refusal is logged by [`refuse_role`] (VEZHA-226).
+fn otp_role_denied(
+    auth: &AuthContext,
+    resource: GateResource,
+    caller_rank: Option<u8>,
+    code: u64,
+    what: &str,
+) -> ApiError {
+    refuse_role(
+        auth,
+        resource,
+        OTP_MINT_MIN_ROLE,
+        role_label(caller_rank),
         code,
         format!("{OTP_MINT_MIN_ROLE} role or higher required to {what}"),
     )
+}
+
+/// The resource a role gate guards (VEZHA-226): the id is the one the gate already holds
+/// (the cluster, or the server of the route), never anything else the request carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateResource {
+    Cluster(Uuid),
+    Server(Uuid),
+}
+
+impl GateResource {
+    fn kind(self) -> &'static str {
+        match self {
+            GateResource::Cluster(_) => "cluster",
+            GateResource::Server(_) => "server",
+        }
+    }
+
+    fn id(self) -> Uuid {
+        match self {
+            GateResource::Cluster(id) | GateResource::Server(id) => id,
+        }
+    }
+}
+
+/// The name of a cluster role rank for the refusal log: `None` is a caller with no role in
+/// the cluster. A fixed vocabulary: never the text of a role row.
+fn role_label(rank: Option<u8>) -> &'static str {
+    match rank {
+        None => "none",
+        Some(1) => "Owner",
+        Some(2) => "Admin",
+        Some(3) => "Manager",
+        Some(4) => "Viewer",
+        // the rank `unwrap_or(u8::MAX)` gives a caller with no role, and the rank of a role
+        // text the ladder does not know: the gates that fold the two cannot tell them apart
+        Some(_) => "none_or_unrecognised",
+    }
+}
+
+/// How many refusals of one (user, resource, code) a minute may log before the rest are only
+/// counted (VEZHA-226): a probing user makes one request per second at best, and one line per
+/// request is the trace that is wanted, so the cap is a flood guard, not a sampler.
+const ROLE_REFUSAL_LOG_BURST: u32 = 10;
+/// The window of [`ROLE_REFUSAL_LOG_BURST`].
+const ROLE_REFUSAL_LOG_WINDOW: StdDuration = StdDuration::from_secs(60);
+/// The most (user, resource, code) triples the limiter remembers. A full table that holds no
+/// expired entry logs without counting: the limiter may never be the reason a refusal is lost.
+const ROLE_REFUSAL_LOG_MAX_KEYS: usize = 4096;
+
+/// What the limiter says about one refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusalLogging {
+    /// Log it; `suppressed` refusals of the same key were not logged since its last line.
+    Log {
+        suppressed: u32,
+    },
+    Suppress,
+}
+
+/// Per-process suppression of identical refusal lines: at most `burst` lines per `window` for
+/// a (user, resource id, code) key, then a counter that the key's next line carries. The clock
+/// is an argument so a test can move it.
+struct RefusalLogLimiter {
+    burst: u32,
+    window: StdDuration,
+    max_keys: usize,
+    /// key -> (start of the window, lines logged in it, refusals suppressed in it)
+    seen: HashMap<(Uuid, Uuid, u64), (Instant, u32, u32)>,
+}
+
+impl RefusalLogLimiter {
+    fn new(burst: u32, window: StdDuration, max_keys: usize) -> Self {
+        Self {
+            burst,
+            window,
+            max_keys,
+            seen: HashMap::new(),
+        }
+    }
+
+    fn admit(&mut self, key: (Uuid, Uuid, u64), now: Instant) -> RefusalLogging {
+        if self.seen.len() >= self.max_keys && !self.seen.contains_key(&key) {
+            let window = self.window;
+            self.seen
+                .retain(|_, (start, ..)| now.saturating_duration_since(*start) < window);
+            if self.seen.len() >= self.max_keys {
+                return RefusalLogging::Log { suppressed: 0 };
+            }
+        }
+        let entry = self.seen.entry(key).or_insert((now, 0, 0));
+        let mut carried = 0;
+        if now.saturating_duration_since(entry.0) >= self.window {
+            carried = entry.2;
+            *entry = (now, 0, 0);
+        }
+        if entry.1 < self.burst {
+            entry.1 += 1;
+            RefusalLogging::Log {
+                suppressed: carried,
+            }
+        } else {
+            entry.2 += 1;
+            RefusalLogging::Suppress
+        }
+    }
+}
+
+static ROLE_REFUSAL_LIMITER: std::sync::OnceLock<std::sync::Mutex<RefusalLogLimiter>> =
+    std::sync::OnceLock::new();
+
+/// The ONE place that records a refused role decision of a cluster or server gate
+/// (VEZHA-226): a `warn!` with a stable text and structured fields, so that a user probing the
+/// routes above their role leaves a trace an operator can search for. Fields: the user id, the
+/// resource kind and id (the ones the gate holds), the role the gate requires, the caller's
+/// role in the cluster (`none`, `unrecognised` or `unknown` when the gate did not look it up),
+/// and the stable error code. NEVER the request's body, query, headers, an email or any free
+/// text. It is a log line and not an `audit_log` row on purpose: a row per refusal would let a
+/// probing user fill the audit table (TESTING.md, "Role refusals"). Identical lines of one user
+/// are capped by [`RefusalLogLimiter`].
+fn log_role_refusal(
+    auth: &AuthContext,
+    resource: GateResource,
+    required: &str,
+    caller: &str,
+    code: u64,
+) {
+    let limiter = ROLE_REFUSAL_LIMITER.get_or_init(|| {
+        std::sync::Mutex::new(RefusalLogLimiter::new(
+            ROLE_REFUSAL_LOG_BURST,
+            ROLE_REFUSAL_LOG_WINDOW,
+            ROLE_REFUSAL_LOG_MAX_KEYS,
+        ))
+    });
+    let verdict = limiter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .admit((auth.user_id, resource.id(), code), Instant::now());
+    if let RefusalLogging::Log { suppressed } = verdict {
+        warn!(
+            user_id = %auth.user_id,
+            resource_kind = %resource.kind(),
+            resource_id = %resource.id(),
+            required_role = %required,
+            caller_role = %caller,
+            code = %format_args!("0x{code:08X}"),
+            suppressed_since_last_line = suppressed,
+            "role gate refused the request"
+        );
+    }
+}
+
+/// The 403 of a refused role decision, logged by [`log_role_refusal`]: every role refusal of
+/// a cluster or server gate is built here, so a refusal cannot be answered without leaving the
+/// line (the sweep in `role_refusal_log_tests` fails on a role 403 built any other way). The
+/// answer is exactly `ApiError::forbidden(code, text)`.
+fn refuse_role(
+    auth: &AuthContext,
+    resource: GateResource,
+    required: &str,
+    caller: &str,
+    code: u64,
+    text: impl Into<String>,
+) -> ApiError {
+    log_role_refusal(auth, resource, required, caller, code);
+    ApiError::forbidden(code, text)
 }
 
 /// Returns the caller's cluster role rank via DB lookup.
@@ -13989,16 +17036,54 @@ fn deserialize_selected_charts(raw_json: Option<&str>) -> Option<Vec<String>> {
     serde_json::from_str::<Vec<String>>(json).ok()
 }
 
-fn is_valid_channel_type(channel_type: &str) -> bool {
-    matches!(channel_type, "Email" | "Telegram")
-}
-
 fn is_valid_geo_level(level: &str) -> bool {
     matches!(level, "Continent" | "Country" | "Region" | "City")
 }
 
+/// The seven continent codes of the GeoIP database (`continent.code`) and of the admin UI.
+const GEO_CONTINENT_CODES: [&str; 7] = ["AF", "AN", "AS", "EU", "NA", "OC", "SA"];
+/// Longest city name accepted (characters). A city is matched by its exact English name.
+const GEO_CITY_MAX_CHARS: usize = 128;
+
+/// Whether `code` can ever match what the ingress reads from the GeoIP database
+/// (`grpc_modes::matches_geo`, an EXACT, case-sensitive string comparison, so a code is refused
+/// rather than normalised: a lower-case `de` is not stored as `DE` behind the caller's back).
+/// By level: a continent is one of the seven two-letter codes; a country is two upper-case ASCII
+/// letters (ISO 3166-1 alpha-2); a region is the subdivision code of ISO 3166-2, one to three
+/// upper-case ASCII letters or digits; a city is its English name: 1 to
+/// [`GEO_CITY_MAX_CHARS`] characters, no control character, no space at either end. The level is
+/// checked by the caller first.
+fn is_valid_geo_code(level: &str, code: &str) -> bool {
+    let upper_alnum = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+    match level {
+        "Continent" => GEO_CONTINENT_CODES.contains(&code),
+        "Country" => code.len() == 2 && code.chars().all(|c| c.is_ascii_uppercase()),
+        "Region" => (1..=3).contains(&code.len()) && code.chars().all(upper_alnum),
+        "City" => {
+            !code.is_empty()
+                && code.chars().count() <= GEO_CITY_MAX_CHARS
+                && !code.chars().any(char::is_control)
+                && code.trim() == code
+        }
+        _ => false,
+    }
+}
+
+/// VEZHA-92: the 400 `0x00080094` for a geo code [`is_valid_geo_code`] refuses; a fixed text
+/// that does not echo the code.
+fn validate_geo_code(level: &str, code: &str) -> Result<(), ApiError> {
+    if is_valid_geo_code(level, code) {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(0x00080094, "invalid geo block code"))
+}
+
+/// The levels the admin API accepts (`create_license`, `update_user_license`): decided by the
+/// ONE level parser the resolver uses (VEZHA-162), so a spelling accepted here is always a
+/// level the ingress and the gates understand. The set is unchanged: `Total`, `Level360`,
+/// `Level720`, `Free`.
 fn is_valid_license_level(level: &str) -> bool {
-    matches!(level, "Total" | "Level360" | "Level720" | "Free")
+    licence_resolver::parse_level_text(level).is_some_and(|t| t.admin_api)
 }
 
 fn is_valid_ip_policy(policy: &str) -> bool {
@@ -14025,56 +17110,365 @@ fn generate_numeric_otp() -> String {
     format!("{value:06}")
 }
 
+/// The bound on connecting to the SMTP relay (VEZHA-134). lettre's async transport applies its
+/// `timeout` to the TCP connect only (a relay that accepts and then says nothing is not bounded
+/// by it), so the dialogue itself is bounded by the caller: the notification worker wraps every
+/// delivery in `notify::DeliveryLimits::delivery`.
+#[cfg(not(test))]
+const SMTP_CONNECT_TIMEOUT: StdDuration = notify::NOTIFY_SMTP_CONNECT_TIMEOUT;
+/// The same bound in a test process, long enough never to fire by itself (the reason of
+/// `OIDC_HTTP_TIMEOUT`); the bound is tested through `send_email_within` with its own limit.
+#[cfg(test)]
+const SMTP_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
+/// The bound on the whole SMTP dialogue of a mail sent from a request (`send-otp`, VEZHA-134):
+/// a relay that accepts the connection and then goes silent is not bounded by the connect
+/// timeout, and without this the HTTP request would hang with it. The same bound as one delivery
+/// of the notification worker.
+#[cfg(not(test))]
+const SMTP_DIALOGUE_TIMEOUT: StdDuration = notify::NOTIFY_DELIVERY_TIMEOUT;
+/// The same bound in a test process, long enough never to fire by itself; tested through
+/// `send_email_bounded` with its own limits.
+#[cfg(test)]
+const SMTP_DIALOGUE_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
+#[cfg(test)]
+tokio::task_local! {
+    /// TEST BUILDS ONLY: lets one test give `send_email` a short dialogue bound for the task it
+    /// runs in (the constant is 300 s there), so the wiring `send_email` -> `send_email_bounded`
+    /// is exercised and not only the bounded function.
+    static TEST_SMTP_DIALOGUE_TIMEOUT: StdDuration;
+}
+
+fn smtp_dialogue_timeout() -> StdDuration {
+    #[cfg(test)]
+    if let Ok(bound) = TEST_SMTP_DIALOGUE_TIMEOUT.try_with(|bound| *bound) {
+        return bound;
+    }
+    SMTP_DIALOGUE_TIMEOUT
+}
+
+/// What the caller of `send-otp` is told when the mail could not be built or sent (VEZHA-103).
+/// Fixed: the failure's own text (an SMTP server's reply, which may quote the recipient or name the
+/// relay, a relay host, the stored address) goes to the server log only, never into the answer.
+const MAIL_FAILURE_TEXT: &str = "failed to send the verification email, try again later";
+
+/// The mail of `send-otp`: [`send_email`] with the failure the CALLER sees reduced to its code
+/// (`0x00FF0008..C`, 500) and `MAIL_FAILURE_TEXT`. The SMTP failure and the timeout are logged
+/// where they happen (domain only, the reply scrubbed of the address); the failures that happen
+/// before any network (a configured sender or a stored recipient that does not parse, the relay
+/// setup) are logged here, with their text scrubbed of the recipient the same way.
+async fn send_verification_email(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    send_email(config, to, subject, body).await.map_err(|e| {
+        if e.code != 0x00FF000C {
+            error!(
+                recipient_domain = %mail_log_recipient(to),
+                %subject,
+                code = format_args!("{:#010X}", e.code),
+                error = %redact_mail_address(&e.message, to),
+                "failed to send email: the message could not be prepared"
+            );
+        }
+        ApiError::internal(e.code, MAIL_FAILURE_TEXT)
+    })
+}
+
 async fn send_email(
     config: &SmtpConfig,
     to: &str,
     subject: &str,
     body: &str,
 ) -> Result<(), ApiError> {
+    send_email_bounded(
+        config,
+        to,
+        subject,
+        body,
+        SMTP_CONNECT_TIMEOUT,
+        smtp_dialogue_timeout(),
+    )
+    .await
+}
+
+/// [`send_email_within`] under an outer bound on the whole dialogue. On a timeout the caller
+/// gets the same 500 / `0x00FF000C` as for any other failed send, and the log names the domain.
+async fn send_email_bounded(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    connect_timeout: StdDuration,
+    total_timeout: StdDuration,
+) -> Result<(), ApiError> {
+    match tokio::time::timeout(
+        total_timeout,
+        send_email_within(config, to, subject, body, connect_timeout),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            error!(
+                recipient_domain = %mail_log_recipient(to),
+                %subject,
+                bound_ms = total_timeout.as_millis() as u64,
+                "failed to send email: the SMTP dialogue timed out"
+            );
+            Err(ApiError::internal(
+                0x00FF000C,
+                format!(
+                    "failed to send email: timed out after {} ms",
+                    total_timeout.as_millis()
+                ),
+            ))
+        }
+    }
+}
+
+async fn send_email_within(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    connect_timeout: StdDuration,
+) -> Result<(), ApiError> {
+    send_email_classified(config, to, subject, body, connect_timeout)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// Why a mail could not be sent, for the notification worker's retry (VEZHA-116): the failure as
+/// [`send_email_within`] has always returned it, plus whether a later attempt can succeed.
+struct MailFailure {
+    error: ApiError,
+    /// A fixed word for the class of failure (never a reply text, an address or a host):
+    /// `smtp_transient` (4xx), `timeout` and `network` can pass; `smtp_permanent` (5xx),
+    /// `smtp_setup` (TLS, client) and `invalid_request` (an address, a sender or a relay setting
+    /// that cannot be built into a message) cannot. `notify::retry::FailureClass::from_mail` reads it.
+    class: &'static str,
+}
+
+impl MailFailure {
+    fn permanent(class: &'static str, error: ApiError) -> Self {
+        MailFailure { error, class }
+    }
+}
+
+/// [`send_email_within`] that also says what kind of failure it was. The message and the code of
+/// the error are exactly those `send_email_within` returned before.
+async fn send_email_classified(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    connect_timeout: StdDuration,
+) -> Result<(), MailFailure> {
     use lettre::message::header::ContentType;
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
-    let email =
-        lettre::Message::builder()
-            .from(config.from.parse().map_err(|e| {
-                ApiError::internal(0x00FF0008, format!("invalid from address: {e}"))
-            })?)
-            .to(to
-                .parse()
-                .map_err(|e| ApiError::internal(0x00FF0009, format!("invalid to address: {e}")))?)
-            .subject(subject)
-            .header(ContentType::TEXT_PLAIN)
-            .body(body.to_string())
-            .map_err(|e| ApiError::internal(0x00FF000A, format!("failed to build email: {e}")))?;
+    let email = lettre::Message::builder()
+        .from(config.from.parse().map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF0008, format!("invalid from address: {e}")),
+            )
+        })?)
+        .to(to.parse().map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF0009, format!("invalid to address: {e}")),
+            )
+        })?)
+        .subject(subject)
+        .header(ContentType::TEXT_PLAIN)
+        .body(body.to_string())
+        .map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF000A, format!("failed to build email: {e}")),
+            )
+        })?;
     let creds = Credentials::new(config.user.clone(), config.pass.clone());
     #[cfg(not(test))]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
-        .map_err(|e| ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")))?;
+    let relay =
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host).map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")),
+            )
+        })?;
     // TEST BUILDS ONLY (VEZHA-47): the same transport without the TLS upgrade
     // and for loopback hosts only; see `mail_stub`. Production is unchanged.
     #[cfg(test)]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(mail_stub::checked_host(
-        &config.host,
-    )?);
-    let mailer = relay.port(config.port).credentials(creds).build();
+    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+        mail_stub::checked_host(&config.host)
+            .map_err(|e| MailFailure::permanent("invalid_request", e))?,
+    );
+    let mailer = relay
+        .port(config.port)
+        .credentials(creds)
+        .timeout(Some(connect_timeout))
+        .build();
     // The log names the recipient's DOMAIN only: the address is a third party's personal data
     // (any member can make the platform mail any address) and does not belong in log storage.
     let recipient = mail_log_recipient(to);
     mailer.send(email).await.map_err(|e| {
-        error!(recipient_domain = %recipient, %subject, %e, "failed to send email");
-        ApiError::internal(0x00FF000C, format!("failed to send email: {e}"))
+        // An SMTP server's refusal often quotes the address ("550 <person@x> unknown"): the text
+        // is scrubbed of the recipient before it is logged AND before it is returned (VEZHA-239).
+        let shown = redact_mail_address(&e.to_string(), to);
+        error!(recipient_domain = %recipient, %subject, error = %shown, "failed to send email");
+        // permanent: a 5xx reply (an unknown mailbox, a refused login, a refused message), a TLS
+        // problem or a client error; everything else (a refused or dropped connection, a
+        // timeout, a 4xx reply) can pass
+        let class = if e.is_permanent() {
+            "smtp_permanent"
+        } else if e.is_tls() || e.is_client() {
+            "smtp_setup"
+        } else if e.is_transient() {
+            "smtp_transient"
+        } else if e.is_timeout() {
+            "timeout"
+        } else {
+            "network"
+        };
+        MailFailure {
+            error: ApiError::internal(0x00FF000C, format!("failed to send email: {shown}")),
+            class,
+        }
     })?;
     info!(recipient_domain = %recipient, %subject, "email sent");
     Ok(())
 }
 
-/// What the mail log says about a recipient: the domain after the last `@` (lower case, at most 255
-/// characters), or `-` when there is none. Never the local part, never a display name.
+/// A character a log line must never carry: a control character (a line break, an escape sequence
+/// that recolours or rewrites a terminal), a Unicode line or paragraph separator, or a bidirectional
+/// override / invisible mark (the text would read differently from what it says). The mail log
+/// helpers drop these from anything that came from a mailbox name or an SMTP server.
+fn is_log_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}' | '\u{200E}' | '\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// What the mail log says about a recipient: the domain after the last `@` (lower case, log-unsafe
+/// characters dropped, at most 255 characters), or `-` when there is none (no `@`, or nothing
+/// after it). Never the local part, never a display name.
 fn mail_log_recipient(to: &str) -> String {
-    match to.trim().trim_end_matches('>').rsplit_once('@') {
-        Some((_, domain)) => domain.trim().to_lowercase().chars().take(255).collect(),
-        None => "-".to_string(),
+    let domain: String = match to.trim().trim_end_matches('>').rsplit_once('@') {
+        Some((_, domain)) => domain
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| !is_log_unsafe(*c))
+            .take(255)
+            .collect(),
+        None => String::new(),
+    };
+    if domain.is_empty() {
+        "-".to_string()
+    } else {
+        domain
     }
+}
+
+/// A character that can be part of the local part or the domain of an address in running text.
+fn is_address_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+/// A character with its simple lower-case form (the character itself when the lower case is not
+/// exactly one character), so a comparison keeps the character count and never splits one.
+fn fold_char(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+/// `text` with every occurrence of `needle` (Unicode simple case folding) replaced by
+/// `<address redacted>`. With `local_part` the needle is the `local@` of an address: it only counts
+/// at the start of a word (the character before it is not part of an address) and the domain run
+/// after it (letters, digits, `.`, `-`, without a closing `.` or `-`) is replaced with it.
+fn replace_address(text: &str, needle: &str, local_part: bool) -> String {
+    let haystack: Vec<char> = text.chars().collect();
+    let folded: Vec<char> = haystack.iter().map(|c| fold_char(*c)).collect();
+    let needle: Vec<char> = needle.chars().map(fold_char).collect();
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < haystack.len() {
+        let hit = folded[at..].starts_with(&needle)
+            && (!local_part || at == 0 || !is_address_char(haystack[at - 1]));
+        if hit {
+            let start = at + needle.len();
+            let mut end = start;
+            if local_part {
+                while end < haystack.len()
+                    && (haystack[end].is_alphanumeric() || matches!(haystack[end], '.' | '-'))
+                {
+                    end += 1;
+                }
+                while end > start && matches!(haystack[end - 1], '.' | '-') {
+                    end -= 1;
+                }
+            }
+            out.push_str("<address redacted>");
+            at = end;
+        } else {
+            out.push(haystack[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// `text` as it may be logged and returned: every occurrence of the recipient's address replaced by
+/// `<address redacted>` and the log-unsafe characters replaced by a blank, for texts that come back
+/// from an SMTP server (often a remote mail server's own words: "550 <address> unknown") or from
+/// the mail library. The bare address is what sits between `<` and `>` of a `Name <address>`
+/// recipient, or the whole trimmed string. Searched (case folded): the whole address; then
+/// `local@domain` for the local part as written and without a `+tag`, since a server may quote
+/// either or rewrite the domain. A local part with no `@` after it is NOT searched for: a short or
+/// common one ("a", "info", "550") would mangle the very text that makes the error useful, and no
+/// threshold makes the scrub complete. A recipient with no `@` has no address to find.
+fn redact_mail_address(text: &str, to: &str) -> String {
+    let to = to.trim();
+    let address = match (to.rfind('<'), to.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &to[open + 1..close],
+        _ => to,
+    }
+    .trim();
+    let scrubbed = match address.rsplit_once('@') {
+        None => text.to_string(),
+        Some((local, _)) => {
+            let mut out = replace_address(text, address, false);
+            if !local.is_empty() {
+                out = replace_address(&out, &format!("{local}@"), true);
+                let base = local.split('+').next().unwrap_or("");
+                if !base.is_empty() && base != local {
+                    out = replace_address(&out, &format!("{base}@"), true);
+                }
+            }
+            out
+        }
+    };
+    scrubbed
+        .chars()
+        .map(|c| if is_log_unsafe(c) { ' ' } else { c })
+        .collect()
 }
 
 fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
@@ -14092,26 +17486,31 @@ fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
     }
 }
 
+/// The effective license level of a server for DISPLAY: `None` for "no active license" and, as
+/// before, for a lookup that failed (an absent value is shown as "no data"). A gate that
+/// decides on the level must tell the two apart: [`try_effective_license_level`].
 async fn resolve_effective_license_level(
     client: &tokio_postgres::Client,
     server_id: Uuid,
 ) -> Option<String> {
-    let row = client
-        .query_opt(
-            "SELECT l.level FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-               AND sla.deactivated_at IS NULL \
-               AND l.is_active = true \
-               AND l.deleted_at IS NULL \
-               AND l.start_date <= CURRENT_DATE \
-               AND l.end_date >= CURRENT_DATE \
-             ORDER BY sla.activates_at DESC LIMIT 1",
-            &[&server_id],
-        )
+    try_effective_license_level(client, server_id)
         .await
-        .ok()?;
-    row.map(|r| r.get::<_, String>("level"))
+        .ok()
+        .flatten()
+}
+
+/// The effective license level of a server: `Ok(None)` when no license is active (the server
+/// is on the Free level), `Err` when the lookup itself FAILED (VEZHA-214: that is not Free).
+/// Decided by the same loader and resolver as the agent handshake (VEZHA-162): a paused, deleted,
+/// not-yet-active, expired or unknown-level licence does not count, the highest level wins, and
+/// the level is told in its one spelling (`360`, `720`, `Total`), whatever spelling the row
+/// stores (`Level720` is `720`: the UI compares the bare form, BUG-002).
+async fn try_effective_license_level(
+    client: &tokio_postgres::Client,
+    server_id: Uuid,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let held = grpc_modes::load_licence_of_server(client, server_id).await?;
+    Ok(held.licence.map(|l| l.level.canonical().to_string()))
 }
 
 fn server_to_response(server: &Server) -> ServerResponse {
@@ -14138,6 +17537,23 @@ fn server_to_response(server: &Server) -> ServerResponse {
         web_logs_disabled: None,
         has_gui: server.has_gui,
     }
+}
+
+/// VEZHA-71: THE server representation of the database path. `GET .../servers/{id}`, `PUT
+/// .../servers/{id}` and `PUT .../servers/{id}/pause` answer it, so a client that replaces its
+/// state with a write's answer loses nothing the read carries: the row's fields (`lastIp`,
+/// `hasGui`, ...), the effective licence level (the one resolver of the agent handshake) and
+/// the web-discovery flags of the latest telemetry sample. Must be called WITHOUT the store
+/// lock held (the telemetry read takes it).
+async fn server_response_db(
+    client: &tokio_postgres::Client,
+    state: &AppState,
+    server: &Server,
+) -> ServerResponse {
+    let mut resp = server_to_response(server);
+    resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+    enrich_web_discovery(&mut resp, state, server.id).await;
+    resp
 }
 
 /// Populate the web-discovery capability flags on a server response from
@@ -14175,6 +17591,26 @@ fn alert_rule_to_response(rule: &AlertRule) -> AlertRuleResponse {
         group_id: rule.group_id.map(|id| id.to_string()),
         created_at: to_rfc3339(rule.created_at),
     }
+}
+
+/// VEZHA-120: THE select of every route that answers the incident object (the list, the by-id
+/// read and the acknowledge answer; each appends its own `WHERE`). The `server_name` column is
+/// the one name of the incident's server: its alias unless that is empty, else its name, and NULL
+/// only when the server row does not exist. It used to be resolved three ways (the list: alias,
+/// else hostname, else name, an empty alias kept as ""; the by-id read: alias unless empty, else
+/// name; the acknowledge answer: never, `null`). `alert_eval.rs` names the server in its
+/// notifications by the same rule. Read it with [`incident_response_from_row`], nothing else.
+const INCIDENT_WITH_SERVER_NAME_SQL: &str = "SELECT incidents.*, \
+     (SELECT COALESCE(NULLIF(s.alias, ''), s.name) FROM servers s \
+      WHERE s.id = incidents.server_id) AS server_name \
+     FROM incidents";
+
+/// The incident object of a row of [`INCIDENT_WITH_SERVER_NAME_SQL`]: the one mapping of the
+/// server field (`serverId` from the row, `serverName` from its `server_name` column).
+fn incident_response_from_row(row: &tokio_postgres::Row) -> IncidentResponse {
+    let mut response = incident_to_response(&incident_from_row(row));
+    response.server_name = row.get("server_name");
+    response
 }
 
 fn incident_to_response(incident: &Incident) -> IncidentResponse {
@@ -14289,6 +17725,7 @@ fn user_license_to_response(user: &User) -> UserLicenseResponse {
         created_at: to_rfc3339(user.created_at),
         is_in_grace_period: false,
         effective_license_level: user.license_level.clone(),
+        blocked_at: user.blocked_at.map(to_rfc3339),
     }
 }
 
@@ -14298,7 +17735,7 @@ fn admin_server_summary_to_response(server: &Server) -> AdminServerSummaryRespon
         name: server.name.clone(),
         hostname: server.hostname.clone(),
         os: server.os.clone(),
-        last_seen_at: None,
+        last_seen_at: server.last_seen_at.map(to_rfc3339),
         active_license_level: None,
         active_license_id: None,
     }
@@ -14504,13 +17941,18 @@ fn is_resize_json(data: &[u8]) -> bool {
 async fn stream_live_telemetry(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<LiveTelemetryQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000E0004, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // Membership first (the answer of every server route), then, from the same ladder, whether
+    // the caller's role may read full process command lines (VEZHA-215): see
+    // `FULL_COMMAND_LINE_MIN_ROLE`.
+    let sees_full_command_lines = caller_sees_full_command_lines(&state, server_id, &auth).await?;
+    let full_command_lines = Arc::new(AtomicBool::new(sees_full_command_lines));
     let hub = state.agent_hub.clone();
     let redis = state.redis_conn.clone();
     let incl_proc = query.include_processes.unwrap_or(false);
@@ -14519,9 +17961,18 @@ async fn stream_live_telemetry(
     let incl_ws = query.include_web_stats.unwrap_or(false);
     let incl_sw = query.include_stream_web.unwrap_or(false);
 
-    // Register viewer presence for on-demand features. Stream Web and
-    // classic Web Stats share the same agent-side collector feature flag
-    // ("web_stats") — the agent runs both tailers when it's enabled.
+    // Register viewer presence for the on-demand collectors; the first viewer of a
+    // feature makes the hub push the agent a config that switches it on, and the
+    // last one leaving (the `ViewerGuard` below, dropped with the stream whatever
+    // ends it: client disconnect, watchdog, or a response that is never polled)
+    // switches it off again after a 5 s debounce. Stream Web and classic Web Stats
+    // share the same agent-side collector switch (`CollectionFeature::WebStats`:
+    // the agent runs the access-log tailer and the Stream Web collector behind it),
+    // so `includeWebStats` and `includeStreamWeb` both register ONE "web_stats"
+    // viewer (VEZHA-155; before it the hub did not know that name and ignored it).
+    // The flags only decide whether the collector runs and which section is copied
+    // into the event: who may read the stream is the membership check above, and
+    // that is unchanged.
     let mut features: Vec<&'static str> = Vec::new();
     if incl_proc {
         features.push("processes");
@@ -14543,10 +17994,14 @@ async fn stream_live_telemetry(
         hub.clone(),
         redis,
         server_id,
-        incl_svc,
-        incl_ctr,
-        incl_ws,
-        incl_sw,
+        TelemetrySections {
+            processes: incl_proc,
+            services: incl_svc,
+            containers: incl_ctr,
+            web_stats: incl_ws,
+            stream_web: incl_sw,
+        },
+        full_command_lines.clone(),
         features,
         server_id,
     );
@@ -14555,12 +18010,20 @@ async fn stream_live_telemetry(
     // When it decides the access is gone the stream simply ENDS (a plain close of the body,
     // no final event, as the WebSocket watchdog drops its socket without a close frame); the
     // viewer guard inside the stream is dropped with it. A tick that cannot get an answer
-    // keeps the stream. No role is looked at: a demotion does not end it.
+    // keeps the stream. A demotion does not end it (membership is all the stream needs), but
+    // VEZHA-215: a stream that started with full command lines asks the role again at the
+    // tick and drops to redacted lines when the caller is no longer an Admin (see
+    // `SessionRecheck::ServerAccess`); a stream never goes the other way (a promotion shows at
+    // the next stream).
     let user_id = auth.user_id;
     let watchdog = session_watchdog(
         state,
         user_id,
-        SessionRecheck::ServerAccess { server_id, auth },
+        SessionRecheck::ServerAccess {
+            server_id,
+            auth,
+            full_command_lines: Some(full_command_lines),
+        },
     );
     Ok(Sse::new(s.take_until(watchdog)).keep_alive(KeepAlive::default()))
 }
@@ -14585,14 +18048,56 @@ impl Drop for ViewerGuard {
     }
 }
 
+/// The optional sections of a live-telemetry event the caller asked for (the `include*` query
+/// flags).
+#[derive(Clone, Copy)]
+struct TelemetrySections {
+    processes: bool,
+    services: bool,
+    containers: bool,
+    web_stats: bool,
+    stream_web: bool,
+}
+
+/// The role a caller needs to read the FULL command line of a host process on the
+/// live-telemetry stream (VEZHA-215). A command line routinely carries credentials
+/// (`--password=...`, tokens, connection strings), and the terminal, VNC, docker exec and
+/// container-log routes already need Admin to reach the same kind of data, so the command
+/// lines are held to that level: Owner, Admin and platform admin (rank <= 2, through the same
+/// ladder as `verify_server_role`: grant holders count as Owner). Below it (Manager, Viewer) a
+/// process still appears, with `cmdline` replaced by its executable path (see
+/// `redacted_command_line`).
+const FULL_COMMAND_LINE_MIN_ROLE: &str = "Admin";
+
+/// Membership (an outsider gets the "No access to this server" answer of every server route,
+/// an unknown server a 404), then whether the caller's effective role reaches
+/// [`FULL_COMMAND_LINE_MIN_ROLE`]: `Ok(true)` for an Owner, an Admin, a platform admin and a
+/// grant holder, `Ok(false)` for a Manager, a Viewer and a role the ladder does not know. The
+/// same ladder, platform-admin and grant-holder rules as the container-logs gate
+/// (`verify_server_container_logs_access`), asked through `server_role_allows_with` so that a
+/// caller below the level is not refused but redacted.
+async fn caller_sees_full_command_lines(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<bool, ApiError> {
+    let (_cluster_id, allowed) = server_role_allows_with(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE),
+        LookupFailure::Deny,
+    )
+    .await?;
+    Ok(allowed)
+}
+
 fn telemetry_event_stream(
     hub: Arc<grpc_modes::AgentHub>,
     redis: Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
-    include_services: bool,
-    include_containers: bool,
-    include_web_stats: bool,
-    include_stream_web: bool,
+    sections: TelemetrySections,
+    full_command_lines: Arc<AtomicBool>,
     features: Vec<&'static str>,
     _viewer_server_id: Uuid,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
@@ -14601,30 +18106,24 @@ fn telemetry_event_stream(
         server_id,
         features,
     });
-    stream::unfold((hub, redis, guard), move |(hub, redis, guard)| async move {
-        tokio::time::sleep(StdDuration::from_secs(1)).await;
-        let event = build_sse_event(
-            &hub,
-            &redis,
-            server_id,
-            include_services,
-            include_containers,
-            include_web_stats,
-            include_stream_web,
-        )
-        .await;
-        Some((Ok(event), (hub, redis, guard)))
-    })
+    stream::unfold(
+        (hub, redis, guard, full_command_lines),
+        move |(hub, redis, guard, full_command_lines)| async move {
+            tokio::time::sleep(StdDuration::from_secs(1)).await;
+            // read at every event: the watchdog tick may have lowered it (VEZHA-215)
+            let full = full_command_lines.load(AtomicOrdering::SeqCst);
+            let event = build_sse_event(&hub, &redis, server_id, sections, full).await;
+            Some((Ok(event), (hub, redis, guard, full_command_lines)))
+        },
+    )
 }
 
 async fn build_sse_event(
     hub: &grpc_modes::AgentHub,
     redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
-    include_services: bool,
-    include_containers: bool,
-    include_web_stats: bool,
-    include_stream_web: bool,
+    sections: TelemetrySections,
+    full_command_lines: bool,
 ) -> SseEvent {
     let sample = if let Some(s) = hub.latest_telemetry(server_id).await {
         s
@@ -14633,13 +18132,7 @@ async fn build_sse_event(
     } else {
         return SseEvent::default().comment("no data");
     };
-    let dto = build_telemetry_dto(
-        &sample,
-        include_services,
-        include_containers,
-        include_web_stats,
-        include_stream_web,
-    );
+    let dto = build_telemetry_dto(&sample, sections, full_command_lines);
     let json = serde_json::to_string(&dto).unwrap_or_default();
     SseEvent::default().data(json)
 }
@@ -14660,13 +18153,21 @@ async fn read_telemetry_from_redis(
     proto::v1::TelemetrySample::decode(&bytes[..]).ok()
 }
 
+/// The event of one caller. `sample` is the hub's single shared sample and is never touched:
+/// `full_command_lines` decides, per caller, whether the process entries are copied as they
+/// are or with the command line redacted (VEZHA-215).
 fn build_telemetry_dto(
     sample: &proto::v1::TelemetrySample,
-    include_services: bool,
-    include_containers: bool,
-    include_web_stats: bool,
-    include_stream_web: bool,
+    sections: TelemetrySections,
+    full_command_lines: bool,
 ) -> TelemetryEventDto {
+    let TelemetrySections {
+        processes: include_processes,
+        services: include_services,
+        containers: include_containers,
+        web_stats: include_web_stats,
+        stream_web: include_stream_web,
+    } = sections;
     let ts = sample
         .timestamp
         .as_ref()
@@ -14677,20 +18178,33 @@ fn build_telemetry_dto(
         seq: sample.seq,
         timestamp: ts,
         metrics: sample.metrics.iter().map(convert_metric_point).collect(),
-        process_groups: Some(
-            sample
-                .process_groups
-                .iter()
-                .map(convert_process_group)
-                .collect(),
-        ),
-        process_entries: Some(
-            sample
-                .process_entries
-                .iter()
-                .map(convert_process_entry)
-                .collect(),
-        ),
+        // VEZHA-152: like every other optional section, the process sections are in the event
+        // only when the stream asked for them (`includeProcesses`); before, both keys were in
+        // every event and carried the sample's process data whatever the flag said. When asked
+        // for, an empty sample section is still an empty array (the key answers the flag, not
+        // the data).
+        process_groups: if include_processes {
+            Some(
+                sample
+                    .process_groups
+                    .iter()
+                    .map(convert_process_group)
+                    .collect(),
+            )
+        } else {
+            None
+        },
+        process_entries: if include_processes {
+            Some(
+                sample
+                    .process_entries
+                    .iter()
+                    .map(|p| convert_process_entry(p, full_command_lines))
+                    .collect(),
+            )
+        } else {
+            None
+        },
         services: if include_services {
             Some(sample.services.iter().map(convert_service_info).collect())
         } else {
@@ -14794,13 +18308,31 @@ fn process_group_kind_str(kind: i32) -> String {
     .to_string()
 }
 
-fn convert_process_entry(p: &proto::v1::ProcessEntry) -> ProcessEntryDto {
+/// What a caller below [`FULL_COMMAND_LINE_MIN_ROLE`] sees as the command line of a process
+/// (VEZHA-215): the executable path, or the process name when the agent could not read one
+/// (kernel threads, a process of another user). The arguments are the part that carries
+/// secrets; the executable is what the process list, its search and the favourites match on
+/// anyway (the agent's favourite match is by executable). Redacted, not dropped: the field
+/// keeps its place and its meaning "something to show and to search".
+fn redacted_command_line(p: &proto::v1::ProcessEntry) -> String {
+    if p.exe.is_empty() {
+        p.name.clone()
+    } else {
+        p.exe.clone()
+    }
+}
+
+fn convert_process_entry(p: &proto::v1::ProcessEntry, full_command_line: bool) -> ProcessEntryDto {
     ProcessEntryDto {
         pid: p.pid,
         ppid: p.ppid,
         name: p.name.clone(),
         exe: p.exe.clone(),
-        cmdline: p.cmdline.clone(),
+        cmdline: if full_command_line {
+            p.cmdline.clone()
+        } else {
+            redacted_command_line(p)
+        },
         status: p.status.clone(),
         user: p.user.clone(),
         cpu_pct: p.cpu_pct,
@@ -15008,9 +18540,10 @@ async fn get_telemetry_sample(
 async fn list_services(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ServiceInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let sample = get_telemetry_sample(&state, server_id).await;
     let services = match sample {
@@ -15023,7 +18556,7 @@ async fn list_services(
 async fn control_service(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, service_name, action)): AxumPath<(
+    AxumPath((path_cluster, server_id, service_name, action)): AxumPath<(
         String,
         Uuid,
         String,
@@ -15031,8 +18564,9 @@ async fn control_service(
     )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Starting or stopping a service changes the host: Manager or higher (VEZHA-137).
-    verify_server_manager_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
     // After the role (a caller below Manager is refused first) and before the name is used for
     // anything, even the comparison below (VEZHA-196).
     validate_service_name(&service_name)?;
@@ -15042,10 +18576,10 @@ async fn control_service(
             "Cannot control agent service",
         ));
     }
-    let cmd_type = match action.as_str() {
-        "start" => 10,
-        "stop" => 11,
-        "restart" => 1,
+    let (cmd_type, audit_action) = match action.as_str() {
+        "start" => (10, "ServiceStart"),
+        "stop" => (11, "ServiceStop"),
+        "restart" => (1, "ServiceRestart"),
         _ => {
             return Err(ApiError::bad_request(
                 0x00030020,
@@ -15053,8 +18587,36 @@ async fn control_service(
             ));
         }
     };
+    let audited_name = audit_service_name(&service_name);
     let params = HashMap::from([("service_name".to_string(), service_name)]);
-    execute_agent_command(&state, server_id, cmd_type, params).await
+    let result = execute_agent_command(&state, server_id, cmd_type, params).await?;
+    // One metadata-only row per allowed control the agent reported as done (VEZHA-142): the
+    // service name and nothing else. Never for a refused caller or an unknown server (the gate
+    // above returned), for the agent's own service (refused above), for an agent that failed
+    // (`success: false`) or did not answer (`?` above: a 502, a 504 or an unparsable reply is
+    // NOT recorded as an unknown outcome here, unlike the integrity writes: today's agent has no
+    // arm for commands 1 / 10 / 11, so every call times out and a row would claim an action that
+    // never ran; see TESTING.md, VEZHA-142).
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            audit_action,
+            serde_json::json!({ "service_name": audited_name }),
+        )
+        .await;
+    }
+    Ok(result)
+}
+
+/// The service name as written to an audit row: at most `MAX_SERVICE_NAME_LEN` (256)
+/// characters, whatever a caller sent (the name is charset-validated since VEZHA-196; the cap is
+/// the second line of defence, like `audit_container_id`).
+fn audit_service_name(name: &str) -> String {
+    name.chars().take(MAX_SERVICE_NAME_LEN).collect()
 }
 
 async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool {
@@ -15069,9 +18631,10 @@ async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool
 async fn list_containers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ContainerInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let sample = get_telemetry_sample(&state, server_id).await;
     let containers = match sample {
@@ -15084,7 +18647,7 @@ async fn list_containers(
 async fn control_container(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, container_id, action)): AxumPath<(
+    AxumPath((path_cluster, server_id, container_id, action)): AxumPath<(
         String,
         Uuid,
         String,
@@ -15092,14 +18655,15 @@ async fn control_container(
     )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Starting or stopping a container changes the host: Manager or higher (VEZHA-137).
-    verify_server_manager_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
     // After the role, before the id goes anywhere near the agent's Docker API path (VEZHA-196).
     validate_container_id(&container_id)?;
-    let cmd_type = match action.as_str() {
-        "start" => 12,
-        "stop" => 13,
-        "restart" => 14,
+    let (cmd_type, audit_action) = match action.as_str() {
+        "start" => (12, "ContainerStart"),
+        "stop" => (13, "ContainerStop"),
+        "restart" => (14, "ContainerRestart"),
         _ => {
             return Err(ApiError::bad_request(
                 0x00030021,
@@ -15107,43 +18671,104 @@ async fn control_container(
             ));
         }
     };
+    let audited_id = audit_container_id(&container_id);
     let params = HashMap::from([("container_id".to_string(), container_id)]);
-    execute_agent_command(&state, server_id, cmd_type, params).await
+    let result = execute_agent_command(&state, server_id, cmd_type, params).await?;
+    // One metadata-only row per allowed control the agent reported as done (VEZHA-217, the
+    // audit policy of VEZHA-142): never for a refused caller (the gate above returned) nor
+    // when the agent failed (`success: false`, or no answer: `?` above).
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            audit_action,
+            serde_json::json!({ "container_id": audited_id }),
+        )
+        .await;
+    }
+    Ok(result)
 }
 
 async fn get_container_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Container logs can carry credentials and personal data, and the terminal, VNC and
     // docker exec already need Admin to reach the same data: Admin or higher (VEZHA-141).
     // The role is decided before the container id is read, before any command is built and
     // before anything is sent to the agent (local stream or NATS relay alike).
-    verify_server_container_logs_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_container_logs_access(&state, server_id, &auth).await?;
     // Then the id and `tail` (VEZHA-196): a Viewer or Manager never learns what a valid one
     // looks like. The agent is told `tail` as the plain number (leading zeros dropped).
     validate_container_id(&container_id)?;
     let tail = validate_log_tail(query.get("tail").map(String::as_str))?;
+    let audited_id = audit_container_id(&container_id);
     let params = HashMap::from([
         ("container_id".to_string(), container_id),
         ("tail".to_string(), tail.to_string()),
     ]);
-    execute_agent_command(&state, server_id, 15, params).await
+    let result = execute_agent_command(&state, server_id, 15, params).await?;
+    // One metadata-only row per allowed read the agent answered (VEZHA-217, the audit policy
+    // of VEZHA-142): the action, the container id (capped) and the tail as a number. NEVER
+    // the log content, which commonly carries credentials. A refused caller returned above,
+    // an agent that failed (`success: false`, or no answer: `?` above) writes nothing, and
+    // `audit_server_write` only logs a failing insert, so the read is never failed by it.
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "ContainerLogsRead",
+            serde_json::json!({ "container_id": audited_id, "tail": tail }),
+        )
+        .await;
+    }
+    Ok(result)
+}
+
+/// The container id as written to an audit row: at most `MAX_CONTAINER_ID_LEN` (128)
+/// characters, whatever a caller sent (the id is charset-validated since VEZHA-196, the cap
+/// keeps a row small even if that validation is ever loosened).
+fn audit_container_id(id: &str) -> String {
+    id.chars().take(MAX_CONTAINER_ID_LEN).collect()
 }
 
 async fn prune_docker_images(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Pruning images deletes data on the host: Manager or higher (VEZHA-137; whether
     // Manager should be allowed here at all is a product question).
-    verify_server_manager_access(&state, server_id, &auth).await?;
-    execute_agent_command(&state, server_id, 18, HashMap::new()).await
+    let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
+    let result = execute_agent_command(&state, server_id, 18, HashMap::new()).await?;
+    // One metadata-only row per allowed prune the agent reported as done (VEZHA-217): no
+    // parameters exist, so the metadata is empty. Nothing for a refused caller or an agent
+    // that failed.
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "DockerImagesPrune",
+            serde_json::json!({}),
+        )
+        .await;
+    }
+    Ok(result)
 }
 
 // ───── Web forensic report (Total plan, background + chunked fetch) ─────
@@ -15173,39 +18798,43 @@ struct ForensicFetchQuery {
 async fn forensic_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Json(body): Json<ForensicStartRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // A log scan of up to 30 days runs on the customer's host: Manager or higher
     // (VEZHA-104). The role is decided before the licence and before anything is sent.
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let days = body.days.unwrap_or(7).clamp(1, 30);
     let params = HashMap::from([("days".to_string(), days.to_string())]);
-    let result = run_agent_json_command(&state, server_id, 20, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        20,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "ForensicReportStart",
-            serde_json::json!({ "days": days }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "ForensicReportStart",
+            metadata: serde_json::json!({ "days": days }),
+        },
+    )
+    .await
 }
 
 async fn forensic_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // The report is a log analysis with client IPs and URLs: Manager or higher (VEZHA-216),
+    // decided before the licence, the id and anything sent to the agent.
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id)]);
@@ -15215,11 +18844,13 @@ async fn forensic_status(
 async fn forensic_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<ForensicFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // The chunks ARE the report (client IPs and URLs): Manager or higher (VEZHA-216).
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
@@ -15238,27 +18869,28 @@ async fn forensic_fetch(
 async fn forensic_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 23, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        23,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "ForensicReportDelete",
-            serde_json::json!({ "report_id": report_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "ForensicReportDelete",
+            metadata: serde_json::json!({ "report_id": report_id }),
+        },
+    )
+    .await
 }
 
 // ───── Directory integrity (Total plan) ─────
@@ -15306,10 +18938,12 @@ struct IntegrityDiffFetchQuery {
 async fn integrity_watch_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // Watch configuration (watched directories, globs): Manager or higher (VEZHA-216).
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     run_agent_json_command(&state, server_id, 34, HashMap::new()).await
 }
@@ -15317,38 +18951,40 @@ async fn integrity_watch_list(
 async fn integrity_watch_create(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Every write of the integrity feature changes what runs on the host: Manager or
     // higher (VEZHA-104). The read routes stay membership-only.
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let params = build_watch_set_params(None, &body)?;
-    let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        25,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchCreate",
-            serde_json::json!({ "path": body.path }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchCreate",
+            metadata: serde_json::json!({ "path": body.path }),
+        },
+    )
+    .await
 }
 
 async fn integrity_watch_get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?; // same char set as a report id
     let params = HashMap::from([("watch_id".to_string(), watch_id)]);
@@ -15358,54 +18994,58 @@ async fn integrity_watch_get(
 async fn integrity_watch_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // An update can switch the monitoring off (excludes `**`): Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = build_watch_set_params(Some(&watch_id), &body)?;
-    let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        25,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchUpdate",
-            serde_json::json!({ "watch_id": watch_id, "path": body.path }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchUpdate",
+            metadata: serde_json::json!({ "watch_id": watch_id, "path": body.path }),
+        },
+    )
+    .await
 }
 
 async fn integrity_watch_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // Deleting a watch removes its snapshots and baseline: Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 26, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        26,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchDelete",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchDelete",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 // ───── Per-watch lifecycle ─────
@@ -15413,36 +19053,39 @@ async fn integrity_watch_delete(
 async fn integrity_reset_baseline(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // A reset wipes every snapshot taken so far: Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 27, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        27,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityBaselineReset",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityBaselineReset",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 async fn integrity_snapshot_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id)]);
@@ -15452,36 +19095,38 @@ async fn integrity_snapshot_list(
 async fn integrity_snapshot_run_now(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 33, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        33,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegritySnapshotRun",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegritySnapshotRun",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 async fn integrity_diff_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityDiffRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
@@ -15497,26 +19142,26 @@ async fn integrity_diff_start(
         ("from_ts".to_string(), body.from_ts),
         ("to_ts".to_string(), body.to_ts),
     ]);
-    let result = run_agent_json_command(&state, server_id, 29, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        29,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityDiffStart",
-            audit,
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityDiffStart",
+            metadata: audit,
+        },
+    )
+    .await
 }
 
 async fn integrity_diff_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -15524,8 +19169,12 @@ async fn integrity_diff_status(
     )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
+    // the watch id is not sent to the agent, but it is checked like on the other watch routes
+    // (VEZHA-128)
+    validate_report_id(&watch_id)?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id)]);
     run_agent_json_command(&state, server_id, 30, params).await
@@ -15534,7 +19183,7 @@ async fn integrity_diff_status(
 async fn integrity_diff_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -15543,8 +19192,12 @@ async fn integrity_diff_fetch(
     Query(query): Query<IntegrityDiffFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
+    // The chunks ARE the diff (paths, sizes and hashes of the watched files): Manager or
+    // higher (VEZHA-216).
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
+    validate_report_id(&watch_id)?; // not sent to the agent, checked like the other watch routes (VEZHA-128)
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
     let max_bytes = query
@@ -15562,7 +19215,7 @@ async fn integrity_diff_fetch(
 async fn integrity_diff_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
         String,
         Uuid,
         String,
@@ -15570,26 +19223,29 @@ async fn integrity_diff_delete(
     )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
+    // not sent to the agent, but checked like the other watch routes (VEZHA-128)
+    validate_report_id(&watch_id)?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 32, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        32,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityDiffDelete",
-            // the watch id of the path is never sent to the agent nor validated by this
-            // route, so it is not written either
-            serde_json::json!({ "report_id": report_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityDiffDelete",
+            // the watch id of the path is validated (VEZHA-128) but never sent to the agent,
+            // so it is not written either
+            metadata: serde_json::json!({ "report_id": report_id }),
+        },
+    )
+    .await
 }
 
 /// Shared upsert-params builder. The agent treats empty `watch_id` as
@@ -15602,9 +19258,31 @@ fn build_watch_set_params(
     body: &IntegrityWatchBody,
 ) -> Result<HashMap<String, String>, ApiError> {
     validate_watch_path(&body.path)?;
+    // the display name is stored and shown as one line (VEZHA-128 QA)
+    if body
+        .name
+        .as_deref()
+        .is_some_and(integrity_input::has_control_character)
+    {
+        return Err(ApiError::bad_request(
+            ERR_WATCH_NAME_CONTROL_CHARACTER,
+            "name contains a control character",
+        ));
+    }
+    // a pattern is ONE pattern (VEZHA-128): the agent splits what it receives at every newline,
+    // so a newline (or any other control character) inside one would make two
     for p in body.includes.iter().chain(body.excludes.iter()) {
-        if p.contains('\0') {
-            return Err(ApiError::bad_request(0x000D0046, "pattern contains NUL"));
+        match integrity_input::pattern(p) {
+            Ok(()) => {}
+            Err(integrity_input::PatternRefusal::Nul) => {
+                return Err(ApiError::bad_request(0x000D0046, "pattern contains NUL"));
+            }
+            Err(integrity_input::PatternRefusal::ControlCharacter) => {
+                return Err(ApiError::bad_request(
+                    ERR_PATTERN_CONTROL_CHARACTER,
+                    "pattern contains a control character",
+                ));
+            }
         }
     }
     let mut params: HashMap<String, String> = HashMap::new();
@@ -15628,7 +19306,9 @@ fn validate_watch_path(path: &str) -> Result<(), ApiError> {
     if path.len() > 4096 {
         return Err(ApiError::bad_request(0x000D0041, "path too long"));
     }
-    if path.contains('\0') || path.contains('\n') {
+    // NUL and newline always were refused; every other control character is too (VEZHA-128 QA):
+    // the agent writes the path to its log lines and its store
+    if integrity_input::has_control_character(path) {
         return Err(ApiError::bad_request(
             0x000D0042,
             "path contains illegal byte",
@@ -15637,32 +19317,40 @@ fn validate_watch_path(path: &str) -> Result<(), ApiError> {
     if !(path.starts_with('/') || (path.len() >= 3 && path.as_bytes()[1] == b':')) {
         return Err(ApiError::bad_request(0x000D0043, "path must be absolute"));
     }
+    // the whole filesystem is no watch root, however it is spelled (VEZHA-128)
+    if integrity_input::is_filesystem_root(path) {
+        return Err(ApiError::bad_request(
+            ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT,
+            "path must not be the filesystem root",
+        ));
+    }
     Ok(())
 }
 
+/// Code of the 400 for a watch path that is the filesystem root (VEZHA-128); the next free code
+/// of the 0x000D family after `ERR_LICENSE_LEVEL_UNAVAILABLE`.
+const ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT: u64 = 0x000D0048;
+/// Code of the 400 for a pattern holding a control character other than NUL (VEZHA-128).
+const ERR_PATTERN_CONTROL_CHARACTER: u64 = 0x000D0049;
+/// Code of the 400 for a watch display name holding a control character (VEZHA-128 QA).
+const ERR_WATCH_NAME_CONTROL_CHARACTER: u64 = 0x000D004A;
+
 /// Snapshot timestamps are either the literal `"baseline"` or an ISO-8601
-/// basic-UTC stamp like `20260422T040000Z`. Reject anything else before
+/// basic-UTC stamp like `20260422T040000Z`, exactly as the agent writes it
+/// (`integrity_input::snapshot_stamp`, VEZHA-128). Reject anything else before
 /// forwarding to the agent.
 fn validate_snapshot_ts(ts: &str) -> Result<(), ApiError> {
-    if ts == "baseline" {
-        return Ok(());
-    }
-    if ts.len() != 16 {
-        return Err(ApiError::bad_request(
+    match integrity_input::snapshot_stamp(ts) {
+        Ok(()) => Ok(()),
+        Err(integrity_input::StampRefusal::WrongLength) => Err(ApiError::bad_request(
             0x000D0044,
             "invalid snapshot timestamp",
-        ));
-    }
-    let valid = ts
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z');
-    if !valid {
-        return Err(ApiError::bad_request(
+        )),
+        Err(integrity_input::StampRefusal::NotCanonical) => Err(ApiError::bad_request(
             0x000D0045,
             "invalid snapshot timestamp",
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Guard against path-ish or otherwise malicious report IDs before we ship
@@ -15677,6 +19365,10 @@ fn validate_report_id(s: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Code of the 503 `require_total_license` answers when it cannot read the license level
+/// (VEZHA-214); the next free code of the 0x000D family.
+const ERR_LICENSE_LEVEL_UNAVAILABLE: u64 = 0x000D0047;
+
 async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
     let Some(ref pool) = state.business_db else {
         // In-memory store is used in dev/tests only; skip enforcement.
@@ -15684,9 +19376,18 @@ async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), 
     };
     let client_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*client_guard;
-    let level = resolve_effective_license_level(client, server_id)
-        .await
-        .unwrap_or_else(|| "Free".to_string());
+    // "no active license" is Free; a lookup that FAILED is not (VEZHA-214): it answers the 503 of
+    // the outage contract, not a 403 that tells a licensed user the license is missing
+    let level = match try_effective_license_level(client, server_id).await {
+        Ok(level) => level.unwrap_or_else(|| "Free".to_string()),
+        Err(err) => {
+            warn!(%server_id, error = %err, "license level lookup failed; answering 503");
+            return Err(ApiError::service_unavailable(
+                ERR_LICENSE_LEVEL_UNAVAILABLE,
+                "license level temporarily unavailable",
+            ));
+        }
+    };
     if level == "Total" {
         Ok(())
     } else {
@@ -15742,7 +19443,7 @@ struct UpgradeAgentResponse {
 async fn upgrade_agent(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<(StatusCode, Json<UpgradeAgentResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = server_id;
@@ -15752,7 +19453,7 @@ async fn upgrade_agent(
         if let Some(ref pool) = state.business_db {
             let client_guard = pool.get().await?;
             let client: &tokio_postgres::Client = &*client_guard;
-            require_server_cluster_admin_db(client, server_id, &auth).await?;
+            require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
             let row_opt = client
                 .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
                 .await
@@ -15768,12 +19469,31 @@ async fn upgrade_agent(
                 .get(&server_id)
                 .ok_or_else(|| ApiError::not_found(0x000D0002, "server not found"))?
                 .clone();
+            if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+                return Err(ApiError::not_found(0x000D0002, "server not found"));
+            }
             // Cluster-admin check via in-memory store
             let cluster_id = server.cluster_id;
-            let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-                .ok_or_else(|| ApiError::forbidden(0x000D0003, "server access denied"))?;
+            let caller_rank =
+                get_caller_cluster_role_mem(&store, cluster_id, &auth).ok_or_else(|| {
+                    refuse_role(
+                        &auth,
+                        GateResource::Server(server_id),
+                        "Admin",
+                        role_label(None),
+                        0x000D0003,
+                        "server access denied",
+                    )
+                })?;
             if caller_rank > cluster_role_rank("Admin") {
-                return Err(ApiError::forbidden(0x000D0004, "server access denied"));
+                return Err(refuse_role(
+                    &auth,
+                    GateResource::Server(server_id),
+                    "Admin",
+                    role_label(Some(caller_rank)),
+                    0x000D0004,
+                    "server access denied",
+                ));
             }
             server
         }
@@ -15787,8 +19507,9 @@ async fn upgrade_agent(
         ApiError::bad_request(
             0x000D0005,
             format!(
-                "no agent binary available for os={:?} arch={:?}",
-                server.os, server.arch
+                "no agent binary available for os={} arch={}",
+                server.os.as_deref().unwrap_or("unknown"),
+                server.arch.as_deref().unwrap_or("unknown")
             ),
         )
     })?;
@@ -15798,8 +19519,8 @@ async fn upgrade_agent(
         .get(filename)
         .cloned()
         .ok_or_else(|| {
-            ApiError::internal(
-                0x000D0006,
+            ApiError::service_unavailable(
+                ERR_AGENT_BINARY_NOT_INSTALLED,
                 format!("agent binary {filename} is not installed on the server"),
             )
         })?;
@@ -15823,14 +19544,19 @@ async fn upgrade_agent(
     // The release pipeline (or the operator manually) signs each
     // agent binary's hash with the private key matching the agent's
     // embedded SIGNING_PUBKEY_HEX, and stores the base64 signature
-    // at `${filename}.sig` next to the binary in /app/downloads/.
+    // at `${filename}.sig` next to the binary, in the configured agent binary directory
+    // (`/app/downloads` in the image).
     // If the .sig file is absent we send an empty string and let
     // the agent's policy decide (it'll refuse the upgrade if its
     // pubkey is set, or proceed legacy-mode if it isn't).
-    let sig_path = format!("/app/downloads/{filename}.sig");
-    let signature_b64 = match std::fs::read_to_string(&sig_path) {
+    let sig_path = state.agent_binary_dir.join(format!("{filename}.sig"));
+    let signature_b64 = match tokio::fs::read_to_string(&sig_path).await {
         Ok(s) => s.trim().to_string(),
-        Err(_) => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            warn!(path = %sig_path.display(), error = %e, "agent signature sidecar unreadable; upgrading without a signature");
+            String::new()
+        }
     };
     params.insert("signature_b64".to_string(), signature_b64);
 
@@ -15846,6 +19572,7 @@ async fn upgrade_agent(
                 status: StatusCode::BAD_GATEWAY,
                 code: 0x000D000F,
                 message: e,
+                retry_after: None,
             })?;
     } else if let Some(ref nats) = state.nats_client {
         let payload = serde_json::json!({
@@ -15862,6 +19589,7 @@ async fn upgrade_agent(
             status: StatusCode::BAD_GATEWAY,
             code: 0x000D0010,
             message: "Agent not connected".into(),
+            retry_after: None,
         });
     }
 
@@ -15898,6 +19626,11 @@ fn agent_binary_filename_for(os: &str, arch: &str) -> Option<&'static str> {
 /// The code of the refusal when no public base URL is configured.
 const ERR_UPGRADE_BASE_URL_UNSET: u64 = 0x000D0016;
 
+/// The code of the 503 an upgrade answers when the agent binary for the server's os and arch is
+/// not installed in the agent binary directory (VEZHA-74; it was a 500 `0x000D0006`). A
+/// deployment state an operator fixes, not a fault of the request or of the server's code.
+const ERR_AGENT_BINARY_NOT_INSTALLED: u64 = 0x000D0017;
+
 /// The base URL (`https://app.vezha.io`) of the download an upgrade command hands the agent:
 /// `PUBLIC_BASE_URL`. Without it the upgrade is refused with a 503 that names the setting; only
 /// with `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS` (development, dropped under `PRODUCTION`) does
@@ -15914,6 +19647,7 @@ fn upgrade_download_base(state: &AppState, headers: &HeaderMap) -> Result<String
         code: ERR_UPGRADE_BASE_URL_UNSET,
         message: "agent upgrade is not available: the server has no PUBLIC_BASE_URL configured"
             .into(),
+        retry_after: None,
     })
 }
 
@@ -15951,6 +19685,7 @@ async fn execute_agent_command(
         status: StatusCode::BAD_GATEWAY,
         code: 0x000D0011,
         message: "Agent not connected".into(),
+        retry_after: None,
     })
 }
 
@@ -15982,11 +19717,13 @@ async fn execute_agent_command_local(
             status: StatusCode::BAD_GATEWAY,
             code: 0x000D0012,
             message: e,
+            retry_after: None,
         }),
         Err(e) if e.contains("timed out") => Err(ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
             code: 0x000D0013,
             message: e,
+            retry_after: None,
         }),
         Err(e) => Err(ApiError::internal(0x000D0008, e)),
     }
@@ -16025,11 +19762,13 @@ async fn execute_command_via_nats(
                 status: StatusCode::BAD_GATEWAY,
                 code: 0x000D0014,
                 message: "Agent not connected".into(),
+                retry_after: None,
             }),
             Err(_) => Err(ApiError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 code: 0x000D0015,
                 message: "Command timed out".into(),
+                retry_after: None,
             }),
         }
     }
@@ -16068,24 +19807,27 @@ fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiEr
 async fn ws_terminal(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
+    // The `{cluster_id}` of the path must be the cluster that OWNS the server, else the
+    // answer is the one of an unknown server and nothing is audited or started (VEZHA-145;
+    // a malformed id is no owner either: it used to be a 400 after the role gate).
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
     let server_cluster = verify_server_admin_access(&state, server_id, &auth).await?;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    // The `{cluster_id}` of the path is still parsed (a malformed one is a 400, as
-    // before) but, like on every server route, it does not decide anything. The audit
-    // rows go to the cluster that OWNS the server (VEZHA-145): the typed lines of a
-    // server of cluster A must never land in the audit log of another cluster B, whose
+    // The audit rows go to the cluster that OWNS the server (VEZHA-138): the typed lines of
+    // a server of cluster A must never land in the audit log of another cluster B, whose
     // Owner and Admins would read them (the audit read is Admin-only since VEZHA-138).
-    let _path_cluster = parse_uuid(&cluster_id)?;
     let cluster_uuid = server_cluster;
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
@@ -16111,7 +19853,7 @@ async fn ws_terminal(
             } else {
                 user_id.to_string()
             };
-            let audit_ctx = TerminalAuditCtx {
+            let mut audit_ctx = TerminalAuditCtx {
                 pool: biz_pool.clone(),
                 cluster_id: cluster_uuid,
                 user_id,
@@ -16120,45 +19862,46 @@ async fn ws_terminal(
                 user_email: user_email.clone(),
                 cmd_buf: String::new(),
                 in_escape: false,
+                writer: None,
             };
             let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
-                if let Ok(db) = pool.get().await {
-                    write_audit_log(
-                        &db,
-                        cluster_uuid,
-                        user_id,
-                        "TerminalOpen",
-                        "Server",
-                        Some(server_id),
-                        Some(&open_meta),
-                        ip.as_deref(),
-                    )
-                    .await;
-                }
+                write_audit_log_on_pool(
+                    pool,
+                    cluster_uuid,
+                    user_id,
+                    "TerminalOpen",
+                    "Server",
+                    Some(server_id),
+                    Some(&open_meta),
+                    ip.as_deref(),
+                )
+                .await;
             }
             run_ws_with_session_watchdog(
                 watchdog_state,
                 user_id,
                 recheck,
-                run_terminal_session_with_audit(hub, nats, server_id, socket, audit_ctx),
+                run_terminal_session_with_audit(hub, nats, server_id, socket, &mut audit_ctx),
             )
             .await;
+            // Every queued command row is written before the TerminalClose row, also when the
+            // watchdog ended the session (the cancelled relay never reaches a tail of its own,
+            // so the drain is here, with the close row, and the context is only borrowed)
+            audit_ctx.finish().await;
             let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
-                if let Ok(db) = pool.get().await {
-                    write_audit_log(
-                        &db,
-                        cluster_uuid,
-                        user_id,
-                        "TerminalClose",
-                        "Server",
-                        Some(server_id),
-                        Some(&close_meta),
-                        ip.as_deref(),
-                    )
-                    .await;
-                }
+                write_audit_log_on_pool(
+                    pool,
+                    cluster_uuid,
+                    user_id,
+                    "TerminalClose",
+                    "Server",
+                    Some(server_id),
+                    Some(&close_meta),
+                    ip.as_deref(),
+                )
+                .await;
             }
         }
     }))
@@ -16169,28 +19912,108 @@ async fn ws_terminal(
 async fn ws_vnc(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0002, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
-    verify_server_admin_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_admin_access(&state, server_id, &auth).await?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
+    let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| {
+    Ok(ws.on_upgrade(move |socket| async move {
+        let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
+        audit.open(audited, "VncOpen", serde_json::json!({})).await;
         run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
             run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
         )
+        .await;
+        // After the watchdog (a session it ended must still leave its close row, as for the
+        // terminal).
+        audit
+            .close(audited, "VncClose", serde_json::json!({}))
+            .await;
     }))
+}
+
+/// What a remote-control session that has no audit rows of its own writes (VEZHA-217, the
+/// policy of VEZHA-142): one open and one close row through `audit_server_write`, metadata
+/// only (never what is typed or shown), under the cluster that owns the server. The
+/// terminal keeps its own, richer rows.
+struct RemoteSessionAudit {
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    cluster_id: Uuid,
+    auth: AuthContext,
+    server_id: Uuid,
+}
+
+impl RemoteSessionAudit {
+    fn new(
+        state: &Arc<AppState>,
+        headers: &HeaderMap,
+        cluster_id: Uuid,
+        auth: &AuthContext,
+        server_id: Uuid,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            headers: headers.clone(),
+            cluster_id,
+            auth: auth.clone(),
+            server_id,
+        }
+    }
+
+    async fn write(&self, action: &str, metadata: serde_json::Value) {
+        audit_server_write(
+            &self.state,
+            &self.headers,
+            self.cluster_id,
+            &self.auth,
+            self.server_id,
+            action,
+            metadata,
+        )
+        .await;
+    }
+
+    /// `audited` is false when no agent can be reached: the socket closes at once and no
+    /// session ever ran, so nothing is recorded.
+    async fn open(&self, audited: bool, action: &str, metadata: serde_json::Value) {
+        if audited {
+            self.write(action, metadata).await;
+        }
+    }
+
+    async fn close(&self, audited: bool, action: &str, metadata: serde_json::Value) {
+        if audited {
+            self.write(action, metadata).await;
+        }
+    }
+}
+
+/// Whether `run_tunnel_session` / `run_docker_exec_session` will really start a session: the
+/// agent is on this node, or another node can relay to it. Otherwise the socket is closed at
+/// once and the upgrade, which already succeeded, did not open anything.
+async fn remote_session_has_agent(
+    hub: &grpc_modes::AgentHub,
+    has_nats: bool,
+    server_id: Uuid,
+) -> bool {
+    hub.is_online(server_id).await || has_nats
 }
 
 // ───── WebSocket: Docker Exec ─────
@@ -16198,15 +20021,18 @@ async fn ws_vnc(
 async fn ws_docker_exec(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    // VEZHA-144: the Origin first, before the credential is read (one check, four upgrade routes).
+    require_allowed_ws_origin(&state, &headers)?;
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0003, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
+    require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
-    verify_server_admin_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_admin_access(&state, server_id, &auth).await?;
     // After the role, BEFORE the upgrade: a bad id is a plain 400 answer to the handshake (as
     // every other refusal of this route is), and no session, no start command and no NATS
     // message exists for it. The id becomes an argument of `docker exec` on the host (VEZHA-196).
@@ -16215,14 +20041,23 @@ async fn ws_docker_exec(
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
+    let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
+    let audited_id = audit_container_id(&container_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| {
+    Ok(ws.on_upgrade(move |socket| async move {
+        let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
+        let metadata = serde_json::json!({ "container_id": audited_id });
+        audit
+            .open(audited, "DockerExecOpen", metadata.clone())
+            .await;
         run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
             run_docker_exec_session(hub, nats, server_id, container_id, socket),
         )
+        .await;
+        audit.close(audited, "DockerExecClose", metadata).await;
     }))
 }
 
@@ -16237,55 +20072,150 @@ struct TerminalAuditCtx {
     user_email: String,
     cmd_buf: String,
     in_escape: bool,
+    /// The one writer task of this session (VEZHA-156 QA), started with the first audited line.
+    writer: Option<TerminalAuditWriter>,
+}
+
+/// Hard cap of ONE audited line and of the pending `cmd_buf` (VEZHA-156 QA): memory safety only,
+/// not a secrets policy. A line longer than this is not truncated: it is CUT here, the part so
+/// far is audited with `TERMINAL_AUDIT_CUT_MARKER` appended and the rest goes on in the next
+/// row, so everything typed stays on the record (a destructive command behind a long benign
+/// prefix is still audited) while the buffer, and each row, stay bounded. A line of exactly the
+/// cap is not cut. The parser only keeps printable ASCII, so the cap is in bytes and in chars.
+const TERMINAL_AUDIT_LINE_CAP: usize = 8 * 1024;
+const TERMINAL_AUDIT_CUT_MARKER: &str = " [cut: line over 8192 bytes, continues in the next row]";
+
+/// How long the end of a session waits for its queued command rows (`TerminalAuditCtx::finish`).
+const TERMINAL_AUDIT_DRAIN_LIMIT: StdDuration = StdDuration::from_secs(30);
+
+/// The queue and the task that write the audit rows of one terminal session. ONE task per
+/// session, fed in order, so the rows of a session are written in typing order across frames
+/// (a task per frame raced: two quick frames could write their rows in either order).
+struct TerminalAuditWriter {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
+    done: tokio::task::JoinHandle<()>,
 }
 
 impl TerminalAuditCtx {
-    /// Flush the buffered command to audit log in a background task (non-blocking).
-    fn flush_command(&mut self) {
+    /// Take the buffered line: trimmed, `None` when it is empty (an empty line stores no row).
+    fn take_line(&mut self) -> Option<String> {
         let cmd = self.cmd_buf.trim().to_string();
         self.cmd_buf.clear();
-        if cmd.is_empty() {
+        if cmd.is_empty() { None } else { Some(cmd) }
+    }
+
+    /// The buffer reached the cap and more printable input follows: the part so far is audited
+    /// with the cut marker and the line goes on in an empty buffer (`TERMINAL_AUDIT_LINE_CAP`).
+    fn cut_line(&mut self) -> Option<String> {
+        self.take_line().map(|mut cmd| {
+            cmd.push_str(TERMINAL_AUDIT_CUT_MARKER);
+            cmd
+        })
+    }
+
+    /// One frame of typed or pasted input: feed it to the line parser and queue one audit row per
+    /// completed line, in order, for the ONE writer task of the session (non-blocking; one task
+    /// so that the rows of a pasted block, and of successive frames, keep their order).
+    fn feed(&mut self, data: &[u8]) {
+        let lines = self.ingest(data);
+        self.audit_lines(lines);
+    }
+
+    /// Queue the audit rows of completed lines for the session's writer task (non-blocking).
+    fn audit_lines(&mut self, cmds: Vec<String>) {
+        if cmds.is_empty() {
             return;
         }
         let Some(ref pool) = self.pool else { return };
+        if self.writer.is_none() {
+            let pool = pool.clone();
+            let cluster_id = self.cluster_id;
+            let user_id = self.user_id;
+            let server_id = self.server_id;
+            let ip = self.ip.clone();
+            let email = self.user_email.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+            // Fire-and-forget for the relay loop. The task writes what is queued and ends when
+            // the sender is dropped (the session is over)
+            let done = tokio::spawn(async move {
+                while let Some(cmds) = rx.recv().await {
+                    for cmd in cmds {
+                        let metadata = serde_json::json!({
+                            "command": cmd,
+                            "user_email": email,
+                        })
+                        .to_string();
 
-        let pool = pool.clone();
-        let cluster_id = self.cluster_id;
-        let user_id = self.user_id;
-        let server_id = self.server_id;
-        let ip = self.ip.clone();
-        let email = self.user_email.clone();
-
-        // Fire-and-forget — don't block the relay loop
-        tokio::spawn(async move {
-            let metadata = serde_json::json!({
-                "command": cmd,
-                "user_email": email,
-            })
-            .to_string();
-
-            if let Ok(db) = pool.get().await {
-                write_audit_log(
-                    &db,
-                    cluster_id,
-                    user_id,
-                    "TerminalCommand",
-                    "Server",
-                    Some(server_id),
-                    Some(&metadata),
-                    ip.as_deref(),
-                )
-                .await;
-            }
-        });
+                        // Row by row through the counting helper (VEZHA-214): a pool that
+                        // cannot connect, or a failed insert, is counted and logged for
+                        // every row, never a silent skip of the whole batch
+                        write_audit_log_on_pool(
+                            &pool,
+                            cluster_id,
+                            user_id,
+                            "TerminalCommand",
+                            "Server",
+                            Some(server_id),
+                            Some(&metadata),
+                            ip.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+            });
+            self.writer = Some(TerminalAuditWriter { tx, done });
+        }
+        if let Some(ref writer) = self.writer {
+            let _ = writer.tx.send(cmds);
+        }
     }
 
-    fn ingest(&mut self, data: &[u8]) {
+    /// The session is over: wait until every queued row is written, so that the `TerminalClose`
+    /// row that follows is the last row of the session. A tail typed without Enter is not
+    /// audited: the shell never ran it.
+    async fn finish(&mut self) {
+        self.finish_within(TERMINAL_AUDIT_DRAIN_LIMIT).await;
+    }
+
+    /// `finish` with its own bound. A writer that does not finish in time (a database that takes
+    /// the statement and never answers it; a healthy one drains a queue in milliseconds) is
+    /// stopped: the session's handler must not hang behind it, the `TerminalClose` row must
+    /// still be written, and the queue must not outlive the session. The rows still queued are
+    /// lost, COUNTED and logged like every other audit row that is not written (VEZHA-214).
+    async fn finish_within(&mut self, limit: StdDuration) {
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        drop(writer.tx);
+        let mut done = writer.done;
+        if tokio::time::timeout(limit, &mut done).await.is_err() {
+            done.abort();
+            record_audit_write_failure(
+                "TerminalCommand",
+                "the queued rows were not written in time, the rest of the queue is dropped",
+            );
+        }
+    }
+
+    /// The line parser. Returns the lines COMPLETED by this chunk, in order: CR, LF and CRLF each
+    /// end a line (a CRLF, or a CR and an LF in two chunks, gives an empty line, which stores
+    /// nothing), the unterminated tail stays in `cmd_buf` for the next chunk, and the edit rules
+    /// (backspace, Ctrl+C, escape sequences) apply inside every line.
+    fn ingest(&mut self, data: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
         for &b in data {
             // Skip ESC sequences: ESC [ ... letter, ESC O letter, CSI mouse etc.
             if b == 0x1b {
                 self.in_escape = true;
                 continue;
+            }
+            if self.in_escape && b < 0x20 {
+                // A C0 control (CR, LF, Ctrl+C, BS, Tab...) is no part of an escape sequence: a
+                // bare ESC followed by Enter (Alt+Enter), or an unfinished `ESC [ 1 ;` cut by a
+                // newline, ends the sequence and the byte counts as typed, so the Enter still
+                // ends the line (it was swallowed as the sequence's final byte before, and the
+                // line it ended merged into the next one: the hole of the paste again)
+                self.in_escape = false;
             }
             if self.in_escape {
                 // ESC O <letter> — arrow keys etc
@@ -16307,7 +20237,8 @@ impl TerminalAuditCtx {
                 continue; // discard the final byte too
             }
             if b == b'\r' || b == b'\n' {
-                // Enter — will flush
+                // Enter: the line so far is complete
+                lines.extend(self.take_line());
             } else if b == 0x7f || b == 0x08 {
                 self.cmd_buf.pop();
             } else if b == 0x03 {
@@ -16316,14 +20247,14 @@ impl TerminalAuditCtx {
             } else if b == 0x09 {
                 // Tab — ignore (completion)
             } else if b >= 0x20 && b < 0x7f {
+                if self.cmd_buf.len() >= TERMINAL_AUDIT_LINE_CAP {
+                    lines.extend(self.cut_line());
+                }
                 self.cmd_buf.push(b as char);
             }
             // else ignore control chars
         }
-    }
-
-    fn has_enter(data: &[u8]) -> bool {
-        data.contains(&b'\r') || data.contains(&b'\n')
+        lines
     }
 }
 
@@ -16393,7 +20324,7 @@ async fn run_terminal_session_with_audit(
     nats: Option<async_nats::Client>,
     server_id: Uuid,
     mut socket: WebSocket,
-    mut audit: TerminalAuditCtx,
+    audit: &mut TerminalAuditCtx,
 ) {
     let online = hub.is_online(server_id).await;
     let nats_available = nats.is_some();
@@ -16402,9 +20333,9 @@ async fn run_terminal_session_with_audit(
         "ws_terminal: dispatching session",
     );
     if online {
-        run_terminal_local_with_audit(&hub, server_id, &mut socket, &mut audit).await;
+        run_terminal_local_with_audit(&hub, server_id, &mut socket, audit).await;
     } else if let Some(nats) = nats {
-        run_terminal_nats_with_audit(&nats, server_id, &mut socket, &mut audit).await;
+        run_terminal_nats_with_audit(&hub, &nats, server_id, &mut socket, audit).await;
     } else {
         // No live agent and no NATS fallback. The FE will see this as a
         // very-fast WS close. Log so we can correlate user reports of
@@ -16416,6 +20347,8 @@ async fn run_terminal_session_with_audit(
         );
         let _ = socket.close().await;
     }
+    // the queued command rows are drained by the caller (`ws_terminal`, `finish`), after the
+    // watchdog: this future is dropped when the watchdog ends the session
 }
 
 async fn run_terminal_local_with_audit(
@@ -16483,6 +20416,9 @@ async fn run_terminal_local_with_audit(
         // is still greppable as "(unset)".
         #[allow(unused_assignments)]
         let mut break_reason: &'static str = "(unset)";
+        // the channel of the tunnel was closed by the hub: the agent's stream ended, or the agent
+        // reported the session over (VEZHA-147); the browser is told, see below
+        let mut agent_side_over = false;
         loop {
             tokio::select! {
                 data = tunnel_rx.recv() => {
@@ -16506,6 +20442,7 @@ async fn run_terminal_local_with_audit(
                         }
                         None => {
                             break_reason = "tunnel_rx-closed";
+                            agent_side_over = true;
                             break;
                         }
                     }
@@ -16518,10 +20455,7 @@ async fn run_terminal_local_with_audit(
                                     server_id, &session_id, data.to_vec(), 2,
                                 ).await;
                             } else {
-                                audit.ingest(&data);
-                                if TerminalAuditCtx::has_enter(&data) {
-                                    audit.flush_command();
-                                }
+                                audit.feed(&data);
                                 if let Err(e) = hub.send_terminal_data(
                                     server_id, &session_id, data.to_vec(), 1,
                                 ).await {
@@ -16592,6 +20526,11 @@ async fn run_terminal_local_with_audit(
         // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
         if tunnel_guard.closed_for_stall() {
             tell_stalled_browser(socket).await;
+        } else if agent_side_over {
+            // (VEZHA-147) a normal close frame, as for a relayed tunnel (VEZHA-240); the bytes
+            // queued before the channel closed were relayed above. The reason tells a session
+            // the agent ended (no reconnect) from an ended stream (reconnect).
+            tell_browser_agent_side_over(socket, tunnel_guard.agent_ended_session()).await;
         }
     }
     // The stream that owned the session ended (the hub closed the tunnel, VEZHA-199): the
@@ -16606,6 +20545,7 @@ async fn run_terminal_local_with_audit(
 }
 
 async fn run_terminal_nats_with_audit(
+    hub: &grpc_modes::AgentHub,
     nats: &async_nats::Client,
     server_id: Uuid,
     socket: &mut WebSocket,
@@ -16625,6 +20565,8 @@ async fn run_terminal_nats_with_audit(
     }
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal");
     let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
+    // counted by the dashboard until this function returns, however it ends (VEZHA-149)
+    let _live_session = hub.track_remote_session(server_id, grpc_modes::TunnelKind::Terminal);
     // Relay loop with command capture. 10 s keeps us under the 60 s
     // idle-timeout used by typical L7 ingresses.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -16650,6 +20592,25 @@ async fn run_terminal_nats_with_audit(
             msg = sub.next() => {
                 match msg {
                     Some(msg) => {
+                        // VEZHA-174: only a frame the agent this session was opened for
+                        // sent; a refused one does not count as traffic for the watchdog
+                        match hub.classify_tunnel_out(
+                            msg.subject.as_str(), &session_id, server_id, msg.payload.len(),
+                        ) {
+                            grpc_modes::TunnelOutVerdict::Refused => continue,
+                            // VEZHA-240: the node that held the agent's stream says it ended
+                            grpc_modes::TunnelOutVerdict::Closed => {
+                                tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            // VEZHA-147: the agent reported the session over: the close
+                            // reason the frontend does not reconnect on
+                            grpc_modes::TunnelOutVerdict::Ended => {
+                                tell_browser_session_ended(socket).await;
+                                break;
+                            }
+                            grpc_modes::TunnelOutVerdict::Payload => {}
+                        }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
                         if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
@@ -16680,10 +20641,7 @@ async fn run_terminal_nats_with_audit(
                         let suffix = if is_resize_json(&data) {
                             "terminal-resize"
                         } else {
-                            audit.ingest(&data);
-                            if TerminalAuditCtx::has_enter(&data) {
-                                audit.flush_command();
-                            }
+                            audit.feed(&data);
                             "terminal-data"
                         };
                         let subj = format!(
@@ -16762,6 +20720,7 @@ async fn run_tunnel_session(
         let start_kind = nats_start_kind(start_cmd);
         let stop_kind = nats_stop_kind(stop_cmd);
         run_tunnel_via_nats(
+            &hub,
             &nats,
             server_id,
             &mut socket,
@@ -16849,6 +20808,9 @@ async fn relay_local_loop(
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await; // skip immediate first tick
+    // the hub closed the channel: the agent's stream ended or the agent reported the session over
+    // (VEZHA-147)
+    let mut agent_side_over = false;
     loop {
         tokio::select! {
             data = tunnel_rx.recv() => {
@@ -16861,7 +20823,10 @@ async fn relay_local_loop(
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        agent_side_over = true;
+                        break;
+                    }
                 }
             }
             msg = socket.next() => {
@@ -16880,6 +20845,8 @@ async fn relay_local_loop(
     // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
     if tunnel_guard.closed_for_stall() {
         tell_stalled_browser(socket).await;
+    } else if agent_side_over {
+        tell_browser_agent_side_over(socket, tunnel_guard.agent_ended_session()).await;
     }
 }
 
@@ -16930,6 +20897,51 @@ async fn tell_stalled_browser(socket: &mut WebSocket) {
     let frame = axum::extract::ws::CloseFrame {
         code: STALLED_TUNNEL_CLOSE_CODE,
         reason: STALLED_TUNNEL_CLOSE_REASON.into(),
+    };
+    let _ = tokio::time::timeout(
+        STALLED_TUNNEL_CLOSE_WAIT,
+        socket.send(Message::Close(Some(frame))),
+    )
+    .await;
+}
+
+/// The close code the browser of a NATS-relayed tunnel is told when the node that held the agent's
+/// stream says the stream ended (VEZHA-240): RFC 6455 1000, a normal close (the session is over;
+/// nothing went wrong on the browser's side).
+const AGENT_GONE_CLOSE_CODE: u16 = 1000;
+/// The reason of that close frame.
+const AGENT_GONE_CLOSE_REASON: &str = "the agent's connection ended";
+
+/// Tells the browser of a tunnel whose agent's STREAM ended (a NATS-relayed tunnel, VEZHA-240; a
+/// local tunnel whose channel the hub closed, VEZHA-147) with a normal close frame and the reason
+/// the frontend reconnects on; a session the agent ended has its own reason
+/// ([`tell_browser_session_ended`]). Bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
+/// cleanup as for a stop and drops the socket).
+async fn tell_browser_agent_gone(socket: &mut WebSocket) {
+    tell_browser_close(socket, AGENT_GONE_CLOSE_REASON).await;
+}
+
+/// The same close frame with the reason of a session the AGENT reported over (VEZHA-147): the
+/// frontend reconnects after any other close, never after this one (a shell that exited must not
+/// respawn in a loop).
+async fn tell_browser_session_ended(socket: &mut WebSocket) {
+    tell_browser_close(socket, grpc_modes::SESSION_ENDED_CLOSE_REASON).await;
+}
+
+/// The close frame of a local tunnel whose channel the hub closed (VEZHA-147): the session-ended
+/// one when the agent reported the session over, the stream-end one otherwise.
+async fn tell_browser_agent_side_over(socket: &mut WebSocket, session_ended: bool) {
+    if session_ended {
+        tell_browser_session_ended(socket).await;
+    } else {
+        tell_browser_agent_gone(socket).await;
+    }
+}
+
+async fn tell_browser_close(socket: &mut WebSocket, reason: &'static str) {
+    let frame = axum::extract::ws::CloseFrame {
+        code: AGENT_GONE_CLOSE_CODE,
+        reason: reason.into(),
     };
     let _ = tokio::time::timeout(
         STALLED_TUNNEL_CLOSE_WAIT,
@@ -16991,7 +21003,9 @@ async fn handle_ws_text_to_local(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tunnel_via_nats(
+    hub: &grpc_modes::AgentHub,
     nats: &async_nats::Client,
     server_id: Uuid,
     socket: &mut WebSocket,
@@ -17018,8 +21032,22 @@ async fn run_tunnel_via_nats(
     }
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
     let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
-    let final_sub =
-        relay_nats_loop(nats, server_id, &session_id, kind, socket, sub, out_subject).await;
+    // counted by the dashboard until this function returns, however it ends (VEZHA-149)
+    let _live_session = hub.track_remote_session(
+        server_id,
+        grpc_modes::TunnelKind::from_nats_stop_kind(stop_kind),
+    );
+    let final_sub = relay_nats_loop(
+        hub,
+        nats,
+        server_id,
+        &session_id,
+        kind,
+        socket,
+        sub,
+        out_subject,
+    )
+    .await;
     let _ = nats.publish(stop_subj, Vec::new().into()).await;
     stop_guard.disarm();
     if let Some(mut s) = final_sub {
@@ -17027,7 +21055,9 @@ async fn run_tunnel_via_nats(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_nats_loop(
+    hub: &grpc_modes::AgentHub,
     nats: &async_nats::Client,
     server_id: Uuid,
     session_id: &str,
@@ -17056,6 +21086,24 @@ async fn relay_nats_loop(
             msg = sub.next() => {
                 match msg {
                     Some(msg) => {
+                        // VEZHA-174: see run_terminal_nats_with_audit
+                        match hub.classify_tunnel_out(
+                            msg.subject.as_str(), session_id, server_id, msg.payload.len(),
+                        ) {
+                            grpc_modes::TunnelOutVerdict::Refused => continue,
+                            // VEZHA-240: see run_terminal_nats_with_audit
+                            grpc_modes::TunnelOutVerdict::Closed => {
+                                tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            // VEZHA-147: the agent reported the session over: the close
+                            // reason the frontend does not reconnect on
+                            grpc_modes::TunnelOutVerdict::Ended => {
+                                tell_browser_session_ended(socket).await;
+                                break;
+                            }
+                            grpc_modes::TunnelOutVerdict::Payload => {}
+                        }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
                         if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
@@ -17187,6 +21235,7 @@ async fn run_docker_exec_session(
         run_docker_exec_local(&hub, server_id, container_id, &mut socket).await;
     } else if let Some(nats) = nats {
         run_tunnel_via_nats(
+            &hub,
             &nats,
             server_id,
             &mut socket,
@@ -17260,13 +21309,117 @@ fn extract_streaming_token<'a>(
     extract_bearer_token(headers)
 }
 
+/// The text of that refusal: fixed, it never repeats the `Origin` it refuses.
+const WS_ORIGIN_REFUSED_TEXT: &str = "WebSocket origin is not allowed";
+
+/// With `INSECURE_DEV_COOKIES` (development only): the origins of the frontend dev server
+/// (`ng serve`, port 4200, `frontend/proxy.conf.json` forwards `/api` with `ws: true` and keeps
+/// the browser's `Origin`), in the normalised form of [`parse_public_base_url`].
+const WS_DEV_ORIGINS: &[&str] = &["http://localhost:4200", "http://127.0.0.1:4200"];
+
+/// May a WebSocket handshake with these headers go on (VEZHA-144, cross-site WebSocket
+/// hijacking)?
+///
+/// * no `Origin` header: yes, as before. Browsers always send one on a WebSocket handshake, so a
+///   request without it is not a page of another site: it is an agent, curl or a test;
+/// * more than one `Origin` header, a value that is not visible ASCII, `null`, anything that is
+///   not exactly `scheme://host[:port]` (a path, a query, user info, a trailing slash, white
+///   space): no;
+/// * otherwise the origin, normalised by [`parse_public_base_url`] (the parser of
+///   `PUBLIC_BASE_URL`: lower-case host, default port dropped), must EQUAL the origin of
+///   `public_base_url` (compared whole: `https://app.example.com.evil.test` and prefixes do not
+///   pass). Without a `PUBLIC_BASE_URL` (it is optional, the stack ships it commented out) the
+///   origin must be `http(s)` on the host of the request's own `Host` header, which a browser
+///   of another site cannot forge. With `dev_origins` (`INSECURE_DEV_COOKIES`) the dev server
+///   origins of [`WS_DEV_ORIGINS`] pass as well.
+fn ws_origin_allowed(
+    headers: &HeaderMap,
+    public_base_url: Option<&str>,
+    dev_origins: bool,
+) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    // (the URL parser is lenient about `https:/host`, `https:host` and `https:///host`, and about a
+    // trailing slash: a browser sends none of them, so none passes)
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if raw != raw.trim() || raw.ends_with('/') || rest.starts_with(['/', '\\']) {
+        return false;
+    }
+    let Ok(origin) = parse_public_base_url(raw) else {
+        return false;
+    };
+    // (VEZHA-144 QA) A browser serialises an origin canonically: lower-case scheme and host, the
+    // default port left out, an IP address in its canonical spelling. The URL parser is more
+    // lenient than that (`app%2eexample.com`, `host:`, `host:0443`, `127.1`, `2130706433`, an
+    // IPv6 address written long), and the check is "exactly the normalised origin": the header
+    // must BE the normalised origin (any case), or that origin with its default port spelled out.
+    let lowered = raw.to_ascii_lowercase();
+    let default_port = if origin.starts_with("https:") {
+        443
+    } else {
+        80
+    };
+    if lowered != origin && lowered != format!("{origin}:{default_port}") {
+        return false;
+    }
+    if dev_origins && WS_DEV_ORIGINS.contains(&origin.as_str()) {
+        return true;
+    }
+    match public_base_url {
+        Some(base) => origin == base,
+        None => {
+            let mut hosts = headers.get_all(header::HOST).iter();
+            let (Some(host), None) = (hosts.next(), hosts.next()) else {
+                return false;
+            };
+            let Ok(host) = host.to_str() else {
+                return false;
+            };
+            ["https", "http"].iter().any(|scheme| {
+                parse_public_base_url(&format!("{scheme}://{host}")).is_ok_and(|own| own == origin)
+            })
+        }
+    }
+}
+
+/// The Origin check every WebSocket upgrade handler calls FIRST, before the credential is read and
+/// before anything is audited, registered or started (VEZHA-144): a handshake from a page of
+/// another site is a 403 here, nothing upgraded. The rule is [`ws_origin_allowed`].
+fn require_allowed_ws_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if ws_origin_allowed(
+        headers,
+        state.public_base_url.as_deref(),
+        state.ws_dev_origins,
+    ) {
+        Ok(())
+    } else {
+        // 0x000B0004: the refusal of a WebSocket handshake whose `Origin` is not the application's
+        // own (VEZHA-144), one code for the four upgrade routes. A literal, like every other 403
+        // code of this file, so the role-refusal inventory can classify it (it is not a role
+        // gate: NOT_A_ROLE_GATE in role_refusal_log_tests.rs).
+        Err(ApiError::forbidden(0x000B0004, WS_ORIGIN_REFUSED_TEXT))
+    }
+}
+
 /// TASK-039-E, VEZHA-139 — the periodic re-check of a long-lived session: a WebSocket
 /// (`run_ws_with_session_watchdog`) or the live-telemetry SSE stream (`stream_live_telemetry`).
 /// Without it a session is authorised once, at its upgrade, and a user blocked, deleted,
 /// removed from the cluster or demoted mid-session keeps it until they close the tab.
 ///
-/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so that revoking a user takes
-/// effect within a minute) and asks our own database, in this order:
+/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s). A revocation takes effect up to 60 s
+/// later while the database answers; during a database outage, at the next tick that can read the
+/// status (VEZHA-214; see the unanswered-tick limit below). It asks our own database, in this
+/// order:
 ///
 /// 1. the account status of the captured user id (`read_account_standing`, the statement of
 ///    `reject_if_blocked_or_deleted`, which also returns the STORED platform-admin flag of the
@@ -17305,10 +21458,16 @@ fn extract_streaming_token<'a>(
 /// [`LookupFailure::Surface`]); a tick that gets no answer at all within `SESSION_TICK_TIMEOUT`
 /// (a database that drops packets instead of refusing: the socket stays open and a statement
 /// waits for the operating system, minutes) is given up on and counts the same. All keep the
-/// session and ask again at the next tick, with NO bound on the number of such ticks, so a user
-/// revoked while this process cannot reach the database keeps the session for the length of the
-/// outage plus up to a minute (closing after N consecutive failed ticks instead is an open
-/// product decision, VEZHA-214). Only a 403 / 404 closes.
+/// session and ask again at the next tick. The number of such ticks IN A ROW is bounded for
+/// NON-administrators (VEZHA-214, `UnansweredTicks`, `SESSION_UNANSWERED_TICK_LIMIT`, 5 by
+/// default): at the limit the session ends with a log line; an answered tick resets the count.
+/// Administrators are exempt (`SessionRecheck::holds_admin_authority`: their tunnels are the
+/// repair terminals of the very outage), decided from what the session already holds, never from
+/// a query. So the revocation latency is up to 60 s while the database answers; during a database
+/// outage a non-administrator's session is kept for at most the limit's worth of ticks and an
+/// administrator's until the next tick that can read the status. This is a conservative default of an OWNER
+/// decision (the limit, and whether 0 = no bound is wanted, are the owner's to change by the
+/// variable). Only a 403 / 404 closes otherwise.
 ///
 /// It deliberately does NOT round-trip Keycloak's userinfo endpoint with the streaming-token
 /// snapshot from upgrade time: the access cookie has a 5-min TTL but sessions routinely run
@@ -17324,7 +21483,10 @@ fn extract_streaming_token<'a>(
 /// the gate. Platform admin: 1 (the server's cluster) = 2 queries. Cluster Owner: 1 + 1 +
 /// 1 (owner) + 1 (role: owner) = 4. Admin member: 1 + 1 + 2 (owner, member-or-grant) + 2
 /// (owner, member) = 6. Grant holder: 1 + 1 + 2 + 3 = 7. SSE (membership only): 1 + 1 + the
-/// membership part (platform admin 2, Owner 3, member 4).
+/// membership part (platform admin 2, Owner 3, member 4). An SSE stream that shows full process
+/// command lines (VEZHA-215: Owner, Admin, platform admin, grant holder) pays the role ladder
+/// as well, the same count as the Admin gate above, until its caller stops passing it; a
+/// Viewer's or Manager's stream (redacted from the start) stays at the membership cost.
 const WS_REAUTH_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
 /// What the session watchdog asks again at every tick, besides the account status.
@@ -17335,9 +21497,62 @@ enum SessionRecheck {
     PlatformAdmin,
     /// The terminal, VNC and docker exec tunnels: the Admin gate of their upgrade.
     RemoteControl { server_id: Uuid, auth: AuthContext },
-    /// The live-telemetry stream: the membership gate of its upgrade. No role is looked at:
-    /// a demotion that leaves the user a member does not end the stream.
-    ServerAccess { server_id: Uuid, auth: AuthContext },
+    /// The live-telemetry stream: the membership gate of its upgrade. The role never ends the
+    /// stream: a demotion that leaves the user a member does not close it. It does matter for
+    /// the full process command lines (VEZHA-215): while `full_command_lines` is `Some(flag)`
+    /// and the flag is set, the tick also asks the role ladder of the stream's upgrade
+    /// (`FULL_COMMAND_LINE_MIN_ROLE`) and clears the flag when the caller no longer passes it,
+    /// so the stream goes on with redacted command lines from its next event. The flag is only
+    /// ever cleared here (a promotion shows at the next stream), a tick that cannot answer
+    /// leaves it as it is (like every other tick, a failed lookup keeps the session as it was),
+    /// and a stream that started redacted asks nothing more than the membership.
+    ServerAccess {
+        server_id: Uuid,
+        auth: AuthContext,
+        full_command_lines: Option<Arc<AtomicBool>>,
+    },
+}
+
+impl SessionRecheck {
+    /// Does this session hold the authority of an administrator (VEZHA-214)? Such a session is
+    /// never ended by the count of unanswered ticks (`UnansweredTicks`): during an outage it is
+    /// what an operator repairs the platform with. Decided from what the session already holds,
+    /// never from a query (an outage is exactly when a query fails):
+    ///
+    /// * the platform-admin dashboard socket: a platform admin by definition;
+    /// * the terminal, VNC and docker-exec tunnels, and the history stream that uses their gate:
+    ///   their upgrade passed the Admin gate, which only a platform admin, a cluster Owner, an
+    ///   Admin member or a grant holder (counted as Owner) passes;
+    /// * the live-telemetry stream: a platform admin (`auth.is_admin`, from the upgrade), or a
+    ///   stream that shows full command lines, which is the same ladder (Owner, Admin, platform
+    ///   admin, grant holder, VEZHA-215) and is re-read here at every tick, so a stream that
+    ///   dropped to redacted lines after a demotion is an ordinary session from then on. A
+    ///   Manager's or a Viewer's stream is not an administrator's.
+    ///
+    /// The limits of that data: it is the authority of the UPGRADE (or the last tick that could
+    /// ask): a user demoted while the database is unreachable is still exempt until a tick can
+    /// ask, which then applies the demotion as ever. `admin_withdrawn` is what an answered tick
+    /// last found about the platform flag the session was captured with
+    /// (`UnansweredTicks::admin_withdrawn`, VEZHA-214 QA): a stream that stays open only because
+    /// its caller is a member (a Viewer or Manager who was a platform admin at the upgrade and no
+    /// longer is) must not keep the exemption of its upgrade through every later outage. The
+    /// tunnels need no such input (the Admin gate at the tick ended them), and a stream with full
+    /// command lines keeps the cluster's own Admin authority, which the tick re-reads.
+    fn holds_admin_authority(&self, admin_withdrawn: bool) -> bool {
+        match self {
+            SessionRecheck::PlatformAdmin | SessionRecheck::RemoteControl { .. } => true,
+            SessionRecheck::ServerAccess {
+                auth,
+                full_command_lines,
+                ..
+            } => {
+                (auth.is_admin && !admin_withdrawn)
+                    || full_command_lines
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(AtomicOrdering::SeqCst))
+            }
+        }
+    }
 }
 
 /// What one tick of the watchdog decided.
@@ -17364,15 +21579,20 @@ fn is_access_refusal(err: &ApiError) -> bool {
 /// The bound also discards a slow answer that would have come: while every tick takes longer than
 /// this, a revoked session is kept, where the late answer used to close it. That is the price of
 /// not waiting for the operating system on a socket that never answers, and it only exists in an
-/// outage (VEZHA-214: no bound on the number of kept ticks).
+/// outage (a non-administrator's session ends after `SESSION_UNANSWERED_TICK_LIMIT` such ticks
+/// in a row, VEZHA-214).
 const SESSION_TICK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
-/// One tick, bounded: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
+/// One tick, bounded: the account status, then the gate of `recheck`; the verdict only. See
+/// `WS_REAUTH_INTERVAL`. The watchdog itself uses `session_tick_outcome_within` (it also needs to
+/// know whether the tick was answered, VEZHA-214), so this form exists for the tests.
+#[cfg(test)]
 async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck) -> SessionVerdict {
     session_tick_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
 }
 
-/// `session_tick` with the bound as a parameter (the tests use a short one).
+/// `session_tick` with the bound as a parameter (the tests use a short one). What follows
+/// describes the tick of `session_tick_outcome_within`, which does the work.
 ///
 /// A database that drops packets (no RST: a firewall, a dead route, a failed-over node) does
 /// not fail a statement, it never answers it, and the single connection of the pool is shared:
@@ -17388,12 +21608,60 @@ async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck)
 /// the pool is told (`PgPool::mark_stalled`) and the next `get()`, the next tick's first step,
 /// replaces the connection instead of reusing it. The first tick after the database is
 /// reachable again therefore asks on a fresh connection, and a revoked session is closed there.
+#[cfg(test)]
 async fn session_tick_within(
     state: &AppState,
     user_id: Uuid,
     recheck: &SessionRecheck,
     limit: StdDuration,
 ) -> SessionVerdict {
+    session_tick_outcome_within(state, user_id, recheck, limit)
+        .await
+        .verdict
+}
+
+/// What one tick decided, and whether it could ask at all (VEZHA-214: the watchdog counts the
+/// ticks that could not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TickOutcome {
+    verdict: SessionVerdict,
+    /// `false`: the tick got no answer it could decide on (the account status could not be read,
+    /// the gate's lookup failed, or the bound ran out) and kept the session only for that reason.
+    answered: bool,
+    /// What this tick learned about the platform-admin flag the session was captured with:
+    /// `Some(true)` when the STORED flag is no longer set although the session holds it (a platform
+    /// admin demoted since the upgrade), `Some(false)` when it is still as captured, `None` when
+    /// the tick did not read it (or the flag is not part of what the session holds). The count
+    /// of unanswered ticks keeps the last thing learned (VEZHA-214 QA): an exemption read from the
+    /// upgrade alone would outlive a demotion that an answered tick had already seen.
+    admin_withdrawn: Option<bool>,
+}
+
+impl TickOutcome {
+    fn answered(verdict: SessionVerdict) -> Self {
+        Self {
+            verdict,
+            answered: true,
+            admin_withdrawn: None,
+        }
+    }
+
+    fn unanswered() -> Self {
+        Self {
+            verdict: SessionVerdict::Keep,
+            answered: false,
+            admin_withdrawn: None,
+        }
+    }
+}
+
+/// `session_tick_within` that also says whether the tick was answered (see [`TickOutcome`]).
+async fn session_tick_outcome_within(
+    state: &AppState,
+    user_id: Uuid,
+    recheck: &SessionRecheck,
+    limit: StdDuration,
+) -> TickOutcome {
     // the connection the tick asked last is the one to condemn (see `TICK_CONNECTION`)
     let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let tick = TICK_CONNECTION.scope(
@@ -17401,7 +21669,7 @@ async fn session_tick_within(
         ask_the_session_gates(state, user_id, recheck),
     );
     match tokio::time::timeout(limit, tick).await {
-        Ok(verdict) => verdict,
+        Ok(outcome) => outcome,
         Err(_elapsed) => {
             // (the tick future is gone, its share of the connection with it)
             let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
@@ -17423,7 +21691,7 @@ async fn session_tick_within(
                     "session re-check got no answer from the database within its bound (still stalled)",
                 );
             }
-            SessionVerdict::Keep
+            TickOutcome::unanswered()
         }
     }
 }
@@ -17433,7 +21701,7 @@ async fn ask_the_session_gates(
     state: &AppState,
     user_id: Uuid,
     recheck: &SessionRecheck,
-) -> SessionVerdict {
+) -> TickOutcome {
     let stored_admin = match read_account_standing(state, &user_id).await {
         Ok(AccountRow::Stored { is_admin }) => is_admin,
         // no row: no platform authority either (the user is not known to us)
@@ -17455,7 +21723,7 @@ async fn ask_the_session_gates(
                 user_id = %user_id,
                 "session re-check could not read the account status; keeping the session until the next tick",
             );
-            return SessionVerdict::Keep;
+            return TickOutcome::unanswered();
         }
         Err(err) => {
             tracing::info!(
@@ -17463,19 +21731,26 @@ async fn ask_the_session_gates(
                 user_id = %user_id,
                 "session invalidated mid-flight (user blocked/deleted); closing",
             );
-            return SessionVerdict::End;
+            return TickOutcome::answered(SessionVerdict::End);
+        }
+    };
+    // what the stored flag says about the platform authority the session was captured with
+    let admin_withdrawn = match recheck {
+        SessionRecheck::PlatformAdmin => None,
+        SessionRecheck::RemoteControl { auth, .. } | SessionRecheck::ServerAccess { auth, .. } => {
+            Some(auth.is_admin && !stored_admin)
         }
     };
     let (server_id, gate) = match recheck {
         SessionRecheck::PlatformAdmin => {
             if stored_admin {
-                return SessionVerdict::Keep;
+                return TickOutcome::answered(SessionVerdict::Keep);
             }
             tracing::info!(
                 user_id = %user_id,
                 "session invalidated mid-flight (platform admin role withdrawn); closing",
             );
-            return SessionVerdict::End;
+            return TickOutcome::answered(SessionVerdict::End);
         }
         SessionRecheck::RemoteControl { server_id, auth } => {
             let auth = current_authority(user_id, auth, stored_admin);
@@ -17485,15 +21760,64 @@ async fn ask_the_session_gates(
                     .await,
             )
         }
-        SessionRecheck::ServerAccess { server_id, auth } => {
+        SessionRecheck::ServerAccess {
+            server_id,
+            auth,
+            full_command_lines,
+        } => {
+            // VEZHA-219: the platform-admin flag of the upgrade is a snapshot; the tick holds
+            // the STORED one (read with the status above, no extra query), and a platform
+            // admin who lost it is asked as a non-admin. A token that gave no verdict
+            // (`NoClaim`, `Unknown`) never lowered that stored flag, so it cannot lower this.
             let auth = current_authority(user_id, auth, stored_admin);
             (
                 *server_id,
-                verify_server_access_with(state, *server_id, &auth, LookupFailure::Surface).await,
+                match full_command_lines
+                    .as_ref()
+                    .filter(|flag| flag.load(AtomicOrdering::SeqCst))
+                {
+                    // the membership gate and, for a stream that shows full command lines, the
+                    // role (one ladder: the answer is the membership's)
+                    Some(flag) => {
+                        match server_role_allows_with(
+                            state,
+                            *server_id,
+                            &auth,
+                            cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE),
+                            LookupFailure::Surface,
+                        )
+                        .await
+                        {
+                            Ok((cluster_id, allowed)) => {
+                                if !allowed {
+                                    flag.store(false, AtomicOrdering::SeqCst);
+                                    tracing::info!(
+                                        user_id = %user_id,
+                                        server_id = %server_id,
+                                        "live-telemetry stream: the caller is no longer an Admin; command lines are redacted from now on",
+                                    );
+                                }
+                                Ok(cluster_id)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    None => {
+                        verify_server_access_with(state, *server_id, &auth, LookupFailure::Surface)
+                            .await
+                    }
+                },
             )
         }
     };
-    gate_verdict(user_id, server_id, gate)
+    // a gate that could not ask (a failed lookup: 500, an unreadable status: 503) kept the
+    // session without deciding anything: that tick was not answered
+    let answered = !matches!(&gate, Err(err) if !is_access_refusal(err));
+    TickOutcome {
+        verdict: gate_verdict(user_id, server_id, gate),
+        answered,
+        admin_withdrawn,
+    }
 }
 
 /// The authority a session holds at this tick (VEZHA-219): the one captured at its upgrade,
@@ -17548,13 +21872,108 @@ fn gate_verdict(user_id: Uuid, server_id: Uuid, gate: Result<Uuid, ApiError>) ->
 /// Resolves when a tick decides the session must end (never otherwise). Shared by the
 /// WebSocket wrapper below and the SSE stream (`take_until`).
 async fn session_watchdog(state: Arc<AppState>, user_id: Uuid, recheck: SessionRecheck) {
+    session_watchdog_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
+}
+
+/// `session_watchdog` with the bound of one tick as a parameter (the tests use a short one).
+async fn session_watchdog_within(
+    state: Arc<AppState>,
+    user_id: Uuid,
+    recheck: SessionRecheck,
+    tick_limit: StdDuration,
+) {
     let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
     interval.tick().await; // skip immediate first tick
+    let mut grace = UnansweredTicks::default();
     loop {
         interval.tick().await;
-        if session_tick(&state, user_id, &recheck).await == SessionVerdict::End {
+        let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+        grace.learn(&outcome);
+        let verdict = grace.after_tick(
+            outcome,
+            state.session_unanswered_tick_limit,
+            recheck.holds_admin_authority(grace.admin_withdrawn),
+        );
+        if verdict == SessionVerdict::End {
+            if outcome.verdict == SessionVerdict::Keep {
+                tracing::warn!(
+                    user_id = %user_id,
+                    unanswered_ticks = grace.count,
+                    limit = state.session_unanswered_tick_limit,
+                    "session ended: the re-check could not be answered for too many ticks in a row (SESSION_UNANSWERED_TICK_LIMIT); the session is not an administrator's",
+                );
+            }
             return;
         }
+    }
+}
+
+/// The default of `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): the number of CONSECUTIVE
+/// watchdog ticks that could not be answered (the database could not be asked) after which the
+/// session of a non-administrator ends. 5 ticks of 60 s = about 5 minutes of outage. This is
+/// the conservative default of a decision that is the OWNER'S (VEZHA-214 left it open: without
+/// a bound a user revoked while a session-holding process cannot reach the database keeps the
+/// session for the outage plus up to a minute; a bound also ends sessions that a short
+/// outage should not). It is changed with the environment variable, no rebuild: a larger number
+/// is a longer grace, 0 turns the bound off (the behaviour before VEZHA-214).
+const DEFAULT_SESSION_UNANSWERED_TICK_LIMIT: u32 = 5;
+
+/// The largest value of `SESSION_UNANSWERED_TICK_LIMIT`: 1440 ticks of 60 s = one day. Start-up
+/// refuses more (a typo such as 100000 would be "never" by another name).
+const MAX_SESSION_UNANSWERED_TICK_LIMIT: u32 = 1440;
+
+/// Reads `SESSION_UNANSWERED_TICK_LIMIT`: unset or blank = the default, otherwise a whole number
+/// from 0 (no bound) to `MAX_SESSION_UNANSWERED_TICK_LIMIT`; anything else is an error that
+/// stops the start-up (the same rule as `TRUSTED_PROXY_COUNT`).
+fn parse_session_unanswered_tick_limit(raw: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(DEFAULT_SESSION_UNANSWERED_TICK_LIMIT);
+    };
+    match raw.parse::<u32>() {
+        Ok(limit) if limit <= MAX_SESSION_UNANSWERED_TICK_LIMIT => Ok(limit),
+        _ => Err(format!(
+            "SESSION_UNANSWERED_TICK_LIMIT must be a whole number from 0 (no bound) to \
+             {MAX_SESSION_UNANSWERED_TICK_LIMIT} (consecutive 60 s watchdog ticks that could not \
+             reach the database before a non-administrator's session ends), got {raw:?}"
+        )),
+    }
+}
+
+/// The count of consecutive unanswered ticks of ONE session (VEZHA-214).
+#[derive(Default)]
+struct UnansweredTicks {
+    count: u32,
+    /// The last thing a tick learned about the session's platform-admin flag (`TickOutcome::admin_withdrawn`):
+    /// once a tick has seen it withdrawn, the session is no administrator's for the count, whatever
+    /// the authority of its upgrade said.
+    admin_withdrawn: bool,
+}
+
+impl UnansweredTicks {
+    /// Remembers what the tick learned about the session's platform-admin flag; call it BEFORE
+    /// asking `SessionRecheck::holds_admin_authority(self.admin_withdrawn)` for the tick.
+    fn learn(&mut self, outcome: &TickOutcome) {
+        if let Some(withdrawn) = outcome.admin_withdrawn {
+            self.admin_withdrawn = withdrawn;
+        }
+    }
+
+    /// Takes the outcome of a tick and decides: a tick that decided something ends or keeps the
+    /// session as it said and RESETS the count (the database answered, so the revocation check
+    /// works again); an unanswered one adds to the count and ends the session of a
+    /// non-administrator once the count reaches `limit` (0 = no bound). `admin` sessions
+    /// (`SessionRecheck::holds_admin_authority`) are never ended by the count: their tunnels
+    /// are the repair terminals of an outage.
+    fn after_tick(&mut self, outcome: TickOutcome, limit: u32, admin: bool) -> SessionVerdict {
+        if outcome.answered {
+            self.count = 0;
+            return outcome.verdict;
+        }
+        self.count = self.count.saturating_add(1);
+        if limit > 0 && self.count >= limit && !admin {
+            return SessionVerdict::End;
+        }
+        outcome.verdict
     }
 }
 
@@ -17600,10 +22019,16 @@ async fn verify_server_access_with(
     let cluster_id = get_server_cluster_id(state, server_id).await?;
     let has_access = has_cluster_membership_with(state, cluster_id, auth, on_failure).await?;
     if !has_access {
-        return Err(ApiError::forbidden(0x00030022, "No access to this server"));
+        return Err(ApiError::forbidden(
+            ERR_NO_ACCESS_TO_SERVER,
+            "No access to this server",
+        ));
     }
     Ok(cluster_id)
 }
+
+/// The code of the membership refusal of every server route ("No access to this server").
+const ERR_NO_ACCESS_TO_SERVER: u64 = 0x00030022;
 
 /// The one place that turns a minimum cluster role into a 403 for a server route:
 /// membership first (an outsider gets the "No access to this server" answer of every
@@ -17644,12 +22069,34 @@ async fn verify_server_role_with(
     text: &str,
     on_failure: LookupFailure,
 ) -> Result<Uuid, ApiError> {
-    let (cluster_id, allowed) =
-        server_role_allows_with(state, server_id, auth, max_rank, on_failure).await?;
-    if allowed {
+    let required = role_label(Some(max_rank));
+    let (cluster_id, rank) = match server_role_rank_with(state, server_id, auth, on_failure).await {
+        Ok(found) => found,
+        // an outsider: the membership answer of every server route, with the same line as a
+        // role refusal (VEZHA-226): it is a probe of a gated route all the same
+        Err(error) if error.code == ERR_NO_ACCESS_TO_SERVER => {
+            return Err(refuse_role(
+                auth,
+                GateResource::Server(server_id),
+                required,
+                role_label(None),
+                error.code,
+                error.message,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if rank <= max_rank {
         Ok(cluster_id)
     } else {
-        Err(ApiError::forbidden(code, text))
+        Err(refuse_role(
+            auth,
+            GateResource::Server(server_id),
+            required,
+            role_label(Some(rank)),
+            code,
+            text,
+        ))
     }
 }
 
@@ -17746,17 +22193,20 @@ async fn verify_server_manager_access(
 }
 
 /// Role gate for the WRITE routes of the directory-integrity and web-forensic
-/// features (VEZHA-104): create / update / delete a watch, reset its baseline,
-/// run a snapshot now, start / delete a diff, start / delete a forensic report
-/// (a log scan of up to 30 days). The agent executes every one of them on the
-/// host, so the read-only Viewer role is refused. Same ladder, platform-admin
-/// and grant-holder rules and membership-first order as
+/// features (VEZHA-104): create a watch, run a snapshot now, start / delete a
+/// diff, start / delete a forensic report (a log scan of up to 30 days). The
+/// agent executes every one of them on the host, so the read-only Viewer role
+/// is refused. Update / delete of a watch and the baseline reset, which can
+/// blind the monitoring, need `verify_server_integrity_admin_access`
+/// (VEZHA-211). Same ladder, platform-admin and grant-holder rules and
+/// membership-first order as
 /// `verify_server_manager_access` (Owner, Admin or Manager pass), with its own
 /// code and text because that message is about services and docker.
 ///
 /// Call it right after `require_user`, before the licence check and before
-/// anything is sent to the agent. The read routes (list, get, status, chunk)
-/// stay on `verify_server_access`.
+/// anything is sent to the agent. The read routes of the same features (list,
+/// get, status, chunk) are held to the same level by
+/// `verify_server_forensics_read_access` (VEZHA-216).
 async fn verify_server_forensics_write_access(
     state: &AppState,
     server_id: Uuid,
@@ -17769,6 +22219,71 @@ async fn verify_server_forensics_write_access(
         cluster_role_rank("Manager"),
         0x000B000B,
         "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
+    )
+    .await
+}
+
+/// Role gate for the three integrity operations that can BLIND file-integrity
+/// monitoring (VEZHA-211): update a watch (an update whose excludes are `**` watches
+/// nothing, which is a delete), delete a watch (its snapshots and baseline go with it) and
+/// reset a baseline (every snapshot taken so far is wiped, so earlier tampering is no
+/// longer a difference). Separation of duties: the Manager who creates watches, runs
+/// snapshots and starts diffs and scans (`verify_server_forensics_write_access`) cannot
+/// also switch the monitoring off. Owner or Admin (rank <= 2) pass; same ladder,
+/// platform-admin and grant-holder rules and membership-first order as the other gates,
+/// with its own code and text.
+///
+/// This is a DEFAULT of the product owner, documented in TESTING.md: the Manager level is
+/// restored by calling `verify_server_forensics_write_access` instead of this gate in the
+/// three handlers (`integrity_watch_update`, `integrity_watch_delete`,
+/// `integrity_reset_baseline`).
+///
+/// Call it right after `require_user`, before the licence check, before the ids are
+/// validated and before anything is sent to the agent.
+async fn verify_server_integrity_admin_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Admin"),
+        0x000B000E,
+        "Admin or Owner role required to change or delete integrity watches or reset the baseline",
+    )
+    .await
+}
+
+/// Role gate for the READ routes of the directory-integrity and web-forensic
+/// features (VEZHA-216): forensic report status and chunk, integrity watch list
+/// and get, snapshot list, diff status and chunk. What the agent answers is
+/// the customer's web access-log analysis (client IPs and the URL paths they
+/// requested), the watch configuration (watched directories, include and
+/// exclude globs), snapshot metadata and file-level diffs (paths, sizes and
+/// SHA-256 hashes, never file contents), so a read-only Viewer is refused.
+/// Manager is the minimum, not Admin: a Manager may already start a scan and a
+/// diff and create watches (`verify_server_forensics_write_access`), and the
+/// status and chunk routes are how it reads back what it started. Same ladder,
+/// platform-admin and grant-holder rules and membership-first order as the
+/// write gate, with its own code and text because that message is about
+/// changing watches and running scans.
+///
+/// Call it right after `require_user`, before the licence check, before the
+/// ids are validated and before anything is sent to the agent.
+async fn verify_server_forensics_read_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Manager"),
+        0x000B000D,
+        "Manager, Admin or Owner role required to read integrity watches, snapshots, diffs and forensic reports on a server",
     )
     .await
 }
@@ -17793,8 +22308,9 @@ fn agent_reply_accepted(reply: &serde_json::Value) -> bool {
 /// shape of the terminal rows: `resource_type` "Server", `resource_id` the
 /// server, the client IP, small JSON metadata. Written under the cluster of
 /// the server (the value `verify_server_*` returned), never the path's. A
-/// failed write is only logged (like every other audit row of this API), so the
-/// action the user asked for is never failed by it; with no business database
+/// failed write is counted and logged at ERROR (like every other audit row of this API,
+/// `record_audit_write_failure`), so the action the user asked for is never failed by it
+/// and the gap is not silent; with no business database
 /// (the in-memory store) nothing is written.
 async fn audit_server_write(
     state: &AppState,
@@ -17808,16 +22324,9 @@ async fn audit_server_write(
     let Some(ref pool) = state.business_db else {
         return;
     };
-    let db = match pool.get().await {
-        Ok(db) => db,
-        Err(e) => {
-            warn!(code = e.code, error = %e.message, %action, "audit_log write skipped: no database connection");
-            return;
-        }
-    };
     let ip = extract_client_ip(headers);
-    write_audit_log(
-        &db,
+    write_audit_log_on_pool(
+        pool,
         cluster_id,
         auth.user_id,
         action,
@@ -17827,6 +22336,109 @@ async fn audit_server_write(
         ip.as_deref(),
     )
     .await;
+}
+
+/// Whether the agent ANSWERED that the command changed nothing (VEZHA-211): the delete of a
+/// watch that was already gone (`{"ok": true, "note": "watch did not exist"}`) and a snapshot
+/// run that did not start because another cycle was running (`{"ok": true, "started": false,
+/// "busy": true}`; `agent/src/integrity.rs`) and the delete of a forensic report that was
+/// already gone (`{"ok": true, "note": "report not found"}`; `agent/src/metrics/webstats.rs`,
+/// added by the VEZHA-211 QA: the same kind of reply as the watch). All are accepted replies
+/// (`agent_reply_accepted`) but no action happened on the host, which is what an audit row
+/// records, so they leave no row: the same rule as for a refusal and for an agent failure
+/// (VEZHA-142), and what the caller wanted to know (the watch is gone, a cycle is running) is in
+/// the reply it gets. The diff delete cannot be told: the agent answers a plain `{"ok": true}`
+/// whether the report existed or not.
+fn agent_reply_changed_nothing(reply: &serde_json::Value) -> bool {
+    reply.get("started").and_then(serde_json::Value::as_bool) == Some(false)
+        || matches!(
+            reply.get("note").and_then(serde_json::Value::as_str),
+            Some("watch did not exist" | "report not found")
+        )
+}
+
+/// Why the outcome of an agent command that WAS sent is unknown (VEZHA-211), from the error
+/// the call ended in; `None` for every other error. The command had left the backend and the
+/// agent may well have run it:
+/// - the 30 s wait ended with no answer (504, `0x000D0013` on the local stream, `0x000D0015` on
+///   the NATS relay: the hub and the relay only time out after the command was sent),
+/// - the agent answered with an output that is not JSON (`0x000D0034`), or the NATS reply
+///   envelope was not (`0x00FF000D`),
+/// - the way back was lost after the command was sent (`reply_lost`): the hub dropped the waiter
+///   (500 `0x000D0008`, whose text is `COMMAND_WAITER_DROPPED`; the same code and a different
+///   text, `Send to agent failed`, mean the command never left and are NOT recorded), or the
+///   relay's reply subscription closed after the publish (502 `0x000D0014`).
+///
+/// Errors that happen BEFORE the command leaves (no agent, a failed publish) and the agent's own
+/// `success: false` (`0x000D0033`) mean it did not run, and stay unaudited.
+fn unknown_outcome_reason(error: &ApiError) -> Option<&'static str> {
+    match error.code {
+        0x000D0013 | 0x000D0015 => Some("timeout"),
+        0x000D0034 | 0x00FF000D => Some("unparsable_reply"),
+        0x000D0014 => Some("reply_lost"),
+        0x000D0008 if error.message == grpc_modes::COMMAND_WAITER_DROPPED => Some("reply_lost"),
+        _ => None,
+    }
+}
+
+/// The audit row an integrity / forensic write leaves, written by
+/// `run_agent_json_command_audited` once the call has ended (VEZHA-104, VEZHA-211).
+struct AuditedWrite<'a> {
+    headers: &'a HeaderMap,
+    /// The cluster of the server, as the role gate returned it.
+    cluster_id: Uuid,
+    auth: &'a AuthContext,
+    action: &'static str,
+    /// Small JSON, ids and paths only: never what the agent answered.
+    metadata: serde_json::Value,
+}
+
+/// `run_agent_json_command` for a write that leaves an audit row. The row is a record of what
+/// was done on the host, so:
+/// - the agent ACCEPTED the command and changed something: one row with `metadata`;
+/// - the call ended with an unknown outcome (`unknown_outcome_reason`): one row with the same
+///   action and `metadata` plus `"outcome": "unknown"` and a fixed `"reason"` (`timeout`,
+///   `unparsable_reply` or `reply_lost`), never the agent's text; a row without `outcome` is a success;
+/// - the agent refused, failed, answered that nothing changed (`agent_reply_changed_nothing`),
+///   or the command never left: no row. A refused CALLER (a role or membership 403) never gets
+///   here, and is not recorded either (the policy of VEZHA-142).
+///
+/// The reply or the error is returned as it always was.
+async fn run_agent_json_command_audited(
+    state: &AppState,
+    server_id: Uuid,
+    cmd_type: i32,
+    params: HashMap<String, String>,
+    audit: AuditedWrite<'_>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let outcome = run_agent_json_command(state, server_id, cmd_type, params).await;
+    let metadata = match &outcome {
+        Ok(Json(reply)) if agent_reply_accepted(reply) && !agent_reply_changed_nothing(reply) => {
+            Some(audit.metadata.clone())
+        }
+        Ok(_) => None,
+        Err(error) => unknown_outcome_reason(error).map(|reason| {
+            let mut metadata = audit.metadata.clone();
+            if let Some(map) = metadata.as_object_mut() {
+                map.insert("outcome".into(), serde_json::json!("unknown"));
+                map.insert("reason".into(), serde_json::json!(reason));
+            }
+            metadata
+        }),
+    };
+    if let Some(metadata) = metadata {
+        audit_server_write(
+            state,
+            audit.headers,
+            audit.cluster_id,
+            audit.auth,
+            server_id,
+            audit.action,
+            metadata,
+        )
+        .await;
+    }
+    outcome
 }
 
 /// Membership check plus the caller's effective rank against `max_rank`
@@ -17842,9 +22454,23 @@ async fn server_role_allows_with(
     max_rank: u8,
     on_failure: LookupFailure,
 ) -> Result<(Uuid, bool), ApiError> {
+    let (cluster_id, rank) = server_role_rank_with(state, server_id, auth, on_failure).await?;
+    Ok((cluster_id, auth.is_admin || rank <= max_rank))
+}
+
+/// The membership check and the caller's effective rank behind [`server_role_allows_with`],
+/// for the gates that also need the rank (the refusal log, VEZHA-226): the server's cluster id
+/// and the rank (a caller with no role, and an unrecognised role, rank `u8::MAX`; a platform
+/// admin ranks as Owner without a lookup).
+async fn server_role_rank_with(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+    on_failure: LookupFailure,
+) -> Result<(Uuid, u8), ApiError> {
     let cluster_id = verify_server_access_with(state, server_id, auth, on_failure).await?;
     if auth.is_admin {
-        return Ok((cluster_id, true));
+        return Ok((cluster_id, cluster_role_rank("Owner")));
     }
     let rank = if let Some(ref pool) = state.business_db {
         let guard = pool.get().await?;
@@ -17856,10 +22482,97 @@ async fn server_role_allows_with(
         let store = state.store.read().await;
         get_caller_cluster_role_mem(&store, cluster_id, auth).unwrap_or(u8::MAX)
     };
-    Ok((cluster_id, rank <= max_rank))
+    Ok((cluster_id, rank))
 }
 
 async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {
+    lookup_server_cluster(state, server_id, None).await
+}
+
+/// Whether the `{cluster_id}` of a server sub-resource path names the cluster that OWNS the
+/// server (VEZHA-145). The ONE comparison every route of `/api/clusters/{cluster_id}/servers/
+/// {server_id}/...` makes, whichever lookup it runs: a path id that is not a UUID is not the
+/// owner's either, so it is refused like any other cluster (a malformed id used to be ignored
+/// by every route but the terminal).
+fn path_cluster_owns_server(path_cluster: &str, server_cluster: Uuid) -> bool {
+    path_cluster_owns(path_cluster, server_cluster)
+}
+
+/// The comparison itself, for any object that belongs to one cluster (a server, VEZHA-145; an
+/// alert rule, rule group, process favourite or incident, VEZHA-121): the `{cluster_id}` of the
+/// path names the object's cluster. A path id that is not a UUID is not the cluster's either.
+fn path_cluster_owns(path_cluster: &str, object_cluster: Uuid) -> bool {
+    Uuid::parse_str(path_cluster).is_ok_and(|path| path == object_cluster)
+}
+
+/// VEZHA-121: the ONE rule of every id-addressed route under `/api/clusters/{cluster_id}/...` that
+/// is not a server sub-resource (alert rule update / delete, rule group get / update / delete,
+/// process favourite delete, incident get / events / metrics; acknowledge binds the incident in
+/// its own statement). The object the id names must belong to the path cluster, and a path that
+/// is not its cluster answers exactly like an unknown id of the route (`unknown` is the route's
+/// own not-found answer: the same status, code and text), for every caller and before membership
+/// is looked at, so the answer is no oracle for an object of a cluster the caller is not in.
+fn require_object_in_path_cluster(
+    path_cluster: &str,
+    object_cluster: Uuid,
+    unknown: impl FnOnce() -> ApiError,
+) -> Result<(), ApiError> {
+    if path_cluster_owns(path_cluster, object_cluster) {
+        Ok(())
+    } else {
+        Err(unknown())
+    }
+}
+
+/// VEZHA-121: the write routes that gate on the object's creator (rule, group, favourite) also
+/// need the caller to have access to the cluster the object is bound to (the path cluster, once
+/// `require_object_in_path_cluster` passed): a creator who has left the cluster no longer acts in
+/// it. The platform admin and the cluster owner pass as in `has_cluster_access_db`; `denied` is
+/// the route's own 403. The rule routes load no cluster row, so they use this; the group and
+/// favourite routes already join the cluster's owner and call `has_cluster_access_db` directly.
+async fn require_cluster_access_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+    denied: impl FnOnce() -> ApiError,
+) -> Result<(), ApiError> {
+    let owner_id = client
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster owner", err))?
+        .map(|row| row.get::<_, Uuid>("owner_id"));
+    match owner_id {
+        Some(owner_id) if has_cluster_access_db(client, cluster_id, owner_id, auth).await? => {
+            Ok(())
+        }
+        _ => Err(denied()),
+    }
+}
+
+/// A server sub-resource route acts on the cluster that OWNS the server and refuses a path
+/// whose cluster is not the server's, answering exactly like an unknown server id (VEZHA-145):
+/// the same status, code and text, before membership or role is looked at, so the answer is no
+/// oracle for the existence of a server in a cluster the caller is not a member of. Call it
+/// right after sign-in (and after the server id is parsed) on every such route that has no
+/// lookup of its own; it returns the server's cluster, the one the audit rows go under.
+async fn require_server_in_path_cluster(
+    state: &AppState,
+    path_cluster: &str,
+    server_id: Uuid,
+) -> Result<Uuid, ApiError> {
+    lookup_server_cluster(state, server_id, Some(path_cluster)).await
+}
+
+/// The server's cluster id, from the database or the in-memory store. With `path_cluster`
+/// (VEZHA-145) a path that is not the owner's answers as the unknown server does.
+async fn lookup_server_cluster(
+    state: &AppState,
+    server_id: Uuid,
+    path_cluster: Option<&str>,
+) -> Result<Uuid, ApiError> {
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
@@ -17876,14 +22589,22 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
         let Some(record) = row else {
             return Err(ApiError::not_found(0x00030024, "Server not found"));
         };
-        return Ok(record.get("cluster_id"));
+        let cluster_id: Uuid = record.get("cluster_id");
+        if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
+            return Err(ApiError::not_found(0x00030024, "Server not found"));
+        }
+        return Ok(cluster_id);
     }
     let store = state.store.read().await;
-    store
+    let cluster_id = store
         .servers
         .get(&server_id)
         .map(|s| s.cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00030025, "Server not found"))
+        .ok_or_else(|| ApiError::not_found(0x00030025, "Server not found"))?;
+    if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
+        return Err(ApiError::not_found(0x00030025, "Server not found"));
+    }
+    Ok(cluster_id)
 }
 
 /// What a gate does with a lookup that FAILS (no database connection, a query error), as
@@ -18296,6 +23017,7 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -18304,6 +23026,7 @@ impl ApiError {
             status: StatusCode::UNAUTHORIZED,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -18312,6 +23035,7 @@ impl ApiError {
             status: StatusCode::FORBIDDEN,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -18320,6 +23044,7 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -18328,6 +23053,7 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -18336,6 +23062,7 @@ impl ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -18344,6 +23071,7 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -18352,7 +23080,62 @@ impl ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: message.into(),
+            retry_after: None,
         }
+    }
+
+    /// The one answer of a database that cannot be reached (VEZHA-214): `PgPool::get` could not
+    /// hand out a connection (the reconnect failed or is being held off). A 503 like the status
+    /// check's `0x00010028`, so the same outage reads the same in whichever lookup meets it
+    /// first; the code stays the pool's own (`0x00090001`), which is in no snapshot and in the
+    /// logs and the alerts that already name it.
+    fn pool_unavailable() -> Self {
+        Self::service_unavailable(ERR_POOL_UNAVAILABLE, "database temporarily unavailable")
+    }
+}
+
+/// Code of the 503 `PgPool::get` answers when it cannot hand out a connection.
+const ERR_POOL_UNAVAILABLE: u64 = 0x00090001;
+
+/// The `Retry-After` of every 503 an [`ApiError`] answers (VEZHA-214), in seconds. Short on
+/// purpose: the outages these answers describe are a restarting database or a dropped
+/// connection, and a client that backs off by this long (the frontend's refresh policy reads
+/// the header) neither hammers a recovering database nor waits long after it is back. A hint,
+/// not a promise. The owner may change the number here (one place).
+const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
+
+/// The 503s that are NOT a passing condition: a retry changes nothing until an operator acts, so
+/// they carry no `Retry-After` (a hint to retry in 5 s is a lie there, and a client that obeys
+/// it only hammers a server that cannot help). Today: the agent upgrade refused because the
+/// server has no `PUBLIC_BASE_URL` (VEZHA-225, a configuration error). Add the code of any new
+/// 503 of that kind here; the default of a 503 is the hint. The agent upgrade whose binary is
+/// not installed (VEZHA-74) is the second: it stays so until the binary is installed.
+const NOT_TRANSIENT_503_CODES: &[u64] =
+    &[ERR_UPGRADE_BASE_URL_UNSET, ERR_AGENT_BINARY_NOT_INSTALLED];
+
+impl ApiError {
+    /// Attaches the wait to send as `Retry-After` (VEZHA-234), at least 1 second.
+    fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs.max(1));
+        self
+    }
+
+    /// The `Retry-After` of this answer in seconds: the wait the answer carries (VEZHA-234: the
+    /// per-address and the per-user verification-mail caps, computed from their send logs), a
+    /// transient 503, and the three 429s of the platform-wide verification-mail limits
+    /// (VEZHA-235, `verification_mail_guard`).
+    fn retry_after_secs(&self) -> Option<u64> {
+        if self.retry_after.is_some() {
+            return self.retry_after;
+        }
+        if self.status == StatusCode::TOO_MANY_REQUESTS
+            && verification_mail_guard::REFUSAL_CODES.contains(&self.code)
+        {
+            return Some(verification_mail_guard::RETRY_AFTER_SECS);
+        }
+        (self.status == StatusCode::SERVICE_UNAVAILABLE
+            && !NOT_TRANSIENT_503_CODES.contains(&self.code))
+        .then_some(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS)
     }
 }
 
@@ -18362,7 +23145,14 @@ impl IntoResponse for ApiError {
             "error": self.message,
             "code": format!("0x{:08X}", self.code),
         });
-        (self.status, Json(body)).into_response()
+        let retry_after = self.retry_after_secs();
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        response
     }
 }
 
@@ -18440,6 +23230,134 @@ mod tests {
                     "swagger operation {method} {path} has an empty tags array"
                 );
             }
+        }
+    }
+
+    /// VEZHA-202 QA: swagger lists, per status, exactly the `0x0006xxxx` codes the two Email OTP
+    /// handlers answer with. The handler source is the oracle: every `ApiError::<kind>(0x0006....`
+    /// in `send_channel_otp` / `verify_channel_otp` must be named under that kind's status in the
+    /// operation's responses, and no `0x0006....` code may be documented that the handler does not
+    /// return (the shared `0x0006001B` helper and the `0x00FF0006` uuid parse are added by hand).
+    #[test]
+    fn swagger_documents_exactly_the_codes_the_email_otp_handlers_return() {
+        use std::collections::BTreeSet;
+
+        /// Every `0x` + 8 hex digits in `text`, with the offset it starts at.
+        fn codes_in(text: &str) -> Vec<(usize, String)> {
+            let mut found = Vec::new();
+            let mut from = 0;
+            while let Some(at) = text[from..].find("0x") {
+                let idx = from + at;
+                from = idx + 2;
+                if let Some(code) = text.get(idx..idx + 10)
+                    && code[2..].chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    found.push((idx, code.to_string()));
+                }
+            }
+            found
+        }
+
+        let spec = serde_json::from_str::<serde_json::Value>(SWAGGER_SPEC_JSON)
+            .expect("swagger spec json should be valid");
+        let source = include_str!("main.rs");
+        let routes = [
+            ("send-otp", "async fn send_channel_otp("),
+            ("verify-otp", "async fn verify_channel_otp("),
+        ];
+        for (route, handler) in routes {
+            // Deliberate tripwire: this test reads the handler SOURCE. If a refactor (the hexagonal
+            // move) takes the handler out of main.rs or renames it, do not delete the test: point
+            // `include_str!` and `routes` at the handler's new file and keep the comparison.
+            let start = source.find(handler).unwrap_or_else(|| {
+                panic!(
+                    "{route}: `{handler}` is not in main.rs any more. The handler moved or was \
+                     renamed: update `include_str!` and `routes` of this test to its new place \
+                     (the check that swagger.json documents the codes it returns must stay)"
+                )
+            });
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").unwrap_or_else(|| {
+                panic!(
+                    "{route}: the end of `{handler}` was not found (this test expects the closing \
+                     brace of the handler alone at column 0 and LF line endings)"
+                )
+            })];
+
+            // (status, code) the handler itself returns
+            let mut returned: BTreeSet<(String, String)> = BTreeSet::new();
+            for (at, code) in codes_in(body) {
+                if !code.starts_with("0x0006") {
+                    continue;
+                }
+                let Some(ctor) = body[..at].rfind("ApiError::") else {
+                    continue;
+                };
+                let after = &body[ctor + "ApiError::".len()..at];
+                let (kind, args) = after.split_once('(').unwrap_or((after, "x"));
+                if !args.trim().is_empty() {
+                    continue; // a comment or a string that mentions a code, not a constructor call
+                }
+                let status = match kind {
+                    "bad_request" => "400",
+                    "unauthorized" => "401",
+                    "forbidden" => "403",
+                    "not_found" => "404",
+                    "too_many_requests" => "429",
+                    "internal" => "500",
+                    other => panic!("{route}: unknown ApiError kind {other}"),
+                };
+                returned.insert((status.to_string(), code));
+            }
+            // VEZHA-126: the ownership helper answers 404 with the route's own code, passed to it
+            for (at, code) in codes_in(body) {
+                let helper_call = body[..at].rfind("owned_channel_row(");
+                if code.starts_with("0x0006")
+                    && helper_call.is_some_and(|call| !body[call..at].contains(')'))
+                {
+                    returned.insert(("404".to_string(), code));
+                }
+            }
+            // answers that come from a helper and not from a literal in the handler body
+            returned.insert(("429".to_string(), "0x0006001B".to_string())); // email_verify_locked_error
+            if route == "send-otp" {
+                // the platform-wide limits of VEZHA-235 (verification_mail_guard::Refusal)
+                for code in ["0x0006001D", "0x0006001E", "0x0006001F"] {
+                    returned.insert(("429".to_string(), code.to_string()));
+                }
+            }
+            returned.insert(("400".to_string(), "0x00FF0006".to_string())); // parse_uuid
+
+            let operation = spec["paths"]
+                [format!("/api/notifications/channels/{{channel_id}}/{route}")]["post"]
+                .as_object()
+                .unwrap_or_else(|| panic!("swagger has no POST for {route}"));
+            let mut documented: BTreeSet<(String, String)> = BTreeSet::new();
+            for (status, response) in operation["responses"].as_object().expect("responses") {
+                let description = response["description"].as_str().expect("description");
+                for (_, code) in codes_in(description) {
+                    documented.insert((status.clone(), code));
+                }
+            }
+
+            for (status, code) in &returned {
+                assert!(
+                    documented.contains(&(status.clone(), code.clone())),
+                    "{route}: the handler returns {status} {code} but swagger does not document it"
+                );
+            }
+            for (status, code) in &documented {
+                if code.starts_with("0x0006") {
+                    assert!(
+                        returned.contains(&(status.clone(), code.clone())),
+                        "{route}: swagger documents {status} {code} but the handler never returns it"
+                    );
+                }
+            }
+            assert!(
+                returned.len() >= 6,
+                "{route}: the scan of the handler found too little ({returned:?})"
+            );
         }
     }
 

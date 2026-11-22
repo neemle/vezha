@@ -1,6 +1,14 @@
 <div class="page-container">
   @if (loading()) {
     <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
+  } @else if (accessRevoked()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>{{ 'accessRevoked.title' | translate }}</h2>
+        <p>{{ 'accessRevoked.hint' | translate }}</p>
+      </nz-card>
+    </div>
   } @else if (licenseError()) {
     <div class="error-card">
       <nz-card>
@@ -21,10 +29,15 @@
         @if (currentStats) {
           <nz-tag nzColor="blue">{{ currentStats.serverType }}</nz-tag>
         }
-        @if (hasTotalLicense()) {
+        @if (hasTotalLicense() && !canRunForensics()) {
+          <nz-tag nzColor="default" data-testid="web-stats-report-role" [title]="'webStats.errorReportManagerOnly' | translate">
+            {{ 'webStats.errorReport' | translate }}
+          </nz-tag>
+        } @else if (hasTotalLicense()) {
           <button
             nz-button
             nzType="primary"
+            data-testid="web-stats-report"
             [nzLoading]="reportBusy()"
             [disabled]="reportBusy()"
             [title]="'webStats.errorReportHint' | translate"

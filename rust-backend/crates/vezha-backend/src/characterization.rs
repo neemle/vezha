@@ -442,6 +442,17 @@ pub(crate) enum AgentReply {
     /// `success` with the output `{"error":"from snapshot not found: baseline"}`: the
     /// other refusal shape of the real agent (diff start), with no `ok` at all.
     ErrorOnly,
+    /// (VEZHA-211) Never answers: the backend ends the call with its own 30 s timeout (504
+    /// `0x000D0015`), a call whose outcome on the host is unknown.
+    Silent,
+    /// (VEZHA-211) Answers with bytes that are no command result envelope at all (500
+    /// `0x00FF000D`): the command was sent, so its outcome is unknown too.
+    BadEnvelope,
+    /// (VEZHA-211) `success` with the replies of the real agent that say nothing changed: the
+    /// watch delete (command 26) `{"ok":true,"note":"watch did not exist"}`, the snapshot run
+    /// (33) `{"ok":true,"started":false,"busy":true}`, the forensic delete (23)
+    /// `{"ok":true,"note":"report not found"}`, and plain `{"ok":true}` for every other command.
+    NoOp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -890,6 +901,12 @@ impl TestDirs {
         }
     }
 
+    /// The agent binary directory of `Env::AgentOffline/Online` (VEZHA-74: a test writes the
+    /// `.sig` sidecar, or removes the binary, here).
+    pub(crate) fn agents_dir(&self) -> &Path {
+        &self.agents
+    }
+
     fn base(&self) -> &Path {
         self.files.parent().unwrap()
     }
@@ -953,6 +970,23 @@ async fn start_stubs(env: Env) -> Stubs {
             nats.respond("vezha.cmd.", move |request| {
                 let command_type = request.json()["command_type"].clone();
                 let (success, output, error) = match reply {
+                    AgentReply::Silent => return None,
+                    AgentReply::BadEnvelope => return Some(b"this is not an envelope".to_vec()),
+                    AgentReply::NoOp => (
+                        true,
+                        match command_type.as_i64() {
+                            Some(26) => {
+                                serde_json::json!({"ok": true, "note": "watch did not exist"})
+                            }
+                            Some(23) => serde_json::json!({"ok": true, "note": "report not found"}),
+                            Some(33) => {
+                                serde_json::json!({"ok": true, "started": false, "busy": true})
+                            }
+                            _ => serde_json::json!({"ok": true}),
+                        }
+                        .to_string(),
+                        "",
+                    ),
                     AgentReply::Json => (
                         true,
                         serde_json::json!({"stub": true, "commandType": command_type}).to_string(),
@@ -1024,7 +1058,7 @@ pub(crate) const MAIL_USER: &str = "smtp-user-placeholder";
 pub(crate) const MAIL_PASS: &str = "smtp-pass-placeholder";
 pub(crate) const MAIL_FROM: &str = "Vezha <vezha@alerts.test>";
 
-async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
+pub(crate) async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
     assert!(
         !matches!(env, Env::Agent(_)),
         "Env::Agent needs the database tier: the agent is admitted against the servers table"
@@ -1317,9 +1351,14 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
             match mode {
                 MailMode::Accept => "accepts the message",
                 MailMode::RefuseRecipient => "refuses the recipient (550)",
+                MailMode::RefuseRecipientQuoting => {
+                    "refuses the recipient (550, three lines that quote the address)"
+                }
                 MailMode::RefuseMessage => "refuses the message after DATA (554)",
                 MailMode::RefuseLogin => "refuses the login (535)",
+                MailMode::TryLater => "answers the recipient with a temporary failure (451)",
                 MailMode::Drop => "closes the connection without a greeting",
+                MailMode::Hang => "accepts the connection and never answers",
             }
         )],
         Env::Nats(reply) => vec![format!(
@@ -1331,6 +1370,9 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 AgentReply::Empty => "success and an empty output",
                 AgentReply::Refused => "success and the output {\"ok\":false,\"error\":...}",
                 AgentReply::ErrorOnly => "success and the output {\"error\":...}",
+                AgentReply::Silent => "no answer at all",
+                AgentReply::BadEnvelope => "bytes that are not a command result",
+                AgentReply::NoOp => "success and the no-op outputs of the real agent",
             }
         )],
         Env::Agent(script) => vec![format!(
@@ -1343,6 +1385,8 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 AgentScript::Json =>
                     "answers every command with success and the JSON output `{\"stub\":true,\"commandType\":<type>}`",
                 AgentScript::Silent => "never answers a command",
+                AgentScript::Secret =>
+                    "answers every command with success and a log line that carries a secret",
             }
         )],
     }

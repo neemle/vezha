@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -164,7 +164,25 @@ async fn refresh_discovery() {
 /// hammer the Docker socket.
 const DISCOVERY_CADENCE_SECS: u64 = 60;
 
+/// Number of the latest run of the collector. A thread that is still asleep when the next run
+/// starts exits late, and its exit must not wipe the snapshots of that newer run (VEZHA-155).
+static RUN_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Clear `snapshots` on the exit of run `mine`, unless a newer run has started since.
+fn clear_snapshots_if_latest_run(
+    snapshots: &Mutex<Vec<StreamWebEntry>>,
+    latest: &AtomicU64,
+    mine: u64,
+) {
+    if latest.load(Ordering::SeqCst) == mine {
+        if let Ok(mut s) = snapshots.lock() {
+            s.clear();
+        }
+    }
+}
+
 pub fn spawn_stream_web_collector(running: Arc<AtomicBool>) {
+    let generation = RUN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -189,10 +207,9 @@ pub fn spawn_stream_web_collector(running: Arc<AtomicBool>) {
         // Clear per-window snapshots on exit. The capability flags
         // (STREAM_WEB_DISCOVERY) are owned by the always-on discovery
         // loop, not this on-demand data collector — leaving them alone
-        // keeps the UI sub-nav stable across collector restarts.
-        if let Ok(mut s) = STREAM_WEB_SNAPSHOTS.lock() {
-            s.clear();
-        }
+        // keeps the UI sub-nav stable across collector restarts. A run that was restarted under
+        // it leaves the snapshots to the newer run.
+        clear_snapshots_if_latest_run(&STREAM_WEB_SNAPSHOTS, &RUN_GENERATION, generation);
     });
 }
 
@@ -646,5 +663,40 @@ mod tests {
     async fn refresh_discovery_does_not_panic_in_async_context() {
         // If this line panics the test fails — regression is caught.
         refresh_discovery().await;
+    }
+
+    /// VEZHA-155: a thread of a stopped run that wakes up after the next run started must not clear
+    /// the snapshots of the new run; the latest run still clears them when it ends.
+    #[test]
+    fn a_stale_run_does_not_clear_the_snapshots_of_the_newer_run() {
+        let snapshots = Mutex::new(vec![StreamWebEntry::default()]);
+        let latest = AtomicU64::new(0);
+
+        // run 1 started, then run 2 started before run 1's thread woke up and exited
+        latest.store(1, Ordering::SeqCst);
+        latest.store(2, Ordering::SeqCst);
+        clear_snapshots_if_latest_run(&snapshots, &latest, 1);
+        assert_eq!(
+            snapshots.lock().unwrap().len(),
+            1,
+            "the stale run cleared the snapshots of the new run"
+        );
+
+        // the latest run clears them when it ends
+        clear_snapshots_if_latest_run(&snapshots, &latest, 2);
+        assert!(
+            snapshots.lock().unwrap().is_empty(),
+            "the latest run left its snapshots behind"
+        );
+    }
+
+    /// Every start of the collector takes a new, higher generation.
+    #[test]
+    fn every_start_takes_a_new_generation() {
+        let before = RUN_GENERATION.load(Ordering::SeqCst);
+        let flag = Arc::new(AtomicBool::new(false)); // false: the thread's loop ends at once
+        spawn_stream_web_collector(flag.clone());
+        spawn_stream_web_collector(flag);
+        assert!(RUN_GENERATION.load(Ordering::SeqCst) >= before + 2);
     }
 }

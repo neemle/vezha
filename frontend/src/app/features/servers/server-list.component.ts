@@ -1,4 +1,7 @@
-import { Component, inject, signal, OnInit, input } from '@angular/core';
+import {
+  Component, computed, inject, signal, OnInit, OnChanges, OnDestroy, SimpleChanges, input,
+} from '@angular/core';
+import { Subscription } from 'rxjs';
 import { Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
@@ -17,8 +20,19 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { grpcEndpoint } from '../../core/utils/grpc-endpoint';
+import { escapeHtml } from '../../core/utils/escape-html';
+import {
+  isGrantHolderAnswer,
+  MyRole,
+  OTP_MINT_ROLES,
+  REMOTE_CONTROL_ROLES,
+  roleAllows,
+  SERVER_ADMIN_ROLES,
+} from '../../core/utils/server-roles';
 
 @Component({
   selector: 'app-server-list',
@@ -42,8 +56,9 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
   templateUrl: './server-list.component.html',
   styleUrl: './server-list.component.scss',
 })
-export class ServerListComponent implements OnInit {
+export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   private readonly serverService = inject(ServerService);
+  private readonly clusterService = inject(ClusterService);
   private readonly router = inject(Router);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
@@ -55,16 +70,48 @@ export class ServerListComponent implements OnInit {
   readonly errorMessage = signal('');
   readonly otpResult = signal<OtpResponse | null>(null);
 
+  /** The caller's role in this cluster (`my-role`), null while it loads and when it cannot be
+   *  read, so every gated control is hidden (fail closed) until it is known (VEZHA-227).
+   *  The backend stays the authority; the gates below only keep a Viewer or Manager from
+   *  clicking into a 403. */
+  private readonly myRole = signal<MyRole | null>(null);
+  /** `my-role` answered 403: not owner, not member, not platform admin. The only caller who
+   *  still reaches this page is a legacy access-grant holder, whom the backend ranks as Owner
+   *  (`get_caller_cluster_role_db`, TASK-039-J), so it lets them mint. */
+  private readonly myRoleForbidden = signal(false);
+  /** The server list of this cluster loaded: the caller has access to the cluster. */
+  private readonly accessConfirmed = signal(false);
+
+  /** The role lists and the grant-holder rule live in core/utils/server-roles.ts (VEZHA-217). */
+  private roleAllows(roles: readonly string[]): boolean {
+    return roleAllows(this.myRole(), roles, this.myRoleForbidden() && this.accessConfirmed());
+  }
+
+  /** Join OTP button and reconnect OTP menu item. */
+  readonly canMintOtp = computed(() => this.roleAllows(OTP_MINT_ROLES));
+  /** Pause / resume, agent upgrade (menu item and the tag of the version column) and delete:
+   *  the backend's Admin gate `require_server_cluster_admin_db` (VEZHA-227). */
+  readonly canAdminServers = computed(() => this.roleAllows(SERVER_ADMIN_ROLES));
+  /** Terminal and Remote Desktop menu items (the licence modal stays for those who see them). */
+  readonly canRemoteControl = computed(() => this.roleAllows(REMOTE_CONTROL_ROLES));
+
+  private roleSub: Subscription | null = null;
+  private serversSub: Subscription | null = null;
+
   /** Pre-computed CLI command the operator runs on the server being
    *  enrolled. Shape differs between first-join and reconnect because
    *  the agent needs `--cluster-id` on join but `--server-id` on
    *  reconnect (it already has the cluster association). Distinguished
    *  via OtpResponse.serverId (populated only for the reconnect flow). */
   joinCommand(otp: OtpResponse): string {
+    // VEZHA-232: --endpoint and --ingress-endpoint come from the same source as the Agent page;
+    // without them a self-hosted agent would use the CLI default grpc.app.vezha.io.
+    const endpoint = grpcEndpoint();
+    const endpoints = ` \\\n  --endpoint ${endpoint} \\\n  --ingress-endpoint ${endpoint}`;
     if (otp.serverId) {
-      return `vezha-agent reconnect \\\n  --server-id ${otp.serverId} \\\n  --otp ${otp.otp}`;
+      return `vezha-agent reconnect \\\n  --server-id ${otp.serverId} \\\n  --otp ${otp.otp}${endpoints}`;
     }
-    return `vezha-agent join \\\n  --cluster-id ${this.id()} \\\n  --otp ${otp.otp}`;
+    return `vezha-agent join \\\n  --cluster-id ${this.id()} \\\n  --otp ${otp.otp}${endpoints}`;
   }
 
   async copyJoinCommand(otp: OtpResponse): Promise<void> {
@@ -87,7 +134,31 @@ export class ServerListComponent implements OnInit {
   readonly sortByCreatedAt = (a: Server, b: Server): number => a.createdAt.localeCompare(b.createdAt);
 
   ngOnInit(): void {
+    this.loadMyRole();
     this.loadServers();
+  }
+
+  /** The route `clusters/:id/servers` reuses this instance when only `:id` changes: drop what
+   *  belonged to the previous cluster (its role, its servers, its OTP) and load the new one's. */
+  ngOnChanges(changes: SimpleChanges): void {
+    const idChange = changes['id'];
+    if (idChange && !idChange.firstChange) {
+      this.myRole.set(null);
+      this.myRoleForbidden.set(false);
+      this.accessConfirmed.set(false);
+      this.servers.set([]);
+      this.otpResult.set(null);
+      this.loadMyRole();
+      this.loadServers();
+    }
+  }
+
+  ngOnDestroy(): void {
+    this.roleSub?.unsubscribe();
+    this.serversSub?.unsubscribe();
+    if (this.searchTimeout) {
+      clearTimeout(this.searchTimeout);
+    }
   }
 
   navigateToDetail(serverId: string): void {
@@ -144,8 +215,10 @@ export class ServerListComponent implements OnInit {
   upgradeAgent(server: Server): void {
     this.modal.confirm({
       nzTitle: 'Upgrade Agent',
-      nzContent: `Upgrade agent on "${server.name || server.hostname}" from `
-        + `${server.agentVersion ?? 'unknown'} to ${server.latestAgentVersion}? `
+      // VEZHA-169: nz-modal renders a string `nzContent` as HTML, and the server name, hostname
+      // and agent version are text the agent sent: escape every one of them.
+      nzContent: `Upgrade agent on "${escapeHtml(server.name || server.hostname)}" from `
+        + `${escapeHtml(server.agentVersion ?? 'unknown')} to ${escapeHtml(server.latestAgentVersion)}? `
         + 'The agent will download the new binary, verify its checksum, and restart.',
       nzOkText: 'Upgrade',
       nzOnOk: () => {
@@ -166,7 +239,8 @@ export class ServerListComponent implements OnInit {
   confirmDelete(server: Server): void {
     this.modal.confirm({
       nzTitle: 'Delete Server',
-      nzContent: `Are you sure you want to delete "${server.name || server.hostname}"? This cannot be undone.`,
+      // VEZHA-169: a string `nzContent` is rendered as HTML (see upgradeAgent)
+      nzContent: `Are you sure you want to delete "${escapeHtml(server.name || server.hostname)}"? This cannot be undone.`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => this.deleteServer(server.id),
@@ -227,12 +301,29 @@ export class ServerListComponent implements OnInit {
     });
   }
 
+  private loadMyRole(): void {
+    this.roleSub?.unsubscribe();
+    this.roleSub = this.clusterService.getMyRole(this.id()).subscribe({
+      next: (result) => {
+        this.myRoleForbidden.set(false);
+        this.myRole.set(result);
+      },
+      error: (err: unknown) => {
+        this.myRole.set(null);
+        this.myRoleForbidden.set(isGrantHolderAnswer(err));
+      },
+    });
+  }
+
   private loadServers(): void {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getByCluster(this.id(), this.searchTerm || undefined).subscribe({
+    // an answer of a previous load (another cluster, an older search) must not land after this one
+    this.serversSub?.unsubscribe();
+    this.serversSub = this.serverService.getByCluster(this.id(), this.searchTerm || undefined).subscribe({
       next: (servers) => {
+        this.accessConfirmed.set(true);
         this.servers.set(servers);
         this.loading.set(false);
       },

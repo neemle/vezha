@@ -7,7 +7,7 @@ POST /api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge
   platform admin  200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
   owner           200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
   Admin           200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
-  Manager         200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
+  Manager         404 0x00040018 incident not found | db: unchanged
   Viewer          403 0x00040019 viewers cannot acknowledge incidents | db: unchanged
   outsider        403 0x00040017 cluster access denied | db: unchanged
   blocked         403 0x00010017 account has been blocked | db: unchanged

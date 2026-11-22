@@ -17,7 +17,7 @@ content-type: application/json
       "isGlobal": false,
       "metadataJson": null,
       "serverId": "<server-cache>",
-      "serverName": "",
+      "serverName": "cache-01",
       "severity": "Warning",
       "startedAt": "<ts>",
       "type": "MetricAlert"

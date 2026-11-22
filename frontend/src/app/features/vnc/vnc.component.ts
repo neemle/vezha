@@ -19,7 +19,9 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
+import { serverAccessProbeUrl } from '../../core/services/access-probe';
 import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
+import { RestartBanner } from '../../core/services/terminal-session';
 import { Server } from '../../core/models/server.model';
 
 /**
@@ -35,6 +37,13 @@ import { Server } from '../../core/models/server.model';
  *   agent → viewer: [0x01]+JPEG frame | [0x02]+rate(u32le)+channels(u8)+PCM | [0x03]+JSON status
  *   viewer → agent: JSON text messages | [0x02]+PCM s16le microphone
  */
+
+/**
+ * How often the viewer sends the empty keepalive frame. Far below the agent's
+ * 30 min idle bound (agent `VNC_IDLE_EVICT_AFTER`), and the same cadence as the
+ * terminals, so it also keeps the upstream leg warm.
+ */
+export const VNC_CLIENT_KEEPALIVE_MS = 20_000;
 
 const TAG_FRAME = 0x01;
 const TAG_AUDIO = 0x02;
@@ -89,6 +98,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly connected = signal(false);
+  /** VEZHA-221: access to this server was revoked; the socket stopped retrying. */
+  readonly revoked = signal(false);
 
   /** Windows agents use the RDP bridge; everything else the legacy stream. */
   readonly isWindows = computed(() => (this.server()?.os ?? '').toLowerCase().includes('win'));
@@ -100,6 +111,15 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   /** True while the remote session has an app recording (the agent asked for the mic). */
   readonly micWanted = signal(false);
   readonly micError = signal('');
+
+  /** VEZHA-242: "agent restarted: new session" notice (role=status). */
+  readonly restartBanner = new RestartBanner();
+  /**
+   * True from a reconnect until the first frame of the NEW session arrives:
+   * the canvas still holds the dead session's last frame, which is dimmed so
+   * it is not mistaken for live content (QA, VEZHA-242).
+   */
+  readonly awaitingFrame = signal(false);
 
   private wsConn: ReconnectingConnection | null = null;
   private canvasWidth = 0;
@@ -132,6 +152,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.stopMic();
+    this.restartBanner.hide();
     this.resizeObserver?.disconnect();
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     this.lastLogin = null;
@@ -265,16 +286,42 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.wsConn = this.wsService.connectReconnecting(
       `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/vnc`,
       {
+        // VEZHA-221: after a disconnect ask the server's detail route why;
+        // a 403/404 means access was revoked and the socket stops retrying.
+        accessProbeUrl: serverAccessProbeUrl(this.clusterId(), this.serverId()),
+        onRevoked: () => {
+          this.restartBanner.hide();
+          this.connected.set(false);
+          this.revoked.set(true);
+        },
+        // VEZHA-147: the agent stopped the capture: the session is over for
+        // good (no reconnect). The view shows the disconnected state.
+        onSessionEnded: () => {
+          this.restartBanner.hide();
+          this.connected.set(false);
+          this.awaitingFrame.set(false);
+        },
+        // VEZHA-242: the agent opened a NEW VNC/RDP session. The canvas
+        // cannot keep a session, so say so for a few seconds. Never for the
+        // first connect (the service does not call this) or after a
+        // revocation.
+        onReconnected: () => {
+          if (this.revoked()) return;
+          this.awaitingFrame.set(true);
+          this.restartBanner.show();
+        },
         // VNC frames arrive ~10 fps, so anything past 10 s of silence
         // is almost certainly a stall. Be more aggressive than the
         // terminal's 75 s here. (An idle RDP desktop sends no frames,
         // so Windows sessions get the generous threshold instead.)
         staleThresholdMs: this.isWindows() ? 120_000 : 15_000,
-        // VNC protocol interprets every Binary frame as an input
-        // event (mouse / key). Disable the empty-frame client
-        // keepalive — the never-idle downstream video flow already
-        // keeps middleboxes warm.
-        clientKeepaliveMs: 0,
+        // Empty-frame client keepalive (VEZHA-222). The agent reaps a VNC
+        // session after 30 min without any message from the backend, and a
+        // viewer that only watches sends no input. A zero-length frame
+        // stamps the agent's activity and goes no further: the agent returns
+        // before the input layer (RFB injector / RDP bridge), and the backend
+        // relays it like any binary frame.
+        clientKeepaliveMs: VNC_CLIENT_KEEPALIVE_MS,
         onOpen: () => {
           this.connected.set(true);
           // After a reconnect the agent has a fresh session: log in again
@@ -294,12 +341,14 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private onSocketMessage(data: ArrayBuffer): void {
     if (!data || data.byteLength === 0) return;
     if (!this.isWindows()) {
+      this.awaitingFrame.set(false);
       this.drawJpeg(data);
       return;
     }
     const tag = new Uint8Array(data, 0, 1)[0];
     switch (tag) {
       case TAG_FRAME:
+        this.awaitingFrame.set(false);
         this.drawJpeg(data.slice(1));
         break;
       case TAG_AUDIO:
