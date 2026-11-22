@@ -64,6 +64,7 @@ use super::socket_harness::{
 };
 
 mod agent_frames_tests;
+mod enrolment_audit_tests;
 mod message_limits_tests;
 mod telemetry_ingest_tests;
 
@@ -181,7 +182,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "enrollment_persisted_rows",
-        "SEVERITY LOW. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment; the web route's OTP mint writes its own JoinOtpGenerate row since VEZHA-226, counted apart), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot (VEZHA-167)",
+        "SEVERITY LOW (was LOW: VEZHA-167 fixed the rest; what is left is listed here). A successful JoinWithOtp, ReconnectWithOtp and MintCert each write ONE audit_log row (`AgentEnrolled`, `AgentReconnected`, `AgentCertMinted`: actor type Agent, the server as the actor, its cluster, ids only) in the same statement as the redemption or the store of the secret, and the redemptions also delete the unified `otps` row, so a spent code is gone from both tables (`enrollment_persisted_rows`, tests of `enrolment_audit_tests`). What is left: (a) the agent's CONNECTION (the hello of AgentStream) still writes no row, so a connect and a takeover by a held code are only visible through the `AgentReconnected` row of the reconnect itself; (b) the audit insert is part of the redemption's statement, so an audit table that cannot be written fails the enrolment, the reconnect or the mint (the code is not spent, the secret not stored, the token comes back: the policy of the audit CTEs of the web writes, VEZHA-106), instead of enrolling without a trail. Proof: snapshot (VEZHA-167)",
     ),
     (
         "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
@@ -2171,6 +2172,14 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
     let before = probe(&world, cluster, owner).await;
     let enrolled = enrol(&world, &client, "c_main").await;
     let after = probe(&world, cluster, owner).await;
+    // VEZHA-167: the rows the enrolment wrote (action, actor type; the ids are not recorded),
+    // read before the second mint below adds its own
+    let enrolment_actions = world
+        .text(&format!(
+            "SELECT COALESCE(string_agg(action || ' by ' || actor_type, ', ' ORDER BY created_at, action), 'none') \
+             FROM audit_log WHERE cluster_id = '{cluster}' AND action <> 'JoinOtpGenerate'"
+        ))
+        .await;
     let server = enrolled.server;
     let mint = &enrolled.mint;
     let now = datetime::unix_now();
@@ -2411,8 +2420,8 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
          agent_version = {:?}, last_ip null: {}, last_seen_at null: {}, has_gui = {:?}\n  identity_secret: set = {} ({} bytes, written by MintCert, not by JoinWithOtp)\n\n\
          trial licence (JoinWithOtp -> issue_trial_license)\n  level = {}, duration_months = {}, {} days, starts today: {}, active: {}\n  \
          customer and creator = the cluster owner: {} / {}\n  assignment activates today: {}, open: {}\n\n\
-         OTP rows\n  cluster_join_otps row for the cluster: consumed ({} left)\n  unified `otps` row (written by the web route too): NOT consumed ({} left)\n\n\
-         counts for the cluster (join + mint)\n  {}\n  audit_log rows written by the enrollment: {}\n",
+         OTP rows\n  cluster_join_otps row for the cluster: consumed ({} left)\n  unified `otps` row (written by the web route too): consumed by the same statement ({} left)\n\n\
+         counts for the cluster (join + mint)\n  {}\n  audit_log rows written by the enrollment: {} ({})\n",
         row.get::<_, String>("name"),
         row.get::<_, String>("os"),
         row.get::<_, String>("pinned_ip"),
@@ -2438,10 +2447,19 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
         unified_left,
         probe_delta(&before, &after),
         after.audit - before.audit - mint_audit_rows,
+        enrolment_actions,
     );
     record("enrollment_persisted_rows", &rows);
     assert_eq!(join_otp_left, 0);
-    assert_eq!(unified_left, 1);
+    assert_eq!(
+        unified_left, 0,
+        "VEZHA-167: the unified row is consumed too"
+    );
+    assert_eq!(
+        after.audit - before.audit - mint_audit_rows,
+        2,
+        "VEZHA-167: one row for the join and one for the mint"
+    );
 }
 
 async fn enrol_again(client: &EnrollmentClient, server: Uuid, otp: &str) -> grpc::MintCertResponse {

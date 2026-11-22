@@ -2836,7 +2836,7 @@ contains a certificate, a key, the test identity secret or a port.
   (15), the mint matrix (11), what an attacker learns from the error messages
   (`enrollment_error_oracle`: wrong code, unknown cluster / server, expired code
   all answer alike), the persisted rows (server, trial licence, consumed legacy
-  OTP row, the unified `otps` row that stays, no audit row), the attempt limit of the
+  OTP row, the unified `otps` row consumed with it, the join and mint audit rows: VEZHA-167), the attempt limit of the
   join and reconnect codes (VEZHA-165, see below), free trial licences without a server limit, two joins with one OTP
   (forced deterministically with two replicas held at their first write by a
   table lock, and the unforced race checked for consistency only), bootstrap
@@ -3666,6 +3666,24 @@ a table lock, five replicas, eight concurrent joins, lost race counted, replaced
 injected at each insert, QA stress tests with `VEZHA166_QA_ROUNDS`, killed connection, unique violation,
 legacy columns, the cluster-deletion lock order) and `grpc_ingress_tests/hello_text_db_tests.rs` (the
 sanitised os and hostname reach the redeem).
+
+### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
+
+The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
+redemption used to delete only the legacy row, so a spent code stayed in `otps`. Now the same single statement
+deletes the unified row too (`otp_type = 'cluster_join'` and the cluster, or `'server_reconnect'` and the server;
+no other row is matched, no transaction is opened), and each successful `JoinWithOtp`, `ReconnectWithOtp` and
+`MintCert` writes ONE `audit_log` row in that statement (`AgentEnrolled`, `AgentReconnected`, `AgentCertMinted`):
+actor type `Agent` with the server as the actor (`actor_id` is NOT NULL), the server's cluster, resource `Server`,
+and a metadata of exactly `{serverId, clusterId}`, never a code, a token or a secret. The row is read FROM the
+claim, the assignment or the updated server row, so it exists if and only if the redemption (or the store of the
+identity secret) happened: a refused attempt writes none, and a failing audit insert fails the statement (the code
+stays unspent, the secret is not stored and the token comes back, the policy of the audit CTEs of VEZHA-106). The
+agent's hello writes no row. The audit list route shows the rows as they are (the frontend colours unknown actions
+by default, so no label map changed). Tests: `grpc_ingress_tests/enrolment_audit_tests.rs` (a full enrolment, the
+unrelated codes that survive, refusals that write nothing, a planted fault on `audit_log` for each call, a mint whose
+secret cannot be stored) and the re-recorded `enrollment_persisted_rows`, `enrollment_join_matrix` and
+`enrollment_reconnect_matrix` snapshots.
 
 ### Owner standing: the agent side refuses an owner who is out (VEZHA-163)
 
