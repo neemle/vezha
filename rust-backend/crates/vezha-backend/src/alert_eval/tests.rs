@@ -2896,56 +2896,37 @@ async fn metrics_are_written_in_one_batch_with_empty_text_for_no_labels() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time() {
+async fn rules_are_cached_per_cluster_and_a_write_that_was_not_announced_waits_for_the_ttl() {
+    // VEZHA-114: the cache is a map per cluster (it was one slot: another cluster evicted the
+    // entry); the TTL edges and the invalidation are in `tests/dev114.rs` and `rule_cache/tests.rs`
     let w = world().await;
     let cluster = w.id("cluster_id");
     let first = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
-    let mut cache = None;
-    let loaded = load_rules_cached(&w.biz, cluster, &mut cache).await;
+    let cache = rule_cache::RuleCache::new();
+    let loaded = load_rules_cached_in(&cache, &w.biz, cluster).await;
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, first.id);
     assert_eq!(loaded[0].cooldown_seconds, 300);
 
-    // a rule added or removed inside the window is not seen (PINNED: up to 30 s of stale rules)
+    // a rule added inside the window is not seen unless the write announced itself
     w.rule("mem.used_pct", "Above", Some(80), None, 300, None)
         .await;
-    assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        1
-    );
+    assert_eq!(load_rules_cached_in(&cache, &w.biz, cluster).await.len(), 1);
 
-    // the cache holds ONE cluster: asking for another replaces it ...
+    // another cluster no longer evicts the entry: going back is still the cached one
     let other = w.id("other_cluster_id");
-    assert!(
-        load_rules_cached(&w.biz, other, &mut cache)
-            .await
-            .is_empty()
-    );
-    // ... so going back reloads, and now sees both rules
+    assert!(load_rules_cached_in(&cache, &w.biz, other).await.is_empty());
     assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        2
+        load_rules_cached_in(&cache, &w.biz, cluster).await.len(),
+        1,
+        "served from the cache, not reloaded"
     );
 
-    // an entry 29.5 s old is still served, one 30.5 s old is refetched
-    w.rule("net.rx", "Above", Some(80), None, 300, None).await;
-    if let Some((_, fetched_at, _)) = cache.as_mut() {
-        *fetched_at = minus_millis(datetime::now(), 29_500);
-    }
-    assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        2,
-        "29.5 s: still the cached two"
-    );
-    if let Some((_, fetched_at, _)) = cache.as_mut() {
-        *fetched_at = minus_millis(datetime::now(), 30_500);
-    }
-    assert_eq!(
-        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
-        3
-    );
+    // announced (what the write handlers do): seen at once
+    cache.invalidate(cluster);
+    assert_eq!(load_rules_cached_in(&cache, &w.biz, cluster).await.len(), 2);
 }
 
 #[tokio::test]
@@ -3683,6 +3664,10 @@ mod qa133;
 mod qa133_lifecycle;
 // VEZHA-115: sequence 0 restarts the window; a restart is indeterminate
 mod dev115;
+// VEZHA-114: the rule cache (bounded per-cluster map, invalidation by the writers)
+mod dev114;
+// VEZHA-114 QA: the cross-process invalidation (NATS announcement, evaluator-side watcher)
+mod qa114;
 // VEZHA-116: the host of the incident link is configured
 mod dev116;
 
