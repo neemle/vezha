@@ -72,22 +72,31 @@ async fn many_streams_on_one_pool_never_have_more_refreshes_in_flight_than_the_p
 /// error, a cancel, an unavailable): the first gets the fixed status and counts as unreadable, the
 /// second gets nothing and counts as a connection failure.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the subject: a status made from the transport's error, as tonic itself makes it"
+)]
 fn a_connection_failure_is_told_apart_from_an_unreadable_message() {
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let unreadable = [
-        Status::internal(
+        fixed(
+            Code::Internal,
             "failed to decode Protobuf message: AgentToServer.payload: invalid wire type",
         ),
-        Status::out_of_range(
+        fixed(
+            Code::OutOfRange,
             "Error, decoded message length too large: found 5242880 bytes, the limit is: 4194304 bytes",
         ),
-        Status::internal("Unexpected EOF decoding stream."),
-        Status::internal("protocol error: received message with invalid compression flag: 7"),
+        fixed(Code::Internal, "Unexpected EOF decoding stream."),
+        fixed(
+            Code::Internal,
+            "protocol error: received message with invalid compression flag: 7",
+        ),
     ];
     // what tonic makes of an h2 reset with INTERNAL_ERROR (or a protocol error): the code
     // Internal, the same as the decoder's, and the transport's error as the source
-    let mut internal_with_a_source = Status::internal("h2 protocol error: stream error");
+    let mut internal_with_a_source = fixed(Code::Internal, "h2 protocol error: stream error");
     internal_with_a_source.set_source(Arc::new(std::io::Error::other("stream error")));
     let connection = [
         internal_with_a_source,
@@ -99,9 +108,12 @@ fn a_connection_failure_is_told_apart_from_an_unreadable_message() {
             std::io::ErrorKind::BrokenPipe,
             "broken pipe",
         ))),
-        Status::cancelled("h2 protocol error: stream no longer needed"),
-        Status::unavailable("keep-alive timed out"),
-        Status::unknown("transport error"),
+        fixed(
+            Code::Cancelled,
+            "h2 protocol error: stream no longer needed",
+        ),
+        fixed(Code::Unavailable, "keep-alive timed out"),
+        fixed(Code::Unknown, "transport error"),
     ];
     for err in &unreadable {
         assert!(

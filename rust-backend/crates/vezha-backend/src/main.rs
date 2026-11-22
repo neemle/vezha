@@ -88,6 +88,7 @@ mod enrolment_otp_tests;
 mod fail_silent_tests;
 #[cfg(test)]
 mod fake_agent;
+mod fixed_status;
 #[cfg(test)]
 mod grpc_ingress_tests;
 mod grpc_modes;

@@ -16,3 +16,36 @@
 # under `#[expect(clippy::result_large_err)]`, so raising the threshold above 177 turns the
 # expectation into a warning that the clippy gate rejects. Change that array length with this value.
 large-error-threshold = 177
+
+# VEZHA-253: a gRPC error answer is a FIXED text. The constructors of `tonic::Status` take any
+# `Into<String>`, so `Status::internal(format!("... {e}"))` compiles and puts a driver message, a
+# host or a connection string on the wire (VEZHA-182, VEZHA-176). They are denied here; the one
+# call left is `crate::fixed_status::fixed(code, &'static str)`, whose text cannot be built at run
+# time. This replaced the source scan of `grpc_modes/db_outage_tests.rs`. `Status::from_header_map`
+# (parses a response), `set_source`, `code`, `message` and the `From` conversions are not
+# constructors of a text and stay allowed.
+disallowed-methods = [
+    { path = "tonic::Status::new", reason = "use crate::fixed_status::fixed(code, &'static str): a gRPC answer is a fixed text (VEZHA-253)" },
+    { path = "tonic::Status::ok", reason = "use crate::fixed_status::fixed" },
+    { path = "tonic::Status::cancelled", reason = "use crate::fixed_status::fixed(Code::Cancelled, ..)" },
+    { path = "tonic::Status::unknown", reason = "use crate::fixed_status::fixed(Code::Unknown, ..)" },
+    { path = "tonic::Status::invalid_argument", reason = "use crate::fixed_status::fixed(Code::InvalidArgument, ..)" },
+    { path = "tonic::Status::deadline_exceeded", reason = "use crate::fixed_status::fixed(Code::DeadlineExceeded, ..)" },
+    { path = "tonic::Status::not_found", reason = "use crate::fixed_status::fixed(Code::NotFound, ..)" },
+    { path = "tonic::Status::already_exists", reason = "use crate::fixed_status::fixed(Code::AlreadyExists, ..)" },
+    { path = "tonic::Status::permission_denied", reason = "use crate::fixed_status::fixed(Code::PermissionDenied, ..)" },
+    { path = "tonic::Status::resource_exhausted", reason = "use crate::fixed_status::fixed(Code::ResourceExhausted, ..)" },
+    { path = "tonic::Status::failed_precondition", reason = "use crate::fixed_status::fixed(Code::FailedPrecondition, ..)" },
+    { path = "tonic::Status::aborted", reason = "use crate::fixed_status::fixed(Code::Aborted, ..)" },
+    { path = "tonic::Status::out_of_range", reason = "use crate::fixed_status::fixed(Code::OutOfRange, ..)" },
+    { path = "tonic::Status::unimplemented", reason = "use crate::fixed_status::fixed(Code::Unimplemented, ..)" },
+    { path = "tonic::Status::internal", reason = "use crate::fixed_status::fixed(Code::Internal, ..)" },
+    { path = "tonic::Status::unavailable", reason = "use crate::fixed_status::fixed(Code::Unavailable, ..)" },
+    { path = "tonic::Status::data_loss", reason = "use crate::fixed_status::fixed(Code::DataLoss, ..)" },
+    { path = "tonic::Status::unauthenticated", reason = "use crate::fixed_status::fixed(Code::Unauthenticated, ..)" },
+    { path = "tonic::Status::from_error", reason = "the text of a status made from an error is the error's: log the error, answer with fixed(..)" },
+    { path = "tonic::Status::try_from_error", reason = "the text of a status made from an error is the error's: log the error, answer with fixed(..)" },
+    { path = "tonic::Status::with_details", reason = "takes the text of the caller: build the status with fixed(..)" },
+    { path = "tonic::Status::with_metadata", reason = "takes the text of the caller: build the status with fixed(..)" },
+    { path = "tonic::Status::with_details_and_metadata", reason = "takes the text of the caller: build the status with fixed(..)" },
+]
