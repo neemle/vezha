@@ -2011,10 +2011,11 @@ an agent that is really connected to the hub.
   waiter dropped` (the command was sent: the row, `"reason": "reply_lost"`, told apart by the hub's
   text, which is a constant of `grpc_modes.rs` used on both sides; the client sees the same code and
   text as before). The relay's 502 `0x000D0014` (the reply subscription closed after the publish) is
-  `reply_lost` too. An agent that disconnects while a command is out does NOT drop the waiter (it
-  stays registered, only `await_result` removes it): the call ends in the 30 s 504 and leaves the
-  `timeout` row (`an_agent_that_disconnects_mid_command_leaves_a_timeout_row`); the waiter is dropped
-  only when the hub itself is. Tests (suite 5, DB):
+  `reply_lost` too. An agent that disconnects while a command is out drops the waiter of its stream at
+  once (VEZHA-248; before, the waiter stayed registered and the call ended in the 30 s 504 with the
+  `timeout` row): the call ends in the 500 `0x000D0008` `Command waiter dropped` and leaves the
+  `reply_lost` row (`an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500`).
+  Tests (suite 5, DB):
   `integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row` and
   `..._on_the_nats_relay_...` (the 30 s timer is moved by hand: 29 s must not end the call, 31 s must),
   `integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row` (both shapes),
