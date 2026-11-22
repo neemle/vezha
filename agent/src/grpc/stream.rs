@@ -19,19 +19,18 @@ use crate::terminal::TerminalManager;
 use crate::vnc::VncManager;
 
 pub async fn run_agent_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
-    loop {
-        check_cert_renewal(&config).await;
-
-        match run_stream(&config).await {
-            Ok(()) => {
-                tracing::info!("Stream ended, reconnecting in 5 seconds...");
-            }
-            Err(e) => {
-                tracing::error!("Stream error: {}, reconnecting in 5 seconds...", e);
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
+    // One attempt = the certificate check, then one stream to its end. The pacing between attempts
+    // (VEZHA-250) lives in `reconnect`: a pure policy plus the loop with an injectable clock.
+    let config = &config;
+    match super::reconnect::reconnect_loop(
+        || async move {
+            check_cert_renewal(config).await;
+            run_stream(config).await
+        },
+        || rand::Rng::random::<f64>(&mut rand::rng()),
+    )
+    .await
+    {}
 }
 
 async fn check_cert_renewal(config: &AgentConfig) {
@@ -120,7 +119,9 @@ async fn build_channel(
     Ok(endpoint.connect().await?)
 }
 
-async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_stream(
+    config: &AgentConfig,
+) -> Result<super::reconnect::StreamEnd, Box<dyn std::error::Error>> {
     let ingress_url = if config.ingress_endpoint.is_empty() {
         &config.endpoint
     } else {
@@ -782,7 +783,7 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                 tracing::warn!("Session evicted: {}", evicted.reason);
                 terminal_mgr.stop_all().await;
                 vnc_mgr.stop_all().await;
-                return Ok(());
+                return Ok(super::reconnect::StreamEnd::Evicted);
             }
             _ => {}
         }
@@ -792,7 +793,7 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     terminal_mgr.stop_all().await;
     vnc_mgr.stop_all().await;
 
-    Ok(())
+    Ok(super::reconnect::StreamEnd::Closed)
 }
 
 /// Helper for the many integrity-command handlers: wrap a JSON document
