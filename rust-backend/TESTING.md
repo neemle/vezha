@@ -3919,6 +3919,19 @@ bootstrap token and its own `AgentReconnect` row (the rows are the successes:
 `parallel_reconnects_with_one_code_write_one_row_per_success`); making the reconnect claim-gated like the join
 is a separate change. The agent's hello writes no row.
 
+TL review (VEZHA-167). The lock order of the three statements was checked against the deletions of VEZHA-68:
+cluster, then server, then codes everywhere; a cluster deletion locks the cluster first (the main `DELETE`
+runs before its unused CTE), a server deletion locks the server, deletes the unified `server_reconnect` row and
+reaches the per-table code only by cascade at the end of its statement. The reconnect's two deletes take the
+unified row first and the per-table row second (the executor runs unused data-modifying steps in the REVERSE of
+their order in the text, so `spent_unified`, written second, runs first), so a reconnect that meets a server
+deletion forms no cycle: `a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle` plays the deletion's
+steps one by one and fails when the two steps are swapped (planted). The audit insert inside the redemption's
+statement is accepted as the policy: the agent sees the one fixed database failure, a wrong or expired code is
+refused before any write, and an enrolment that cannot be recorded is not made (the same choice as the audit
+CTEs of the web writes, VEZHA-106). Planted failures run on a copy: the claim condition removed from
+`spent_unified`, and the three audit inserts writing nothing, each fail the tests named for them.
+
 ### Owner standing: the agent side refuses an owner who is out (VEZHA-163)
 
 `JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the agent hello and the 30 s refresh of a live stream used to

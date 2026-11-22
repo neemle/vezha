@@ -1080,3 +1080,69 @@ async fn a_mint_that_meets_a_cluster_deletion_takes_the_cluster_lock_first_and_n
         ["AgentEnroll", "AgentCertMint"]
     );
 }
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle() {
+    // `DELETE_SERVER_SQL` (VEZHA-68) locks the server's row, deletes the server's `server_reconnect`
+    // row of the unified `otps` table, and only at the end of the statement does the cascade
+    // reach the per-table code: unified row first, per-table row second. The reconnect redemption
+    // deletes both codes too. The executor runs the data-modifying steps that nothing reads in the
+    // REVERSE order of their definition, so `spent_unified` (before `consumed` in the text) takes
+    // the unified row first and the per-table row second, the order of the deletion; if the two
+    // were swapped, the two statements would wait for each other and Postgres would end the cycle
+    // after 1 s by aborting one of them (VEZHA-167 TL: planted by swapping the two steps of
+    // `CONSUME_RECONNECT_OTP_SQL`). The test plays the deletion's steps one by one.
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "999999", FUTURE).await;
+    let deleter = connect_postgres(&url, "tl167-server-deleter")
+        .await
+        .expect("connection");
+    // the steps of the deletion, in the order of its statement, up to the cascade
+    deleter
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM servers WHERE id = '{total}' FOR UPDATE; \
+             DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{total}';"
+        ))
+        .await
+        .expect("the deletion holds the server row and the unified code");
+    let reconnect = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .reconnect_with_otp(reconnect_request(total, "999999"))
+                .await
+        })
+    };
+    wait_for_a_statement_to_wait(&world, "WITH consumed AS").await;
+    let started = std::time::Instant::now();
+    within(
+        "the cascade of the deletion",
+        STEP,
+        deleter.batch_execute(&format!(
+            "DELETE FROM server_reconnect_otps WHERE server_id = '{total}'"
+        )),
+    )
+    .await
+    .expect("the cascade is not a deadlock victim");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "the cascade did not wait for a lock cycle to be broken ({:?})",
+        started.elapsed()
+    );
+    deleter
+        .batch_execute(&format!("DELETE FROM servers WHERE id = '{total}'; COMMIT"))
+        .await
+        .expect("end of the deletion");
+    // the reconnect decided (its snapshot) before the deletion committed, so it ends as a
+    // redemption of a server that is just gone (its row, if any, names that server): the point
+    // is that it ends and that nothing waited for a broken cycle
+    let _ = within("the reconnect", LOADED_STEP, reconnect)
+        .await
+        .expect("task");
+    assert!(enrolment_rows(&world).await.len() <= 1);
+}

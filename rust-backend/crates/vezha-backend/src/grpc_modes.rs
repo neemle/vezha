@@ -6072,6 +6072,13 @@ async fn redeem_join_otp(client: &Client, join: JoinRedeem<'_>) -> Result<bool, 
 /// the first row is touched) BEFORE the code's row, the order of the deletion, as the join's
 /// claim does: with the opposite order the two waited for each other and Postgres ended the
 /// cycle after 1 s by aborting one side (VEZHA-167 QA, `a_reconnect_that_meets_a_cluster_deletion...`).
+///
+/// The order of the two deletes among themselves matters too, and it is the REVERSE of the text:
+/// the executor runs data-modifying steps that nothing reads in the opposite order of their
+/// definition, so `spent_unified` takes the unified row before `consumed` takes the per-table
+/// row, the order of `DELETE_SERVER_SQL` (the unified row first, the per-table row by cascade at
+/// the end); a swap of the two would form a lock cycle with a server deletion (VEZHA-167 TL,
+/// `a_reconnect_that_meets_a_server_deletion_forms_no_lock_cycle`).
 const CONSUME_RECONNECT_OTP_SQL: &str = "\
 WITH consumed AS ( \
   DELETE FROM server_reconnect_otps WHERE server_id = $1 \
