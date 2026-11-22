@@ -5396,6 +5396,256 @@ fn the_send_log_keys_of_ascii_addresses_are_unchanged_by_the_idn_folding() {
     }
 }
 
+/// VEZHA-236 QA: a wider table than the dev's twelve, every digest captured by RUNNING the BASE code
+/// (`fac34ccb`, before the IDN folding) on the same text: plus tags, quoted and unquotable local
+/// parts, display names, brackets, IP-literal and single-label domains, underscores, hyphens and
+/// empty labels, trailing dots, texts that are no mailbox, the Gmail alias, 63/64-byte labels, a
+/// 253-byte domain and 130 labels. Whether `Mailbox` accepts a text or refuses it, the key is the
+/// base key.
+#[test]
+fn the_send_log_keys_of_a_wide_ascii_table_are_the_base_keys() {
+    let key = super::email_verify_address_key;
+    let l63 = "a".repeat(63);
+    let l64 = "a".repeat(64);
+    let dom253 = format!("{l63}.{l63}.{l63}.{}", "a".repeat(61));
+    let many = vec!["a"; 130].join(".");
+    let wide: Vec<(String, &str)> = vec![
+        (
+            format!("a@{l63}.example"),
+            "82d21a29b6f5bdda3147ac02e4840060c040a331fde6d93a90ef0595122ebc32",
+        ),
+        (
+            format!("A@{}.EXAMPLE", l63.to_uppercase()),
+            "82d21a29b6f5bdda3147ac02e4840060c040a331fde6d93a90ef0595122ebc32",
+        ),
+        (
+            format!("a@{l64}.example"),
+            "308ca6dca98ffea33fe40e9e0bd671c8fe85c2d3f36d09dd1778462deb885f1e",
+        ),
+        (
+            format!("a@{dom253}"),
+            "272711c51aa4eeaefba0a63237045a90a2297fb1be0932b3a2bb5f7614d9b546",
+        ),
+        (
+            format!("a@{many}"),
+            "2e382e25ca904799b50bd8a2e1e51c46f825a2c75160440a4ef3323f5c473e9e",
+        ),
+    ];
+    for (address, expected) in &wide {
+        assert_eq!(key(address), *expected, "{:.40}...", address);
+    }
+    for (address, expected) in [
+        (
+            "a.b.c+tag@gmail.com",
+            "48ddb93f0b30c475423fe177832912c5bcdce3cc72872f8051627967ef278e08",
+        ),
+        (
+            "a@xn--bcher.example",
+            "eeea5729454ce223cd8659023f6424a11a66e4a71bf8a7ee93eff956919beeb0",
+        ),
+        (
+            "a@xn--.example",
+            "cbd58dc0237e570be0d319698b1b3ba8fa16a52146b1592de89e692bf1b1dad0",
+        ),
+        (
+            "Name <a@x.test>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"Name Q\" <A@X.TEST>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"a\"@x.test",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"a b\"@x.test",
+            "a2f418fcf4cdec024dff14ea49175bc0dd1b96d492a8c5aa190f1e86a0c16d73",
+        ),
+        (
+            "\"a+b\"@x.test",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "\"a\\\"b\"@x.test",
+            "6a4c8599606661a294162e9f0fd9a79c44e76d6d6d9f9126a773337986ff4571",
+        ),
+        (
+            "+a@x.test",
+            "f4f452ca34d44b03df260bde40bfaa2483bb4f8fa137a4bb260f70a5f1c5caa6",
+        ),
+        (
+            "a+@x.test",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "a@[127.0.0.1]",
+            "a39e1b246d90095f7e8269bf4bf6e20f96f3abe29cdbaf69c0bb7d51867daf39",
+        ),
+        (
+            "A@[IPv6:::1]",
+            "7c2024aa6abde9ee7b00235a46ef754eef54b68668b8fd1727e4f136b564524f",
+        ),
+        (
+            "a@localhost",
+            "9d3fd119004615d0dbda17baef620540c62501962cf444388b775773a589117f",
+        ),
+        (
+            "A@LOCALHOST",
+            "9d3fd119004615d0dbda17baef620540c62501962cf444388b775773a589117f",
+        ),
+        (
+            "a@b",
+            "7508d8b5018ea640b85269861a101203f0c26900555268e930025dac844b0f35",
+        ),
+        (
+            "a@x_y.test",
+            "12619616d20ae797e7dd3d63c05719e5c514b252c959079cccefcdd2f057d230",
+        ),
+        (
+            "a@-x.test",
+            "9929ea9e92a5f11569cb25e681cf5980394a875d6ab608e5ba65112bd5936039",
+        ),
+        (
+            "a@x-.test",
+            "aa784d2d4318c4ec9c31e4400181b79c0fce80f713ccfd96a9a87c12b598234a",
+        ),
+        (
+            "a@x..test",
+            "883219e63d24508d25283a9e5dfc5a7aa49b7cc158230012ee9a83b6571c628b",
+        ),
+        (
+            "a@.x.test",
+            "839b88961b0c335b3a68503e9d405ddeb16a5ba7ab0c8b40ccd6570cf0fd8c4b",
+        ),
+        (
+            "a@x.test..",
+            "35eabcbb160d00a5e7caef69a6a86376f854bf4bb45667084909c27acea4d0e3",
+        ),
+        (
+            "  a@x.test  ",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "a\n@x.test",
+            "32ed8c249e40e5280eeca16bbadcd01b68a1bf8c82e34ff520e4a166912c107c",
+        ),
+        (
+            "a@x.test\n",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            "not an address",
+            "f8121aab13d54c46a7450875d829bad124290ef43721080fa35b8111c19a4a9d",
+        ),
+        (
+            "a@@x.test",
+            "c8f2259507553ba0db7e4792118b4831afed338566d971e68b3aec38938fcd8f",
+        ),
+        (
+            "a b@x.test",
+            "a2f418fcf4cdec024dff14ea49175bc0dd1b96d492a8c5aa190f1e86a0c16d73",
+        ),
+        (
+            "a(comment)@x.test",
+            "ab45e7594f8c27b92cab8033565b77cb8e5f35abfbb68fb01dec670e7e52236d",
+        ),
+        (
+            "<a@x.test>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "Name<a@x.test>",
+            "15a8717ffa4f3d4ff3fc98af10a028e44990c856478514d4b87a5cacc544ea08",
+        ),
+        (
+            "a@x.test, b@y.test",
+            "8faa625df1f75a510638c20ac1fc5bc75d3c054778fd10acd40cc4242fc8b0b5",
+        ),
+        (
+            "a.b@GMAIL.COM",
+            "86ca2ad27318696b41cfc650acfad97bb32194c43e119e465a16359ea74c7105",
+        ),
+        (
+            "a@GOOGLEMAIL.COM.",
+            "2991596043f5b29115a7b5f5b10e51a649f0c799170f3e5704137b2a5490468c",
+        ),
+        (
+            "a@mail.example",
+            "a0b4729af601ef5e56bbd00a479759829f3e075f83254384d29838d0df35cbf6",
+        ),
+        (
+            "a@example",
+            "c7a46d9b72b6ae7a7ad6a56a62deccc546365354d351f7489718ac82530dbcc8",
+        ),
+        (
+            "a-b@example.com",
+            "29728d50f93d4ebec7874d4c93696269865821c12271a95df859ec64776636d0",
+        ),
+        (
+            "a@1.2.3.4",
+            "6ce0863f71ed3062073577fc39d034fc65d73b731b6c326c8457b37539a671e8",
+        ),
+        (
+            "a@0x7f.1",
+            "c0b49fc45a2b53bba534558e5c0f9fd6b315f7a27dc0d53d89cc07621931d936",
+        ),
+        (
+            "a@xn--a-ecp.ru",
+            "adc006d5e780e2a519ef970c9582c048686a7e9286d50d1b235881294859213d",
+        ),
+        (
+            "a@xn--80ak6aa92e.com",
+            "223f9b81e4a5e5972f7463423043f1e2878994082578e261dfba530fe66eda72",
+        ),
+    ] {
+        assert_eq!(key(address), expected, "{address:?}");
+    }
+}
+
+/// VEZHA-236 QA: what UTS 46 maps is ONE domain for the cap, and the cap only gets stronger by it:
+/// a circled, full-width or ligature spelling of a plain domain (the mapping is the one lettre
+/// validates the address with, `idna::domain_to_ascii`) shares that domain's allowance, so a
+/// Unicode spelling gives an attacker no more than the plain ASCII address does, and spelling a
+/// victim's domain that way spends the victim's cap exactly as the ASCII address would. Gmail's
+/// dot and alias folding apply to the folded domain. Whatever the parser refuses is not folded
+/// (its keys are the base keys, see the tests above).
+#[test]
+fn the_send_log_key_treats_a_domain_uts46_maps_to_ascii_as_that_domain() {
+    let key = super::email_verify_address_key;
+    for (mapped, plain) in [
+        ("a@\u{24d0}.example", "a@a.example"),
+        ("a@\u{ff21}.example", "a@a.example"),
+        ("a@\u{fb01}.example", "a@fi.example"),
+        ("a@\u{2167}.example", "a@viii.example"),
+        // the digraph dz (U+01C6) is a letter of its own in UTS 46 (valid, not mapped): only its
+        // capital form folds into it, and it is not the two letters d and z
+        ("a@\u{1c4}.example", "a@\u{1c6}.example"),
+        ("a@x\u{ad}.example", "a@x.example"),
+        // the folded domain is a Gmail domain: the dots and the alias fold as for ASCII
+        ("a.b@\u{ff47}mail.com", "ab@gmail.com"),
+        ("A.B@\u{ff47}oogle\u{ff4d}ail.com", "ab@gmail.com"),
+    ] {
+        assert_eq!(key(mapped), key(plain), "{mapped:?} is {plain:?}");
+    }
+    // the Greek final sigma and the German sharp s stay themselves (non-transitional), and fold with
+    // their own punycode, not with the ASCII look-alike
+    assert_ne!(key("a@fa\u{df}.de"), key("a@fass.de"));
+    assert_ne!(key("a@\u{1c6}.example"), key("a@dz.example"));
+    assert_ne!(
+        key("a@\u{3b2}\u{3ac}\u{3c2}.gr"),
+        key("a@\u{3b2}\u{3ac}\u{3c3}.gr")
+    );
+    // a homoglyph (Cyrillic a) is another domain, folded to its punycode
+    assert_ne!(key("a@\u{430}pple.com"), key("a@apple.com"));
+    assert_eq!(key("a@\u{430}pple.com"), key("a@xn--pple-43d.com"));
+}
+
 /// VEZHA-236: the Unicode and the punycode spelling of one domain are ONE address for the cap (the
 /// QA of VEZHA-201 found them as two keys: lettre validates an IDN domain but keeps the text as
 /// written). Case, composed and decomposed forms, full-width characters and a display name or a
@@ -5556,6 +5806,84 @@ async fn unicode_and_punycode_spellings_of_one_domain_share_one_address_cap() {
         .await,
         "1",
         "one domain, one mailbox, one row"
+    );
+}
+
+/// VEZHA-236 QA: the folded domain is ONE allowance for different USERS and for the fixture
+/// channels too (the cap belongs to the address, not to the spelling or to whoever types it): the
+/// owner's punycode channel, the viewer's Unicode channel and the owner's decomposed channel are
+/// three attempts, the fourth spelling (by anyone) is refused; a domain that only looks alike (another
+/// letter, another label) has its own allowance. A domain UTS 46 maps onto a plain ASCII one (a
+/// circled letter) is that ASCII domain for the cap: it can only strengthen the cap, and it gives
+/// its user no more than the ASCII address does.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn unicode_and_punycode_spellings_share_one_allowance_across_users_and_channels() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET config_json = '{\"email\":\"Shared@B\u{dc}cher.Example\"}' \
+         WHERE id = '{viewer_channel_id}'",
+    )
+    .await;
+    add_email_channel(&built, 1, "owner_user_id", "shared@xn--bcher-kva.example").await;
+    add_email_channel(&built, 2, "owner_user_id", "shared@bu\u{308}cher.example").await;
+    add_email_channel(&built, 3, "owner_user_id", "shared@\u{24d0}.example").await;
+    add_email_channel(&built, 4, "owner_user_id", "shared@a.example").await;
+    add_email_channel(&built, 5, "owner_user_id", "shared@b\u{f6}cher.example").await;
+    add_email_channel(&built, 6, "owner_user_id", "shared@b\u{fc}cher.example2").await;
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+
+    let first = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    let second = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    let third = send_to(&built, Who::Owner, &channel_uuid(2)).await;
+    for (n, answer) in [&first, &second, &third].into_iter().enumerate() {
+        assert!(
+            !is_address_capped(answer),
+            "attempt {} is not capped: {}",
+            n + 1,
+            answer.text()
+        );
+    }
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+    let fourth = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert!(is_address_capped(&fourth), "{}", fourth.text());
+    skip_resend_guard(&built, Uuid::parse_str(&channel_uuid(1)).expect("a uuid")).await;
+    let fifth = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    assert!(is_address_capped(&fifth), "{}", fifth.text());
+
+    // the look-alikes have allowances of their own: another letter, another top label, and the two
+    // ASCII spellings of the circled letter share a third one
+    for n in [5, 6] {
+        let sent = send_to(&built, Who::Owner, &channel_uuid(n)).await;
+        assert!(!is_address_capped(&sent), "channel {n}: {}", sent.text());
+    }
+    let circled = send_to(&built, Who::Owner, &channel_uuid(3)).await;
+    assert!(!is_address_capped(&circled), "{}", circled.text());
+    let plain = send_to(&built, Who::Owner, &channel_uuid(4)).await;
+    assert!(
+        !is_address_capped(&plain),
+        "second attempt of that one: {}",
+        plain.text()
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "4",
+        "bücher.example, böcher.example, bücher.example2 and a.example: one row each"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT sum(cardinality(sent_at))::text FROM email_verification_sends"
+        )
+        .await,
+        "7",
+        "3 on the shared domain, 1 + 1 + 2 on the others"
     );
 }
 

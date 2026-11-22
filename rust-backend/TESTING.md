@@ -2495,7 +2495,25 @@ an agent that is really connected to the hub.
   done: dots on non-Gmail Google Workspace domains, `-tag` addressing and sub-domain addressing
   (`a@mail.example` against `a@example`) are the provider's own rules and stay separate keys, bounded by
   the per-user daily cap of 30; folding them would over-block real mailboxes (`a-b` and `a` are two people
-  at most providers).
+  at most providers). QA (VEZHA-236): the ASCII keys were also compared with the base code on a
+  wider table (`the_send_log_keys_of_a_wide_ascii_table_are_the_base_keys`: 47 texts, digests captured by
+  running `fac34ccb`, among them underscores, empty labels, IP literals, 63/64-byte labels, a 253-byte
+  domain and 130 labels; the dev's twelve do not reach an underscore domain, a planted `_` to `-` in the
+  ASCII path passes them and fails this one). `fold_domain` uses the same `idna::domain_to_ascii` as
+  `lettre`'s own domain check (`Address::check_domain`), so an address `lettre` refuses is never folded
+  (its key is the base key). What UTS 46 maps onto a plain ASCII domain (`a@ⓐ.example`, a full-width or
+  ligature letter, a soft hyphen) is that ASCII domain for the cap
+  (`the_send_log_key_treats_a_domain_uts46_maps_to_ascii_as_that_domain`): the cap only gets stronger, and a
+  Unicode spelling of a victim's domain spends the victim's allowance exactly as the ASCII address does, so
+  it gives no new reach; the digraph `ǆ` and the German `ß` are letters of their own and stay apart from
+  `dz` and `ss`. The cross-user and cross-channel cap is pinned through the route in
+  `unicode_and_punycode_spellings_share_one_allowance_across_users_and_channels`. The `idna = "1"` edge
+  enables no feature the tree did not already have (`cargo tree -e features -i idna`: alloc,
+  compiled_data, default, std, before and after), and the advisory set of `audit-gate.sh backend` is the
+  same on the base and this lockfile. Merge note: the edit sits in `canonical_mailbox`/`fold_domain`
+  (about line 9630 of `main.rs`) and in the VEZHA-201 paragraph of this file; the `Retry-After` code of
+  VEZHA-214/234 is in `ApiError` (about line 22700 on `vezha234-dev`), far from it; `git merge-tree`
+  of the two branches is clean.
 - **Join and reconnect code attempt limit (VEZHA-165).** The codes the two routes above mint are
   redeemed through the Enrollment service (`grpc_modes.rs`): `JoinWithOtp` against
   `cluster_join_otps` (one row per cluster) and `ReconnectWithOtp` against `server_reconnect_otps` (one
