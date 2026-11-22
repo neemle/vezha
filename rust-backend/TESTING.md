@@ -4738,10 +4738,11 @@ the database.
   makes the future `Send`, which a held `MutexGuard` would forbid). A miss is reloaded outside the
   lock and installed afterwards. Two reloads of one cluster at once both finish; the entry is
   replaced whole, and a load that began EARLIER never overwrites one that began later. A load
-  that was in flight when an invalidation happened (the invalidation counter moved) is answered
-  to its caller but NOT installed, so a read that began before a write cannot put the pre-write
-  rules back. The counter is one for all clusters, so an invalidation of B also keeps the load of A
-  in flight out of the cache: conservative on purpose, the next read reloads.
+  that was in flight when an invalidation of ITS cluster happened is answered to its caller but
+  NOT installed (each load holds a ticket, an invalidation voids the tickets of its cluster only),
+  so a read that began before a write cannot put the pre-write rules back; the invalidation of
+  another cluster does not touch it. (A first version used one counter for all clusters; under
+  parallel tests the writes of other clusters kept starving the install of a load.)
 
 **Multi-node limitation (OWNER NOTE).** The invalidation reaches the cache of THIS process only.
 (1) Another node keeps serving a cluster's entry for up to 30 s after a write; the TTL is the

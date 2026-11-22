@@ -259,9 +259,8 @@ async fn a_load_that_raced_with_an_invalidation_is_returned_but_not_installed() 
 }
 
 #[tokio::test]
-async fn an_invalidation_of_another_cluster_also_blocks_the_install_of_a_load_in_flight() {
-    // deliberately conservative (one counter for all clusters): the loaded rules are still
-    // returned, only not kept; the next read reloads
+async fn an_invalidation_of_another_cluster_does_not_block_the_install_of_a_load_in_flight() {
+    // the ticket of a load is voided by the invalidation of ITS cluster only
     let cache = RuleCache::new();
     let now = datetime::now();
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
@@ -276,7 +275,7 @@ async fn an_invalidation_of_another_cluster_also_blocks_the_install_of_a_load_in
     )
     .await
     .unwrap();
-    assert!(cache.clusters().is_empty());
+    assert_eq!(cache.clusters(), [a]);
 }
 
 #[tokio::test]
@@ -321,6 +320,36 @@ async fn two_concurrent_reloads_of_one_cluster_leave_one_whole_entry_and_the_new
     assert_eq!(keys(&p.get(&cache, a).await), ["new"]);
     assert_eq!(p.loads(), 0, "served from the cache, no load");
     assert_eq!(cache.clusters(), [a]);
+}
+
+#[tokio::test]
+async fn a_dropped_a_failed_and_a_finished_load_leave_no_ticket_behind() {
+    let cache = RuleCache::new();
+    let now = datetime::now();
+    let a = Uuid::new_v4();
+    // dropped while in flight
+    let (_hold, wait) = tokio::sync::oneshot::channel::<()>();
+    let mut parked = Box::pin(rules_through(
+        &cache,
+        a,
+        || now,
+        || async {
+            wait.await.ok();
+            Ok::<_, ()>(Vec::new())
+        },
+    ));
+    assert!(parked.as_mut().now_or_never().is_none());
+    assert_eq!(cache.lock().inflight.len(), 1);
+    drop(parked);
+    assert!(cache.lock().inflight.is_empty());
+    // failed
+    let _ = rules_through(&cache, a, || now, || async { Err::<Vec<AlertRule>, _>(()) }).await;
+    assert!(cache.lock().inflight.is_empty());
+    // finished
+    rules_through(&cache, a, || now, || async { Ok::<_, ()>(Vec::new()) })
+        .await
+        .unwrap();
+    assert!(cache.lock().inflight.is_empty());
 }
 
 #[tokio::test]

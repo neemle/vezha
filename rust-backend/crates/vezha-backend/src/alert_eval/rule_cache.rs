@@ -19,9 +19,10 @@
 //! methods below, and never across an `.await` or a database call (a guard held over an await would
 //! not compile in a spawned task). A miss is reloaded OUTSIDE the lock and installed afterwards;
 //! two reloads of one cluster at the same time both finish and the entry is replaced as a
-//! whole, never merged. A reload that raced with an invalidation (the invalidation counter moved
-//! between the miss and the install) is returned to its caller but NOT installed, so a read that
-//! began before a write can never put the pre-write rules back into the cache.
+//! whole, never merged. A reload that raced with an invalidation OF ITS CLUSTER (each load holds a
+//! ticket, the invalidation voids the tickets of its cluster only) is returned to its caller but
+//! NOT installed, so a read that began before a write can never put the pre-write rules back into
+//! the cache; an invalidation of another cluster does not touch it.
 //!
 //! Multi-node: the invalidation reaches the cache of THIS process only. Another node (or the
 //! `alert-evaluator` service when it runs as its own process, as in `stack/stack.yml`) keeps
@@ -29,7 +30,7 @@
 
 use super::AlertRule;
 use crate::datetime::{self, Timestamp};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use uuid::Uuid;
@@ -49,8 +50,12 @@ struct Entry {
 #[derive(Default)]
 struct Inner {
     entries: HashMap<Uuid, Entry>,
-    /// Counts the invalidations; a load that started at an older value is not installed.
-    invalidations: u64,
+    /// The loads in flight per cluster, by ticket. An invalidation of a cluster voids the tickets
+    /// of ITS loads (an invalidation of another cluster does not); a load whose ticket is gone is
+    /// not installed. Bounded by the number of loads in flight (a ticket is removed when its
+    /// load installs, fails or is dropped).
+    inflight: HashMap<Uuid, HashSet<u64>>,
+    next_ticket: u64,
 }
 
 pub(crate) struct RuleCache {
@@ -59,10 +64,30 @@ pub(crate) struct RuleCache {
 }
 
 /// What a lookup found.
-enum Lookup {
+enum Lookup<'a> {
     Hit(Vec<AlertRule>),
-    /// Reload; the value is the invalidation count at the moment of the miss.
-    Miss(u64),
+    /// Reload; the guard is the load's ticket.
+    Miss(Pending<'a>),
+}
+
+/// The ticket of a load in flight. Dropping it (the load installed, failed, or its future was
+/// dropped) removes the ticket from the cache.
+struct Pending<'a> {
+    cache: &'a RuleCache,
+    cluster: Uuid,
+    id: u64,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.cache.lock();
+        if let Some(tickets) = inner.inflight.get_mut(&self.cluster) {
+            tickets.remove(&self.id);
+            if tickets.is_empty() {
+                inner.inflight.remove(&self.cluster);
+            }
+        }
+    }
 }
 
 fn is_fresh(entry: &Entry, now: Timestamp) -> bool {
@@ -88,26 +113,40 @@ impl RuleCache {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lookup(&self, cluster: Uuid, now: Timestamp) -> Lookup {
-        let inner = self.lock();
-        match inner.entries.get(&cluster) {
-            Some(entry) if is_fresh(entry, now) => Lookup::Hit(entry.rules.clone()),
-            _ => Lookup::Miss(inner.invalidations),
+    fn lookup(&self, cluster: Uuid, now: Timestamp) -> Lookup<'_> {
+        let mut inner = self.lock();
+        if let Some(entry) = inner.entries.get(&cluster) {
+            if is_fresh(entry, now) {
+                return Lookup::Hit(entry.rules.clone());
+            }
         }
+        let id = inner.next_ticket;
+        inner.next_ticket = inner.next_ticket.wrapping_add(1);
+        inner.inflight.entry(cluster).or_default().insert(id);
+        Lookup::Miss(Pending {
+            cache: self,
+            cluster,
+            id,
+        })
     }
 
-    /// Installs a loaded entry unless an invalidation happened since `ticket`, or a load that
-    /// began later already installed its own. Returns whether it was installed.
+    /// Installs a loaded entry unless an invalidation of the cluster voided the ticket of the
+    /// load, or a load that began later already installed its own. Returns whether it was
+    /// installed.
     fn install(
         &self,
-        cluster: Uuid,
-        ticket: u64,
+        ticket: &Pending<'_>,
         started: Timestamp,
         rules: Vec<AlertRule>,
         now: Timestamp,
     ) -> bool {
+        let cluster = ticket.cluster;
         let mut inner = self.lock();
-        if inner.invalidations != ticket {
+        let valid = inner
+            .inflight
+            .get(&cluster)
+            .is_some_and(|tickets| tickets.contains(&ticket.id));
+        if !valid {
             return false;
         }
         if inner
@@ -143,12 +182,12 @@ impl RuleCache {
         true
     }
 
-    /// Drops the entry of `cluster` (a rule or group of it was written) and makes every load that
-    /// is in flight uninstallable.
+    /// Drops the entry of `cluster` (a rule or group of it was written) and voids the tickets of
+    /// the loads of THAT cluster that are in flight, so they are not installed.
     pub(crate) fn invalidate(&self, cluster: Uuid) {
         let mut inner = self.lock();
         inner.entries.remove(&cluster);
-        inner.invalidations = inner.invalidations.wrapping_add(1);
+        inner.inflight.remove(&cluster);
     }
 
     /// The clusters held right now (tests).
@@ -179,7 +218,7 @@ where
         Lookup::Miss(ticket) => ticket,
     };
     let rules = load().await?;
-    cache.install(cluster, ticket, started, rules.clone(), now());
+    cache.install(&ticket, started, rules.clone(), now());
     Ok(rules)
 }
 
