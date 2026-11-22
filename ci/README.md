@@ -145,7 +145,7 @@ then the only red step.
   and five frontend files) are not scripts and break no tooling.
 - The `ci/baselines/` floors are refreshed at the train gate, not by these tickets (the agent clippy
   baseline 28/22 is stale against the real 27/21, and the agent test floor 116 was below the 119 tests of
-  the merged tree; the agent test floor is now 121, equal to the 121 tests measured at the train-2 gate).
+  the merged tree; the agent test floor was then 121, the 121 tests measured at the train-2 gate; it is 127 since the train-3 gate).
 - Optional: `.gitattributes` `eol` rules for `.github/**`, `*.toml` and `*.rs` (the meta-check tolerates
   CRLF there, so it is hygiene only).
 
@@ -161,7 +161,7 @@ script is built like `backend-tests.sh`:
 - it runs `cargo test --locked` in `agent/` under GNU `timeout` (`VEZHA_CI_AGENT_TIMEOUT`, 900 s; the step limit
   is 20 minutes, the job 35), so a hanging test fails with "TIMED OUT after N s" instead of at the job limit;
 - the run is green only when `test result:` lines exist, none reports a failed test, and the summed `passed`
-  count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction; 87 since the 11 tests, the 14 QA tests and the 4 TL tests of the agent upgrade download of VEZHA-225; 116 measured at the TRAIN 1 gate of 403d8c2; 121 measured at the train-2 gate of d2e46ee, the current floor).
+  count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction; 87 since the 11 tests, the 14 QA tests and the 4 TL tests of the agent upgrade download of VEZHA-225; 116 measured at the TRAIN 1 gate of 403d8c2; 121 measured at the train-2 gate of d2e46ee; 127 measured at the train-3 gate of 9d477b2, the current floor).
   Zero tests, no `test result:` line, or a count under the floor fail with the reason; a higher count passes and
   prints the line to raise the floor to ("raise it: set 'agent <n>'"). Lower the floor only in the commit that
   removes tests on purpose. The `agent` line must be there exactly once with 1 to 9 digits (two lines, or a 20-digit
@@ -234,7 +234,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee, which are the floors now committed; a higher count never fails and the script
+`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee; the train-3 gate measured `plain 1167`, `db 901`, `agent 127` at 9d477b2, which are the floors now committed; a higher count never fails and the script
 prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT` and `VEZHA_CI_DB_TIMEOUT`, 1200 s each), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
@@ -494,7 +494,7 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
 - **The `test-agent` job** (VEZHA-223): `agent-tests.sh` and its self-test were run in clean Linux containers
   (`rust:1.100.0`, Debian, as root and as an ordinary user) and the workflow was only parsed, so the job itself never
   ran on a GitHub runner: the Ubuntu `protoc`, the `rust-cache` key `agent-tests`, the 15 minute bound against the real
-  runner's cold build time, and that the agent tests (58 at the introduction, 121 now) also pass on `ubuntu-latest` (a hosted runner has a docker
+  runner's cold build time, and that the agent tests (58 at the introduction, 127 now) also pass on `ubuntu-latest` (a hosted runner has a docker
   daemon, which these tests never touch). The floor counts a Linux build without the `enigo` feature; macOS and
   Windows are not covered by it. Two limits of the script itself (found by the QA round, shown on a toy crate and
   a fake `cargo`, not fixed): the count is of `test result:` lines, so a test whose child process writes such a line

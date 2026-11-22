@@ -3,9 +3,9 @@
 #
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
-#   plain  `cargo test --workspace`: every test that needs no database (~1053 tests)
+#   plain  `cargo test --workspace`: every test that needs no database (~1167 tests)
 #   db     `cargo test -p vezha-backend -- --ignored --test-threads 8`: the #[ignore]d tier
-#          (~751 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
+#          (~901 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
 #   all    plain, then db
 #
 # Every mode first asserts that no environment switch that changes what the tests record
@@ -80,7 +80,7 @@ export no_proxy="$NO_PROXY"
 log_dir=$(mktemp -d)
 trap 'rm -rf "$log_dir"' EXIT
 
-# floor_of TIER: the committed minimum of passed tests ('plain 1053' / 'db 751' lines).
+# floor_of TIER: the committed minimum of passed tests ('plain 1167' / 'db 901' lines).
 floor_of() {
   awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$floor_file"
 }
