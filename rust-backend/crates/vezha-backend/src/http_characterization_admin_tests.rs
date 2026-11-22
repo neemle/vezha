@@ -1525,6 +1525,23 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::TokenStatus(500))
             .own_db()
             .probes(CUSTOMER_PROBES),
+        // (VEZHA-97 QA) the Keycloak failure modes that block and delete had a case for and
+        // unblock had not; recorded on the tree BEFORE the connection change and unchanged since
+        case("unblock_customer_keycloak_refuses_the_admin_credentials", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(401))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_keycloak_does_not_know_the_user", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::UsersStatus(404))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_keycloak_is_unreachable", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::Unreachable)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
         case("unblock_customer_as_outsider_is_denied", "POST", CUSTOMER_UNBLOCK)
             .bearer_of(Outsider)
             .kc(AdminMode::Ok)
@@ -1581,6 +1598,11 @@ fn customer_cases() -> Vec<Case> {
         case("delete_customer_keycloak_token_endpoint_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)
             .bearer_of(Admin)
             .kc(AdminMode::TokenStatus(500))
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_keycloak_refuses_the_admin_credentials", "DELETE", CUSTOMER)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(401))
             .own_db()
             .probes(&[P_DELETED, P_USERS]),
         case("delete_customer_keycloak_user_call_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)

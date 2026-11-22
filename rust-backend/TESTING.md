@@ -785,6 +785,26 @@ How the runner behaves (details in the `characterization.rs` header):
   ever delayed another request in production (it could not, by the reading above); the change
   removes the pinned connection, nothing more. VEZHA-88 (the only guard on block / delete
   is "not yourself") is a separate ticket and is untouched.
+  QA of VEZHA-97: the finding above was checked against the pool code independently
+  (`PgPool`, `PgConn`, `get_as`, `force_reconnect_as`, `mark_stalled`, `usable_connection`):
+  there is no `Drop` for `PgConn`, no count of holders anywhere (nothing reads
+  `Arc::strong_count`), `install()` swaps the `Arc` under a write lock that no `PgConn` holds, and
+  the VEZHA-251 hold-off / class bounds look at attempts and failures, never at holders. So the
+  ticket's premise (a pinned connection starving other requests) did not hold, and the one
+  defect the held clone did cause is the lifetime leak described above, which the database tests
+  show on the unfixed tree (the three parked-call tests fail there on the replaced-connection
+  check, the same run passes with the change). Not changed by this ticket and left as it is:
+  `sync_keycloak_users_once` keeps its own connection across a loop of up to one Keycloak call
+  per customer (a background sync, not a request handler, and outside the three handlers of the
+  ticket). The Keycloak failure modes the corpus did not cover for the three handlers now have
+  a case each (unblock: the admin credentials refused, the user unknown to Keycloak, Keycloak
+  unreachable; delete: the admin credentials refused); their snapshots were recorded on the tree
+  BEFORE the connection change and are unchanged by it. A Keycloak call that never answers
+  was compared once by hand, outside the suite: a test build gives the client a 300 s bound
+  (`OIDC_HTTP_TIMEOUT`), so a test of the 10 s production timeout would cost five minutes per
+  case; the answers (status 500, `application/json`, the codes `0x00010001` for the token call
+  and `0x0001000B` for the user call of block and unblock, `0x0001000D` for that of delete) and the
+  Keycloak calls were identical before and after the change.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only

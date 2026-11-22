@@ -1170,4 +1170,78 @@ mod stub_tests {
         );
         assert_eq!(stub.jwks_hits(), 1, "no request reached a handler");
     }
+
+    /// (VEZHA-97 QA) The hold of the stub's Keycloak admin API: the call of its point is recorded
+    /// and then PARKED (no answer can have been given while the hold is in place), a call of the
+    /// other point is not, and the call is answered once the hold is released by hand OR dropped
+    /// (the drop is what frees a handler when a test fails and unwinds with the hold in scope).
+    /// A released hold lets later calls through. No sleep decides anything: the test waits for
+    /// the call to arrive and for its answer, each under a generous bound that only a hang hits.
+    #[tokio::test]
+    async fn a_held_admin_call_stays_parked_until_the_hold_is_released_or_dropped() {
+        let stub = OidcStub::start().await;
+        let base = stub
+            .issuer()
+            .split("/realms/")
+            .next()
+            .expect("the issuer has a realm")
+            .to_string();
+        let token_url = format!("{base}/realms/master/protocol/openid-connect/token");
+        let user_url = format!("{base}/admin/realms/{REALM}/users/some-user");
+        let client = reqwest::Client::new();
+        let bound = StdDuration::from_secs(30);
+
+        for release_by_drop in [false, true] {
+            let hold = stub.hold_admin_call(AdminHoldPoint::Token);
+            let calls_before = stub.admin_calls().len();
+            let parked = tokio::spawn({
+                let (client, url) = (client.clone(), token_url.clone());
+                async move { client.post(&url).send().await.map(|r| r.status().as_u16()) }
+            });
+            tokio::time::timeout(bound, hold.reached())
+                .await
+                .expect("the held call arrives");
+            assert_eq!(
+                stub.admin_calls().len(),
+                calls_before + 1,
+                "the parked call is recorded"
+            );
+            assert!(!parked.is_finished(), "a parked call has no answer");
+
+            // the other point is not held
+            let user_call = client
+                .put(&user_url)
+                .json(&serde_json::json!({ "enabled": false }))
+                .send();
+            let user = tokio::time::timeout(bound, user_call)
+                .await
+                .expect("a call of the other point is answered at once")
+                .expect("the user call");
+            assert_eq!(user.status().as_u16(), 204);
+            assert!(!parked.is_finished(), "still parked");
+
+            let kept;
+            if release_by_drop {
+                drop(hold);
+                kept = None;
+            } else {
+                hold.release();
+                kept = Some(hold);
+            }
+            let status = tokio::time::timeout(bound, parked)
+                .await
+                .expect("the parked call is answered once the hold is gone")
+                .expect("the task")
+                .expect("the answer");
+            assert_eq!(status, 200, "release_by_drop = {release_by_drop}");
+
+            // a released hold lets every later call through
+            let again = tokio::time::timeout(bound, client.post(&token_url).send())
+                .await
+                .expect("a later call is not parked")
+                .expect("the answer");
+            assert_eq!(again.status().as_u16(), 200);
+            drop(kept);
+        }
+    }
 }
