@@ -3114,6 +3114,26 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- VEZHA-116: one row for every notification the worker could not deliver (a permanent failure, or the
+-- last of its attempts failed). No message text, no address, no chat id, no bot token, no error text:
+-- the channel id (NULL when the channel was deleted or never found), the incident id (NULL when the
+-- message names none), the kind (alert / group_alert / resolved / other), the channel type, the number of
+-- attempts and the CLASS of the last error (a fixed word). No foreign keys, so a record outlives its
+-- channel and incident. The worker keeps the newest 1000 rows (every insert prunes the older ones,
+-- `notify::retry::DEAD_LETTER_MAX_ROWS`). A plain CREATE ... IF NOT EXISTS is the whole migration: the
+-- table is new, so there are no existing rows for an index to fail on (the DO block of VEZHA-135/92 guards
+-- UNIQUE indexes over data that may already hold duplicates).
+CREATE TABLE IF NOT EXISTS notification_dead_letters (
+    id BIGSERIAL PRIMARY KEY,
+    channel_id UUID NULL,
+    incident_id UUID NULL,
+    kind TEXT NOT NULL,
+    channel_type TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    error_class TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS geo_blocks (
     id UUID PRIMARY KEY,
     customer_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -3469,6 +3489,10 @@ SELECT add_retention_policy('metric_samples_1m',
 
 async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
+    if matches!(mode, ServiceMode::AlertEvaluator) {
+        // VEZHA-116: the host of the incident link; a value that is not a base URL stops the start
+        notify::incident_link::configure(&env_lookup).map_err(|message| anyhow!(message))?;
+    }
     let aux_state = Arc::new(build_aux_mode_state(mode).await?);
     let mode_name = aux_state.mode;
 
@@ -6393,6 +6417,8 @@ async fn delete_cluster(
             .execute("DELETE FROM clusters WHERE id = $1", &[&cluster_id])
             .await
             .map_err(|err| db_error("failed to delete cluster", err))?;
+        // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
         let mut store = state.store.write().await;
         store.clusters.remove(&cluster_id);
@@ -7884,6 +7910,8 @@ async fn create_alert_rule(
             )
             .await
             .map_err(|err| db_error("failed to create alert rule", err))?;
+        // the evaluator of this node sees the new rule at once (VEZHA-114)
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule.cluster_id).await;
 
         let mut store = state.store.write().await;
         store.alert_rules.insert(rule.id, rule.clone());
@@ -8108,6 +8136,13 @@ async fn update_alert_rule(
                 .execute(&sql, &param_refs)
                 .await
                 .map_err(|err| db_error("failed to update alert rule", err))?;
+            // an edit, a disable or an enable is seen by the evaluator of this node at once
+            // (VEZHA-114); the cluster is the one the STORED rule belongs to
+            alert_eval::announce_rules_changed(
+                state.nats_client.as_ref(),
+                existing_rule.cluster_id,
+            )
+            .await;
         }
 
         let updated_row = client
@@ -8248,6 +8283,8 @@ async fn delete_alert_rule(
             )
             .await
             .map_err(|err| db_error("failed to delete alert rule", err))?;
+        // the evaluator of this node stops using the rule at once (VEZHA-114)
+        alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule_cluster).await;
 
         let mut store = state.store.write().await;
         store.alert_rules.remove(&rule_id);
@@ -13809,6 +13846,7 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to create group", e))?;
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
 
     let row = client
         .query_one(
@@ -13900,6 +13938,11 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to update group", e))?;
+    alert_eval::announce_rules_changed(
+        state.nats_client.as_ref(),
+        row.get::<_, Uuid>("cluster_id"),
+    )
+    .await;
     // the answer nests the group's rules exactly as GET does (VEZHA-118)
     let rules = load_alert_rule_group_rules(client, group_id).await?;
 
@@ -13953,21 +13996,24 @@ async fn delete_alert_rule_group(
         return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
     }
 
-    client
+    let detached = client
         .execute(
             "UPDATE alert_rules SET group_id = NULL WHERE group_id = $1",
             &[&group_id],
         )
-        .await
-        .map_err(|e| db_error("failed to detach rules from group", e))?;
+        .await;
+    // the detached rules changed even when the delete below fails (VEZHA-114)
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
+    detached.map_err(|e| db_error("failed to detach rules from group", e))?;
     // VEZHA-106: the delete and its audit row are one statement
-    client
+    let deleted = client
         .execute(
             DELETE_ALERT_RULE_GROUP_SQL,
             &[&group_id, &auth.user_id, &extract_client_ip(&headers)],
         )
-        .await
-        .map_err(|e| db_error("failed to delete group", e))?;
+        .await;
+    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
+    deleted.map_err(|e| db_error("failed to delete group", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -16739,31 +16785,78 @@ async fn send_email_within(
     body: &str,
     connect_timeout: StdDuration,
 ) -> Result<(), ApiError> {
+    send_email_classified(config, to, subject, body, connect_timeout)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// Why a mail could not be sent, for the notification worker's retry (VEZHA-116): the failure as
+/// [`send_email_within`] has always returned it, plus whether a later attempt can succeed.
+struct MailFailure {
+    error: ApiError,
+    /// A fixed word for the class of failure (never a reply text, an address or a host):
+    /// `smtp_transient` (4xx), `timeout` and `network` can pass; `smtp_permanent` (5xx),
+    /// `smtp_setup` (TLS, client) and `invalid_request` (an address, a sender or a relay setting
+    /// that cannot be built into a message) cannot. `notify::retry::FailureClass::from_mail` reads it.
+    class: &'static str,
+}
+
+impl MailFailure {
+    fn permanent(class: &'static str, error: ApiError) -> Self {
+        MailFailure { error, class }
+    }
+}
+
+/// [`send_email_within`] that also says what kind of failure it was. The message and the code of
+/// the error are exactly those `send_email_within` returned before.
+async fn send_email_classified(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    connect_timeout: StdDuration,
+) -> Result<(), MailFailure> {
     use lettre::message::header::ContentType;
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
-    let email =
-        lettre::Message::builder()
-            .from(config.from.parse().map_err(|e| {
-                ApiError::internal(0x00FF0008, format!("invalid from address: {e}"))
-            })?)
-            .to(to
-                .parse()
-                .map_err(|e| ApiError::internal(0x00FF0009, format!("invalid to address: {e}")))?)
-            .subject(subject)
-            .header(ContentType::TEXT_PLAIN)
-            .body(body.to_string())
-            .map_err(|e| ApiError::internal(0x00FF000A, format!("failed to build email: {e}")))?;
+    let email = lettre::Message::builder()
+        .from(config.from.parse().map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF0008, format!("invalid from address: {e}")),
+            )
+        })?)
+        .to(to.parse().map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF0009, format!("invalid to address: {e}")),
+            )
+        })?)
+        .subject(subject)
+        .header(ContentType::TEXT_PLAIN)
+        .body(body.to_string())
+        .map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF000A, format!("failed to build email: {e}")),
+            )
+        })?;
     let creds = Credentials::new(config.user.clone(), config.pass.clone());
     #[cfg(not(test))]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
-        .map_err(|e| ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")))?;
+    let relay =
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host).map_err(|e| {
+            MailFailure::permanent(
+                "invalid_request",
+                ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")),
+            )
+        })?;
     // TEST BUILDS ONLY (VEZHA-47): the same transport without the TLS upgrade
     // and for loopback hosts only; see `mail_stub`. Production is unchanged.
     #[cfg(test)]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(mail_stub::checked_host(
-        &config.host,
-    )?);
+    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+        mail_stub::checked_host(&config.host)
+            .map_err(|e| MailFailure::permanent("invalid_request", e))?,
+    );
     let mailer = relay
         .port(config.port)
         .credentials(creds)
@@ -16777,7 +16870,24 @@ async fn send_email_within(
         // is scrubbed of the recipient before it is logged AND before it is returned (VEZHA-239).
         let shown = redact_mail_address(&e.to_string(), to);
         error!(recipient_domain = %recipient, %subject, error = %shown, "failed to send email");
-        ApiError::internal(0x00FF000C, format!("failed to send email: {shown}"))
+        // permanent: a 5xx reply (an unknown mailbox, a refused login, a refused message), a TLS
+        // problem or a client error; everything else (a refused or dropped connection, a
+        // timeout, a 4xx reply) can pass
+        let class = if e.is_permanent() {
+            "smtp_permanent"
+        } else if e.is_tls() || e.is_client() {
+            "smtp_setup"
+        } else if e.is_transient() {
+            "smtp_transient"
+        } else if e.is_timeout() {
+            "timeout"
+        } else {
+            "network"
+        };
+        MailFailure {
+            error: ApiError::internal(0x00FF000C, format!("failed to send email: {shown}")),
+            class,
+        }
     })?;
     info!(recipient_domain = %recipient, %subject, "email sent");
     Ok(())
