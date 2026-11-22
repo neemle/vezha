@@ -13229,13 +13229,8 @@ async fn update_alert_rule_group(
     // cluster, but GET refuses a caller without it (0x00050015): such a caller must not read the
     // nested rules (other users' rules, their targets and channels) through the write answer
     // (VEZHA-118 QA). Decided before the write, with the gate GET uses.
-    let may_read_rules = has_cluster_access_db(
-        client,
-        meta.get::<_, Uuid>("cluster_id"),
-        owner_id,
-        &auth,
-    )
-    .await?;
+    let may_read_rules =
+        has_cluster_access_db(client, meta.get::<_, Uuid>("cluster_id"), owner_id, &auth).await?;
 
     let row = client
         .query_one(

@@ -1327,7 +1327,23 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   `every_put_answers_what_get_answers_for_each_group_and_each_caller_who_may_write`,
   `rules_made_through_the_api_show_in_the_put_answer_and_a_refused_write_carries_none`). The
   swagger document already says the group answer has `rules` and is unchanged. The frontend
-  ignores the write answers (it reloads the list), so nothing there changed.
+  ignores the write answers (it reloads the list), so nothing there changed. QA (VEZHA-118):
+  the PUT gate is the group's creator, the cluster owner or a platform admin, and it never looks
+  at the cluster membership of the creator, while GET refuses a caller without access to the
+  cluster (`0x00050015`). A creator who has left the cluster therefore must not read the nested
+  rules (other users' rules, their targets and channels) through the PUT answer: `update_alert_rule_group`
+  decides it before the write with the gate GET uses (`has_cluster_access_db`) and answers
+  `rules: []` to such a caller, exactly what the route answered before this ticket (test
+  `a_put_by_the_creator_of_a_group_who_left_the_cluster_answers_no_rules`). Whether that PUT
+  should be allowed at all is an owner decision, not made here (it is the VEZHA-119 neighbourhood:
+  DELETE and PUT of a group also ignore the cluster id of the path). A write whose rules cannot be
+  read (the statement fails after the write was stored) answers 500; the write stays (no
+  transaction), so a retried POST stores a second group, as it always could when the read of the
+  created row failed; a retried PUT is idempotent (test
+  `a_write_whose_rules_cannot_be_read_answers_500_after_the_write_was_stored`). The list route
+  sends the same one rules statement per group as before (the text is unchanged; the N+1 is the
+  existing shape), and the rules of a group are ordered by `created_at` alone, so rules with an
+  equal `created_at` have no defined order (the same for GET, the list and the writes).
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
