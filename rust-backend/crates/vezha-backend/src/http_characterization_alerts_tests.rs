@@ -181,7 +181,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- silently dead or wrong alerts -------------------------------------
     (
         "create_alert_rule_defaults / create_alert_rule_unknown_comparator_is_rejected / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
-        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and auto-resolve still uses the raw value: VEZHA-113); (3) warn / crit ordering: refused by VEZHA-115 for new input (0x00050025), a rule stored with a reversed pair is untouched and still reports critical early (crit is checked first). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
+        "FIXED for new input by VEZHA-107: POST and PUT alert-rules now answer 400 for a comparator the evaluator does not know (0x00050020; the list is the evaluator's own constant), a cooldown outside 1 .. 86400 s (0x00050021) and a level that is enabled without a threshold in the request (0x00050022; an explicit 0 is a threshold, a level that is already on keeps its stored one). What stays, by design: (1) rules stored before the fix are not re-validated, so a stored rule with a comparator like '>' (the fixture's own rule uses it) or a cooldown of 0 still never fires or still clamps to 60 s, silently: the evaluator is unchanged and only accepts `Above` / `above` / `Below` / `below`; (2) a cooldown of 1 .. 59 is accepted but behaves as 60 at firing (and, since VEZHA-113, auto-resolve waits the same 60 s: one effective cooldown); (3) warn / crit ordering: refused by VEZHA-115 for new input (0x00050025), a rule stored with a reversed pair is untouched and still reports critical early (crit is checked first). Proven by the snapshots, the dedicated route tests of alert_rule_validation_tests and the evaluator test (VEZHA-107)",
     ),
     (
         "create_alert_rule_refuses_a_group_of_another_cluster / create_alert_rule_refuses_a_group_that_does_not_exist / update_alert_rule_refuses_a_group_of_another_cluster / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_refuses_a_target_user_outside_the_cluster",
@@ -197,7 +197,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "alert_eval::tests::a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_types_do_not_count / alert_eval::tests::stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering",
-        "firing clamps the cooldown to at least 60 s but auto-resolve uses the rule's raw cooldown_seconds (and 300 s when the rule is gone): a rule with a 30 s cooldown has its incident closed after 30 s, before the guard that prevents a duplicate has expired. An incident whose rule was deleted is closed 300 s later whatever the metric does. Proven by the evaluator tests (VEZHA-113)",
+        "FIXED by VEZHA-113 (this entry used to pin: firing clamped the cooldown to at least 60 s but auto-resolve used the rule's raw cooldown_seconds, so a rule with a 30 s cooldown had its incident closed after 30 s, before the guard that prevents a duplicate had expired): firing, the metric snapshots and auto-resolve all take the window from ONE function (`effective_cooldown_secs`, the configured cooldown, at least 60 s). What stays, by decision: an incident with no rule to ask (a deleted rule, a group incident, unreadable metadata) is closed 300 s after it started whatever the metric does; the 300 s is the named constant `ORPHAN_GRACE_SECS`, kept because group incidents take the same road (VEZHA-111 owns their metadata). Proven by `alert_eval::tests::dev113` and the evaluator tests above",
     ),
     (
         "alert_eval::tests::rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time",
@@ -8366,9 +8366,14 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     );
 
     // 7. the metric returns to normal under a new session: the window restarts,
-    //    the third sample gives avg 1 < 5, and the incident (older than the
-    //    rule's 1 s cooldown) is closed by the evaluator
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    //    the third sample gives avg 1 < 5, and the incident (older than the window of the
+    //    rule: its 1 s cooldown is raised to 60 s, VEZHA-113) is closed by the evaluator. The age
+    //    is set on the database clock, nothing sleeps.
+    run_sql(
+        &built,
+        "UPDATE incidents SET started_at = NOW() - interval '70 seconds' WHERE server_id = '{server_id}'",
+    )
+    .await;
     for seq in 1..=3u64 {
         pipeline.send(
             web,

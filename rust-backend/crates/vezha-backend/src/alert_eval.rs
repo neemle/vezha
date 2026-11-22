@@ -9,7 +9,10 @@
 //! standalone rule (`compute_dim_hash` of the label set that breached, stored in the incident's
 //! `metadata_json`) and `(cluster, server, group id)` for an AND-group. The state is the
 //! `incidents` table itself (there is no in-memory map, so a restart changes nothing); the
-//! window stays the cooldown of the rule or group about to fire, at least 60 s. Consequence,
+//! window stays the cooldown of the rule or group about to fire, at least 60 s
+//! (`effective_cooldown_secs`, VEZHA-113: the ONE definition, used by firing, the metric snapshots
+//! and auto-resolve alike; an incident with no rule to ask, a deleted rule or a group incident,
+//! closes after `ORPHAN_GRACE_SECS`, 300 s). Consequence,
 //! intended: a server with several breaching rules now opens one incident per rule (and, over
 //! several messages, per dimension), so the alert volume for such servers rises.
 //! The check and the insert of one key are serialised across connections (replicas) by an
@@ -224,7 +227,7 @@ impl Verdicts {
     ///   incident from before VEZHA-110 has no dimension and needs the whole rule clear;
     /// * an incident with no rule to evaluate (a deleted rule, VEZHA-113; no readable metadata;
     ///   a group incident, which carries no rule id, VEZHA-111): there is no condition to be
-    ///   indeterminate about, so it is resolved exactly as before this ticket.
+    ///   indeterminate about, so it is resolved once it is past `ORPHAN_GRACE_SECS`.
     fn may_resolve(&self, rule_id: Option<Uuid>, metadata_json: Option<&str>) -> bool {
         let Some(rule_id) = rule_id else {
             return true;
@@ -293,6 +296,43 @@ fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -
         }
         CooldownKey::Group { group_id } => text("group_id") == Some(group_id.to_string().as_str()),
     }
+}
+
+/// The shortest cooldown window the evaluator uses, in seconds (VEZHA-113: the one constant).
+const MIN_COOLDOWN_SECS: i32 = 60;
+
+/// How long an incident that has NO RULE to ask stays open before auto-resolve may close it, in
+/// seconds (VEZHA-113: the orphan grace, kept at the 300 s that was a literal in two places of the
+/// resolve query). No rule means: the rule was deleted, the incident is a group incident (its
+/// metadata carries only the group id, VEZHA-111, so the join finds no rule), or its metadata is
+/// missing or unreadable. It is kept, and not replaced by "close at the next evaluation", because
+/// a group incident takes the same road and closing those at once would shorten the life of every
+/// group incident from 300 s to one message; telling a deleted rule from a group incident would
+/// mean reading the group metadata, which VEZHA-111 owns. The grace is at least
+/// `MIN_COOLDOWN_SECS`, so it is never shorter than any rule's window.
+const ORPHAN_GRACE_SECS: i32 = 300;
+const _: () = assert!(ORPHAN_GRACE_SECS >= MIN_COOLDOWN_SECS);
+
+/// THE effective cooldown of a rule or group, in seconds: what it is configured with, at least
+/// `MIN_COOLDOWN_SECS`. Firing (`fire_incident`, `fire_group_incident`), the window of the metric
+/// snapshots (`copy_metric_snapshots`) and auto-resolve (`resolve_window_secs`) all go through
+/// this function, so an incident closes no earlier than the rule could fire again (VEZHA-113: it
+/// used to close after the RAW value, 10 s for a 10 s cooldown, while firing waited 60 s).
+fn effective_cooldown_secs(configured: i32) -> i32 {
+    configured.max(MIN_COOLDOWN_SECS)
+}
+
+/// How long an open incident must have been running before auto-resolve may close it:
+/// `rule_cooldown` is the cooldown of the incident's rule as stored (`None`: there is no rule,
+/// see `ORPHAN_GRACE_SECS`).
+fn resolve_window_secs(rule_cooldown: Option<i32>) -> i32 {
+    rule_cooldown.map_or(ORPHAN_GRACE_SECS, effective_cooldown_secs)
+}
+
+/// Is an incident that started `age_secs` ago (by the database clock) past its resolve window?
+/// Strictly past, as the `started_at < NOW() - window` of the query it replaces was.
+fn is_past_resolve_window(age_secs: f64, rule_cooldown: Option<i32>) -> bool {
+    age_secs > f64::from(resolve_window_secs(rule_cooldown))
 }
 
 /// Is there a MetricAlert incident of this (cluster, server) started inside the last
@@ -1086,8 +1126,8 @@ async fn fire_incident(
     dim_hash: &str,
 ) {
     // Cooldown check: per (server, rule, dimension), not per server (VEZHA-110). The window is
-    // the cooldown of the rule about to fire, at least 60 s (unchanged).
-    let cooldown_secs = rule.cooldown_seconds.max(60);
+    // the cooldown of the rule about to fire, at least 60 s (`effective_cooldown_secs`).
+    let cooldown_secs = effective_cooldown_secs(rule.cooldown_seconds);
     let key = CooldownKey::Rule {
         rule_id: rule.id,
         dim_hash,
@@ -1234,7 +1274,7 @@ async fn copy_metric_snapshots(
     cooldown_seconds: i32,
 ) {
     // Copy cooldown worth of data (covers before + after incident)
-    let secs = (cooldown_seconds.max(60)) as f64;
+    let secs = f64::from(effective_cooldown_secs(cooldown_seconds));
     let sid = server_id.to_string();
     let rows = metrics_db
         .query(
@@ -1349,8 +1389,8 @@ async fn fire_group_incident(
     severity: Severity,
 ) {
     // Cooldown check per (server, group) (VEZHA-110); the window is the group's cooldown, at
-    // least 60 s (unchanged).
-    let cooldown_secs = group.cooldown_seconds.max(60);
+    // least 60 s (`effective_cooldown_secs`).
+    let cooldown_secs = effective_cooldown_secs(group.cooldown_seconds);
     let key = CooldownKey::Group { group_id: group.id };
     let lock_name = cooldown_lock_name(cluster_id, server_id, &key);
     let locked = lock_cooldown(db, &lock_name).await;
@@ -1432,17 +1472,15 @@ async fn resolve_stale_incidents(
     let active = db
         .query(
             "SELECT i.id, i.metadata_json, i.started_at, \
-                    COALESCE(ar.cooldown_seconds, 300) AS cooldown_seconds, \
+                    ar.cooldown_seconds AS rule_cooldown_seconds, \
+                    EXTRACT(EPOCH FROM (NOW() - i.started_at))::DOUBLE PRECISION AS age_secs, \
                     ar.id AS rule_id \
              FROM incidents i \
              LEFT JOIN alert_rules ar \
                ON ar.id::TEXT = (i.metadata_json::JSONB ->> 'rule_id') \
              WHERE i.cluster_id = $1 AND i.server_id = $2 \
              AND i.ended_at IS NULL \
-             AND i.type = 'MetricAlert' \
-             AND i.started_at < NOW() - make_interval(\
-               secs => COALESCE(ar.cooldown_seconds, 300)\
-               ::DOUBLE PRECISION)",
+             AND i.type = 'MetricAlert'",
             &[&cluster_id, &telemetry.server_id],
         )
         .await;
@@ -1458,6 +1496,14 @@ async fn resolve_stale_incidents(
     for row in &active {
         let incident_id: Uuid = row.get("id");
         let rule_id: Option<Uuid> = row.try_get("rule_id").ok().flatten();
+
+        // Not before the window of the incident's rule (`resolve_window_secs`: the same effective
+        // cooldown as firing; the orphan grace when there is no rule), VEZHA-113.
+        let rule_cooldown: Option<i32> = row.try_get("rule_cooldown_seconds").ok().flatten();
+        let age_secs: f64 = row.try_get("age_secs").unwrap_or(0.0);
+        if !is_past_resolve_window(age_secs, rule_cooldown) {
+            continue;
+        }
 
         // Only a series this message found clear is resolved (VEZHA-133); a breaching or an
         // indeterminate one stays open.
