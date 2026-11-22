@@ -97,6 +97,42 @@ reaches the raw stderr of a passing test (a child run of the test binary), and t
 such as `postgres`; the role needs `CREATEDB`). It is used only to find the server
 and to create/drop databases; tests never run against that database itself.
 
+**Loopback guard (VEZHA-101).** The harness creates and drops databases, so before it
+creates anything it refuses a `VEZHA_TEST_DATABASE_URL` whose host is not loopback
+(`127.0.0.1` / any `127.x.x.x`, `localhost` in any case, `::1` / `[::1]`), or that cannot
+be parsed, or that carries a `host=` / `hostaddr=` query parameter (it would override the
+host). The refusal is one message that names the variable and the override and does NOT
+show the URL (it can carry a password), not even its host. `localhost.evil.com` and
+`127.0.0.1.evil.com` are refused: the check is on the parsed host, not a prefix. The URL
+is read twice and must pass both readings: as a textbook URL (authority, userinfo cut at
+the last `@`) AND the way the Postgres client (`tokio_postgres::Config`) really reads it,
+which cuts the userinfo at the FIRST `@` of the whole string, accepts a comma-separated
+host list and percent-decodes parameter names; so `127.0.0.1#@evil.com`,
+`localhost/db?x=a@evil.com`, `localhost:5432,evil.com:5432` and `?%68ost=evil.com` are
+refused (a password containing a raw `@` must be percent-encoded as `%40`). The string
+must also start with `postgres://` or `postgresql://` (lower case): the connect path
+reads any other string as a `;`-separated .NET-style connection string, a third reading
+in which a later `host=` wins, so the guard refuses everything else. The guard
+sits in `admin_url_from_env`, which `TestDb::create` and `create_empty` call first, and
+in `TestDb::create_from_template`, which takes the URL as an argument; a new creator
+that takes an admin URL from somewhere else must call `refuse_non_loopback` itself. A
+disposable server that is legitimately NOT on loopback (a container name or bridge IP on
+a Docker network, a CI service host) needs the explicit override
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` next to `VEZHA_TEST_DATABASE_URL`; any other value
+keeps the guard on. Never set it for a server that holds data you want to keep. The
+guard is the pure function `pg_test_harness::loopback_problem`, unit-tested in the plain
+tier without a database.
+
+**Create-licence start date (VEZHA-101).** A licence created without `startDate` (the
+field absent or `null`) starts on the day after the database's today; the case
+`a_licence_without_a_start_date_starts_tomorrow_in_utc` (DB tier, database in UTC) pins
+that to tomorrow in UTC and accepts either side of a UTC midnight. It has no snapshot.
+The fixed `2030-01-01` of the admin suite's `LICENSE_BODY` stays: the body and the label
+`users on Level360 until 2030` are recorded in four existing snapshots, so a relative
+date would change them. The ticket's old item about a negative or absurd licence duration
+panicking the handler is obsolete: VEZHA-130 and VEZHA-79 fixed it (the duration is
+validated before any arithmetic, and the tests there pin the answers).
+
 Use a superuser (the scripts' `postgres`) on a shared server: the template is owned
 by whichever role built it, and a role that is only `CREATEDB` can clone it but then
 gets `permission denied` on the cloned tables.

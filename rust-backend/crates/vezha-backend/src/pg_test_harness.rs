@@ -88,15 +88,127 @@ pub(crate) fn business_template_name() -> String {
     template_name_for(BUSINESS_SCHEMA_SQL)
 }
 
-/// Reads the admin URL from the environment.
+/// Environment variable that lets the harness use a server that is not on the loopback interface
+/// (VEZHA-101). The value `1` allows it; anything else (or unset) keeps the guard on.
+pub(crate) const ALLOW_REMOTE_ENV: &str = "VEZHA_TEST_DATABASE_ALLOW_REMOTE";
+
+/// The host part of a `postgres://` URL, lower-cased: the userinfo (everything up to the last `@` of
+/// the authority), the port, the path, the query and the fragment are cut away; an IPv6 literal loses
+/// its brackets. `None` when the string has no `scheme://` or the authority is empty.
+fn url_host(url: &str) -> Option<String> {
+    let (_scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split_once(']')?.0
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Whether the query part of the URL carries a `host=` or `hostaddr=` parameter, which the Postgres
+/// client lets override the host of the authority (so the authority alone would prove nothing).
+fn url_query_overrides_host(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or_default();
+    query.split('&').any(|pair| {
+        let key = pair
+            .split('=')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        key == "host" || key == "hostaddr"
+    })
+}
+
+/// Whether the Postgres CLIENT, parsing the URL the way it really connects, would reach loopback
+/// only: every host is a TCP `localhost` or a loopback IP, every `hostaddr` is a loopback IP, there
+/// is at least one host. This parser (`tokio_postgres::Config`) differs from a textbook URL parser:
+/// it cuts the userinfo at the FIRST `@` of the whole string (so an `@` in the path, the query or
+/// after a `#` starts the real host), it accepts a comma-separated host list with a port after each
+/// host, and it percent-decodes the parameter names (`?%68ost=`). A guard that reads the host
+/// differently from the client is bypassable, so the guard asks the client (VEZHA-101 QA).
+fn client_reaches_loopback_only(url: &str) -> bool {
+    use tokio_postgres::config::Host;
+    let Ok(config) = url.parse::<tokio_postgres::Config>() else {
+        return false;
+    };
+    let loopback_name = |name: &str| {
+        name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    !config.get_hosts().is_empty()
+        && config
+            .get_hosts()
+            .iter()
+            .all(|host| matches!(host, Host::Tcp(name) if loopback_name(name)))
+        && config.get_hostaddrs().iter().all(|ip| ip.is_loopback())
+}
+
+/// The loopback guard (VEZHA-101), a pure function on strings so it needs no database. The harness
+/// CREATES and DROPS databases, so it must never be pointed at a shared or production server by a
+/// stray `VEZHA_TEST_DATABASE_URL`. `None` when the URL names a loopback host (`localhost`, an
+/// IPv4 `127.x.x.x`, `::1`) or when `allow_remote` is set; otherwise the refusal. The message names
+/// the variable and the override but never the URL (it can carry a password), not even its host.
+pub(crate) fn loopback_problem(admin_url: &str, allow_remote: bool) -> Option<String> {
+    if allow_remote {
+        return None;
+    }
+    // Both readers must agree: the textbook reading (authority, userinfo cut at the last `@`) AND
+    // the client's own reading (`client_reaches_loopback_only`); the stricter one wins.
+    // And the string must start with one of the two URL prefixes: `connect_postgres` hands exactly
+    // those to the client unchanged, and reads any other string as a `;`-separated .NET-style
+    // connection string (`normalize_pg_connection_string`), a THIRD reading in which a later
+    // `host=` wins: `host=localhost application_name=x;host=evil.example;dbname=a;user=b;x=://localhost/`
+    // looks loopback to both readers above and connects to evil.example (VEZHA-101 TL).
+    let url_prefix = admin_url.starts_with("postgres://") || admin_url.starts_with("postgresql://");
+    let loopback = url_prefix
+        && client_reaches_loopback_only(admin_url)
+        && !url_query_overrides_host(admin_url)
+        && url_host(admin_url).is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+    if loopback {
+        return None;
+    }
+    Some(format!(
+        "{ADMIN_URL_ENV} does not point at a loopback host (127.0.0.1, localhost or ::1), or could \
+         not be parsed, and this harness creates and drops databases, so it refuses to touch that \
+         server (the URL is not shown: it can contain a password). Use a disposable local \
+         Postgres, or, for a throwaway server you own on another host (a container name on a \
+         docker network, a CI service host), set {ALLOW_REMOTE_ENV}=1 (see rust-backend/TESTING.md)"
+    ))
+}
+
+/// Reads the admin URL from the environment and applies the loopback guard BEFORE anything is
+/// created (every way to make a test database starts here).
 pub(crate) fn admin_url_from_env() -> Result<String> {
-    std::env::var(ADMIN_URL_ENV).map_err(|_| {
+    let url = std::env::var(ADMIN_URL_ENV).map_err(|_| {
         anyhow!(
             "set {ADMIN_URL_ENV} to the admin URL of a disposable Postgres, e.g. \
              postgres://postgres@127.0.0.1:54330/postgres \
              (start one with scripts/test-db.ps1 or scripts/test-db.sh start; see rust-backend/TESTING.md)"
         )
-    })
+    })?;
+    refuse_non_loopback(&url)?;
+    Ok(url)
+}
+
+/// The loopback guard with the override read from the environment (only the exact value `1`).
+fn refuse_non_loopback(admin_url: &str) -> Result<()> {
+    let allow_remote = std::env::var(ALLOW_REMOTE_ENV).is_ok_and(|v| v == "1");
+    match loopback_problem(admin_url, allow_remote) {
+        Some(problem) => bail!("{problem}"),
+        None => Ok(()),
+    }
 }
 
 /// Same server and credentials as `admin_url`, different database: swaps the
@@ -477,6 +589,9 @@ impl TestDb {
         template: &str,
         schema_sql: &str,
     ) -> Result<TestDb> {
+        // This creator takes the URL as an argument, so the guard cannot rely on `admin_url_from_env`
+        // (VEZHA-101 TL): the same check, before anything is connected to or created.
+        refuse_non_loopback(admin_url)?;
         Self::create_from_template_checked(
             admin_url,
             template,
@@ -875,6 +990,192 @@ mod tests {
             "postgres://u@h:1/x?sslmode=disable"
         );
         assert!(url_for_database("host=h dbname=postgres", "x").is_err());
+    }
+
+    /// The loopback guard (VEZHA-101) is a pure function on URL strings: no database needed.
+    #[test]
+    fn the_loopback_guard_accepts_loopback_hosts_and_refuses_the_rest_without_echoing_the_url() {
+        for ok in [
+            "postgres://postgres@127.0.0.1:54330/postgres",
+            "postgresql://postgres@localhost/postgres",
+            "postgres://postgres@[::1]:5432/postgres",
+            "postgres://postgres@[::1]/postgres",
+            "postgres://postgres@LOCALHOST:5432/postgres",
+            "postgres://u:p%40ss@127.0.0.1:5432/postgres?sslmode=disable",
+            "postgres://127.0.0.1",
+        ] {
+            assert_eq!(loopback_problem(ok, false), None, "{ok}");
+        }
+        for bad in [
+            "postgres://postgres@db.example.com:5432/postgres",
+            "postgres://postgres@v101-pg:5432/postgres",
+            "postgres://postgres@172.17.0.2:5432/postgres",
+            "postgres://postgres@localhost.evil.com/postgres",
+            "postgres://postgres@127.0.0.1.evil.com/postgres",
+            "postgres://127.0.0.1@evil.com/postgres",
+            "postgres://localhost:5432@evil.com/postgres",
+            "postgres://postgres@evil.com/127.0.0.1",
+            "postgres://postgres@evil.com/postgres?x=127.0.0.1",
+            "postgres://postgres@[::2]/postgres",
+            "postgres://postgres@127.0.0.1,evil.com/postgres",
+            "postgres://postgres@localhost/postgres?host=evil.com",
+            "postgres://postgres@localhost/postgres?sslmode=disable&hostaddr=10.0.0.9",
+            "postgres:///postgres",
+            "host=localhost dbname=postgres",
+            "not a url at all",
+            "",
+        ] {
+            let problem = loopback_problem(bad, false).unwrap_or_else(|| panic!("allowed: {bad}"));
+            assert!(problem.contains(ADMIN_URL_ENV) && problem.contains(ALLOW_REMOTE_ENV));
+            for secret in ["evil", "v101-pg", "172.17", "example.com", "p%40ss"] {
+                assert!(!problem.contains(secret), "the refusal echoes {secret}");
+            }
+        }
+        // a password in a refused URL never reaches the message
+        let leaky = "postgres://admin:hunter2@db.internal:5432/postgres";
+        let problem = loopback_problem(leaky, false).unwrap();
+        assert!(!problem.contains("hunter2") && !problem.contains("db.internal"));
+    }
+
+    /// VEZHA-101 QA: the guard must read the URL the way the Postgres client does, or it can be
+    /// bypassed. `tokio_postgres` cuts the userinfo at the FIRST `@` of the whole string (an `@` in
+    /// the path, the query or after a `#` starts the real host), takes a comma-separated host list
+    /// with a port after each host, and percent-decodes parameter names. Every URL below connects the
+    /// client to `evil.example` (first or on fallback) while its authority alone looks like loopback.
+    #[test]
+    fn the_loopback_guard_cannot_be_bypassed_by_a_url_the_client_reads_differently() {
+        for bad in [
+            "postgres://127.0.0.1#@evil.example/postgres",
+            "postgres://localhost/postgres?application_name=x@evil.example",
+            "postgres://localhost/postgres@evil.example",
+            "postgres://u:p@ss@localhost:5432/postgres",
+            "postgres://localhost:5432,evil.example:5432/postgres",
+            "postgres://127.0.0.1:5432,evil.example/postgres",
+            "postgres://[::1]:5432,evil.example:5432/postgres",
+            "postgres://[::1]x/postgres",
+            "postgres://localhost/postgres?%68ost=evil.example",
+            "postgres://localhost/postgres?%68ostaddr=10.0.0.9",
+            "postgres://localhost/postgres?hostaddr=10.0.0.9",
+            "postgres://127.0.0.1:5432/postgres?host=localhost,evil.example",
+            // not a URL: `connect_postgres` reads such a string as a `;`-separated .NET-style
+            // connection string, where the later `host=` wins (VEZHA-101 TL)
+            "host=localhost application_name=x;host=evil.example;dbname=a;user=b;x=://localhost/",
+            " postgres://localhost/postgres",
+            "POSTGRES://localhost/postgres",
+            "Host=localhost;Database=a;Username=b;x=://localhost/",
+        ] {
+            let problem = loopback_problem(bad, false).unwrap_or_else(|| panic!("allowed: {bad}"));
+            assert!(!problem.contains("evil") && !problem.contains("10.0.0.9"));
+        }
+        // and what is accepted really is loopback to the client
+        for ok in [
+            "postgres://postgres@127.0.0.1:54330/postgres",
+            "postgres://postgres@[::1]:5432/postgres",
+            "postgres://postgres@LOCALHOST/postgres?sslmode=disable",
+            "postgres://u:p%40ss@127.0.0.1:5432/postgres",
+        ] {
+            assert_eq!(loopback_problem(ok, false), None, "{ok}");
+            assert!(client_reaches_loopback_only(ok), "{ok}");
+        }
+    }
+
+    /// The explicit override lets every host through (VEZHA-101), and only it does.
+    #[test]
+    fn the_loopback_guard_override_allows_other_hosts() {
+        for url in [
+            "postgres://postgres@db.example.com:5432/postgres",
+            "postgres://postgres@v101-pg:5432/postgres",
+            "postgres://postgres@127.0.0.1.evil.com/postgres",
+            "junk",
+        ] {
+            assert_eq!(loopback_problem(url, true), None, "{url}");
+            assert!(loopback_problem(url, false).is_some(), "{url}");
+        }
+    }
+
+    /// The URL parsing under the guard: userinfo, port, IPv6 brackets, query, case.
+    #[test]
+    fn the_loopback_guard_parses_userinfo_port_ipv6_and_query() {
+        assert_eq!(url_host("postgres://h/db").as_deref(), Some("h"));
+        assert_eq!(url_host("postgres://u:p@H:5432/db").as_deref(), Some("h"));
+        assert_eq!(url_host("postgres://u:p@w@h:5432/db").as_deref(), Some("h"));
+        assert_eq!(url_host("postgres://[::1]:5432/db").as_deref(), Some("::1"));
+        assert_eq!(
+            url_host("postgres://u@[::1]/db?x=1").as_deref(),
+            Some("::1")
+        );
+        assert_eq!(url_host("postgres://h?x=1").as_deref(), Some("h"));
+        assert_eq!(url_host("postgres:///db"), None);
+        assert_eq!(url_host("postgres://[::1/db"), None);
+        assert_eq!(url_host("no scheme"), None);
+        assert!(url_query_overrides_host("postgres://h/db?a=1&Host=x"));
+        assert!(!url_query_overrides_host(
+            "postgres://h/db?ahost=1&sslmode=disable"
+        ));
+        assert!(!url_query_overrides_host("postgres://h/db"));
+    }
+
+    /// `admin_url_from_env` applies the guard before it hands out a URL, and the error does not carry
+    /// the URL. Runs in a child process: the environment is global to the test binary.
+    #[test]
+    fn admin_url_from_env_refuses_a_remote_host_before_anything_is_created() {
+        const CHILD: &str = "VEZHA_101_GUARD_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            let outcome = admin_url_from_env();
+            match outcome {
+                Ok(_) => println!("GUARD_ALLOWED"),
+                Err(err) => {
+                    let text = format!("{err:#}");
+                    assert!(text.contains(ALLOW_REMOTE_ENV), "{text}");
+                    assert!(!text.contains("hunter2") && !text.contains("evil.example"));
+                    // the creator that takes the URL as an argument is guarded too (VEZHA-101 TL):
+                    // it refuses at once, before it connects to anything
+                    let url = "postgres://postgres:hunter2@evil.example:5432/postgres";
+                    let created = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(TestDb::create_from_template(
+                            url,
+                            "vezha_tpl_guard",
+                            "SELECT 1",
+                        ));
+                    let text = format!("{:#}", created.err().expect("the creator must refuse"));
+                    assert!(text.contains(ALLOW_REMOTE_ENV), "{text}");
+                    assert!(!text.contains("hunter2") && !text.contains("evil.example"));
+                    println!("GUARD_REFUSED");
+                }
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let run = |allow: Option<&str>| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "pg_test_harness::tests::admin_url_from_env_refuses_a_remote_host_before_anything_is_created",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(
+                ADMIN_URL_ENV,
+                "postgres://postgres:hunter2@evil.example:5432/postgres",
+            )
+            .env_remove(ALLOW_REMOTE_ENV);
+            if let Some(v) = allow {
+                cmd.env(ALLOW_REMOTE_ENV, v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(run(None).contains("GUARD_REFUSED"));
+        assert!(run(Some("yes")).contains("GUARD_REFUSED"));
+        assert!(run(Some("1")).contains("GUARD_ALLOWED"));
     }
 
     /// A server below the need is refused with ONE message that says what was found, what is needed
