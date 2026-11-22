@@ -4505,6 +4505,61 @@ async fn the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_
     }
 }
 
+/// VEZHA-143 QA: a token in the query string of the dashboard upgrade reaches no log line. The
+/// capture is at TRACE level (every level of every crate in the process, not only the warnings the
+/// other suites read), on this thread (the tests run on a current-thread runtime and the socket
+/// server is a task of it). Neither the whole token nor any of its three segments may appear;
+/// a canary line proves the capture is attached.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let admin_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()));
+    let owner_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Owner, built.fixture.as_ref()));
+    let ip = vec![("x-forwarded-for".to_string(), next_client_ip())];
+
+    let log = super::auth_db_outage_tests::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::warn!("vezha143-log-canary");
+
+    for token in [&admin_token, &owner_token] {
+        let path = format!("{DASHBOARD}?token={token}");
+        let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
+            panic!("the dashboard opened for a token in the query string");
+        };
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+    let text = log.text();
+    assert!(
+        text.contains("vezha143-log-canary"),
+        "the capture is attached"
+    );
+    for token in [&admin_token, &owner_token] {
+        assert!(
+            !text.contains(token.as_str()),
+            "a whole token is in the log"
+        );
+        for segment in token.split('.').filter(|segment| segment.len() >= 16) {
+            assert!(
+                !text.contains(segment),
+                "a segment of a token is in the log: {segment}"
+            );
+        }
+    }
+}
+
 // ---- the dashboard ----------------------------------------------------------
 
 #[tokio::test]

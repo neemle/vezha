@@ -3195,8 +3195,25 @@ token since TASK-039-D and the browser sends the `auth_token` cookie on the same
   `the_dashboard_takes_the_header_or_cookie_credential_of_the_tunnels_and_a_query_token_never_decides` (the
   accepted and refused credentials). The first was red on a build of the previous tip (the query token upgraded) and
   green on the fix; the snapshots needed no re-recording (the refusal answer was already the pinned one).
-* The token never reaches a log line: the dashboard handler does not touch the query, and the only code that logs a
-  request line (`request.uri().path()`) logs the path.
+* The token never reaches a log line: the dashboard handler does not touch the query. There is NO request-line
+  logger in the process (no tower-http trace layer; the only `request.uri().path()` is in `csrf_guard`, which reads
+  the path to decide and logs nothing), so the first version of this sentence ("the code that logs a request line
+  logs the path") named code that does not exist. QA proved the outcome instead:
+  `a_token_in_the_query_of_the_dashboard_upgrade_reaches_no_log_line` captures every level (TRACE) of every crate on
+  the test thread during two query-token upgrades (a platform admin's token and a non-admin's) and asserts neither
+  the token nor any 16-character-or-longer segment of it appears (a canary line proves the capture is attached);
+  planted failure: a `warn!` of the request URI in the handler fails it. The access log of the reverse proxy in
+  front of the process (outside this repository, `stack/` configures none) is a different log: a client that still
+  sends `?token=` would have it recorded there.
+* Owner notes (not changed here, outside the dashboard socket): the `token` field of `LiveTelemetryQuery`,
+  `HistoricalMetricsStreamQuery` and `StreamingTokenQuery` is deserialised and then ignored by
+  `extract_streaming_token` (dead, harmless); `swagger.json` still documents `?token=` ("Authenticate via ?token=
+  query parameter" and a `token` query parameter) on the live-telemetry SSE stream and the docker-exec, terminal
+  and VNC tunnels, which refuse it: the documentation is stale for those four routes (fixing it re-records the
+  `swagger_spec` pin). No other handler reads a credential from the query string (every `Query<..>` extractor of
+  `main.rs` was read; the other two `HashMap` queries read only `tail` and `from` / `to`); the frontend builds no
+  `?token=` URL (`WebSocketService.buildUrl`, the `EventSource` calls) and nothing in `scripts/`, `tests/`, `ci/`,
+  `stack/`, `docker/` or `agent/` uses `?token=` against the backend.
 
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
