@@ -10022,3 +10022,112 @@ ANALYZE alert_rules;
         }
     }
 }
+
+// ---- VEZHA-124 QA: what the dev tests left unproven ---------------------------------------------
+
+/// The failing audit insert is part of the one statement (documented in TESTING.md as a
+/// deliberate change: it used to be only counted): the acknowledge answers the database error and
+/// NOTHING is acknowledged, no event, no audit row; once the table works the same call succeeds.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_insert_fails_the_acknowledge_and_acknowledges_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let before = ack_footprint(&built).await;
+    run_sql(
+        &built,
+        "CREATE FUNCTION vezha124_fail_audit() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN RAISE EXCEPTION 'planted audit failure'; END $f$; \
+         CREATE TRIGGER vezha124_fail_audit BEFORE INSERT ON audit_log \
+         FOR EACH ROW EXECUTE FUNCTION vezha124_fail_audit();",
+    )
+    .await;
+    let failed = ack(&built, Who::Manager, ACK_TARGETED).await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.text()
+    );
+    assert_eq!(code_of(&failed).as_deref(), Some("0x00FF0002"));
+    assert!(
+        !failed.text().contains("planted"),
+        "the database's text is not shown: {}",
+        failed.text()
+    );
+    assert_eq!(acked_state(&built, ACK_TARGETED).await, "- -");
+    assert_eq!(ack_footprint(&built).await, before, "nothing is written");
+    run_sql(&built, "DROP TRIGGER vezha124_fail_audit ON audit_log").await;
+    let ok = ack(&built, Who::Manager, ACK_TARGETED).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(
+        ack_rows_of(&built, ACK_TARGETED).await,
+        ("1".into(), "1".into())
+    );
+}
+
+/// A hidden incident answers with every header of the unknown id's answer, not only the content
+/// type (`wire_bytes` compares status, content type and body).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_hidden_incident_answers_the_acknowledge_with_every_header_of_an_unknown_id() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    let headers = |response: &HttpResponse| {
+        let mut all: Vec<(String, Vec<u8>)> = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.as_str() != "date")
+            .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+            .collect();
+        all.sort();
+        all
+    };
+    let unknown = call(&built, Some(Who::Manager), "POST", ACK_UNKNOWN_PATH, None).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert!(headers(&unknown).len() >= 2, "{:?}", headers(&unknown));
+    let hidden = ack(&built, Who::Manager, ACK_NOBODYS).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+    assert_eq!(headers(&hidden), headers(&unknown));
+    assert_eq!(hidden.body, unknown.body);
+}
+
+/// An ended incident is acknowledged AFTER its `AutoResolved` event: the events route lists the
+/// resolution first and the acknowledgement last, and the resolution is not touched.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn acknowledging_an_ended_incident_lists_its_event_after_the_resolution() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, ACK_WORLD_SQL).await;
+    run_sql(
+        &built,
+        &format!(
+            "INSERT INTO incident_events (id, incident_id, event_type, message, created_at) \
+             VALUES (gen_random_uuid(), '{ACK_TARGETED_ENDED}', 'AutoResolved', \
+                     'Metric returned to normal range', NOW() - interval '30 minutes')"
+        ),
+    )
+    .await;
+    let events_path = format!("/api/clusters/{{cluster_id}}/incidents/{ACK_TARGETED_ENDED}/events");
+    let before = call(&built, Some(Who::Manager), "GET", &events_path, None)
+        .await
+        .json();
+    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
+    let ok = ack(&built, Who::Manager, ACK_TARGETED_ENDED).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert!(ok.json()["endedAt"].is_string());
+    let after = call(&built, Some(Who::Manager), "GET", &events_path, None)
+        .await
+        .json();
+    let kinds: Vec<&str> = after
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["AutoResolved", "Acknowledged"], "{after}");
+    assert_eq!(after[0], before[0], "the resolution is untouched");
+}
