@@ -7175,3 +7175,6 @@ mod mint_token_tests;
 
 #[cfg(test)]
 mod ingest_gate_binding_tests;
+
+#[cfg(test)]
+mod stream_cleanup_order_tests;

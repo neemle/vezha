@@ -783,6 +783,54 @@ fn no_caller_waits_unbounded_for_room_in_an_agents_channel() {
     }
 }
 
+/// VEZHA-200 TL: the pin above counts `.send(Ok(` and `tx.send(message)` only; an unbounded
+/// `.send(Err(..))`, a send of another variable's name, a `reserve()` or a `blocking_send` would
+/// pass it. This one lists EVERY line of the production code that can wait for room in a
+/// channel or hand a message over, and fails on any line that is not in the list. A new send
+/// must either go through `send_bounded` (it then adds no line of this kind) or be added here,
+/// with the reason, by the one who adds it.
+#[test]
+fn every_send_that_can_wait_in_the_hub_is_on_the_known_list() {
+    let source = code_only(production_source());
+    let mut found: Vec<String> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.contains(".send(")
+                || line.contains(".send_timeout(")
+                || line.contains(".reserve(")
+                || line.contains(".reserve_owned(")
+                || line.contains(".try_reserve")
+                || line.contains("blocking_send(")
+                || line.contains("send_many(")
+        })
+        .filter(|line| !line.starts_with("pub(crate) fn ") && !line.starts_with("fn "))
+        .map(str::to_string)
+        .collect();
+    found.sort();
+    let mut known = vec![
+        // notify_replaced_stream: the messages of a replaced or stopped stream, in a task under
+        // `tokio::time::timeout(EVICTION_SEND_TIMEOUT, ..)`
+        "if tx.send(message).await.is_err() {",
+        // the command waiter's oneshot (no channel to wait in)
+        "let _ = tx.send(result);",
+        // the handler's oneshot of the registration (no channel to wait in)
+        "let _ = registered_tx.send(());",
+        // the welcome of a stream: a channel that has just been made (2048 free slots)
+        "tx.send(Ok(msg))",
+        // send_bounded: the ONE bounded wait for an agent's channel
+        "match tx.send_timeout(message, self.agent_send_timeout()).await {",
+        // the delivery to a browser tunnel's consumer: bounded by the tunnel bound (VEZHA-241)
+        ".send_timeout(data, self.tunnel_send_timeout())",
+    ];
+    known.sort_unstable();
+    assert_eq!(
+        found, known,
+        "a send that can wait was added to or removed from grpc_modes.rs: a send to an agent must \
+         go through AgentHub::send_bounded; any other must be justified in this list"
+    );
+}
+
 #[test]
 fn the_stream_task_makes_its_drop_guard_before_anything_that_can_panic() {
     let source = code_only(production_source());

@@ -7827,11 +7827,11 @@ Decisions to record (all are working policy of this ticket, the owner may change
 - Unbounded sends left on purpose: the welcome of a fresh channel (`send_welcome`), and
   `notify_replaced_stream` (already bounded by `EVICTION_SEND_TIMEOUT`). A source pin
   (`agent_send_tests::no_caller_waits_unbounded_for_room_in_an_agents_channel`) fails on a new
-  unbounded `.send(Ok(` or `tx.send(message)`.
+  unbounded `.send(Ok(` or `tx.send(message)`; since the TL review a second pin lists every sending line (below).
 
 Tests (the old session's work, merged onto the tip and corrected; see the commit message):
 
-- `agent_send_tests.rs` (plain tier, no database, paused clock, TESTING rules of VEZHA-228): 27 tests.
+- `agent_send_tests.rs` (plain tier, no database, paused clock, TESTING rules of VEZHA-228): 27 tests (26 before the TL review; the text said 27, a miscount).
   Each of the seven kinds of send fails at the bound and drops its stream (the registration, sample,
   tunnel and the cancelled loop), later calls fail at once, many callers fail together at one bound, a
   slow agent that keeps reading is never dropped however many callers queue, a reader that frees a slot
@@ -7841,7 +7841,7 @@ Tests (the old session's work, merged onto the tip and corrected; see the commit
   a panic still deregisters (registration, sample, tunnels), an old stream's panic leaves the newer
   registration, the normal end runs the cleanup once, a guard dropped early runs it exactly once, no
   runtime does nothing, the slot of the stream goes back last on the normal end and on a panic
-  (`the_slot_of_the_stream_goes_back_last_on_the_normal_end_and_on_a_panic`, new in this merge); three
+  (`the_slot_of_the_stream_goes_back_last_on_the_normal_end_and_on_a_panic`, new in this merge); four
   source pins.
 - `grpc_ingress_tests.rs` (database tier, real h2 stream, `FakeAgent::stop_reading`): an agent that
   stops reading fails its caller at the bound and loses its stream and registers again; a slow agent
@@ -7895,6 +7895,68 @@ QA of VEZHA-200 (two defects fixed, five cases added):
   stuck agent is found by its next flood, not by the clock); the h2 stream of a dropped stuck agent stays open on
   the server until the agent reads or its connection dies (the DB test shows it ends on `start_reading`), while its
   ingress slot is already back.
+
+TL review of VEZHA-200 (release owner; the code was read against the agent's own read loop, `agent/src/grpc/stream.rs`,
+and the tonic 0.14.9 / hyper 1.12.0 / h2 0.4.20 sources of the lockfile). No defect in the change itself; one pin
+widened. Decisions and owner notes:
+
+- **The 30 s threshold is safe for a healthy, busy agent, and the evidence is stronger than the comment says.** The
+  channel is not the first buffer: the server's h2 send window to an agent is the agent's `initial_stream_window_size`
+  (4 MiB per stream, 8 MiB per connection, `build_channel`), and the agent returns window as its read loop polls the
+  stream. An agent that stops reading therefore first absorbs about 4 MiB of messages in h2 (some tens of thousands of
+  keystroke- or mouse-sized messages) before hyper stops polling the response body and the 2048-slot channel starts to
+  fill; only then does the 30 s clock of `send_bounded` start, and it restarts for as long as any send gets in. A
+  healthy agent is also not slow to read: the command arms of `serve_messages` that do real work (docker actions, the
+  integrity scans) run in `tokio::spawn` / `spawn_blocking`, so a long-running command does not stop the loop. What
+  CAN stop it is a synchronous PTY write (`PtySession::write`, `write_all` on the master: a paste into a program that
+  does not read its stdin fills the tty buffer and blocks) or an `.await` on the agent's own 2048-slot outbound queue
+  (`VncManager::start_session` sends its `Started` notice inline); an agent
+  in either state for 30 s AFTER 4 MiB and 2048 messages have piled up is wedged, not busy, and dropping its
+  registration (it shows offline, callers fail at once) is the truthful answer. At 60 mouse events of 60 bytes per
+  second that is about 20 minutes of wedge before the clock starts. Kept at 30 s.
+- **The h2 stream of a dropped stuck agent (owner note, no code change).** It cannot be reset from the service in
+  tonic 0.14: a handler gets no handle to the h2 stream (the server builder has connection-level options only,
+  `max_connection_age` among them, which would cut healthy agents too), and hyper 1.12 does not poll the response body
+  while a chunk waits for send capacity (`PipeToSendStream`), so ending or failing the body stream is not seen until
+  the agent reads. Draining the channel on the drop is not possible from outside either (the receiver is owned by the
+  body). What is left behind until the agent reads or its connection dies: up to 4 MiB in h2 and the 2048 queued
+  messages (a tunnel frame may be up to `TUNNEL_FRAME_MAX_BYTES`, so the worst case is large; as before this ticket),
+  and, when the agent reads again, those queued messages are delivered, stale keystrokes and VNC events of sessions the
+  hub has already closed among them, before the end of the stream (no stop was queued for it, its channel is full) and
+  the agent's `stop_all` on the end. Proposal for the owner (a ticket of its own): hand the response body a small
+  struct that owns the ingress slot and an "abandoned" token, so the per-peer limit counts the leftover until hyper
+  drops the body, and the body, when polled, drops what is queued instead of delivering it; this changes the slot
+  accounting that `ingress_guard.rs` and the VEZHA-153 tests pin, which is why it is not done here.
+- **Policy loop (owner note, minor).** `push_collection_config` in `run_policy_loop` is awaited without a select on
+  the loop's cancel, so a loop that is already inside a bounded send to a stuck channel ends up to one bound (30 s)
+  after the stream's end was decided, and the stream task (which awaits the loop before it returns the ingress slot)
+  is held up by the same time. The registration is gone at once (the eviction removes it itself); only the slot
+  comes back later. Not changed.
+- **504 over NATS is accepted.** The browser node's caller times out at 30 s (`0x000D0015`) at the same moment as the
+  ingress node's bound, and the drop happens all the same, so the next call gets 502 (`0x000D0014`); the 504 is the
+  honest answer for a call whose outcome on the host is unknown (`characterization.rs`), and a 502 would need the
+  bounds to differ, which gains nothing.
+- **Callers of `increment_viewers` and of the NATS config relay** wait up to the bound in `push_collection_config` for
+  a stuck agent (before: for ever), once; the relay loop of that server is delayed by the same time. Accepted.
+- **Pin widened (the only code change of this review).** `no_caller_waits_unbounded_for_room_in_an_agents_channel`
+  counted `.send(Ok(` and `tx.send(message)`, so a new `.send(Err(..))`, a send under another variable name, a
+  `reserve()` or a `blocking_send` passed it. `every_send_that_can_wait_in_the_hub_is_on_the_known_list` lists every
+  production line of `grpc_modes.rs` that sends, waits for room or reserves, and fails on any line not on its list of
+  six (two oneshots, the welcome, `notify_replaced_stream`'s task, `send_bounded`, the tunnel delivery). Note that
+  `production_source()` of `agent_send_tests.rs` cuts at `mod tests`, which `grpc_modes.rs` does not have, so it reads the
+  whole file (the inline test modules too): stricter than its comment says, never weaker.
+- **Two gaps in the dev/QA tests, found by planting and closed** (`grpc_modes/stream_cleanup_order_tests.rs`, plain
+  tier, three tests): a copy in which `CleanupParts::run` gave the ingress slot back BEFORE the registration was removed
+  passed every `agent_send` test (`the_slot_of_the_stream_goes_back_last_...` only reads the end state), and a copy in
+  which the guard no longer called `unbind_ingest_gate` passed them too (a leak of one `ingest_gates` entry per stream
+  end; the VEZHA-160 tests unbind by hand). Now: the normal end and the drop guard of a panicked task each leave
+  `ingest_gates` empty, and the slot is still counted while the registration's removal is held up behind a parked
+  `store_telemetry` (the `connections` read lock), and gone after.
+- Planted by the TL review (copy, none kept): a timed-out waiter that ignores the progress counter (1 test fails), the
+  drop guard that does not run the cleanup (4), the eviction that does not cancel the loop (the stuck-send tests), the
+  default bound of 300 s (1), a full channel answered with `Ok` (the stuck-send tests and the QA lock test), the slot
+  first (the new test), the gate not unbound (2 new tests), an unbounded `tx.send(Err(..))` added (only the new pin
+  fails; the old one passes).
 
 ### Authentication before extractor errors (VEZHA-94)
 
