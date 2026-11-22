@@ -3221,8 +3221,10 @@ servers answer over loopback; the answer is compared exactly and against a list 
 internal error. The log is read from the process-wide capture of `enrolment_otp_tests.rs` (a
 thread-scoped capture loses events under load, see VEZHA-165) by a span with a UUID marker; the
 server task of a gRPC call is outside the test's span, so the log is checked on `db()` and
-`db_status` called directly, and the wire answer through the servers. A source scan of the
-production part of `grpc_modes.rs` fails on any use of a `Status` constructor whose text is
+`db_status` called directly, and the wire answer through the servers. (The source scan described
+in the next two paragraphs, its allow-list and its self-test were REMOVED by VEZHA-253: a clippy
+`disallowed_methods` guard replaced them, see "Fixed gRPC answers" below. The text is kept as the
+history of the rule.) A source scan of the production part of `grpc_modes.rs` fails on any use of a `Status` constructor whose text is
 not one plain string literal (also a concatenation, `.map_err(Status::internal)`,
 `Status::from_error(e)`, a call the scan cannot read); it allows one call exactly as it is
 written: `parse_uuid` (the NAME of a request field, a constant). (It allowed a second one, the
@@ -3255,8 +3257,69 @@ or the password (the password is only ever in the string the driver parses); a t
 password-bearing string in both accepted spellings, and the log of a real run was grepped for the
 password and the host. The connection-string NORMALISER is the one place whose error text echoes
 a piece of the string (`invalid connection string segment: <segment>`); it is deterministic, so it
-can fail only on a string that was never accepted (start-up), never on a reconnect (follow-up item:
-name the position of the segment, not its text).
+can fail only on a string that was never accepted (start-up), never on a reconnect (VEZHA-253 made
+it name the position of the segment, not its text: see the next section).
+
+### Fixed gRPC answers (clippy), the connection-string error, the hub starvation test (VEZHA-253)
+
+Three independent parts, delivered in this order.
+
+**The normaliser names a position, never a segment.** `Password=ab;cd` splits at the `;` of the
+password; the segment `cd` is a password fragment, and `invalid connection string segment: cd`
+went to the start-up log (`service startup failed`). The error is now `invalid connection string:
+segment <n> has no `key=value` form`, `<n>` being the 1-based position among all `;`-separated
+segments (empty ones count, so the position matches the raw string). The other errors of the
+normaliser (`missing host|database|username in connection string`) name a key, a constant of the
+code. `connection_string_tests.rs` asserts the EXACT text of the error (`{e}`, `{e:#}`, and the
+start of `{e:?}`), of the connect path's whole chain and of the log line, for passwords with `;`,
+`=`, both quotes, a backslash, a space and unicode; the positions; and that valid strings (both
+spellings, aliases, trimming, a password with `=`, quotes and unicode) normalise byte-identically.
+No test needs a database or reads the environment. The URL spellings (`postgres://`) are passed
+to the driver untouched and are not the normaliser's. The QA of VEZHA-253 ran the real driver
+(tokio-postgres 0.7.18) against malformed values of both spellings with a password in the string:
+its parse errors name an option (`port`, `sslmode`, `host`, `connect_timeout`) or a position, never
+a value; the one word of the string it echoes is the NAME of an unknown option of a URL query
+(`unknown option `x``), which is the operator's query and never the userinfo. Two tests pin the
+exact chain of each case (a driver that starts to echo a value fails them), and one pins the
+CRLF / quoted-semicolon positions of the plain split.
+
+**The hub flag-before-close test under a starved machine.**
+`agent_hub_tests::a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set` runs at most
+1000 rounds (was 3000) and at least 200 (was 300; the dev's first value, 100, was raised by the QA
+of VEZHA-253) before its 20 s wall-clock budget ends it, and its
+bound is `STRESS_TIMEOUT` (60 s) times `max(1, 8 / available CPUs)` (a cgroup quota counts: 4 CPUs
+give 120 s). No sleep was added. The planted failure (`close_tunnels_where` storing the flag AFTER the
+sender is dropped, the old order) is caught in 149 of 1000 rounds on a quiet run (about 15 %); the
+QA measured 30 to 310 of 1000 (3 % to 31 %) in 20 runs on a shared host, all 20 caught. At the
+lowest rate a run of all 1000 rounds misses it with a probability below 1e-13 and a run cut at 200
+rounds (a starved machine) below 0.3 % (100 rounds would miss it 5 % of the time). Under `--cpus=4` with 48 busy loops the
+planted test failed on its assertion (not on the bound) in 3 of 3 runs. The unplanted base did not
+fail alone under that load (it ran into its 25 s budget); the failure the ticket describes needs the
+rest of the suite running beside it, which was not reproduced here.
+
+**A formatted gRPC answer is rejected by the clippy gate, and `fixed(..)` cannot take one.**
+`rust-backend/clippy.toml` lists every text-taking constructor of `tonic::Status` in
+`disallowed-methods` (`new`, `ok`, the sixteen code constructors, `from_error`, `try_from_error`,
+`with_details*`, `with_metadata`), and the only call left is `crate::fixed_status::fixed(code,
+&'static str)` (`#[expect(clippy::disallowed_methods)]` on its one `Status::new`): a text built at
+run time does not type-check. Sites migrated: 29 in production (27 in `grpc_modes.rs`, 2 in
+`ingress_guard.rs`) and 17 in tests (49 sites with the 3 below), all with the same code and the same
+literal, so every wire answer is byte-identical (`Status::internal(t)` is `Status::new(Code::Internal, t)`);
+`parse_uuid` took the whole literal as a `&'static str` instead of formatting the field name into
+it (`[0x000C000C] invalid cluster_id` and `... invalid server_id`, unchanged). Two test doubles
+that build a status from an error on purpose (the fake agent's decoder: 1 site; a test of the
+transport's own statuses: 2 sites) carry `#[expect(clippy::disallowed_methods, reason = ..)]`. The source scan of
+`db_outage_tests.rs` (and its allow-list, and its self-test) was removed; the source pins that read
+the text of `db()` and of the throttled-OTP answers now look for `fixed(Code::.., "..")`. A formatted
+constructor reintroduced in production is a new `clippy::disallowed_methods` group, which the clippy
+gate rejects against the baseline. The guard covers what clippy lints (every workspace member, all
+targets); `Status::from(io::Error)` and the other `From` conversions are not constructors of a
+text and stay allowed. The guard lives only in the clippy gate: a plain `cargo build` / `cargo
+test` accepts a formatted `Status::internal(format!(..))` (the removed scan ran under `cargo
+test`), and a bare `#[allow(clippy::disallowed_methods)]` bypasses it (the one in
+`crates/mock-agent/src/main.rs`, on tonic's generated client, is the only one). Also not banned:
+`Status::from(io::Error)` and `Status::from(h2::Error)`, which put the error's text on the wire
+(no caller uses them today): an owner decision whether to ban them or wrap them.
 
 ### Hello replay memory (VEZHA-159)
 
