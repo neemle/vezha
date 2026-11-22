@@ -7808,8 +7808,8 @@ Decisions to record (all are working policy of this ticket, the owner may change
   connected: ..."), which `execute_agent_command_local` maps to the existing 502 `0x000D0012`; the other
   callers answer 502 with the message as they do for "not connected". The route inventory and the
   swagger document are unchanged (100751 bytes, sha256 `77007a05...ccd8383`).
-- Lock order is unchanged: `connections` (read, released), then the NATS client of the hub (read,
-  released), then `end_registration` takes `connections` write -> `latest_telemetry` -> (released)
+- Lock order is unchanged: `connections` (read, released; the NATS client of the
+  stream's own task is cloned out of the registration there, QA), then `end_registration` takes `connections` write -> `latest_telemetry` -> (released)
   `command_waiters` -> `tunnel_senders` -> `nats_sessions`, exactly as `deregister_relaying` does. No
   send waits while a hub lock is held.
 - Double cleanup is idempotent by generation: the dropped stream's own cleanup runs after the drop and
@@ -7863,6 +7863,33 @@ Environment note: `grpc_wire_probe_tests::a_stopped_server_closes_its_listener_a
 (VEZHA-192) failed with `InactiveStreamId` in three runs in the Docker image, also on the untouched tip 8bb82bd7, and
 passed in the last full runs: a load-dependent flake, not of this ticket. Not verified here: a real agent binary against
 the 30 s bound.
+
+QA of VEZHA-200 (two defects fixed, five cases added):
+
+- **The drop of a stuck stream published its `closed` messages with the hub's `nats_for_config`**, which only
+  `run_business_api` sets: the INGRESS node (`run_ingress_mode`), the one that holds the agents' streams, never
+  does, so there the swept NATS sessions of a dropped stuck stream were forgotten without a `closed` message and
+  the stream's own cleanup (which runs after, with the real client) found nothing left to tell: the browser
+  node waited for its silence watchdog (about 209 s). `Registration` now keeps the NATS client the stream's task
+  registered with (`register_relaying`) and `evict_stuck_stream` uses that one. Pinned by
+  `tunnel_closed_tests::stuck_eviction` (both wirings: the ingress hub with no config client, and the
+  business-api hub with one; `closed` exactly once after the drop AND the stream's own cleanup, twice).
+- **`push_collection_config` held the `cluster_collectors` READ guard across its send.** With the bound that
+  is up to 30 s (before it, for ever) in which `set_cluster_collectors` (written by EVERY server's policy loop)
+  waited, and every later reader (every other server's config push) waited behind that writer. The map is read
+  into a clone now. Pinned by `agent_send_qa_tests::a_config_push_to_a_stuck_agent_does_not_hold_the_cluster_collectors_lock`.
+- `agent_send_qa_tests` (plain tier): that test; the ingress slot count over 120 mixed cycles (a stuck stream
+  dropped by its caller, a stuck stream ended first, replaced, guard dropped, panicked) returns to its baseline
+  with no peer entry left; the drop of a stuck stream racing its own cleanup and the agent's next registration
+  (multi-thread, 150 rounds, 3 callers each) never takes the newer registration down and nothing hangs.
+- Known and left (recorded, not changed): a caller that took the sender just before the drop still waits its
+  own bound (at most twice `AGENT_SEND_TIMEOUT` in all, because the stream's channel stays full while the h2
+  stream is held open by the stuck agent); a command relayed over NATS (`execute_command_via_nats` waits 30 s for
+  the reply) times out at the same instant the ingress node's send bound fires, so the browser node's caller sees
+  the 504 `0x000D0015` and not the 502; the drop is only reached after the 2048-message channel is full (an idle
+  stuck agent is found by its next flood, not by the clock); the h2 stream of a dropped stuck agent stays open on
+  the server until the agent reads or its connection dies (the DB test shows it ends on `start_reading`), while its
+  ingress slot is already back.
 
 ### Authentication before extractor errors (VEZHA-94)
 

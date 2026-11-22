@@ -470,6 +470,7 @@ async fn a_command_that_waits_for_a_registration_is_sent_to_and_recorded_for_the
             tx: new_tx,
             cancel: tokio_util::sync::CancellationToken::new(),
             progress: Arc::new(AtomicU64::new(0)),
+            nats: None,
         },
     );
     drop(held);

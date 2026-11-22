@@ -25,6 +25,9 @@ mod qa;
 /// The bound of the NATS publishes of the agent loop (VEZHA-171 QA).
 mod publish_bound;
 
+/// The drop of a stuck agent's stream tells the browser nodes of its relayed sessions (VEZHA-200 QA).
+mod stuck_eviction;
+
 /// How soon the `closed` messages must be on NATS after a stream's end.
 const SHORT_BOUND: Duration = Duration::from_secs(3);
 

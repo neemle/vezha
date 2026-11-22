@@ -190,6 +190,13 @@ struct Registration {
     /// ([`AgentHub::send_bounded`]): the channel has "stayed full for the whole bound" only when
     /// no send got in during it.
     progress: Arc<AtomicU64>,
+    /// The NATS client the stream's own task was registered with (`register_relaying`), so that
+    /// the drop of a stuck stream ([`AgentHub::evict_stuck_stream`]) tells the browser nodes of
+    /// its relayed sessions on the SAME client as the stream's own cleanup would. The hub's
+    /// `nats_for_config` is set in business-api mode only: in ingress mode (the node that holds
+    /// the agents' streams) it is empty, and the `closed` messages of the swept sessions would
+    /// be lost (the cleanup that runs after finds nothing left to tell).
+    nats: Option<async_nats::Client>,
 }
 
 /// One browser tunnel (a terminal, VNC or docker-exec session) as the hub keeps it (VEZHA-199).
@@ -1200,8 +1207,16 @@ impl AgentHub {
         let counts = self.get_viewer_counts(server_id).await;
 
         // Start with cluster-level enabled system metrics
-        let cluster_cfg = self.cluster_collectors.read().await;
-        let cluster_collectors = cluster_cfg.get(&server_id);
+        // (cloned out: the read guard must NOT live to the send at the end of this function, which
+        // waits for room for up to the bound of `send_bounded` when the agent is stuck, and a
+        // waiting writer (`set_cluster_collectors`, run by every server's policy loop) would hold
+        // up every later reader behind it: VEZHA-200 QA)
+        let cluster_collectors = self
+            .cluster_collectors
+            .read()
+            .await
+            .get(&server_id)
+            .cloned();
 
         let mut active: Vec<i32> = Vec::new();
 
@@ -1222,7 +1237,7 @@ impl AgentHub {
         if let Some(collectors) = cluster_collectors.filter(|c| !c.is_empty()) {
             // Use cluster-configured metrics only
             for name in collectors {
-                if let Some(f) = name_to_feature(name) {
+                if let Some(f) = name_to_feature(&name) {
                     active.push(f);
                 }
             }
@@ -1438,6 +1453,7 @@ impl AgentHub {
                     tx,
                     cancel: cancel.clone(),
                     progress: Arc::new(AtomicU64::new(0)),
+                    nats: nats.clone(),
                 },
             );
             (generation, replaced)
@@ -2847,14 +2863,16 @@ impl AgentHub {
     /// stream task ending drops the request half and every sender of the response) or when it
     /// reads again, and reconnects after its fixed 5 s as a first registration.
     async fn evict_stuck_stream(&self, server_id: Uuid, generation: StreamGeneration) {
-        let cancel = self
+        let current = self
             .connections
             .read()
             .await
             .get(&server_id)
             .filter(|current| current.generation == generation)
-            .map(|current| current.cancel.clone());
-        let Some(cancel) = cancel else { return };
+            .map(|current| (current.cancel.clone(), current.nats.clone()));
+        let Some((cancel, nats)) = current else {
+            return;
+        };
         warn!(
             %server_id, generation,
             timeout_ms = self.agent_send_timeout_ms.load(Ordering::Relaxed),
@@ -2862,10 +2880,9 @@ impl AgentHub {
              agent answers the transport's pings and has stopped reading its stream)",
         );
         cancel.cancel();
-        // the node's NATS client (when it has one) so that the browser node of a NATS-relayed
-        // session of this stream is told it closed (VEZHA-240), as by the stream's own cleanup;
-        // read with no other hub lock held
-        let nats = self.nats_for_config.read().await.clone();
+        // the NATS client of the stream's own task (kept in its registration) so that the browser
+        // node of a NATS-relayed session of this stream is told it closed (VEZHA-240), as by the
+        // stream's own cleanup; no hub lock is held
         self.end_registration(server_id, generation, &nats).await;
     }
 
