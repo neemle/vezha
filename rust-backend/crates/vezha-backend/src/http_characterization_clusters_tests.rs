@@ -140,8 +140,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// a deliberate decision. Each entry names the snapshots that show it.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
-    // left deactivated on failure), 68 (otps rows left behind), 69 ({cluster_id}
-    // ignored in the path), 70 (invitations), 71 (dropped response fields),
+    // left deactivated on failure: fixed, one statement), 68 (otps rows left behind), 69 ({cluster_id}
+    // ignored in the path), 70 (invitations), 71 (dropped response fields: fixed in VEZHA-71),
     // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade sidecar/500/debug text), 75 (stats and
     // metrics without a metrics DB), 76 (licence date gap).
     (
@@ -154,20 +154,12 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- looks like a bug ---------------------------------------------------
     (
-        "assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one",
-        "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: for a platform admin (who is not subject to the licence-ownership check of VEZHA-73) a licenseId that does not exist fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic (VEZHA-67). Cluster owners and Admins no longer reach this: an unknown id is denied like a foreign one (404 0x00080039)",
-    ),
-    (
         "assign_a_licence_of_another_customer_as_platform_admin_is_accepted / matrix_post_license_assignment_of_another_customer",
         "a licence of another customer is refused for a cluster owner or Admin (404 0x00080039, VEZHA-73) but a platform admin may still attach ANY customer's licence to ANY server (201): the exemption is today's behaviour, kept on purpose and pinned; whether it is intended is a product question (a platform admin's own route, issue-license, always issues to the cluster owner)",
     ),
     (
         "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
         "server delete runs several statements without a transaction (cluster delete is one check plus a single DELETE, the rest goes by foreign-key cascade); both leave the unified `otps` rows behind (VEZHA-68;otp_type server_reconnect / cluster_join keep pointing at a deleted subject; the legacy per-table OTP rows go by foreign-key cascade)",
-    ),
-    (
-        "update_server_as_owner / pause_server_as_owner",
-        "the UPDATE ... RETURNING column list omits last_ip, has_gui and the effective licence level, so the PUT / pause responses show lastIp null, no hasGui and effectiveLicenseLevel null for a server whose GET shows them",
     ),
     // ---- access rules that look inconsistent -------------------------------
     (
@@ -1403,10 +1395,12 @@ fn license_cases() -> Vec<Case> {
         .json(r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#)
         .own_db()
         .probes(assignments),
-        // The platform admin is not asked whose licence it is, so for them an unknown
-        // id still reaches the INSERT after the active assignment was closed (VEZHA-67).
+        // The platform admin is not asked whose licence it is, but the one statement of the
+        // route inserts FROM the licence's row: an unknown id is the same 404 and the
+        // server keeps its licence (VEZHA-67; it was a 500 after the current assignment
+        // had been closed, ACTIVE 1 -> 0).
         case(
-            "assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one",
+            "assign_unknown_license_as_platform_admin_is_not_found_and_keeps_the_current_one",
             "POST",
             ASSIGNMENTS,
         )
@@ -2323,6 +2317,286 @@ async fn the_alias_of_a_server_put_follows_one_rule_for_every_value_and_every_ro
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_put_and_pause_answers_carry_the_server_exactly_as_the_get_does() {
+    // VEZHA-71 (the pinned defect found by the VEZHA-45 suite): the UPDATE ... RETURNING lists
+    // omitted last_ip and has_gui and the answer never resolved the licence level, so a client
+    // that replaced its state with the answer of a PUT or a pause lost lastIp, hasGui and
+    // effectiveLicenseLevel. Now both answer the representation of `GET .../servers/{id}`
+    // (one mapper, `server_response_db`), for every caller that may write, for a server that
+    // has the three (web: lastIp, hasGui false, a Total licence) and one that has none (db).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    const DB_SERVER: &str = "/api/clusters/{cluster_id}/servers/{db_server_id}";
+    const DB_PAUSE: &str = "/api/clusters/{cluster_id}/servers/{db_server_id}/pause";
+
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for (label, server_path, pause_path, has_them) in [
+            ("web", SERVER, PAUSE, true),
+            ("db", DB_SERVER, DB_PAUSE, false),
+        ] {
+            let cell = format!("{} / {label}", who.label());
+            // the answers of the two writes, one after the other, each compared with a GET made
+            // after it (so the pause is visible in both)
+            for (what, path, body) in [
+                ("PUT", server_path, r#"{"alias":"seventy-one"}"#),
+                ("PUT", server_path, r#"{}"#),
+                ("pause", pause_path, r#"{"platformPaused":true}"#),
+                ("unpause", pause_path, r#"{"platformPaused":false}"#),
+            ] {
+                let cell = format!("{cell} / {what} {body}");
+                let write = call(&built, Some(who), "PUT", path, Some(body)).await;
+                assert_eq!(write.status, StatusCode::OK, "{cell}: {}", write.text());
+                let read = call(&built, Some(Who::Viewer), "GET", server_path, None).await;
+                assert_eq!(read.status, StatusCode::OK, "{cell}: {}", read.text());
+                let (written, read) = (write.json(), read.json());
+                for key in ["lastIp", "hasGui", "effectiveLicenseLevel"] {
+                    assert_eq!(written.get(key), read.get(key), "{cell}: {key}");
+                }
+                // the whole representation is the one the GET gives
+                assert_eq!(written, read, "{cell}");
+                if has_them {
+                    assert_eq!(written["lastIp"], "203.0.113.10", "{cell}");
+                    assert_eq!(written["hasGui"], false, "{cell}");
+                    assert_eq!(written["effectiveLicenseLevel"], "Total", "{cell}");
+                } else {
+                    // absent, not made up: the GET shows no hasGui and null for the other two
+                    assert!(written["lastIp"].is_null(), "{cell}");
+                    assert!(written.get("hasGui").is_none(), "{cell}: {written}");
+                    assert!(written["effectiveLicenseLevel"].is_null(), "{cell}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cached_server_row_keeps_last_ip_has_gui_and_last_seen_after_a_put_or_a_pause() {
+    // VEZHA-71: both writes put the row they just updated back into the in-memory store; that
+    // row came from the RETURNING list, which dropped last_ip, has_gui and last_seen_at, so the
+    // cache lost them until the next restart.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let first = call(
+        &built,
+        Some(Who::Owner),
+        "PUT",
+        SERVER,
+        Some(r#"{"name":"web-cached"}"#),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let id: uuid::Uuid = first.json()["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the answer has the server id");
+
+    for (what, path, body) in [
+        ("PUT", SERVER, r#"{"alias":"cached"}"#),
+        ("pause", PAUSE, r#"{"platformPaused":true}"#),
+    ] {
+        let write = call(&built, Some(Who::Owner), "PUT", path, Some(body)).await;
+        assert_eq!(write.status, StatusCode::OK, "{what}: {}", write.text());
+        let store = built.app.state.store.read().await;
+        let cached = store.servers.get(&id).expect("the server is cached");
+        assert_eq!(cached.last_ip.as_deref(), Some("203.0.113.10"), "{what}");
+        assert_eq!(cached.has_gui, Some(false), "{what}");
+        assert!(cached.last_seen_at.is_some(), "{what}");
+        assert_eq!(cached.name, "web-cached", "{what}");
+    }
+    let store = built.app.state.store.read().await;
+    let cached = store.servers.get(&id).expect("the server is cached");
+    assert_eq!(cached.alias.as_deref(), Some("cached"));
+    assert!(cached.platform_paused);
+}
+
+/// VEZHA-71 QA: runs one statement (no result wanted) against the test database, `{name}` ids
+/// resolved.
+async fn exec_vezha71(built: &Built, sql: &str) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha71-qa-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .batch_execute(fixture.resolve(sql).as_str())
+        .await
+        .expect("probe statement");
+}
+
+/// VEZHA-71 QA: the answers of a PUT (alias set, empty body, alias and name together, alias
+/// cleared) and of a pause and an unpause by the owner, a cluster Admin and a platform admin,
+/// each compared whole with a GET made right after it. Returns the answer of the first write,
+/// for the caller's own expectations.
+async fn assert_writes_equal_get_vezha71(built: &Built, what: &str) -> serde_json::Value {
+    let mut first = None;
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for (kind, path, body) in [
+            ("PUT", SERVER, r#"{"alias":"qa-71"}"#),
+            ("PUT", SERVER, r#"{}"#),
+            (
+                "PUT",
+                SERVER,
+                r#"{"name":"qa-71-name","alias":"qa-71-both"}"#,
+            ),
+            ("PUT", SERVER, r#"{"alias":""}"#),
+            ("pause", PAUSE, r#"{"platformPaused":true}"#),
+            ("unpause", PAUSE, r#"{"platformPaused":false}"#),
+        ] {
+            let cell = format!("{what} / {} / {kind} {body}", who.label());
+            let write = call(built, Some(who), "PUT", path, Some(body)).await;
+            assert_eq!(write.status, StatusCode::OK, "{cell}: {}", write.text());
+            let read = call(built, Some(Who::Viewer), "GET", SERVER, None).await;
+            assert_eq!(read.status, StatusCode::OK, "{cell}: {}", read.text());
+            assert_eq!(write.json(), read.json(), "{cell}");
+            first.get_or_insert_with(|| write.json());
+        }
+    }
+    first.expect("at least one answer")
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_put_and_pause_answers_follow_the_get_whatever_the_state_of_the_licence() {
+    // VEZHA-71 QA: effectiveLicenseLevel of a write's answer is the GET's for every state of the
+    // licence the one resolver judges (expired, paused, deleted, switched off, assignment
+    // deactivated, a level nobody knows), and when the licence lookup FAILS (the table is gone
+    // from under the handler: both answer null, no 500). A client that replaces its state with
+    // the answer must never be told a level the GET would not tell.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+
+    let held = assert_writes_equal_get_vezha71(&built, "active Total").await;
+    assert_eq!(held["effectiveLicenseLevel"], "Total");
+
+    for (state, break_it, mend_it) in [
+        (
+            "expired",
+            "UPDATE licenses SET end_date = '2021-01-01' WHERE id = '{license_id}'",
+            "UPDATE licenses SET end_date = '2099-12-31' WHERE id = '{license_id}'",
+        ),
+        (
+            "paused",
+            "UPDATE licenses SET paused_at = now() WHERE id = '{license_id}'",
+            "UPDATE licenses SET paused_at = NULL WHERE id = '{license_id}'",
+        ),
+        (
+            "deleted",
+            "UPDATE licenses SET deleted_at = now() WHERE id = '{license_id}'",
+            "UPDATE licenses SET deleted_at = NULL WHERE id = '{license_id}'",
+        ),
+        (
+            "switched off",
+            "UPDATE licenses SET is_active = FALSE WHERE id = '{license_id}'",
+            "UPDATE licenses SET is_active = TRUE WHERE id = '{license_id}'",
+        ),
+        (
+            "assignment deactivated",
+            "UPDATE server_license_assignments SET deactivated_at = now() WHERE id = '{assignment_id}'",
+            "UPDATE server_license_assignments SET deactivated_at = NULL WHERE id = '{assignment_id}'",
+        ),
+        (
+            "unknown level",
+            "UPDATE licenses SET level = 'Bogus' WHERE id = '{license_id}'",
+            "UPDATE licenses SET level = 'Total' WHERE id = '{license_id}'",
+        ),
+        (
+            "legacy spelling Level720",
+            "UPDATE licenses SET level = 'Level720' WHERE id = '{license_id}'",
+            "UPDATE licenses SET level = 'Total' WHERE id = '{license_id}'",
+        ),
+    ] {
+        exec_vezha71(&built, break_it).await;
+        let answer = assert_writes_equal_get_vezha71(&built, state).await;
+        if state == "legacy spelling Level720" {
+            assert_eq!(answer["effectiveLicenseLevel"], "720", "{state}");
+        } else {
+            assert!(
+                answer["effectiveLicenseLevel"].is_null(),
+                "{state}: {answer}"
+            );
+        }
+        // the other two fields do not depend on the licence
+        assert_eq!(answer["lastIp"], "203.0.113.10", "{state}");
+        assert_eq!(answer["hasGui"], false, "{state}");
+        exec_vezha71(&built, mend_it).await;
+    }
+    let mended = assert_writes_equal_get_vezha71(&built, "mended").await;
+    assert_eq!(mended["effectiveLicenseLevel"], "Total");
+
+    // the resolver FAILS (its table is not there): display semantics, null, and no error
+    exec_vezha71(
+        &built,
+        "ALTER TABLE server_license_assignments RENAME TO sla_vezha71_gone",
+    )
+    .await;
+    let failed = assert_writes_equal_get_vezha71(&built, "resolver failure").await;
+    assert!(failed["effectiveLicenseLevel"].is_null(), "{failed}");
+    assert_eq!(failed["lastIp"], "203.0.113.10");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_put_and_pause_answers_carry_the_web_discovery_flags_of_the_latest_sample_like_the_get()
+{
+    // VEZHA-71 QA: the shared mapper also adds the web-discovery flags of the latest telemetry
+    // sample. With no sample they are absent (not false) in all three answers; with a sample
+    // they are the GET's, and a stored sample that carries no discovery leaves them absent.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let server = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id("server_id");
+
+    let none = assert_writes_equal_get_vezha71(&built, "no sample").await;
+    for key in [
+        "webNativeDetected",
+        "webStreamDetected",
+        "webStreamContainers",
+        "webLogsDisabled",
+    ] {
+        assert!(
+            none.get(key).is_none(),
+            "no sample: {key} is absent: {none}"
+        );
+    }
+
+    let hub = built.app.state.agent_hub.clone();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let generation = hub.register(server, tx).await.generation;
+    let mut sample = crate::proto::v1::TelemetrySample {
+        server_id: server.to_string(),
+        seq: 1,
+        ..Default::default()
+    };
+    assert!(
+        hub.store_telemetry(server, generation, sample.clone())
+            .await
+    );
+    let bare = assert_writes_equal_get_vezha71(&built, "sample without discovery").await;
+    assert!(bare.get("webNativeDetected").is_none(), "{bare}");
+
+    sample.seq = 2;
+    sample.web_discovery = Some(crate::proto::v1::WebServerDiscovery {
+        native_detected: true,
+        streamed_detected: false,
+        streamed_containers: vec!["nginx-1".to_string()],
+        logs_disabled: vec!["apache-2".to_string()],
+    });
+    assert!(hub.store_telemetry(server, generation, sample).await);
+    let full = assert_writes_equal_get_vezha71(&built, "sample with discovery").await;
+    assert_eq!(full["webNativeDetected"], true, "{full}");
+    assert_eq!(full["webStreamDetected"], false, "{full}");
+    assert_eq!(full["webStreamContainers"][0], "nginx-1", "{full}");
+    assert_eq!(full["webLogsDisabled"][0], "apache-2", "{full}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_multibyte_or_dirty_alias_is_cut_on_a_character_boundary_and_cleaned_never_refused() {
     // VEZHA-66 QA: the matrix above cuts 300 ASCII characters. A 253-byte cut inside a UTF-8
     // character would panic or store invalid text (a 500), a NUL byte reaching Postgres would be
@@ -2591,8 +2865,9 @@ async fn a_denied_licence_leaves_the_current_assignment_of_the_server_untouched(
 async fn an_unknown_licence_is_answered_exactly_like_a_foreign_one_and_changes_nothing() {
     // The ownership rule fails closed: an id that is not provably the owner's is
     // refused before the current assignment is closed, and the answer does not
-    // say whether the id exists (VEZHA-73). A platform admin is exempt and keeps
-    // the 500 of VEZHA-67 (pinned by its own snapshot case).
+    // say whether the id exists (VEZHA-73). A platform admin is exempt from the
+    // ownership rule; its unknown id is the same 404 from the one statement of the
+    // route (VEZHA-67, the next tests).
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let all_rows = "SELECT coalesce(string_agg(license_id::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY license_id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}'";
@@ -2695,6 +2970,586 @@ async fn a_platform_admin_may_attach_a_licence_of_another_customer() {
     assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
     assert_eq!(response.json()["licenseId"], foreign.as_str());
     assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, foreign);
+}
+
+// ---- the licence assignment is one statement (VEZHA-67) ---------------------
+
+/// Every assignment row of server web (licence, state), so "nothing changed" is byte for byte.
+const ALL_ASSIGNMENT_ROWS_OF_WEB: &str = "SELECT coalesce(string_agg(license_id::text || '/' || coalesce(deactivated_at::text, 'active') || '/' || activates_at::text, ',' ORDER BY license_id::text, id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}'";
+
+/// The plain tier, no database: the writes of the assignment are ONE statement (a `WITH` of the
+/// insert and the deactivation: no `BEGIN`, no second statement), the licence's existence is
+/// checked in it (the insert reads FROM `licenses`), and the handler runs it once, with no
+/// other write or read of the assignment around it.
+#[test]
+fn the_assignment_is_one_statement_and_the_handler_has_no_second_write() {
+    let sql = crate::ASSIGN_LICENSE_SQL;
+    assert!(sql.starts_with("WITH "), "{sql}");
+    assert!(!sql.contains(';'), "one statement only: {sql}");
+    assert_eq!(
+        sql.matches("INSERT INTO server_license_assignments")
+            .count(),
+        1
+    );
+    assert_eq!(
+        sql.matches("UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE")
+            .count(),
+        1
+    );
+    assert!(
+        sql.contains("FROM licenses l WHERE l.id = $2"),
+        "the insert reads the licence's row, so an unknown id inserts nothing: {sql}"
+    );
+    assert!(
+        sql.contains("AND EXISTS (SELECT 1 FROM new_assignment)"),
+        "the current assignment is closed only when the new one was inserted: {sql}"
+    );
+    assert!(!sql.to_uppercase().contains("BEGIN"));
+
+    let source = include_str!("main.rs");
+    let start = source.find("async fn assign_license_to_server(").unwrap();
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert_eq!(body.matches("ASSIGN_LICENSE_SQL").count(), 1);
+    assert_eq!(body.matches(".execute(").count(), 0, "no second write");
+    assert_eq!(body.matches("INSERT").count(), 0, "no second write");
+    assert_eq!(body.matches("UPDATE").count(), 0, "no second write");
+    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    assert!(
+        body.contains("0x00080039"),
+        "no row from the statement is the licence's 404"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_with_an_unknown_licence_is_not_found_and_changes_nothing() {
+    // VEZHA-67: the platform admin is exempt from the ownership rule, and an unknown id used
+    // to close the current assignment and then fail with a 500 (ACTIVE 1 -> 0). It is now the
+    // 404 owners and Admins get (the same bytes), and nothing is written.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let total = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id("license_id")
+        .to_string();
+    let licences = "SELECT count(*)::text FROM licenses";
+    let (rows_before, licences_before) = (
+        scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+        scalar(&built, licences).await,
+    );
+    assert_eq!(rows_before.matches("/active/").count(), 1, "{rows_before}");
+    let owner = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#),
+    )
+    .await;
+    assert_eq!(owner.status, StatusCode::NOT_FOUND, "{}", owner.text());
+    for unknown in [
+        "00000000-0000-4000-8000-00000000dead",
+        "00000000-0000-4000-8000-00000000DEAD",
+        "00000000-0000-0000-0000-000000000000",
+    ] {
+        let body = format!(r#"{{"licenseId":"{unknown}"}}"#);
+        let response = call(&built, Some(Who::Admin), "POST", ASSIGNMENTS, Some(&body)).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::NOT_FOUND, Some("0x00080039")),
+            "{unknown}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["error"], "license not found");
+        assert_eq!(
+            response.text(),
+            owner.text(),
+            "{unknown}: the platform admin gets the owner's answer"
+        );
+        assert_eq!(
+            scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+            rows_before,
+            "{unknown}: no row added, none closed"
+        );
+        assert_eq!(scalar(&built, licences).await, licences_before);
+    }
+    assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, total);
+}
+
+/// Failure injection (the model is the VEZHA-85 test): a trigger raises on the insert of the
+/// assignment, then another raises on the closing of the current one. Either way the answer is
+/// the 500 and NOTHING is changed: the current assignment is still the only active one, no row
+/// is added. With the triggers gone the same call works, so they were the only cause. Run for a
+/// cluster owner, a cluster Admin and a platform admin (the three roads into the statement).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_insert_or_a_failing_close_leaves_the_current_assignment_active() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    let before = scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await;
+    let probe = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha67-fault",
+    )
+    .await
+    .expect("connect the probe");
+    for (event, planted) in [("INSERT", "the insert"), ("UPDATE", "the close")] {
+        probe
+            .batch_execute(&format!(
+                "CREATE FUNCTION vezha67_fail() RETURNS trigger LANGUAGE plpgsql AS \
+                 $f$ BEGIN RAISE EXCEPTION 'planted failure'; END $f$; \
+                 CREATE TRIGGER vezha67_fail BEFORE {event} ON server_license_assignments \
+                 FOR EACH ROW EXECUTE FUNCTION vezha67_fail();"
+            ))
+            .await
+            .expect("plant the failure");
+        for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+            let body = format!(r#"{{"licenseId":"{spare}"}}"#);
+            let failed = call(&built, Some(who), "POST", ASSIGNMENTS, Some(&body)).await;
+            assert_eq!(
+                (failed.status, code_of(&failed).as_deref()),
+                (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF0002")),
+                "{who:?}, a failing {planted}: {}",
+                failed.text()
+            );
+            assert!(
+                !failed.text().contains("planted"),
+                "the database's text is not shown: {}",
+                failed.text()
+            );
+            assert_eq!(
+                scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+                before,
+                "{who:?}, a failing {planted}: nothing is left of the attempt"
+            );
+            assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, total);
+        }
+        probe
+            .batch_execute(
+                "DROP TRIGGER vezha67_fail ON server_license_assignments; \
+                 DROP FUNCTION vezha67_fail();",
+            )
+            .await
+            .expect("remove the failure");
+    }
+    let body = format!(r#"{{"licenseId":"{spare}"}}"#);
+    let ok = call(&built, Some(Who::Admin), "POST", ASSIGNMENTS, Some(&body)).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
+    assert_eq!(ok.json()["licenseId"], spare.as_str());
+    assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, spare);
+    assert_ne!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, before);
+}
+
+/// Runs statements (no result) on a probe connection; `{name}` are fixture ids.
+async fn run_sql(built: &Built, sql: &str) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha67-qa-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .batch_execute(&fixture.resolve(sql))
+        .await
+        .expect("probe statement");
+}
+
+/// Every assignment row of the servers OTHER than web, byte for byte.
+const ASSIGNMENT_ROWS_OF_OTHER_SERVERS: &str = "SELECT coalesce(string_agg(id::text || '/' || server_id::text || '/' || license_id::text || '/' || activates_at::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY id::text), '') FROM server_license_assignments WHERE server_id <> '{server_id}'";
+
+/// VEZHA-67 QA. What the old two-statement route did for the cases around the main one stays
+/// true of the one statement: the same licence again, history rows, a pending row, a server with
+/// no assignment, a licence that starts in the future, the other servers' rows, the date of the
+/// new row. The "NOT checked here as a defect" lines are today's behaviour, kept (the route
+/// never asked whether the licence is paused, cancelled or deleted, nor did the old one).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    let tomorrow = scalar(&built, "SELECT (CURRENT_DATE + 1)::text").await;
+    // A closed historical row, a pending row (activates tomorrow, never active yet) and a row on
+    // another server of the cluster; web also has its one active assignment of the fixture.
+    run_sql(
+        &built,
+        "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at) VALUES \
+           ('00000000-0000-4000-8000-0000000a0001', '{server_id}', '{foreign_license_id}', '2019-01-01', '2019-06-30'); \
+         INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at) VALUES \
+           ('00000000-0000-4000-8000-0000000a0002', '{db_server_id}', '{spare_license_id}', '2020-01-01', NULL);",
+    )
+    .await;
+    let others_before = scalar(&built, ASSIGNMENT_ROWS_OF_OTHER_SERVERS).await;
+    let history_row = "SELECT id::text || '/' || license_id::text || '/' || activates_at::text || '/' || deactivated_at::text FROM server_license_assignments WHERE id = '00000000-0000-4000-8000-0000000a0001'";
+    let history_before = scalar(&built, history_row).await;
+
+    // 1. The SAME licence again (the one the server holds): closed today, a new row active from
+    //    tomorrow, same licence id; the response is the new row.
+    let again = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{license_id}"}"#),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CREATED, "{}", again.text());
+    let again = again.json();
+    assert_eq!(again["licenseId"], total.as_str());
+    assert_eq!(
+        again["serverId"],
+        fixture.id("server_id").to_string().as_str()
+    );
+    assert_eq!(again["activatesAt"], tomorrow.as_str());
+    assert_eq!(again["deactivatedAt"], serde_json::Value::Null);
+    assert_eq!(again["isPending"], true, "{again}");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}'"
+        )
+        .await,
+        "2",
+        "the old row stays, a new one is added"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}' AND activates_at = '2020-01-01' AND deactivated_at = CURRENT_DATE"
+        )
+        .await,
+        "1",
+        "the old row was closed today and keeps its start"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL"
+        )
+        .await,
+        "1"
+    );
+    // The statement does not see its own insert: the new row is not closed.
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE id = '{new_id}' AND deactivated_at IS NULL"
+                .replace("{new_id}", again["id"].as_str().unwrap())
+                .as_str()
+        )
+        .await,
+        "1",
+        "the row inserted by the statement is not the row it closes"
+    );
+
+    // 2. A pending row (the one step 1 made: it starts tomorrow) is closed too, history rows are
+    //    not touched, no other server's row changes.
+    let pending = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(pending.status, StatusCode::CREATED, "{}", pending.text());
+    assert_eq!(pending.json()["licenseId"], spare.as_str());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL"
+        )
+        .await,
+        "1"
+    );
+    // the one the previous call made (activates tomorrow, never active) is closed, with today
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}' AND activates_at = CURRENT_DATE + 1 AND deactivated_at = CURRENT_DATE"
+        )
+        .await,
+        "1",
+        "a pending row is closed as before"
+    );
+    assert_eq!(
+        scalar(&built, history_row).await,
+        history_before,
+        "history is untouched"
+    );
+    assert_eq!(
+        scalar(&built, ASSIGNMENT_ROWS_OF_OTHER_SERVERS).await,
+        others_before,
+        "no other server is touched"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE deactivated_at = CURRENT_DATE AND server_id = '{server_id}'"
+        )
+        .await,
+        "2"
+    );
+
+    // 3. A server with NO assignment at all (db-01 here has only the row inserted above:
+    //    remove it): created, nothing else closed, nothing else changed.
+    run_sql(
+        &built,
+        "DELETE FROM server_license_assignments WHERE server_id = '{db_server_id}'",
+    )
+    .await;
+    let web_rows = scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await;
+    let fresh = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{db_server_id}/license-assignments",
+        Some(r#"{"licenseId":"{license_id}"}"#),
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::CREATED, "{}", fresh.text());
+    assert_eq!(fresh.json()["activatesAt"], tomorrow.as_str());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{db_server_id}'"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{db_server_id}' AND deactivated_at IS NULL"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, web_rows);
+
+    // 4. A licence that starts in the future (and a short one that has ended): the assignment
+    //    date does not read the licence's dates, as before: it is "tomorrow" either way.
+    run_sql(
+        &built,
+        "UPDATE licenses SET start_date = CURRENT_DATE + 30, end_date = CURRENT_DATE + 400 WHERE id = '{spare_license_id}'",
+    )
+    .await;
+    let future = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(future.status, StatusCode::CREATED, "{}", future.text());
+    assert_eq!(future.json()["activatesAt"], tomorrow.as_str());
+    assert_eq!(future.json()["isPending"], true);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (start_date = CURRENT_DATE + 30 AND end_date = CURRENT_DATE + 400)::text FROM licenses WHERE id = '{spare_license_id}'"
+        )
+        .await,
+        "true",
+        "the licence itself is not written"
+    );
+    run_sql(
+        &built,
+        "UPDATE licenses SET start_date = '2020-01-01', end_date = CURRENT_DATE - 5 WHERE id = '{spare_license_id}'",
+    )
+    .await;
+    let ended = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(ended.status, StatusCode::CREATED, "{}", ended.text());
+    assert_eq!(ended.json()["activatesAt"], tomorrow.as_str());
+
+    // 5. NOT checked here as a defect, recorded: a paused, cancelled or soft-deleted licence is
+    //    accepted exactly as before (no condition on those columns in the old route either).
+    for (what, set) in [
+        ("paused", "paused_at = NOW()"),
+        ("cancelled", "cancelled_at = NOW(), is_active = false"),
+        ("soft-deleted", "deleted_at = NOW()"),
+    ] {
+        run_sql(
+            &built,
+            &format!("UPDATE licenses SET {set} WHERE id = '{{spare_license_id}}'"),
+        )
+        .await;
+        for who in [Who::Owner, Who::Admin] {
+            let response = call(
+                &built,
+                Some(who),
+                "POST",
+                ASSIGNMENTS,
+                Some(r#"{"licenseId":"{spare_license_id}"}"#),
+            )
+            .await;
+            assert_eq!(
+                response.status,
+                StatusCode::CREATED,
+                "{what}, {who:?}: {}",
+                response.text()
+            );
+        }
+        assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, spare);
+    }
+}
+
+/// VEZHA-67 QA: the malformed and the unknown ids, before the statement, change nothing. A
+/// malformed licence id or server id is a 400 before any query; an unknown server (also for a
+/// platform admin) writes nothing, whatever the status (the old route did UPDATE-then-INSERT
+/// and failed the insert on the foreign key: still not a row).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn malformed_and_unknown_ids_write_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let all = "SELECT coalesce(string_agg(id::text || '/' || server_id::text || '/' || license_id::text || '/' || activates_at::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY id::text), '') FROM server_license_assignments";
+    let before = scalar(&built, all).await;
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for body in [
+            r#"{"licenseId":"not-a-uuid"}"#,
+            r#"{"licenseId":""}"#,
+            r#"{"licenseId":null}"#,
+            r#"{}"#,
+            r#"{"licenseId":"{license_id};DROP TABLE licenses"}"#,
+        ] {
+            let response = call(&built, Some(who), "POST", ASSIGNMENTS, Some(body)).await;
+            assert!(
+                response.status.is_client_error(),
+                "{who:?} {body}: {} {}",
+                response.status,
+                response.text()
+            );
+            assert_ne!(response.status, StatusCode::NOT_FOUND, "{who:?} {body}");
+        }
+        let response = call(
+            &built,
+            Some(who),
+            "POST",
+            "/api/clusters/{cluster_id}/servers/not-a-uuid/license-assignments",
+            Some(r#"{"licenseId":"{spare_license_id}"}"#),
+        )
+        .await;
+        assert!(response.status.is_client_error(), "{}", response.text());
+        let unknown_server = call(
+            &built,
+            Some(who),
+            "POST",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/license-assignments",
+            Some(r#"{"licenseId":"{spare_license_id}"}"#),
+        )
+        .await;
+        assert!(
+            unknown_server.status.is_client_error() || unknown_server.status.is_server_error(),
+            "{who:?}: {}",
+            unknown_server.text()
+        );
+        assert_ne!(unknown_server.status, StatusCode::CREATED, "{who:?}");
+        assert_eq!(
+            scalar(&built, all).await,
+            before,
+            "{who:?}: nothing was written"
+        );
+    }
+    // The server of ANOTHER cluster through this cluster's path: no row for either.
+    for who in [Who::Owner, Who::Admin] {
+        let response = call(
+            &built,
+            Some(who),
+            "POST",
+            "/api/clusters/{cluster_id}/servers/{other_server_id}/license-assignments",
+            Some(r#"{"licenseId":"{spare_license_id}"}"#),
+        )
+        .await;
+        let wrote = scalar(&built, all).await != before;
+        // {cluster_id} in the path is not checked against the server (VEZHA-69): a platform
+        // admin reaches the other server's row, an owner of cluster A does not. Either way the
+        // outcome is the same as before this change; what is checked here is only that a
+        // refusal wrote nothing.
+        if !response.status.is_success() {
+            assert!(!wrote, "{who:?}: refused ({}) but wrote", response.status);
+        }
+        run_sql(
+            &built,
+            "DELETE FROM server_license_assignments WHERE server_id = '{other_server_id}'",
+        )
+        .await;
+    }
+}
+
+/// VEZHA-67 QA, the parallel case inside ONE backend (every request shares the pool's one
+/// connection and the one statement runs whole, so requests queue behind each other): eight
+/// parallel assignments to one server, a mix of owners, Admins, platform admins, valid and
+/// unknown licences, leave exactly one active assignment (the last statement's), one new row per
+/// valid call and nothing for the unknown ones. (Across backend REPLICAS the statements are not
+/// serialised: the known gap of TESTING.md, a partial unique index.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_assignments_to_one_server_leave_one_active_assignment() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let rows_of_web =
+        "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}'";
+    let active_of_web = "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL";
+    for round in 0..4 {
+        let rows_before: i64 = scalar(&built, rows_of_web).await.parse().unwrap();
+        let answers = futures_util::future::join_all((0..8).map(|n| {
+            let who = [Who::Owner, Who::ClusterAdmin, Who::Admin][n % 3];
+            let body = if n % 4 == 3 {
+                r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#
+            } else if n % 2 == 0 {
+                r#"{"licenseId":"{spare_license_id}"}"#
+            } else {
+                r#"{"licenseId":"{license_id}"}"#
+            };
+            let built = &built;
+            async move { call(built, Some(who), "POST", ASSIGNMENTS, Some(body)).await }
+        }))
+        .await;
+        let (mut created, mut missing) = (0, 0);
+        for answer in &answers {
+            match answer.status {
+                StatusCode::CREATED => created += 1,
+                StatusCode::NOT_FOUND => {
+                    assert_eq!(code_of(answer).as_deref(), Some("0x00080039"));
+                    missing += 1;
+                }
+                other => panic!("round {round}: {other}: {}", answer.text()),
+            }
+        }
+        assert_eq!((created, missing), (6, 2), "round {round}");
+        assert_eq!(
+            scalar(&built, rows_of_web).await,
+            (rows_before + created).to_string(),
+            "round {round}: one new row per created answer, none for the unknown ids"
+        );
+        assert_eq!(
+            scalar(&built, active_of_web).await,
+            "1",
+            "round {round}: one active assignment"
+        );
+    }
 }
 
 // ---- the cluster audit log needs the Admin role (VEZHA-138) -----------------

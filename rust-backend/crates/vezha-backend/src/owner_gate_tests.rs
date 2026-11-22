@@ -107,10 +107,13 @@ impl World {
             user.insert(&admin).await;
             let cluster = Uuid::new_v4();
             let server = Uuid::new_v4();
+            // seen before (a legacy server in service): since VEZHA-158 a bare-id hello for a
+            // server with no secret that was never seen is refused as an identity failure, before
+            // the owner gate these tests are about
             admin
                 .batch_execute(&format!(
                     "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{cluster}', '{}', 'c{n}', 300);
-                     INSERT INTO servers (id, cluster_id, name) VALUES ('{server}', '{cluster}', 's{n}');
+                     INSERT INTO servers (id, cluster_id, name, last_seen_at) VALUES ('{server}', '{cluster}', 's{n}', TIMESTAMPTZ '2000-01-01');
                      INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ('{cluster}', '{JOIN_CODE}', NOW() + interval '10 minutes');
                      INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ('{server}', '{RECONNECT_CODE}', NOW() + interval '10 minutes');",
                     user.id

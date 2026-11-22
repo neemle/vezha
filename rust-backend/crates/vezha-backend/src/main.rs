@@ -7040,10 +7040,7 @@ async fn get_server(
             return Err(ApiError::forbidden(0x00030007, "server access denied"));
         }
 
-        let mut resp = server_to_response(&server);
-        resp.effective_license_level = resolve_effective_license_level(client, server_id).await;
-        enrich_web_discovery(&mut resp, &state, server_id).await;
-        return Ok(Json(resp));
+        return Ok(Json(server_response_db(client, &state, &server).await));
     }
 
     let store = state.store.read().await;
@@ -13375,7 +13372,7 @@ async fn update_server(
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                        platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch"
+                       agent_version, arch, last_ip, last_seen_at, has_gui"
         } else {
             "UPDATE servers SET \
                  name = COALESCE($2, name), \
@@ -13384,7 +13381,7 @@ async fn update_server(
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                        platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                       agent_version, arch"
+                       agent_version, arch, last_ip, last_seen_at, has_gui"
         };
 
         // The set-null statement has three placeholders (id, name, ingest_mode): passing the
@@ -13409,9 +13406,11 @@ async fn update_server(
         }
         .map_err(|e| db_error("failed to update server", e))?;
         let server = server_from_row(&updated);
+        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
+        let resp = server_response_db(client, &state, &server).await;
         let mut store = state.store.write().await;
-        store.servers.insert(server.id, server.clone());
-        return Ok(Json(server_to_response(&server)));
+        store.servers.insert(server.id, server);
+        return Ok(Json(resp));
     }
 
     // In-memory fallback
@@ -13476,15 +13475,17 @@ async fn pause_server(
                 "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
                  RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
                            platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
-                           agent_version, arch",
+                           agent_version, arch, last_ip, last_seen_at, has_gui",
                 &[&server_id, &payload.platform_paused],
             )
             .await
             .map_err(|e| db_error("failed to pause server", e))?;
         let server = server_from_row(&row);
+        // VEZHA-71: the answer is the one `get_server` gives (built before the store lock).
+        let resp = server_response_db(client, &state, &server).await;
         let mut store = state.store.write().await;
-        store.servers.insert(server.id, server.clone());
-        return Ok(Json(server_to_response(&server)));
+        store.servers.insert(server.id, server);
+        return Ok(Json(resp));
     }
 
     let mut store = state.store.write().await;
@@ -14642,6 +14643,41 @@ async fn list_server_license_assignments(
     ))
 }
 
+/// The statement of `assign_license_to_server` (VEZHA-67). Parameters: `$1` server, `$2` licence
+/// id, `$3` the new assignment's id.
+///
+/// ONE statement, so closing the current assignment and creating the new one are one atomic unit
+/// without a transaction (the pool's single connection is shared by every task, a `BEGIN` on it
+/// would capture their statements; the precedent is `ISSUE_LICENSE_SQL`):
+///
+/// * `new_assignment` inserts the assignment FROM the licence's row, so a licence id that does
+///   not exist inserts nothing (the check of the licence's existence lives in the statement; a
+///   platform admin is not asked whose licence it is). It activates on the day after the
+///   DATABASE's today, the date the licence checks use (VEZHA-180).
+/// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`)
+///   only when `new_assignment` produced its row. It does not see the row inserted above (a
+///   statement has one snapshot). An error anywhere, a failing insert included, undoes the
+///   other step: the current assignment stays active.
+///
+/// The one row returned is the assignment as the response shows it; no row means the licence
+/// does not exist (and nothing was changed).
+const ASSIGN_LICENSE_SQL: &str = concat!(
+    "WITH new_assignment AS ( \
+       INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+       SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE + 1 FROM licenses l WHERE l.id = $2::uuid \
+       RETURNING id, server_id, license_id, activates_at, deactivated_at \
+     ), released AS ( \
+       UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
+       WHERE server_id = $1::uuid AND deactivated_at IS NULL \
+         AND EXISTS (SELECT 1 FROM new_assignment) \
+       RETURNING id \
+     ) \
+     SELECT sla.id, sla.server_id, sla.license_id, sla.activates_at, sla.deactivated_at, ",
+    assignment_is_pending_today!(),
+    ", l.level, l.duration_months, l.end_date \
+     FROM new_assignment sla JOIN licenses l ON l.id = sla.license_id"
+);
+
 async fn assign_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14665,45 +14701,18 @@ async fn assign_license_to_server(
     // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
     require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
 
-    // Deactivate existing pending assignments
-    client
-        .execute(
-            "UPDATE server_license_assignments \
-             SET deactivated_at = CURRENT_DATE \
-             WHERE server_id = $1 AND deactivated_at IS NULL",
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to deactivate pending assignments", e))?;
-
-    // Create new assignment: it activates on the day after the DATABASE's today, the date the
-    // licence checks use (VEZHA-180)
+    // ONE statement (VEZHA-67): the licence's existence, the new assignment and the closing of
+    // the current ones stand or fall together. No row at all means the licence does not exist
+    // and nothing was written (the answer owners and Admins already get from the check above).
     let assignment_id = Uuid::new_v4();
-    client
-        .execute(
-            "INSERT INTO server_license_assignments \
-             (id, server_id, license_id, activates_at) \
-             VALUES ($1, $2, $3, CURRENT_DATE + 1)",
-            &[&assignment_id, &server_id, &license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to create license assignment", e))?;
-
     let row = client
-        .query_one(
-            concat!(
-                "SELECT sla.id, sla.server_id, sla.license_id, \
-                        sla.activates_at, sla.deactivated_at, ",
-                assignment_is_pending_today!(),
-                ", l.level, l.duration_months, l.end_date \
-                 FROM server_license_assignments sla \
-                 JOIN licenses l ON l.id = sla.license_id \
-                 WHERE sla.id = $1"
-            ),
-            &[&assignment_id],
+        .query_opt(
+            ASSIGN_LICENSE_SQL,
+            &[&server_id, &license_id, &assignment_id],
         )
         .await
-        .map_err(|e| db_error("failed to load new assignment", e))?;
+        .map_err(|e| db_error("failed to create license assignment", e))?
+        .ok_or_else(|| ApiError::not_found(0x00080039, "license not found"))?;
 
     Ok((
         StatusCode::CREATED,
@@ -16284,8 +16293,10 @@ async fn require_server_cluster_admin_db(
 /// (0x00080039), whether it belongs to someone else or does not exist, so the
 /// denial does not tell the caller which of the two it is, and an unknown id
 /// never reaches the statement that closes the current assignment. Platform
-/// admins are exempt, as before the check existed (for them an unknown id still
-/// fails at the INSERT after the current assignment was closed: VEZHA-67).
+/// admins are exempt, as before the check existed; their unknown id is stopped by
+/// the one statement of `assign_license_to_server` (`ASSIGN_LICENSE_SQL`: the
+/// insert reads the licence's row, no row means the same 404 0x00080039 with
+/// nothing written, VEZHA-67).
 async fn require_license_of_cluster_owner_db(
     client: &tokio_postgres::Client,
     server_id: Uuid,
@@ -17131,6 +17142,23 @@ fn server_to_response(server: &Server) -> ServerResponse {
         web_logs_disabled: None,
         has_gui: server.has_gui,
     }
+}
+
+/// VEZHA-71: THE server representation of the database path. `GET .../servers/{id}`, `PUT
+/// .../servers/{id}` and `PUT .../servers/{id}/pause` answer it, so a client that replaces its
+/// state with a write's answer loses nothing the read carries: the row's fields (`lastIp`,
+/// `hasGui`, ...), the effective licence level (the one resolver of the agent handshake) and
+/// the web-discovery flags of the latest telemetry sample. Must be called WITHOUT the store
+/// lock held (the telemetry read takes it).
+async fn server_response_db(
+    client: &tokio_postgres::Client,
+    state: &AppState,
+    server: &Server,
+) -> ServerResponse {
+    let mut resp = server_to_response(server);
+    resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+    enrich_web_discovery(&mut resp, state, server.id).await;
+    resp
 }
 
 /// Populate the web-discovery capability flags on a server response from
