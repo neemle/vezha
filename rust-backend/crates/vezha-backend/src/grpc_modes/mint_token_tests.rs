@@ -1220,4 +1220,294 @@ mod with_database {
             "server gone, again",
         );
     }
+
+    // -- VEZHA-168 QA: what the first pass did not pin ---------------------------------------
+
+    /// Single use across INDEPENDENT connections: twenty takes of one token on five state objects
+    /// (five pools, five connections: the way replicas meet) at once, exactly one gets it.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn twenty_parallel_takes_of_one_token_on_five_states_give_it_to_exactly_one() {
+        let world = World::create().await;
+        let issuer = world.service("issuer").await;
+        let token = issue(&issuer, world.server).await;
+        let mut states = Vec::new();
+        for n in 0..5 {
+            states.push(world.service(&format!("replica-{n}")).await);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for n in 0..20 {
+            let service = states[n % 5].clone();
+            let token = token.clone();
+            set.spawn(async move { take(&service, &token).await.is_some() });
+        }
+        let mut winners = 0;
+        while let Some(won) = set.join_next().await {
+            if won.expect("a take task") {
+                winners += 1;
+            }
+        }
+        assert_eq!(winners, 1, "exactly one of twenty takes wins");
+        assert!(!world.has_row(&token).await, "and the row is gone");
+    }
+
+    /// The same end to end: parallel `MintCert` calls with one token on TWO state objects (two
+    /// connections), exactly one mints and the stored secret is the winner's.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn parallel_mints_on_two_states_mint_exactly_once() {
+        let world = World::create().await;
+        let (first, second) = (
+            world.service("replica-1").await,
+            world.service("replica-2").await,
+        );
+        let token = issue(&first, world.server).await;
+        let mut set = tokio::task::JoinSet::new();
+        for n in 0..12 {
+            let service = if n % 2 == 0 { &first } else { &second }.clone();
+            let token = token.clone();
+            set.spawn(async move { mint(&service, &token).await });
+        }
+        let (mut winners, mut refused) = (Vec::new(), 0);
+        while let Some(answer) = set.join_next().await {
+            match answer.expect("a mint task") {
+                Ok(minted) => winners.push(minted),
+                Err(status) => {
+                    assert_answer(&status, Code::Unauthenticated, REFUSED, "a loser");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one mint across both states");
+        assert_eq!(refused, 11);
+        assert_eq!(
+            world.identity_secret(world.server).await.map(|s| hex(&s)),
+            Some(winners[0].identity_secret_hex.clone()),
+            "the stored secret is the winner's"
+        );
+    }
+
+    /// The production deletion statements take the tokens with them: a server's deletion
+    /// (`DELETE_SERVER_SQL`, VEZHA-68) and a cluster's (`DELETE_CLUSTER_SQL`, which cascades to its
+    /// servers); a deletion that races issues and takes never fails a take.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn the_production_server_and_cluster_deletions_take_the_tokens_with_them() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let (a, b) = (
+            issue(&service, world.server).await,
+            issue(&service, world.blocked_server).await,
+        );
+        assert_eq!(world.rows().await, 2);
+
+        world
+            .admin
+            .execute(crate::DELETE_SERVER_SQL, &[&world.blocked_server])
+            .await
+            .expect("the production server deletion");
+        assert!(!world.has_row(&b).await, "the server deletion cascaded");
+        assert!(world.has_row(&a).await, "another server's token stays");
+
+        let cluster: Uuid = world
+            .admin
+            .query_one(
+                "SELECT cluster_id FROM servers WHERE id = $1",
+                &[&world.server],
+            )
+            .await
+            .expect("the server's cluster")
+            .get(0);
+        world
+            .admin
+            .execute(crate::DELETE_CLUSTER_SQL, &[&cluster])
+            .await
+            .expect("the production cluster deletion");
+        assert_eq!(world.rows().await, 0, "the cluster deletion cascaded");
+        assert!(take(&service, &a).await.is_none());
+
+        // a deletion that meets a stream of issues and takes: nothing hangs, no take fails, and no
+        // row of the deleted server is left
+        let world = World::create().await;
+        let victim = world.server;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = {
+            let service = world.service("worker").await;
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(token) = service.state.issue_bootstrap_token(victim).await {
+                        service
+                            .state
+                            .consume_bootstrap_token(&token)
+                            .await
+                            .expect("a take never fails because of a deletion");
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        world
+            .admin
+            .execute(crate::DELETE_SERVER_SQL, &[&victim])
+            .await
+            .expect("the deletion meets the stream");
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::timeout(StdDuration::from_secs(20), worker)
+            .await
+            .expect("the stream ends: no lock cycle")
+            .expect("the worker");
+        let left: i64 = world
+            .admin
+            .query_one(
+                "SELECT count(*) FROM bootstrap_tokens WHERE server_id = $1",
+                &[&victim],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(left, 0, "no token of the deleted server is left");
+    }
+
+    /// A session that expired while its call was running is not put back, however recently the
+    /// take happened (the restore compares with the DATABASE's clock at the moment it runs); one
+    /// that is still live comes back with the same expiry.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_restore_racing_with_the_expiry_never_resurrects_the_token() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+
+        let racing = format!("{}:{}", world.server, Uuid::new_v4().as_simple());
+        world
+            .seed_row(&racing, world.server, "now() + interval '1 second'")
+            .await;
+        let session = take(&service, &racing).await.expect("valid when taken");
+        tokio::time::sleep(StdDuration::from_millis(1500)).await;
+        service
+            .state
+            .restore_bootstrap_token(&racing, &session)
+            .await;
+        assert!(
+            !world.has_row(&racing).await,
+            "it expired while the call ran: not resurrected"
+        );
+
+        let live = format!("{}:{}", world.server, Uuid::new_v4().as_simple());
+        world
+            .seed_row(&live, world.server, "now() + interval '30 seconds'")
+            .await;
+        let session = take(&service, &live).await.expect("valid");
+        service.state.restore_bootstrap_token(&live, &session).await;
+        assert_eq!(
+            world.expires_at(&live).await,
+            Some(session.expires_at),
+            "a live one comes back with its own expiry"
+        );
+    }
+
+    /// The startup script is idempotent for the new table: it runs twice over a database that
+    /// holds tokens and keeps them; on a database that has the other tables but not this one (an
+    /// upgrade) it creates the table, its index and the cascading foreign key.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn the_startup_schema_creates_the_table_idempotently_and_on_an_existing_database() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let token = issue(&service, world.server).await;
+        world.exec(crate::BUSINESS_SCHEMA_SQL).await;
+        world.exec(crate::BUSINESS_SCHEMA_SQL).await;
+        assert!(world.has_row(&token).await, "a second run keeps the rows");
+
+        async fn shape(world: &World) -> (String, i64) {
+            let rule: String = world
+                .admin
+                .query_one(
+                    "SELECT confdeltype::text FROM pg_constraint \
+                     WHERE conrelid = 'bootstrap_tokens'::regclass AND contype = 'f'",
+                    &[],
+                )
+                .await
+                .expect("the foreign key")
+                .get(0);
+            let index: i64 = world
+                .admin
+                .query_one(
+                    "SELECT count(*) FROM pg_indexes WHERE tablename = 'bootstrap_tokens' \
+                     AND indexdef LIKE '%(server_id)%'",
+                    &[],
+                )
+                .await
+                .expect("the index")
+                .get(0);
+            (rule, index)
+        }
+        assert_eq!(shape(&world).await, ("c".to_string(), 1));
+
+        // an upgrade: every other table exists, this one does not
+        world.exec("DROP TABLE bootstrap_tokens").await;
+        world.exec(crate::BUSINESS_SCHEMA_SQL).await;
+        assert_eq!(shape(&world).await, ("c".to_string(), 1));
+        assert_eq!(world.rows().await, 0);
+        let token = issue(&service, world.server).await;
+        assert!(
+            take(&service, &token).await.is_some(),
+            "usable after the upgrade"
+        );
+    }
+
+    /// The branch the cascade left: a server deleted AFTER the token was taken and BEFORE the
+    /// server lookup (the owner lookup is held by a lock on `app_users` while the server goes). The
+    /// answer is the lookup's `NotFound`, the token stays spent (the give-back would need a row for a
+    /// server that is gone and is not attempted for a refusal), and no row is left.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_server_deleted_between_the_take_and_the_lookup_answers_not_found_and_stays_spent() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let token = issue(&service, world.server).await;
+
+        world
+            .exec("BEGIN; LOCK TABLE app_users IN ACCESS EXCLUSIVE MODE;")
+            .await;
+        let call = {
+            let service = service.clone();
+            let token = token.clone();
+            tokio::spawn(async move { mint(&service, &token).await.map(|_| ()) })
+        };
+        let mut taken = false;
+        for _ in 0..500 {
+            if !world.has_row(&token).await {
+                taken = true;
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert!(
+            taken,
+            "the call took the token and waits on the owner lookup"
+        );
+        world
+            .admin
+            .execute(crate::DELETE_SERVER_SQL, &[&world.server])
+            .await
+            .expect("the server goes while the call waits");
+        world.exec("COMMIT").await;
+
+        let status = call
+            .await
+            .expect("the mint task")
+            .expect_err("the server is gone");
+        assert_answer(
+            &status,
+            Code::NotFound,
+            "[0x000C000B] Server not found",
+            "deleted between the take and the lookup",
+        );
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        assert_eq!(world.rows().await, 0, "the token stays spent");
+        let status = mint(&service, &token).await.expect_err("spent");
+        assert_answer(&status, Code::Unauthenticated, REFUSED, "the retry");
+    }
 }

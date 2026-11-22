@@ -5425,6 +5425,62 @@ and for the malformed form, and two source pins. The old pin
 `a_bootstrap_token_is_valid_only_in_the_process_that_issued_it` of `grpc_ingress_tests.rs` is
 flipped deliberately: `a_bootstrap_token_is_valid_across_replicas_and_restarts`.
 
+**QA of VEZHA-168 (added tests and owner notes).** Added to the database tier of `mint_token_tests.rs`:
+twenty parallel takes of one token on five state objects (five connections) give it to exactly one;
+parallel `MintCert` calls on two state objects mint exactly once and the stored secret is the winner's;
+the production `DELETE_SERVER_SQL` and `DELETE_CLUSTER_SQL` take the tokens with them and a deletion
+that meets a stream of issues and takes leaves no token and fails no take; a restore of a session that
+expired while its call ran is not resurrected (a live one comes back with its own expiry); a server
+deleted between the take and the lookup (the branch the cascade left) answers `NotFound
+[0x000C000B]` and leaves the token spent; the startup
+script runs twice over a database that holds tokens and keeps them, and on a database that lacks the
+table (an upgrade) it creates the table, the `server_id` index and the cascading foreign key.
+Owner notes (nothing here changes a behaviour):
+
+* *The deleted-server answer is not an oracle.* Before, a `MintCert` with a valid token for a deleted
+  server answered `NotFound [0x000C000B]`, a different text from every other refusal, to the holder of
+  the token; now it answers `[0x000C0004]`, the text of a wrong, expired or used token. A token that
+  names a server that never existed, a wrong secret under a real server id, an expired one and a used
+  one all take the same path (one `DELETE` that returns no row) and the same answer, so the change
+  removes a distinguishing answer and adds none. A token that is not of the form `<uuid>:<secret>`
+  is refused without the database, which tells only that the string is malformed (the same as an
+  invalid UUID in the other methods), never whether a server exists.
+* *The secret and the hash.* The secret is a v4 UUID (122 random bits from the OS generator) behind the
+  server id, so a plain SHA-256 needs no salt, and the lookup is a primary-key probe on the hash of
+  what was presented: the application compares no secret and a timing difference tells nothing about
+  the stored token. (The agent inventing its own token in the renewal is VEZHA-178/252 and not
+  changed here.)
+* *A failing issue after the redemption.* `JoinWithOtp` and `ReconnectWithOtp` store the token after
+  the statement that spends the code (and, for a join, creates the server). If that second statement
+  fails (the database goes away, or stalls past the bound, in the milliseconds between the two) the
+  caller gets the fixed database failure with the code spent (and, for a join, an orphan server that
+  never connects); the agent needs a new code. The token insert could be moved into the redemption
+  statements (the audit row of VEZHA-167 is), and was not: the reconnect statement is ordered by
+  lock-order pins (`FOR KEY SHARE` on the cluster before the code's row, a server deletion in
+  between: VEZHA-167 QA) and a new insert with a foreign key to `servers` joins that order; the
+  window is one statement, and a response that is lost after the statement commits (the caller
+  gone, the connection cut) has the same effect and no statement can remove it. If the owner
+  wants the window gone anyway, the change is a CTE per redemption plus a planted-failure test that
+  makes the token insert fail and asserts the code unspent.
+* *`MintCert` has no per-peer failure limit, and now a guess costs a statement.* A well-formed but
+  wrong token used to be a map lookup; it is one `DELETE` by primary key on the shared request
+  connection (one keyed statement, bounded by the 15 s call bound). The 122-bit secret cannot
+  be guessed; the cost is a flood. The join and reconnect calls already cost statements per guess
+  and have the per-peer limit (VEZHA-230); a limit for `MintCert` is not part of this ticket.
+* *Per-process state that is left.* The hub, the hello nonce memory (VEZHA-159) and the per-peer
+  failure counters of the enrolment guard (VEZHA-230: the lock-out of a code is in the database, the
+  per-peer count is per process) are in memory and per replica: with N enrolment replicas a peer gets
+  N times the failures. None of them holds a bootstrap token.
+* *Growth.* Rows are removed by a take, by the next issue for the same server (its expired rows) and
+  by the cascade. What stays is one row per issued-and-never-used token of a server that never gets
+  another issue (a join that was never followed by its mint), until that server is deleted: at most
+  the number of such servers, each of which has its own row in `servers` already, and no more than
+  the number of reconnect codes issued for one server inside 30 minutes while it is live. No
+  sweeper is needed.
+* *A well-formed token on a database that is down* answers the outage text (the take needs the
+  database); before it was refused with `[0x000C0004]` without the database. A malformed token still
+  does not touch the database.
+
 ### Outbound stubs (VEZHA-47)
 
 Nothing may leave the test process. Each outbound dependency reachable from the
