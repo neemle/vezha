@@ -28,8 +28,10 @@ The gap. The ingress evicts a replaced stream only inside ONE ingress process: w
 id opens a second stream on the same node, the node sends `SessionEvicted` to the older one. If the
 same server id connects to TWO ingress nodes, each node keeps its stream, both publish telemetry to
 Redis and NATS, and the last write wins. `stack/stack.yml` runs one ingress service with no
-replicas, so this can only happen during a rolling update of the ingress (old and new task are up
-together for a moment) or after the ingress is scaled out in the future.
+replicas and no `update_config`, so there is one task and Swarm's default update order
+(`stop-first`: the old task stops before the new one starts) leaves no overlap. This can therefore
+only happen if an ingress update is changed to `start-first` (old and new task up together for a
+moment) or after the ingress is scaled out in the future.
 
 The proposal. When a node admits a stream it publishes `vezha.agent.registered.<server>` on NATS
 with its node id and a generation (the stream's admission counter or timestamp). Every node
@@ -39,10 +41,12 @@ per-server eviction breaker), so a flapping pair is still throttled the same way
 
 The owner decides whether ingress will ever run more than one replica:
 
-- Option A, ingress stays a single replica (the current stack). Do nothing now. The window is the
-  rolling update only, where two streams of one server id may coexist briefly; the agent-side
-  backoff of this ticket and the server breaker bound the damage. Revisit if the stack changes.
-  Cost: none. Risk: a duplicate stream during an ingress update persists until one side drops.
+- Option A, ingress stays a single replica (the current stack). Do nothing now. With the
+  default `stop-first` update there is no window; with `start-first` two streams of one server id
+  may coexist briefly, and then the agent-side backoff of this ticket and the server breaker
+  bound the damage. Revisit if the stack changes. Cost: none. Risk: only if the update order is
+  changed to `start-first` or ingress is scaled: a duplicate stream then persists until one side
+  drops.
 - Option B, ingress will be scaled (or the update window is judged unacceptable). Implement the NATS
   registration event above as its own ticket before the first scale-out, with a fake-node test
   (two nodes, one NATS) and the breaker shared per node. Cost: one new subject, a generation on
