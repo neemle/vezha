@@ -3743,6 +3743,20 @@ sends a notice) is a design decision for the owner, with one Redis lookup per un
 and message. Also: an incident from before VEZHA-110 (no `dim_hash`) is closed when the rule was
 evaluated on at least one label set and none breaches, even if its own label set was not reported.
 
+TL decisions of VEZHA-133 (text only, no code): (1) the legacy rule above stays as it is: the
+incidents it concerns pre-date VEZHA-110 and die out, and "the whole rule is clear" is the
+conservative reading of a missing dimension (a breaching label set of the rule keeps them open).
+(2) The one theoretical way an indeterminate evaluation is recorded as clear is a rule whose stored
+comparator does not parse (`Comparator::parse` is `None`, `evaluate_threshold` answers "no breach",
+so the verdict is clear and the incident closes). The API validates the comparator (create and update), so no
+rule is given one now, and a rule stored with one before that check never fired, so it has no
+incident to close; treating it as indeterminate would only leave an incident open for ever, so the
+code is left as it is. (3) A stale "clear" cannot undo a newer breach: a message's verdicts and
+its triggers come from the same average, and the incident is closed by the message that found it
+clear; two messages of one server evaluated at the same time are as exposed as before this ticket
+(the close is `UPDATE incidents SET ended_at = NOW() WHERE id = $1`, with no `ended_at IS NULL`
+guard: unchanged, and not made worse by the verdicts).
+
 ### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
 
 A rule over a dimensioned metric (per mount, per interface) is evaluated once per label set. The
