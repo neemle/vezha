@@ -59,6 +59,25 @@ fn the_position_counts_every_segment_the_empty_ones_too() {
     }
 }
 
+/// CRLF line endings and quoted or escaped semicolons do not change the rule: the normaliser
+/// splits at every `;` (it has no quoting), a segment is trimmed (a `\r\n` around it is not part
+/// of it), and the position is the one of the segment in that split.
+#[test]
+fn crlf_and_quoted_semicolons_are_counted_by_the_plain_split() {
+    for (raw, position) in [
+        ("Host=h;\r\nDatabase=d;\r\nbad\r\n", 3),
+        ("Host=h;\r\n;\r\nbad", 3),
+        ("Host=h;Database=d;Username=u;Password='a;b'", 5),
+        ("Host=h;Database=d;Username=u;Password=\"a;b\"", 5),
+        ("Host=h;Database=d;Username=u;Password=a\\;b", 5),
+        // a line break inside a segment does not split it: `c` is the 5th segment
+        ("Host=h;Database=d;Username=u;Password=a\r\nb;c", 5),
+    ] {
+        let error = normalize_pg_connection_string(raw).expect_err(raw);
+        assert_eq!(error.to_string(), rejected(position), "{raw:?}");
+    }
+}
+
 /// The error of the connect path (`connect_postgres_within`) is the normaliser's, with no context
 /// that could add the string: its whole chain is the one fixed line. (The normaliser runs before
 /// any connection is attempted, so no server is needed.)
@@ -162,4 +181,75 @@ fn the_missing_value_errors_name_only_the_key() {
         let error = normalize_pg_connection_string(&raw).expect_err(&raw);
         assert_eq!(error.to_string(), expected);
     }
+}
+
+/// The driver parses the normalised string itself, and its parse errors reach the same log line
+/// as a context of `connect_postgres_within`. Measured against the real driver (tokio-postgres
+/// 0.7.18, pinned by Cargo.lock) with a password in the string: every parse error names an OPTION
+/// (`port`, `sslmode`, `host`) or a position, never a value, so the password is not in the chain.
+/// The exact text is asserted: a driver that starts to echo a value changes it.
+#[tokio::test]
+async fn the_drivers_parse_errors_carry_the_option_name_and_never_the_password() {
+    let option = |name: &str| {
+        format!(
+            "failed to connect to probe database: invalid connection string: invalid value for option `{name}`"
+        )
+    };
+    let cases: Vec<(String, String)> = vec![
+        // dotnet spelling: the normaliser quotes every value, the driver rejects the port
+        (
+            "Host=h;Database=d;Username=u;Port=notaport;Password=S3cr;3t=pw'x".to_string(),
+            option("port"),
+        ),
+        (
+            "Host=h;Database=d;Username=u;Port=999999;Password=S3cr3t".to_string(),
+            option("port"),
+        ),
+        // URL spelling passes through the normaliser untouched
+        (
+            "postgres://u:S3cr3t@h:5432/d?sslmode=bogus".to_string(),
+            option("sslmode"),
+        ),
+        ("postgres://u:S3cr3t@h:badport/d".to_string(), option("port")),
+        ("postgres://u:S3cr3t@[::1/d".to_string(), option("host")),
+        (
+            "postgres://u:S3cr3t@h/d?connect_timeout=x".to_string(),
+            option("connect_timeout"),
+        ),
+        (
+            "postgres://u:S3cr3t@h/d?host=%ff".to_string(),
+            "failed to connect to probe database: invalid connection string: invalid utf-8 sequence of 1 bytes from index 0"
+                .to_string(),
+        ),
+        (
+            "postgres://u:S3cr3t@h/d?x".to_string(),
+            "failed to connect to probe database: invalid connection string: unterminated parameter"
+                .to_string(),
+        ),
+    ];
+    for (raw, expected) in cases {
+        let error = connect_postgres_within(&raw, "probe", StdDuration::from_millis(300))
+            .await
+            .expect_err(&raw);
+        let chain = format!("{error:#}");
+        assert_eq!(chain, expected, "{raw:?}");
+        assert!(!chain.contains("S3cr"), "{raw:?}: {chain}");
+    }
+}
+
+/// The one word of the string the driver does echo: the NAME of an option of a `postgres://` URL
+/// it does not know (`?name=..`). That is a word of the operator's URL query, never the userinfo
+/// (the password sits before the `@` and is not parsed as an option), and the dotnet spelling
+/// cannot reach it (the normaliser only ever hands the driver its own option names). Pinned so
+/// that a change of this behaviour is a decision, not a surprise.
+#[tokio::test]
+async fn an_unknown_url_option_name_is_the_only_word_of_the_string_the_driver_names() {
+    let raw = "postgres://u:S3cr3t;pw@h/d?sslmod=disable";
+    let error = connect_postgres_within(raw, "probe", StdDuration::from_millis(300))
+        .await
+        .expect_err(raw);
+    assert_eq!(
+        format!("{error:#}"),
+        "failed to connect to probe database: invalid connection string: unknown option `sslmod`"
+    );
 }
