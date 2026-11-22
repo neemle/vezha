@@ -4604,6 +4604,59 @@ Two limits of this design are known and accepted (VEZHA-251 TL):
   connection, with the longest legitimate statement measured first).
   The tests are the last four of `pool_cooldown_tests.rs`, over `FaultyPostgres::never_answering_a_query`.
 
+### MintCert: the bootstrap token is spent by a mint, not by an outage (VEZHA-252)
+
+`MintCert` took the token out of the process's store before its database work, so after an outage
+the agent's retry with the same token answered `[0x000C0004] Invalid bootstrap token` instead of
+succeeding and the agent had to be enrolled again (found by the VEZHA-182 QA). The token is now
+TAKEN first (`consume_bootstrap_token`, one write lock: of any number of parallel calls with one
+token exactly one gets it, so exactly one reaches the database) and is put back
+(`restore_bootstrap_token`, compare-and-restore: a vacant slot only, the session unchanged so the
+30 minutes are not extended, nothing when it has expired meanwhile) when, and only when, the
+database work it guards fails: the database being down or timing out (`[0x000C0001]`), the owner
+or server lookup failing (`[0x000C000D]`), the CA seeding failing (`[0x000C0010]`) or the identity
+secret not being stored (`[0x000C0012]`). It stays spent after a mint that succeeded, after the
+answers that say the token cannot be used (the owner is out, `[0x000C0004]`; the server is gone,
+`[0x000C000B]`) and after a signing failure (`[0x000C0011]`: nothing is stored, a retry cannot
+differ). An unknown or expired token never was in the store when the failure path could run, so
+nothing restores it. The texts and codes of every answer are unchanged and there is no new code.
+
+Decisions for the owner:
+
+* Take-then-restore, not peek-then-remove. With a peek, two parallel calls with one token would
+  both pass the check, both rotate `servers.identity_secret`, and the loser's secret would replace
+  the winner's (what MintCert stores and when is VEZHA-181's and was not touched). With a take,
+  the second call is refused while the first is at the database (`[0x000C0004]`, as for any
+  token); if the first fails, the token is back for the retry.
+* A call that is DROPPED before it answers (its caller cancelled or the connection went) gives the
+  token back too, but only while no identity secret could have been stored (QA): a small drop guard
+  (`TakenToken`) puts the token back, with the same compare-and-restore, when the call is dropped
+  during the owner/server lookups, the CA seeding or the signing, and is cleared right before the
+  statement that stores the secret. A call dropped at or after that statement leaves the token
+  spent: whether the secret was stored is not known then (a statement the caller no longer waits
+  for may still commit), and the agent enrols again as before. The put-back runs on a task, so a
+  retry that arrives within microseconds of the drop can still answer `[0x000C0004]`. A signing
+  failure leaves the token spent on purpose: the signing is local and deterministic, and the CA is
+  cached for the life of the process, so a retry could not differ.
+* The store is still the process's memory (VEZHA-168, not touched). With several replicas
+  nothing changes: a token is valid only on the replica that issued it, a mint that reaches
+  another replica is refused (`[0x000C0004]`) without touching the issuing replica's copy, and an
+  outage on the issuing replica now leaves its copy usable instead of burning it. A restart still
+  forgets every token.
+
+The tests are `grpc_modes/mint_token_tests.rs`: plain (a dead endpoint, an endpoint that fails
+every statement, one that holds every statement) for the survival of the token, the refusal of a
+parallel call while one holds the token, never restoring an unknown or expired token, and the
+compare-and-restore store half plus a source pin; and the database tests (`#[ignore]`, through
+`FaultyPostgres::forwarding` and column renames as planted faults) for the reported case end to
+end, sixteen parallel calls with one token (one winner, the stored secret is the winner's), a
+failing persist / owner lookup giving the token back, and a refused token staying spent. QA added
+two plain tests for the drop guard: a call aborted while it waits for the database gives the token
+back with its expiry (twice, then the retry reaches the database), and the guard's own rules (back
+on drop only while no secret could have been stored, never twice, never over a present entry, never
+expired, nothing after a decided spend); the source pin also fixes where the guard is cleared (right
+before the statement that stores the secret).
+
 ### Outbound stubs (VEZHA-47)
 
 Nothing may leave the test process. Each outbound dependency reachable from the
@@ -5160,6 +5213,95 @@ Tests: `alert_eval::tests` (`window_continues`, the Redis stub cases, the hash f
 `alert_eval::tests::dev115` (database), `alert_rule_validation_tests::threshold_order` (in memory
 in every `cargo test`, the database copies under `--ignored`). `swagger.json` documents the new
 400 on both routes; the `swagger_spec` digest snapshot is re-recorded for that one change.
+
+### Alert evaluator: the rule cache (VEZHA-114)
+
+Found by VEZHA-47, verified on the integration tip first (STEP 0, commit "VEZHA-114 STEP 0", two
+database tests that passed because they asserted the defective behaviour): the evaluator kept ONE
+slot `(cluster, fetched_at, rules)` with a 30 s TTL. (A) a rule edit, a deletion or a disable was
+not seen until the TTL ran out (the deleted rule kept firing, the edited threshold was not used);
+(B) two clusters evaluated in turn evicted each other, so every switch reloaded the rules from
+the database.
+
+**Now** (`alert_eval/rule_cache.rs`, one `RuleCache` per process, `rule_cache::global()`):
+
+* a map per cluster, bounded: **at most 256 clusters** (`RULE_CACHE_MAX_CLUSTERS`). A cluster that
+  is not in the map arrives at the bound: the entries past their TTL go first; if the map is still
+  full, the entry with the **oldest fetch time** goes (ties: the smaller cluster id). It is FIFO by
+  fetch, not LRU: a hit does not refresh an entry, so no cluster can hold its place for longer than
+  the TTL. Memory is at most 256 rule lists;
+* the TTL is unchanged (30 s, `RULE_CACHE_TTL_MS`) and is the upper bound of the staleness of
+  every entry. An entry stamped in the future (the clock stepped back) counts as expired. The
+  stamp is the START of the load, never later than the data it holds;
+* **invalidation**: the write handlers drop the entry of THEIR cluster after the write
+  (`alert_eval::invalidate_cached_rules`): `create_alert_rule` (the cluster of the rule),
+  `update_alert_rule` (the cluster of the STORED rule, not the one in the path, so it holds when
+  VEZHA-121 binds the path), `delete_alert_rule` (the delete now reads `cluster_id` with the owner),
+  `create_alert_rule_group`, `update_alert_rule_group`, `delete_alert_rule_group` (called after the
+  detach of the rules and again after the delete, also when the second statement fails). There is
+  no separate "enable" route: enabling and disabling a level is a `PUT`;
+* locking: a plain `std::sync::Mutex`, taken only inside the synchronous `lookup`, `install` and
+  `invalidate`, never across an await or a database call (`the_lock_is_not_held_across_an_await`
+  makes the future `Send`, which a held `MutexGuard` would forbid). A miss is reloaded outside the
+  lock and installed afterwards. Two reloads of one cluster at once both finish; the entry is
+  replaced whole, and a load that began EARLIER never overwrites one that began later. A load
+  that was in flight when an invalidation of ITS cluster happened is answered to its caller but
+  NOT installed (each load holds a ticket, an invalidation voids the tickets of its cluster only),
+  so a read that began before a write cannot put the pre-write rules back; the invalidation of
+  another cluster does not touch it. (A first version used one counter for all clusters; under
+  parallel tests the writes of other clusters kept starving the install of a load.)
+
+**Across processes (QA, VEZHA-114).** The local invalidation reaches the cache of THIS process
+only, and in the shipped topology (`stack/stack.yml`) the evaluator is its OWN service
+(`MODE=alert-evaluator`) while the API is `MODE=business-api`: the API's cache holds no entry, so
+the dev version left the evaluator seeing an edit after up to 30 s. QA closed that gap with the
+infrastructure already in the tree (no new dependency, no migration, no `stack/` change):
+
+* the handlers call `alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster)`
+  instead of the bare `invalidate_cached_rules`: it invalidates this process (the primary path,
+  unchanged) and then publishes the cluster id as text on the NATS subject
+  `vezha.alert_rules.changed` (`RULES_CHANGED_SUBJECT`, the style of `vezha.incident.started`).
+  The publish is best effort (bounded to 2 s): a failure or timeout is logged without the payload and never fails the write;
+  with no NATS client (in-memory runs, no `NATS_URL`) nothing is published and the local
+  invalidation is all there is;
+* `alert_eval::run` starts a watcher (`watch_rule_changes`) that subscribes to the subject (the
+  retry/backoff of the telemetry subscription; it subscribes again when the stream ends; async-nats
+  replays the subscription on reconnect) and drops the announced cluster's entry from the cache of
+  the evaluator process. A payload that is not a cluster id is ignored; the watcher is aborted
+  when `run` ends; the invalidation voids the loads of that cluster in flight, as a local one does;
+* env: `business-api` and `alert-evaluator` both already get `NATS_URL` in `stack/stack.yml`;
+  nothing is needed beyond it (the owner decides about `stack/`: no change is required);
+* the announcement is published AFTER the write has committed (autocommit statements, no
+  transaction in these handlers), so a reload that follows the message reads the new rows.
+  Core NATS is at-most-once: a message lost while the evaluator is disconnected leaves the old
+  entry for up to the 30 s TTL, which stays the upper bound. The cluster delete handler announces
+  too (its rules and groups go by `ON DELETE CASCADE`).
+
+Not hooked: SQL run outside the API (a user removed by SQL, whose rules cascade); the TTL covers
+it. A second API node that does not run the evaluator holds no entry; one that does is told by
+the same message.
+
+QA also fixed a defect of the dev version: an entry stamped in the future (the clock stepped back)
+was not served, but it also blocked the install of the load that replaced it (the install refused
+any held entry that had been fetched "later"), so the cluster stayed uncached until the clock
+caught up. A held entry that is not fresh never blocks an install now
+(`after_the_clock_stepped_back_the_cluster_is_cached_again_by_the_next_load`). The cache does not
+bound the size of ONE rule list (256 clusters x every rule of the cluster); no route caps the
+number of rules of a cluster, so that product is bounded by the data, not by the cache.
+
+Tests: `alert_eval::rule_cache::tests` (no database, in every `cargo test`: injected clock and a
+counting loader; alternation costs one load per cluster; the TTL edge 29.999 s / 30 s; the bound and
+the oldest-first rule; expired entries first; invalidation of A leaves B; a load racing with an
+invalidation is not installed; concurrent reloads; a failed load caches nothing),
+`alert_eval::tests::dev114` (database: the real `load_rules` behind an injected clock and a count,
+the real routes for create / edit / disable / enable / delete of a rule and create / update /
+delete of a group each seen at once through the cache of the process, invalidation of one
+cluster leaving the other, and the evaluator opening an incident with an edited threshold at
+once after the hook and not before), `alert_eval::tests::rules_are_cached_per_cluster_and_a_write_that_was_not_announced_waits_for_the_ttl`
+(the old single-slot pin, rewritten), and `alert_eval::tests::qa114` (no database: the
+announcement publishes the cluster id once on the subject; without NATS it is the local
+invalidation only; a watcher on a second client of the NATS stub drops exactly the announced
+cluster and ignores a payload that is not an id; dropping the watcher ends its task).
 
 ### Alert evaluator: one effective cooldown, one lifetime for an incident with no rule (VEZHA-113)
 

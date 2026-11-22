@@ -1023,8 +1023,8 @@ async fn a_token_of_an_active_owner_still_mints() {
 }
 
 /// With the owner unreadable the mint fails closed with the database failure (never a
-/// certificate), nothing is rotated, and the token is spent; when the database is back a new
-/// token mints.
+/// certificate), nothing is rotated, and the token is given back (VEZHA-252: it used to be spent;
+/// `mint_token_tests` proves the same token mints); when the database is back a new token mints.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_mint_fails_closed_when_the_owner_cannot_be_read() {
