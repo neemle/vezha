@@ -1039,6 +1039,16 @@ mod tests {
     /// chunking: the body ends with the connection) and then closes the connection: with a FIN
     /// (`reset == false`) or with a RST (`reset == true`, `SO_LINGER` 0).
     async fn one_event_then_a_close(reset: bool) -> SocketAddr {
+        answer_then_a_close(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: one\n\n",
+            reset,
+        )
+        .await
+    }
+
+    /// A raw TCP server that answers ONE request with exactly `answer` and then closes the
+    /// connection with a FIN (`reset == false`) or a RST (`reset == true`, `SO_LINGER` 0).
+    async fn answer_then_a_close(answer: &'static [u8], reset: bool) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("the bound address");
         tokio::spawn(async move {
@@ -1052,12 +1062,7 @@ mod tests {
                 assert!(n > 0, "the client closed before its request was complete");
                 head.extend_from_slice(&chunk[..n]);
             }
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: one\n\n",
-                )
-                .await
-                .expect("write the response");
+            stream.write_all(answer).await.expect("write the response");
             stream.flush().await.expect("flush");
             if reset {
                 socket2::SockRef::from(&stream)
@@ -1119,6 +1124,57 @@ mod tests {
         // the event before the reset may or may not survive it
         let events = sse.read_to_end_tolerating_reset(STEP, 10).await;
         assert!(events.len() <= 1, "{events:?}");
+        assert!(sse.ended());
+        let reset = sse.reset().expect("the reset is kept");
+        assert!(reset.contains("ConnectionReset"), "{reset}");
+    }
+
+    // VEZHA-157 QA: bodies that the framing says are NOT complete (10 of 100 declared bytes; a
+    // chunk without the closing zero chunk) and that a RST cuts off. Only an error can end them,
+    // so every strict reader must fail the test with the I/O error; before the fix `fill` turned
+    // the error into an EOF and each of these read the cut-off body as a finished one.
+    const SIZED_BODY_CUT_BY_A_RESET: &[u8] =
+        b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n0123456789";
+    const CHUNKED_BODY_CUT_BY_A_RESET: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\nhello\r\n";
+
+    #[tokio::test]
+    async fn http_request_fails_on_a_reset_inside_a_sized_body() {
+        let addr = answer_then_a_close(SIZED_BODY_CUT_BY_A_RESET, true).await;
+        let text = panic_text(http_request(addr, "GET", "/", &[], &[])).await;
+        assert!(text.contains("I/O error"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn read_body_fails_on_a_reset_inside_a_chunked_body() {
+        let addr = answer_then_a_close(CHUNKED_BODY_CUT_BY_A_RESET, true).await;
+        let text = panic_text(async { sse_open(addr, "/", &[]).await.read_body().await }).await;
+        assert!(text.contains("I/O error"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn poll_event_fails_on_a_reset_inside_a_chunked_body() {
+        let addr = answer_then_a_close(CHUNKED_BODY_CUT_BY_A_RESET, true).await;
+        let text = panic_text(async {
+            let mut sse = sse_open(addr, "/", &[]).await;
+            // `poll_event` never waits: the reset is seen by one of the polls (a loopback RST
+            // arrives at once; the bound is generous, 5 s)
+            for _ in 0..250 {
+                sse.poll_event().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(text.contains("I/O error"), "{text}");
+        assert!(text.contains("not a clean close"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_named_helper_reads_a_reset_inside_a_chunked_body() {
+        let addr = answer_then_a_close(CHUNKED_BODY_CUT_BY_A_RESET, true).await;
+        let mut sse = sse_open(addr, "/", &[]).await;
+        // "hello" is no event (no blank line), so nothing is read before the reset ends the stream
+        let events = sse.read_to_end_tolerating_reset(STEP, 10).await;
+        assert!(events.is_empty(), "{events:?}");
         assert!(sse.ended());
         let reset = sse.reset().expect("the reset is kept");
         assert!(reset.contains("ConnectionReset"), "{reset}");

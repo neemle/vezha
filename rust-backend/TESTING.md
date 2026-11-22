@@ -4438,7 +4438,13 @@ the body and is kept for `reset()`; any other error still fails). No test of the
 `a_test_that_expects_a_reset_reads_it_through_the_named_helper`, a raw server that closes with a FIN or with
 `SO_LINGER` 0); the second of them fails when `fill` is mutated back to `unwrap_or(0)` (an error as EOF). A server
 that resets only AFTER a complete chunked body was delivered is not seen by any test: the framing already says the
-body is over.
+body is over. QA of VEZHA-157 added raw-server tests for the framings the first three tests do not reach: a RST inside
+a sized body (`http_request_fails_on_a_reset_inside_a_sized_body`) and inside a chunked one
+(`read_body_fails_on_a_reset_inside_a_chunked_body`, `poll_event_fails_on_a_reset_inside_a_chunked_body`,
+`the_named_helper_reads_a_reset_inside_a_chunked_body`); each fails when `fill` is mutated back to an error counted
+as EOF. The harness sets no socket read timeout (every wait is a `tokio::time::timeout` or `within`, so a timeout is
+never an I/O error of the reader) and does not retry `Interrupted` (tokio's non-blocking read does not return it in
+practice; a retry in `fill` would be the place if it ever shows up).
 
 The proofs that another agent's tunnel frame is dropped (`tunnel_terminal_drops_data_for_another_session_or_from_another_agent`,
 `tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are_dropped`) put the injected frame and the real
