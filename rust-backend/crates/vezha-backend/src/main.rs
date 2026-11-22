@@ -50,6 +50,11 @@ mod auth_db_outage_tests;
 mod auth_tests;
 mod browser_socket;
 mod ca;
+mod channel_config;
+#[cfg(test)]
+mod channel_config_route_tests;
+#[cfg(test)]
+mod channel_config_tests;
 #[cfg(test)]
 mod characterization;
 mod client_ip;
@@ -8615,36 +8620,20 @@ async fn create_notification_channel(
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if !is_valid_channel_type(&payload.channel_type) {
-        return Err(ApiError::bad_request(
-            0x00060001,
-            "invalid notification channel type",
-        ));
-    }
-
-    // For Email channels, auto-build config_json from email field
-    let config_json = if payload.channel_type == "Email" {
-        if let Some(ref email) = payload.email {
-            if !email.contains('@') || !email.contains('.') {
-                return Err(ApiError::bad_request(0x00060002, "invalid email address"));
-            }
-            // TASK-039-K — use serde_json instead of hand-building the
-            // JSON. The previous `format!("{{\"email\":\"{}\"}}", ...)`
-            // only stripped `"` and would leave backslashes (or any
-            // future surrogate-pair input) breaking the parser when
-            // read back. serde_json escapes correctly per RFC 8259.
-            serde_json::json!({ "email": email }).to_string()
-        } else if !payload.config_json.is_empty() {
-            payload.config_json.clone()
-        } else {
-            return Err(ApiError::bad_request(
-                0x00060003,
-                "email address is required for Email channels",
-            ));
-        }
-    } else {
-        payload.config_json.clone()
-    };
+    // VEZHA-127: the type (any ASCII case, stored as `Email` / `Telegram`), the size of the config
+    // and the config of that type are decided by `channel_config` before anything is stored. For an
+    // Email channel the config is built from the `email` field when it is sent (TASK-039-K: with
+    // serde_json, which escapes per RFC 8259). The refusals are fixed texts: nothing the caller
+    // submitted is repeated in them.
+    let channel_config::ValidChannel {
+        channel_type,
+        config_json,
+    } = channel_config::validate_new_channel(
+        &payload.channel_type,
+        payload.email.as_deref(),
+        &payload.config_json,
+    )
+    .map_err(|refusal| ApiError::bad_request(refusal.code(), refusal.message()))?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -8653,7 +8642,7 @@ async fn create_notification_channel(
         let channel = NotificationChannel {
             id: Uuid::new_v4(),
             user_id: auth.user_id,
-            channel_type: payload.channel_type,
+            channel_type: channel_type.to_string(),
             config_json,
             display_name: payload.display_name.clone(),
             verified: false,
@@ -8679,7 +8668,7 @@ async fn create_notification_channel(
     let channel = NotificationChannel {
         id: Uuid::new_v4(),
         user_id: auth.user_id,
-        channel_type: payload.channel_type,
+        channel_type: channel_type.to_string(),
         config_json,
         display_name: payload.display_name,
         verified: false,
@@ -15615,10 +15604,6 @@ fn deserialize_selected_charts(raw_json: Option<&str>) -> Option<Vec<String>> {
     }
 
     serde_json::from_str::<Vec<String>>(json).ok()
-}
-
-fn is_valid_channel_type(channel_type: &str) -> bool {
-    matches!(channel_type, "Email" | "Telegram")
 }
 
 fn is_valid_geo_level(level: &str) -> bool {
