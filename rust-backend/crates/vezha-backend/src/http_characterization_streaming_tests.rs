@@ -198,8 +198,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. Proof: snapshots (VEZHA-151)",
     ),
     (
-        "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events",
-        "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process entries whatever the flag says, with the command line redacted below Admin since VEZHA-215; the fake agent's sample carries three processes, so the snapshots show the entries); the services and containers sections obey their flags. Proof: snapshots (VEZHA-152, VEZHA-215)",
+        "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events / live_telemetry_default_flags_omit_services_and_containers / live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role / live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag",
+        "SEVERITY NONE now (the defect, SEVERITY LOW, is FIXED by VEZHA-152: the `processGroups` and `processEntries` keys were in every telemetry event whatever `includeProcesses` said, and with them the process data of the sample, the entries (command lines redacted below Admin since VEZHA-215) of the fake agent's three processes in every snapshot of a stream that never asked for them; the flag only registered the viewer so the collector was switched on, `build_telemetry_dto` copied the sample's process sections whatever the flag said). The two sections now obey the flag like services and containers: a stream without `includeProcesses=true` gets NEITHER key (absent, not an empty array: the key answers the flag, a client that asked for processes and has none still gets two empty arrays) and no process data; a stream with it gets the event it always got, byte for byte. The flags are fixed when the stream opens (the SSE route has no subscribe message), so there is no toggle within one stream: two streams of one server follow their own flag. Proof: snapshots and tests (VEZHA-152, VEZHA-215)",
     ),
     (
         "historical_stream_first_sample_mid_minute_keeps_that_minutes_bucket / historical_stream_server_with_one_sample_streams_that_one_point",
@@ -429,6 +429,10 @@ fn seed(db: &TestDb) -> LocalBoxFuture<'_, Fixture> {
 // ---------------------------------------------------------------------------
 
 const LIVE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry";
+/// The live stream of a caller that asks for the process sections (VEZHA-152: without the flag
+/// the event carries neither `processGroups` nor `processEntries`).
+const LIVE_PROCESSES: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true";
 const HISTORY: &str = "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream";
 const SERVICES: &str = "/api/clusters/{cluster_id}/servers/{server_id}/services";
 const SERVICE_RESTART: &str =
@@ -540,32 +544,36 @@ fn telemetry_cases() -> Vec<Case> {
             .shared_db()
             .sse(2),
         // VEZHA-215: the fake agent's sample carries three processes, one with a secret on its
-        // command line; the same first event as each role sees it
-        case("live_telemetry_command_lines_as_viewer", "GET", LIVE)
+        // command line; the same first event as each role sees it. VEZHA-152: the stream asks
+        // for the process sections (`includeProcesses=true`), which is what makes the event
+        // carry them; the bodies are the ones recorded before, only the request line changed.
+        case("live_telemetry_command_lines_as_viewer", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_manager", "GET", LIVE)
+        case("live_telemetry_command_lines_as_manager", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_cluster_admin", "GET", LIVE)
+        case("live_telemetry_command_lines_as_cluster_admin", "GET", LIVE_PROCESSES)
             .bearer_of(Who::ClusterAdmin)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_owner", "GET", LIVE)
+        case("live_telemetry_command_lines_as_owner", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
-        case("live_telemetry_command_lines_as_platform_admin", "GET", LIVE)
+        case("live_telemetry_command_lines_as_platform_admin", "GET", LIVE_PROCESSES)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
             .shared_db()
             .sse(1),
+        // VEZHA-152: no flag at all is no process sections either (before, the event carried
+        // all three processes of the sample here)
         case("live_telemetry_default_flags_omit_services_and_containers", "GET", LIVE)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
@@ -2918,15 +2926,16 @@ fn assert_command_lines(who: &str, raw: &[String], full: bool) {
 }
 
 /// The roles against the real tables: a Viewer and a Manager get the executable path in place
-/// of the command line, a cluster Admin, the Owner and a platform admin the full line, on the
-/// default stream and on one that asks for the process collector.
+/// of the command line, a cluster Admin, the Owner and a platform admin the full line, on a
+/// stream that asks for the process sections (VEZHA-152: the default stream carries none, see
+/// `live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role`).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_only() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     for path in [
-        LIVE,
-        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true",
+        LIVE_PROCESSES,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true&includeServices=true",
     ] {
         for (who, name, full) in [
             (Who::Viewer, "Viewer", false),
@@ -2942,6 +2951,163 @@ async fn live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_onl
     }
 }
 
+/// The process keys of one event of a stream (`raw`: the lines of its SSE frame): neither of them
+/// is there, and no process datum is anywhere in the frame (no entry, no group, no command line,
+/// no secret), only what the stream asked for.
+fn assert_no_process_data(who: &str, raw: &[String]) {
+    let event = data_json(raw);
+    let frame = raw.join("\n");
+    let object = event.as_object().expect("the event is an object");
+    assert!(
+        !object.contains_key("processGroups") && !object.contains_key("processEntries"),
+        "{who}: a process key is in the event: {frame}"
+    );
+    for leak in [
+        "processGroups",
+        "processEntries",
+        "groupmark",
+        "kthreadd",
+        "/usr/local/bin/backup",
+        fake_agent::COMMAND_LINE_SECRET,
+        "--password",
+    ] {
+        assert!(
+            !frame.contains(leak),
+            "{who}: process data ({leak}) is in the frame: {frame}"
+        );
+    }
+    assert!(event["seq"].is_u64(), "{who}: the seq stayed");
+    assert!(event["metrics"].is_array(), "{who}: the metrics stayed");
+}
+
+/// VEZHA-152: a stream that did not ask for the processes gets no process section, from every
+/// kind of caller (the redaction level of the caller never mattered: there is nothing to redact),
+/// with a sample that holds three process entries AND a process group, also next to the
+/// other optional sections, and a stream that asked for them gets the same event as before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let mut with_group = fake_agent::sample_telemetry(server);
+    // a newer sample than the fixture's seq 7: the hub ignores one that is not newer
+    with_group.seq = 8;
+    with_group.process_groups = vec![crate::proto::v1::ProcessGroupSample {
+        group_kind: 1,
+        group_id: "exe:/opt/groupmark/worker".to_string(),
+        ..Default::default()
+    }];
+    agent.send_telemetry(with_group.clone()).await;
+    let hub = built.app.state.agent_hub.clone();
+    let held = within(
+        "the hub to hold the sample",
+        Duration::from_secs(8),
+        async {
+            loop {
+                match hub.latest_telemetry(server).await {
+                    Some(sample) if !sample.process_groups.is_empty() => return sample,
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(held, with_group, "the hub holds the sample as sent");
+    assert_eq!(held.process_groups.len(), 1, "the sample has a group");
+    assert_eq!(held.process_entries.len(), 3, "the sample has entries");
+    for path in [
+        LIVE,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=false",
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeServices=true&includeContainers=true&includeWebStats=true&includeStreamWeb=true",
+    ] {
+        for (who, name) in [
+            (Who::Viewer, "Viewer"),
+            (Who::Manager, "Manager"),
+            (Who::ClusterAdmin, "Admin"),
+            (Who::Owner, "Owner"),
+            (Who::Admin, "platform admin"),
+        ] {
+            let mut stream = open_sse(&built, who, path).await;
+            for round in 1..=2 {
+                let event = stream.expect_event("an event", STEP).await;
+                assert_no_process_data(&format!("{name} on {path}, event {round}"), &event);
+            }
+        }
+    }
+    // the same sample on a stream that asks: both sections, the group and the three entries
+    let mut asked = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let event = data_json(&asked.expect_event("an event", STEP).await);
+    assert_eq!(event["processEntries"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        event["processGroups"][0]["groupId"],
+        "exe:/opt/groupmark/worker"
+    );
+    // and the hub's sample was not changed by any of them
+    assert_eq!(
+        built.app.state.agent_hub.latest_telemetry(server).await,
+        Some(with_group)
+    );
+}
+
+/// The flags are fixed when a stream opens (the route has no subscribe message, so the process
+/// sections cannot be toggled within one stream): two streams of one server, read in turn for
+/// several events and across a new sample, each keep following their OWN `includeProcesses`,
+/// whichever opened first, and a stream that did not ask never picks up the sections of the
+/// one that did.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let mut without = open_sse(&built, Who::Owner, LIVE).await;
+    let mut with = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let mut without_later = open_sse(&built, Who::Owner, LIVE).await;
+    for round in 1..=3 {
+        assert_no_process_data(
+            &format!("without, round {round}"),
+            &without.expect_event("an event", STEP).await,
+        );
+        assert_command_lines(
+            &format!("with, round {round}"),
+            &with.expect_event("an event", STEP).await,
+            true,
+        );
+        assert_no_process_data(
+            &format!("without (opened last), round {round}"),
+            &without_later.expect_event("an event", STEP).await,
+        );
+    }
+    // a new sample reaches both kinds of stream, each in its own shape
+    let mut newer = fake_agent::sample_telemetry(server);
+    newer.seq = 8;
+    agent.send_telemetry(newer).await;
+    for (name, stream, asked) in [("without", &mut without, false), ("with", &mut with, true)] {
+        let event = within("an event with seq 8", Duration::from_secs(8), async {
+            loop {
+                let event = stream.expect_event("a telemetry event", STEP).await;
+                if data_json(&event)["seq"] == 8 {
+                    return event;
+                }
+            }
+        })
+        .await;
+        let object = data_json(&event);
+        assert_eq!(
+            object.get("processEntries").is_some() && object.get("processGroups").is_some(),
+            asked,
+            "{name}: {event:?}"
+        );
+        assert_eq!(
+            object.get("processEntries").is_some() || object.get("processGroups").is_some(),
+            asked,
+            "{name}: {event:?}"
+        );
+    }
+}
+
 /// The hub keeps ONE sample per server and every stream redacts for its own caller: a Viewer's
 /// stream next to an Owner's, read in turn for several events, never lends one the other's
 /// lines, whichever was opened first, and the sample in the hub is not changed by either.
@@ -2950,10 +3116,10 @@ async fn live_telemetry_command_lines_are_for_admin_owner_and_platform_admin_onl
 async fn live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alone() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
-    let mut viewer = open_sse(&built, Who::Viewer, LIVE).await;
-    let mut owner = open_sse(&built, Who::Owner, LIVE).await;
-    let mut manager = open_sse(&built, Who::Manager, LIVE).await;
-    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE).await;
+    let mut viewer = open_sse(&built, Who::Viewer, LIVE_PROCESSES).await;
+    let mut owner = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let mut manager = open_sse(&built, Who::Manager, LIVE_PROCESSES).await;
+    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE_PROCESSES).await;
     for round in 1..=3 {
         for (name, stream, full) in [
             ("Viewer", &mut viewer, false),
@@ -2992,9 +3158,9 @@ async fn live_telemetry_redaction_is_per_stream_and_leaves_the_shared_sample_alo
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
-    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE).await;
-    let mut owner = open_sse(&built, Who::Owner, LIVE).await;
-    let mut viewer = open_sse(&built, Who::Viewer, LIVE).await;
+    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE_PROCESSES).await;
+    let mut owner = open_sse(&built, Who::Owner, LIVE_PROCESSES).await;
+    let mut viewer = open_sse(&built, Who::Viewer, LIVE_PROCESSES).await;
     assert_command_lines(
         "Admin before",
         &admin.expect_event("the first event", STEP).await,
@@ -3064,7 +3230,7 @@ async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick
     // a NEW stream of the promoted Viewer and of the demoted Admin follows the roles of now
     assert_command_lines(
         "promoted Viewer, new stream",
-        &open_sse(&built, Who::Viewer, LIVE)
+        &open_sse(&built, Who::Viewer, LIVE_PROCESSES)
             .await
             .expect_event("the first event", STEP)
             .await,
@@ -3072,7 +3238,7 @@ async fn live_telemetry_a_demoted_admin_loses_the_command_lines_at_the_next_tick
     );
     assert_command_lines(
         "demoted Admin, new stream",
-        &open_sse(&built, Who::ClusterAdmin, LIVE)
+        &open_sse(&built, Who::ClusterAdmin, LIVE_PROCESSES)
             .await
             .expect_event("the first event", STEP)
             .await,
