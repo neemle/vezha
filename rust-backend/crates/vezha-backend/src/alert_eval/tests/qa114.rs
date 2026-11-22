@@ -120,3 +120,103 @@ async fn dropping_the_watcher_ends_its_task() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// the census guard: every writer of the rule set announces it
+// ---------------------------------------------------------------------------------------------
+
+/// The statements that change what `load_rules` returns for a cluster (rules, the groups the rules
+/// point at, and the cluster whose delete cascades to both).
+const WRITERS: [&str; 7] = [
+    "INSERT INTO alert_rules",
+    "UPDATE alert_rules SET",
+    "DELETE FROM alert_rules",
+    "INSERT INTO alert_rule_groups",
+    "UPDATE alert_rule_groups",
+    "DELETE FROM alert_rule_groups",
+    "DELETE FROM clusters",
+];
+
+fn is_fn_start(line: &str) -> bool {
+    [
+        "async fn ",
+        "fn ",
+        "pub(crate) async fn ",
+        "pub(crate) fn ",
+        "pub async fn ",
+        "pub fn ",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+}
+
+#[test]
+fn every_function_of_main_that_writes_rules_groups_or_a_cluster_announces_the_change() {
+    // a new writer (VEZHA-121, VEZHA-135 routes, ...) that forgets the hook leaves the evaluator on
+    // stale rules for up to the TTL; this names the function
+    let source = include_str!("../../main.rs");
+    let mut functions: Vec<(&str, String)> = Vec::new();
+    for line in source.lines() {
+        if is_fn_start(line) {
+            functions.push((line, String::new()));
+        }
+        if let Some((_, body)) = functions.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let mut writers = 0;
+    for (head, body) in &functions {
+        let writes = WRITERS.iter().any(|w| body.contains(w));
+        if !writes || head.contains("fn test") {
+            continue;
+        }
+        writers += 1;
+        assert!(
+            body.contains("announce_rules_changed("),
+            "{head}: writes alert rules, groups or clusters and does not announce the change"
+        );
+        assert!(
+            !body.contains("invalidate_cached_rules("),
+            "{head}: the handlers call announce_rules_changed (local invalidation and NATS), not the bare hook"
+        );
+    }
+    // create / update / delete of a rule, of a group, and the cluster delete
+    assert_eq!(writers, 7, "the census of the writers in main.rs changed");
+}
+
+#[test]
+fn no_other_source_file_writes_rules_or_groups() {
+    // the evaluator and the helpers only read; the fixtures and the tests seed rows on purpose
+    fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                walk(&path, found);
+            } else if name.ends_with(".rs")
+                && !name.ends_with("/main.rs")
+                && !name.contains("test")
+                && !name.contains("fixture")
+            {
+                let text = std::fs::read_to_string(&path).unwrap();
+                if WRITERS
+                    .iter()
+                    .filter(|w| !w.contains("clusters"))
+                    .any(|w| text.contains(w))
+                {
+                    found.push(name);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(
+        found.is_empty(),
+        "these files write alert rules or groups outside main.rs and the hook: {found:?}"
+    );
+}
