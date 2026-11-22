@@ -39,12 +39,26 @@ const STRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs a stress test body, failing with a clear message when it does not finish in time.
 async fn bounded<F: Future<Output = ()>>(test: &str, body: F) {
-    if tokio::time::timeout(STRESS_TIMEOUT, body).await.is_err() {
+    bounded_for(test, STRESS_TIMEOUT, body).await;
+}
+
+/// [`bounded`] with the bound as a parameter.
+async fn bounded_for<F: Future<Output = ()>>(test: &str, limit: Duration, body: F) {
+    if tokio::time::timeout(limit, body).await.is_err() {
         panic!(
-            "{test}: not finished after {STRESS_TIMEOUT:?}: the hub is deadlocked or starved \
+            "{test}: not finished after {limit:?}: the hub is deadlocked or starved \
              (two locks taken in opposite orders, or a lock held across an await)"
         );
     }
+}
+
+/// [`STRESS_TIMEOUT`] for a test whose rounds each wait for an OS thread to be scheduled: the
+/// bound grows as the CPUs available to the process (a cgroup quota counts, `nproc` does not)
+/// fall below 8, so that a 4-CPU container takes twice as long and a single CPU eight times as
+/// long before a starved run is reported as a deadlock (VEZHA-253). 8 CPUs or more: unchanged.
+fn stress_timeout_for_few_cpus() -> Duration {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    STRESS_TIMEOUT * u32::try_from((8 / cpus).max(1)).unwrap_or(8)
 }
 
 /// A new stream of `server`: its registration in the hub and the receiving end of its channel.
@@ -2960,29 +2974,42 @@ async fn command_before_the_sweep_body() {
 /// channel reads closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set() {
-    bounded(
+    bounded_for(
         "a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set",
+        stress_timeout_for_few_cpus(),
         flag_before_close_body(),
     )
     .await;
 }
 
 async fn flag_before_close_body() {
-    const ROUNDS: usize = 3000;
     // Every round spawns an OS thread that spins until the sweep: on a machine that is heavily
-    // oversubscribed (more busy threads than cores) one round can take a whole scheduler quantum and
-    // the 3000 rounds outlast the 60 s bound of `bounded` (VEZHA-175 QA measured 8 of 10 runs under
-    // 144 busy loops, on the base as well). The rounds stop at a wall-clock budget instead, after at
-    // least `MIN_ROUNDS`: slowness only costs detection power (a quiet run still does all 3000),
-    // never a failure.
-    const MIN_ROUNDS: usize = 300;
-    const BUDGET: Duration = Duration::from_secs(25);
+    // oversubscribed (more busy threads than cores) one round can take a whole scheduler quantum
+    // (VEZHA-175 QA: 8 of 10 runs failed under 144 busy loops, on the base as well; VEZHA-253:
+    // a 4-CPU quota plus 48 busy loops, with the rest of the suite running). The rounds stop at a
+    // wall-clock budget, after at least `MIN_ROUNDS`; the bound of the test grows as the CPUs fall
+    // below 8 ([`stress_timeout_for_few_cpus`]); slowness only costs detection power, never a
+    // failure.
+    //
+    // How many rounds are enough: a hub that stores the flag AFTER the sender went (the old order,
+    // planted in `close_tunnels_where`) leaves the spinning receiver a window of a few
+    // nanoseconds per round, and it fell into it in 149 of 1000 rounds (about 15 %) of a quiet
+    // run, and the test failed on its assertion (not on the bound) in 3 of 3 runs under a 4-CPU
+    // quota with 48 busy loops (see the VEZHA-253 section of TESTING.md). The chance that n rounds
+    // find no late round is (1 - p)^n: for p = 0.15 and `MIN_ROUNDS` = 100 rounds that is below
+    // 1e-7, so the minimum is a measured margin, not a hope, and a quiet run still does all
+    // `ROUNDS`.
+    const ROUNDS: usize = 1000;
+    const MIN_ROUNDS: usize = 100;
+    const BUDGET: Duration = Duration::from_secs(20);
     let started = std::time::Instant::now();
     let mut late = 0;
+    let mut rounds = 0;
     for round in 0..ROUNDS {
         if round >= MIN_ROUNDS && started.elapsed() > BUDGET {
             break;
         }
+        rounds += 1;
         let hub = AgentHub::new();
         let server = Uuid::new_v4();
         let (generation, _stream_rx) = open_stream(&hub, server).await;
@@ -3015,7 +3042,7 @@ async fn flag_before_close_body() {
     }
     assert_eq!(
         late, 0,
-        "in {late} of up to {ROUNDS} rounds the receiver read its channel closed before the flag was set"
+        "in {late} of {rounds} rounds the receiver read its channel closed before the flag was set"
     );
 }
 
