@@ -6044,6 +6044,45 @@ address) sub-cap) are policy decisions. Option 2 (an audited platform-admin rese
 `email_verification_sends`) depends on the audit helper of VEZHA-82 and is not built; until it is, an address whose
 allowance a third party used up is open to its owner again only when the window ends, which the header now says.
 
+QA of VEZHA-234 (independent check of the above; findings, tests added, notes for the owner):
+
+- The number was re-derived from the limiter's definitions: a send counts while `t > now - window` (strict), so it
+  leaves the window at `t + window`; the wait is that instant minus `now`, rounded up to whole seconds, at least
+  1. `now` is the app clock that also stamped the rows (`verification_mail.now()`, the clock of the decision and
+  of the rows alike; the database clock is not read), so the rows and the wait share a clock. A row exactly a window
+  old is not counted, and a send is admitted at `now + wait` and refused a millisecond earlier
+  (`a_send_is_admitted_exactly_when_the_reported_wait_has_passed`, added by QA, covers the hour, the day, both and
+  the user log). The per-user cap has the same value (30) for both windows, so when both are full the day's wait is
+  the larger; with several replicas whose clocks differ, a wait is computed by the replica that answers from rows
+  another replica stamped (the cap itself has the same property; the header can then be off by the skew).
+- One statement, one snapshot: the counts and oldest sends are read from the log as it stood at the start of the
+  statement, the upsert's `WHERE` decides on the latest committed row. A concurrent send can therefore make the
+  reported wait too SHORT (the fallback reports the shorter of the windows' oldest sends, the client asks again and
+  is told the rest), never too long, and it cannot admit an extra send. The test
+  `forty_connections_refused_at_the_cap_report_the_true_wait_and_admit_exactly_one` (added by QA) sends from 40
+  connections at once to an address with one place left (hour window, then day window): exactly one is admitted
+  and all 39 refusals report the oldest send's wait; the VEZHA-201 race tests pass unchanged.
+- The route-level tests no longer use a fixed 2 s tolerance (it fails when a loaded host stalls between seeding
+  the log and the request): the log is seeded at a whole second, the clock is read before and after the request,
+  and the header must be `expected - floor(elapsed)` for an elapsed time between the two readings
+  (`assert_wait`).
+- Headers: `ApiError::into_response` inserts (never appends) the header, so a response never carries two; the
+  wait set by `with_retry_after` takes precedence, the VEZHA-235 guard codes and the transient 503s keep their
+  values, and no other 429 producer of the app attaches a wait. The header is read by the browser because the
+  frontend is served from the same origin as the API (nginx proxies `/api/`, the dev server proxies it, and the
+  application has no CORS layer): if the API were ever served cross-origin, `Retry-After` would have to be listed
+  in `Access-Control-Expose-Headers` for this and for the VEZHA-235 guard codes alike. The frontend shows the end of
+  the wait as a date and time ("Try again after <date time>"), not as a duration.
+- Merge with VEZHA-194, which also edits `swagger.json` and re-records the swagger pin: the `swagger.json` hunks
+  do not overlap (VEZHA-234 changes the `send-otp` 429 description, around line 1154; VEZHA-194 the licence
+  assignment paths, around lines 887 to 909) and merge cleanly, but the pin line of
+  `snapshots/health_auth/swagger_spec.snap` (line 7, `<body not recorded: ...>`) is changed by both and WILL
+  conflict, and each pin is wrong for the merged document. Whichever lands second re-records the pin on top
+  (`VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=swagger_spec`); with both changes the served document is 100751 bytes,
+  `77007a05...b383` (computed by QA from a merge of the two `swagger.json` files). The `TESTING.md` hunks of the two
+  tickets are in different places and merge cleanly; the historical table of pins in this file (the row that lists
+  98086 bytes) is a record of an earlier change and is not updated by either.
+
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
 VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts

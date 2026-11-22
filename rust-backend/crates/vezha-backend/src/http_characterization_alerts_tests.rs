@@ -4685,23 +4685,63 @@ async fn a_refused_user_send_reports_the_exact_wait_of_the_window_that_tripped()
 }
 
 /// Where the clock cannot be fixed (the route reads the system clock): the log is SEEDED with sends
-/// whose ages are exact, so the expected wait is known to the second, and the answer is read within
-/// two seconds of it. The header can only be lower than the seed's wait (time passes between the
-/// seeding and the request), never higher, hence the window `[expected - 2, expected]`.
-fn assert_wait(response: &HttpResponse, expected: u64) {
+/// whose ages are exact at a WHOLE-second instant `seeded`, so the wait the route computes at its own
+/// instant `t` is exactly `expected - floor(t - seeded)` (whole seconds, rounded up). The test reads
+/// the clock before and after the request (`t` lies between), so the header must lie in
+/// `[expected - floor(after - seeded), expected - floor(before - seeded)]` however slowly a loaded
+/// host runs the request (VEZHA-234 QA: a fixed 2 s tolerance fails when the host stalls longer).
+fn assert_wait(
+    response: &HttpResponse,
+    expected: u64,
+    seeded: crate::datetime::Timestamp,
+    before: crate::datetime::Timestamp,
+    after: crate::datetime::Timestamp,
+) {
     let wait =
         retry_after_of(response).unwrap_or_else(|| panic!("no Retry-After: {}", response.text()));
+    let whole = |t: crate::datetime::Timestamp| {
+        u64::try_from(crate::datetime::millis_between(t, seeded).div_euclid(1000)).unwrap_or(0)
+    };
+    let (low, high) = (
+        expected.saturating_sub(whole(after)),
+        expected.saturating_sub(whole(before)),
+    );
     assert!(
-        (expected.saturating_sub(2)..=expected).contains(&wait),
-        "Retry-After {wait}, expected {expected} (to within 2 s of the clock): {}",
+        (low.max(1)..=high.max(1)).contains(&wait),
+        "Retry-After {wait}, expected {expected} less the whole seconds since the seeding ({low}..={high}): {}",
         response.text()
     );
 }
 
+/// The send-otp answer of `channel` with the clock read before and after it.
+async fn timed_send(
+    built: &Built,
+    channel: &str,
+) -> (
+    HttpResponse,
+    crate::datetime::Timestamp,
+    crate::datetime::Timestamp,
+) {
+    let before = built.app.state.verification_mail.now();
+    let response = send_to(built, Who::Owner, channel).await;
+    let after = built.app.state.verification_mail.now();
+    (response, before, after)
+}
+
 /// Seeds `table` (a send log) with one row for `key_sql`, holding a send per entry of `ages` (seconds
-/// before the app's own clock).
-async fn seed_sends(built: &Built, table: &str, key_column: &str, key_sql: &str, ages: &[i64]) {
-    let now = built.app.state.verification_mail.now();
+/// before the instant returned: a whole second of the app's own clock).
+async fn seed_sends(
+    built: &Built,
+    table: &str,
+    key_column: &str,
+    key_sql: &str,
+    ages: &[i64],
+) -> crate::datetime::Timestamp {
+    let now = crate::datetime::from_unix(
+        crate::datetime::unix_secs(built.app.state.verification_mail.now()),
+        0,
+    )
+    .expect("an instant");
     let stamp = |age: i64| {
         format!(
             "'{}'::timestamptz",
@@ -4720,9 +4760,14 @@ async fn seed_sends(built: &Built, table: &str, key_column: &str, key_sql: &str,
         ),
     )
     .await;
+    now
 }
 
-async fn seed_address_sends(built: &Built, address: &str, ages: &[i64]) {
+async fn seed_address_sends(
+    built: &Built,
+    address: &str,
+    ages: &[i64],
+) -> crate::datetime::Timestamp {
     let key = format!("'{}'", super::email_verify_address_key(address));
     seed_sends(
         built,
@@ -4731,10 +4776,10 @@ async fn seed_address_sends(built: &Built, address: &str, ages: &[i64]) {
         &key,
         ages,
     )
-    .await;
+    .await
 }
 
-async fn seed_owner_sends(built: &Built, ages: &[i64]) {
+async fn seed_owner_sends(built: &Built, ages: &[i64]) -> crate::datetime::Timestamp {
     seed_sends(
         built,
         "email_verification_user_sends",
@@ -4742,7 +4787,7 @@ async fn seed_owner_sends(built: &Built, ages: &[i64]) {
         "'{owner_user_id}'",
         ages,
     )
-    .await;
+    .await
 }
 
 const ADDRESS_CAP_TEXT: &str =
@@ -4788,10 +4833,10 @@ async fn the_address_cap_answers_with_retry_after_for_the_hour_the_day_and_both(
     for (n, (address, ages, expected)) in cases.iter().enumerate() {
         let n = n as u32 + 1;
         add_email_channel(&built, n, "owner_user_id", address).await;
-        seed_address_sends(&built, address, ages).await;
-        let refused = send_to(&built, Who::Owner, &channel_uuid(n)).await;
+        let seeded = seed_address_sends(&built, address, ages).await;
+        let (refused, before, after) = timed_send(&built, &channel_uuid(n)).await;
         assert!(is_address_capped(&refused), "{address}: {}", refused.text());
-        assert_wait(&refused, *expected);
+        assert_wait(&refused, *expected, seeded, before, after);
         assert_eq!(
             refused.json(),
             serde_json::json!({"error": ADDRESS_CAP_TEXT, "code": "0x00060019"}),
@@ -4821,10 +4866,10 @@ async fn the_user_cap_answers_with_retry_after_for_the_day_and_for_both_windows(
 
     // day window only: thirty sends 1000 s apart, the oldest 50000 s old, the hour empty
     let spread: Vec<i64> = (0..30).map(|k| 50_000 - k * 1000).collect();
-    seed_owner_sends(&built, &spread).await;
-    let refused = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    let seeded = seed_owner_sends(&built, &spread).await;
+    let (refused, before, after) = timed_send(&built, &channel_uuid(1)).await;
     assert!(is_user_capped(&refused), "{}", refused.text());
-    assert_wait(&refused, 36_400);
+    assert_wait(&refused, 36_400, seeded, before, after);
     assert_eq!(
         refused.json(),
         serde_json::json!({"error": USER_CAP_TEXT, "code": "0x0006001C"}),
@@ -4835,11 +4880,11 @@ async fn the_user_cap_answers_with_retry_after_for_the_day_and_for_both_windows(
     // a place in 600 s, the day in 83400 s: the larger
     run_sql(&built, "DELETE FROM email_verification_user_sends").await;
     let burst: Vec<i64> = (0..30).map(|k| 3000 - k * 100).collect();
-    seed_owner_sends(&built, &burst).await;
+    let seeded = seed_owner_sends(&built, &burst).await;
     skip_resend_guard(&built, Uuid::parse_str(&channel_uuid(1)).unwrap()).await;
-    let refused = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    let (refused, before, after) = timed_send(&built, &channel_uuid(1)).await;
     assert!(is_user_capped(&refused), "{}", refused.text());
-    assert_wait(&refused, 83_400);
+    assert_wait(&refused, 83_400, seeded, before, after);
 
     assert_eq!(mails(&built), 0, "nobody was mailed");
     assert_eq!(
@@ -4891,6 +4936,139 @@ async fn the_other_answers_of_the_verification_routes_carry_no_retry_after() {
     .await;
     assert!(is_channel_capped(&capped), "{}", capped.text());
     assert_eq!(retry_after_of(&capped), None);
+}
+
+/// VEZHA-234 QA: the number IS the moment. A refused send that is told to wait `W` s is admitted at
+/// `now + W` (the oldest counted send has left the window: a send exactly a window old no longer
+/// counts), and is still refused a millisecond earlier (then the wait is the 1 s minimum). The
+/// hour window, the day window, both (the hour the larger) and the user's log.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_send_is_admitted_exactly_when_the_reported_wait_has_passed() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "retry-after-moment").await;
+    let t0 = whole_second_now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+    let ms = crate::datetime::test_support::minus_millis;
+    let hours = |h: i64| h * 3600;
+
+    let address_cases: [(&str, Vec<i64>, i64, u64); 3] = [
+        ("moment-hour@vezha.test", vec![0, 600, 1200], 1800, 1800),
+        (
+            "moment-day@vezha.test",
+            vec![0, 0, 0, 7200, 7200, 7200, 14_400, 14_400, 14_400, 21_600],
+            hours(8),
+            57_600,
+        ),
+        (
+            "moment-both@vezha.test",
+            vec![0, 0, 0, 7200, 7200, 7200, 14_400, 82_810, 82_820, 82_830],
+            82_900,
+            3510,
+        ),
+    ];
+    for (address, sends, refused_at, expected) in address_cases {
+        fill_address(&client, address, t0, &sends).await;
+        let now = at(refused_at);
+        let wait = wait_of(super::reserve_email_verify_send(&client, address, now).await);
+        assert_eq!(wait, Some(expected), "{address}");
+        let moment = crate::datetime::plus_seconds(now, expected as i64);
+        assert_eq!(
+            wait_of(super::reserve_email_verify_send(&client, address, ms(moment, 1)).await),
+            Some(1),
+            "{address}: a millisecond early is refused, one second to go"
+        );
+        assert_eq!(
+            wait_of(super::reserve_email_verify_send(&client, address, moment).await),
+            None,
+            "{address}: admitted at the moment the wait ends"
+        );
+    }
+
+    let user = Uuid::new_v4();
+    for k in 0..30 {
+        let reserved = super::reserve_user_verify_send(&client, user, at(k * 60)).await;
+        assert_eq!(wait_of(reserved), None, "send {k}");
+    }
+    let now = at(2000);
+    assert_eq!(
+        wait_of(super::reserve_user_verify_send(&client, user, now).await),
+        Some(84_400)
+    );
+    let moment = crate::datetime::plus_seconds(now, 84_400);
+    assert_eq!(
+        wait_of(super::reserve_user_verify_send(&client, user, ms(moment, 1)).await),
+        Some(1)
+    );
+    assert_eq!(
+        wait_of(super::reserve_user_verify_send(&client, user, moment).await),
+        None
+    );
+}
+
+/// VEZHA-234 QA: the concurrency claim. Forty connections send at once to an address that has room
+/// for ONE more send: exactly one is admitted (the cap is not weakened by the CTE) and every
+/// refusal reports a wait that is the truth or less (never more): here the oldest send of the
+/// full window, whether the statement's snapshot saw the winner (window full) or not (the
+/// fallback: the shorter of the windows' oldest sends). Hour window, then day window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_connections_refused_at_the_cap_report_the_true_wait_and_admit_exactly_one() {
+    assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
+    let db = TestDb::create().await.expect("create the test database");
+    let admin = raw_client(&db, "wait-race-setup").await;
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push(raw_client(&db, &format!("wait-race-{n}")).await);
+    }
+    let t0 = whole_second_now();
+    // (address, earlier sends, the instant of the race, the wait of every refusal)
+    let cases: [(&'static str, Vec<i64>, i64, u64); 2] = [
+        // hour: two of three used, the oldest 3000 s old at the race: 600 s (the day's: 83400 s)
+        ("wait-race-hour@vezha.test", vec![0, 2000], 3000, 600),
+        // day: nine of ten used, the hour empty, the oldest 28800 s old: 57600 s
+        (
+            "wait-race-day@vezha.test",
+            vec![0, 0, 0, 7200, 7200, 7200, 14_400, 14_400, 14_400],
+            28_800,
+            57_600,
+        ),
+    ];
+    for (address, earlier, race_at, expected) in cases {
+        fill_address(&admin, address, t0, &earlier).await;
+        let now = crate::datetime::plus_seconds(t0, race_at);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+        let tasks: Vec<_> = clients
+            .drain(..)
+            .map(|client| {
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    let answer =
+                        wait_of(super::reserve_email_verify_send(&client, address, now).await);
+                    (client, answer)
+                })
+            })
+            .collect();
+        let mut admitted = 0;
+        let mut waits = Vec::new();
+        for task in tasks {
+            let (client, answer) = task.await.unwrap();
+            clients.push(client);
+            match answer {
+                None => admitted += 1,
+                Some(wait) => waits.push(wait),
+            }
+        }
+        assert_eq!(admitted, 1, "{address}: the cap is exact");
+        assert_eq!(waits.len(), 39, "{address}");
+        assert!(
+            waits.iter().all(|wait| *wait == expected),
+            "{address}: every refusal says {expected} s: {waits:?}"
+        );
+    }
 }
 
 // ---- cap 2: unverified email channels per user -------------------------------------------
