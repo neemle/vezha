@@ -3626,6 +3626,8 @@ mod dev115;
 mod dev114;
 // VEZHA-114 QA: the cross-process invalidation (NATS announcement, evaluator-side watcher)
 mod qa114;
+// VEZHA-116: the host of the incident link is configured
+mod dev116;
 
 // VEZHA-113: one effective cooldown for firing and auto-resolve, one orphan lifetime
 mod dev113;
