@@ -157,7 +157,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "a_legacy_server_id_alone_takes_over_the_commands / handshake_matrix",
-        "SEVERITY HIGH, but only for a server whose `identity_secret` is NULL: a legacy server, or one whose MintCert never completed (JoinWithOtp creates the server with no secret; MintCert writes it). A fully enrolled server has a 32-byte secret and a bare UUID is rejected (`a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` shows both). For a NULL-secret server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows (VEZHA-158)",
+        "SEVERITY HIGH (narrowed by VEZHA-158 slice A), but only for a server whose `identity_secret` is NULL AND that has been seen before: a legacy server in service. One that was never seen (JoinWithOtp done, MintCert never completed) is refused with the uniform refusal (`a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_proof`); rejecting every NULL-secret hello is slice B (owner-gated, see TESTING.md). A fully enrolled server has a 32-byte secret and a bare UUID is rejected (`a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` shows both). For a NULL-secret server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows (VEZHA-158)",
     ),
     (
         "handshake_identity_matrix",
@@ -587,9 +587,17 @@ impl World {
             } else {
                 "NULL".to_string()
             };
+            // VEZHA-158: a server WITHOUT a secret is a legacy server in service (it has been seen
+            // before: the only kind a bare id may still open); the never-seen ones are made by the
+            // tests of the refusal, from these rows
+            let seen = if server.secret {
+                "NULL"
+            } else {
+                "TIMESTAMPTZ '2000-01-01'"
+            };
             sql.push_str(&format!(
-                "INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode, identity_secret)
-                   VALUES ('{server_id}', '{}', '{}', '{}.test', 'linux', '{}', {}, '{}', TRUE, {secret});",
+                "INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode, identity_secret, last_seen_at)
+                   VALUES ('{server_id}', '{}', '{}', '{}.test', 'linux', '{}', {}, '{}', TRUE, {secret}, {seen});",
                 id_of(server.cluster),
                 server.name,
                 server.name,
@@ -4719,7 +4727,7 @@ async fn render_hello_effects(world: &World, server: Uuid) -> String {
     let row = world
         .db
         .query_one(
-            "SELECT agent_version, arch, last_ip, has_gui, last_seen_at IS NOT NULL AS seen FROM servers WHERE id = $1",
+            "SELECT agent_version, arch, last_ip, has_gui, COALESCE(last_seen_at > TIMESTAMPTZ '2001-01-01', false) AS seen FROM servers WHERE id = $1",
             &[&server],
         )
         .await
@@ -4746,10 +4754,14 @@ async fn render_hello_effects(world: &World, server: Uuid) -> String {
     )
 }
 
+/// Puts the row back to the state before a hello: `last_seen_at` is reset to a long-past marker
+/// (not NULL: since VEZHA-158 a server without a secret that was NEVER seen is refused, and the
+/// legacy rows of these tests must stay admissible). The render of the effects and `said` count a
+/// row as stamped only when `last_seen_at` is after 2001.
 async fn reset_server_row(world: &World, server: Uuid) {
     world
         .exec(&format!(
-            "UPDATE servers SET agent_version = NULL, arch = 'seed-arch', last_ip = NULL, has_gui = NULL, last_seen_at = NULL WHERE id = '{server}'"
+            "UPDATE servers SET agent_version = NULL, arch = 'seed-arch', last_ip = NULL, has_gui = NULL, last_seen_at = TIMESTAMPTZ '2000-01-01' WHERE id = '{server}'"
         ))
         .await;
 }
@@ -5408,9 +5420,12 @@ async fn a_legacy_server_id_alone_takes_over_the_commands() {
     // (the replay half of this test, two live connections from one captured hello, is
     // a_captured_hello_cannot_open_a_second_connection_while_the_first_is_live since VEZHA-159)
     //
-    // a server WITHOUT a secret: the server id alone is the identity. The real
+    // a server WITHOUT a secret that HAS been seen (the seed stamps `last_seen_at` on every one:
+    // a legacy server in service): the server id alone is the identity. The real
     // agent is connected; an attacker who knows only the id connects and the hub
-    // then sends every command (a terminal's keystrokes included) to the attacker
+    // then sends every command (a terminal's keystrokes included) to the attacker.
+    // Since VEZHA-158 slice A this holds ONLY for a seen server: a never-seen one is refused
+    // (a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_proof)
     let server = world.id("s_360");
     let real = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
     wait_online(&hub, server).await;
@@ -5461,6 +5476,341 @@ async fn a_legacy_server_id_alone_takes_over_the_commands() {
     );
     drop(real);
     drop(attacker);
+}
+
+/// VEZHA-158 slice A. A server with NO identity secret that was NEVER seen (`last_seen_at IS NULL`:
+/// JoinWithOtp done, MintCert never completed, or a legacy row that never connected) is refused
+/// with the ONE answer of every other refusal, whatever the hello carries; a server with no
+/// secret that HAS been seen keeps the legacy admission; a server that completed MintCert
+/// connects with its proof. The cause is in the log (a distinct one), the proof is not.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_proof() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let now = datetime::unix_now();
+    let refusal = (
+        REJECTED,
+        grpc::RejectionReason::InvalidCert as i32,
+        UNIFORM_IDENTITY_REFUSAL.to_string(),
+    );
+
+    // the answers a peer already gets for a wrong proof and for an id that is not a server
+    assert_eq!(
+        answer_to(&ingress, wrong_proof_of(&world, &nonce_of(1), now)).await,
+        refusal
+    );
+    assert_eq!(
+        answer_to(&ingress, default_hello(Uuid::new_v4())).await,
+        refusal
+    );
+
+    // (1) no secret, never seen: the bare id is refused with the same answer
+    let never = world.id("s_360");
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = '{never}'"
+        ))
+        .await;
+    assert_eq!(
+        answer_to(&ingress, default_hello(never)).await,
+        refusal,
+        "a bare hello for a server that has no secret and was never seen"
+    );
+    // ... also with proof fields (there is no secret to prove, so they cannot open it either)
+    let proof_hmac = "ab".repeat(32);
+    let mut with_proof = default_hello(never);
+    with_proof.identity_hmac_hex = proof_hmac.clone();
+    with_proof.identity_nonce_hex = nonce_of(2);
+    with_proof.identity_timestamp = now;
+    assert_eq!(answer_to(&ingress, with_proof).await, refusal);
+    let signed_with_a_guess = sign_hello(default_hello(never), SECRET_HEX, &nonce_of(3), now);
+    assert_eq!(answer_to(&ingress, signed_with_a_guess).await, refusal);
+    // nothing registered, nothing written: the row stays never seen and has no version
+    assert!(
+        !hub.is_online(never).await,
+        "a refused hello registers nothing"
+    );
+    let row = world
+        .text(&format!(
+            "SELECT (last_seen_at IS NULL)::text || ' ' || (agent_version IS NULL)::text FROM servers WHERE id = '{never}'"
+        ))
+        .await;
+    assert_eq!(row, "true true", "the refused hello wrote nothing");
+    // the cause is told apart in the log only: one line per hello (the test's window is zero),
+    // with the server id and never the proof or the nonce
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let text = log.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(&never.to_string()))
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for line in &lines {
+        assert!(line.contains("no identity secret and never seen"), "{line}");
+        assert!(
+            line.contains("rejecting Hello: identity not proven"),
+            "{line}"
+        );
+    }
+    assert!(!text.contains(&proof_hmac), "the proof is in the log");
+    assert!(!text.contains(SECRET_HEX), "the secret is in the log");
+    assert!(!text.contains(&nonce_of(2)), "the nonce is in the log");
+
+    // (2) no secret, HAS been seen: the legacy admission is unchanged (and the hello stamps it)
+    let seen = world.id("s_total");
+    assert_eq!(
+        answer_to(&ingress, default_hello(seen)).await.0,
+        ADMITTED,
+        "a legacy server in service keeps connecting"
+    );
+    wait_offline(&hub, seen).await;
+
+    // (3) the production enrolment: JoinWithOtp alone leaves a server with no secret that was
+    // never seen (refused); MintCert completes it and the agent connects with its proof, and only
+    // with it
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let otp = world.http_join_otp("c_main").await;
+    let join = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await
+        .expect("join with the OTP");
+    let joined: Uuid = join.server_id.parse().expect("a server id");
+    assert_eq!(
+        answer_to(&ingress, default_hello(joined)).await,
+        refusal,
+        "joined, MintCert not completed: a bare id opens nothing"
+    );
+    let mint = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: join.bootstrap_token.clone(),
+        })
+        .await
+        .expect("mint the certificate");
+    assert_eq!(
+        answer_to(&ingress, default_hello(joined)).await,
+        refusal,
+        "minted: the bare id is refused, as for every server with a secret"
+    );
+    let proven = sign_hello(
+        default_hello(joined),
+        &mint.identity_secret_hex,
+        &nonce_of(4),
+        datetime::unix_now(),
+    );
+    let agent = FakeAgent::connect_as(&ingress, proven, AgentScript::Obliging).await;
+    wait_online(&hub, joined).await;
+    drop(agent);
+}
+
+/// The hello shapes a peer can send for ONE id (VEZHA-158 QA): a bare id, proof fields of every
+/// kind of wrong, a signature made with a guessed secret. The shape number picks the shape, so
+/// that the same shape is sent for a server that was never seen and for an id that is not a server.
+const NEVER_SEEN_HELLO_SHAPES: u32 = 10;
+
+fn never_seen_hello_shape(shape: u32, server: Uuid, nonce: u32, now: i64) -> grpc::Hello {
+    let mut hello = default_hello(server);
+    let guess = "ab".repeat(32);
+    match shape {
+        // bare
+        0 => {}
+        // all three proof fields, wrong
+        1 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now;
+        }
+        // the proof without its nonce
+        2 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_timestamp = now;
+        }
+        // the proof without its timestamp
+        3 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+        }
+        // not hex
+        4 => {
+            hello.identity_hmac_hex = "zz".repeat(32);
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now;
+        }
+        // a nonce over the field bound
+        5 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = "0".repeat(crate::grpc_modes::IDENTITY_FIELD_MAX_BYTES + 1);
+            hello.identity_timestamp = now;
+        }
+        // stale
+        6 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now - 100_000;
+        }
+        // from the future
+        7 => {
+            hello.identity_hmac_hex = guess;
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now + 100_000;
+        }
+        // a hmac of the wrong length
+        8 => {
+            hello.identity_hmac_hex = "ab".repeat(5);
+            hello.identity_nonce_hex = nonce_of(nonce);
+            hello.identity_timestamp = now;
+        }
+        // a well-formed signature under a guessed secret
+        _ => hello = sign_hello(hello, SECRET_HEX, &nonce_of(nonce), now),
+    }
+    hello
+}
+
+/// VEZHA-158 QA, no new oracle: whatever a hello for a server without a secret that was never
+/// seen carries, the peer's answer is byte for byte the answer to the SAME hello for an id that is
+/// not a server, and the proof work the check does (the MACs, the comparisons, the key) is the
+/// same. Compared shape by shape, so a branch that answered or computed differently for one kind
+/// of malformed field shows here.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_never_seen_server_without_a_secret_answers_and_costs_like_an_unknown_id_for_every_hello_shape()
+ {
+    use crate::grpc_modes::{HelloIdentity, proof_work, verify_hello_identity};
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let never = world.id("s_360");
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = '{never}'"
+        ))
+        .await;
+    let now = datetime::unix_now();
+    for shape in 0..NEVER_SEEN_HELLO_SHAPES {
+        let unknown = Uuid::new_v4();
+        // the answer on the wire (distinct nonces: no shape is a replay of another)
+        let answer_never = answer_to(
+            &ingress,
+            never_seen_hello_shape(shape, never, 1_000 + shape, now),
+        )
+        .await;
+        let answer_unknown = answer_to(
+            &ingress,
+            never_seen_hello_shape(shape, unknown, 2_000 + shape, now),
+        )
+        .await;
+        assert_eq!(answer_never.0, REJECTED, "shape {shape}");
+        assert_eq!(answer_never, answer_unknown, "shape {shape}");
+        assert_eq!(answer_never.2, UNIFORM_IDENTITY_REFUSAL, "shape {shape}");
+
+        // the work of the check itself
+        proof_work::take();
+        let outcome = verify_hello_identity(
+            &world.db,
+            never,
+            &never_seen_hello_shape(shape, never, 3_000 + shape, now),
+        )
+        .await
+        .unwrap();
+        let work_never = proof_work::take();
+        assert!(
+            matches!(outcome, HelloIdentity::Refused(_)),
+            "shape {shape}: refused"
+        );
+        let outcome = verify_hello_identity(
+            &world.db,
+            unknown,
+            &never_seen_hello_shape(shape, unknown, 4_000 + shape, now),
+        )
+        .await
+        .unwrap();
+        let work_unknown = proof_work::take();
+        assert!(matches!(outcome, HelloIdentity::Refused(_)));
+        assert_eq!(work_never, work_unknown, "shape {shape}: the same work");
+    }
+    // nothing was written for the never-seen server by any of them
+    let row = world
+        .text(&format!(
+            "SELECT (last_seen_at IS NULL)::text || ' ' || (agent_version IS NULL)::text FROM servers WHERE id = '{never}'"
+        ))
+        .await;
+    assert_eq!(row, "true true");
+}
+
+/// VEZHA-158 QA, the way back for a server that the slice refuses: a server with no secret that
+/// was never seen (a joined row whose MintCert never completed, and a legacy row that never
+/// connected) is recovered by the reconnect OTP alone. The redeem and the MintCert do not say
+/// hello (so they are not refused by the never-seen rule), the mint writes the secret, and the
+/// agent then connects with its proof; a bare id stays refused.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_never_seen_server_without_a_secret_is_recovered_by_a_reconnect_otp() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let refusal = (
+        REJECTED,
+        grpc::RejectionReason::InvalidCert as i32,
+        UNIFORM_IDENTITY_REFUSAL.to_string(),
+    );
+
+    // (a) JoinWithOtp done, MintCert never done
+    let otp = world.http_join_otp("c_main").await;
+    let joined: Uuid = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await
+        .expect("join with the OTP")
+        .server_id
+        .parse()
+        .expect("a server id");
+    // (b) a legacy row that never connected
+    let legacy = world.id("s_360");
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = '{legacy}'"
+        ))
+        .await;
+
+    for (n, server) in [joined, legacy].into_iter().enumerate() {
+        let n = n as u32;
+        assert_eq!(
+            answer_to(&ingress, default_hello(server)).await,
+            refusal,
+            "never seen, no secret: refused"
+        );
+        // the reconnect OTP of the owner's route, then the redeem and the mint
+        let code = world.http_reconnect_otp("c_main", server).await;
+        let minted = enrol_again(&client, server, &code).await;
+        assert_eq!(
+            answer_to(&ingress, default_hello(server)).await,
+            refusal,
+            "minted: a bare id is refused"
+        );
+        let agent = FakeAgent::connect_as(
+            &ingress,
+            sign_hello(
+                default_hello(server),
+                &minted.identity_secret_hex,
+                &nonce_of(500 + n),
+                datetime::unix_now(),
+            ),
+            AgentScript::Obliging,
+        )
+        .await;
+        wait_online(&hub, server).await;
+        drop(agent);
+        wait_offline(&hub, server).await;
+        let seen = world
+            .text(&format!(
+                "SELECT (last_seen_at IS NOT NULL)::text FROM servers WHERE id = '{server}'"
+            ))
+            .await;
+        assert_eq!(seen, "true", "the first proven hello stamps the row");
+    }
 }
 
 /// A nonce of `n`: 32 hex digits like the agent's.
@@ -6569,6 +6919,8 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
     assert!(matches!(outcome, HelloIdentity::Proven));
     assert_eq!(proof_work::take().macs, 1);
 
+    // no secret, but SEEN (the seed stamps `last_seen_at` on every server without a secret): the
+    // legacy admission, nothing computed
     let legacy = world.id("s_total");
     let outcome = verify_hello_identity(&world.db, legacy, &default_hello(legacy))
         .await
@@ -6577,8 +6929,38 @@ async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_
     assert_eq!(
         proof_work::take().macs,
         0,
-        "no secret, no proof is looked at"
+        "no secret, seen: no proof is looked at"
     );
+
+    // no secret and NEVER seen (VEZHA-158): refused, with its own cause, after the work of an
+    // unknown id (one MAC under the fixed dummy key, one comparison)
+    let never = world.id("s_360");
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = '{never}'"
+        ))
+        .await;
+    let outcome = verify_hello_identity(&world.db, never, &bad(never))
+        .await
+        .unwrap();
+    let work = proof_work::take();
+    assert!(matches!(
+        outcome,
+        HelloIdentity::Refused(IdentityCause::NoSecretNeverSeen)
+    ));
+    assert_eq!((work.macs, work.compares), (1, 1), "{work:?}");
+    assert_eq!(work.last_key, crate::grpc_modes::UNKNOWN_SERVER_PROOF_KEY);
+    // the same server once it HAS been seen is the legacy one again
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = NOW() WHERE id = '{never}'"
+        ))
+        .await;
+    let outcome = verify_hello_identity(&world.db, never, &default_hello(never))
+        .await
+        .unwrap();
+    assert!(matches!(outcome, HelloIdentity::Legacy));
+    assert_eq!(proof_work::take().macs, 0);
 }
 
 /// VEZHA-176 QA, the enrolment RPCs (leak audit): the texts our own handlers answer are NOT
@@ -11400,7 +11782,17 @@ async fn join_fresh_server(world: &World, client: &EnrollmentClient, otp: &str) 
         .join_with_otp(join_request(world.id("c_main"), otp))
         .await
         .expect("join");
-    joined.server_id.parse().expect("a server id")
+    let server: Uuid = joined.server_id.parse().expect("a server id");
+    // These tests are about the licence, and they say hello with the bare id: a server that was
+    // only joined (no MintCert, so no secret) and never seen is refused since VEZHA-158, so the
+    // row is made a seen legacy one, like the seeded servers (the refusal itself is tested in
+    // `a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_proof`)
+    world
+        .exec(&format!(
+            "UPDATE servers SET last_seen_at = TIMESTAMPTZ '2000-01-01' WHERE id = '{server}'"
+        ))
+        .await;
+    server
 }
 
 /// What the ingress answers when `server` says hello (it must be admitted).

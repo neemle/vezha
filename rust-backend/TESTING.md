@@ -912,6 +912,48 @@ How the runner behaves (details in the `characterization.rs` header):
   `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
   wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
   (no audit row, no other server, licence or assignment touched).
+- `POST .../license-assignments` (VEZHA-67, `assign_license_to_server`). The route used to
+  deactivate the server's current assignments and then insert the new one in two statements: a
+  platform admin, who is exempt from the licence-ownership rule of VEZHA-73, could post an unknown
+  licence id, the insert failed with a 500 and the server was left with no active assignment
+  (`ACTIVE 1 -> 0`). It is now ONE statement (`ASSIGN_LICENSE_SQL`, a `WITH` in the manner of
+  `ISSUE_LICENSE_SQL`, no `BEGIN` on the shared connection): the new assignment is inserted FROM
+  the licence's row, so an unknown id inserts nothing and answers 404 `0x00080039` "license not
+  found" (the answer owners and Admins already got) with nothing written, and the current
+  assignments are closed only when the insert produced its row; a failure of either step undoes
+  the other. Response and swagger are unchanged. The snapshot case
+  `assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one` (500, ACTIVE
+  `1 -> 0`) became `assign_unknown_license_as_platform_admin_is_not_found_and_keeps_the_current_one`
+  (404 `0x00080039`, ACTIVE `1 -> 1`). Tests: the plain test
+  `the_assignment_is_one_statement_and_the_handler_has_no_second_write`; the database tests
+  `a_platform_admin_with_an_unknown_licence_is_not_found_and_changes_nothing` and
+  `a_failing_insert_or_a_failing_close_leaves_the_current_assignment_active` (a trigger raising on
+  the insert, then one raising on the close, for an owner, an Admin and a platform admin: the 500,
+  every assignment row byte for byte as before; with the triggers gone the call works). NOT fixed
+  here, recorded for the owners (no code, no audit rows: VEZHA-82 / VEZHA-194): (1) THE RACE
+  ACROSS REPLICAS. Like the issue, the statement is atomic but two backend sessions are not
+  serialised: both can insert and both new assignments stay active. Closing it needs a partial
+  unique index on `server_license_assignments (server_id) WHERE deactivated_at IS NULL`, a
+  migration that first needs the servers that already hold two active assignments cleaned
+  (VEZHA-86); the loser would then get a 500 and nothing written. (2) THE DATE GAP. The old
+  assignments end at `CURRENT_DATE` and the new one starts at `CURRENT_DATE + 1`, so the server
+  has no licence for a day: the owner decision of VEZHA-76 (unchanged here).
+  VEZHA-67 QA added three database tests in `http_characterization_clusters_tests.rs`:
+  `the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` (the same licence
+  again, a pending row closed, closed history rows and every other server's rows byte for byte as
+  before, a server with no assignment, a licence that starts in the future or has ended: the new
+  row always activates on the database's tomorrow and the licence is not written),
+  `malformed_and_unknown_ids_write_nothing` (bad licence or server ids, an unknown server, for
+  an owner, an Admin and a platform admin) and
+  `parallel_assignments_to_one_server_leave_one_active_assignment` (eight parallel calls, valid
+  and unknown ids mixed, four rounds: one active row each time, one new row per 201, none for the
+  404). Inside ONE backend the parallel calls are serialised by the one connection, and the one
+  statement is atomic on it, so a parallel attach in one process never leaves two active rows
+  (with the old two statements, the closes and inserts of parallel calls could interleave); the
+  gap above is only between sessions (replicas). Recorded for the owners, unchanged by this
+  slice (the route never had such a condition): a PAUSED, CANCELLED or SOFT-DELETED licence of
+  the right customer is accepted and attached (201), for an owner, an Admin and a platform admin
+  alike.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
@@ -3601,6 +3643,64 @@ table to the in-memory branch for the owner, a member Admin and a platform admin
 Manager and an outsider are refused. Known and left alone: a `name` that is only whitespace or
 invisible text is stored as `""` (VEZHA-169 open point; the ticket is about the alias).
 
+### Server delete and cluster delete: one statement, no otps row left behind (VEZHA-68)
+
+`delete_server` used to run six separate statements (the ids of the server's incidents, their events, the
+incidents, two best-effort deletes of legacy tables, the server) and `delete_cluster` a check and one
+`DELETE`; neither removed the server's `server_reconnect` or the cluster's `cluster_join` row of the unified
+`otps` table (`otps` is polymorphic, `(otp_type, subject_id)`, so no foreign key can point at it), and a
+failure halfway left the server half deleted. Each is now ONE statement, a `WITH ... DELETE` in the manner of
+`ISSUE_LICENSE_SQL` (no `BEGIN`: the pool's one connection is shared by every task and a transaction would
+capture the statements of others). `DELETE_SERVER_SQL` removes the events of the server's incidents, the
+incidents, the server's `server_reconnect` code and the server's row, in the order the handler always used;
+`DELETE_CLUSTER_SQL` removes the cluster's `cluster_join` code and the cluster's row. An error at any step, a
+cascade step included, undoes the others: nothing is deleted. The guards, the 404 / 403 answers, the 409 of a
+cluster that still has servers, the 204 and the cleanup of the in-process store are unchanged; the swagger
+file is unchanged. The two best-effort deletes of `enrollment_otps` and `server_certificates` are not part of it: the
+tables exist nowhere in this repository's schema and a missing table would fail the one statement (the guarded
+best-effort delete that remains for databases built by the old .NET migrations is described under LEGACY TABLE
+below). The
+snapshots `clusters_servers/delete_server_as_owner_cascades_to_its_dependents` and
+`delete_cluster_as_owner_cascades_to_its_dependents` flipped on purpose (the unified `otps` probe went
+`1 -> 1` to `1 -> 0`, nothing else changed) and their `PINNED_QUESTIONABLE` entry is now the record of the fix.
+Tests: the plain test `server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write`;
+the database tests `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row` and
+`a_cluster_delete_removes_its_join_code_and_leaves_every_other_row` (the same subject under another type,
+other subjects and an unknown type survive, the refused calls write nothing) and
+`a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted` (a trigger raising on each table of the
+statement and on a cascade table in turn: the 500 and every table byte for byte as before; without the
+triggers the calls work).
+
+QA of VEZHA-68 (`a_delete_that_meets_a_running_delete_of_the_same_row_waits_and_then_deletes_nothing`,
+`two_deletes_of_one_server_or_one_cluster_at_once_never_end_in_a_500`): a server or a cluster that is gone
+between the guard and the statement (or taken by a delete that is still running) makes the statement delete 0 rows
+and no error (the second statement waits for the row lock of the first, then finds nothing), so the handler answers
+the 204 it always answered; two deletes at once end as one 204 and one 204 or 404, never a 500. Known and left alone
+(as before VEZHA-68): `incidents.server_id` has no foreign key, so an incident row inserted for the server by another
+task after the statement's snapshot stays behind (the old handler's separate statements had the same window).
+
+LEGACY TABLE (VEZHA-68; QA found the risk, TL closed it): the legacy tables `enrollment_otps` and
+`server_certificates` do not exist in this repository's schema script (`BUSINESS_SCHEMA_SQL`), the agent or the
+`stack/` files, but the retired .NET codebase (`src/Vezha.Infrastructure/Data/Migrations/20240101000000_InitialCreate.cs`,
+removed by commit 51b9617a, and the Rust schema script of the same time used `CREATE TABLE IF NOT EXISTS` and
+`ADD COLUMN IF NOT EXISTS`) created them, which is why the old handler deleted from them with the errors ignored. A
+database that was created by those migrations and never rebuilt still holds them (the code still carries fallbacks
+for other tables of that schema: `cluster_access_grants`, `customers`, `users`; whether production was ever built
+that way cannot be read from the repository, so the safe course was taken). `server_certificates.server_id` has
+`ON DELETE CASCADE`, so it is harmless. `enrollment_otps.server_id` is a plain foreign key to `servers` (no ON
+DELETE action) and `enrollment_otps.cluster_id` cascades: on such a database a server that still has an
+`enrollment_otps` row whose `server_id` is set would FAIL the one statement (a 500, nothing deleted). So
+`delete_server` calls `delete_legacy_enrollment_otps` before the statement: a probe
+(`to_regclass('enrollment_otps') IS NOT NULL`) and, only when the table is there,
+`DELETE FROM enrollment_otps WHERE server_id = $1`, best effort (an error is logged and ignored, as the old handler
+ignored it) and OUTSIDE the one statement (a missing table cannot be part of it). The all-or-nothing guarantee
+therefore covers every table this repository's schema owns; the legacy table is the one documented exception (the
+Rust code never reads it, so losing one of its rows when the statement then fails changes nothing). On a Rust-only
+database the cost is one probe. The test `a_server_delete_on_a_database_with_the_legacy_enrollment_otps_table_still_works`
+creates both legacy tables in the old shape, proves that the one statement alone is refused by the foreign key, then
+that the route deletes the server and only that server's legacy rows. Optional read-only check of production:
+`SELECT to_regclass('public.enrollment_otps'), to_regclass('public.server_certificates');`.
+
 ### Join redeem: one statement spends the code and makes the server (VEZHA-166)
 
 `JoinWithOtp` used to check the code, insert the server, delete the code and issue the trial licence as
@@ -3780,6 +3880,85 @@ TL review (VEZHA-176 TL, merged onto the tip with VEZHA-163 and VEZHA-170):
   VEZHA-158 and is recorded here only. Error codes `0x000C0007` (reused, one call site),
   `0x000C0016` and `0x000C0017` are unique on the merged tree (`0x000C0013` to `0x000C0015` belong
   to VEZHA-170).
+
+### Hello of a server without an identity secret: slice A, and the owner note for slice B (VEZHA-158)
+
+Slice A (this change, `verify_hello_identity`): a hello for a server whose `identity_secret` IS NULL
+and that was NEVER seen (`servers.last_seen_at IS NULL`) is refused with the uniform
+`identity_refusal()` (the one answer of VEZHA-176: no new oracle). It is checked like an unknown id
+(the same single query, one MAC under the fixed dummy key, one comparison), and only the log tells
+it apart: cause `no identity secret and never seen (enrolment not completed)`
+(`IdentityCause::NoSecretNeverSeen`, bounded by the same `WarnThrottle` as the unknown-id line; no
+proof, nonce or secret in the line). A NULL-secret server that HAS been seen keeps
+`HelloIdentity::Legacy`; a server that completed MintCert has a secret and connects with its proof.
+So the takeover by a bare UUID is closed for a server that never finished its enrolment
+(JoinWithOtp done, MintCert not), and stays open for a legacy server in service until slice B.
+
+The never-seen marker is `last_seen_at`, not `agent_version`: verified by grep that nothing sets
+`servers.last_seen_at` before the first hello. Its only writers are the hello itself
+(`resolve_admission`, AFTER `verify_hello_identity`) and the presence refresh of a stream that
+already passed the identity check (`agent_frames.rs`); JoinWithOtp, MintCert, the reconnect OTP and
+the migrations never write it (the column is added NULL).
+
+Test seed: the world of `grpc_ingress_tests` stamps `last_seen_at` (2000-01-01) on every seeded
+server WITHOUT a secret (a legacy server in service), so the hello tests that use a
+bare id keep their admission; `reset_server_row` resets to the same marker (not NULL) and the
+"stamped" reads count a row as stamped only when `last_seen_at` is after 2001. Tests:
+`a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_proof` (never-seen row refused
+with the answer of a wrong proof and of an unknown id, also with proof fields, nothing registered or
+written, the log line with the distinct cause and without proof/nonce/secret; seen row admitted; the
+production enrolment: JoinWithOtp alone refused, MintCert completed connects with its proof and a
+bare id is refused),
+`the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_server` (the never-seen
+row: `NoSecretNeverSeen`, one MAC under the dummy key; the seen row: `Legacy`, no MAC),
+`a_legacy_server_id_alone_takes_over_the_commands` (the seen legacy server, still pinned) and, in
+the plain tier,
+`the_never_seen_no_secret_refusal_has_its_own_logged_cause_and_is_throttled`.
+
+QA (VEZHA-158 QA) re-checked the marker over the whole tree (the backend, the REST routes, the
+telemetry ingest, the enrolment and reconnect paths, the migrations and the seeds): the only
+writers of `servers.last_seen_at` are the admitted hello and the presence refresh, as above; the
+column and the hello's write of it arrived together (2026-04-14), and the identity secret later
+(2026-05-01). The reconnect OTP does not say hello (`ReconnectWithOtp` and `MintCert` never call
+`verify_hello_identity`), so it is the way back for every row this slice refuses (tested by
+`a_never_seen_server_without_a_secret_is_recovered_by_a_reconnect_otp`, for a joined row whose
+MintCert never completed and for a legacy row that never connected); the agent saves its config
+only after MintCert (`agent/src/main.rs`, `Join`), so a joined row without a secret is not a
+working agent that gets locked out. The residual lockout is a legacy server that has NOT connected
+since 2026-04-14 (no `last_seen_at`) and has no secret: from the deploy of this slice its hello is
+refused until a reconnect OTP is redeemed. OWNER, READ-ONLY, in production, the rows this slice
+newly refuses:
+
+    SELECT count(*) FROM servers WHERE identity_secret IS NULL AND last_seen_at IS NULL;
+
+(each one that runs an agent needs a reconnect OTP, or the owner accepts that it stays cut off;
+the count also includes rows that never ran an agent at all, such as an abandoned enrolment, which
+need nothing; the query of slice B below counts these and the legacy servers in service together).
+TL verdict (VEZHA-158 TL): slice A is safe to deploy without the owner's switch and without waiting
+for this count. Every legacy server that is in service has said hello since 2026-04-14 (a backend
+restart makes every agent say hello again), so it is stamped and keeps `Legacy`; only a server that
+has been silent for months and has no secret is cut off, and it has the way back above. The count is
+worth running before the deploy so that an operator expects the few rows it shows, but nothing in
+it blocks the slice. Also QA-added, same answer shape:
+`a_never_seen_server_without_a_secret_answers_and_costs_like_an_unknown_id_for_every_hello_shape`
+(ten hello shapes, bare, wrong, missing, malformed, oversized, stale and future proof fields: the
+answer and the proof work equal those for an id that is not a server). A test that says hello with
+a bare id for a server it seeds itself must seed `last_seen_at` too (`fake_agent.rs`
+`app_with_server` did not and failed; fixed).
+
+OWNER NOTE, slice B (NOT part of this change; needs the owner): reject EVERY hello of a NULL-secret
+server (remove `HelloIdentity::Legacy`) and backfill the secrets by a reconnect OTP (the agent's
+reconnect path runs MintCert, which writes the secret) before the cut. It cannot be decided by an
+agent, because it depends on production data that agents must not touch. Before anything is done
+the OWNER runs, READ-ONLY, in production:
+
+    SELECT count(*) FROM servers WHERE identity_secret IS NULL;
+
+If the count is 0 the cutover is free. If it is not, each of those servers needs a reconnect OTP
+issued and redeemed (or the owner accepts that it is cut off), and the cutover is then an env
+switch (default off) or a dated one, so that an operator can turn it on after the backfill and
+back off. Out of scope here: the MintCert renewal that cannot work (VEZHA-178) and client
+certificates (VEZHA-177).
 
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
@@ -6638,6 +6817,33 @@ reports the invalid-character position 0-based, which changes the recorded text 
 
 Re-verified for VEZHA-52 phase 3 (chrono replaced by `time` behind `datetime.rs`; the same container
 setup): plain tier 233 passed, DB tier 162 passed (109 s of test time), snapshots byte-identical.
+
+VEZHA-74 (agent upgrade route, text only, no counts): the Ed25519 signature sidecar is read with
+`tokio::fs` from `AppState::agent_binary_dir` (the directory the binary and its checksum come from),
+no longer from the literal `/app/downloads`; an unreadable sidecar is logged and sent as an empty
+signature as before. A missing agent binary answers 503 with the new code `0x000D0017` (it was a 500
+`0x000D0006`), without `Retry-After` (listed in `NOT_TRANSIENT_503_CODES`, like `0x000D0016`), and
+the unsupported-OS message names the stored os and arch in plain text (`os=freebsd arch=unknown`, no
+`Some("..")` / `None`). Both flips are deliberate: `clusters_servers/upgrade_agent_binary_not_installed`
+and `clusters_servers/upgrade_agent_unsupported_os` were re-recorded (nothing else changed), their
+`PINNED_QUESTIONABLE` entry and the sidecar `UNCOVERED_BEHAVIOURS` entry are gone. New database tests
+in `http_characterization_clusters_tests.rs`: the sidecar of a non-default directory is sent (and
+trimmed) with the binary of the same directory, an unreadable sidecar is sent as an empty signature,
+a missing binary is the 503 with its own code and nothing is sent to the agent, the unsupported-OS
+text has no debug syntax; the plain-tier test of the 503 hints covers the new code. Not changed:
+the unauthenticated download route still serves from the fixed directory (VEZHA-64 item 8), and an
+agent still accepts an unsigned update (VEZHA-61). No swagger text changed.
+
+VEZHA-74 QA (text only): two plain tests in `agent_download_tests.rs` pin what the DB tests cannot
+reach. The os and arch of a server are strings the agent reported, and the only path the upgrade
+builds from them is the fixed name `agent_binary_filename_for` returns (one of
+`AGENT_BINARY_FILENAMES`, joined to the one agent binary directory, for the binary, its checksum and
+its `.sig` alike), so a hostile spelling (`../..`, slashes, NUL, very long, unicode) names no
+binary and cannot leave the directory; a source pin keeps the handler on `tokio::fs`, on
+`state.agent_binary_dir`, and free of `{:?}`. Owner notes, not changed here: the sidecar is read
+whole with no size limit (an operator-owned file next to the binary, as before), and the
+unsupported-OS message echoes the stored os/arch verbatim, however long (only a cluster admin sees
+it).
 
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit

@@ -901,6 +901,12 @@ impl TestDirs {
         }
     }
 
+    /// The agent binary directory of `Env::AgentOffline/Online` (VEZHA-74: a test writes the
+    /// `.sig` sidecar, or removes the binary, here).
+    pub(crate) fn agents_dir(&self) -> &Path {
+        &self.agents
+    }
+
     fn base(&self) -> &Path {
         self.files.parent().unwrap()
     }

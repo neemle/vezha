@@ -92,8 +92,13 @@ pub(crate) struct AgentFrameCounters {
     /// a hostile agent could write a line per packet; now counted, one line a second).
     wrong_server_command_results: AtomicU64,
     wrong_server_tunnel_frames: AtomicU64,
+    /// `TerminalData` / `VncData` frames of the RIGHT server but of a stream that is not the one
+    /// the session belongs to (VEZHA-249: a refused duplicate stream, or one that was replaced and
+    /// is still open): dropped before they reach the session or the NATS relay.
+    stale_generation_tunnel_frames: AtomicU64,
     log_wrong_command: RefusalLogGate,
     log_wrong_tunnel: RefusalLogGate,
+    log_stale_tunnel: RefusalLogGate,
     /// Refresh statements that ran and were answered.
     last_seen_written: AtomicU64,
     /// Refresh statements that failed or were not answered within [`LAST_SEEN_UPDATE_BOUND`].
@@ -132,6 +137,7 @@ pub(crate) struct AgentFrameStats {
     pub unrouted_tunnel_frames: u64,
     pub wrong_server_command_results: u64,
     pub wrong_server_tunnel_frames: u64,
+    pub stale_generation_tunnel_frames: u64,
     pub last_seen_written: u64,
     pub last_seen_failed: u64,
     pub last_seen_skipped_cooling: u64,
@@ -189,6 +195,14 @@ impl AgentFrameCounters {
         self.wrong_server_tunnel_frames
             .fetch_add(1, Ordering::Relaxed);
         self.log_wrong_tunnel.permit(std::time::Instant::now())
+    }
+
+    /// A tunnel frame of the right server sent by a stream whose generation is not the one of the
+    /// session (VEZHA-249): counted; `Some(lines held back)` when the warn line may be written now.
+    pub(super) fn note_stale_generation_tunnel_frame(&self) -> Option<u64> {
+        self.stale_generation_tunnel_frames
+            .fetch_add(1, Ordering::Relaxed);
+        self.log_stale_tunnel.permit(std::time::Instant::now())
     }
 
     /// A tunnel frame that named no open session.
@@ -271,6 +285,7 @@ impl AgentFrameCounters {
             unrouted_tunnel_frames: get(&self.unrouted_tunnel_frames),
             wrong_server_command_results: get(&self.wrong_server_command_results),
             wrong_server_tunnel_frames: get(&self.wrong_server_tunnel_frames),
+            stale_generation_tunnel_frames: get(&self.stale_generation_tunnel_frames),
             last_seen_written: get(&self.last_seen_written),
             last_seen_failed: get(&self.last_seen_failed),
             last_seen_skipped_cooling: get(&self.last_seen_skipped_cooling),
