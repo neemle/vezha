@@ -4532,6 +4532,49 @@ and only a channel's owner reaches them from the UI, so no screen changes.
   the other three routes, so an admin can still tell a channel id exists by trying delete (it deletes it): that is the
   override of option (a), not a leak to a non-admin.
 
+**QA of VEZHA-126** (independent; branch `vezha126-qa`, the merge of the integration tip with VEZHA-117 / 100 / 103 / 118):
+
+- **Merge.** `main.rs`, the alerts tests, the snapshots and `swagger.json` merged without a conflict: the ownership line of
+  `send_channel_otp` (`owned_channel_row`) sits directly after the row load and BEFORE VEZHA-103's send slot, the resend guard
+  and every cap, so a foreign channel never reaches the slot or a cap (proved below); the four renamed 126 snapshots and
+  VEZHA-103's renamed send-otp snapshots are different files and co-exist (the snapshot case passes on the merged tree).
+  Only this file conflicted (both blocks kept). `swagger_spec` was re-recorded from the merged `src/swagger.json`
+  (`tr -d '\r' < src/swagger.json | wc -c` = 94981 and `| sha256sum` = `07856aa3...6520`); that is the dev's value again,
+  because the tip's pin (95197 B, `b1a9307b...`) is the dev's base file and the merged file differs from the tip by exactly the
+  dev's change (`git diff <tip> -- src/swagger.json`: the two 403 lines and two 404 lines of send-otp and verify-otp).
+- **Census.** The routes that take a channel id are exactly four (`the_routes_that_take_a_channel_id_are_exactly_the_four_the_ownership_tests_walk`,
+  plain: the inventory against `CHANNEL_ID_ROUTES`, and no other route has `channel` in its path); create and list take none.
+- **Order of checks and oracles.** 401 first for send-otp and delete; for the two routes that take a JSON body (display-name,
+  verify-otp) the body extractor runs before authentication, so a malformed body is the extractor's 4xx for a foreign channel and
+  an unknown id alike (nothing about ownership is read before it). A well-formed body then gets the route's 404 for both. SMTP
+  not configured (500 `0x00060009`) and no database come before the lookup for both. `a_foreign_channel_is_no_oracle_through_a_bad_body_a_held_slot_or_the_caps`
+  compares 9 bodies (malformed, wrong types, `null`, empty, well-formed) for both routes and every non-owner caller byte for byte.
+- **Slot and caps.** A foreign send-otp takes neither the channel's send slot, the user's allowance, the address's, the platform
+  ceiling nor the per-source / per-domain budgets, and mails nobody: 35 foreign sends (more than every cap) leave the
+  per-user logs, the address log, the ceiling counters, the guard's tracked keys and refusal counters at zero, and the owner's and
+  the viewer's own sends then succeed. A slot held by the owner's request in flight does not show through a foreign answer
+  (the owner gets the guard's 400 `0x0006000F`, every non-owner the unknown-id 404): an ownership check after the slot would
+  have made the slot an existence oracle.
+- **Platform admin.** Delete: 204 as before; the stored verification code of the channel goes with it (the foreign user's code
+  is removed, as for the owner's own delete, and no other channel's code); no mail; no audit row (delete writes none for anybody,
+  so nothing is hidden by the override); a second delete of the same id is the unknown-id 404 `0x00060005`
+  (`the_platform_admin_delete_of_a_foreign_channel_removes_only_its_code`). Display-name: owner-only (the UPDATE carries
+  `AND user_id`), so the cluster Admin and the platform admin get the unknown-id 404 `0x00060015`, as before.
+- **Frontend.** No component or service branches on 403 / 404 for the four routes (grep of `frontend/src`: the channel list
+  maps 400 `0x0006000F`, 400 `0x00060014`, 429 `0x00060018` / `0x0006001B` and shows the server's text otherwise; the 403 branch
+  of `auth.service.ts` is the profile load, not these routes). The text a stale UI would now show for a foreign id is
+  `channel not found`.
+- **Planted failures** (a separate target, one binary, switched by an environment variable, never committed): delete answering
+  403 for a non-owner (3 of the 4 DB tests fail), display-name answering 403 for a foreign channel (the matrix test and the
+  new oracle test fail), send-otp keeping the platform-admin override (both fail), the helper letting the platform admin
+  through everywhere (both fail) and the helper letting every caller through (all four fail). With no plant the four pass.
+- **Not changed, owner notes.** (1) `swagger.json` documents no 403 or 404 for delete and display-name at all (it never did): the
+  uniform answer of those two is not in the contract; adding the entries is a one-line swagger change plus a `swagger_spec`
+  re-record, left to the next swagger change. (2) Delete is check-then-delete (two statements, no `AND user_id`): a channel's
+  owner never changes, so there is no window in which the check can be wrong; a concurrent delete answers 204 for both.
+  (3) Timing: a foreign channel and an unknown id take the same statements on all four routes except display-name, whose
+  unknown / foreign refusal comes from the UPDATE itself; no timing test was made.
+
 #### The display name given at create is stored (VEZHA-117)
 
 `POST /api/notifications/channels` used to echo the `displayName` it was sent in its answer and drop it: the INSERT of
