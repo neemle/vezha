@@ -99,6 +99,8 @@ use super::http_harness::{TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::TestDb;
 
+mod vezha82;
+
 const SUITE_NAME: &str = "platform_admin";
 
 /// In-scope routes that no case covers, as `("METHOD path", reason)`.
@@ -176,7 +178,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "block_customer_ok / delete_customer_ok / create_license_ok / issue_license_ok / block_server_ok / update_user_role_promotes_a_user",
-        "none of the platform admin writes leaves an audit row (audit_log rows 3 -> 3 in each of the six that probe it): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers never write it, so blocking or deleting a customer, issuing a licence or changing a role is recorded in no audit table (VEZHA-82); the one exception is clear-metrics, which writes a ServerMetricsClear row under the server's cluster since VEZHA-90",
+        "the platform-level admin writes leave no audit row (audit_log rows 3 -> 3 in block_customer_ok, delete_customer_ok, create_license_ok and update_user_role_promotes_a_user): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers have no cluster to write it under, so blocking or deleting a customer, creating a licence or changing a role is recorded in no audit table (VEZHA-82 slice B, an owner design choice); the server-scoped writes are audited since VEZHA-82 slice A (block, unblock, ip-stick-mode, issue-license and a platform admin's license-assignments write one row each under the server's cluster: audit_log rows 3 -> 4 in issue_license_ok and block_server_ok; proved in full by the vezha82 tests), and clear-metrics writes a ServerMetricsClear row since VEZHA-90",
     ),
     (
         "block_another_platform_admin_is_allowed / delete_another_platform_admin_is_allowed / block_customer_cannot_block_yourself / delete_customer_cannot_delete_yourself",
@@ -6144,6 +6146,7 @@ async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assig
                 &end,
                 &admin,
                 &Uuid::new_v4(),
+                &None::<String>,
             ],
         )
         .await
@@ -6197,12 +6200,12 @@ async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assig
     );
 }
 
-/// What the issue leaves behind besides the licence and the assignment: no audit row (it never
-/// wrote one), no other server touched, no other licence changed, no other assignment of another
+/// What the issue leaves behind besides the licence and the assignment: ONE audit row (VEZHA-82; it
+/// wrote none before), no other server touched, no other licence changed, no other assignment of another
 /// server changed. Ingestion is activated for the issued server only.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence() {
+async fn the_issue_writes_one_audit_row_and_touches_no_other_server_or_licence() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let audit = "SELECT count(*)::text FROM audit_log";
@@ -6233,7 +6236,11 @@ async fn the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence() 
     .await;
     assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
     let new_id = ok.json()["id"].as_str().unwrap().to_string();
-    assert_eq!(scalar(&built, audit).await, audit_before, "no audit row");
+    assert_eq!(
+        scalar(&built, audit).await.parse::<i64>().unwrap(),
+        audit_before.parse::<i64>().unwrap() + 1,
+        "exactly one audit row (LicenseIssue, VEZHA-82)"
+    );
     assert_eq!(
         scalar(&built, servers).await,
         servers_before,

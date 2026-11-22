@@ -10988,9 +10988,9 @@ async fn admin_block_server(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
-    set_server_platform_paused(&state, server_id, true).await?;
+    set_server_platform_paused(&state, &headers, &auth, server_id, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -10999,26 +10999,71 @@ async fn admin_unblock_server(
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
-    set_server_platform_paused(&state, server_id, false).await?;
+    set_server_platform_paused(&state, &headers, &auth, server_id, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+// The audit rows of the server-scoped writes of a platform admin (VEZHA-82, slice A): block,
+// unblock, the IP-stick mode, the licence issue and the licence assignment of a platform
+// admin. The shape is that of the alert writes (VEZHA-106): ONE statement in which the write
+// is a data-modifying CTE and the `audit_log` row reads FROM its `RETURNING`, so the row exists
+// if and only if the write changed a row (nothing for a refusal, a 404, an unknown id, a
+// failed write), and exactly one per write, atomically, with no `BEGIN` on the shared
+// connection. A failing audit insert fails the statement: the caller gets the 500 of the write
+// and nothing was written. The row is `resource_type` "Server", `resource_id` the server, under
+// the cluster STORED on the server's row (never a path's), the admin as the actor, the client
+// address, and metadata of ids and fixed values only (never a caller's text, never a secret).
+// Actions: `ServerBlock`, `ServerUnblock`, `ServerIpStickModeSet`, `LicenseIssue`,
+// `LicenseAssign` (and `ServerMetricsClear`, VEZHA-90, which is written by `audit_server_write`).
+// The platform-level writes that have no cluster (customer block / unblock / delete, create
+// licence, role change) are not audited: `audit_log.cluster_id` is NOT NULL (TESTING.md).
+
+/// `$1` server, `$2` the new `platform_paused`, `$3` the actor, `$4` the client address.
+const SET_SERVER_PLATFORM_PAUSED_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE servers SET platform_paused = $2::boolean WHERE id = $1::uuid \
+  RETURNING id, cluster_id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $3::uuid, \
+         CASE WHEN $2::boolean THEN 'ServerBlock' ELSE 'ServerUnblock' END, \
+         'Server', upd.id, '{}'::jsonb, $4::text \
+  FROM upd \
+  RETURNING id \
+) \
+SELECT id FROM upd";
+
+/// `$1` server, `$2` the new `ip_stick_mode`, `$3` the actor, `$4` the client address.
+const SET_SERVER_IP_STICK_MODE_SQL: &str = "\
+WITH upd AS ( \
+  UPDATE servers SET ip_stick_mode = $2::boolean WHERE id = $1::uuid \
+  RETURNING id, cluster_id \
+), audit AS ( \
+  INSERT INTO audit_log (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+  SELECT gen_random_uuid(), upd.cluster_id, $3::uuid, 'ServerIpStickModeSet', \
+         'Server', upd.id, jsonb_build_object('enabled', $2::boolean), $4::text \
+  FROM upd \
+  RETURNING id \
+) \
+SELECT id FROM upd";
+
 async fn set_server_platform_paused(
     state: &AppState,
+    headers: &HeaderMap,
+    auth: &AuthContext,
     server_id: Uuid,
     paused: bool,
 ) -> Result<(), ApiError> {
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
+        let ip = extract_client_ip(headers);
         let row = client
             .query_opt(
-                "UPDATE servers SET platform_paused = $2 \
-                 WHERE id = $1 \
-                 RETURNING id",
-                &[&server_id, &paused],
+                SET_SERVER_PLATFORM_PAUSED_SQL,
+                &[&server_id, &paused, &auth.user_id, &ip],
             )
             .await
             .map_err(|e| db_error("failed to update server", e))?;
@@ -11047,17 +11092,17 @@ async fn admin_set_ip_stick_mode(
     AxumPath(server_id): AxumPath<String>,
     Json(payload): Json<IpStickModeRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
+    let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
+        let ip = extract_client_ip(&headers);
         let row = client
             .query_opt(
-                "UPDATE servers SET ip_stick_mode = $2 \
-                 WHERE id = $1 RETURNING id",
-                &[&server_id, &payload.enabled],
+                SET_SERVER_IP_STICK_MODE_SQL,
+                &[&server_id, &payload.enabled, &auth.user_id, &ip],
             )
             .await
             .map_err(|e| db_error("failed to set ip stick mode", e))?;
@@ -14484,7 +14529,7 @@ async fn delete_license(
 
 /// The statement of `issue_license_to_server`. Parameters: `$1` server, `$2` licence id, `$3`
 /// customer (the cluster owner), `$4` level, `$5` start date, `$6` duration in months, `$7` end
-/// date, `$8` the admin, `$9` assignment id.
+/// date, `$8` the admin, `$9` assignment id, `$10` the client address of the audit row (or NULL).
 ///
 /// ONE statement, so the issue is one atomic unit without a transaction (the pool's single
 /// connection is shared by every task, a `BEGIN` on it would capture their statements; the
@@ -14493,7 +14538,7 @@ async fn delete_license(
 /// * `locked` is the activation of ingestion (`ingest_mode = 'Active'`, what the issue always
 ///   did) and, being an UPDATE of the server's row, also takes that row's lock and proves the
 ///   server still exists: every later step reads FROM it, so a server deleted since the lookup
-///   gets nothing written.
+///   gets nothing written. It also returns the server's cluster, the scope of the audit row.
 /// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`,
 ///   as `assign_license_to_server` does), so the new one is the only active assignment. It does
 ///   not see the assignment inserted below: a statement has one snapshot.
@@ -14501,13 +14546,17 @@ async fn delete_license(
 ///   licence's start date, as before). An error in any step undoes the others: no licence is
 ///   left without its assignment and no assignment is deactivated for a licence that was not
 ///   issued.
+/// * `audit` (VEZHA-82) is the one `LicenseIssue` row of the issue, written FROM `new_assignment`
+///   and so if and only if the assignment was inserted: under the server's cluster, the admin as
+///   the actor, the server as the target, metadata of the licence's id, its level (one of the
+///   fixed set) and the assignment's id.
 ///
 /// The one row returned is the licence as the response shows it (its columns and
 /// `is_active_today`, judged on the database's date); it exists if and only if the assignment
 /// was inserted.
 const ISSUE_LICENSE_SQL: &str = concat!(
     "WITH locked AS ( \
-       UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id \
+       UPDATE servers SET ingest_mode = 'Active' WHERE id = $1 RETURNING id, cluster_id \
      ), released AS ( \
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
        WHERE server_id = (SELECT id FROM locked) AND deactivated_at IS NULL \
@@ -14521,6 +14570,15 @@ const ISSUE_LICENSE_SQL: &str = concat!(
      ), new_assignment AS ( \
        INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
        SELECT $9::uuid, locked.id, new_license.id, $5::date FROM locked, new_license \
+       RETURNING id \
+     ), audit AS ( \
+       INSERT INTO audit_log \
+         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+       SELECT gen_random_uuid(), locked.cluster_id, $8::uuid, 'LicenseIssue', 'Server', locked.id, \
+              jsonb_build_object('license_id', new_license.id, 'level', new_license.level, \
+                                 'assignment_id', new_assignment.id), \
+              $10::text \
+       FROM locked, new_license, new_assignment \
        RETURNING id \
      ) \
      SELECT id, customer_id, level, start_date, duration_months, end_date, paused_at, \
@@ -14579,6 +14637,7 @@ async fn issue_license_to_server(
 
     let license_id = Uuid::new_v4();
     let assignment_id = Uuid::new_v4();
+    let ip = extract_client_ip(&headers);
     let row = client
         .query_opt(
             ISSUE_LICENSE_SQL,
@@ -14592,6 +14651,7 @@ async fn issue_license_to_server(
                 &end_date,
                 &auth.user_id,
                 &assignment_id,
+                &ip,
             ],
         )
         .await
@@ -14643,7 +14703,8 @@ async fn list_server_license_assignments(
 }
 
 /// The statement of `assign_license_to_server` (VEZHA-67). Parameters: `$1` server, `$2` licence
-/// id, `$3` the new assignment's id.
+/// id, `$3` the new assignment's id, `$4` the PLATFORM ADMIN who attaches (NULL for an owner or an
+/// Admin of the cluster), `$5` the client address of the audit row (or NULL).
 ///
 /// ONE statement, so closing the current assignment and creating the new one are one atomic unit
 /// without a transaction (the pool's single connection is shared by every task, a `BEGIN` on it
@@ -14657,6 +14718,11 @@ async fn list_server_license_assignments(
 ///   only when `new_assignment` produced its row. It does not see the row inserted above (a
 ///   statement has one snapshot). An error anywhere, a failing insert included, undoes the
 ///   other step: the current assignment stays active.
+/// * `audit` (VEZHA-82) is the one `LicenseAssign` row of an attach by a platform admin, written
+///   FROM `new_assignment` (so only when the assignment was inserted) and only when `$4` names
+///   the admin: the attach of an owner or a cluster Admin never wrote an audit row and still
+///   does not. Under the server's cluster (read from the server's row), the admin as the actor,
+///   the server as the target, metadata of the licence's id and the assignment's id.
 ///
 /// The one row returned is the assignment as the response shows it; no row means the licence
 /// does not exist (and nothing was changed).
@@ -14669,6 +14735,16 @@ const ASSIGN_LICENSE_SQL: &str = concat!(
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
        WHERE server_id = $1::uuid AND deactivated_at IS NULL \
          AND EXISTS (SELECT 1 FROM new_assignment) \
+       RETURNING id \
+     ), audit AS ( \
+       INSERT INTO audit_log \
+         (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
+       SELECT gen_random_uuid(), s.cluster_id, $4::uuid, 'LicenseAssign', 'Server', s.id, \
+              jsonb_build_object('license_id', new_assignment.license_id, \
+                                 'assignment_id', new_assignment.id), \
+              $5::text \
+       FROM new_assignment JOIN servers s ON s.id = new_assignment.server_id \
+       WHERE $4::uuid IS NOT NULL \
        RETURNING id \
      ) \
      SELECT sla.id, sla.server_id, sla.license_id, sla.activates_at, sla.deactivated_at, ",
@@ -14704,10 +14780,14 @@ async fn assign_license_to_server(
     // the current ones stand or fall together. No row at all means the licence does not exist
     // and nothing was written (the answer owners and Admins already get from the check above).
     let assignment_id = Uuid::new_v4();
+    // VEZHA-82: only a platform admin's attach leaves a row (the audit of owners and Admins is
+    // unchanged: none).
+    let audited_admin = auth.is_admin.then_some(auth.user_id);
+    let ip = extract_client_ip(&headers);
     let row = client
         .query_opt(
             ASSIGN_LICENSE_SQL,
-            &[&server_id, &license_id, &assignment_id],
+            &[&server_id, &license_id, &assignment_id, &audited_admin, &ip],
         )
         .await
         .map_err(|e| db_error("failed to create license assignment", e))?

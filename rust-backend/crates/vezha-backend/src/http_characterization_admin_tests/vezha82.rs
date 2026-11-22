@@ -1,0 +1,640 @@
+//! VEZHA-82 (slice A): every SUCCESSFUL server-scoped write of a platform admin leaves exactly ONE
+//! `audit_log` row under the server's own cluster (actor, action, target; ids and fixed values
+//! only), written by the same statement as the write; a refused, unknown, invalid or failed call
+//! leaves none. Before the change these writes left no row (`audit_log` 3 -> 3 in the cases that
+//! probe it).
+//!
+//! The routes and their actions: `PUT servers/{id}/block` `ServerBlock`, `PUT servers/{id}/unblock`
+//! `ServerUnblock`, `PUT servers/{id}/ip-stick-mode` `ServerIpStickModeSet`,
+//! `POST servers/{id}/issue-license` `LicenseIssue`, `POST clusters/{c}/servers/{id}/license-assignments`
+//! `LicenseAssign` (only when the caller is a platform admin) and, since VEZHA-90,
+//! `POST servers/{id}/clear-metrics` `ServerMetricsClear` (proved in the parent module).
+//!
+//! The world is the platform-admin suite's: cluster A (server web and db) and cluster B (server b)
+//! with their own owners. The platform admin belongs to neither cluster, so a row under the
+//! server's cluster is not the admin's cluster by accident.
+
+use axum::http::StatusCode;
+
+use super::{
+    Built, Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call, code_of,
+    connect_postgres, scalar,
+};
+
+const BLOCK_B: &str = "/api/platform-admin/servers/{other_server_id}/block";
+const UNBLOCK_B: &str = "/api/platform-admin/servers/{other_server_id}/unblock";
+const STICK_B: &str = "/api/platform-admin/servers/{other_server_id}/ip-stick-mode";
+const ISSUE_B: &str = "/api/platform-admin/servers/{other_server_id}/issue-license";
+const ASSIGN_A: &str = "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments";
+const ASSIGN_B: &str =
+    "/api/clusters/{other_cluster_id}/servers/{other_server_id}/license-assignments";
+const UNKNOWN_SERVER: &str = "00000000-0000-4000-8000-00000000dead";
+const ISSUE_BODY: &str = r#"{"level":"Level720","startDate":"2020-01-01","endDate":"2120-01-01"}"#;
+
+const SERVER_ACTIONS: &str =
+    "('ServerBlock','ServerUnblock','ServerIpStickModeSet','LicenseIssue','LicenseAssign')";
+
+async fn total_rows(built: &Built) -> i64 {
+    scalar(built, "SELECT count(*)::text FROM audit_log")
+        .await
+        .parse()
+        .expect("a count")
+}
+
+async fn rows_of(built: &Built, action: &str) -> i64 {
+    scalar(
+        built,
+        &format!("SELECT count(*)::text FROM audit_log WHERE action = '{action}'"),
+    )
+    .await
+    .parse()
+    .expect("a count")
+}
+
+/// The one row of `action`, as `actor|actor type|resource type|resource|cluster|metadata`, with
+/// the client address checked separately (it is non-empty: the caller's).
+async fn the_row_of(built: &Built, action: &str) -> String {
+    assert_eq!(rows_of(built, action).await, 1, "{action}: exactly one row");
+    assert_eq!(
+        scalar(
+            built,
+            &format!(
+                "SELECT (ip IS NOT NULL AND ip <> '')::text FROM audit_log WHERE action = '{action}'"
+            )
+        )
+        .await,
+        "true",
+        "{action}: the caller's address is recorded"
+    );
+    scalar(
+        built,
+        &format!(
+            "SELECT concat_ws('|', actor_id, actor_type, resource_type, resource_id, cluster_id, \
+                    metadata::text) FROM audit_log WHERE action = '{action}'"
+        ),
+    )
+    .await
+}
+
+/// What the writes below change, as one text, so "nothing happened" is byte for byte.
+async fn state_of(built: &Built) -> String {
+    scalar(
+        built,
+        "SELECT (SELECT coalesce(string_agg(id::text || platform_paused::text || ip_stick_mode::text \
+                                            || ingest_mode, ',' ORDER BY id), '') FROM servers) \
+         || ' | ' || (SELECT count(*) FROM licenses)::text \
+         || ' | ' || (SELECT coalesce(string_agg(id::text || coalesce(deactivated_at::text, '-'), ',' \
+                                                 ORDER BY id), '') FROM server_license_assignments) \
+         || ' | audit ' || (SELECT count(*) FROM audit_log)::text",
+    )
+    .await
+}
+
+async fn fixture_id(built: &Built, name: &str) -> String {
+    built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id(name)
+        .to_string()
+}
+
+async fn database_app() -> Built {
+    assert_clean_environment();
+    build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn block_and_unblock_write_one_row_each_under_the_servers_cluster() {
+    let built = database_app().await;
+    let (admin, server, cluster) = (
+        fixture_id(&built, "platform_admin_user_id").await,
+        fixture_id(&built, "other_server_id").await,
+        fixture_id(&built, "other_cluster_id").await,
+    );
+    let before = total_rows(&built).await;
+
+    let blocked = call(&built, Some(Who::Admin), "PUT", BLOCK_B, None).await;
+    assert_eq!(blocked.status, StatusCode::NO_CONTENT, "{}", blocked.text());
+    assert_eq!(total_rows(&built).await, before + 1, "exactly one row");
+    assert_eq!(
+        the_row_of(&built, "ServerBlock").await,
+        format!("{admin}|User|Server|{server}|{cluster}|{{}}"),
+        "actor, target server, the server's cluster (not the admin's: there is none), no data"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT platform_paused::text FROM servers WHERE id = '{other_server_id}'"
+        )
+        .await,
+        "true"
+    );
+
+    // the cluster's audit list shows it
+    let listed = call(
+        &built,
+        Some(Who::Admin),
+        "GET",
+        "/api/clusters/{other_cluster_id}/audit",
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let body = listed.json();
+    let items: Vec<&serde_json::Value> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|row| row["action"] == "ServerBlock")
+        .collect();
+    assert_eq!(items.len(), 1, "{}", listed.text());
+    assert_eq!(items[0]["resourceType"], "Server");
+    assert_eq!(items[0]["resourceId"], server.as_str());
+    assert_eq!(items[0]["metadata"], serde_json::json!({}));
+
+    let unblocked = call(&built, Some(Who::Admin), "PUT", UNBLOCK_B, None).await;
+    assert_eq!(
+        unblocked.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        unblocked.text()
+    );
+    assert_eq!(total_rows(&built).await, before + 2);
+    assert_eq!(
+        the_row_of(&built, "ServerUnblock").await,
+        format!("{admin}|User|Server|{server}|{cluster}|{{}}")
+    );
+
+    // a repeated block is still a successful write of the server's state: one more row each
+    for _ in 0..2 {
+        let again = call(&built, Some(Who::Admin), "PUT", BLOCK_B, None).await;
+        assert_eq!(again.status, StatusCode::NO_CONTENT, "{}", again.text());
+    }
+    assert_eq!(rows_of(&built, "ServerBlock").await, 3);
+    // no other cluster got a row
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action IN ('ServerBlock','ServerUnblock') \
+             AND cluster_id <> '{other_cluster_id}'"
+        )
+        .await,
+        "0"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_ip_stick_mode_write_leaves_one_row_with_the_new_value_only() {
+    let built = database_app().await;
+    let (admin, server, cluster) = (
+        fixture_id(&built, "platform_admin_user_id").await,
+        fixture_id(&built, "other_server_id").await,
+        fixture_id(&built, "other_cluster_id").await,
+    );
+    let before = total_rows(&built).await;
+    let off = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        STICK_B,
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(off.status, StatusCode::NO_CONTENT, "{}", off.text());
+    assert_eq!(total_rows(&built).await, before + 1);
+    assert_eq!(
+        the_row_of(&built, "ServerIpStickModeSet").await,
+        format!("{admin}|User|Server|{server}|{cluster}|{{\"enabled\": false}}")
+    );
+    let on = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        STICK_B,
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(on.status, StatusCode::NO_CONTENT, "{}", on.text());
+    assert_eq!(rows_of(&built, "ServerIpStickModeSet").await, 2);
+    assert_eq!(total_rows(&built).await, before + 2);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment() {
+    let built = database_app().await;
+    let (admin, server, cluster) = (
+        fixture_id(&built, "platform_admin_user_id").await,
+        fixture_id(&built, "other_server_id").await,
+        fixture_id(&built, "other_cluster_id").await,
+    );
+    let before = total_rows(&built).await;
+    let issued = call(&built, Some(Who::Admin), "POST", ISSUE_B, Some(ISSUE_BODY)).await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.text());
+    let licence = issued.json()["id"]
+        .as_str()
+        .expect("licence id")
+        .to_string();
+    let assignment = scalar(
+        &built,
+        &format!("SELECT id::text FROM server_license_assignments WHERE license_id = '{licence}'"),
+    )
+    .await;
+    assert_eq!(total_rows(&built).await, before + 1, "exactly one row");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT concat_ws('|', actor_id, resource_type, resource_id, cluster_id, \
+                    metadata->>'license_id', metadata->>'level', metadata->>'assignment_id', \
+                    (SELECT count(*) FROM jsonb_object_keys(metadata))) \
+             FROM audit_log WHERE action = 'LicenseIssue'"
+        )
+        .await,
+        format!("{admin}|Server|{server}|{cluster}|{licence}|Level720|{assignment}|3"),
+        "licence, level and assignment ids only"
+    );
+    assert_eq!(rows_of(&built, "LicenseIssue").await, 1);
+    // the issue is for the server's cluster owner (not the admin); nothing of the licence's
+    // dates or the caller's text is in the row
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (metadata::text NOT LIKE '%2020%' AND metadata::text NOT LIKE '%2120%')::text \
+             FROM audit_log WHERE action = 'LicenseIssue'"
+        )
+        .await,
+        "true"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none() {
+    let built = database_app().await;
+    let (admin, web, cluster, spare) = (
+        fixture_id(&built, "platform_admin_user_id").await,
+        fixture_id(&built, "server_id").await,
+        fixture_id(&built, "cluster_id").await,
+        fixture_id(&built, "spare_license_id").await,
+    );
+    let body = format!(r#"{{"licenseId":"{spare}"}}"#);
+
+    // the owner and the cluster Admin: unchanged (no audit row)
+    let before = total_rows(&built).await;
+    for who in [Who::Owner, Who::ClusterAdmin] {
+        let attached = call(&built, Some(who), "POST", ASSIGN_A, Some(&body)).await;
+        assert_eq!(
+            attached.status,
+            StatusCode::CREATED,
+            "{who:?}: {}",
+            attached.text()
+        );
+    }
+    assert_eq!(total_rows(&built).await, before, "owner / Admin: no row");
+    assert_eq!(rows_of(&built, "LicenseAssign").await, 0);
+
+    // the platform admin: one row per attach, under the server's cluster
+    let attached = call(&built, Some(Who::Admin), "POST", ASSIGN_A, Some(&body)).await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.text());
+    let assignment = attached.json()["id"]
+        .as_str()
+        .expect("assignment id")
+        .to_string();
+    assert_eq!(total_rows(&built).await, before + 1, "exactly one row");
+    assert_eq!(
+        the_row_of(&built, "LicenseAssign").await,
+        format!(
+            "{admin}|User|Server|{web}|{cluster}|{{\"license_id\": \"{spare}\", \"assignment_id\": \"{assignment}\"}}"
+        )
+    );
+
+    // a server of the other cluster: the row is under THAT cluster
+    let other = fixture_id(&built, "other_server_id").await;
+    let other_cluster = fixture_id(&built, "other_cluster_id").await;
+    let foreign = fixture_id(&built, "foreign_license_id").await;
+    let attached = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        ASSIGN_B,
+        Some(&format!(r#"{{"licenseId":"{foreign}"}}"#)),
+    )
+    .await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.text());
+    assert_eq!(rows_of(&built, "LicenseAssign").await, 2);
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = 'LicenseAssign' \
+                 AND resource_id = '{other}' AND cluster_id = '{other_cluster}'"
+            )
+        )
+        .await,
+        "1"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn refused_unknown_invalid_and_failed_calls_leave_no_row() {
+    let built = database_app().await;
+    let spare = fixture_id(&built, "spare_license_id").await;
+    let unknown_licence = r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#;
+    let foreign = fixture_id(&built, "foreign_license_id").await;
+    let foreign_body = format!(r#"{{"licenseId":"{foreign}"}}"#);
+    let spare_body = format!(r#"{{"licenseId":"{spare}"}}"#);
+    let before = state_of(&built).await;
+
+    // not a platform admin (or no token): every route, every kind of caller
+    let routes: [(&str, &str, Option<&str>); 4] = [
+        ("PUT", BLOCK_B, None),
+        ("PUT", UNBLOCK_B, None),
+        ("PUT", STICK_B, Some(r#"{"enabled":false}"#)),
+        ("POST", ISSUE_B, Some(ISSUE_BODY)),
+    ];
+    for (method, path, body) in routes {
+        for who in [
+            None,
+            Some(Who::User),
+            Some(Who::Owner),
+            Some(Who::ClusterAdmin),
+            Some(Who::Manager),
+            Some(Who::Viewer),
+            Some(Who::Outsider),
+            Some(Who::Blocked),
+            Some(Who::Deleted),
+        ] {
+            let denied = call(&built, who, method, path, body).await;
+            assert!(
+                matches!(
+                    denied.status,
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "{who:?} {method} {path}: {} {}",
+                denied.status,
+                denied.text()
+            );
+        }
+    }
+    // the attach: refused for a Viewer, an outsider and the owner of another cluster; the foreign
+    // and the unknown licence are the 404 for an owner and for the admin
+    for who in [Who::Viewer, Who::Outsider, Who::Manager] {
+        let denied = call(&built, Some(who), "POST", ASSIGN_A, Some(&spare_body)).await;
+        assert_eq!(
+            denied.status,
+            StatusCode::FORBIDDEN,
+            "{who:?}: {}",
+            denied.text()
+        );
+    }
+    let denied = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGN_A,
+        Some(&foreign_body),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND, "{}", denied.text());
+    let unknown = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        ASSIGN_A,
+        Some(unknown_licence),
+    )
+    .await;
+    assert_eq!(
+        (unknown.status, code_of(&unknown).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x00080039")),
+        "{}",
+        unknown.text()
+    );
+
+    // a platform admin, but the call fails or is refused on its own terms
+    for (method, path, body, expected) in [
+        (
+            "PUT",
+            "/api/platform-admin/servers/{u}/block",
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "PUT",
+            "/api/platform-admin/servers/{u}/unblock",
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "PUT",
+            "/api/platform-admin/servers/{u}/ip-stick-mode",
+            Some(r#"{"enabled":true}"#),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "POST",
+            "/api/platform-admin/servers/{u}/issue-license",
+            Some(ISSUE_BODY),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "PUT",
+            "/api/platform-admin/servers/not-a-uuid/block",
+            None,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "PUT",
+            "/api/platform-admin/servers/not-a-uuid/unblock",
+            None,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "PUT",
+            "/api/platform-admin/servers/not-a-uuid/ip-stick-mode",
+            Some(r#"{"enabled":true}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("PUT", STICK_B, Some("{}"), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "POST",
+            ISSUE_B,
+            Some(r#"{"level":"Gold","startDate":"2020-01-01","endDate":"2120-01-01"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            ISSUE_B,
+            Some(r#"{"level":"Total","startDate":"2021-01-01","endDate":"2020-01-01"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            ISSUE_B,
+            Some(r#"{"level":"Total","startDate":"nope","endDate":"2120-01-01"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/api/platform-admin/servers/not-a-uuid/issue-license",
+            Some(ISSUE_BODY),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let path = path.replace("{u}", UNKNOWN_SERVER);
+        let refused = call(&built, Some(Who::Admin), method, &path, body).await;
+        assert_eq!(
+            refused.status,
+            expected,
+            "{method} {path}: {}",
+            refused.text()
+        );
+    }
+    assert_eq!(
+        state_of(&built).await,
+        before,
+        "no write, no audit row, for any of them"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT count(*)::text FROM audit_log WHERE action IN {SERVER_ACTIONS}")
+        )
+        .await,
+        "0"
+    );
+}
+
+/// The write and its row are one statement: when the audit insert fails the write is not done and
+/// the answer is the 500 of the write (nothing is half done, a retry is safe).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_insert_fails_the_write_and_nothing_is_written() {
+    let built = database_app().await;
+    let spare = fixture_id(&built, "spare_license_id").await;
+    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha82-audit-fault")
+        .await
+        .expect("connect");
+    probe
+        .batch_execute(
+            "CREATE FUNCTION vezha82_fail_audit() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted audit failure'; END $f$; \
+             CREATE TRIGGER vezha82_fail_audit BEFORE INSERT ON audit_log \
+             FOR EACH ROW EXECUTE FUNCTION vezha82_fail_audit();",
+        )
+        .await
+        .expect("plant the failing audit table");
+    let before = state_of(&built).await;
+    let spare_body = format!(r#"{{"licenseId":"{spare}"}}"#);
+    for (method, path, body) in [
+        ("PUT", BLOCK_B, None),
+        ("PUT", UNBLOCK_B, None),
+        ("PUT", STICK_B, Some(r#"{"enabled":false}"#)),
+        ("POST", ISSUE_B, Some(ISSUE_BODY)),
+    ] {
+        let failed = call(&built, Some(Who::Admin), method, path, body).await;
+        assert_eq!(
+            failed.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method} {path}: {}",
+            failed.text()
+        );
+        assert!(!failed.text().contains("planted"), "{}", failed.text());
+    }
+    let failed = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        ASSIGN_A,
+        Some(&spare_body),
+    )
+    .await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.text()
+    );
+    assert_eq!(state_of(&built).await, before, "nothing was written");
+
+    // the owner's attach writes no row, so the planted failure does not touch it
+    let attached = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGN_A,
+        Some(&spare_body),
+    )
+    .await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.text());
+}
+
+/// The plain tier, no database: each write is ONE statement with its audit row as a CTE (no
+/// `BEGIN`, no second statement), the handlers run it once and leave the row to it.
+#[test]
+fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
+    for (name, sql, action) in [
+        (
+            "SET_SERVER_PLATFORM_PAUSED_SQL",
+            crate::SET_SERVER_PLATFORM_PAUSED_SQL,
+            "'ServerBlock'",
+        ),
+        (
+            "SET_SERVER_IP_STICK_MODE_SQL",
+            crate::SET_SERVER_IP_STICK_MODE_SQL,
+            "'ServerIpStickModeSet'",
+        ),
+        (
+            "ISSUE_LICENSE_SQL",
+            crate::ISSUE_LICENSE_SQL,
+            "'LicenseIssue'",
+        ),
+        (
+            "ASSIGN_LICENSE_SQL",
+            crate::ASSIGN_LICENSE_SQL,
+            "'LicenseAssign'",
+        ),
+    ] {
+        assert!(sql.starts_with("WITH "), "{name}");
+        assert!(!sql.contains(';'), "{name}: one statement only");
+        assert!(!sql.to_uppercase().contains("BEGIN"), "{name}");
+        assert_eq!(sql.matches("INSERT INTO audit_log").count(), 1, "{name}");
+        assert!(sql.contains(action), "{name}: {action}");
+        assert!(sql.contains("gen_random_uuid()"), "{name}");
+    }
+    assert!(
+        crate::SET_SERVER_PLATFORM_PAUSED_SQL.contains("'ServerUnblock'"),
+        "the same statement writes the unblock row"
+    );
+
+    let source = include_str!("../main.rs");
+    for (handler, statement) in [
+        (
+            "async fn set_server_platform_paused(",
+            "SET_SERVER_PLATFORM_PAUSED_SQL",
+        ),
+        (
+            "async fn admin_set_ip_stick_mode(",
+            "SET_SERVER_IP_STICK_MODE_SQL",
+        ),
+        ("async fn issue_license_to_server(", "ISSUE_LICENSE_SQL"),
+        ("async fn assign_license_to_server(", "ASSIGN_LICENSE_SQL"),
+    ] {
+        let start = source.find(handler).expect(handler);
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert_eq!(body.matches(statement).count(), 1, "{handler}");
+        assert!(
+            !body.contains("audit_server_write"),
+            "{handler}: no second, best-effort write of the row"
+        );
+        assert!(
+            !body.contains("BEGIN") && !body.contains("transaction"),
+            "{handler}"
+        );
+    }
+}

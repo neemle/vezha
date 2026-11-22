@@ -696,6 +696,46 @@ How the runner behaves (details in the `characterization.rs` header):
   cluster owner although the platform admin is no member of that cluster; and without a business
   database a server of the in-memory store is cleared (204, no audit row) and only it. Orphaned
   samples of a deleted server can no longer be cleared through this route (404).
+
+  VEZHA-82 (slice A), THE AUDIT OF THE SERVER-SCOPED PLATFORM-ADMIN WRITES. Every successful write
+  of a platform admin that changes ONE server's state writes exactly one `audit_log` row under the
+  server's own cluster (the cluster stored on the server's row; `resource_type` `Server`,
+  `resource_id` the server, the admin as the actor, the caller's address, metadata of ids and fixed
+  values only), in the same ONE statement as the write (a data-modifying CTE, the shape of the alert
+  writes of VEZHA-106: no `BEGIN` on the shared connection, the row exists if and only if the write
+  changed a row, and a failing audit insert fails the write with the 500 and nothing written).
+  Nothing is written for a refused, unknown, invalid or failed call (refusals are logged by
+  `log_role_refusal`, VEZHA-226, never as rows). The routes and their actions (enumerated from the
+  platform-admin handlers; the other `require_admin` handlers change a customer, a user, a licence
+  by id or the platform, not one server): `PUT servers/{id}/block` `ServerBlock` (metadata `{}`);
+  `PUT servers/{id}/unblock` `ServerUnblock` (`{}`); `PUT servers/{id}/ip-stick-mode`
+  `ServerIpStickModeSet` (`{"enabled": <bool>}`); `POST servers/{id}/issue-license` `LicenseIssue`
+  (`license_id`, `level`, `assignment_id`); `POST /api/clusters/{c}/servers/{id}/license-assignments`
+  `LicenseAssign` (`license_id`, `assignment_id`; written only when the caller is a platform admin,
+  the attach of a cluster owner or Admin writes no row, as before); `POST servers/{id}/clear-metrics`
+  `ServerMetricsClear` (VEZHA-90, a best-effort row of `audit_server_write`, unchanged). A repeated
+  block of a blocked server is a successful write and writes a row each time. The actions are
+  free text in the column and the list route returns them verbatim: no enum, whitelist or filter
+  needed a change, the swagger file documents no action enum (digest unchanged), and the frontend's
+  audit list keeps its colour map with a default for any other action. Snapshots: `issue_license_ok`
+  and `block_server_ok` record `audit_log rows 3 -> 4` (deliberately re-recorded, only that line);
+  the tests are in `http_characterization_admin_tests/vezha82.rs`
+  (`block_and_unblock_write_one_row_each_under_the_servers_cluster`,
+  `the_ip_stick_mode_write_leaves_one_row_with_the_new_value_only`,
+  `the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignment`,
+  `a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none`,
+  `refused_unknown_invalid_and_failed_calls_leave_no_row`,
+  `a_failing_audit_insert_fails_the_write_and_nothing_is_written`, and the plain
+  `each_server_write_is_one_statement_with_its_audit_row_in_it`).
+
+  OWNER NOTE (VEZHA-82 slice B and VEZHA-194 item 2): the platform-level admin writes that have no
+  cluster stay unaudited: customer block / unblock / delete, create licence (and pause / unpause /
+  cancel / delete of a licence by id, user licence / pause / ip-policy, geo blocks) and the role
+  change. `audit_log.cluster_id` is NOT NULL, so recording them needs an owner design choice: a
+  separate platform audit table, or a nullable `cluster_id` (a migration, and the cluster audit
+  list would then have to exclude those rows). Of VEZHA-194 item 2 the `LicenseAssign` row of a
+  platform admin's attach is done here; the audit row for the attach of a cluster owner or Admin
+  and one for a REFUSED attach (a refusal is a log line, VEZHA-226) are not.
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
   its authentication cannot be reached in-process; the 400 / 426 it does give
@@ -910,7 +950,7 @@ How the runner behaves (details in the `characterization.rs` header):
   ("durationMonths must be between 0 and 1200") does not apply as worded, and `0x0008003B` ("end
   date is out of range") is about start + duration: dates more than 1200 months apart (up to
   `9999-12-31`, 95759 months) are still accepted, as before; a cap would need its own code and
-  wording. `the_issue_writes_no_audit_row_and_touches_no_other_server_or_licence` pins the rest
+  wording. `the_issue_writes_one_audit_row_and_touches_no_other_server_or_licence` pins the rest
   (no audit row, no other server, licence or assignment touched).
 - `POST .../license-assignments` (VEZHA-67, `assign_license_to_server`). The route used to
   deactivate the server's current assignments and then insert the new one in two statements: a
