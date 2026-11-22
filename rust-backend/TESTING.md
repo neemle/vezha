@@ -6280,7 +6280,8 @@ without one). The frontend already shows a retry time for these codes when the h
 `a_refused_address_send_reports_the_exact_wait_of_the_window_that_tripped` and
 `a_refused_user_send_reports_the_exact_wait_of_the_window_that_tripped` (the statement takes `now`, so the
 waits are exact), and, through the route with a seeded log (the route reads the system clock, so the answer is
-checked against the seeded wait to within 2 s, never above it),
+checked against the seeded wait less the whole seconds elapsed between two clock readings around the request,
+see the QA notes below),
 `the_address_cap_answers_with_retry_after_for_the_hour_the_day_and_both`,
 `the_user_cap_answers_with_retry_after_for_the_day_and_for_both_windows` and
 `the_other_answers_of_the_verification_routes_carry_no_retry_after`. The 429 of `send-otp` in `swagger.json` says so, so the pin of `snapshots/health_auth/swagger_spec.snap` moved
