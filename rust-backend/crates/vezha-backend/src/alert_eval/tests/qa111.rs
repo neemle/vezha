@@ -70,10 +70,7 @@ async fn a_rule_that_left_the_group_no_longer_decides_its_incident() {
         // the rule that stayed is clear: closed
         resolve_with(&w, &[(&rules[0], false)]).await;
         assert_eq!(open_incidents(&w).await, 0);
-        w.biz
-            .execute("DELETE FROM alert_rules", &[])
-            .await
-            .unwrap();
+        w.biz.execute("DELETE FROM alert_rules", &[]).await.unwrap();
         w.biz
             .execute("DELETE FROM alert_rule_groups WHERE id = $1", &[&group])
             .await
@@ -179,7 +176,13 @@ async fn an_incident_with_null_or_json_that_is_no_object_next_to_a_group_inciden
     let w = world().await;
     let (_, rules) = group_of_two(&w, 60).await;
     fire_groups(&w, &rules).await;
-    for metadata in [None, Some("42"), Some(r#""text""#), Some("[1,2]"), Some("{}")] {
+    for metadata in [
+        None,
+        Some("42"),
+        Some(r#""text""#),
+        Some("[1,2]"),
+        Some("{}"),
+    ] {
         insert_incident(&w, metadata, 301).await;
     }
     w.biz

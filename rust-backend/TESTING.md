@@ -5215,6 +5215,21 @@ metadata_json LIKE '%"group_id"%' AND metadata_json NOT LIKE '%"rule_ids"%';`. (
 its cooldown" owner note of VEZHA-113 is closed by this ticket for new incidents. (3) A group incident has no
 "Resolved" notice (decision 4).
 
+**QA (VEZHA-111).** `alert_eval::tests::qa111` (7 database tests) adds the edges of the condition: a rule that left
+the group (moved to another group, or detached) no longer decides the incident (the rule that stayed does); the group's
+cooldown edited while the incident is open is the window from then on (lowered: closes, raised: stays); a group id of
+another cluster or a value that is not a uuid in the metadata lends no cooldown (orphan grace); NULL, a JSON scalar,
+an array and `{}` are orphans; a flapping rule opens no second incident inside the window, and one after it while the
+first is still open (PINNED, as for a rule incident: the cooldown is a repeat interval, the old incident closes on the
+next clear message); an empty breach list opens nothing; a server name with a newline, markdown and braces is carried
+as plain text in the notice and a NaN average is published as `null` without a panic. Owner notes from QA: (4) a group
+that keeps breaching after its window opens a new incident every window while the older ones stay open, until a rule
+is clear (one message then closes them all that are past their window); the same repeat as for a rule incident. (5)
+Pre-existing and pinned by VEZHA-110 QA (`qa110::pinned_one_incident_with_unreadable_metadata_...`): metadata that is not
+JSON (an incident made through the API can carry any text) makes the resolve query fail on the bare `::JSONB` cast, so
+nothing of that server auto-resolves, group incidents included; `incident_visibility` already guards the same cast with
+`pg_input_is_valid`. Not fixed here (outside this ticket, a pin of another ticket records it).
+
 ### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
 
 VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts
