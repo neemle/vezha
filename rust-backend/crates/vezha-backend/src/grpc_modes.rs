@@ -4234,10 +4234,7 @@ async fn relay_agent_tunnel_frame(
         relay_tunnel_to_nats(hub, nats, server_id, session_id, kind, &data).await;
         hub.deliver_tunnel_data(session_id, data, server_id).await;
     }
-    if session_over
-        && !hub.end_session_of_agent(session_id, server_id, nats).await
-        && silent_end
-    {
+    if session_over && !hub.end_session_of_agent(session_id, server_id, nats).await && silent_end {
         hub.agent_frames.note_unrouted_tunnel_frame();
     }
 }

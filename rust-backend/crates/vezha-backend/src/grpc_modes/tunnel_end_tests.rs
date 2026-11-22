@@ -252,7 +252,15 @@ impl Local {
 
     /// One frame of the agent's stream, through the handler the stream loop uses.
     async fn agent_sends(&self, message: grpc::AgentToServer) {
-        handle_agent_message(&self.hub, self.server, self.generation, message, &None, &None).await;
+        handle_agent_message(
+            &self.hub,
+            self.server,
+            self.generation,
+            message,
+            &None,
+            &None,
+        )
+        .await;
     }
 
     /// The stop commands of every kind the agent has been sent so far: `(type, session)`.
@@ -297,13 +305,20 @@ async fn a_local_tunnel_closes_with_a_normal_close_frame_when_the_agents_stream_
         let mut rig = local().await;
         let (mut ws, _session) = rig.open(kind).await;
         assert_eq!(rig.hub.tunnel_count().await, 1, "{kind:?}");
-        assert!(rig.hub.deregister_if_current(rig.server, rig.generation).await);
+        assert!(
+            rig.hub
+                .deregister_if_current(rig.server, rig.generation)
+                .await
+        );
         let (data, end) = read_until_closed(&mut ws, &format!("{kind:?}")).await;
         assert!(data.is_empty(), "{kind:?}: {data:?}");
         assert_normal_close(&end, &format!("{kind:?}"));
         rig.relays_ended(1).await;
         rig.assert_nothing_left(&format!("{kind:?}")).await;
-        assert!(rig.stops().is_empty(), "{kind:?}: a stop went to a dead stream");
+        assert!(
+            rig.stops().is_empty(),
+            "{kind:?}: a stop went to a dead stream"
+        );
     }
 }
 
