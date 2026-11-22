@@ -6826,6 +6826,33 @@ reports the invalid-character position 0-based, which changes the recorded text 
 Re-verified for VEZHA-52 phase 3 (chrono replaced by `time` behind `datetime.rs`; the same container
 setup): plain tier 233 passed, DB tier 162 passed (109 s of test time), snapshots byte-identical.
 
+VEZHA-74 (agent upgrade route, text only, no counts): the Ed25519 signature sidecar is read with
+`tokio::fs` from `AppState::agent_binary_dir` (the directory the binary and its checksum come from),
+no longer from the literal `/app/downloads`; an unreadable sidecar is logged and sent as an empty
+signature as before. A missing agent binary answers 503 with the new code `0x000D0017` (it was a 500
+`0x000D0006`), without `Retry-After` (listed in `NOT_TRANSIENT_503_CODES`, like `0x000D0016`), and
+the unsupported-OS message names the stored os and arch in plain text (`os=freebsd arch=unknown`, no
+`Some("..")` / `None`). Both flips are deliberate: `clusters_servers/upgrade_agent_binary_not_installed`
+and `clusters_servers/upgrade_agent_unsupported_os` were re-recorded (nothing else changed), their
+`PINNED_QUESTIONABLE` entry and the sidecar `UNCOVERED_BEHAVIOURS` entry are gone. New database tests
+in `http_characterization_clusters_tests.rs`: the sidecar of a non-default directory is sent (and
+trimmed) with the binary of the same directory, an unreadable sidecar is sent as an empty signature,
+a missing binary is the 503 with its own code and nothing is sent to the agent, the unsupported-OS
+text has no debug syntax; the plain-tier test of the 503 hints covers the new code. Not changed:
+the unauthenticated download route still serves from the fixed directory (VEZHA-64 item 8), and an
+agent still accepts an unsigned update (VEZHA-61). No swagger text changed.
+
+VEZHA-74 QA (text only): two plain tests in `agent_download_tests.rs` pin what the DB tests cannot
+reach. The os and arch of a server are strings the agent reported, and the only path the upgrade
+builds from them is the fixed name `agent_binary_filename_for` returns (one of
+`AGENT_BINARY_FILENAMES`, joined to the one agent binary directory, for the binary, its checksum and
+its `.sig` alike), so a hostile spelling (`../..`, slashes, NUL, very long, unicode) names no
+binary and cannot leave the directory; a source pin keeps the handler on `tokio::fs`, on
+`state.agent_binary_dir`, and free of `{:?}`. Owner notes, not changed here: the sidecar is read
+whole with no size limit (an operator-owned file next to the binary, as before), and the
+unsupported-OS message echoes the stored os/arch verbatim, however long (only a cluster admin sees
+it).
+
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit
 are compared with committed baselines (`ci/README.md` explains how to refresh them).

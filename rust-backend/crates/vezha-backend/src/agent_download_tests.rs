@@ -269,3 +269,88 @@ fn the_production_flag_of_the_configuration_is_true_for_any_true_spelling() {
         UpgradeBaseNotice::PlainHttpInProduction
     );
 }
+
+/// (VEZHA-74 QA) The os and arch of a server are strings the agent reported. The only thing the
+/// upgrade builds a path from is the name `agent_binary_filename_for` returns: it must be one of
+/// the fixed names (or none) whatever those strings hold, so neither the binary nor its `.sig`
+/// sidecar can leave the agent binary directory.
+#[test]
+fn the_upgrade_file_name_is_a_fixed_name_whatever_the_agent_reported() {
+    let hostile = [
+        "",
+        " ",
+        "../../etc",
+        "..\\..\\windows",
+        "/etc/passwd",
+        "C:\\windows",
+        "linux/../../etc",
+        "linux\0",
+        "linux\0../../etc/passwd",
+        "linux\n",
+        " linux",
+        "linux\u{200b}",
+        "\u{ff2c}\u{ff29}\u{ff2e}\u{ff35}\u{ff38}",
+        "\u{1f980}",
+        "..",
+        ".",
+        "windows/../../x",
+        "%2e%2e%2f",
+        "freebsd",
+    ];
+    let long = "a".repeat(200_000);
+    let mut candidates: Vec<String> = hostile.iter().map(|s| (*s).to_string()).collect();
+    candidates.push(long.clone());
+    candidates.push(format!("linux{long}"));
+    // every hostile spelling alone names no binary
+    for os in &candidates {
+        assert_eq!(agent_binary_filename_for(os, "x86_64"), None, "{os:?}");
+    }
+    let dir = Path::new("/the/agent/binary/dir");
+    for os in candidates
+        .iter()
+        .map(String::as_str)
+        .chain(["linux", "LINUX", "macos", "Darwin", "windows"])
+    {
+        for arch in candidates
+            .iter()
+            .map(String::as_str)
+            .chain(["x86_64", "aarch64", "ARM64"])
+        {
+            let Some(name) = agent_binary_filename_for(os, arch) else {
+                continue;
+            };
+            assert!(AGENT_BINARY_FILENAMES.contains(&name), "{os:?}/{arch:?}");
+            for file in [name.to_string(), format!("{name}.sig")] {
+                let path = dir.join(&file);
+                assert_eq!(path.parent(), Some(dir), "{os:?}/{arch:?}: {path:?}");
+                assert_eq!(path.file_name().unwrap().to_str(), Some(file.as_str()));
+                assert!(
+                    !file.contains(['/', '\\', '\0']) && !file.contains(".."),
+                    "{file:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A source pin for the upgrade handler (VEZHA-74): it reads the signature sidecar from the
+/// configured agent binary directory with `tokio::fs` (no blocking `std::fs` in the async
+/// handler, no literal `/app/downloads`) and its messages carry no Rust debug formatting.
+#[test]
+fn the_upgrade_handler_reads_the_sidecar_asynchronously_from_the_configured_directory() {
+    let source = include_str!("main.rs");
+    let start = source.find("async fn upgrade_agent(").expect("the handler");
+    let end = start
+        + source[start..]
+            .find("\n/// Pick the correct agent binary filename")
+            .expect("the function that follows it");
+    let body = &source[start..end];
+    for forbidden in ["std::fs::", "/app/downloads\"", "{:?}", ":?}"] {
+        assert!(
+            !body.contains(forbidden),
+            "upgrade_agent: {forbidden:?} found"
+        );
+    }
+    assert!(body.contains("tokio::fs::read_to_string(&sig_path).await"));
+    assert!(body.contains("state.agent_binary_dir.join("));
+}
