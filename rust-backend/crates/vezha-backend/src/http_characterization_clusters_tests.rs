@@ -104,7 +104,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "DELETE .../servers/{id}: legacy `enrollment_otps` and `server_certificates` cleanup",
-        "the statements run with their errors ignored and neither table is in BUSINESS_SCHEMA_SQL; only the effect on the tables that exist is pinned",
+        "neither table is in BUSINESS_SCHEMA_SQL (or anywhere in this repository; only the retired .NET InitialCreate migration made them); the handler's old best-effort deletes of them cannot be part of the one `WITH ... DELETE` statement of VEZHA-68 (a missing table would fail it), so the server delete keeps ONE guarded best-effort delete of `enrollment_otps` (the table whose foreign key blocks the server's row) before it, run only when `to_regclass` finds the table; `a_server_delete_on_a_database_with_the_legacy_enrollment_otps_table_still_works` creates the table with the old shape. `server_certificates` cascades and needs none",
     ),
     (
         "GET .../servers/{id}/license-log with rows",
@@ -140,7 +140,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// a deliberate decision. Each entry names the snapshots that show it.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
-    // left deactivated on failure), 68 (otps rows left behind), 69 ({cluster_id}
+    // left deactivated on failure: fixed, one statement), 68 (otps rows left behind: fixed, one statement each), 69 ({cluster_id}
     // ignored in the path), 70 (invitations), 71 (dropped response fields: fixed in VEZHA-71),
     // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade sidecar/500/debug text), 75 (stats and
     // metrics without a metrics DB), 76 (licence date gap).
@@ -154,16 +154,12 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- looks like a bug ---------------------------------------------------
     (
-        "assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one",
-        "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: for a platform admin (who is not subject to the licence-ownership check of VEZHA-73) a licenseId that does not exist fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic (VEZHA-67). Cluster owners and Admins no longer reach this: an unknown id is denied like a foreign one (404 0x00080039)",
-    ),
-    (
         "assign_a_licence_of_another_customer_as_platform_admin_is_accepted / matrix_post_license_assignment_of_another_customer",
         "a licence of another customer is refused for a cluster owner or Admin (404 0x00080039, VEZHA-73) but a platform admin may still attach ANY customer's licence to ANY server (201): the exemption is today's behaviour, kept on purpose and pinned; whether it is intended is a product question (a platform admin's own route, issue-license, always issues to the cluster owner)",
     ),
     (
         "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
-        "server delete runs several statements without a transaction (cluster delete is one check plus a single DELETE, the rest goes by foreign-key cascade); both leave the unified `otps` rows behind (VEZHA-68;otp_type server_reconnect / cluster_join keep pointing at a deleted subject; the legacy per-table OTP rows go by foreign-key cascade)",
+        "FIXED by VEZHA-68 (it was: server delete ran several statements without a transaction and both deletes left the unified `otps` rows behind, `server_reconnect` / `cluster_join` pointing at a deleted subject). Now `delete_server` is ONE `WITH ... DELETE` statement (incident events, incidents, the server's `server_reconnect` code, the server's row) and `delete_cluster` removes the cluster's `cluster_join` code in the same single statement as its row (no BEGIN on the shared connection); the unified `otps` rows count 1 -> 0 in both snapshots, the guards and responses are unchanged. Proof: these snapshots and the tests `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row`, `a_cluster_delete_removes_its_join_code_and_leaves_every_other_row` and `a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted`",
     ),
     // ---- access rules that look inconsistent -------------------------------
     (
@@ -1399,10 +1395,12 @@ fn license_cases() -> Vec<Case> {
         .json(r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#)
         .own_db()
         .probes(assignments),
-        // The platform admin is not asked whose licence it is, so for them an unknown
-        // id still reaches the INSERT after the active assignment was closed (VEZHA-67).
+        // The platform admin is not asked whose licence it is, but the one statement of the
+        // route inserts FROM the licence's row: an unknown id is the same 404 and the
+        // server keeps its licence (VEZHA-67; it was a 500 after the current assignment
+        // had been closed, ACTIVE 1 -> 0).
         case(
-            "assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one",
+            "assign_unknown_license_as_platform_admin_is_not_found_and_keeps_the_current_one",
             "POST",
             ASSIGNMENTS,
         )
@@ -2867,8 +2865,9 @@ async fn a_denied_licence_leaves_the_current_assignment_of_the_server_untouched(
 async fn an_unknown_licence_is_answered_exactly_like_a_foreign_one_and_changes_nothing() {
     // The ownership rule fails closed: an id that is not provably the owner's is
     // refused before the current assignment is closed, and the answer does not
-    // say whether the id exists (VEZHA-73). A platform admin is exempt and keeps
-    // the 500 of VEZHA-67 (pinned by its own snapshot case).
+    // say whether the id exists (VEZHA-73). A platform admin is exempt from the
+    // ownership rule; its unknown id is the same 404 from the one statement of the
+    // route (VEZHA-67, the next tests).
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let all_rows = "SELECT coalesce(string_agg(license_id::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY license_id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}'";
@@ -2971,6 +2970,586 @@ async fn a_platform_admin_may_attach_a_licence_of_another_customer() {
     assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
     assert_eq!(response.json()["licenseId"], foreign.as_str());
     assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, foreign);
+}
+
+// ---- the licence assignment is one statement (VEZHA-67) ---------------------
+
+/// Every assignment row of server web (licence, state), so "nothing changed" is byte for byte.
+const ALL_ASSIGNMENT_ROWS_OF_WEB: &str = "SELECT coalesce(string_agg(license_id::text || '/' || coalesce(deactivated_at::text, 'active') || '/' || activates_at::text, ',' ORDER BY license_id::text, id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}'";
+
+/// The plain tier, no database: the writes of the assignment are ONE statement (a `WITH` of the
+/// insert and the deactivation: no `BEGIN`, no second statement), the licence's existence is
+/// checked in it (the insert reads FROM `licenses`), and the handler runs it once, with no
+/// other write or read of the assignment around it.
+#[test]
+fn the_assignment_is_one_statement_and_the_handler_has_no_second_write() {
+    let sql = crate::ASSIGN_LICENSE_SQL;
+    assert!(sql.starts_with("WITH "), "{sql}");
+    assert!(!sql.contains(';'), "one statement only: {sql}");
+    assert_eq!(
+        sql.matches("INSERT INTO server_license_assignments")
+            .count(),
+        1
+    );
+    assert_eq!(
+        sql.matches("UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE")
+            .count(),
+        1
+    );
+    assert!(
+        sql.contains("FROM licenses l WHERE l.id = $2"),
+        "the insert reads the licence's row, so an unknown id inserts nothing: {sql}"
+    );
+    assert!(
+        sql.contains("AND EXISTS (SELECT 1 FROM new_assignment)"),
+        "the current assignment is closed only when the new one was inserted: {sql}"
+    );
+    assert!(!sql.to_uppercase().contains("BEGIN"));
+
+    let source = include_str!("main.rs");
+    let start = source.find("async fn assign_license_to_server(").unwrap();
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert_eq!(body.matches("ASSIGN_LICENSE_SQL").count(), 1);
+    assert_eq!(body.matches(".execute(").count(), 0, "no second write");
+    assert_eq!(body.matches("INSERT").count(), 0, "no second write");
+    assert_eq!(body.matches("UPDATE").count(), 0, "no second write");
+    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    assert!(
+        body.contains("0x00080039"),
+        "no row from the statement is the licence's 404"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_with_an_unknown_licence_is_not_found_and_changes_nothing() {
+    // VEZHA-67: the platform admin is exempt from the ownership rule, and an unknown id used
+    // to close the current assignment and then fail with a 500 (ACTIVE 1 -> 0). It is now the
+    // 404 owners and Admins get (the same bytes), and nothing is written.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let total = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id("license_id")
+        .to_string();
+    let licences = "SELECT count(*)::text FROM licenses";
+    let (rows_before, licences_before) = (
+        scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+        scalar(&built, licences).await,
+    );
+    assert_eq!(rows_before.matches("/active/").count(), 1, "{rows_before}");
+    let owner = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#),
+    )
+    .await;
+    assert_eq!(owner.status, StatusCode::NOT_FOUND, "{}", owner.text());
+    for unknown in [
+        "00000000-0000-4000-8000-00000000dead",
+        "00000000-0000-4000-8000-00000000DEAD",
+        "00000000-0000-0000-0000-000000000000",
+    ] {
+        let body = format!(r#"{{"licenseId":"{unknown}"}}"#);
+        let response = call(&built, Some(Who::Admin), "POST", ASSIGNMENTS, Some(&body)).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::NOT_FOUND, Some("0x00080039")),
+            "{unknown}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["error"], "license not found");
+        assert_eq!(
+            response.text(),
+            owner.text(),
+            "{unknown}: the platform admin gets the owner's answer"
+        );
+        assert_eq!(
+            scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+            rows_before,
+            "{unknown}: no row added, none closed"
+        );
+        assert_eq!(scalar(&built, licences).await, licences_before);
+    }
+    assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, total);
+}
+
+/// Failure injection (the model is the VEZHA-85 test): a trigger raises on the insert of the
+/// assignment, then another raises on the closing of the current one. Either way the answer is
+/// the 500 and NOTHING is changed: the current assignment is still the only active one, no row
+/// is added. With the triggers gone the same call works, so they were the only cause. Run for a
+/// cluster owner, a cluster Admin and a platform admin (the three roads into the statement).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_insert_or_a_failing_close_leaves_the_current_assignment_active() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    let before = scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await;
+    let probe = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha67-fault",
+    )
+    .await
+    .expect("connect the probe");
+    for (event, planted) in [("INSERT", "the insert"), ("UPDATE", "the close")] {
+        probe
+            .batch_execute(&format!(
+                "CREATE FUNCTION vezha67_fail() RETURNS trigger LANGUAGE plpgsql AS \
+                 $f$ BEGIN RAISE EXCEPTION 'planted failure'; END $f$; \
+                 CREATE TRIGGER vezha67_fail BEFORE {event} ON server_license_assignments \
+                 FOR EACH ROW EXECUTE FUNCTION vezha67_fail();"
+            ))
+            .await
+            .expect("plant the failure");
+        for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+            let body = format!(r#"{{"licenseId":"{spare}"}}"#);
+            let failed = call(&built, Some(who), "POST", ASSIGNMENTS, Some(&body)).await;
+            assert_eq!(
+                (failed.status, code_of(&failed).as_deref()),
+                (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF0002")),
+                "{who:?}, a failing {planted}: {}",
+                failed.text()
+            );
+            assert!(
+                !failed.text().contains("planted"),
+                "the database's text is not shown: {}",
+                failed.text()
+            );
+            assert_eq!(
+                scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+                before,
+                "{who:?}, a failing {planted}: nothing is left of the attempt"
+            );
+            assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, total);
+        }
+        probe
+            .batch_execute(
+                "DROP TRIGGER vezha67_fail ON server_license_assignments; \
+                 DROP FUNCTION vezha67_fail();",
+            )
+            .await
+            .expect("remove the failure");
+    }
+    let body = format!(r#"{{"licenseId":"{spare}"}}"#);
+    let ok = call(&built, Some(Who::Admin), "POST", ASSIGNMENTS, Some(&body)).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
+    assert_eq!(ok.json()["licenseId"], spare.as_str());
+    assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, spare);
+    assert_ne!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, before);
+}
+
+/// Runs statements (no result) on a probe connection; `{name}` are fixture ids.
+async fn run_sql(built: &Built, sql: &str) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha67-qa-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .batch_execute(&fixture.resolve(sql))
+        .await
+        .expect("probe statement");
+}
+
+/// Every assignment row of the servers OTHER than web, byte for byte.
+const ASSIGNMENT_ROWS_OF_OTHER_SERVERS: &str = "SELECT coalesce(string_agg(id::text || '/' || server_id::text || '/' || license_id::text || '/' || activates_at::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY id::text), '') FROM server_license_assignments WHERE server_id <> '{server_id}'";
+
+/// VEZHA-67 QA. What the old two-statement route did for the cases around the main one stays
+/// true of the one statement: the same licence again, history rows, a pending row, a server with
+/// no assignment, a licence that starts in the future, the other servers' rows, the date of the
+/// new row. The "NOT checked here as a defect" lines are today's behaviour, kept (the route
+/// never asked whether the licence is paused, cancelled or deleted, nor did the old one).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    let tomorrow = scalar(&built, "SELECT (CURRENT_DATE + 1)::text").await;
+    // A closed historical row, a pending row (activates tomorrow, never active yet) and a row on
+    // another server of the cluster; web also has its one active assignment of the fixture.
+    run_sql(
+        &built,
+        "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at) VALUES \
+           ('00000000-0000-4000-8000-0000000a0001', '{server_id}', '{foreign_license_id}', '2019-01-01', '2019-06-30'); \
+         INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at) VALUES \
+           ('00000000-0000-4000-8000-0000000a0002', '{db_server_id}', '{spare_license_id}', '2020-01-01', NULL);",
+    )
+    .await;
+    let others_before = scalar(&built, ASSIGNMENT_ROWS_OF_OTHER_SERVERS).await;
+    let history_row = "SELECT id::text || '/' || license_id::text || '/' || activates_at::text || '/' || deactivated_at::text FROM server_license_assignments WHERE id = '00000000-0000-4000-8000-0000000a0001'";
+    let history_before = scalar(&built, history_row).await;
+
+    // 1. The SAME licence again (the one the server holds): closed today, a new row active from
+    //    tomorrow, same licence id; the response is the new row.
+    let again = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{license_id}"}"#),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CREATED, "{}", again.text());
+    let again = again.json();
+    assert_eq!(again["licenseId"], total.as_str());
+    assert_eq!(
+        again["serverId"],
+        fixture.id("server_id").to_string().as_str()
+    );
+    assert_eq!(again["activatesAt"], tomorrow.as_str());
+    assert_eq!(again["deactivatedAt"], serde_json::Value::Null);
+    assert_eq!(again["isPending"], true, "{again}");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}'"
+        )
+        .await,
+        "2",
+        "the old row stays, a new one is added"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}' AND activates_at = '2020-01-01' AND deactivated_at = CURRENT_DATE"
+        )
+        .await,
+        "1",
+        "the old row was closed today and keeps its start"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL"
+        )
+        .await,
+        "1"
+    );
+    // The statement does not see its own insert: the new row is not closed.
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE id = '{new_id}' AND deactivated_at IS NULL"
+                .replace("{new_id}", again["id"].as_str().unwrap())
+                .as_str()
+        )
+        .await,
+        "1",
+        "the row inserted by the statement is not the row it closes"
+    );
+
+    // 2. A pending row (the one step 1 made: it starts tomorrow) is closed too, history rows are
+    //    not touched, no other server's row changes.
+    let pending = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(pending.status, StatusCode::CREATED, "{}", pending.text());
+    assert_eq!(pending.json()["licenseId"], spare.as_str());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL"
+        )
+        .await,
+        "1"
+    );
+    // the one the previous call made (activates tomorrow, never active) is closed, with today
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}' AND activates_at = CURRENT_DATE + 1 AND deactivated_at = CURRENT_DATE"
+        )
+        .await,
+        "1",
+        "a pending row is closed as before"
+    );
+    assert_eq!(
+        scalar(&built, history_row).await,
+        history_before,
+        "history is untouched"
+    );
+    assert_eq!(
+        scalar(&built, ASSIGNMENT_ROWS_OF_OTHER_SERVERS).await,
+        others_before,
+        "no other server is touched"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE deactivated_at = CURRENT_DATE AND server_id = '{server_id}'"
+        )
+        .await,
+        "2"
+    );
+
+    // 3. A server with NO assignment at all (db-01 here has only the row inserted above:
+    //    remove it): created, nothing else closed, nothing else changed.
+    run_sql(
+        &built,
+        "DELETE FROM server_license_assignments WHERE server_id = '{db_server_id}'",
+    )
+    .await;
+    let web_rows = scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await;
+    let fresh = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{db_server_id}/license-assignments",
+        Some(r#"{"licenseId":"{license_id}"}"#),
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::CREATED, "{}", fresh.text());
+    assert_eq!(fresh.json()["activatesAt"], tomorrow.as_str());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{db_server_id}'"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{db_server_id}' AND deactivated_at IS NULL"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, web_rows);
+
+    // 4. A licence that starts in the future (and a short one that has ended): the assignment
+    //    date does not read the licence's dates, as before: it is "tomorrow" either way.
+    run_sql(
+        &built,
+        "UPDATE licenses SET start_date = CURRENT_DATE + 30, end_date = CURRENT_DATE + 400 WHERE id = '{spare_license_id}'",
+    )
+    .await;
+    let future = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(future.status, StatusCode::CREATED, "{}", future.text());
+    assert_eq!(future.json()["activatesAt"], tomorrow.as_str());
+    assert_eq!(future.json()["isPending"], true);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (start_date = CURRENT_DATE + 30 AND end_date = CURRENT_DATE + 400)::text FROM licenses WHERE id = '{spare_license_id}'"
+        )
+        .await,
+        "true",
+        "the licence itself is not written"
+    );
+    run_sql(
+        &built,
+        "UPDATE licenses SET start_date = '2020-01-01', end_date = CURRENT_DATE - 5 WHERE id = '{spare_license_id}'",
+    )
+    .await;
+    let ended = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(ended.status, StatusCode::CREATED, "{}", ended.text());
+    assert_eq!(ended.json()["activatesAt"], tomorrow.as_str());
+
+    // 5. NOT checked here as a defect, recorded: a paused, cancelled or soft-deleted licence is
+    //    accepted exactly as before (no condition on those columns in the old route either).
+    for (what, set) in [
+        ("paused", "paused_at = NOW()"),
+        ("cancelled", "cancelled_at = NOW(), is_active = false"),
+        ("soft-deleted", "deleted_at = NOW()"),
+    ] {
+        run_sql(
+            &built,
+            &format!("UPDATE licenses SET {set} WHERE id = '{{spare_license_id}}'"),
+        )
+        .await;
+        for who in [Who::Owner, Who::Admin] {
+            let response = call(
+                &built,
+                Some(who),
+                "POST",
+                ASSIGNMENTS,
+                Some(r#"{"licenseId":"{spare_license_id}"}"#),
+            )
+            .await;
+            assert_eq!(
+                response.status,
+                StatusCode::CREATED,
+                "{what}, {who:?}: {}",
+                response.text()
+            );
+        }
+        assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, spare);
+    }
+}
+
+/// VEZHA-67 QA: the malformed and the unknown ids, before the statement, change nothing. A
+/// malformed licence id or server id is a 400 before any query; an unknown server (also for a
+/// platform admin) writes nothing, whatever the status (the old route did UPDATE-then-INSERT
+/// and failed the insert on the foreign key: still not a row).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn malformed_and_unknown_ids_write_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let all = "SELECT coalesce(string_agg(id::text || '/' || server_id::text || '/' || license_id::text || '/' || activates_at::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY id::text), '') FROM server_license_assignments";
+    let before = scalar(&built, all).await;
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for body in [
+            r#"{"licenseId":"not-a-uuid"}"#,
+            r#"{"licenseId":""}"#,
+            r#"{"licenseId":null}"#,
+            r#"{}"#,
+            r#"{"licenseId":"{license_id};DROP TABLE licenses"}"#,
+        ] {
+            let response = call(&built, Some(who), "POST", ASSIGNMENTS, Some(body)).await;
+            assert!(
+                response.status.is_client_error(),
+                "{who:?} {body}: {} {}",
+                response.status,
+                response.text()
+            );
+            assert_ne!(response.status, StatusCode::NOT_FOUND, "{who:?} {body}");
+        }
+        let response = call(
+            &built,
+            Some(who),
+            "POST",
+            "/api/clusters/{cluster_id}/servers/not-a-uuid/license-assignments",
+            Some(r#"{"licenseId":"{spare_license_id}"}"#),
+        )
+        .await;
+        assert!(response.status.is_client_error(), "{}", response.text());
+        let unknown_server = call(
+            &built,
+            Some(who),
+            "POST",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/license-assignments",
+            Some(r#"{"licenseId":"{spare_license_id}"}"#),
+        )
+        .await;
+        assert!(
+            unknown_server.status.is_client_error() || unknown_server.status.is_server_error(),
+            "{who:?}: {}",
+            unknown_server.text()
+        );
+        assert_ne!(unknown_server.status, StatusCode::CREATED, "{who:?}");
+        assert_eq!(
+            scalar(&built, all).await,
+            before,
+            "{who:?}: nothing was written"
+        );
+    }
+    // The server of ANOTHER cluster through this cluster's path: no row for either.
+    for who in [Who::Owner, Who::Admin] {
+        let response = call(
+            &built,
+            Some(who),
+            "POST",
+            "/api/clusters/{cluster_id}/servers/{other_server_id}/license-assignments",
+            Some(r#"{"licenseId":"{spare_license_id}"}"#),
+        )
+        .await;
+        let wrote = scalar(&built, all).await != before;
+        // {cluster_id} in the path is not checked against the server (VEZHA-69): a platform
+        // admin reaches the other server's row, an owner of cluster A does not. Either way the
+        // outcome is the same as before this change; what is checked here is only that a
+        // refusal wrote nothing.
+        if !response.status.is_success() {
+            assert!(!wrote, "{who:?}: refused ({}) but wrote", response.status);
+        }
+        run_sql(
+            &built,
+            "DELETE FROM server_license_assignments WHERE server_id = '{other_server_id}'",
+        )
+        .await;
+    }
+}
+
+/// VEZHA-67 QA, the parallel case inside ONE backend (every request shares the pool's one
+/// connection and the one statement runs whole, so requests queue behind each other): eight
+/// parallel assignments to one server, a mix of owners, Admins, platform admins, valid and
+/// unknown licences, leave exactly one active assignment (the last statement's), one new row per
+/// valid call and nothing for the unknown ones. (Across backend REPLICAS the statements are not
+/// serialised: the known gap of TESTING.md, a partial unique index.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_assignments_to_one_server_leave_one_active_assignment() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let rows_of_web =
+        "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}'";
+    let active_of_web = "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL";
+    for round in 0..4 {
+        let rows_before: i64 = scalar(&built, rows_of_web).await.parse().unwrap();
+        let answers = futures_util::future::join_all((0..8).map(|n| {
+            let who = [Who::Owner, Who::ClusterAdmin, Who::Admin][n % 3];
+            let body = if n % 4 == 3 {
+                r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#
+            } else if n % 2 == 0 {
+                r#"{"licenseId":"{spare_license_id}"}"#
+            } else {
+                r#"{"licenseId":"{license_id}"}"#
+            };
+            let built = &built;
+            async move { call(built, Some(who), "POST", ASSIGNMENTS, Some(body)).await }
+        }))
+        .await;
+        let (mut created, mut missing) = (0, 0);
+        for answer in &answers {
+            match answer.status {
+                StatusCode::CREATED => created += 1,
+                StatusCode::NOT_FOUND => {
+                    assert_eq!(code_of(answer).as_deref(), Some("0x00080039"));
+                    missing += 1;
+                }
+                other => panic!("round {round}: {other}: {}", answer.text()),
+            }
+        }
+        assert_eq!((created, missing), (6, 2), "round {round}");
+        assert_eq!(
+            scalar(&built, rows_of_web).await,
+            (rows_before + created).to_string(),
+            "round {round}: one new row per created answer, none for the unknown ids"
+        );
+        assert_eq!(
+            scalar(&built, active_of_web).await,
+            "1",
+            "round {round}: one active assignment"
+        );
+    }
 }
 
 // ---- the cluster audit log needs the Admin role (VEZHA-138) -----------------
@@ -4248,4 +4827,712 @@ async fn a_refused_otp_call_writes_nothing_to_any_table() {
             assert_eq!(before, after);
         }
     }
+}
+
+// ---- server delete and cluster delete are one statement and leave no otps row (VEZHA-68) ----
+
+/// The unified `otps` rows of the whole database as one text (type / subject / code) without the
+/// one row the delete under test must remove: "nothing else was touched" is byte for byte.
+const OTPS_EXCEPT_SERVER_RECONNECT_OF_WEB: &str = "SELECT coalesce(string_agg(otp_type || '/' || subject_id || '/' || otp, ',' ORDER BY otp_type, subject_id), '') FROM otps WHERE NOT (otp_type = 'server_reconnect' AND subject_id = '{server_id}')";
+const OTPS_EXCEPT_CLUSTER_JOIN_OF_C: &str = "SELECT coalesce(string_agg(otp_type || '/' || subject_id || '/' || otp, ',' ORDER BY otp_type, subject_id), '') FROM otps WHERE NOT (otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}')";
+
+/// The body of the first `async fn <name>(` of main.rs, up to its closing brace.
+fn handler_source(name: &str) -> &'static str {
+    let source = include_str!("main.rs");
+    let start = source.find(&format!("async fn {name}(")).unwrap();
+    let body = &source[start..];
+    &body[..body.find("\n}\n").unwrap()]
+}
+
+/// The plain tier, no database: each delete is ONE `WITH ... DELETE` statement (no `BEGIN`, no
+/// second statement) whose main statement is the row itself, and each handler runs it once and
+/// has no other write on the database path.
+#[test]
+fn server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write() {
+    for (sql, row) in [
+        (
+            crate::DELETE_SERVER_SQL,
+            "DELETE FROM servers WHERE id = $1",
+        ),
+        (
+            crate::DELETE_CLUSTER_SQL,
+            "DELETE FROM clusters WHERE id = $1",
+        ),
+    ] {
+        assert!(sql.starts_with("WITH "), "{sql}");
+        assert!(!sql.contains(';'), "one statement only: {sql}");
+        assert!(!sql.to_uppercase().contains("BEGIN"), "{sql}");
+        assert!(sql.ends_with(row), "the row is the main statement: {sql}");
+        assert_eq!(sql.matches("DELETE FROM otps").count(), 1, "{sql}");
+    }
+    let server = crate::DELETE_SERVER_SQL;
+    assert!(server.contains("otp_type = 'server_reconnect' AND subject_id = $1"));
+    assert!(server.contains("DELETE FROM incident_events"));
+    assert!(server.contains("DELETE FROM incidents WHERE server_id = $1"));
+    let position = |text: &str| server.find(text).unwrap();
+    assert!(
+        position("DELETE FROM incident_events") < position("DELETE FROM incidents")
+            && position("DELETE FROM incidents") < position("DELETE FROM otps")
+            && position("DELETE FROM otps") < position("DELETE FROM servers"),
+        "events, incidents, otps, the server: the order the handler always used"
+    );
+    assert!(crate::DELETE_CLUSTER_SQL.contains("otp_type = 'cluster_join' AND subject_id = $1"));
+    // the legacy `enrollment_otps` table of a database built by the .NET migrations (VEZHA-68
+    // TL): never inside either one statement (a missing table would fail it); the server
+    // delete runs a probe and, only when the table is there, one best-effort delete BEFORE it
+    for sql in [crate::DELETE_SERVER_SQL, crate::DELETE_CLUSTER_SQL] {
+        assert!(!sql.contains("enrollment_otps") && !sql.contains("server_certificates"));
+    }
+    assert!(crate::LEGACY_ENROLLMENT_OTPS_PROBE_SQL.contains("to_regclass('enrollment_otps')"));
+    assert_eq!(
+        crate::LEGACY_ENROLLMENT_OTPS_DELETE_SQL,
+        "DELETE FROM enrollment_otps WHERE server_id = $1"
+    );
+    let helper = handler_source("delete_legacy_enrollment_otps");
+    assert!(
+        helper.find("LEGACY_ENROLLMENT_OTPS_PROBE_SQL").unwrap()
+            < helper.find("LEGACY_ENROLLMENT_OTPS_DELETE_SQL").unwrap()
+            && helper.contains("if !present"),
+        "the legacy delete runs only after the probe found the table"
+    );
+    let handler = handler_source("delete_server");
+    assert!(
+        handler.find("delete_legacy_enrollment_otps(").unwrap()
+            < handler.find(".execute(DELETE_SERVER_SQL").unwrap(),
+        "the legacy cleanup comes before the one statement, as the old best-effort deletes did"
+    );
+
+    for (name, constant, guards) in [
+        (
+            "delete_server",
+            "DELETE_SERVER_SQL",
+            &[
+                "require_server_cluster_admin_db",
+                "0x0003001C",
+                "0x0003001E",
+            ][..],
+        ),
+        (
+            "delete_cluster",
+            "DELETE_CLUSTER_SQL",
+            &["0x0002000B", "0x0002000C", "0x0002000D"][..],
+        ),
+    ] {
+        let body = handler_source(name);
+        assert_eq!(
+            body.matches(&format!(".execute({constant}")).count(),
+            1,
+            "{name}: the handler runs its statement once"
+        );
+        assert_eq!(
+            body.matches(".execute(").count(),
+            1,
+            "{name}: no second write"
+        );
+        assert_eq!(body.matches("DELETE FROM").count(), 0, "{name}");
+        assert!(
+            !body.contains("BEGIN") && !body.contains("transaction"),
+            "{name}"
+        );
+        // the legacy table is named by the handler ONLY through the one best-effort call of the
+        // server delete (VEZHA-68 TL), never by the cluster delete and never by a statement
+        assert_eq!(
+            body.matches("enrollment_otps").count(),
+            usize::from(name == "delete_server"),
+            "{name}"
+        );
+        for guard in guards {
+            assert!(body.contains(guard), "{name}: the guard {guard} is gone");
+        }
+    }
+}
+
+/// Extra `otps` rows that must survive a delete: the same subject under another type, other
+/// subjects under the same type, and a type this code does not know.
+async fn plant_unrelated_otps(client: &tokio_postgres::Client, built: &Built) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (web, db, other_server, cluster_a, cluster_c) = (
+        fixture.id("server_id"),
+        fixture.id("db_server_id"),
+        fixture.id("other_server_id"),
+        fixture.id("cluster_id"),
+        fixture.id("empty_cluster_id"),
+    );
+    client
+        .batch_execute(&format!(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES \
+             ('cluster_join', '{web}', '710001', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{cluster_c}', '710002', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{db}', '710003', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{other_server}', '710004', NOW() + interval '10 minutes'), \
+             ('server_reconnect', '{cluster_a}', '710005', NOW() + interval '10 minutes'), \
+             ('other_kind', '{web}', '710006', NOW() + interval '10 minutes'), \
+             ('other_kind', '{cluster_c}', '710007', NOW() + interval '10 minutes'), \
+             ('cluster_join', '{other_server}', '710008', NOW() + interval '10 minutes'), \
+             ('cluster_join', '{db}', '710009', NOW() + interval '10 minutes')",
+            db = db,
+        ))
+        .await
+        .expect("plant the unrelated otps rows");
+}
+
+async fn probe_client(built: &Built, name: &str) -> tokio_postgres::Client {
+    crate::connect_postgres(built.app.db.as_ref().expect("a database").url(), name)
+        .await
+        .expect("connect the probe")
+}
+
+/// After a server delete no `server_reconnect` row of that subject is left in `otps`; the same
+/// subject under another type, other subjects, other types and every other table are exactly as
+/// they were, and the refused calls change nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-server").await;
+    plant_unrelated_otps(&client, &built).await;
+    let web_code = "SELECT count(*)::text FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'";
+    assert_eq!(scalar(&built, web_code).await, "1");
+    let survivors = scalar(&built, OTPS_EXCEPT_SERVER_RECONNECT_OF_WEB).await;
+    assert_eq!(survivors.matches(',').count(), 9 + 2 - 1, "{survivors}");
+
+    // the refusals come first and write nothing
+    let before = whole_database(&client).await;
+    for (who, path, status, code) in [
+        (Who::Manager, SERVER, StatusCode::FORBIDDEN, "0x00FF0005"),
+        (
+            Who::Owner,
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead",
+            StatusCode::NOT_FOUND,
+            "0x00FF0003",
+        ),
+        (
+            Who::Owner,
+            "/api/clusters/{other_cluster_id}/servers/{server_id}",
+            StatusCode::NOT_FOUND,
+            "0x00FF0003",
+        ),
+    ] {
+        let refused = call(&built, Some(who), "DELETE", path, None).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (status, Some(code)),
+            "{path} as {who:?}: {}",
+            refused.text()
+        );
+        assert_eq!(
+            whole_database(&client).await,
+            before,
+            "{path}: nothing written"
+        );
+    }
+
+    let deleted = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(deleted.text(), "");
+    assert_eq!(scalar(&built, web_code).await, "0");
+    assert_eq!(
+        scalar(&built, OTPS_EXCEPT_SERVER_RECONNECT_OF_WEB).await,
+        survivors,
+        "every other otps row is untouched"
+    );
+    for (what, sql, expected) in [
+        (
+            "the server",
+            "SELECT count(*)::text FROM servers WHERE id = '{server_id}'",
+            "0",
+        ),
+        (
+            "the other servers",
+            "SELECT count(*)::text FROM servers",
+            "2",
+        ),
+        (
+            "its incident and the events of it",
+            "SELECT ((SELECT count(*) FROM incidents WHERE server_id = '{server_id}') + (SELECT count(*) FROM incident_events WHERE incident_id = '{incident_id}'))::text",
+            "0",
+        ),
+        (
+            "the incidents of other servers and of the cluster",
+            "SELECT count(*)::text FROM incidents",
+            "2",
+        ),
+        (
+            "its per-table reconnect code and its assignments (foreign-key cascade, as before)",
+            "SELECT ((SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{server_id}') + (SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'))::text",
+            "0",
+        ),
+    ] {
+        assert_eq!(scalar(&built, sql).await, expected, "{what}");
+    }
+    // the same call again is the unknown server it now is
+    let again = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text());
+
+    // a server with no incident and no unified code of its own kind is deleted all the same,
+    // and the same subject under another type stays
+    let bare = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "DELETE",
+        "/api/clusters/{cluster_id}/servers/{db_server_id}",
+        None,
+    )
+    .await;
+    assert_eq!(bare.status, StatusCode::NO_CONTENT, "{}", bare.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT string_agg(otp_type, ',' ORDER BY otp_type) FROM otps WHERE subject_id = '{db_server_id}'"
+        )
+        .await,
+        "cluster_join",
+        "the server_reconnect row of the db server went, its cluster_join row stays"
+    );
+}
+
+/// After a cluster delete no `cluster_join` row of that cluster is left in `otps`; the same
+/// subject under another type, other clusters' codes and every other table are as they were.
+/// The refusals (a cluster that still has servers, a platform admin, a cluster Admin, an unknown
+/// id) write nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cluster_delete_removes_its_join_code_and_leaves_every_other_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-cluster").await;
+    plant_unrelated_otps(&client, &built).await;
+    let join_c = "SELECT count(*)::text FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}'";
+    assert_eq!(scalar(&built, join_c).await, "1");
+    let survivors = scalar(&built, OTPS_EXCEPT_CLUSTER_JOIN_OF_C).await;
+
+    let before = whole_database(&client).await;
+    for (who, path, status, code) in [
+        // cluster A still has servers: the 409, and its join code stays
+        (Who::Owner, CLUSTER, StatusCode::CONFLICT, "0x0002000D"),
+        (
+            Who::Admin,
+            "/api/clusters/{empty_cluster_id}",
+            StatusCode::FORBIDDEN,
+            "0x0002000C",
+        ),
+        (
+            Who::ClusterAdmin,
+            "/api/clusters/{empty_cluster_id}",
+            StatusCode::FORBIDDEN,
+            "0x0002000C",
+        ),
+        (
+            Who::Owner,
+            "/api/clusters/00000000-0000-4000-8000-00000000dead",
+            StatusCode::NOT_FOUND,
+            "0x0002000B",
+        ),
+    ] {
+        let refused = call(&built, Some(who), "DELETE", path, None).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (status, Some(code)),
+            "{path} as {who:?}: {}",
+            refused.text()
+        );
+        assert_eq!(
+            whole_database(&client).await,
+            before,
+            "{path}: nothing written"
+        );
+    }
+
+    let cluster_c = "/api/clusters/{empty_cluster_id}";
+    let deleted = call(&built, Some(Who::Owner), "DELETE", cluster_c, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(deleted.text(), "");
+    assert_eq!(scalar(&built, join_c).await, "0");
+    assert_eq!(
+        scalar(&built, OTPS_EXCEPT_CLUSTER_JOIN_OF_C).await,
+        survivors,
+        "every other otps row is untouched"
+    );
+    for (what, sql, expected) in [
+        (
+            "the cluster",
+            "SELECT count(*)::text FROM clusters WHERE id = '{empty_cluster_id}'",
+            "0",
+        ),
+        (
+            "the other clusters",
+            "SELECT count(*)::text FROM clusters",
+            "2",
+        ),
+        (
+            "its per-table join code, members and invitations (foreign-key cascade, as before)",
+            "SELECT ((SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{empty_cluster_id}') + (SELECT count(*) FROM cluster_members WHERE cluster_id = '{empty_cluster_id}') + (SELECT count(*) FROM cluster_invitations WHERE cluster_id = '{empty_cluster_id}'))::text",
+            "0",
+        ),
+        (
+            "the join code of cluster A",
+            "SELECT count(*)::text FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster_id}'",
+            "1",
+        ),
+    ] {
+        assert_eq!(scalar(&built, sql).await, expected, "{what}");
+    }
+    let again = call(&built, Some(Who::Owner), "DELETE", cluster_c, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text());
+}
+
+/// Failure injection (the models are the VEZHA-85 and VEZHA-67 tests): a trigger raising on the
+/// delete of one table, in turn, for every step of the statement (the incident events, the
+/// incidents, the otps, the server or cluster row) and for a cascade step (the licence
+/// assignments of a server, the members of a cluster). Whichever step fails, the answer is the
+/// 500 and NOTHING is deleted, not the dependents that come before the failing step either:
+/// every table is byte for byte as it was. With the triggers gone the same calls work, so the
+/// triggers were the only cause.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-fault").await;
+    plant_unrelated_otps(&client, &built).await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION vezha68_fail() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted failure'; END $f$;",
+        )
+        .await
+        .expect("create the failing function");
+    let before = whole_database(&client).await;
+    let cluster_c = "/api/clusters/{empty_cluster_id}";
+    for (path, tables) in [
+        (
+            SERVER,
+            &[
+                "incident_events",
+                "incidents",
+                "otps",
+                "servers",
+                "server_license_assignments",
+            ][..],
+        ),
+        (cluster_c, &["otps", "clusters", "cluster_members"][..]),
+    ] {
+        for table in tables {
+            client
+                .batch_execute(&format!(
+                    "CREATE TRIGGER vezha68_fail BEFORE DELETE ON {table} \
+                     FOR EACH ROW EXECUTE FUNCTION vezha68_fail()"
+                ))
+                .await
+                .expect("plant the failure");
+            let failed = call(&built, Some(Who::Owner), "DELETE", path, None).await;
+            assert_eq!(
+                (failed.status, code_of(&failed).as_deref()),
+                (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF0002")),
+                "{path}, a failing {table}: {}",
+                failed.text()
+            );
+            assert!(
+                !failed.text().contains("planted"),
+                "the database's text is not shown: {}",
+                failed.text()
+            );
+            assert_eq!(
+                whole_database(&client).await,
+                before,
+                "{path}, a failing {table}: nothing is left of the attempt"
+            );
+            client
+                .batch_execute(&format!("DROP TRIGGER vezha68_fail ON {table}"))
+                .await
+                .expect("remove the failure");
+        }
+    }
+    // the triggers are gone: both calls work and take their codes with them
+    let server = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(server.status, StatusCode::NO_CONTENT, "{}", server.text());
+    let cluster = call(&built, Some(Who::Owner), "DELETE", cluster_c, None).await;
+    assert_eq!(cluster.status, StatusCode::NO_CONTENT, "{}", cluster.text());
+    assert_ne!(whole_database(&client).await, before);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE (otp_type = 'server_reconnect' AND subject_id = '{server_id}') OR (otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}')"
+        )
+        .await,
+        "0"
+    );
+}
+
+// ---- TL of VEZHA-68: a database built by the retired .NET migrations ----
+
+/// `enrollment_otps` and `server_certificates` as the retired .NET `InitialCreate` migration
+/// made them (`enrollment_otps.server_id` a plain foreign key: no ON DELETE action).
+const LEGACY_DOTNET_TABLES_SQL: &str = "\
+    CREATE TABLE enrollment_otps ( \
+        id uuid PRIMARY KEY, \
+        cluster_id uuid NOT NULL REFERENCES clusters(id) ON DELETE CASCADE, \
+        server_id uuid NULL REFERENCES servers(id), \
+        otp_hash text NOT NULL, type text NOT NULL, \
+        expires_at timestamptz NOT NULL, used_at timestamptz NULL); \
+    CREATE TABLE server_certificates ( \
+        id uuid PRIMARY KEY, \
+        server_id uuid NOT NULL REFERENCES servers(id) ON DELETE CASCADE, \
+        serial varchar(64) NOT NULL, \
+        not_before timestamptz NOT NULL, not_after timestamptz NOT NULL, \
+        revoked_at timestamptz NULL);";
+
+/// A production database that was created by the .NET migrations and never rebuilt still has the
+/// legacy `enrollment_otps` table, and a row of it that names a server blocks that server's row
+/// (a plain foreign key). The old handler deleted such a row first, ignoring errors; the one
+/// statement alone would turn the server's delete into a 500. `delete_legacy_enrollment_otps`
+/// keeps the old behaviour on such a database and costs one probe on every other. The test
+/// proves the premise (the one statement alone fails on the foreign key and changes nothing),
+/// then that the route deletes the server, takes only that server's legacy rows (and the
+/// certificate by cascade), and leaves the other server's legacy row, the cluster-level row and
+/// every other table as they were. Without the legacy table (every other test of this suite) the
+/// route is unchanged.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_delete_on_a_database_with_the_legacy_enrollment_otps_table_still_works() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-legacy").await;
+    plant_unrelated_otps(&client, &built).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (web, db, cluster_a) = (
+        fixture.id("server_id"),
+        fixture.id("db_server_id"),
+        fixture.id("cluster_id"),
+    );
+    async fn legacy_table_present(client: &tokio_postgres::Client) -> bool {
+        client
+            .query_one(crate::LEGACY_ENROLLMENT_OTPS_PROBE_SQL, &[])
+            .await
+            .expect("probe")
+            .get::<_, bool>(0)
+    }
+    assert!(
+        !legacy_table_present(&client).await,
+        "the test schema has no legacy table"
+    );
+    client
+        .batch_execute(LEGACY_DOTNET_TABLES_SQL)
+        .await
+        .expect("create the legacy tables");
+    assert!(legacy_table_present(&client).await);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO enrollment_otps (id, cluster_id, server_id, otp_hash, type, expires_at) VALUES \
+             (gen_random_uuid(), '{cluster_a}', '{web}', 'h1', 'reconnect', NOW() + interval '1 hour'), \
+             (gen_random_uuid(), '{cluster_a}', '{web}', 'h2', 'enroll', NOW() - interval '1 hour'), \
+             (gen_random_uuid(), '{cluster_a}', '{db}', 'h3', 'reconnect', NOW() + interval '1 hour'), \
+             (gen_random_uuid(), '{cluster_a}', NULL, 'h4', 'enroll', NOW() + interval '1 hour'); \
+             INSERT INTO server_certificates (id, server_id, serial, not_before, not_after) VALUES \
+             (gen_random_uuid(), '{web}', 's1', NOW(), NOW() + interval '1 day'), \
+             (gen_random_uuid(), '{db}', 's2', NOW(), NOW() + interval '1 day')"
+        ))
+        .await
+        .expect("plant the legacy rows");
+
+    // the premise: the one statement alone is refused by the foreign key and deletes nothing
+    let before = whole_database(&client).await;
+    let blocked = client.execute(crate::DELETE_SERVER_SQL, &[&web]).await;
+    let message = format!(
+        "{:?}",
+        blocked.expect_err("the legacy foreign key blocks the row")
+    );
+    assert!(
+        message.contains("enrollment_otps_servers_server_id") || message.contains("23503"),
+        "{message}"
+    );
+    assert_eq!(
+        whole_database(&client).await,
+        before,
+        "a failed statement changes nothing"
+    );
+
+    let legacy_rows =
+        "SELECT coalesce(string_agg(otp_hash, ',' ORDER BY otp_hash), '') FROM enrollment_otps";
+    assert_eq!(scalar(&built, legacy_rows).await, "h1,h2,h3,h4");
+    let deleted = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(deleted.text(), "");
+    assert_eq!(
+        scalar(&built, legacy_rows).await,
+        "h3,h4",
+        "the server's legacy rows went, the other server's and the cluster-level row stay"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT string_agg(serial, ',') FROM server_certificates"
+        )
+        .await,
+        "s2",
+        "the certificate of the server went by cascade"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM servers WHERE id = '{server_id}'"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'"
+        )
+        .await,
+        "0",
+        "the unified code went with the one statement"
+    );
+    // a refused call (not found) runs no legacy delete and writes nothing
+    let after = whole_database(&client).await;
+    let again = call(&built, Some(Who::Owner), "DELETE", SERVER, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text());
+    assert_eq!(whole_database(&client).await, after);
+}
+
+// ---- QA of VEZHA-68: a delete that meets another delete of the same row ----
+
+/// Two deletes of the same row (a delete the guards let through after the row was already taken
+/// by another, which is what a lost race looks like to the statement): the second WAITS for the
+/// row lock of the first and, once the first commits, deletes nothing (0 rows, no error), so the
+/// handler answers the 204 it always answered. The statements are the production constants run on
+/// two probe connections, the first one inside an open transaction so that the overlap is certain.
+/// A statement for an id nobody has is the same 0 rows and writes nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_delete_that_meets_a_running_delete_of_the_same_row_waits_and_then_deletes_nothing() {
+    use std::sync::Arc;
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let first = probe_client(&built, "vezha68-qa-first").await;
+    let second = Arc::new(probe_client(&built, "vezha68-qa-second").await);
+    plant_unrelated_otps(&first, &built).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (web, cluster_c) = (fixture.id("server_id"), fixture.id("empty_cluster_id"));
+
+    // an id nobody has: 0 rows, no error, nothing written (the server that is gone between the
+    // guard and the statement)
+    let nobody = uuid::Uuid::parse_str("00000000-0000-4000-8000-00000000dead").unwrap();
+    let before = whole_database(&first).await;
+    assert_eq!(
+        first
+            .execute(crate::DELETE_SERVER_SQL, &[&nobody])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        first
+            .execute(crate::DELETE_CLUSTER_SQL, &[&nobody])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        whole_database(&first).await,
+        before,
+        "an unknown id writes nothing"
+    );
+
+    let codes: i64 = scalar(&built, "SELECT count(*)::text FROM otps")
+        .await
+        .parse()
+        .unwrap();
+    // the incidents that are neither the server's nor the cluster's own survive both deletes
+    let surviving_incidents = scalar(
+        &built,
+        "SELECT count(*)::text FROM incidents WHERE server_id IS DISTINCT FROM '{server_id}' AND cluster_id <> '{empty_cluster_id}'",
+    )
+    .await;
+    for (sql, row, what) in [
+        (crate::DELETE_SERVER_SQL, web, "server"),
+        (crate::DELETE_CLUSTER_SQL, cluster_c, "cluster"),
+    ] {
+        first.batch_execute("BEGIN").await.unwrap();
+        assert_eq!(
+            first.execute(sql, &[&row]).await.unwrap(),
+            1,
+            "{what}: the first"
+        );
+        let waiting = {
+            let second = second.clone();
+            tokio::spawn(async move { second.execute(sql, &[&row]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(
+            !waiting.is_finished(),
+            "{what}: the second waits for the first"
+        );
+        first.batch_execute("COMMIT").await.unwrap();
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(20), waiting)
+            .await
+            .expect("the second finishes once the first committed")
+            .unwrap()
+            .expect("the second is not an error (no deadlock, no foreign-key failure)");
+        assert_eq!(rows, 0, "{what}: the second finds nothing to delete");
+    }
+    // the end state is that of ONE delete of each: both rows and their codes gone, nothing else
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT ((SELECT count(*) FROM servers WHERE id = '{server_id}') + (SELECT count(*) FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}') + (SELECT count(*) FROM incidents WHERE server_id = '{server_id}') + (SELECT count(*) FROM clusters WHERE id = '{empty_cluster_id}') + (SELECT count(*) FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}'))::text"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT ((SELECT count(*) FROM servers) || '/' || (SELECT count(*) FROM clusters) || '/' || (SELECT count(*) FROM incidents))"
+        )
+        .await,
+        format!("2/2/{surviving_incidents}"),
+        "the other servers, clusters and incidents"
+    );
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM otps").await,
+        (codes - 2).to_string(),
+        "exactly the two codes went"
+    );
+}
+
+/// The same through the real routes: two deletes of one server (and of one cluster) sent at once
+/// end as one 204 and one 204 or 404, never a 500, and the codes are gone.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_deletes_of_one_server_or_one_cluster_at_once_never_end_in_a_500() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = probe_client(&built, "vezha68-qa-parallel").await;
+    plant_unrelated_otps(&client, &built).await;
+    let cluster_c = "/api/clusters/{empty_cluster_id}";
+    for path in [SERVER, cluster_c] {
+        let (a, b) = tokio::join!(
+            call(&built, Some(Who::Owner), "DELETE", path, None),
+            call(&built, Some(Who::Owner), "DELETE", path, None)
+        );
+        let mut statuses = [a.status.as_u16(), b.status.as_u16()];
+        statuses.sort_unstable();
+        assert!(
+            statuses == [204, 204] || statuses == [204, 404],
+            "{path}: {statuses:?} ({} / {})",
+            a.text(),
+            b.text()
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE (otp_type = 'server_reconnect' AND subject_id = '{server_id}') OR (otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}')"
+        )
+        .await,
+        "0"
+    );
 }

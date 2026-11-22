@@ -4,9 +4,9 @@ matrix: delete_server
 
 DELETE /api/clusters/{cluster_id}/servers/{server_id}
   anonymous       401 0x00010023 missing bearer token | db: unchanged
-  platform admin  204 | db: servers of cluster A 2->1, incidents of server web 1->0
-  owner           204 | db: servers of cluster A 2->1, incidents of server web 1->0
-  Admin           204 | db: servers of cluster A 2->1, incidents of server web 1->0
+  platform admin  204 | db: servers of cluster A 2->1, incidents of server web 1->0, reconnect OTPs (unified otps table) 1->0
+  owner           204 | db: servers of cluster A 2->1, incidents of server web 1->0, reconnect OTPs (unified otps table) 1->0
+  Admin           204 | db: servers of cluster A 2->1, incidents of server web 1->0, reconnect OTPs (unified otps table) 1->0
   Manager         403 0x00FF0005 server access denied | db: unchanged
   Viewer          403 0x00FF0005 server access denied | db: unchanged
   outsider        403 0x00FF0004 server access denied | db: unchanged
