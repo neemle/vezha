@@ -304,13 +304,22 @@ fn the_incident_metadata_json_has_five_fields_in_a_fixed_order() {
 }
 
 #[test]
-fn a_group_incident_stores_only_its_group_id() {
-    // no rule_id (auto-resolve joins on it) and no metric_key (the snapshot lookup reads it)
+fn a_group_incident_stores_its_group_its_rules_and_their_metrics() {
+    // RE-RECORDED by VEZHA-111 (was `a_group_incident_stores_only_its_group_id`, the pin
+    // `{"group_id":"g"}`): the group id (the cooldown key and the join to the group's cooldown),
+    // the rules whose breach opened it (its condition, and the mark of an incident that auto-resolve
+    // follows to the group) and their metrics (the samples copied for it). Still no `rule_id`:
+    // a group incident is not a rule's.
     let json = serde_json::to_string(&GroupIncidentMetadata {
         group_id: "g".to_string(),
+        rule_ids: vec!["r1".to_string(), "r2".to_string()],
+        metric_keys: vec!["cpu.total".to_string()],
     })
     .unwrap();
-    assert_eq!(json, r#"{"group_id":"g"}"#);
+    assert_eq!(
+        json,
+        r#"{"group_id":"g","rule_ids":["r1","r2"],"metric_keys":["cpu.total"]}"#
+    );
 }
 
 /// The cooldown key table of VEZHA-110: which stored incident holds which key. Before the
@@ -1931,7 +1940,7 @@ async fn through_evaluate_two_breaching_rules_of_one_server_both_open_an_inciden
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_group() {
     // VEZHA-110: the key of a group incident is (server, group id); the group id is stored in
-    // the incident's metadata (and nothing else: no rule id, so auto-resolve is as before).
+    // the incident's metadata (VEZHA-111 adds the rules and their metrics to it).
     let w = world().await;
     let web = w.id("server_id");
     let cluster = w.id("cluster_id");
@@ -1970,7 +1979,7 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
     triggers.insert(in_first.id, trigger(&in_first, Severity::Warn, 90.0));
     triggers.insert(in_second.id, trigger(&in_second, Severity::Warn, 90.0));
 
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         2,
@@ -1985,15 +1994,21 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
         .map(|r| r.get(0))
         .collect();
     stored.sort();
-    let mut expected: Vec<String> = groups
+    // RE-RECORDED by VEZHA-111 (was the group id alone): the group, its rule and the rule's metric
+    let mut expected: Vec<String> = [(groups[0], &in_first), (groups[1], &in_second)]
         .iter()
-        .map(|g| format!(r#"{{"group_id":"{g}"}}"#))
+        .map(|(g, rule)| {
+            format!(
+                r#"{{"group_id":"{g}","rule_ids":["{}"],"metric_keys":["{}"]}}"#,
+                rule.id, rule.metric_key
+            )
+        })
         .collect();
     expected.sort();
     assert_eq!(stored, expected);
 
     // the same groups again inside their cooldown: silent
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
 
     // a standalone rule on the same server is not held back by the group incidents
@@ -2008,7 +2023,7 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
         )
         .await
         .unwrap();
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
 }
 
@@ -2178,12 +2193,12 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     // only one of the two triggered: nothing
     let mut triggers = HashMap::new();
     triggers.insert(cpu.id, trigger(&cpu, Severity::Crit, 99.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
 
     // both triggered: one incident, the worst severity
     triggers.insert(mem.id, trigger(&mem, Severity::Warn, 85.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     let row = w
         .biz
         .query_one(
@@ -2200,11 +2215,18 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     assert_eq!(row.get::<_, String>("type"), "MetricAlert");
     assert_eq!(row.get::<_, String>("severity"), "Critical");
     assert_eq!(row.get::<_, Uuid>("server_id"), web);
+    let mut rule_ids = [cpu.id.to_string(), mem.id.to_string()];
+    rule_ids.sort();
+    let metadata: serde_json::Value =
+        serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
     assert_eq!(
-        row.get::<_, Option<String>>("metadata_json"),
-        Some(format!(r#"{{"group_id":"{group}"}}"#)),
-        "PINNED: a group incident carries only its group id (VEZHA-110: the cooldown key); no \
-         rule id, no metric key"
+        metadata,
+        serde_json::json!({
+            "group_id": group.to_string(),
+            "rule_ids": rule_ids,
+            "metric_keys": ["cpu.total", "mem.used_pct"],
+        }),
+        "RE-RECORDED by VEZHA-111 (was PINNED: a group incident carries only its group id)"
     );
     let event = w
         .biz
@@ -2217,33 +2239,50 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
         "Alert group 'cpu and memory' triggered"
     );
 
-    // its notifications name the SERVER BY ID (a single incident does by name)
+    // its notifications name the server by its NAME, as a single incident does (RE-RECORDED by
+    // VEZHA-111: they named it by id)
+    let name: String = w
+        .biz
+        .query_one(
+            "SELECT COALESCE(NULLIF(alias, ''), name) FROM servers WHERE id = $1",
+            &[&web],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_ne!(name, web.to_string());
     let requests = w.published("vezha.notification.request").await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].json()["subject"], "Alert Group: cpu and memory");
     assert_eq!(
         requests[0].json()["body"],
         format!(
-            "Server {web}: all conditions in 'cpu and memory' met (Critical)\nIncident ID: {incident_id}\n\n\
+            "Server {name}: all conditions in 'cpu and memory' met (Critical)\nIncident ID: {incident_id}\n\n\
              View incident: https://app.vezha.io/clusters/{cluster}/incidents/{incident_id}"
         )
     );
-    // and no `vezha.incident.started` is published for a group incident
-    assert!(w.published("vezha.incident.started").await.is_empty());
+    // and `vezha.incident.started` is published once for a group incident (RE-RECORDED by
+    // VEZHA-111: none was)
+    let started = w.published("vezha.incident.started").await;
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].json()["incident_id"], incident_id.to_string());
 
     // the group cooldown applies: a second evaluation adds nothing
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers()
-{
-    // PINNED: a group incident has no rule id in its metadata, so the
-    // auto-resolve query joins no rule (cooldown defaults to 300 s) and
-    // `still_triggering` is always false: 300 s after it started it is closed
-    // although every rule of the group keeps breaching.
+async fn a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_300_seconds_even_while_it_still_triggers()
+ {
+    // RE-RECORDED by VEZHA-111 (was `a_group_incident_is_auto_resolved_after_the_default_cooldown_
+    // even_while_it_still_triggers`, which pinned this for EVERY group incident). PINNED, for an
+    // incident ALREADY STORED before VEZHA-111 (its metadata is the group id alone: no backfill,
+    // no direct database change outside a migration): it has no rule id and no rule ids of a
+    // group, so the auto-resolve query joins no rule, it keeps the orphan grace (300 s) and is
+    // closed 300 s after it started although every rule of the group keeps breaching. An
+    // incident written now follows its group instead (`dev111`).
     let w = world().await;
     let cluster = w.id("cluster_id");
     let group = Uuid::new_v4();
@@ -2262,17 +2301,20 @@ async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while
     let telemetry = w.telemetry("server_id", 1, &[]);
     let mut triggers = HashMap::new();
     triggers.insert(cpu.id, trigger(&cpu, Severity::Warn, 90.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NULL")
             .await,
         1
     );
 
+    // the row as it was stored before VEZHA-111 (a TEST database: the fixture stands in for the
+    // old row, which production keeps as it is)
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'",
-            &[],
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds',
+                    metadata_json = $1",
+            &[&format!(r#"{{"group_id":"{group}"}}"#)],
         )
         .await
         .unwrap();
@@ -2287,7 +2329,7 @@ async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while
         1
     );
     // the next evaluation fires a NEW incident (the old one left the cooldown window)
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
 }
 
@@ -3055,7 +3097,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     let telemetry = w.telemetry("server_id", 1, &[]);
     let mut triggers = HashMap::new();
     triggers.insert(in_group.id, trigger(&in_group, Severity::Warn, 90.0));
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
     w.biz
         .execute(
@@ -3064,7 +3106,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         )
         .await
         .unwrap();
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         1,
@@ -3077,7 +3119,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         )
         .await
         .unwrap();
-    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    evaluate_groups(&w.biz, &w.met, &w.client, &all, &triggers, &telemetry).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
         2,
@@ -3647,3 +3689,9 @@ mod dev113;
 
 // VEZHA-113 QA: the edges of the window and the proof that valid traffic is untouched
 mod qa113;
+
+// VEZHA-111: a group incident is written, published, named and resolved like a rule incident
+mod dev111;
+
+// VEZHA-111: the parts of it and the guards against a second copy of the rule path
+mod dev111_parts;
