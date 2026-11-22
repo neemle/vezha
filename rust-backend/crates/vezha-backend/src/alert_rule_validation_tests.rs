@@ -30,6 +30,9 @@ const MISSING_THRESHOLD: u64 = 0x0005_0022;
 /// A text that must never come back in an error message.
 const MARKER: &str = "marker-7f3a<script>";
 
+// VEZHA-115 (C): the order of the warning and critical thresholds
+mod threshold_order;
+
 // ---------------------------------------------------------------------------------------------
 // the validator itself
 // ---------------------------------------------------------------------------------------------
@@ -577,6 +580,12 @@ async fn create_accepts_the_valid_inputs(w: &World) {
         let id = w
             .create_ok(&body(|b| {
                 b.insert("comparator".into(), json!(spelling));
+                // VEZHA-115: a `Below` rule has its warning level ABOVE the critical one (the
+                // default body's 70 / 90 is the order of an `Above` rule)
+                if BELOW_SPELLINGS.contains(spelling) {
+                    b.insert("warnThreshold".into(), json!(90));
+                    b.insert("critThreshold".into(), json!(70));
+                }
             }))
             .await;
         assert_eq!(w.rule(&id).await["comparator"], *spelling);
@@ -599,8 +608,9 @@ async fn create_accepts_the_valid_inputs(w: &World) {
     // an explicit zero (and a negative number) is a threshold
     let id = w
         .create_ok(&body(|b| {
-            b.insert("warnThreshold".into(), json!(0));
-            b.insert("critThreshold".into(), json!(-5));
+            // VEZHA-115: warn -5, crit 0 (was warn 0, crit -5, the order a rule cannot have)
+            b.insert("warnThreshold".into(), json!(-5));
+            b.insert("critThreshold".into(), json!(0));
         }))
         .await;
     let stored = w.rule(&id).await;
@@ -609,7 +619,7 @@ async fn create_accepts_the_valid_inputs(w: &World) {
             stored["warnThreshold"].clone(),
             stored["critThreshold"].clone()
         ),
-        (json!(0), json!(-5))
+        (json!(-5), json!(0))
     );
     // a disabled level needs no threshold and keeps the stored 0
     let id = w
@@ -754,7 +764,13 @@ async fn update_refuses_each_invalid_class_and_changes_nothing(w: &World) {
 async fn update_accepts_the_valid_inputs(w: &World) {
     let id = w.create_ok(&body(|_| {})).await;
     for spelling in ABOVE_SPELLINGS.iter().chain(BELOW_SPELLINGS.iter()) {
-        let response = w.update(&id, &json!({ "comparator": spelling })).await;
+        // VEZHA-115: the pair that fits the direction travels with it (stored: warn 70, crit 90)
+        let pair = if BELOW_SPELLINGS.contains(spelling) {
+            json!({"comparator": spelling, "warnThreshold": 90, "critThreshold": 70})
+        } else {
+            json!({"comparator": spelling, "warnThreshold": 70, "critThreshold": 90})
+        };
+        let response = w.update(&id, &pair).await;
         assert_eq!(
             response.status,
             StatusCode::OK,
@@ -793,18 +809,20 @@ async fn update_accepts_the_valid_inputs(w: &World) {
     );
 
     // enabling a disabled level with an explicit threshold (zero included) is fine
+    // (VEZHA-115: the level that is off is the WARNING one, so that 0 is inside the critical 90;
+    // it was the critical level, 0 under the stored warning 70 of an `Above` rule)
     let off = w
         .create_ok(&body(|b| {
-            b.insert("critEnabled".into(), json!(false));
-            b.remove("critThreshold");
+            b.insert("warnEnabled".into(), json!(false));
+            b.remove("warnThreshold");
         }))
         .await;
     let enabled = w
-        .update(&off, &json!({"critEnabled": true, "critThreshold": 0}))
+        .update(&off, &json!({"warnEnabled": true, "warnThreshold": 0}))
         .await;
     assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.text());
-    assert_eq!(enabled.json()["critEnabled"], true);
-    assert_eq!(enabled.json()["critThreshold"], 0);
+    assert_eq!(enabled.json()["warnEnabled"], true);
+    assert_eq!(enabled.json()["warnThreshold"], 0);
     // and a level that is switched off needs nothing
     let disabled = w
         .update(&off, &json!({"warnEnabled": false, "critEnabled": false}))
@@ -1358,7 +1376,8 @@ async fn a_bad_group_id_applies_none_of_the_other_fields(w: &World) {
             &json!({
                 "metricKey": "mem.used",
                 "comparator": "Below",
-                "warnThreshold": 55,
+                // VEZHA-115: 95 (was 55, under the stored critical 90 of what is now a Below rule)
+                "warnThreshold": 95,
                 "cooldownSeconds": 900,
                 "channelsJson": "[]",
                 "groupId": "not-a-uuid",
