@@ -4275,8 +4275,9 @@ async fn resolve_admission(
     // payload. If the server has a secret recorded (it ran
     // mint_cert at least once on a v0.8.24+ agent), the HMAC is
     // mandatory. Otherwise (legacy agent, no secret stored yet),
-    // we accept the Hello unverified for backward compat — the
-    // agent will get a secret on its next cert renewal.
+    // we accept the Hello unverified for backward compat, but only
+    // when the server has been seen before (VEZHA-158: a never-seen,
+    // secret-less server is refused like an unknown one).
     //
     // VEZHA-176: this is ALSO the lookup of the server (one query, whether the id exists or
     // not), and every way of failing it is one answer: the peer is not told whether the id
@@ -5945,8 +5946,15 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 ///
 ///   * No such server → refused (cause `UnknownServer`), after the SAME single query and the
 ///     SAME proof computation as a server that exists (VEZHA-176, see [`check_identity_proof`]).
-///   * Server without a secret → [`HelloIdentity::Legacy`], accepted (transitional; no proof is
-///     looked at).
+///   * Server without a secret that HAS been seen (`last_seen_at` is set: it connected before, so
+///     it is a legacy server in service) → [`HelloIdentity::Legacy`], accepted (transitional; no
+///     proof is looked at).
+///   * Server without a secret that was NEVER seen (`last_seen_at IS NULL`: enrolled, but MintCert
+///     never completed, or a legacy row that never connected) → refused (cause
+///     `NoSecretNeverSeen`), after the same single query and the same proof computation as an
+///     unknown server, so the answer and its work are those of any other refusal (VEZHA-158).
+///     Nothing sets `last_seen_at` before the first hello (the hello itself, after this check,
+///     and the presence refresh of a stream that already passed it, are the only writers).
 ///   * Secret stored, no HMAC fields on the Hello → refused.
 ///   * Secret stored, HMAC mismatches → refused.
 ///   * Secret stored, timestamp outside ±120 s of now → refused.
@@ -5964,22 +5972,30 @@ pub(crate) async fn verify_hello_identity(
 ) -> Result<HelloIdentity, Status> {
     let row = db
         .query_opt(
-            "SELECT identity_secret FROM servers WHERE id = $1",
+            "SELECT identity_secret, last_seen_at IS NOT NULL AS seen FROM servers WHERE id = $1",
             &[&server_id],
         )
         .await
         .map_err(db_status)?;
+    let mut never_seen_without_secret = false;
     let (key, known): (Vec<u8>, bool) = match row {
         // no such server: the proof is checked against a fixed key, so that this branch does the
         // work of the others (a proof that fails whatever it says)
         None => (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false),
         Some(row) => match row.get::<_, Option<Vec<u8>>>("identity_secret") {
             Some(secret) => (secret, true),
-            None => {
-                // Legacy path — no secret yet; accept until the agent mints
-                // its next cert. Phase 2 will flip this to "reject if older
-                // than the rollout grace window".
+            None if row.get::<_, bool>("seen") => {
+                // Legacy path: no secret, but the server has connected before (a legacy server in
+                // service). Accepted until the reject-all cutover (VEZHA-158 slice B, owner-gated,
+                // see rust-backend/TESTING.md).
                 return Ok(HelloIdentity::Legacy);
+            }
+            None => {
+                // VEZHA-158: no secret and never seen, so there is nothing a bare id may open:
+                // checked like an unknown server (the fixed key, the same work, the same answer);
+                // only the cause in the log tells it apart.
+                never_seen_without_secret = true;
+                (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false)
             }
         },
     };
@@ -5993,6 +6009,9 @@ pub(crate) async fn verify_hello_identity(
     }
     match check_identity_proof(&key, known, server_id, hello, datetime::unix_now()) {
         Ok(()) => Ok(HelloIdentity::Proven),
+        Err(IdentityCause::UnknownServer) if never_seen_without_secret => {
+            Ok(HelloIdentity::Refused(IdentityCause::NoSecretNeverSeen))
+        }
         Err(cause) => Ok(HelloIdentity::Refused(cause)),
     }
 }
@@ -6013,7 +6032,12 @@ fn log_identity_refusal(
     server_id: Uuid,
     cause: IdentityCause,
 ) {
-    let held_back = if cause == IdentityCause::UnknownServer {
+    // a hello for an id that is not a server, or for a server that never finished its enrolment
+    // (VEZHA-158), is repeatable by a peer that knows nothing but an id: both are bounded
+    let held_back = if matches!(
+        cause,
+        IdentityCause::UnknownServer | IdentityCause::NoSecretNeverSeen
+    ) {
         match unknown_server_throttle.admit(now, window) {
             Some(held_back) => held_back,
             None => return,
@@ -6084,6 +6108,10 @@ pub(crate) enum IdentityCause {
     /// The session id, the nonce or the proof is longer than [`IDENTITY_FIELD_MAX_BYTES`].
     FieldTooLong,
     UnknownServer,
+    /// The server exists but has no identity secret and was never seen (VEZHA-158): it did not
+    /// finish its enrolment (no MintCert), so a bare id is no identity. Answered as an unknown
+    /// server; the cause only tells the operator's log apart.
+    NoSecretNeverSeen,
     ProofMissing,
     TimestampOutsideWindow,
     ProofNotHex,
@@ -6097,6 +6125,9 @@ impl IdentityCause {
             Self::Replayed => "nonce already used (replay)",
             Self::FieldTooLong => "session id, nonce or proof too long",
             Self::UnknownServer => "unknown server",
+            Self::NoSecretNeverSeen => {
+                "no identity secret and never seen (enrolment not completed)"
+            }
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",
             Self::ProofNotHex => "proof is not hex",
