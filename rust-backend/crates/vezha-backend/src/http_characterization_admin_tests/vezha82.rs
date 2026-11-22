@@ -7,7 +7,8 @@
 //! The routes and their actions: `PUT servers/{id}/block` `ServerBlock`, `PUT servers/{id}/unblock`
 //! `ServerUnblock`, `PUT servers/{id}/ip-stick-mode` `ServerIpStickModeSet`,
 //! `POST servers/{id}/issue-license` `LicenseIssue`, `POST clusters/{c}/servers/{id}/license-assignments`
-//! `LicenseAssign` (only when the caller is a platform admin) and, since VEZHA-90,
+//! `LicenseAssign` (every successful attach, VEZHA-194: owner, cluster Admin and platform admin;
+//! VEZHA-82 audited the platform admin only) and, since VEZHA-90,
 //! `POST servers/{id}/clear-metrics` `ServerMetricsClear` (proved in the parent module).
 //!
 //! The world is the platform-admin suite's: cluster A (server web and db) and cluster B (server b)
@@ -272,19 +273,28 @@ async fn the_issue_leaves_one_row_naming_the_licence_its_level_and_the_assignmen
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_none() {
+async fn every_successful_attach_leaves_one_row() {
+    // VEZHA-82 audited only the platform admin's attach (the owner and the cluster Admin left
+    // none); VEZHA-194 flips that DELIBERATELY: every successful attach leaves exactly one row,
+    // the caller as the actor.
     let built = database_app().await;
-    let (admin, web, cluster, spare) = (
-        fixture_id(&built, "platform_admin_user_id").await,
+    let (web, cluster, spare) = (
         fixture_id(&built, "server_id").await,
         fixture_id(&built, "cluster_id").await,
         fixture_id(&built, "spare_license_id").await,
     );
     let body = format!(r#"{{"licenseId":"{spare}"}}"#);
 
-    // the owner and the cluster Admin: unchanged (no audit row)
-    let before = total_rows(&built).await;
-    for who in [Who::Owner, Who::ClusterAdmin] {
+    // the owner, the cluster Admin and the platform admin: one row per attach, the caller as the
+    // actor, under the server's cluster, ids only
+    let mut seen = 0;
+    for (who, actor_fixture) in [
+        (Who::Owner, "owner_user_id"),
+        (Who::ClusterAdmin, "admin_user_id"),
+        (Who::Admin, "platform_admin_user_id"),
+    ] {
+        let actor = fixture_id(&built, actor_fixture).await;
+        let before = total_rows(&built).await;
         let attached = call(&built, Some(who), "POST", ASSIGN_A, Some(&body)).await;
         assert_eq!(
             attached.status,
@@ -292,24 +302,34 @@ async fn a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_non
             "{who:?}: {}",
             attached.text()
         );
+        let assignment = attached.json()["id"]
+            .as_str()
+            .expect("assignment id")
+            .to_string();
+        seen += 1;
+        assert_eq!(
+            total_rows(&built).await,
+            before + 1,
+            "{who:?}: exactly one row"
+        );
+        assert_eq!(rows_of(&built, "LicenseAssign").await, seen, "{who:?}");
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT concat_ws('|', actor_id, actor_type, resource_type, resource_id, \
+                            cluster_id, metadata::text, (ip IS NOT NULL AND ip <> '')::text) \
+                     FROM audit_log WHERE action = 'LicenseAssign' \
+                     AND metadata->>'assignment_id' = '{assignment}'"
+                )
+            )
+            .await,
+            format!(
+                "{actor}|User|Server|{web}|{cluster}|{{\"license_id\": \"{spare}\", \"assignment_id\": \"{assignment}\"}}|true"
+            ),
+            "{who:?}: the caller is the actor"
+        );
     }
-    assert_eq!(total_rows(&built).await, before, "owner / Admin: no row");
-    assert_eq!(rows_of(&built, "LicenseAssign").await, 0);
-
-    // the platform admin: one row per attach, under the server's cluster
-    let attached = call(&built, Some(Who::Admin), "POST", ASSIGN_A, Some(&body)).await;
-    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.text());
-    let assignment = attached.json()["id"]
-        .as_str()
-        .expect("assignment id")
-        .to_string();
-    assert_eq!(total_rows(&built).await, before + 1, "exactly one row");
-    assert_eq!(
-        the_row_of(&built, "LicenseAssign").await,
-        format!(
-            "{admin}|User|Server|{web}|{cluster}|{{\"license_id\": \"{spare}\", \"assignment_id\": \"{assignment}\"}}"
-        )
-    );
 
     // a server of the other cluster: the row is under THAT cluster
     let other = fixture_id(&built, "other_server_id").await;
@@ -324,7 +344,7 @@ async fn a_platform_admin_attach_leaves_one_row_and_an_owner_or_admin_attach_non
     )
     .await;
     assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.text());
-    assert_eq!(rows_of(&built, "LicenseAssign").await, 2);
+    assert_eq!(rows_of(&built, "LicenseAssign").await, 4);
     assert_eq!(
         scalar(
             &built,
@@ -414,6 +434,56 @@ async fn refused_unknown_invalid_and_failed_calls_leave_no_row() {
         "{}",
         unknown.text()
     );
+    // VEZHA-194: the same for the callers whose successful attach now leaves a row: an unknown
+    // server (404), a malformed licence id (400) and a malformed server id (400) leave none
+    let unknown_server = "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/license-assignments";
+    let malformed_server = "/api/clusters/{cluster_id}/servers/not-a-uuid/license-assignments";
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        let refused = call(&built, Some(who), "POST", unknown_server, Some(&spare_body)).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{who:?}: {}",
+            refused.text()
+        );
+        let refused = call(
+            &built,
+            Some(who),
+            "POST",
+            ASSIGN_A,
+            Some(r#"{"licenseId":"not-a-uuid"}"#),
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{who:?}: {}",
+            refused.text()
+        );
+        let refused = call(
+            &built,
+            Some(who),
+            "POST",
+            malformed_server,
+            Some(&spare_body),
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{who:?}: {}",
+            refused.text()
+        );
+    }
+    let unknown = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGN_A,
+        Some(unknown_licence),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
 
     // a platform admin, but the call fails or is refused on its own terms
     for (method, path, body, expected) in [
@@ -509,6 +579,199 @@ async fn refused_unknown_invalid_and_failed_calls_leave_no_row() {
     );
 }
 
+/// VEZHA-194 QA: the answers the swagger entry documents that no other test reaches for the
+/// attach (no token 401 `0x00010023`, a blocked or deleted account 403 `0x00010017` /
+/// `0x00010016`, a body the parser refuses: 400 without a code, 422 without a code, a path cluster
+/// that is not the server's 404 `0x00FF0003`) leave no row and change nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_attach_answers_the_documented_refusals_and_leaves_no_row() {
+    let built = database_app().await;
+    let spare = fixture_id(&built, "spare_license_id").await;
+    let spare_body = format!(r#"{{"licenseId":"{spare}"}}"#);
+    let before = state_of(&built).await;
+
+    for (who, status, code) in [
+        (None, StatusCode::UNAUTHORIZED, "0x00010023"),
+        (Some(Who::Blocked), StatusCode::FORBIDDEN, "0x00010017"),
+        (Some(Who::Deleted), StatusCode::FORBIDDEN, "0x00010016"),
+    ] {
+        let refused = call(&built, who, "POST", ASSIGN_A, Some(&spare_body)).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (status, Some(code)),
+            "{who:?}: {}",
+            refused.text()
+        );
+    }
+    // a body the extractor refuses, for every kind of caller that could attach: no code
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        for (body, status) in [
+            (r#"{"licenseId":"#, StatusCode::BAD_REQUEST),
+            ("{}", StatusCode::UNPROCESSABLE_ENTITY),
+            (r#"{"licenseId":5}"#, StatusCode::UNPROCESSABLE_ENTITY),
+            (r#"{"licenseId":null}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let refused = call(&built, Some(who), "POST", ASSIGN_A, Some(body)).await;
+            assert_eq!(refused.status, status, "{who:?} {body}: {}", refused.text());
+            assert_eq!(code_of(&refused), None, "{who:?} {body}: no code");
+        }
+        // no body (so no content type): the extractor's 415, also without a code
+        let refused = call(&built, Some(who), "POST", ASSIGN_A, None).await;
+        assert_eq!(
+            (refused.status, code_of(&refused)),
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, None),
+            "{who:?}: {}",
+            refused.text()
+        );
+    }
+    // the server of cluster A through the path of cluster B, or of a cluster that is no uuid
+    for path in [
+        "/api/clusters/{other_cluster_id}/servers/{server_id}/license-assignments",
+        "/api/clusters/not-a-uuid/servers/{server_id}/license-assignments",
+    ] {
+        for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+            let refused = call(&built, Some(who), "POST", path, Some(&spare_body)).await;
+            assert_eq!(
+                (refused.status, code_of(&refused).as_deref()),
+                (StatusCode::NOT_FOUND, Some("0x00FF0003")),
+                "{who:?} {path}: {}",
+                refused.text()
+            );
+        }
+    }
+    assert_eq!(state_of(&built).await, before, "nothing changed, no row");
+    assert_eq!(rows_of(&built, "LicenseAssign").await, 0);
+}
+
+/// VEZHA-194 QA: the audit rows survive concurrency. Twelve parallel attaches to one server
+/// (owner, cluster Admin and platform admin, valid and unknown licences) leave ONE row per created
+/// assignment (none for the unknown ids), each row names an assignment that exists, on this server
+/// and for that licence, the actors are the callers that were answered 201, and one assignment is
+/// still the only active one (the audit CTE neither disturbs the close of the VEZHA-67 statement
+/// nor writes a row for an attach that inserted nothing).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_attaches_leave_one_audit_row_per_created_assignment() {
+    let built = database_app().await;
+    let web = fixture_id(&built, "server_id").await;
+    let callers = [
+        (Who::Owner, "owner_user_id"),
+        (Who::ClusterAdmin, "admin_user_id"),
+        (Who::Admin, "platform_admin_user_id"),
+    ];
+    let mut totals = [0_i64; 3];
+    for round in 0..3 {
+        let rows_before = rows_of(&built, "LicenseAssign").await;
+        let answers = futures_util::future::join_all((0..12).map(|n| {
+            let who = callers[n % 3].0;
+            let body = if n % 4 == 3 {
+                r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#
+            } else {
+                r#"{"licenseId":"{spare_license_id}"}"#
+            };
+            let built = &built;
+            async move {
+                (
+                    n % 3,
+                    call(built, Some(who), "POST", ASSIGN_A, Some(body)).await,
+                )
+            }
+        }))
+        .await;
+        let mut created = [0_i64; 3];
+        let mut missing = 0;
+        for (caller, answer) in &answers {
+            match answer.status {
+                StatusCode::CREATED => created[*caller] += 1,
+                StatusCode::NOT_FOUND => {
+                    assert_eq!(code_of(answer).as_deref(), Some("0x00080039"));
+                    missing += 1;
+                }
+                other => panic!("round {round}: {other}: {}", answer.text()),
+            }
+        }
+        let created_total: i64 = created.iter().sum();
+        assert_eq!((created_total, missing), (9, 3), "round {round}");
+        for (total, round_count) in totals.iter_mut().zip(created) {
+            *total += round_count;
+        }
+        assert_eq!(
+            rows_of(&built, "LicenseAssign").await,
+            rows_before + created_total,
+            "round {round}: one row per created assignment, none for the unknown ids"
+        );
+    }
+    // every row names an assignment that exists, of this server and of the licence it names
+    let rows = rows_of(&built, "LicenseAssign").await;
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log a JOIN server_license_assignments s \
+                 ON s.id = (a.metadata->>'assignment_id')::uuid AND s.server_id = a.resource_id \
+                 AND s.license_id::text = a.metadata->>'license_id' \
+                 WHERE a.action = 'LicenseAssign' AND a.resource_id = '{web}'"
+            )
+        )
+        .await,
+        rows.to_string(),
+        "every row matches exactly one assignment"
+    );
+    // and every assignment (but the fixture's own) has its row: the same statement wrote both
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM server_license_assignments s WHERE s.server_id = '{web}' \
+                 AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'LicenseAssign' \
+                                 AND a.metadata->>'assignment_id' = s.id::text)"
+            )
+        )
+        .await,
+        scalar(
+            &built,
+            &format!(
+                "SELECT (count(*) - {rows})::text FROM server_license_assignments WHERE server_id = '{web}'"
+            )
+        )
+        .await,
+        "the assignments without a row are the fixture's own"
+    );
+    for ((who, actor_fixture), expected) in callers.into_iter().zip(totals) {
+        let actor = fixture_id(&built, actor_fixture).await;
+        assert_eq!(
+            rows_of_actor(&built, &actor).await,
+            expected,
+            "{who:?}: one row per attach that was answered 201, the caller as the actor"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM server_license_assignments \
+                 WHERE server_id = '{web}' AND deactivated_at IS NULL"
+            )
+        )
+        .await,
+        "1",
+        "one active assignment"
+    );
+}
+
+async fn rows_of_actor(built: &Built, actor: &str) -> i64 {
+    scalar(
+        built,
+        &format!(
+            "SELECT count(*)::text FROM audit_log WHERE action = 'LicenseAssign' AND actor_id = '{actor}'"
+        ),
+    )
+    .await
+    .parse()
+    .expect("a count")
+}
+
 /// The write and its row are one statement: when the audit insert fails the write is not done and
 /// the answer is the 500 of the write (nothing is half done, a retry is safe).
 #[tokio::test]
@@ -561,16 +824,19 @@ async fn a_failing_audit_insert_fails_the_write_and_nothing_is_written() {
     );
     assert_eq!(state_of(&built).await, before, "nothing was written");
 
-    // the owner's attach writes no row, so the planted failure does not touch it
-    let attached = call(
-        &built,
-        Some(Who::Owner),
-        "POST",
-        ASSIGN_A,
-        Some(&spare_body),
-    )
-    .await;
-    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.text());
+    // VEZHA-194: the owner's and the cluster Admin's attach write a row too, so the planted
+    // failure fails them the same way and nothing changes
+    for who in [Who::Owner, Who::ClusterAdmin] {
+        let failed = call(&built, Some(who), "POST", ASSIGN_A, Some(&spare_body)).await;
+        assert_eq!(
+            failed.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{who:?}: {}",
+            failed.text()
+        );
+        assert!(!failed.text().contains("planted"), "{}", failed.text());
+        assert_eq!(state_of(&built).await, before, "{who:?}: nothing written");
+    }
 }
 
 /// The plain tier, no database: each write is ONE statement with its audit row as a CTE (no
@@ -636,6 +902,115 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
             !body.contains("BEGIN") && !body.contains("transaction"),
             "{handler}"
         );
+    }
+}
+
+/// VEZHA-194, plain tier: the attach statement writes its audit row for EVERY caller. The
+/// platform-admin-only gate of VEZHA-82 (`WHERE $4::uuid IS NOT NULL`, a NULL actor for owners and
+/// Admins) is gone and the handler always binds the caller as the actor.
+#[test]
+fn the_attach_statement_audits_every_caller_not_only_a_platform_admin() {
+    let sql = crate::ASSIGN_LICENSE_SQL;
+    assert!(!sql.contains("$4::uuid IS NOT NULL"), "{sql}");
+    assert!(
+        sql.contains("$4::uuid, 'LicenseAssign'"),
+        "the actor is the bound caller"
+    );
+    let source = include_str!("../main.rs");
+    let start = source
+        .find("async fn assign_license_to_server(")
+        .expect("handler");
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(
+        !body.contains("is_admin"),
+        "the handler no longer picks the actor by the caller's kind"
+    );
+    assert!(
+        body.contains("&auth.user_id"),
+        "the caller is bound as the actor"
+    );
+}
+
+/// VEZHA-194, plain tier: swagger.json documents the route where it is routed (it listed
+/// `/api/servers/{server_id}/license-assignments`, a path no router serves) and the answers the
+/// handler gives. The route inventory is the oracle for the path, the handler source for the codes.
+#[test]
+fn swagger_documents_the_routed_license_assignments_path_and_its_answers() {
+    const ROUTED: &str = "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments";
+    let inventory = include_str!("../route_inventory.snap");
+    assert!(
+        inventory.contains(&format!(
+            "route {ROUTED} => get:list_server_license_assignments,post:assign_license_to_server"
+        )),
+        "the route moved: update this test"
+    );
+    let spec: serde_json::Value =
+        serde_json::from_str(include_str!("../swagger.json")).expect("swagger json");
+    let paths = spec["paths"].as_object().expect("paths");
+    assert!(
+        !paths.contains_key("/api/servers/{server_id}/license-assignments"),
+        "the unrouted path is gone"
+    );
+    let entry = &paths[ROUTED];
+    assert!(entry["get"].is_object());
+    let post = &entry["post"];
+    let statuses: Vec<&str> = post["responses"]
+        .as_object()
+        .expect("responses")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        statuses,
+        ["201", "400", "401", "403", "404", "422", "500"],
+        "the documented statuses"
+    );
+    let source = include_str!("../main.rs");
+    let start = source
+        .find("async fn assign_license_to_server(")
+        .expect("handler");
+    let body = &source[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let describe = |status: &str| {
+        post["responses"][status]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    // the codes the handler itself answers with, each under its status
+    for (status, code) in [("400", "0x00080037"), ("404", "0x00080039")] {
+        assert!(body.contains(code), "the handler answers {code}");
+        assert!(describe(status).contains(code), "{status} documents {code}");
+    }
+    // the role gate and the uuid parse (helpers): 403 for a member below Admin or a non-member,
+    // 404 for an unknown server, 400 for a malformed id
+    for (status, code) in [
+        ("403", "0x00FF0004"),
+        ("403", "0x00FF0005"),
+        ("404", "0x00FF0003"),
+        ("400", "0x00FF0006"),
+    ] {
+        assert!(describe(status).contains(code), "{status} documents {code}");
+    }
+    assert!(
+        post["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("LicenseAssign"),
+        "the audit row of every successful attach is documented"
+    );
+    for (name, schema) in [
+        (
+            "AssignLicenseRequest",
+            &spec["components"]["schemas"]["AssignLicenseRequest"],
+        ),
+        (
+            "ServerLicenseAssignmentResponse",
+            &spec["components"]["schemas"]["ServerLicenseAssignmentResponse"],
+        ),
+    ] {
+        assert!(schema.is_object(), "{name}");
     }
 }
 
