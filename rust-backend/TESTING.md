@@ -12363,7 +12363,15 @@ server routes (`historical-metrics-stream`, the `Path<(String, String)>` routes)
 of the parser, the parameter name or the value. A rejection that is the server's own mistake (an extractor that does not fit its
 route, axum's 500) is `500 {"code": "0x00FF000E", "error": "internal error"}` (`codes::ERR_PATH_EXTRACTOR_MISMATCH`, new), with the
 rejection text in the log only. The order of the checks did not change: the extraction still comes before the
-authentication, as with axum's own extractor (an invalid id is 400 even for an unauthenticated caller, as before).
+authentication, as with axum's own extractor, and the VEZHA-94 layer (`auth_first`) still answers the 401 / Origin 403 of the
+route to an anonymous caller. That layer recognised an extractor's refusal by its `text/plain` body, which is gone; the
+first version of this item therefore turned the anonymous answer into the 400 (6 plain tests of `auth_first_tests` and
+`auth_first_qa_tests` failed: an oracle regression, found by the plain tier). The fix: `ApiPath`'s rejection (`PathRefusal`) puts
+the response extension `ExtractorRefusal` on its 400, and `auth_first::is_extractor_refusal` accepts a refusal status with that
+mark as well as a `text/plain` one (a 500 with the mark is still no refusal). A valid caller gets the JSON 400. One test of
+`auth_first_qa_tests` (`a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token`) now expects the fixed JSON
+for a 2000-character server segment instead of axum's text (the point of that test, a non-empty whole answer, is kept), and
+`is_extractor_refusal`'s unit test pins the mark; `only_the_400_is_marked_as_an_extractor_refusal` pins the mapper side.
 
 **Routes covered (27 handlers: every one that took a `Uuid` out of the path with `AxumPath`).** The three streaming
 routes of the ticket (`live-telemetry`, `services`, `terminal`) and the other server routes with `{server_id}`:

@@ -86,6 +86,13 @@ fn is_text_refusal(answer: &HttpResponse) -> bool {
             .is_some_and(|value| value.starts_with("text/plain"))
 }
 
+/// (VEZHA-189) The refusal of a path parameter that is no uuid, for a valid caller: the fixed JSON
+/// 400 of `ApiPath` (it replaced axum's text; the anonymous caller still gets the 401).
+fn is_invalid_uuid_refusal(answer: &HttpResponse) -> bool {
+    answer.status == StatusCode::BAD_REQUEST
+        && answer.json() == serde_json::json!({"code": "0x00FF0006", "error": "invalid uuid"})
+}
+
 /// Every method, every authenticated path, a body or query that fits nothing, no credential: no
 /// plain-text answer (the extractor's), whichever the method.
 #[tokio::test]
@@ -749,13 +756,25 @@ async fn a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token(
             )
             .await;
         // whatever the extractor said, a valid caller gets all of it
-        assert!(
-            is_text_refusal(&answer),
-            "{}: {} {}",
-            &path[..60],
-            answer.status,
-            answer.text()
-        );
+        if path.contains(&format!("/servers/{long}/")) {
+            // (VEZHA-189) a server id that is no uuid is the fixed JSON answer of `ApiPath`, never
+            // a text that repeats the segment (and the long segment is not echoed)
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", &path[..60]);
+            assert_eq!(
+                answer.json(),
+                serde_json::json!({"code": "0x00FF0006", "error": "invalid uuid"}),
+                "{}",
+                &path[..60]
+            );
+        } else {
+            assert!(
+                is_text_refusal(&answer),
+                "{}: {} {}",
+                &path[..60],
+                answer.status,
+                answer.text()
+            );
+        }
         assert!(
             !answer.body.is_empty(),
             "{}: the extractor's text was cut to nothing",
@@ -802,7 +821,11 @@ async fn the_origin_of_an_upgrade_is_read_as_the_handler_reads_it() {
                 );
                 assert_eq!(answer.json()["code"], "0x000B0004", "{origins:?}");
             } else if credential.is_some() {
-                assert!(is_text_refusal(&answer), "{origins:?}: {}", answer.text());
+                assert!(
+                    is_invalid_uuid_refusal(&answer),
+                    "{origins:?}: {}",
+                    answer.text()
+                );
             } else {
                 assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{origins:?}");
                 assert_eq!(answer.json()["code"], "0x000B0001", "{origins:?}");
@@ -850,7 +873,7 @@ async fn a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer() {
             ))
             .await;
         assert!(
-            is_text_refusal(&valid),
+            is_invalid_uuid_refusal(&valid),
             "{route}: {} {}",
             valid.status,
             valid.text()

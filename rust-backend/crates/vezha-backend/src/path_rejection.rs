@@ -20,6 +20,7 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::{FromRequestParts, Path};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use tracing::error;
 
@@ -31,6 +32,28 @@ pub(crate) const INVALID_PATH_PARAMETER_TEXT: &str = "invalid uuid";
 /// The text of the 500 answer of a route whose extractor does not fit it.
 pub(crate) const PATH_EXTRACTOR_MISMATCH_TEXT: &str = "internal error";
 
+/// Marks the response of a refused path extraction (a response extension). The layer of VEZHA-94
+/// (`auth_first`) answers the 401 of the route to an anonymous caller whose request an EXTRACTOR
+/// refused, so that a caller without a credential learns nothing of the shape of the API; it
+/// recognised such a refusal by its `text/plain` body, which this item replaced by JSON, so the
+/// marker is what tells it now (`auth_first::is_extractor_refusal`). A valid caller keeps the 400.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExtractorRefusal;
+
+/// The rejection of [`ApiPath`]: an [`ApiError`] whose 400 carries the [`ExtractorRefusal`] mark.
+pub(crate) struct PathRefusal(pub(crate) ApiError);
+
+impl IntoResponse for PathRefusal {
+    fn into_response(self) -> Response {
+        let refused_by_the_caller = self.0.status == StatusCode::BAD_REQUEST;
+        let mut response = self.0.into_response();
+        if refused_by_the_caller {
+            response.extensions_mut().insert(ExtractorRefusal);
+        }
+        response
+    }
+}
+
 /// `axum::extract::Path` whose rejection is an [`ApiError`] (see the module text).
 pub(crate) struct ApiPath<T>(pub(crate) T);
 
@@ -39,12 +62,12 @@ where
     T: DeserializeOwned + Send,
     S: Send + Sync,
 {
-    type Rejection = ApiError;
+    type Rejection = PathRefusal;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match Path::<T>::from_request_parts(parts, state).await {
             Ok(Path(value)) => Ok(Self(value)),
-            Err(rejection) => Err(path_rejection_error(&rejection)),
+            Err(rejection) => Err(PathRefusal(path_rejection_error(&rejection))),
         }
     }
 }
@@ -189,6 +212,32 @@ mod tests {
             let json: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(json["code"], "0x00FF000E", "{uri}");
             assert_eq!(json["error"], "internal error", "{uri}");
+        }
+    }
+
+    /// The 400 carries the mark the layer of VEZHA-94 reads (so an anonymous caller still gets the
+    /// 401 of the route), the 500 of a mismatch and a good answer do not.
+    #[tokio::test]
+    async fn only_the_400_is_marked_as_an_extractor_refusal() {
+        for (uri, marked, refusal) in [
+            ("/c/x/s/not-a-uuid", true, true),
+            ("/wrong/abc", false, false),
+            ("/c/x/s/0b0c0d0e-0000-4000-8000-000000000001", false, false),
+        ] {
+            let response = app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.extensions().get::<ExtractorRefusal>().is_some(),
+                marked,
+                "{uri}"
+            );
+            assert_eq!(
+                crate::auth_first::is_extractor_refusal(&response),
+                refusal,
+                "{uri}"
+            );
         }
     }
 
