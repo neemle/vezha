@@ -7001,9 +7001,7 @@ async fn update_cluster(
             // Check if user is a cluster-level Admin member (VEZHA-81: not of a deleted
             // owner's cluster: the answer below is the non-member's)
             let owner_hides_cluster =
-                owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-                    .await
-                    .map_err(|e| db_error("failed to check cluster owner standing", e))?;
+                cluster_hidden_from_caller_db(client, cluster_id, &auth).await?;
             let is_cluster_admin = !owner_hides_cluster
                 && client
                     .query_opt(
@@ -14060,10 +14058,7 @@ async fn get_cluster_my_role(
             .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
 
         // VEZHA-81: a deleted owner's cluster answers as to a non-member
-        if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-            .await
-            .map_err(|e| db_error("failed to check cluster owner standing", e))?
-        {
+        if cluster_hidden_from_caller_db(client, cluster_id, &auth).await? {
             return Err(ApiError::forbidden(0x00020036, "cluster access denied"));
         }
         if owner_id == auth.user_id {
@@ -16979,10 +16974,7 @@ async fn has_cluster_access_db(
     }
     // VEZHA-81: a deleted owner's cluster is the non-member answer for everybody but a
     // platform admin (the one read `get_caller_cluster_role_db` also stands on).
-    if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-        .await
-        .map_err(|err| db_error("failed to check cluster owner standing", err))?
-    {
+    if cluster_hidden_from_caller_db(client, cluster_id, auth).await? {
         return Ok(false);
     }
     if owner_id == auth.user_id {
@@ -17030,10 +17022,7 @@ async fn get_member_role_db(
     }
     // VEZHA-81: as in `has_cluster_access_db`, a deleted owner's cluster has no role for anybody
     // but a platform admin.
-    if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-        .await
-        .map_err(|err| db_error("failed to check cluster owner standing", err))?
-    {
+    if cluster_hidden_from_caller_db(client, cluster_id, auth).await? {
         return Ok(None);
     }
     if owner_id == auth.user_id {
@@ -17868,6 +17857,21 @@ fn refuse_role(
 ) -> ApiError {
     log_role_refusal(auth, resource, required, caller, code);
     ApiError::forbidden(code, text)
+}
+
+/// VEZHA-81, database form of the hidden-owner question for the handlers and helpers that cannot
+/// take the rank of [`get_caller_cluster_role_db`] (they answer a role string, a bool, a 403 of
+/// their own, or admit grant holders differently): is the cluster hidden from the caller because
+/// its owner is deleted? The one place that maps a failed read (500 "failed to check cluster
+/// owner standing"); the rule itself is [`owner_standing::cluster_hidden_from_caller`].
+async fn cluster_hidden_from_caller_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+) -> Result<bool, ApiError> {
+    owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
+        .await
+        .map_err(|e| db_error("failed to check cluster owner standing", e))
 }
 
 /// Returns the caller's cluster role rank via DB lookup.
