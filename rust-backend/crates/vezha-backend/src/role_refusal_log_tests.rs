@@ -951,6 +951,7 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x00010012, "self-serve registration is off"),
     (0x00010016, "account has been deleted"),
     (0x00010017, "account has been blocked"),
+    (0x00010029, "account has been paused (VEZHA-91)"),
     // no membership at all: "access denied" for an outsider, not a role below a minimum
     (0x00020001, "membership"),
     (0x00020002, "membership"),

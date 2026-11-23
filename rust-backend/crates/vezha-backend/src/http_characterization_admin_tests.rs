@@ -190,10 +190,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "blocking an already blocked customer keeps the time of the first block (VEZHA-89: the UPDATE keeps an existing blocked_at, the case's probe shows the fixture user's original 2025-01-01 still there, 1 -> 1) but still repeats the Keycloak calls (admin token + disable), as for a first block: the response and the Keycloak traffic are deliberately unchanged, only the stored time is kept",
     ),
     (
-        "a_paused_user_can_still_use_the_api (dedicated test, no snapshot) / pause_user_ok",
-        "PUT users/{id}/pause stores platformPaused and the HTTP request path never reads it: a paused user is not refused (their clusters answer 200); of the admin actions only blocking a customer is proven here to change what a request gets (that pausing a server does too is code reading only, no case in this suite shows it) (VEZHA-91)",
-    ),
-    (
         "clear_metrics_ok / clear_metrics_of_a_server_without_samples",
         "POST servers/{id}/clear-metrics deletes a customer's metric history with no confirmation, then spawns a plain VACUUM on the shared connection whose result nobody sees (VEZHA-83); since VEZHA-90 the id must be the UUID of an existing server (400 / 404 like the sibling routes, nothing is deleted otherwise) and a successful clear writes one ServerMetricsClear audit row (proved by dedicated tests, not by these snapshots)",
     ),
@@ -2452,9 +2448,15 @@ async fn a_role_change_is_overwritten_by_the_next_request_of_that_user() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_paused_user_can_still_use_the_api() {
+async fn a_paused_user_is_refused_except_for_the_identity_read_and_an_unpaused_one_is_let_in_again()
+{
+    // VEZHA-91 (berserk, an orchestrator default pending the owner's veto; TESTING.md "A paused
+    // user is refused"). This was `a_paused_user_can_still_use_the_api`: the VEZHA-46 pin that a
+    // paused user still got 200 is flipped on purpose.
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = call(&built, Some(Who::Owner), "GET", "/api/clusters", None).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
     let paused = call(
         &built,
         Some(Who::Admin),
@@ -2465,12 +2467,105 @@ async fn a_paused_user_can_still_use_the_api() {
     .await;
     assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
     assert_eq!(paused.json()["platformPaused"], true);
+    // a read, a write-shaped route and an admin route (refused as a paused account before the
+    // role is looked at): the same fixed 403 and text
+    for (method, path, body) in [
+        ("GET", "/api/clusters", None),
+        ("GET", "/api/platform-admin/users", None),
+        (
+            "PUT",
+            "/api/platform-admin/users/{owner_user_id}/pause",
+            Some(PAUSE_BODY),
+        ),
+    ] {
+        let refused = call(&built, Some(Who::Owner), method, path, body).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x00010029")),
+            "{method} {path}: {}",
+            refused.text()
+        );
+        assert!(
+            refused.text().contains("account has been paused"),
+            "{method} {path}: {}",
+            refused.text()
+        );
+    }
+    // the identity read is the one exception: the frontend shows the paused state from it
+    let me = call(&built, Some(Who::Owner), "GET", "/api/auth/me", None).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.text());
+    // unpausing takes effect on the very next request
+    let unpaused = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        "/api/platform-admin/users/{owner_user_id}/pause",
+        Some(r#"{"paused":false}"#),
+    )
+    .await;
+    assert_eq!(unpaused.status, StatusCode::OK, "{}", unpaused.text());
     let clusters = call(&built, Some(Who::Owner), "GET", "/api/clusters", None).await;
     assert_eq!(clusters.status, StatusCode::OK, "{}", clusters.text());
     assert_eq!(
         clusters.json().as_array().map(Vec::len),
         Some(2),
-        "the paused owner still sees both of its clusters"
+        "the unpaused owner sees both of its clusters again"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_with_the_pause_flag_is_not_refused() {
+    // VEZHA-91: the flag never refuses a platform admin (the stored is_admin of the row decides)
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let paused = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        "/api/platform-admin/users/{platform_admin_user_id}/pause",
+        Some(PAUSE_BODY),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    assert_eq!(paused.json()["platformPaused"], true);
+    for path in [USERS, "/api/clusters", "/api/auth/me"] {
+        let answer = call(&built, Some(Who::Admin), "GET", path, None).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::OK,
+            "a paused platform admin on {path}: {}",
+            answer.text()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_blocked_paused_user_still_reads_as_blocked() {
+    // VEZHA-91: the precedence is the shared one (deleted, blocked, then paused)
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let paused = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        "/api/platform-admin/users/{outsider_user_id}/pause",
+        Some(PAUSE_BODY),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    let blocked = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+    assert_eq!(blocked.status, StatusCode::NO_CONTENT, "{}", blocked.text());
+    let refused = call(&built, Some(Who::Outsider), "GET", "/api/clusters", None).await;
+    assert_eq!(
+        (refused.status, code_of(&refused).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00010017"))
+    );
+    let me = call(&built, Some(Who::Outsider), "GET", "/api/auth/me", None).await;
+    assert_eq!(
+        (me.status, code_of(&me).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00010017"))
     );
 }
 

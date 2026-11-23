@@ -5313,7 +5313,9 @@ async fn auth_me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<AuthMeResponse>, ApiError> {
-    let auth = require_user(&headers, &state).await?;
+    // The one authenticated route a platform-paused user is let into (VEZHA-91): the frontend
+    // reads the identity to show the paused state. Blocked and deleted are refused as ever.
+    let auth = require_user_allowing_paused(&headers, &state).await?;
     let store = state.store.read().await;
     let user = store
         .users
@@ -5466,9 +5468,29 @@ fn account_status_unavailable() -> ApiError {
     )
 }
 
+/// The fixed text of the refusal (403 `0x00010029`, the next free code of the auth family) a
+/// platform-paused non-admin account gets on every authenticated request but `GET /api/auth/me`
+/// (VEZHA-91): the same for every user and route.
+const ACCOUNT_PAUSED_MESSAGE: &str = "account has been paused";
+
+/// What a platform-paused account (`app_users.platform_paused`) meets in
+/// `read_account_standing` (VEZHA-91).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PausedRule {
+    /// Refuse it with 403 `0x00010029`, unless the stored row is a platform admin's
+    /// (the flag never refuses an admin). Every authenticated request and the session
+    /// watchdog.
+    Refuse,
+    /// Let it through: login, code exchange, refresh and `GET /api/auth/me`, so that a paused
+    /// user can still sign in and the frontend can read the paused state from the identity.
+    Allow,
+}
+
 /// Refuse authentication flows for users whose `app_users` row is marked
-/// blocked or deleted. Called from login, refresh and every authenticated
-/// request (`require_user_from_token`), and by the WebSocket session watchdog.
+/// blocked or deleted. Called from login, code exchange, refresh and `GET /api/auth/me`
+/// (a platform-paused user passes here on purpose: `PausedRule::Allow`). Every other
+/// authenticated request (`require_user_from_token`) and the WebSocket session watchdog
+/// also refuse a paused non-admin (`reject_if_blocked_deleted_or_paused`, VEZHA-91).
 ///
 /// Three situations, told apart on purpose (VEZHA-96):
 ///
@@ -5489,7 +5511,20 @@ fn account_status_unavailable() -> ApiError {
 /// No retry: nothing nearby retries a lookup, and the pool already reconnects once
 /// per `get()`. The caller decides what a 503 means for it.
 async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
-    read_account_standing(state, user_id).await.map(|_| ())
+    read_account_standing(state, user_id, PausedRule::Allow)
+        .await
+        .map(|_| ())
+}
+
+/// `reject_if_blocked_or_deleted` that also refuses a platform-paused non-admin account with
+/// 403 `0x00010029` (VEZHA-91): what every authenticated request but `GET /api/auth/me` asks.
+async fn reject_if_blocked_deleted_or_paused(
+    state: &AppState,
+    user_id: &Uuid,
+) -> Result<(), ApiError> {
+    read_account_standing(state, user_id, PausedRule::Refuse)
+        .await
+        .map(|_| ())
 }
 
 /// The row `reject_if_blocked_or_deleted` read, as far as the session watchdog needs it
@@ -5505,7 +5540,11 @@ enum AccountRow {
 }
 
 /// `reject_if_blocked_or_deleted` that also says what it read (see there for the answers).
-async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<AccountRow, ApiError> {
+async fn read_account_standing(
+    state: &AppState,
+    user_id: &Uuid,
+    paused: PausedRule,
+) -> Result<AccountRow, ApiError> {
     let Some(ref pool) = state.business_db else {
         return Ok(AccountRow::NoDatabase);
     };
@@ -5521,7 +5560,8 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
     let client: &tokio_postgres::Client = &*guard;
     // The statement and the classification are the shared ones (`owner_standing`, VEZHA-163):
     // the agent side asks the same question about the owner of a cluster. This side refuses
-    // deleted and blocked accounts; it has never refused a platform-paused one.
+    // deleted and blocked accounts, and (VEZHA-91, `PausedRule::Refuse`) a platform-paused one
+    // that is not a platform admin (the stored `is_admin` of the same row decides).
     let standing = owner_standing::read_user(client, user_id)
         .await
         .map_err(|err| {
@@ -5539,6 +5579,13 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
         }
         owner_standing::OwnerState::Blocked => {
             Err(ApiError::forbidden(0x00010017, "account has been blocked"))
+        }
+        owner_standing::OwnerState::PlatformPaused
+            if paused == PausedRule::Refuse && !standing.is_admin =>
+        {
+            // the code is spelled as a literal (the role-refusal source scan classifies by it):
+            // 0x00010029 with its fixed text
+            Err(ApiError::forbidden(0x00010029, ACCOUNT_PAUSED_MESSAGE))
         }
         owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
             Ok(AccountRow::Stored {
@@ -15657,6 +15704,22 @@ async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthConte
 
 async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
     let user = ensure_oidc_user_for_access_token(state, token).await?;
+    reject_if_blocked_deleted_or_paused(state, &user.id).await?;
+    Ok(AuthContext {
+        user_id: user.id,
+        is_admin: user.is_admin,
+    })
+}
+
+/// `require_user` for `GET /api/auth/me` alone: a platform-paused user passes (VEZHA-91);
+/// blocked, deleted and a database that cannot answer are refused as in `require_user`.
+async fn require_user_allowing_paused(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<AuthContext, ApiError> {
+    let token = extract_bearer_token(headers)
+        .ok_or_else(|| ApiError::unauthorized(0x00010023, "missing bearer token"))?;
+    let user = ensure_oidc_user_for_access_token(state, token).await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(AuthContext {
         user_id: user.id,
@@ -21706,7 +21769,7 @@ async fn ask_the_session_gates(
     user_id: Uuid,
     recheck: &SessionRecheck,
 ) -> TickOutcome {
-    let stored_admin = match read_account_standing(state, &user_id).await {
+    let stored_admin = match read_account_standing(state, &user_id, PausedRule::Refuse).await {
         Ok(AccountRow::Stored { is_admin }) => is_admin,
         // no row: no platform authority either (the user is not known to us)
         Ok(AccountRow::Missing) => false,

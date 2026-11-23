@@ -9,8 +9,10 @@
 //!
 //! * the HTTP side (`read_account_standing`, behind `reject_if_blocked_or_deleted`, which every
 //!   authenticated request and the WebSocket watchdog call) reads the account by its id and
-//!   refuses `Deleted` (403 `0x00010016`) and `Blocked` (403 `0x00010017`); it has never looked at
-//!   `platform_paused`, and still does not;
+//!   refuses `Deleted` (403 `0x00010016`) and `Blocked` (403 `0x00010017`); since VEZHA-91 it also
+//!   refuses `PlatformPaused` (403 `0x00010029`) for every authenticated request and the watchdog,
+//!   except for a platform admin (the stored `is_admin` of the row) and except on the sign-in
+//!   family and `GET /api/auth/me` (`PausedRule::Allow` in `main.rs`);
 //! * the agent side (`grpc_modes`: `JoinWithOtp`, `ReconnectWithOtp`, the agent hello and the
 //!   30 s refresh of a live stream) reads the OWNER of a cluster or server and lets only an
 //!   `Active` owner through: `Deleted`, `Blocked`, `PlatformPaused` and `Missing` (a cluster whose

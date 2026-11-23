@@ -5,7 +5,7 @@
 //! (found by VEZHA-49, pinned by the `enrollment_*` and `handshake_*` snapshots). The HTTP side
 //! refuses blocked and deleted accounts (`reject_if_blocked_or_deleted`); the agent side now asks
 //! the same question through ONE shared predicate (`owner_standing`) and, in addition to the HTTP
-//! side, refuses a platform-paused owner (the HTTP routes never looked at that flag).
+//! side, refuses a platform-paused owner (the HTTP routes did not look at that flag until VEZHA-91).
 //!
 //! What this module proves, through the REAL Enrollment and ingress servers over loopback and a
 //! disposable Postgres:

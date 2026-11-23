@@ -4386,7 +4386,7 @@ ignore the account of the cluster's owner, so a blocked, deleted or paused custo
 enrol (each join also minted a 30-day trial licence), reconnect and stream. `owner_standing.rs` holds the ONE
 statement over `app_users` (`deleted_at`, `blocked_at`, `platform_paused`) and the ONE classification
 (deleted, then blocked, then paused, then missing); the HTTP side's `read_account_standing` calls it and
-behaves as before (403 `0x00010016` deleted, 403 `0x00010017` blocked, `platform_paused` ignored), and the
+behaved as before (403 `0x00010016` deleted, 403 `0x00010017` blocked, `platform_paused` ignored; since VEZHA-91 it refuses a paused non-admin too, see "A paused user is refused by the HTTP API"), and the
 agent side lets only an `Active` owner through. Nothing is cached: an owner who is restored passes the next
 call with no manual step, the refused code unspent.
 
@@ -4407,7 +4407,7 @@ with the count held back).
 before this change (no UI control, no HTTP route looks at it). The "pause means ingest only" behaviour is the
 PER-SERVER `servers.platform_paused` (ingest IGNORE with reason PLATFORM_PAUSED, the agent stays connected),
 which this change does not touch. The agent side now treats a paused OWNER like a blocked one: join, reconnect,
-mint, hello and the live stream are refused. The HTTP side still lets a paused user in. If the owner wants a
+mint, hello and the live stream are refused. (The HTTP side let a paused user in until VEZHA-91, see "A paused user is refused by the HTTP API".) If the owner wants a
 user-level pause to be ingest only, or not to count, it is a one-line change of `OwnerState::may_run_agents`.
 
 Recorded and left: (1) a refusal for the owner counts as a failed code guess of the peer (VEZHA-165/230): after
@@ -4423,6 +4423,44 @@ frames can still arrive after a block. (4) A fielded agent whose owner is out re
 join, reconnect, hello, mint and the live stream, nothing consumed or created on refusal, restored owner, fail
 closed, byte-identical refusals, a join race, source pins); four snapshots of suite 6 (`enrollment_join_matrix`,
 `enrollment_reconnect_matrix`, `handshake_matrix`, `enrollment_mint_matrix`) were re-recorded.
+
+### A paused user is refused by the HTTP API (VEZHA-91)
+
+**Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Until VEZHA-91
+`PUT /api/platform-admin/users/{id}/pause` stored `app_users.platform_paused` and the HTTP request path never read it
+(the VEZHA-46 characterization pinned "a paused user still gets 200"; the agent side has refused a paused OWNER since
+VEZHA-163). The meaning chosen: a paused user is REFUSED by the HTTP API like a blocked account, with its own code.
+
+| What | Answer |
+|---|---|
+| a paused non-admin, any authenticated route (the REST routes and the dashboard, terminal, VNC, docker-exec and SSE sockets, all behind `require_user_from_token`) | 403 `0x00010029` `account has been paused`, the same text for every user and route |
+| `GET /api/auth/me` | 200 (`require_user_allowing_paused`), so that the frontend can show the paused state; blocked and deleted are still refused there |
+| sign-in family: login, code exchange, refresh (cookie and body) | pass for a paused user (`reject_if_blocked_or_deleted`, `PausedRule::Allow`): a paused user must still be able to sign in to reach `/me` |
+| a platform admin with the flag | never refused by it (the STORED `is_admin` of the same `app_users` row, read in the same statement as the standing) |
+| an open WebSocket / SSE session of a user paused mid-session | ended at the next 60 s watchdog tick, like a blocked one (`ask_the_session_gates` asks `PausedRule::Refuse`) |
+| precedence | deleted, then blocked, then paused (the shared `owner_standing` classification) |
+| unpause (`PUT .../pause` with `false`) | takes effect on the user's next request: the standing is read by id on every request, there is no cache |
+| gRPC / agent paths | unchanged by this decision (checked by reading: they use `owner_standing` on the OWNER of a cluster, which has refused a paused owner since VEZHA-163; no gRPC path reads the user's flag through `read_account_standing`) |
+| swagger | unchanged: the document names the account refusals nowhere (the blocked and deleted 403s `0x00010017` / `0x00010016` are not in it either, only route-specific 403 texts are), so the paused one follows them; not re-recorded (pin 100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`) |
+
+Where: `read_account_standing(state, user_id, PausedRule)` in `main.rs`; the code `0x00010029` (next
+free code of the auth family, listed in `NOT_A_ROLE_GATE` of `role_refusal_log_tests.rs`) and `ACCOUNT_PAUSED_MESSAGE`. The paused check is a third arm next to the deleted and
+blocked ones; no new query. In the in-memory (no business database) mode there is no standing lookup, so nothing is
+refused there (as for blocked and deleted).
+
+**Pins flipped deliberately** (VEZHA-46, `http_characterization_admin_tests.rs`): the dedicated test
+`a_paused_user_can_still_use_the_api` is now
+`a_paused_user_is_refused_except_for_the_identity_read_and_an_unpaused_one_is_let_in_again`; the `PINNED_QUESTIONABLE`
+entry "a paused user is not refused" is removed (it is no longer a questionable pin). No snapshot row changed: the
+snapshots pin the admin's PUT answer and no case calls a route as a paused user. New database-tier tests in the same
+file: `a_platform_admin_with_the_pause_flag_is_not_refused` and `a_blocked_paused_user_still_reads_as_blocked`.
+
+**How to revert** (if the owner vetoes): in `read_account_standing` delete the `PlatformPaused if paused == Refuse`
+arm (or make `require_user_from_token` call `reject_if_blocked_or_deleted` again, which is `PausedRule::Allow`), delete
+`reject_if_blocked_deleted_or_paused`, `require_user_allowing_paused` (use `require_user` in `auth_me`) and the message
+constant, the `NOT_A_ROLE_GATE` line, and flip the three database tests back (the first to "a paused user still gets 200", the other two removed).
+If the owner wants a different meaning (for example a pause that only stops ingest), the single switch is the
+`PausedRule` each caller passes; the agent side's `OwnerState::may_run_agents` is independent.
 
 ### The hub enforces the ingest mode (VEZHA-160)
 
