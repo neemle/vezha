@@ -7657,17 +7657,7 @@ async fn the_legacy_mirror_follows_an_active_account_and_is_not_made_for_a_delet
 
 /// Runs `sql` (`{name}` are fixture ids) on a probe connection.
 async fn exec_sql(built: &Built, sql: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "admin-suite-probe-93",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(&fixture.resolve(sql))
-        .await
-        .expect("probe statement");
+    built.exec_sql("admin-suite-probe-93", sql).await;
 }
 
 /// The row of GET users for `id`, or `None` when the list does not show the user.

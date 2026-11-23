@@ -876,6 +876,16 @@ impl OidcStub {
         mint_token(self.issuer(), spec)
     }
 
+    /// Two tokens of the same platform admin: one signed by the published key, one by the rogue
+    /// key under its own kid (a key the key set lacks until a test publishes it). The pair the
+    /// key-set tests of `auth_tests` and `auth_admin_sync_tests` start from.
+    pub(crate) fn admin_and_rogue_tokens(&self, email: &str) -> (String, String) {
+        (
+            self.mint(&TokenSpec::user(email).admin()),
+            self.mint(&TokenSpec::user(email).admin().rogue_key_with_its_own_kid()),
+        )
+    }
+
     /// A syntactically valid token whose header says HS256 and whose
     /// signature is an HMAC over a secret the attacker picked: the classic
     /// algorithm-confusion probe. Carries admin claims and the published kid.
@@ -983,6 +993,12 @@ impl TokenSpec {
             aud: None,
             azp: None,
         }
+    }
+
+    /// A valid token for `email` whose e-mail the identity provider asserts as verified
+    /// (VEZHA-70: only such a token accepts an invitation).
+    pub(crate) fn verified(email: &str) -> Self {
+        Self::user(email).email_verified(true)
     }
 
     /// The identity provider asserts (`true`) or denies (`false`) the e-mail (VEZHA-70).

@@ -24,15 +24,14 @@ fn keyed_upgrade_over_nats_is_signed() {
 mod child {
     use super::*;
     use crate::nats_auth::{self, NatsAuth};
-    use crate::nats_keyed_tests::{install_key, is_child, peer};
+    use crate::nats_keyed_tests::{child_prelude, peer};
 
     #[tokio::test]
     #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
     async fn upgrade() {
-        if !is_child() {
+        if !child_prelude() {
             return;
         }
-        install_key();
         assert_clean_environment();
         let built = build_database_app(&SUITE, Env::NatsAgentBinary, &TestDirs::create()).await;
         let server = built.fixture.as_ref().expect("a fixture").id("server_id");

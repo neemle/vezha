@@ -219,3 +219,41 @@ pub(crate) fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBox
             .expect("seed the metrics stand-in");
     })
 }
+
+/// The in-memory twin of a cluster row, as the memory-store tests build it: named `c`, the
+/// default offline threshold and no stored configuration. One owner of the literal that five
+/// test files had written out (BERSERK run 1, stage 3, T2).
+pub(crate) fn in_memory_cluster(id: Uuid, owner_id: Uuid) -> crate::Cluster {
+    crate::Cluster {
+        id,
+        owner_id,
+        name: "c".into(),
+        offline_threshold_seconds: 300,
+        metric_window_config_json: None,
+        selected_charts_json: None,
+        enabled_collectors_json: None,
+        created_at: crate::datetime::now(),
+    }
+}
+
+/// The in-memory twin of a server row: named `s`, active, not paused, never seen.
+pub(crate) fn in_memory_server(id: Uuid, cluster_id: Uuid) -> crate::Server {
+    crate::Server {
+        id,
+        cluster_id,
+        name: "s".into(),
+        hostname: None,
+        os: None,
+        pinned_ip: None,
+        platform_paused: false,
+        ingest_mode: "Active".into(),
+        alias: None,
+        ip_stick_mode: false,
+        created_at: crate::datetime::now(),
+        agent_version: None,
+        arch: None,
+        last_ip: None,
+        last_seen_at: None,
+        has_gui: None,
+    }
+}

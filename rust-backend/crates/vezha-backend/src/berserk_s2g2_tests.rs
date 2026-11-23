@@ -21,17 +21,7 @@ const DB_ASSIGNMENTS: &str =
 
 /// Runs statements (templates: `{name}` ids resolved) on a probe connection.
 async fn sql(built: &Built, statements: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "berserk-s2g2-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(fixture.resolve(statements).as_str())
-        .await
-        .unwrap_or_else(|e| panic!("`{statements}`: {e}"));
+    built.exec_sql("berserk-s2g2-probe", statements).await;
 }
 
 /// The licence the resolver finds for `server` on the database's own day.

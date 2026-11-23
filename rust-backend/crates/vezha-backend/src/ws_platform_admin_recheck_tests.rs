@@ -27,6 +27,7 @@
 //! A platform admin whose role is withdrawn only in the identity provider and who makes no further
 //! request keeps their sessions until the flag is written.
 
+use super::cluster_fixture::{in_memory_cluster, in_memory_server};
 use super::db_fault_harness::FaultyPostgres;
 use super::http_harness::TestApp;
 use super::pg_test_harness::TestDb;
@@ -293,40 +294,12 @@ impl MemoryWorld {
                     stored_user(id, person.name(), person.starts_as_platform_admin()),
                 );
             }
-            store.clusters.insert(
-                cluster,
-                Cluster {
-                    id: cluster,
-                    owner_id: users["owner_admin"],
-                    name: "c".into(),
-                    offline_threshold_seconds: 300,
-                    metric_window_config_json: None,
-                    selected_charts_json: None,
-                    enabled_collectors_json: None,
-                    created_at: datetime::now(),
-                },
-            );
-            store.servers.insert(
-                server,
-                Server {
-                    id: server,
-                    cluster_id: cluster,
-                    name: "s".into(),
-                    hostname: None,
-                    os: None,
-                    pinned_ip: None,
-                    platform_paused: false,
-                    ingest_mode: "Active".into(),
-                    alias: None,
-                    ip_stick_mode: false,
-                    created_at: datetime::now(),
-                    agent_version: None,
-                    arch: None,
-                    last_ip: None,
-                    last_seen_at: None,
-                    has_gui: None,
-                },
-            );
+            store
+                .clusters
+                .insert(cluster, in_memory_cluster(cluster, users["owner_admin"]));
+            store
+                .servers
+                .insert(server, in_memory_server(server, cluster));
             let mut members = HashMap::new();
             members.insert(users["viewer_admin"], "Viewer".to_string());
             members.insert(users["member_admin"], "Admin".to_string());

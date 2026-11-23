@@ -22,6 +22,7 @@
 //! in `http_characterization_admin_tests.rs`.
 
 use super::*;
+use crate::cluster_fixture::{in_memory_cluster, in_memory_server};
 use crate::http_harness::TestApp;
 use crate::owner_standing::OwnerState;
 use crate::pg_test_harness::TestDb;
@@ -112,40 +113,12 @@ async fn in_memory_a_deleted_owners_cluster_has_no_role_for_a_member_and_a_platf
     {
         let mut store = state.store.write().await;
         store.users.insert(owner, user(owner, false, false));
-        store.clusters.insert(
-            cluster,
-            Cluster {
-                id: cluster,
-                owner_id: owner,
-                name: "c".into(),
-                offline_threshold_seconds: 300,
-                metric_window_config_json: None,
-                selected_charts_json: None,
-                enabled_collectors_json: None,
-                created_at: datetime::now(),
-            },
-        );
-        store.servers.insert(
-            server,
-            Server {
-                id: server,
-                cluster_id: cluster,
-                name: "s".into(),
-                hostname: None,
-                os: None,
-                pinned_ip: None,
-                platform_paused: false,
-                ingest_mode: "Active".into(),
-                alias: None,
-                ip_stick_mode: false,
-                created_at: datetime::now(),
-                agent_version: None,
-                arch: None,
-                last_ip: None,
-                last_seen_at: None,
-                has_gui: None,
-            },
-        );
+        store
+            .clusters
+            .insert(cluster, in_memory_cluster(cluster, owner));
+        store
+            .servers
+            .insert(server, in_memory_server(server, cluster));
         store.cluster_members.insert(
             cluster,
             HashMap::from([

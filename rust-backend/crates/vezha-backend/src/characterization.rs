@@ -945,6 +945,22 @@ pub(crate) struct Built {
 }
 
 impl Built {
+    /// Runs `sql` (`{name}` ids of the fixture resolved) on a probe connection of the test's own
+    /// database; `label` is the connection's application name, so a stuck probe is found in
+    /// `pg_stat_activity`. A statement that fails panics with the statement and the error. The
+    /// one owner of what six suites had written out (BERSERK run 1, stage 3, T1).
+    pub(crate) async fn exec_sql(&self, label: &str, sql: &str) {
+        let fixture = self.fixture.as_ref().expect("a database app");
+        let client =
+            crate::connect_postgres(self.app.db.as_ref().expect("a database").url(), label)
+                .await
+                .expect("connect the probe");
+        client
+            .batch_execute(fixture.resolve(sql).as_str())
+            .await
+            .unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+    }
+
     /// The router on a loopback socket (started on first use).
     pub(crate) async fn socket(&self) -> &SocketServer {
         self.socket

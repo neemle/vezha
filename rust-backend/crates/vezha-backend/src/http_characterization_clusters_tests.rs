@@ -3420,17 +3420,7 @@ async fn the_cached_server_row_keeps_last_ip_has_gui_and_last_seen_after_a_put_o
 /// Runs statements (no result wanted; VEZHA-70, 71 and 77 all use it) against the test database, `{name}` ids
 /// resolved.
 async fn exec_sql(built: &Built, sql: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "clusters-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(fixture.resolve(sql).as_str())
-        .await
-        .expect("probe statement");
+    built.exec_sql("clusters-probe", sql).await;
 }
 
 /// VEZHA-71 QA: the answers of a PUT (alias set, empty body, alias and name together, alias

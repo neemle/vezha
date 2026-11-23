@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::nats_auth::ENVELOPE_MAGIC;
-use crate::nats_keyed_tests::{install_key, is_child, peer, run_child};
+use crate::nats_keyed_tests::{child_prelude, peer, run_child};
 
 #[test]
 fn keyed_relayed_frames_and_closed_messages_are_signed() {
@@ -51,10 +51,9 @@ mod child {
     /// nothing, a signed one is served, and the reply is signed for its reply subject.
     #[tokio::test]
     async fn handler_wrappers() {
-        if !is_child() {
+        if !child_prelude() {
             return;
         }
-        install_key();
         let rig = rig().await;
         let nats = rig.nats.clone().expect("a client");
         let server = Uuid::new_v4();
@@ -128,10 +127,9 @@ mod child {
     /// envelopes the browser node can verify.
     #[tokio::test]
     async fn relay_and_closed() {
-        if !is_child() {
+        if !child_prelude() {
             return;
         }
-        install_key();
         let rig = rig().await;
         let agent = rig.connect().await;
         let sess = session();
@@ -170,10 +168,9 @@ mod child {
     /// The business API's push to an agent on another node is a signed message.
     #[tokio::test]
     async fn config_push() {
-        if !is_child() {
+        if !child_prelude() {
             return;
         }
-        install_key();
         let rig = rig().await;
         let server_id = Uuid::new_v4();
         rig.hub
@@ -199,10 +196,9 @@ mod child {
     /// signed one.
     #[tokio::test]
     async fn config_subscriber() {
-        if !is_child() {
+        if !child_prelude() {
             return;
         }
-        install_key();
         let rig = rig().await;
         let server_id = Uuid::new_v4();
         let cancel = tokio_util::sync::CancellationToken::new();

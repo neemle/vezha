@@ -34,6 +34,17 @@ pub(crate) fn is_child() -> bool {
     std::env::var_os(CHILD_ENV).is_some()
 }
 
+/// The start of a child test that runs with the process-wide key: `false` in the parent process
+/// (the child test is then a no-op, the parent runs it through [`run_child`]); in the child it
+/// installs the key and returns `true`.
+pub(crate) fn child_prelude() -> bool {
+    if !is_child() {
+        return false;
+    }
+    install_key();
+    true
+}
+
 /// The key as bytes.
 pub(crate) fn key() -> Vec<u8> {
     vec![7u8; 32]
@@ -133,10 +144,9 @@ mod child {
 
     #[tokio::test]
     async fn execute_command() {
-        if !is_child() {
+        if !child_prelude() {
             return;
         }
-        install_key();
         let stub = NatsStub::start().await;
         let nats = async_nats::connect(stub.url()).await.expect("connect");
         let server_id = Uuid::new_v4();

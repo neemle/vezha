@@ -2620,17 +2620,7 @@ fn write_matrices() -> Vec<Matrix> {
 
 /// Runs `sql` on a probe connection of the app's business database.
 async fn run_sql(built: &Built, sql: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "alerts-suite-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(&fixture.resolve(sql))
-        .await
-        .expect("probe statement");
+    built.exec_sql("alerts-suite-probe", sql).await;
 }
 
 /// The six digits after `code is: ` in the body of the message the SMTP stub

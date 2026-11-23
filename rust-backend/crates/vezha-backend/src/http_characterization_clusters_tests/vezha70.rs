@@ -114,7 +114,7 @@ async fn a_pending_invitation_becomes_a_membership_at_the_first_verified_sign_in
     assert_eq!(invited.json()["invited"], true, "{}", invited.text());
     assert_eq!(pending(&built, NEW_PERSON).await, "1");
 
-    let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
+    let spec = TokenSpec::verified(NEW_PERSON);
     let clusters = request_with(&built, &spec).await;
     assert_eq!(clusters.status, StatusCode::OK, "{}", clusters.text());
     let cluster_a = built.fixture.as_ref().unwrap().resolve("{cluster_id}");
@@ -252,14 +252,7 @@ async fn an_existing_membership_keeps_the_higher_role_and_the_email_matches_in_a
     .await;
 
     // never a downgrade: the Manager of C stays Manager, the invitation is consumed
-    let manager = built
-        .fixture
-        .as_ref()
-        .unwrap()
-        .auth
-        .manager
-        .token_spec()
-        .email_verified(true);
+    let manager = token_spec(Who::Manager, built.fixture.as_ref()).email_verified(true);
     assert_eq!(sign_in(&built, &manager).await.status, StatusCode::OK);
     assert_eq!(
         member_role(&built, &manager_email, "empty_cluster_id").await,
@@ -268,14 +261,7 @@ async fn an_existing_membership_keeps_the_higher_role_and_the_email_matches_in_a
     assert_eq!(pending(&built, &manager_email).await, "0");
 
     // an upgrade: the Viewer of A becomes Admin there, stays Viewer of C
-    let viewer = built
-        .fixture
-        .as_ref()
-        .unwrap()
-        .auth
-        .viewer
-        .token_spec()
-        .email_verified(true);
+    let viewer = token_spec(Who::Viewer, built.fixture.as_ref()).email_verified(true);
     assert_eq!(sign_in(&built, &viewer).await.status, StatusCode::OK);
     assert_eq!(
         member_role(&built, &viewer_email, "cluster_id").await,
@@ -288,14 +274,7 @@ async fn an_existing_membership_keeps_the_higher_role_and_the_email_matches_in_a
     assert_eq!(pending(&built, &viewer_email).await, "0");
 
     // an invitation that records a role no one may grant (Owner) is never turned into anything
-    let outsider = built
-        .fixture
-        .as_ref()
-        .unwrap()
-        .auth
-        .outsider
-        .token_spec()
-        .email_verified(true);
+    let outsider = token_spec(Who::Outsider, built.fixture.as_ref()).email_verified(true);
     assert_eq!(sign_in(&built, &outsider).await.status, StatusCode::OK);
     assert_eq!(
         member_role(&built, &outsider_email, "other_cluster_id").await,
@@ -357,7 +336,7 @@ async fn parallel_first_sign_ins_accept_once() {
          (gen_random_uuid(), '{other_cluster_id}', 'racer@vezha.test', 'Admin', '{other_owner_user_id}')",
     )
     .await;
-    let spec = TokenSpec::user("racer@vezha.test").email_verified(true);
+    let spec = TokenSpec::verified("racer@vezha.test");
     let answers = futures_util::future::join_all((0..8).map(|_| request_with(&built, &spec))).await;
     for answer in &answers {
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
@@ -399,7 +378,7 @@ async fn a_failing_acceptance_never_fails_the_sign_in() {
         "ALTER TABLE cluster_members ADD CONSTRAINT planted_vezha70 CHECK (role <> 'Viewer') NOT VALID",
     )
     .await;
-    let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
+    let spec = TokenSpec::verified(NEW_PERSON);
     let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
     let response = request_with(&built, &spec).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
@@ -650,7 +629,7 @@ async fn a_startup_that_cannot_make_the_unique_index_warns_and_never_fails() {
 async fn an_ordinary_request_accepts_nothing_and_every_token_route_accepts() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
+    let spec = TokenSpec::verified(NEW_PERSON);
     // the person exists (provisioned by a first request, with nothing to accept yet)
     assert_eq!(request_with(&built, &spec).await.status, StatusCode::OK);
     for route in SIGN_IN_ROUTES {
@@ -726,7 +705,7 @@ async fn a_sign_in_without_a_verified_email_leaves_the_invitation_for_a_verified
         );
         assert_eq!(pending(&built, NEW_PERSON).await, "1", "{route}");
     }
-    let verified = TokenSpec::user(NEW_PERSON).email_verified(true);
+    let verified = TokenSpec::verified(NEW_PERSON);
     assert_eq!(sign_in(&built, &verified).await.status, StatusCode::OK);
     assert_eq!(
         member_role(&built, NEW_PERSON, "cluster_id").await,
@@ -768,7 +747,7 @@ async fn a_legacy_user_provisioned_at_a_request_takes_the_invitation() {
     )
     .await;
     invite_row(&built, "Admin").await;
-    let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
+    let spec = TokenSpec::verified(NEW_PERSON);
     let response = request_with(&built, &spec).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     assert_eq!(
