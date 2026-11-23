@@ -4690,6 +4690,27 @@ the defensive 404 named above, so 100% of lines and regions of the surface is NO
 ticket's settlement); `require_user_allowing_paused` still duplicates the body of `require_user_from_token` (drift, not
 unified); no QA/TL review; TESTING.md headline counts are not updated.
 
+**Round 2 (VEZHA-91, berserk stage 2, a dev agent, tests only, no production change).** Re-measured on the merged run
+branch (plain tier 1563 passed + 431 filtered DB tests, then the new tests): lines 100/106, regions 123/133, functions
+17/18, **unchanged by round 2** (the surface of this ticket has no arm left that a deterministic test can reach; see
+below). **Planted failure still owed from round 1, run standalone:** the admin exemption (`&& !standing.is_admin` removed
+from the database arm of `read_account_standing`, nothing else changed) -> RED: `the_database_standing_follows_the_decision_table_of_the_paused_rule`
+(its `paused admin` row) and `the_watchdog_ends_the_session_of_a_user_paused_mid_session_and_keeps_an_admin` (a paused
+platform admin's tunnel and dashboard are cut). **The 6 uncovered lines, named:** (1) the defensive 404 of `auth_me`
+(`user not found`, 4 regions): attempted and found unreachable by design: a DB-mode request whose user is evicted from the
+store is provisioned again by the same request's authentication, so the answer is 200 (a test that removed the user from the
+store between two calls got 200 and was deleted, not kept); only a race between the standing read and the store read could
+reach it. (2) The arguments of the two `warn!` calls of the 503 paths (`read_account_standing`: no database connection,
+and the failed lookup; 5 lines, 6 regions): **round 2 finding on the "uncovered although the output is verified" question.**
+The one test `auth_db_outage_tests::a_pool_that_cannot_connect_refuses_the_account` run ALONE on the instrumented
+binary passes (it asserts the captured line contains the message, the user id and the pool's `0x00090001`, so the
+arguments WERE evaluated), and `llvm-cov show` of that single run still prints count 0 for the `cause_code`, `cause` and
+message-literal lines while the `warn!(` line is 1. So it is an attribution artefact of the instrumentation, not a gap
+of the tests. A minimal reproduction (a sync closure, a scoped `tracing` subscriber, `cargo llvm-cov run`) did NOT show
+the artefact (every argument line counted 1), so it is not a general fault of `warn!` under llvm-cov: it is specific to
+how rustc 1.100 attributes the macro-argument spans in these functions (multi-line field list with `format_args!`);
+the mechanism was not isolated further. These lines are named, not padded: no assertion could move them.
+
 ### A platform admin cannot block, delete or re-role another platform admin (VEZHA-88)
 
 **Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Until VEZHA-88 the
@@ -4755,6 +4776,23 @@ as "not an admin" (`.unwrap_or(None)`) -> `the_peer_admin_check_reads_the_row_an
 delete and role); 3 uncovered regions (`pool.get().await?` error arms); "last admin" is still not handled (the switch is
 named above); the unused `_by_token` argument of the streaming tests is drift; the code `0x00080042` collision check
 against parallel branches belongs to the merge; frontend not checked.
+
+**Round 2 (VEZHA-88, berserk stage 2, a dev agent, tests only, no production change).** Re-measured: before lines
+40/40, regions 66/69, functions 7/7; **after lines 40/40, regions 67/69, functions 7/7.** The `pool.get().await?` arm of
+`target_is_platform_admin` is covered (plain `a_pool_that_cannot_connect_is_the_pools_503...`, and through the router by
+DB `a_customer_action_that_meets_a_dead_database_after_its_sign_in...` and `a_role_change_that_meets_a_dead_database...`:
+the peer-admin check is the pool's 503, never "not an admin"). The 2 regions still uncovered are the `?` after
+`customer_is_actionable` in block and delete (see VEZHA-80 round 2: the second read of one row cannot be failed on its
+own). **Planted failures, each on its own in a scratch copy (the tree never mutated), the three guard calls in turn:**
+the `refuse_if_target_is_platform_admin` call removed from block, from delete, from the role route -> in each case ONLY
+the plain `in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_reaches_keycloak` goes red. **Finding:
+on the database path the three call sites are redundant**: for block and delete `customer_is_actionable(.., customers_only
+= true)` already answers "not actionable" for an admin and the handler then asks the guard again (the no-row re-check)
+and answers 403 BEFORE Keycloak, and for the role route the `UPDATE ... is_admin = FALSE OR id = caller` clause does the
+same after Keycloak; so the behaviour the DB tests can see is the same with or without the first call, and only the
+in-memory path (which has no such read) proves the call. Kept, not removed (defence in depth, one place that explains
+the rule); an owner can drop them. `clause-delete` (the `AND is_admin = FALSE` of the delete UPDATE removed) is in the
+last paragraph of this section if it finished before the deadline.
 
 ### The cluster of a deleted customer is refused to its members (VEZHA-81)
 
@@ -4905,6 +4943,24 @@ and the store, a race); a role change made in Keycloak's console and the multi-p
 `verify_admin_role` still has its own `platform-admin` literal (unify at settlement); frontend/docs outside this file
 still unchecked.
 
+**Round 2 (VEZHA-84, berserk stage 2, a dev agent, tests only, no production change).** Re-measured: before lines
+137/144, regions 143/166, functions 10/13; **after lines 137/144, regions 144/166, functions 10/13** (the two tests
+below were added after the measurement). Added: DB tier `a_role_change_that_meets_a_dead_database_after_its_sign_in_is_503_and_changes_nothing`
+(parked behind `ROLE_CHANGE_LOCK`; the database cut; the change of another user meets the pool's 503 at the peer-admin
+check, a re-promotion of the caller itself, which has no check, at the user read: no Keycloak call), DB tier
+`a_role_write_that_fails_after_keycloak_answered_is_a_fixed_500_and_the_row_stays` (the UPDATE refused by a constraint on
+the target row only, in the test's own database: 500 `0x00FF0002` `failed to update user role`, Keycloak asked first,
+the row not promoted, the retry promotes), plain `a_role_change_with_a_malformed_user_id_is_a_400_and_asks_nobody`. What is
+still uncovered, named: the arguments of the `error!` calls of the role calls (lines `failed to read the platform-admin
+role in Keycloak`, `... lookup failed`, `failed to parse ...`, `... has no id`, `failed to change ...`, `... mapping
+failed`): the log lines ARE emitted and asserted by `every_failure_of_the_role_calls_has_its_own_code_and_text` (the
+same instrumentation artefact as the `warn!` arguments, see VEZHA-91 round 2); the read failure of the user read
+(`failed to read user for role change`, a SELECT whose failure would also break the admin's own sign-in without a
+statement-level fault; the same kind of read of `customer_is_actionable` is covered through a dead or an erroring pool,
+but the handler's own read has no pool-level fault that is deterministic while the sign-in works); the `pool.get()` of the update
+(`let _pool_guard = pool.get().await?`, reached only by a pool that dies between the read and the update); the second
+in-memory 404 (a race only).
+
 ### Customer block / unblock / delete ask Keycloak first (VEZHA-80)
 
 **Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Block, unblock and delete
@@ -4995,6 +5051,32 @@ was reordered (unblock and delete are not covered by a reorder run).
 (`failed to read customer for ...`, needs a fault on a READ; a renamed column would break the admin's own sign-in; the
 `DB required` arms of block, unblock and delete are pinned by the in-memory test of VEZHA-88); multi-replica case (the
 lock is per process) untested by design; TL to confirm the `strong_count <= 3` clean-up (now pinned by the test above, not reviewed).
+
+**Round 2 (VEZHA-80, berserk stage 2, a dev agent, tests only, no production change).** Re-measured: before lines
+157/161, regions 200/220, functions 14/17; **after lines 158/161, regions 209/220, functions 15/17** (the poisoned-map
+test below was added after the measurement and is not in these numbers; it covers the two `unwrap_or_else(into_inner)`
+closures). New tests (`s2_round2.rs`): DB tier `a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_and_changes_nothing`
+(the request is parked behind the per-target lock, which holds no connection; the `FaultyPostgres::forwarding` endpoint is
+cut and the pool seen closed; on release the handler's first database question is the pool's 503 `0x00090001`: no Keycloak
+call, the row as it was, and the same request completes once the database is back), `a_customer_action_whose_database_dies_while_keycloak_is_parked_is_503_with_keycloak_ahead`
+(block, unblock and delete: the Keycloak token call is parked, the database is cut, the write's `pool.get()` fails: 503,
+the user call WAS made, the row is NOT written, the retry brings the database along: the residue stated above, now
+tested), plain `a_pool_that_cannot_connect_is_the_pools_503...` and `a_statement_that_fails_is_a_fixed_error...` (the
+read arms of `customer_is_actionable`, both SQL shapes: the fixed 500 `0x00FF0002` with the call's own text, the
+database's text in the log only), plain `a_poisoned_lock_map_still_hands_out_and_cleans_the_customer_locks` (the lock map
+poisoned by a panic on another thread is recovered by `lock_customer_action` and by the guard's drop). The read failure
+needed no change of the admin's sign-in: the fault is on the pool (a dead or an erroring connection), never a column
+rename of `app_users`. **Planted failures, each run ON ITS OWN in a scratch copy, the tree never mutated:** the unblock
+writes the row BEFORE it asks Keycloak (`unblock-reorder`) -> `a_customer_action_that_fails_in_keycloak_changes_nothing_and_its_retry_completes`
+and `s2_vezha80::a_database_write_that_fails_after_keycloak_answered...` red; the delete reordered the same way
+(`delete-reorder`) -> those two and `s2_vezha88::a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays`
+red. **Still uncovered (3 lines, 11 regions): the two `?` after `customer_is_actionable` in block and delete (a failure of
+that SECOND read, after the peer-admin read of the same row just answered: no deterministic fault separates the two
+statements without breaking the first; only unblock, which has no peer read before it, is reached), the lines
+`return Err(not_found(0x00080024 / 0x00080027 ...))` after the write that matched no row (a user deleted between the read
+and the write: a race the `AND deleted_at IS NULL` clause answers; the unblock and delete arms are not reached by any
+deterministic test), and the region that closes the store-eviction block of the delete handler (not explained: the `if let Some(user)` there is
+entered by every database test that deletes a customer the store holds).**
 
 ### The hub enforces the ingest mode (VEZHA-160)
 
@@ -9726,6 +9808,21 @@ a failed licence lookup answers `Ok` instead of the 503 -> `a_gate_that_cannot_r
 is ended when the server is paused later (BEHAVIOUR OPEN, see above); swagger text, frontend codes and the platform-admin
 exemption question are the owner's. (The gate call removed from the VNC route, run in a later build together with the
 mutations of VEZHA-91 and VEZHA-80, turned `the_three_tunnels_open_on_a_licensed_unpaused_server_and_a_platform_admin_is_gated_too` red.)
+
+**Round 2 (VEZHA-146, berserk stage 2, a dev agent, tests only, no production change).** Re-measured on the same method
+(whole plain tier + the 431 filtered DB tests, then the new tests on top): before lines 43/43, regions 40/45, functions
+3/3; **after lines 43/43, regions 41/45, functions 3/3.** The `pool.get().await?` arm of the gate is now covered
+(`s2_round2::a_pool_that_cannot_connect_is_the_pools_503_for_every_lookup_the_run_wrote`: the pool's own 503
+`0x00090001`, never an open session; `a_statement_that_fails_is_a_fixed_error_and_its_cause_goes_to_the_log_only`: the
+fixed 503 `0x000B0011`, cause in the log only). The 4 regions still uncovered are the arguments of the two `warn!`
+calls (lines of `paused lookup failed` and `license lookup failed`): an instrumentation artefact, see "round 2 finding"
+under VEZHA-91. **The owed test "an OPEN session ends when its server is paused later" cannot be written as stated:
+production does not do it** (the watchdog `session_tick` re-asks the caller's role gate and standing only, never the
+server's flag or licence). Written instead, and honest about it: `an_open_tunnel_is_not_ended_when_its_server_is_paused_later_the_documented_gap`
+(DB tier) pins what is true today on one open tunnel, tick by tick (paused server: `Keep`; its licence lapsed: `Keep`;
+the same server refuses a NEW open with `0x000B000F`; a paused caller ends it: `End`); the `Keep` lines are the ones to
+flip the day the recheck learns the server's state. This is a FINDING for the owner (a session opened before the pause
+keeps running), not a defect of the test.
 
 ### Licence assignment: no gap day (VEZHA-76)
 

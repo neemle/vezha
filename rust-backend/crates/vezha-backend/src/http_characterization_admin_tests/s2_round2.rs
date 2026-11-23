@@ -30,9 +30,9 @@ use crate::db_fault_harness::FaultyPostgres;
 use crate::http_harness::TestApp;
 use crate::oidc_stub::AdminHoldPoint;
 use crate::{
-    AuthContext, ERR_REMOTE_SESSION_GATE_UNAVAILABLE, PgPool, ROLE_CHANGE_LOCK, SessionRecheck,
-    SessionVerdict, customer_is_actionable, lock_customer_action, require_remote_session_allowed,
-    session_tick, target_is_platform_admin,
+    AuthContext, CUSTOMER_ACTION_LOCKS, ERR_REMOTE_SESSION_GATE_UNAVAILABLE, PgPool,
+    ROLE_CHANGE_LOCK, SessionRecheck, SessionVerdict, customer_is_actionable, lock_customer_action,
+    require_remote_session_allowed, session_tick, target_is_platform_admin,
 };
 
 /// The pool's own code when it cannot hand out a connection.
@@ -358,6 +358,103 @@ async fn a_role_change_that_meets_a_dead_database_after_its_sign_in_is_503_and_c
         );
         endpoint.restore();
     }
+}
+
+#[tokio::test]
+async fn a_role_change_with_a_malformed_user_id_is_a_400_and_asks_nobody() {
+    // VEZHA-84: the id is parsed before the lock, the guard, the store and Keycloak.
+    let app = TestApp::in_memory().await;
+    let (root, _) = super::s2_vezha88::memory_user(&app, "root@vezha.test", true).await;
+    let response = super::s2_vezha88::memory_call(
+        &app,
+        &root,
+        "PUT",
+        "/api/platform-admin/users/not-a-uuid/role",
+        Some(r#"{"isPlatformAdmin":true}"#),
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        response.text()
+    );
+    assert!(app.stub.admin_calls().is_empty(), "no Keycloak call");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_role_write_that_fails_after_keycloak_answered_is_a_fixed_500_and_the_row_stays() {
+    // VEZHA-84, the write arm of the database path (the round-1 test of VEZHA-80 does the same
+    // for block, unblock and delete): Keycloak was asked first, then the UPDATE is refused by a
+    // constraint on THIS target only (in the test's own database; the admin's own sign-in writes
+    // its own row and is not touched). The answer is the fixed 500 `0x00FF0002`, the row is not
+    // promoted, and once the constraint is gone the retry promotes.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    sql(
+        &built,
+        "ALTER TABLE app_users ADD CONSTRAINT s2_refuse_promotion \
+         CHECK (id <> '{outsider_user_id}' OR is_admin = FALSE) NOT VALID",
+    )
+    .await;
+    let route = "/api/platform-admin/users/{outsider_user_id}/role";
+    let body = Some(r#"{"isPlatformAdmin":true}"#);
+    let failed = call(&built, Some(Who::Admin), "PUT", route, body).await;
+    assert_eq!(
+        (failed.status, code_of(&failed).as_deref()),
+        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF0002")),
+        "{}",
+        failed.text()
+    );
+    assert!(failed.text().contains("failed to update user role"));
+    assert!(
+        !kc(&built).is_empty(),
+        "Keycloak was asked before the write: {:?}",
+        kc(&built)
+    );
+    let probe = "SELECT is_admin::text FROM app_users WHERE id = '{outsider_user_id}'";
+    assert_eq!(scalar(&built, probe).await, "false", "row not promoted");
+    sql(
+        &built,
+        "ALTER TABLE app_users DROP CONSTRAINT s2_refuse_promotion",
+    )
+    .await;
+    let retry = call(&built, Some(Who::Admin), "PUT", route, body).await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
+    assert_eq!(scalar(&built, probe).await, "true", "the retry promoted");
+}
+
+#[tokio::test]
+async fn a_poisoned_lock_map_still_hands_out_and_cleans_the_customer_locks() {
+    // VEZHA-80: the map of per-customer locks is a std mutex; a panic while it is held poisons it
+    // for the rest of the process. `lock_customer_action` and the guard's drop recover the map
+    // (`unwrap_or_else(into_inner)`), so one panic does not turn every later block, unblock and
+    // delete into a panic of its own. (Poisoning the static is safe for the other tests: every
+    // user of it recovers the same way.)
+    let poisoner = std::thread::spawn(|| {
+        let locks = CUSTOMER_ACTION_LOCKS.get_or_init(Default::default);
+        let _held = locks.lock().unwrap();
+        panic!("poison the customer lock map on purpose");
+    });
+    assert!(poisoner.join().is_err());
+    assert!(
+        CUSTOMER_ACTION_LOCKS.get().unwrap().is_poisoned(),
+        "premise: the map is poisoned"
+    );
+    let registered = |customer| {
+        CUSTOMER_ACTION_LOCKS
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&customer)
+    };
+    let customer = Uuid::new_v4();
+    let guard = lock_customer_action(customer).await;
+    assert!(registered(customer), "the lock is in the poisoned map");
+    drop(guard);
+    assert!(!registered(customer), "and is removed again on drop");
 }
 
 #[tokio::test]
