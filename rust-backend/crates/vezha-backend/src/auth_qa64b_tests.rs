@@ -291,16 +291,16 @@ fn a_bucket_exactly_two_windows_old_is_stale_and_one_a_nanosecond_younger_is_not
 fn between_the_hundredth_calls_nothing_is_swept() {
     let base = Instant::now();
     let now = ms(base, 20_000);
-    // 101 entries (the length is not a multiple of 100): no sweep, the stale buckets stay
-    let mut map = filled(101, |n| {
-        if n < 61 {
+    // 110 entries (a multiple of 10, not of 100): no sweep, the stale buckets stay
+    let mut map = filled(110, |n| {
+        if n < 70 {
             ms(base, 9_000)
         } else {
             ms(base, 19_000)
         }
     });
     assert!(!refused(run(&mut map, "login", "not-swept", now)));
-    assert_eq!(map.len(), 102);
+    assert_eq!(map.len(), 111);
     assert!(map.contains_key(&("login", "filler-0".to_string())));
 }
 
