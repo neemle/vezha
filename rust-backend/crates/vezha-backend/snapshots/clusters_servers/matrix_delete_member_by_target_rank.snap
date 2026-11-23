@@ -14,6 +14,12 @@ DELETE /api/clusters/{cluster_id}/members/{admin_user_id}
   Admin           204 | db: members of cluster A 5->4
   Manager         403 0x0002001D cluster membership change denied | db: unchanged
 
+DELETE /api/clusters/{cluster_id}/members/{blocked_user_id}
+  platform admin  204 | db: members of cluster A 5->4
+  owner           204 | db: members of cluster A 5->4
+  Admin           403 0x00020020 cannot remove member with equal or higher role | db: unchanged
+  Manager         403 0x0002001D cluster membership change denied | db: unchanged
+
 DELETE /api/clusters/{cluster_id}/members/{manager_user_id}
   platform admin  204 | db: members of cluster A 5->4
   owner           204 | db: members of cluster A 5->4

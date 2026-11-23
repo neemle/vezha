@@ -16,6 +16,13 @@ PUT /api/clusters/{cluster_id}/members/{admin_user_id}
   Admin           200 | db: Manager members of cluster A 1->2
   Manager         403 0x00020029 cluster membership change denied | db: unchanged
 
+PUT /api/clusters/{cluster_id}/members/{blocked_user_id}
+> body: {"role":"Manager"}
+  platform admin  200 | db: Manager members of cluster A 1->2
+  owner           200 | db: Manager members of cluster A 1->2
+  Admin           200 | db: Manager members of cluster A 1->2
+  Manager         403 0x00020029 cluster membership change denied | db: unchanged
+
 PUT /api/clusters/{cluster_id}/members/{manager_user_id}
 > body: {"role":"Manager"}
   platform admin  200 | db: unchanged

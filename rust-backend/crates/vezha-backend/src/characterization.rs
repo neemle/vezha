@@ -2283,6 +2283,14 @@ fn finish(suite: &Suite, tier: Tier, failures: Vec<String>, ran: usize) {
             suite.name
         );
     }
+    // (VEZHA-78 QA) a tier that ran nothing, with no filter to explain it, is a
+    // green run that checked nothing (a table that lost its cases, a tier
+    // selection that broke): refuse it.
+    assert!(
+        ran > 0 || case_filter().is_some(),
+        "suite `{}` {tier:?} tier ran no case at all and no VEZHA_CASE filter is set: an empty run proves nothing",
+        suite.name
+    );
     assert!(
         failures.is_empty(),
         "{} of {ran} snapshot cases failed:\n\n{}",
@@ -2453,12 +2461,30 @@ fn collect_failures(results: Vec<Vec<Result<(), String>>>) -> Vec<String> {
 fn promote_writes_to_own_databases(cases: &mut [Case]) -> usize {
     let mut promoted = 0;
     for case in cases {
-        if case.db == Db::Shared && case.method != "GET" {
+        if case.db == Db::Shared && request_can_write(case.method, case.path) {
             case.db = Db::Own;
             promoted += 1;
         }
     }
     promoted
+}
+
+/// (VEZHA-78 QA) Can a request to `path` with `method` write? Every method but
+/// GET can. The four GET routes that write are the ones that audit what they
+/// do: a container log read (one `ContainerLogsRead` row per allowed read,
+/// VEZHA-217) and the three tunnels, WebSockets opened by a GET (the open and
+/// close rows of the terminal, VNC and docker exec). The rule "a write never
+/// shares a database" is judged by this function, so those four are not
+/// mistaken for reads. A query string is not part of the route.
+fn request_can_write(method: &str, path: &str) -> bool {
+    if method != "GET" {
+        return true;
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    let in_container = path.contains("/docker/containers/");
+    path.ends_with("/terminal")
+        || path.ends_with("/vnc")
+        || (in_container && (path.ends_with("/logs") || path.ends_with("/exec")))
 }
 
 /// `(suite, matrix, reason)`: matrices that still have a write route on the
@@ -2486,6 +2512,16 @@ pub(crate) const SHARED_WRITE_MATRICES: &[(&str, &str, &str)] = &[
     ("streaming", "post_control_service", SHARED_HEADER_REASON),
     ("streaming", "post_control_container", SHARED_HEADER_REASON),
     ("streaming", "post_prune_images", SHARED_HEADER_REASON),
+    (
+        "streaming",
+        "get_container_logs",
+        "a GET that writes: every allowed read (platform admin, owner, Admin: three cells) leaves one ContainerLogsRead audit row (VEZHA-217) on the shared database, while its snapshot header says the routes do not change it; moving it to Db::Own re-records the file (VEZHA-78 QA found it: the F4 rule looked at the method only)",
+    ),
+    (
+        "streaming",
+        "get_container_logs_without_an_agent",
+        "the same route on a server whose agent is offline: no read is answered, so no row is written today, but the route is the audited one and a regression that let a caller through would write; moving it to Db::Own re-records the file",
+    ),
 ];
 
 const SHARED_HEADER_REASON: &str = "a write matrix on the shared database; its snapshot header says the database is shared and unchanged, so moving it to Db::Own re-records the file (VEZHA-78 changes no snapshot)";
@@ -2499,8 +2535,12 @@ fn shared_write_matrix_problems(
     exempt: &[(&str, &str, &str)],
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    let writes_on_shared =
-        |m: &Matrix| m.db == Db::Shared && m.routes.iter().any(|route| route.method != "GET");
+    let writes_on_shared = |m: &Matrix| {
+        m.db == Db::Shared
+            && m.routes
+                .iter()
+                .any(|route| request_can_write(route.method, route.path))
+    };
     for matrix in matrices.iter().filter(|m| writes_on_shared(m)) {
         let listed = exempt
             .iter()
@@ -2509,7 +2549,7 @@ fn shared_write_matrix_problems(
             let writes: Vec<String> = matrix
                 .routes
                 .iter()
-                .filter(|route| route.method != "GET")
+                .filter(|route| request_can_write(route.method, route.path))
                 .map(|route| format!("{} {}", route.method, route.path))
                 .collect();
             problems.push(format!(
@@ -3151,7 +3191,7 @@ pub(crate) const SIGNED_IN_USER_ROUTES: &[(&str, &str, &str)] = &[
     (
         "clusters_servers",
         "POST /api/clusters",
-        "any signed-in user may create a cluster of their own: there is no role to hold first (the refusals are the licence and validation answers, not a role)",
+        "any signed-in user may create a cluster of their own: there is no role to hold first, and the handler checks no licence and validates nothing (an empty name and a negative threshold are accepted); the only refusals are the body extractor's and the account state's, not a role",
     ),
     (
         "alerts",
@@ -3644,7 +3684,15 @@ mod tests {
     fn finish_fails_once_with_the_count_and_every_failure() {
         let suite = &crate::http_characterization_tests::SUITE;
         finish(suite, Tier::Memory, Vec::new(), 3);
-        finish(suite, Tier::Database, Vec::new(), 0);
+        // (VEZHA-78 QA) a run of no case is green only when a VEZHA_CASE filter explains it
+        let empty = std::panic::catch_unwind(|| finish(suite, Tier::Database, Vec::new(), 0));
+        if case_filter().is_none() {
+            let payload = empty.expect_err("an empty run with no filter must fail");
+            let text = panic_message(payload.as_ref());
+            assert!(text.contains("ran no case at all"), "{text}");
+        } else {
+            assert!(empty.is_ok());
+        }
         let payload = std::panic::catch_unwind(|| {
             finish(
                 suite,
@@ -4017,6 +4065,52 @@ GET /api/other
         );
         // nothing left to move
         assert_eq!(promote_writes_to_own_databases(&mut cases), 0);
+    }
+
+    #[test]
+    fn a_get_that_audits_is_a_write_and_a_plain_get_is_not() {
+        // (VEZHA-78 QA) the container log read and the three tunnels write audit rows
+        for path in [
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs?tail=5",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec",
+            "/api/clusters/{cluster_id}/servers/{server_id}/terminal",
+            "/api/clusters/{cluster_id}/servers/{server_id}/vnc",
+        ] {
+            assert!(request_can_write("GET", path), "{path}");
+        }
+        for path in [
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers",
+            "/api/clusters/{cluster_id}/servers/{server_id}/services",
+            "/api/clusters/{cluster_id}/audit",
+            "/api/clusters/{cluster_id}/servers/{server_id}/logs",
+            "/api/clusters/{cluster_id}/servers/{server_id}",
+        ] {
+            assert!(!request_can_write("GET", path), "{path}");
+        }
+        assert!(request_can_write("POST", "/api/clusters"));
+        assert!(request_can_write("DELETE", "/x"));
+        // a shared case of such a GET moves to its own database, a plain GET stays
+        let logs =
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs";
+        let mut cases = vec![
+            case("logs", "GET", logs).shared_db(),
+            case(
+                "services",
+                "GET",
+                "/api/clusters/{cluster_id}/servers/{server_id}/services",
+            )
+            .shared_db(),
+        ];
+        assert_eq!(promote_writes_to_own_databases(&mut cases), 1);
+        assert_eq!(cases[0].db, Db::Own);
+        assert_eq!(cases[1].db, Db::Shared);
+        // and a shared matrix of the route must be listed
+        let matrices =
+            vec![matrix("logs_matrix", &[Actor::Anonymous], Db::Shared).route("GET", logs)];
+        let problems = shared_write_matrix_problems("s", &matrices, &[]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("GET /api/clusters"), "{problems:?}");
     }
 
     #[test]

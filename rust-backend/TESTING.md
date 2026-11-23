@@ -8282,6 +8282,42 @@ F6 a pinned name renamed (`every_pinned_name_of_every_suite_exists`), `collect_f
 F9 a stand-in `metric_samples` without `labels_json` (`the_metrics_stand_in_tables_have_the_columns_of_the_real_schema`).
 Not verified: the new guards were not run against a Windows host (the runs are Linux, in the pinned toolchain image).
 
+**QA of VEZHA-78 (branch `vezha78-qa`).** Re-verified: no production, route, proto, swagger (pin unchanged) or existing
+snapshot change; every changed source file is a `#[cfg(test)]` module; the test list of `1df60c21` against the branch
+(`cargo test -- --list` and `--ignored --list`) differs by additions only (25 plain tests, none removed or renamed). Four
+findings, fixed here:
+
+1. **F4 looked at the method only, and four GET routes write.** A container log read writes one `ContainerLogsRead` audit
+   row per allowed read (VEZHA-217) and the terminal, VNC and docker exec tunnels, opened by a GET, write open and close
+   rows. `request_can_write` now judges the rule "a write never shares a database": 23 GET cases of suite 5 that sat on the
+   shared database move to their own (a case snapshot does not name its database: none changed), and the matrices
+   `get_container_logs` and `get_container_logs_without_an_agent`, which run on the shared database while their snapshot header
+   says the routes do not change it (the three allowed cells of the first leave an audit row behind), are listed in
+   `SHARED_WRITE_MATRICES` with the reason (14 entries now; moving them re-records two headers: the same follow-up).
+   Test `a_get_that_audits_is_a_write_and_a_plain_get_is_not`. The other GET handlers were read: none writes (the
+   forensic, integrity, services, containers, audit, stats, live-telemetry and `auth/me` GETs call no audit or insert).
+2. **`finish` accepted a tier that ran no case.** With no `VEZHA_CASE` filter, `run_suite` over an empty selection was green
+   and checked nothing (a table that lost its cases, a broken tier selection). `finish` now fails it (`ran no case at all`);
+   a filter that selects nothing is still only a warning. The unit test `finish_fails_once_with_the_count_and_every_failure`
+   pins both.
+3. **The reason of `POST /api/clusters` in `SIGNED_IN_USER_ROUTES` was partly false** (it named a licence check and
+   validation: the handler has neither, an empty name and a negative threshold are accepted, see the snapshots). Text
+   corrected; the other five reasons were checked against their handlers (`require_user` only, no role gate).
+4. **F8 matrices had no peer cell.** The Admin x Admin cell was an Admin acting on itself. The fixture's blocked user is a second
+   Admin member of cluster A, so `{blocked_user_id}` is now a fifth target of both rank matrices (the two snapshots of this
+   ticket re-recorded, no older snapshot touched): an Admin demoting a peer Admin by PUT is a 200 (`update_member_role`
+   has no target-rank check, the pinned disagreement of suite 2) and removing one by DELETE is the 403 `0x00020020`.
+
+Planted on a throw-away copy, each caught by exactly the named test: `collect_failures` sorted backwards
+(`failures_of_every_lane_are_collected_and_sorted`), the panic path swallowing the failure
+(`a_panic_inside_a_case_becomes_a_failure_naming_the_case`), `finish` never failing
+(`finish_fails_once_with_the_count_and_every_failure`), `finish` accepting an empty run (the same test), an extra column in
+the stand-in `metric_samples` of `alert_pipeline.rs` (`the_metrics_stand_in_tables_have_the_columns_of_the_real_schema`),
+the `GET /api/clusters` entry of `SIGNED_IN_USER_ROUTES` removed (the guard of suite 2 names the route: its 401s and blocked 403s
+do not count) and a stale entry for a route that has a role denial (`every_route_has_a_recorded_success_and_denial`), the
+method-only F4 rule restored (`a_get_that_audits_is_a_write_and_a_plain_get_is_not`). Stale pins: an independent scan of the
+112 `PINNED_QUESTIONABLE` entries (328 names, `fn` / `mod` / macro arms / snapshot names) found none beyond the two fixed by F6.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

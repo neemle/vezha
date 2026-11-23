@@ -507,10 +507,13 @@ const RANK_ACTORS: &[Actor] = &[
 ];
 
 /// (VEZHA-78 F8) The member a rank-versus-target matrix changes, by rank: the
-/// owner, an Admin member, a Manager member and a Viewer member of cluster A.
-const MEMBER_BY_RANK: [&str; 4] = [
+/// owner, an Admin member (the caller's own row), a SECOND Admin member (a peer: the
+/// fixture's blocked user is an Admin member of cluster A, and it is only the target
+/// here, it never calls: VEZHA-78 QA), a Manager member and a Viewer member of cluster A.
+const MEMBER_BY_RANK: [&str; 5] = [
     "/api/clusters/{cluster_id}/members/{owner_user_id}",
     "/api/clusters/{cluster_id}/members/{admin_user_id}",
+    "/api/clusters/{cluster_id}/members/{blocked_user_id}",
     "/api/clusters/{cluster_id}/members/{manager_user_id}",
     "/api/clusters/{cluster_id}/members/{user_id}",
 ];
