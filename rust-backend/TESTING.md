@@ -3437,7 +3437,7 @@ contains a certificate, a key, the test identity secret or a port.
   (`enrollment_error_oracle`: wrong code, unknown cluster / server, expired code
   all answer alike), the persisted rows (server, trial licence, consumed legacy
   OTP row, the unified `otps` row consumed with it, the join and mint audit rows: VEZHA-167), the attempt limit of the
-  join and reconnect codes (VEZHA-165, see below), free trial licences without a server limit, two joins with one OTP
+  join and reconnect codes (VEZHA-165, see below), the free trial once per customer (VEZHA-164, see below), two joins with one OTP
   (forced deterministically with two replicas held at their first write by a
   table lock, and the unforced race checked for consistency only), bootstrap
   tokens per process, malformed messages. The web API routes (`generate-otp`,
@@ -4324,6 +4324,82 @@ a table lock, five replicas, eight concurrent joins, lost race counted, replaced
 injected at each insert, QA stress tests with `VEZHA166_QA_ROUNDS`, killed connection, unique violation,
 legacy columns, the cluster-deletion lock order) and `grpc_ingress_tests/hello_text_db_tests.rs` (the
 sanitised os and hostname reach the redeem).
+
+### The free trial: once per customer, for one server (VEZHA-164)
+
+**Decision (an ORCHESTRATOR DEFAULT pending the owner's veto; the owner answered "no preference" to the
+question, so this is reversible and nobody has confirmed it).** Before: every `JoinWithOtp` minted a
+30-day Total licence for the cluster owner and assigned it, with no limit on servers per cluster or
+licences per owner, and a deleted server left its licence behind: enrolling, deleting and enrolling
+again was an unlimited supply of free Total licences (13 in the test of VEZHA-49). Now:
+
+* the trial is **per customer** (the cluster's owner) and minted **at most once**: a join mints it only
+  when the owner has no licence marked `is_trial`, past or present, in any state (a trial of a deleted
+  server, or a soft-deleted trial, counts);
+* it is **bound to one server**: it is assigned to the first server only, and the attach statement of
+  the web route (`ASSIGN_LICENSE_SQL`) refuses to put a trial on a second server while another server
+  holds it (answered like an unknown licence);
+* every later join of the customer creates the server (and its `AgentEnroll` audit row) and **no
+  licence**: the server is unlicensed until an Admin issues a licence, like any server without one;
+* deleting the server that holds the trial gives **no new trial** (the licence row stays);
+* a reconnect join is not a join and is unaffected; two customers each get their own trial.
+
+**Enforced in the redeem statement.** `redeem_join_otp_sql` (the single `WITH` statement of VEZHA-166)
+inserts the licence `FROM new_server WHERE NOT EXISTS (SELECT 1 FROM licenses WHERE customer_id = owner
+AND is_trial) ON CONFLICT DO NOTHING`; the assignment follows the licence, the audit row is written
+from the server alone (a join without a trial is still a join) and the statement returns
+`(server_id, license_id, assignment_id)` with the last two NULL when no trial was minted. The step reads
+and inserts licence rows only: it takes no lock on the cluster or the code, so the lock order pinned by
+VEZHA-167 (the cluster's `FOR KEY SHARE` before the code's row) is untouched.
+
+**Schema change (the idempotent start-up SQL, `BUSINESS_SCHEMA_SQL`, no data touched):**
+
+```sql
+ALTER TABLE licenses ADD COLUMN IF NOT EXISTS is_trial BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_one_trial_per_customer ON licenses (customer_id) WHERE is_trial;
+```
+
+The partial unique index is the race backstop: of two joins of one customer that race, both see no trial
+in their snapshot, the second one's licence insert meets the first one's row and `ON CONFLICT DO NOTHING`
+makes it mint nothing; its server is created without a trial and nothing fails
+(`the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors` holds the first trial uncommitted,
+`parallel_first_joins_of_one_customer_mint_exactly_one_trial` runs eight joins of one customer over four
+connections, three rounds).
+
+**Old trials are NOT marked.** No rule tells a trial minted by the join before the column existed from an
+admin's licence with exactly the same fields (Total, one month, 30 days, created by the customer), so no
+existing row is touched (`is_trial` defaults to FALSE) and nothing is guessed. Consequence: a customer
+whose trials were minted before this change can still get ONE more trial on its next join (that one is
+marked), after which the rule holds. Existing trials stay as they are.
+
+**DEPLOY IMPACT (owner note).** (1) Servers that join after the customer's first no longer get a licence,
+so since the VEZHA-160 ingest gate their telemetry is neither stored nor published until an Admin
+licenses them (they are admitted, registered and visible, and the agent is told it is unlicensed).
+Customers who enrolled several servers and relied on each one's free trial will see that at their next
+enrolment. (2) A customer who deletes its servers and enrols again gets no new trial. (3) The
+`licenses` table gets one column and one index at the next start-up (a brief lock for the `ALTER`; with
+`DEFAULT FALSE` no table rewrite). If the index cannot be created (a start-up racing another one) a
+warning is logged and the statement's `NOT EXISTS` still limits the trial, only the race backstop is
+missing until the next start-up.
+
+**How to revert (if the owner vetoes).** Restore the licence insert of `redeem_join_otp_sql` to
+`SELECT ... FROM new_server` with no `WHERE NOT EXISTS` / `ON CONFLICT` / `is_trial`, the audit `FROM
+claimed, new_server, new_assignment` and the final `SELECT id FROM new_assignment`, and drop the guard
+of `ASSIGN_LICENSE_SQL`. Then `DROP INDEX idx_licenses_one_trial_per_customer` by hand (the column may
+stay: it is inert). To change the rule instead (a trial per server, or a limit of N), change the
+`NOT EXISTS` predicate and the index together; the index is per customer by design.
+
+Tests (all in `grpc_ingress_tests.rs`, database tier): `a_customer_gets_one_free_trial_only_whatever_the_joins_and_the_deletions`
+(first join 30-day Total trial assigned to that server, eleven more joins mint nothing and are audited,
+every server and the trial deleted and still none, a second customer gets its own, a reconnect mints
+none), `parallel_first_joins_of_one_customer_mint_exactly_one_trial`,
+`the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors` (also: the index refuses a second
+trial of one customer, an admin's licence is never limited) and
+`a_trial_licence_cannot_be_attached_to_a_second_server_while_the_first_holds_it`.
+**Pins flipped by this change:** `every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers`
+(13 free licences, replaced by the first of the tests above; its row of the findings table is now LOW
+with what is left), plus the per-join licence expectations of the tests that join one owner more than
+once (listed in the commit message).
 
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 

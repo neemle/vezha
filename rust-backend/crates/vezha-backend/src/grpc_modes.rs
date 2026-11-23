@@ -6367,7 +6367,19 @@ struct JoinRedeem<'a> {
 ///   ids, never the code. A failing audit insert fails the statement (nothing is written, the
 ///   code stays usable), the policy of the audit CTEs of the web writes (VEZHA-106).
 ///
-/// The one row returned (the assignment's id) exists if and only if the code was claimed.
+/// * `new_license` is the customer's free 30-day Total trial, minted AT MOST ONCE per owner
+///   (VEZHA-164, an orchestrator default pending the owner's veto, see TESTING.md): only when
+///   the owner has no licence marked `is_trial`, past or present, in any state (a trial of a
+///   deleted server counts). The partial unique index `idx_licenses_one_trial_per_customer`
+///   backs it: of two joins that race, the one that meets the other's row mints nothing
+///   (`ON CONFLICT DO NOTHING`), never fails, and its server is created without a licence
+///   (unlicensed until an admin issues one). The step reads and inserts licence rows only, it
+///   takes no lock on the cluster or the code, so the lock order above is untouched. The
+///   assignment follows the licence, so the trial is bound to this one server.
+///   `audit` reads from the server alone: a join without a trial is still a join.
+///
+/// The one row returned (the server's id, the licence's and the assignment's ids, both NULL
+/// when no trial was minted) exists if and only if the code was claimed.
 fn redeem_join_otp_sql(full_columns: bool) -> String {
     // The trial's dates come from the database, never from the application's clock (VEZHA-180:
     // every licence check compares with the database's `CURRENT_DATE`, so a trial dated by the
@@ -6394,9 +6406,12 @@ fn redeem_join_otp_sql(full_columns: bool) -> String {
            RETURNING id \
          ), new_license AS ( \
            INSERT INTO licenses \
-             (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
-           SELECT $7::uuid, $6::uuid, 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, $6::uuid \
+             (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, \
+              is_trial) \
+           SELECT $7::uuid, $6::uuid, 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, $6::uuid, TRUE \
            FROM new_server \
+           WHERE NOT EXISTS (SELECT 1 FROM licenses WHERE customer_id = $6::uuid AND is_trial) \
+           ON CONFLICT DO NOTHING \
            RETURNING id \
          ), new_assignment AS ( \
            INSERT INTO server_license_assignments \
@@ -6416,16 +6431,20 @@ fn redeem_join_otp_sql(full_columns: bool) -> String {
                   'Server', new_server.id, \
                   jsonb_build_object('serverId', new_server.id::text, \
                                      'clusterId', claimed.cluster_id::text) \
-           FROM claimed, new_server, new_assignment \
+           FROM claimed, new_server \
            RETURNING id \
          ) \
-         SELECT id FROM new_assignment"
+         SELECT new_server.id AS server_id, \
+                (SELECT id FROM new_license) AS license_id, \
+                (SELECT id FROM new_assignment) AS assignment_id \
+         FROM new_server"
     )
 }
 
 /// Spends the stored join code of the cluster and creates the server, its trial licence and the
-/// licence's assignment, all or nothing (VEZHA-166). `Ok(true)`: this call spent the code and
-/// the three rows exist. `Ok(false)`: this call did not (the code was spent by a join that was
+/// licence's assignment, all or nothing (VEZHA-166); the trial only for the owner's first join
+/// (VEZHA-164). `Ok(true)`: this call spent the code and the server exists (with its trial
+/// licence and assignment when the owner had none before). `Ok(false)`: this call did not (the code was spent by a join that was
 /// faster, replaced by a new one, or expired since the check): nothing was written. `Err`: a
 /// statement error; nothing was written and the code is as it was, so a later join with it works.
 ///
@@ -6472,8 +6491,13 @@ async fn redeem_join_otp(client: &Client, join: JoinRedeem<'_>) -> Result<bool, 
             .map_err(db_status)?,
         Err(err) => return Err(db_status(err)),
     };
-    if row.is_some() {
-        info!(server_id = %join.server_id, %license_id, "issued 30-day trial license");
+    if let Some(row) = &row {
+        // the licence id comes back only when this join minted the owner's one trial
+        if row.get::<_, Option<Uuid>>("license_id").is_some() {
+            info!(server_id = %join.server_id, %license_id, "issued 30-day trial license");
+        } else {
+            info!(server_id = %join.server_id, "joined without a trial license (the owner's trial was minted before)");
+        }
     }
     Ok(row.is_some())
 }

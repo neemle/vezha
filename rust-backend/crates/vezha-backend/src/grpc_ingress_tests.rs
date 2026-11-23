@@ -175,8 +175,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM. The IP that geo blocks and the effective IP use is asserted by the client: the agent's own `agent_public_ip` wins over the proxy's `x-forwarded-for`, which wins over the real peer; a header is trusted from any caller (nothing strips it) so an agent in a blocked country says it is elsewhere and is admitted. The check also fails OPEN: no GeoIP database loaded, an IPv6 address against an IPv4 database, an address with no record, and a block table that cannot be read (the query error is swallowed) all admit. Block codes are compared as typed (`de` never matches `DE`). Proof: snapshot rows (the spoof, the no-database row and the dropped tables are rows) (VEZHA-161)",
     ),
     (
-        "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
-        "SEVERITY HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
+        "a_customer_gets_one_free_trial_only_whatever_the_joins_and_the_deletions",
+        "SEVERITY LOW (was HIGH: VEZHA-164 decided the business rule, an ORCHESTRATOR DEFAULT pending the owner's veto, see TESTING.md). The free 30-day Total trial is minted once per customer (the cluster owner) by the join statement itself (`licenses.is_trial`, NOT EXISTS over the owner's trials, a partial unique index as the race backstop whose loser enrols without a trial): the first join gets it, bound to its one server (the attach route refuses to put a trial on a second server while the first holds it), later joins create the server and no licence, deleting servers or the trial gives no new one, another customer gets its own. What is left: (a) trials minted BEFORE the column existed are not marked (no exact rule tells them from an admin's licence), so a customer with old trials can still get one more; (b) a server that joins after the first has no licence and, since VEZHA-160, no telemetry stored until an admin licenses it; (c) a refused attach of a held trial answers like an unknown licence. Proof: tests (VEZHA-164)",
     ),
     (
         "five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused / the_locked_code_is_refused_exactly_like_a_wrong_an_expired_and_an_unknown_one",
@@ -762,6 +762,13 @@ impl World {
             .await;
         assert_eq!(response.status.as_u16(), 200, "{}", response.text());
         response.json()["otp"].as_str().expect("an otp").to_string()
+    }
+
+    /// Forgets every customer's trial (VEZHA-164: the trial is minted once per customer, so a
+    /// test that counts the licences of each of several joins of one owner starts every round
+    /// from an owner who has none; a test of the rule itself never calls this).
+    async fn forget_trials(&self) {
+        self.exec("DELETE FROM licenses WHERE is_trial").await;
     }
 
     /// A join OTP row exactly as `generate_join_otp` writes it (both tables).
@@ -3210,81 +3217,392 @@ async fn the_schema_script_adds_the_attempts_column_to_existing_enrolment_code_t
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers() {
+async fn a_customer_gets_one_free_trial_only_whatever_the_joins_and_the_deletions() {
+    // VEZHA-164 (flipped from `every_join_issues_a_free_thirty_day_total_licence_and_nothing_
+    // limits_the_servers`, which pinned 13 free licences): the 30-day Total trial is minted
+    // once per customer, for the first server; later joins create the server and no licence,
+    // deleting servers (or the trial itself) never gives a new one, and another customer gets
+    // its own.
     let world = World::create().await;
     let enrollment = Enrollment::start(&world.app.state).await;
     let client = enrollment.client().await;
     let owner = world.id("owner_reject");
     let cluster = "c_reject";
-    let licences_before = world
-        .count(&format!(
-            "SELECT count(*) FROM licenses WHERE customer_id = '{owner}'"
-        ))
-        .await;
-    let servers_before = world
-        .count(&format!(
-            "SELECT count(*) FROM servers WHERE cluster_id = '{}'",
-            world.id(cluster)
-        ))
-        .await;
-    // twelve servers in a row into one cluster, each with a fresh OTP (the owner
-    // would generate these one by one); then each is deleted and re-enrolled
-    let mut joined = Vec::new();
-    for round in 0..12 {
+    let trials = |owner: Uuid| {
+        format!("SELECT count(*) FROM licenses WHERE customer_id = '{owner}' AND is_trial")
+    };
+    let all_licences =
+        |owner: Uuid| format!("SELECT count(*) FROM licenses WHERE customer_id = '{owner}'");
+    let licences_before = world.count(&all_licences(owner)).await;
+    // the first join: the trial, bound to that one server
+    world.seed_join_otp(cluster, "333333", FUTURE).await;
+    let first = client
+        .join_with_otp(join_request(world.id(cluster), "333333"))
+        .await
+        .expect("the first join")
+        .server_id;
+    assert_eq!(
+        world.count(&trials(owner)).await,
+        1,
+        "the first join mints the trial"
+    );
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM licenses l JOIN server_license_assignments a ON a.license_id = l.id \
+                 WHERE l.customer_id = '{owner}' AND l.is_trial AND l.level = 'Total' AND l.duration_months = 1 \
+                   AND l.end_date - l.start_date = 30 AND l.created_by_user_id = '{owner}' \
+                   AND a.server_id = '{first}' AND a.deactivated_at IS NULL"
+            ))
+            .await,
+        1,
+        "a 30-day Total trial created by the owner, assigned to the first server and to it only"
+    );
+    // eleven more joins: servers, no licence
+    let mut later = Vec::new();
+    for round in 0..11 {
         world.seed_join_otp(cluster, "333333", FUTURE).await;
         let response = client
             .join_with_otp(join_request(world.id(cluster), "333333"))
             .await
             .unwrap_or_else(|e| panic!("join {round}: {e}"));
-        joined.push(response.server_id);
+        later.push(response.server_id);
     }
-    for id in &joined {
+    assert_eq!(
+        world.count(&all_licences(owner)).await - licences_before,
+        1,
+        "later joins mint no licence"
+    );
+    for id in &later {
+        assert_eq!(
+            world
+                .count(&format!(
+                    "SELECT count(*) FROM server_license_assignments WHERE server_id = '{id}'"
+                ))
+                .await,
+            0,
+            "a later server is unlicensed until an admin issues a licence"
+        );
+        assert_eq!(
+            world
+                .count(&format!("SELECT count(*) FROM servers WHERE id = '{id}'"))
+                .await,
+            1,
+            "and it exists"
+        );
+        assert_eq!(
+            world
+                .count(&format!(
+                    "SELECT count(*) FROM audit_log WHERE action = 'AgentEnroll' AND resource_id = '{id}'"
+                ))
+                .await,
+            1,
+            "and its enrolment is audited like any other"
+        );
+    }
+    // every server is deleted, the trial too (soft delete, the licence delete route's way):
+    // the next join still gets none
+    for id in later.iter().chain(std::iter::once(&first)) {
         world
             .exec(&format!("DELETE FROM servers WHERE id = '{id}'"))
             .await;
     }
+    world
+        .exec(&format!(
+            "UPDATE licenses SET deleted_at = NOW() WHERE customer_id = '{owner}' AND is_trial"
+        ))
+        .await;
     world.seed_join_otp(cluster, "333333", FUTURE).await;
-    client
+    let after_deletion = client
         .join_with_otp(join_request(world.id(cluster), "333333"))
         .await
-        .expect("a thirteenth join after the first twelve were deleted");
-    let licences_after = world
-        .count(&format!(
-            "SELECT count(*) FROM licenses WHERE customer_id = '{owner}'"
-        ))
-        .await;
-    let trials = world
-        .count(&format!(
-            "SELECT count(*) FROM licenses WHERE customer_id = '{owner}' AND level = 'Total' AND duration_months = 1 AND end_date - start_date = 30 AND created_by_user_id = '{owner}'"
-        ))
-        .await;
+        .expect("a join after every server and the trial were deleted")
+        .server_id;
     assert_eq!(
-        licences_after - licences_before,
-        13,
-        "one new licence per join"
-    );
-    assert_eq!(
-        trials, 13,
-        "every one a 30-day Total trial created by the owner"
+        world.count(&trials(owner)).await,
+        1,
+        "deleting the servers or the trial gives no new trial"
     );
     assert_eq!(
         world
             .count(&format!(
-                "SELECT count(*) FROM servers WHERE cluster_id = '{}'",
-                world.id(cluster)
+                "SELECT count(*) FROM server_license_assignments WHERE server_id = '{after_deletion}'"
             ))
             .await,
-        servers_before + 1,
-        "only the last server is left; the licences of the deleted ones stay"
+        0,
+        "the new server is unlicensed"
+    );
+    // a second customer gets a trial of its own
+    let other = world.id("owner_ignore");
+    world.seed_join_otp("c_ignore", "444444", FUTURE).await;
+    client
+        .join_with_otp(join_request(world.id("c_ignore"), "444444"))
+        .await
+        .expect("the other customer's first join");
+    assert_eq!(
+        world.count(&trials(other)).await,
+        1,
+        "another customer, its own trial"
+    );
+    // and a reconnect join mints nothing and touches no licence
+    let total = world
+        .count("SELECT count(*) FROM licenses WHERE is_trial")
+        .await;
+    world.seed_reconnect_otp("s_total", "555555", FUTURE).await;
+    client
+        .reconnect_with_otp(reconnect_request(world.id("s_total"), "555555"))
+        .await
+        .expect("a reconnect join");
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM licenses WHERE is_trial")
+            .await,
+        total,
+        "a reconnect mints no trial"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_first_joins_of_one_customer_mint_exactly_one_trial() {
+    // VEZHA-164: eight clusters of one customer, a code each, joined at the same moment through
+    // four replicas (four connections): whatever the scheduling, all eight servers exist, ONE
+    // trial exists, and nobody fails.
+    let world = World::create().await;
+    let owner = world.id("owner_geo2");
+    let mut replicas = Vec::new();
+    for n in 0..4 {
+        replicas.push(replica_on_own_pool(&world, &format!("trial-replica-{n}"), None).await);
+    }
+    for round in 0..3 {
+        world
+            .exec(&format!(
+                "DELETE FROM licenses WHERE customer_id = '{owner}' AND is_trial;
+                 DELETE FROM clusters WHERE name LIKE 'race-%'"
+            ))
+            .await;
+        let mut clusters = Vec::new();
+        for n in 0..8 {
+            let cluster = Uuid::new_v4();
+            world
+                .exec(&format!(
+                    "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{cluster}', '{owner}', 'race-{n}', 300);
+                     INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ('{cluster}', '777777', {FUTURE});
+                     INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES ('cluster_join', '{cluster}', '777777', {FUTURE});"
+                ))
+                .await;
+            clusters.push(cluster);
+        }
+        let mut racers = Vec::new();
+        for (n, cluster) in clusters.iter().copied().enumerate() {
+            let client = replicas[n % 4].client().await;
+            racers.push(tokio::spawn(async move {
+                client.join_with_otp(join_request(cluster, "777777")).await
+            }));
+        }
+        let results = join_with_progress("a trial racer", racers, NO_PROGRESS, PROGRESS_CAP).await;
+        assert_eq!(results.len(), 8, "round {round}");
+        for result in &results {
+            assert!(result.is_ok(), "round {round}: a join failed: {result:?}");
+        }
+        assert_eq!(
+            world
+                .count(&format!(
+                    "SELECT count(*) FROM licenses WHERE customer_id = '{owner}' AND is_trial"
+                ))
+                .await,
+            1,
+            "round {round}: eight parallel first joins of one customer mint one trial"
+        );
+        assert_eq!(
+            world
+                .count(&format!(
+                    "SELECT count(*) FROM servers s JOIN clusters c ON c.id = s.cluster_id WHERE c.owner_id = '{owner}' AND c.name LIKE 'race-%'"
+                ))
+                .await,
+            8,
+            "round {round}: all eight servers exist"
+        );
+        assert_eq!(
+            world
+                .count(&format!(
+                    "SELECT count(*) FROM server_license_assignments a JOIN licenses l ON l.id = a.license_id WHERE l.customer_id = '{owner}' AND l.is_trial"
+                ))
+                .await,
+            1,
+            "round {round}: the trial is bound to one server"
+        );
+        assert_eq!(
+            world
+                .count("SELECT count(*) FROM audit_log WHERE action = 'AgentEnroll' AND cluster_id IN (SELECT id FROM clusters WHERE name LIKE 'race-%')")
+                .await,
+            8,
+            "round {round}: eight enrolments audited"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors() {
+    // VEZHA-164, the index backstop forced: another transaction holds an UNCOMMITTED trial of the
+    // customer, so the join's NOT EXISTS (which sees committed rows only) passes and its licence
+    // insert meets the held row in the unique index. It waits for that transaction, and when it
+    // commits the join finishes WITHOUT a trial: no error, the server and its audit row exist.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let owner = world.id("owner_ignore");
+    world.seed_join_otp("c_ignore", "888888", FUTURE).await;
+    world
+        .exec(&format!(
+            "BEGIN;
+             INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, is_trial)
+               VALUES (gen_random_uuid(), '{owner}', 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, '{owner}', TRUE);"
+        ))
+        .await;
+    let cluster = world.id("c_ignore");
+    let join = tokio::spawn({
+        let client = client.clone();
+        async move { client.join_with_otp(join_request(cluster, "888888")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    if join.is_finished() {
+        panic!(
+            "the join waits for the transaction that holds the trial: {:?}",
+            join.await
+        );
+    }
+    world.exec("COMMIT").await;
+    let response = join
+        .await
+        .expect("the join task")
+        .expect("the loser of the race does not fail");
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM licenses WHERE customer_id = '{owner}' AND is_trial"
+            ))
+            .await,
+        1,
+        "one trial: the one that won"
     );
     assert_eq!(
         world
             .count(&format!(
-                "SELECT count(*) FROM licenses l WHERE customer_id = '{owner}' AND NOT EXISTS (SELECT 1 FROM server_license_assignments a WHERE a.license_id = l.id) AND created_by_user_id = '{owner}'"
+                "SELECT count(*) FROM server_license_assignments WHERE server_id = '{}'",
+                response.server_id
             ))
             .await,
-        12,
-        "twelve trial licences are left with no assignment but still active"
+        0,
+        "the loser's server has no licence"
+    );
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM audit_log WHERE action = 'AgentEnroll' AND resource_id = '{}'",
+                response.server_id
+            ))
+            .await,
+        1,
+        "its enrolment is audited"
+    );
+    // the index itself: a second trial of one customer cannot be written by any other path
+    let second = world
+        .db
+        .batch_execute(&format!(
+            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, is_trial)
+               VALUES (gen_random_uuid(), '{owner}', 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, '{owner}', TRUE)"
+        ))
+        .await
+        .expect_err("a second trial of one customer is refused by the index");
+    assert_eq!(second.code().map(|c| c.code()), Some("23505"));
+    // an admin's licence (not a trial) is never limited
+    world
+        .exec(&format!(
+            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id)
+               VALUES (gen_random_uuid(), '{owner}', 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, '{owner}')"
+        ))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_trial_licence_cannot_be_attached_to_a_second_server_while_the_first_holds_it() {
+    // VEZHA-164: the trial is bound to ONE server. The attach statement of the web route
+    // (`ASSIGN_LICENSE_SQL`) refuses a held trial for another server like an unknown licence,
+    // accepts the same server again, and an ordinary licence is attached to any number of servers.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let owner = world.id("owner_reject");
+    world.seed_join_otp("c_reject", "333333", FUTURE).await;
+    let first = client
+        .join_with_otp(join_request(world.id("c_reject"), "333333"))
+        .await
+        .expect("the first join")
+        .server_id;
+    let first: Uuid = first.parse().expect("a server id");
+    let trial: Uuid = world
+        .text(&format!(
+            "SELECT id::text FROM licenses WHERE customer_id = '{owner}' AND is_trial"
+        ))
+        .await
+        .parse()
+        .expect("the trial's id");
+    let other = world.id("s_total");
+    let attach = |server: Uuid, licence: Uuid| {
+        let db = &world.db;
+        async move {
+            db.query_opt(
+                crate::ASSIGN_LICENSE_SQL,
+                &[&server, &licence, &Uuid::new_v4(), &owner, &"127.0.0.1"],
+            )
+            .await
+            .expect("the attach statement")
+            .is_some()
+        }
+    };
+    assert!(
+        !attach(other, trial).await,
+        "a second server cannot take the held trial"
+    );
+    assert!(
+        attach(first, trial).await,
+        "the server that holds it can be attached again"
+    );
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM server_license_assignments WHERE license_id = '{trial}' AND server_id = '{other}'"
+            ))
+            .await,
+        0,
+        "the refused attach wrote nothing"
+    );
+    // once nobody holds it (the first server is gone) it can be attached to one server again
+    world
+        .exec(&format!("DELETE FROM servers WHERE id = '{first}'"))
+        .await;
+    assert!(
+        attach(other, trial).await,
+        "a trial nobody holds can be attached"
+    );
+    // an ordinary licence of the customer is not limited
+    let ordinary = Uuid::new_v4();
+    world
+        .exec(&format!(
+            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id)
+               VALUES ('{ordinary}', '{owner}', 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, '{owner}')"
+        ))
+        .await;
+    assert!(
+        attach(other, ordinary).await,
+        "an ordinary licence attaches"
+    );
+    assert!(
+        attach(world.id("s_secret"), ordinary).await,
+        "and to a second server too"
     );
 }
 
@@ -3506,6 +3824,7 @@ async fn eight_concurrent_joins_with_one_otp_create_one_server() {
     for round in 0..3 {
         for shape in ["one connection", "four replicas"] {
             world.seed_join_otp("c_main", "222222", FUTURE).await;
+            world.forget_trials().await;
             let before = probe(&world, main, owner).await;
             let mut clients = Vec::new();
             for n in 0..8 {
@@ -3670,6 +3989,7 @@ async fn a_failure_after_the_code_is_claimed_leaves_no_server_and_the_code_unspe
     let owner = world.id("owner");
     for table in ["servers", "licenses", "server_license_assignments"] {
         world.seed_join_otp("c_main", "222222", FUTURE).await;
+        world.forget_trials().await;
         let before = probe(&world, main, owner).await;
         plant_fault(&world, table, "INSERT", STATEMENT_ERROR).await;
 
@@ -3808,6 +4128,7 @@ async fn n_way_joins_with_one_code_make_one_server_over_one_pool_and_over_severa
         for shape in ["one pool", "twelve pools"] {
             for round in 0..qa_rounds() {
                 world.seed_join_otp("c_main", "222222", FUTURE).await;
+                world.forget_trials().await;
                 let before = probe(&world, main, owner).await;
                 let orphans = join_orphans(&world, main, owner).await;
                 let mut clients = Vec::new();
@@ -3864,6 +4185,7 @@ async fn concurrent_joins_that_must_be_refused_create_nothing() {
                 world.seed_join_otp("c_main", "222222", expires).await;
             }
             for shape in ["one pool", "four pools"] {
+                world.forget_trials().await;
                 let before = probe(&world, main, owner).await;
                 let before_other = probe(&world, other, owner).await;
                 let orphans = join_orphans(&world, main, owner).await;
@@ -3912,6 +4234,7 @@ async fn a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster
         world.seed_join_otp("c_main", "222222", FUTURE).await;
         world.seed_join_otp("c_other", "444444", FUTURE).await;
         let reconnect_code = world.http_reconnect_otp("c_main", server).await;
+        world.forget_trials().await;
         let before = probe(&world, main, owner).await;
         let orphans = join_orphans(&world, main, owner).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(5));
@@ -4298,6 +4621,7 @@ async fn the_legacy_column_variant_of_the_redeem_is_atomic_and_one_code_makes_on
     // a failure at any step leaves nothing and the code unspent
     for table in ["servers", "licenses", "server_license_assignments"] {
         world.seed_join_otp("c_main", "333333", FUTURE).await;
+        world.forget_trials().await;
         let before = probe(&world, main, owner).await;
         plant_fault(&world, table, "INSERT", STATEMENT_ERROR).await;
         let status = client
@@ -13898,7 +14222,10 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "a_client_cannot_tell_a_lost_connection_from_a_failing_statement",
             "an_attempt_whose_answer_was_lost_after_it_was_applied_is_run_again_once_and_the_join_makes_one_server",
             "a_connection_lost_in_the_cluster_lookup_after_the_counted_code_is_one_error_and_no_retry",
-            "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
+            "a_customer_gets_one_free_trial_only_whatever_the_joins_and_the_deletions",
+            "parallel_first_joins_of_one_customer_mint_exactly_one_trial",
+            "the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors",
+            "a_trial_licence_cannot_be_attached_to_a_second_server_while_the_first_holds_it",
             "two_joins_with_one_otp_one_wins_when_their_checks_interleave",
             "every_attempt_a_code_gives_can_race_and_one_wins",
             "eight_concurrent_joins_with_one_otp_create_one_server",
