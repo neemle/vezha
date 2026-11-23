@@ -5920,7 +5920,21 @@ async fn read_account_standing(
             );
             account_status_unavailable()
         })?;
-    match standing.state {
+    account_row_for(standing.state, standing.is_admin, paused)
+}
+
+/// What an account's standing means for a request: the ONE mapping of [`owner_standing::OwnerState`]
+/// to the answer, shared by the database read (`read_account_standing`) and the in-memory twin
+/// (`in_memory_account_standing`), so the two cannot drift. Deleted -> 403 `0x00010016`,
+/// blocked -> 403 `0x00010017`, platform-paused under `PausedRule::Refuse` and not an admin ->
+/// 403 `0x00010029` (the code is spelled as a literal HERE, once: the role-refusal source scan
+/// classifies by it); `Missing` is `AccountRow::Missing`.
+fn account_row_for(
+    state: owner_standing::OwnerState,
+    is_admin: bool,
+    paused: PausedRule,
+) -> Result<AccountRow, ApiError> {
+    match state {
         owner_standing::OwnerState::Missing => Ok(AccountRow::Missing),
         owner_standing::OwnerState::Deleted => {
             Err(ApiError::forbidden(0x00010016, "account has been deleted"))
@@ -5928,17 +5942,11 @@ async fn read_account_standing(
         owner_standing::OwnerState::Blocked => {
             Err(ApiError::forbidden(0x00010017, "account has been blocked"))
         }
-        owner_standing::OwnerState::PlatformPaused
-            if paused == PausedRule::Refuse && !standing.is_admin =>
-        {
-            // the code is spelled as a literal (the role-refusal source scan classifies by it):
-            // 0x00010029 with its fixed text
+        owner_standing::OwnerState::PlatformPaused if paused == PausedRule::Refuse && !is_admin => {
             Err(ApiError::forbidden(0x00010029, ACCOUNT_PAUSED_MESSAGE))
         }
         owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
-            Ok(AccountRow::Stored {
-                is_admin: standing.is_admin,
-            })
+            Ok(AccountRow::Stored { is_admin })
         }
     }
 }
@@ -5959,19 +5967,15 @@ async fn in_memory_account_standing(
     let Some(user) = store.users.get(user_id) else {
         return Ok(AccountRow::Missing);
     };
-    if user.deleted_at.is_some() {
-        return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
-    }
-    if user.blocked_at.is_some() {
-        return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
-    }
-    if user.platform_paused && paused == PausedRule::Refuse && !user.is_admin {
-        // the code is spelled as a literal (the role-refusal source scan classifies by it)
-        return Err(ApiError::forbidden(0x00010029, ACCOUNT_PAUSED_MESSAGE));
-    }
-    Ok(AccountRow::Stored {
-        is_admin: user.is_admin,
-    })
+    // the shared classification and the shared mapping to the answer (`OwnerState::classify`,
+    // `account_row_for`): the same as a database row's
+    let standing = owner_standing::OwnerState::classify(
+        true,
+        user.deleted_at,
+        user.blocked_at,
+        user.platform_paused,
+    );
+    account_row_for(standing, user.is_admin, paused)
 }
 
 async fn exchange_oidc_token(
