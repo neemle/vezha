@@ -186,7 +186,7 @@ fn open_with_a_key_drops_an_unsigned_message_and_counts_it() {
 
 // ---- settings ----
 
-fn settings(pairs: &[(&str, &str)]) -> Result<NatsSettings, String> {
+pub(crate) fn settings(pairs: &[(&str, &str)]) -> Result<NatsSettings, String> {
     let map: HashMap<String, String> = pairs
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

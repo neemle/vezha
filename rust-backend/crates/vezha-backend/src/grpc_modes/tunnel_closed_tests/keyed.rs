@@ -44,18 +44,7 @@ fn keyed_handler_wrappers_read_the_installed_key() {
 mod child {
     use super::*;
 
-    fn message(subject: &str, reply: Option<&str>, payload: Vec<u8>) -> async_nats::Message {
-        let length = payload.len();
-        async_nats::Message {
-            subject: subject.into(),
-            reply: reply.map(Into::into),
-            payload: payload.into(),
-            headers: None,
-            status: None,
-            description: None,
-            length,
-        }
-    }
+    use crate::nats_stub::message;
 
     /// `handle_nats_tunnel` and `handle_nats_command` (the production entry points of the two
     /// listeners) pass the PROCESS-WIDE key to the `_with` handlers: an unsigned message does

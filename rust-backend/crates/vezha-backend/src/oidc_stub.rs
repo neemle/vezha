@@ -425,15 +425,7 @@ async fn serve_admin_token(
     uri: axum::http::Uri,
     body: String,
 ) -> Response {
-    state.admin_calls.lock().unwrap().push(AdminCall {
-        method: "POST".to_string(),
-        path: uri.path().to_string(),
-        authorization: headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-        body,
-    });
+    record_admin_call(&state, "POST", &uri, &headers, body);
     park_if_held(&state, AdminHoldPoint::Token).await;
     let mode = *state.admin_mode.lock().unwrap();
     match mode {
@@ -457,15 +449,7 @@ async fn serve_admin_user(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    state.admin_calls.lock().unwrap().push(AdminCall {
-        method: method.to_string(),
-        path: uri.path().to_string(),
-        authorization: headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-        body,
-    });
+    record_admin_call(&state, method.as_str(), &uri, &headers, body);
     park_if_held(&state, AdminHoldPoint::User).await;
     let mode = *state.admin_mode.lock().unwrap();
     match mode {
