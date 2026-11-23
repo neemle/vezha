@@ -88,6 +88,7 @@ mod client_ip_tests;
 mod cluster_fixture;
 #[cfg(test)]
 mod cluster_owner_deleted_tests;
+mod codes;
 #[cfg(test)]
 mod connection_string_tests;
 mod datetime;
@@ -2755,9 +2756,9 @@ async fn keycloak_set_platform_admin_role(
         ),
         &KeycloakFailure {
             transport_log: "failed to read the platform-admin role in Keycloak",
-            transport_code: 0x00010030,
+            transport_code: codes::ERR_IDP_ROLE_LOOKUP_UNAVAILABLE,
             status_log: "Keycloak platform-admin role lookup failed",
-            status_code: 0x00010031,
+            status_code: codes::ERR_IDP_ROLE_LOOKUP_FAILED,
             status_text: "failed to update user in identity provider",
         },
         &[],
@@ -2766,13 +2767,13 @@ async fn keycloak_set_platform_admin_role(
     let role = keycloak_json(
         response,
         "failed to parse the Keycloak platform-admin role",
-        0x00010032,
+        codes::ERR_IDP_ROLE_UNREADABLE,
     )
     .await?;
     let Some(role_id) = role.get("id").and_then(|id| id.as_str()) else {
         error!("Keycloak platform-admin role has no id");
         return Err(ApiError::internal(
-            0x00010033,
+            codes::ERR_IDP_ROLE_HAS_NO_ID,
             "failed to update user in identity provider",
         ));
     };
@@ -2793,9 +2794,9 @@ async fn keycloak_set_platform_admin_role(
         ),
         &KeycloakFailure {
             transport_log: "failed to change the platform-admin role in Keycloak",
-            transport_code: 0x00010034,
+            transport_code: codes::ERR_IDP_ROLE_MAPPING_UNAVAILABLE,
             status_log: "Keycloak platform-admin role mapping failed",
-            status_code: 0x00010035,
+            status_code: codes::ERR_IDP_ROLE_MAPPING_FAILED,
             status_text: "failed to update user in identity provider",
         },
         &[],
@@ -5762,10 +5763,10 @@ async fn refresh_oidc(
     Ok(oidc_token_to_auth_response(token_response))
 }
 
-/// Code of the refusal `reject_if_blocked_or_deleted` answers (503) when it cannot
-/// read the account status (VEZHA-96). Next free code of the auth family
-/// (0x00010016 / 0x00010017 are its 403 answers, 0x00010027 the last one used).
-const ERR_ACCOUNT_STATUS_UNAVAILABLE: u64 = 0x00010028;
+/// `ERR_ACCOUNT_STATUS_UNAVAILABLE` (`codes.rs`) is the code of the refusal
+/// `reject_if_blocked_or_deleted` answers (503) when it cannot read the account status
+/// (VEZHA-96). Next free code of the auth family (0x00010016 / 0x00010017 are its 403 answers).
+use codes::ERR_ACCOUNT_STATUS_UNAVAILABLE;
 
 /// The uniform answer when the account status cannot be read: no cause in the
 /// body (the cause goes to the log), the same for every user and every route.
@@ -5898,7 +5899,21 @@ async fn read_account_standing(
             );
             account_status_unavailable()
         })?;
-    match standing.state {
+    account_row_for(standing.state, standing.is_admin, paused)
+}
+
+/// What an account's standing means for a request: the ONE mapping of [`owner_standing::OwnerState`]
+/// to the answer, shared by the database read (`read_account_standing`) and the in-memory twin
+/// (`in_memory_account_standing`), so the two cannot drift. Deleted -> 403 `0x00010016`,
+/// blocked -> 403 `0x00010017`, platform-paused under `PausedRule::Refuse` and not an admin ->
+/// 403 `0x00010029` (the code is spelled as a literal HERE, once: the role-refusal source scan
+/// classifies by it); `Missing` is `AccountRow::Missing`.
+fn account_row_for(
+    state: owner_standing::OwnerState,
+    is_admin: bool,
+    paused: PausedRule,
+) -> Result<AccountRow, ApiError> {
+    match state {
         owner_standing::OwnerState::Missing => Ok(AccountRow::Missing),
         owner_standing::OwnerState::Deleted => {
             Err(ApiError::forbidden(0x00010016, "account has been deleted"))
@@ -5906,17 +5921,14 @@ async fn read_account_standing(
         owner_standing::OwnerState::Blocked => {
             Err(ApiError::forbidden(0x00010017, "account has been blocked"))
         }
-        owner_standing::OwnerState::PlatformPaused
-            if paused == PausedRule::Refuse && !standing.is_admin =>
-        {
-            // the code is spelled as a literal (the role-refusal source scan classifies by it):
-            // 0x00010029 with its fixed text
-            Err(ApiError::forbidden(0x00010029, ACCOUNT_PAUSED_MESSAGE))
+        owner_standing::OwnerState::PlatformPaused if paused == PausedRule::Refuse && !is_admin => {
+            Err(ApiError::forbidden(
+                codes::ERR_ACCOUNT_PAUSED,
+                ACCOUNT_PAUSED_MESSAGE,
+            ))
         }
         owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
-            Ok(AccountRow::Stored {
-                is_admin: standing.is_admin,
-            })
+            Ok(AccountRow::Stored { is_admin })
         }
     }
 }
@@ -5937,19 +5949,15 @@ async fn in_memory_account_standing(
     let Some(user) = store.users.get(user_id) else {
         return Ok(AccountRow::Missing);
     };
-    if user.deleted_at.is_some() {
-        return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
-    }
-    if user.blocked_at.is_some() {
-        return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
-    }
-    if user.platform_paused && paused == PausedRule::Refuse && !user.is_admin {
-        // the code is spelled as a literal (the role-refusal source scan classifies by it)
-        return Err(ApiError::forbidden(0x00010029, ACCOUNT_PAUSED_MESSAGE));
-    }
-    Ok(AccountRow::Stored {
-        is_admin: user.is_admin,
-    })
+    // the shared classification and the shared mapping to the answer (`OwnerState::classify`,
+    // `account_row_for`): the same as a database row's
+    let standing = owner_standing::OwnerState::classify(
+        true,
+        user.deleted_at,
+        user.blocked_at,
+        user.platform_paused,
+    );
+    account_row_for(standing, user.is_admin, paused)
 }
 
 async fn exchange_oidc_token(
@@ -6975,9 +6983,7 @@ async fn update_cluster(
             // Check if user is a cluster-level Admin member (VEZHA-81: not of a deleted
             // owner's cluster: the answer below is the non-member's)
             let owner_hides_cluster =
-                owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-                    .await
-                    .map_err(|e| db_error("failed to check cluster owner standing", e))?;
+                cluster_hidden_from_caller_db(client, cluster_id, &auth).await?;
             let is_cluster_admin = !owner_hides_cluster
                 && client
                     .query_opt(
@@ -8767,7 +8773,12 @@ async fn update_alert_rule(
             existing_rule.cluster_id,
             existing_rule.user_id,
             &auth,
-            || ApiError::forbidden(0x00050006, "alert rule update denied"),
+            || {
+                ApiError::forbidden(
+                    codes::ERR_ALERT_RULE_UPDATE_DENIED,
+                    "alert rule update denied",
+                )
+            },
         )
         .await?;
         // After the access check, on the request merged with the stored flags; nothing is
@@ -13088,7 +13099,10 @@ async fn update_user_role(
                 .map_err(|e| db_error("failed to read user for role change", e))?
         };
         if found.is_none() {
-            return Err(ApiError::not_found(0x0008001E, "user not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
+                "user not found",
+            ));
         }
     } else {
         let store = state.store.read().await;
@@ -13097,7 +13111,10 @@ async fn update_user_role(
             .get(&user_id)
             .is_some_and(|user| user.deleted_at.is_none())
         {
-            return Err(ApiError::not_found(0x0008001F, "user not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND_IN_STORE,
+                "user not found",
+            ));
         }
     }
 
@@ -13131,7 +13148,10 @@ async fn update_user_role(
             .map_err(|e| db_error("failed to update user role", e))?;
         let Some(row) = row else {
             refuse_if_target_is_platform_admin(&state, user_id).await?;
-            return Err(ApiError::not_found(0x0008001E, "user not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
+                "user not found",
+            ));
         };
         let user = user_from_row(&row);
 
@@ -13147,7 +13167,12 @@ async fn update_user_role(
         .users
         .get_mut(&user_id)
         .filter(|user| user.deleted_at.is_none())
-        .ok_or_else(|| ApiError::not_found(0x0008001F, "user not found"))?;
+        .ok_or_else(|| {
+            ApiError::not_found(
+                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND_IN_STORE,
+                "user not found",
+            )
+        })?;
 
     user.is_admin = payload.is_platform_admin;
     Ok(Json(admin_user_to_response(user)))
@@ -13193,7 +13218,10 @@ async fn refuse_if_target_is_platform_admin(
     target: Uuid,
 ) -> Result<(), ApiError> {
     if target_is_platform_admin(state, target).await? {
-        return Err(ApiError::forbidden(0x00080042, PEER_ADMIN_REFUSED_TEXT));
+        return Err(ApiError::forbidden(
+            codes::ERR_PEER_PLATFORM_ADMIN,
+            PEER_ADMIN_REFUSED_TEXT,
+        ));
     }
     Ok(())
 }
@@ -13295,7 +13323,10 @@ async fn admin_block_customer(
     {
         // absent, or promoted since the check above
         refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080022, "customer not found"));
+        return Err(ApiError::not_found(
+            codes::ERR_BLOCK_CUSTOMER_NOT_FOUND,
+            "customer not found",
+        ));
     }
 
     // Keycloak FIRST: a failure here changes nothing in the database.
@@ -13321,7 +13352,10 @@ async fn admin_block_customer(
         // The row vanished or was promoted between the read and the write (an admin promotion
         // is outside this lock; the statement skips admins).
         refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080022, "customer not found"));
+        return Err(ApiError::not_found(
+            codes::ERR_BLOCK_CUSTOMER_NOT_FOUND,
+            "customer not found",
+        ));
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -13349,7 +13383,10 @@ async fn admin_unblock_customer(
     )
     .await?
     {
-        return Err(ApiError::not_found(0x00080024, "customer not found"));
+        return Err(ApiError::not_found(
+            codes::ERR_UNBLOCK_CUSTOMER_NOT_FOUND,
+            "customer not found",
+        ));
     }
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
@@ -13369,7 +13406,10 @@ async fn admin_unblock_customer(
             .map_err(|e| db_error("failed to unblock customer", e))?
     };
     if row.is_none() {
-        return Err(ApiError::not_found(0x00080024, "customer not found"));
+        return Err(ApiError::not_found(
+            codes::ERR_UNBLOCK_CUSTOMER_NOT_FOUND,
+            "customer not found",
+        ));
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -13408,7 +13448,10 @@ async fn admin_delete_customer(
     {
         // As in `admin_block_customer`.
         refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080027, "customer not found"));
+        return Err(ApiError::not_found(
+            codes::ERR_DELETE_CUSTOMER_NOT_FOUND,
+            "customer not found",
+        ));
     }
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
@@ -13431,7 +13474,10 @@ async fn admin_delete_customer(
     if row.is_none() {
         // As in `admin_block_customer`: the statement skips admins.
         refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080027, "customer not found"));
+        return Err(ApiError::not_found(
+            codes::ERR_DELETE_CUSTOMER_NOT_FOUND,
+            "customer not found",
+        ));
     }
 
     // Evict from the in-memory store so subsequent reads reflect the tombstone.
@@ -14034,11 +14080,11 @@ async fn get_cluster_my_role(
             .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
 
         // VEZHA-81: a deleted owner's cluster answers as to a non-member
-        if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-            .await
-            .map_err(|e| db_error("failed to check cluster owner standing", e))?
-        {
-            return Err(ApiError::forbidden(0x00020036, "cluster access denied"));
+        if cluster_hidden_from_caller_db(client, cluster_id, &auth).await? {
+            return Err(ApiError::forbidden(
+                codes::ERR_CLUSTER_ACCESS_DENIED,
+                "cluster access denied",
+            ));
         }
         if owner_id == auth.user_id {
             return Ok(Json(ClusterMyRoleResponse {
@@ -14056,7 +14102,10 @@ async fn get_cluster_my_role(
             .map_err(|e| db_error("failed to load member role", e))?;
         let role = member_row.map(|r| r.get::<_, String>("role"));
         if role.is_none() && !auth.is_admin {
-            return Err(ApiError::forbidden(0x00020036, "cluster access denied"));
+            return Err(ApiError::forbidden(
+                codes::ERR_CLUSTER_ACCESS_DENIED,
+                "cluster access denied",
+            ));
         }
         return Ok(Json(ClusterMyRoleResponse {
             role,
@@ -14070,7 +14119,10 @@ async fn get_cluster_my_role(
         .get(&cluster_id)
         .ok_or_else(|| ApiError::not_found(0x00020037, "cluster not found"))?;
     if cluster_owner_hidden_in_store(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00020038, "cluster access denied"));
+        return Err(ApiError::forbidden(
+            codes::ERR_CLUSTER_ACCESS_DENIED_IN_STORE,
+            "cluster access denied",
+        ));
     }
     if cluster.owner_id == auth.user_id {
         return Ok(Json(ClusterMyRoleResponse {
@@ -14084,7 +14136,10 @@ async fn get_cluster_my_role(
         .and_then(|m| m.get(&auth.user_id))
         .cloned();
     if role.is_none() && !auth.is_admin {
-        return Err(ApiError::forbidden(0x00020038, "cluster access denied"));
+        return Err(ApiError::forbidden(
+            codes::ERR_CLUSTER_ACCESS_DENIED_IN_STORE,
+            "cluster access denied",
+        ));
     }
     Ok(Json(ClusterMyRoleResponse {
         role,
@@ -14991,7 +15046,7 @@ async fn update_alert_rule_group(
         meta.get::<_, Uuid>("cluster_id"),
         group_user_id,
         &auth,
-        || ApiError::forbidden(0x0005001B, "group update denied"),
+        || ApiError::forbidden(codes::ERR_GROUP_UPDATE_DENIED, "group update denied"),
     )
     .await?;
 
@@ -15068,7 +15123,7 @@ async fn delete_alert_rule_group(
     })?;
     // VEZHA-125: the one ownership rule of rules, groups and favorites
     require_may_modify_cluster_object_db(client, group_cluster, group_user_id, &auth, || {
-        ApiError::forbidden(0x0005001E, "group delete denied")
+        ApiError::forbidden(codes::ERR_GROUP_DELETE_DENIED, "group delete denied")
     })
     .await?;
 
@@ -15332,7 +15387,7 @@ async fn delete_process_favorite(
     })?;
     // VEZHA-125: the one ownership rule of rules, groups and favorites
     require_may_modify_cluster_object_db(client, fav_cluster, fav_user_id, &auth, || {
-        ApiError::forbidden(0x000F0009, "favorite delete denied")
+        ApiError::forbidden(codes::ERR_FAVORITE_DELETE_DENIED, "favorite delete denied")
     })
     .await?;
 
@@ -16467,8 +16522,9 @@ async fn stream_historical_metrics(
 // ─────────────────────────────────────────────────────────────────
 
 async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
-    let token = extract_bearer_token(headers)
-        .ok_or_else(|| ApiError::unauthorized(0x00010023, "missing bearer token"))?;
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
+    })?;
     require_user_from_token(state, token).await
 }
 
@@ -16487,8 +16543,9 @@ async fn require_user_allowing_paused(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<AuthContext, ApiError> {
-    let token = extract_bearer_token(headers)
-        .ok_or_else(|| ApiError::unauthorized(0x00010023, "missing bearer token"))?;
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
+    })?;
     let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(AuthContext {
@@ -16953,10 +17010,7 @@ async fn has_cluster_access_db(
     }
     // VEZHA-81: a deleted owner's cluster is the non-member answer for everybody but a
     // platform admin (the one read `get_caller_cluster_role_db` also stands on).
-    if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-        .await
-        .map_err(|err| db_error("failed to check cluster owner standing", err))?
-    {
+    if cluster_hidden_from_caller_db(client, cluster_id, auth).await? {
         return Ok(false);
     }
     if owner_id == auth.user_id {
@@ -17004,10 +17058,7 @@ async fn get_member_role_db(
     }
     // VEZHA-81: as in `has_cluster_access_db`, a deleted owner's cluster has no role for anybody
     // but a platform admin.
-    if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
-        .await
-        .map_err(|err| db_error("failed to check cluster owner standing", err))?
-    {
+    if cluster_hidden_from_caller_db(client, cluster_id, auth).await? {
         return Ok(None);
     }
     if owner_id == auth.user_id {
@@ -17841,6 +17892,21 @@ fn refuse_role(
 ) -> ApiError {
     log_role_refusal(auth, resource, required, caller, code);
     ApiError::forbidden(code, text)
+}
+
+/// VEZHA-81, database form of the hidden-owner question for the handlers and helpers that cannot
+/// take the rank of [`get_caller_cluster_role_db`] (they answer a role string, a bool, a 403 of
+/// their own, or admit grant holders differently): is the cluster hidden from the caller because
+/// its owner is deleted? The one place that maps a failed read (500 "failed to check cluster
+/// owner standing"); the rule itself is [`owner_standing::cluster_hidden_from_caller`].
+async fn cluster_hidden_from_caller_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+) -> Result<bool, ApiError> {
+    owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
+        .await
+        .map_err(|e| db_error("failed to check cluster owner standing", e))
 }
 
 /// Returns the caller's cluster role rank via DB lookup.
@@ -20767,9 +20833,10 @@ fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiEr
     }))
 }
 
-/// Code of the 503 the remote-session gate answers when it cannot read the server's paused flag
-/// or its licence (VEZHA-146): the gate fails closed, it never opens a session on a guess.
-const ERR_REMOTE_SESSION_GATE_UNAVAILABLE: u64 = 0x000B0011;
+/// `ERR_REMOTE_SESSION_GATE_UNAVAILABLE` (`codes.rs`) is the code of the 503 the remote-session
+/// gate answers when it cannot read the server's paused flag or its licence (VEZHA-146): the gate
+/// fails closed, it never opens a session on a guess.
+use codes::ERR_REMOTE_SESSION_GATE_UNAVAILABLE;
 
 /// The gate of the three remote-control sessions (terminal, VNC, docker exec; VEZHA-146, an
 /// orchestrator default pending owner veto, see TESTING.md): the server must not be paused by the
@@ -20787,11 +20854,14 @@ async fn require_remote_session_allowed(state: &AppState, server_id: Uuid) -> Re
         let store = state.store.read().await;
         return match store.servers.get(&server_id) {
             Some(server) if server.platform_paused => Err(ApiError::forbidden(
-                0x000B000F,
+                codes::ERR_REMOTE_SESSION_SERVER_PAUSED,
                 "Remote-control sessions are not available on a paused server",
             )),
             Some(_) => Ok(()),
-            None => Err(ApiError::not_found(0x00030025, "Server not found")),
+            None => Err(ApiError::not_found(
+                codes::ERR_SERVER_NOT_FOUND_IN_STORE,
+                "Server not found",
+            )),
         };
     };
     let client_guard = pool.get().await?;
@@ -20810,7 +20880,12 @@ async fn require_remote_session_allowed(state: &AppState, server_id: Uuid) -> Re
         .await
     {
         Ok(Some(row)) => row.get::<_, bool>("platform_paused"),
-        Ok(None) => return Err(ApiError::not_found(0x00030024, "Server not found")),
+        Ok(None) => {
+            return Err(ApiError::not_found(
+                codes::ERR_SERVER_NOT_FOUND,
+                "Server not found",
+            ));
+        }
         Err(err) => {
             warn!(%server_id, error = %error_chain(&err), "paused lookup failed; answering 503");
             return Err(unavailable());
@@ -20818,14 +20893,14 @@ async fn require_remote_session_allowed(state: &AppState, server_id: Uuid) -> Re
     };
     if paused {
         return Err(ApiError::forbidden(
-            0x000B000F,
+            codes::ERR_REMOTE_SESSION_SERVER_PAUSED,
             "Remote-control sessions are not available on a paused server",
         ));
     }
     match try_effective_license_level(client, server_id).await {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(ApiError::forbidden(
-            0x000B0010,
+            codes::ERR_REMOTE_SESSION_NO_LICENCE,
             "An active license is required for remote-control sessions on this server",
         )),
         Err(err) => {
@@ -23640,11 +23715,17 @@ async fn lookup_server_cluster(
                 ApiError::internal(0x00030023, "database error")
             })?;
         let Some(record) = row else {
-            return Err(ApiError::not_found(0x00030024, "Server not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_SERVER_NOT_FOUND,
+                "Server not found",
+            ));
         };
         let cluster_id: Uuid = record.get("cluster_id");
         if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
-            return Err(ApiError::not_found(0x00030024, "Server not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_SERVER_NOT_FOUND,
+                "Server not found",
+            ));
         }
         return Ok(cluster_id);
     }
@@ -23653,9 +23734,14 @@ async fn lookup_server_cluster(
         .servers
         .get(&server_id)
         .map(|s| s.cluster_id)
-        .ok_or_else(|| ApiError::not_found(0x00030025, "Server not found"))?;
+        .ok_or_else(|| {
+            ApiError::not_found(codes::ERR_SERVER_NOT_FOUND_IN_STORE, "Server not found")
+        })?;
     if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
-        return Err(ApiError::not_found(0x00030025, "Server not found"));
+        return Err(ApiError::not_found(
+            codes::ERR_SERVER_NOT_FOUND_IN_STORE,
+            "Server not found",
+        ));
     }
     Ok(cluster_id)
 }
@@ -23672,8 +23758,9 @@ enum LookupFailure {
     Surface,
 }
 
-/// Code of the error a lookup that failed answers in [`LookupFailure::Surface`] mode.
-const ERR_MEMBERSHIP_LOOKUP_FAILED: u64 = 0x00030026;
+/// `ERR_MEMBERSHIP_LOOKUP_FAILED` (`codes.rs`) is the code of the error a lookup that failed
+/// answers in [`LookupFailure::Surface`] mode.
+use codes::ERR_MEMBERSHIP_LOOKUP_FAILED;
 
 impl LookupFailure {
     /// `Ok(())`: carry on as if the lookup had found nothing; `Err`: give the error up.
