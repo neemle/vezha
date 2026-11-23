@@ -69,7 +69,7 @@ session_id changed after signing (the HMAC covers it)
       hub: not registered
 
 version, hostname and PUBLIC IP changed after signing (not covered by the HMAC)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.77 pinned_ip=""
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="tampered" arch="x86_64" last_ip=198.51.100.77 has_gui=Some(false) last_seen_at=set

@@ -329,7 +329,7 @@ const GRPC_MODES_SOURCE: &str = include_str!("../grpc_modes.rs");
 /// comment lines.
 fn production() -> String {
     let end = GRPC_MODES_SOURCE
-        .find("#[cfg(test)]\nmod ip_resolution_tests {")
+        .find("#[cfg(test)]\nmod ip_resolution_tests;")
         .expect("the test module marker exists");
     GRPC_MODES_SOURCE[..end]
         .lines()

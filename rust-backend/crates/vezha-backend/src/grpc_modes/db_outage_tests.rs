@@ -479,7 +479,7 @@ const GRPC_MODES_SOURCE: &str = include_str!("../grpc_modes.rs");
 /// added after the last one), without the comment lines.
 fn production_source() -> String {
     let end = GRPC_MODES_SOURCE
-        .find("#[cfg(test)]\nmod ip_resolution_tests {")
+        .find("#[cfg(test)]\nmod ip_resolution_tests;")
         .expect("the test module marker exists");
     let resume_marker = "#[cfg(test)]\nmod db_outage_tests;";
     let resume = GRPC_MODES_SOURCE

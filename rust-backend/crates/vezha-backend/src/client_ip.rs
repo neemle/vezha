@@ -39,6 +39,14 @@
 //! throttle bucket for all of them and the proxy in every audit row. That is why a header
 //! that arrives while the count is 0 is logged (rate limited): it means the setting is
 //! probably missing.
+//!
+//! A second rule lives here for the one place where the address decides ACCESS (VEZHA-161: the
+//! geo blocks of the agent ingress): [`TrustedProxies`]. It is a set of networks
+//! (`TRUSTED_PROXY_CIDRS`, default loopback + RFC 1918 + IPv6 unique-local) and not a hop count:
+//! the address is the TCP peer, or, when the peer is inside the set, the right-most
+//! `X-Forwarded-For` entry that is not inside it. It shares the parsing of the entries
+//! ([`parse_address`], the bounded right-to-left walk) with the count rule above and, like it,
+//! never reads anything the client says of itself (`agent_public_ip` is not an input).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -368,22 +376,263 @@ fn forwarded_for_hop(headers: &HeaderMap, from_right: usize) -> Option<IpAddr> {
     if from_right == 0 || from_right > MAX_TRUSTED_PROXY_COUNT {
         return None;
     }
-    let mut seen = 0;
-    for line in headers.get_all(FORWARDED_FOR).iter().rev() {
-        // The line is split on its BYTES, not through `to_str`: a byte outside plain ASCII
-        // anywhere in the line (the caller may write one in an entry LEFT of the proxy's own)
-        // makes `to_str` fail for the whole line, which would throw away the entry the proxy
-        // appended and hand the request the proxy's own address (VEZHA-209 QA). Only the
-        // entry that is counted has to be text.
-        for entry in line.as_bytes().rsplit(|byte| *byte == b',') {
-            seen += 1;
-            if seen == from_right {
-                if entry.len() > MAX_ENTRY_LEN {
-                    return None;
+    forwarded_entries_from_right(headers)
+        .nth(from_right - 1)
+        .and_then(entry_address)
+}
+
+/// The entries of `X-Forwarded-For` from the right (the last written first), across all the
+/// header lines of the request, each as the raw bytes between two commas. The line is split on
+/// its BYTES, not through `to_str`: a byte outside plain ASCII anywhere in the line (the caller
+/// may write one in an entry LEFT of the proxy's own) makes `to_str` fail for the whole line,
+/// which would throw away the entry the proxy appended and hand the request the proxy's own
+/// address (VEZHA-209 QA). Only an entry that is looked at has to be text. Lazy: a caller that
+/// stops early never touches the rest.
+fn forwarded_entries_from_right(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .rev()
+        .flat_map(|line| line.as_bytes().rsplit(|byte| *byte == b','))
+}
+
+/// An entry of `X-Forwarded-For` as an address: `None` when it is longer than any address can
+/// be, is not text, or is not an address.
+fn entry_address(entry: &[u8]) -> Option<IpAddr> {
+    if entry.len() > MAX_ENTRY_LEN {
+        return None;
+    }
+    std::str::from_utf8(entry).ok().and_then(parse_address)
+}
+
+/// Most entries of `X-Forwarded-For` (from the right) that [`TrustedProxies::client_address`]
+/// reads before it gives up: a chain longer than this is not a chain of our proxies.
+pub(crate) const MAX_FORWARDED_ENTRIES: usize = 32;
+
+/// The environment variable of [`TrustedProxies`] (VEZHA-161).
+pub(crate) const TRUSTED_PROXY_CIDRS_KEY: &str = "TRUSTED_PROXY_CIDRS";
+
+/// What [`TrustedProxies`] trusts when the variable is unset or blank: loopback, the RFC 1918
+/// private ranges and the IPv6 unique-local range, which is what a reverse proxy inside the
+/// stack presents to the backend.
+pub(crate) const DEFAULT_TRUSTED_PROXY_CIDRS: &str =
+    "127.0.0.0/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7";
+
+/// One network: an address and the number of leading bits that count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cidr {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let (address, prefix) = match text.split_once('/') {
+            Some((address, prefix)) => (address.trim(), Some(prefix.trim())),
+            None => (text, None),
+        };
+        let network = address
+            .parse::<IpAddr>()
+            .map_err(|_| format!("{text:?} is not an address or a network (a.b.c.d/n, x::/n)"))?
+            .to_canonical();
+        let width: u8 = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => width,
+            Some(prefix) => {
+                let prefix = prefix
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|prefix| *prefix <= width)
+                    .ok_or_else(|| {
+                        format!("{text:?}: the prefix must be a whole number from 1 to {width}")
+                    })?;
+                // VEZHA-161 TL review (F3): a /0 trusts every address of its family, so every
+                // peer would be a proxy and the left-most entry (client-controlled) would decide.
+                // A single address is /32 or /128 and stays valid.
+                if prefix == 0 {
+                    return Err(format!(
+                        "{text:?}: a prefix of 0 would trust every address and let any caller choose \
+                         its own address; name the proxies (a single address is /{width})"
+                    ));
                 }
-                return std::str::from_utf8(entry).ok().and_then(parse_address);
+                prefix
             }
+        };
+        Ok(Self { network, prefix })
+    }
+
+    /// Is every address of this network inside `outer`?
+    fn within(&self, outer: &Cidr) -> bool {
+        outer.prefix <= self.prefix && outer.contains(self.network)
+    }
+
+    fn contains(&self, address: IpAddr) -> bool {
+        match (self.network, address.to_canonical()) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => masked_equal(
+                u128::from(u32::from(network)),
+                u128::from(u32::from(address)),
+                32,
+                self.prefix,
+            ),
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                masked_equal(u128::from(network), u128::from(address), 128, self.prefix)
+            }
+            _ => false,
         }
+    }
+}
+
+/// Do the first `prefix` bits of two `width`-bit numbers agree?
+fn masked_equal(a: u128, b: u128, width: u8, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let shift = u32::from(width - prefix);
+    (a >> shift) == (b >> shift)
+}
+
+/// The reverse proxies whose `X-Forwarded-For` this process believes (`TRUSTED_PROXY_CIDRS`,
+/// VEZHA-161), and the rule that finds the client behind them. The address of a client that
+/// decides an ACCESS question (the geo blocks of the agent ingress) is never one the client
+/// says of itself: it is the TCP peer, or, when the peer is itself one of these proxies, the
+/// right-most entry of `X-Forwarded-For` that is NOT one of these proxies (every entry to its
+/// right was written by our own proxies, every entry to its left by whoever the client says).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrustedProxies {
+    networks: Vec<Cidr>,
+}
+
+impl Default for TrustedProxies {
+    fn default() -> Self {
+        Self::parse(DEFAULT_TRUSTED_PROXY_CIDRS).expect("the built-in default set parses")
+    }
+}
+
+impl TrustedProxies {
+    /// A comma separated list of addresses and networks. `none` (alone) trusts no proxy: the TCP
+    /// peer is always the client. Anything that is not a list of those is an error: a typo that
+    /// silently trusted nothing (or everything) would change who decides an access question.
+    pub(crate) fn parse(list: &str) -> Result<Self, String> {
+        let list = list.trim();
+        if list.eq_ignore_ascii_case("none") {
+            return Ok(Self {
+                networks: Vec::new(),
+            });
+        }
+        let mut networks = Vec::new();
+        for item in list.split(',') {
+            if item.trim().is_empty() {
+                return Err(format!(
+                    "{TRUSTED_PROXY_CIDRS_KEY} has an empty item in {list:?}"
+                ));
+            }
+            networks.push(
+                Cidr::parse(item).map_err(|why| format!("{TRUSTED_PROXY_CIDRS_KEY}: {why}"))?,
+            );
+        }
+        Ok(Self { networks })
+    }
+
+    /// The value of `TRUSTED_PROXY_CIDRS`: unset or blank is the default set.
+    pub(crate) fn from_env_value(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|value| !value.is_empty()) {
+            None => Ok(Self::default()),
+            Some(list) => Self::parse(list),
+        }
+    }
+
+    /// Is `address` one of the trusted proxies?
+    pub(crate) fn trusts(&self, address: IpAddr) -> bool {
+        self.networks
+            .iter()
+            .any(|network| network.contains(address))
+    }
+
+    /// How many networks are trusted (for the line logged at start).
+    pub(crate) fn len(&self) -> usize {
+        self.networks.len()
+    }
+
+    /// The configured networks that are NOT entirely inside the default private set (loopback,
+    /// RFC 1918, unique-local), as text. An operator who trusts a public proxy has opted into
+    /// believing its `X-Forwarded-For`, and should see that once at start (VEZHA-161 TL review,
+    /// F3).
+    pub(crate) fn networks_outside_the_private_set(&self) -> Vec<String> {
+        let private = Self::default();
+        self.networks
+            .iter()
+            .filter(|network| !private.networks.iter().any(|inner| network.within(inner)))
+            .map(|network| format!("{}/{}", network.network, network.prefix))
+            .collect()
+    }
+
+    /// The line logged once at start when `TRUSTED_PROXY_CIDRS` names networks outside the
+    /// default private set; `None` when there is nothing to say.
+    pub(crate) fn public_networks_warning(&self) -> Option<String> {
+        let outside = self.networks_outside_the_private_set();
+        if outside.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{TRUSTED_PROXY_CIDRS_KEY} trusts networks outside the private ranges ({}): the \
+             X-Forwarded-For written by those addresses is believed when the agent ingress places a \
+             hello for its geo checks. Any caller from them can choose the address it is judged by",
+            outside.join(", ")
+        ))
+    }
+
+    /// The client behind a request that arrived from `peer` with `headers`:
+    ///
+    /// * no peer: no address (`None`);
+    /// * a peer that is not trusted is the client; its `X-Forwarded-For` is ignored;
+    /// * a trusted peer: the entries are read from the right, the first one that is not trusted
+    ///   is the client. When every entry is trusted (a client inside the private ranges behind a
+    ///   proxy) the left-most one is. With no entry the peer is the client. An entry that is
+    ///   not an address, or a chain longer than [`MAX_FORWARDED_ENTRIES`] with no client in it,
+    ///   gives `None`: the proxy is not the client, so it is not guessed.
+    pub(crate) fn client_address(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Option<IpAddr> {
+        let peer = peer?.to_canonical();
+        if !self.trusts(peer) {
+            return Some(peer);
+        }
+        let mut leftmost = None;
+        for (seen, entry) in forwarded_entries_from_right(headers).enumerate() {
+            if seen == MAX_FORWARDED_ENTRIES {
+                return None;
+            }
+            let address = entry_address(entry)?;
+            if !self.trusts(address) {
+                return Some(address);
+            }
+            leftmost = Some(address);
+        }
+        Some(leftmost.unwrap_or(peer))
+    }
+}
+
+/// The line logged once at start when `TRUSTED_PROXY_COUNT` is more than 1 and
+/// `TRUSTED_PROXY_CIDRS` is unset (VEZHA-161 TL review, F4): the per-peer limits count that many
+/// hops from the right of `X-Forwarded-For`, but the geo check of a hello judges the right-most
+/// entry that is not in the default private set, which is another entry as soon as one of the
+/// proxies of the chain has a public address. `None` when there is nothing to say.
+pub(crate) fn proxy_chain_warning(
+    trusted_proxy_count: usize,
+    cidrs_raw: Option<&str>,
+) -> Option<String> {
+    let unset = cidrs_raw.map(str::trim).is_none_or(str::is_empty);
+    if trusted_proxy_count > 1 && unset {
+        return Some(format!(
+            "TRUSTED_PROXY_COUNT is {trusted_proxy_count} and {TRUSTED_PROXY_CIDRS_KEY} is unset: the \
+             per-peer limits count {trusted_proxy_count} hops from the right of X-Forwarded-For, \
+             but the geo check of a hello judges the right-most entry outside the default private \
+             ranges (loopback, RFC 1918, unique-local). If a proxy of the chain has a public \
+             address, set {TRUSTED_PROXY_CIDRS_KEY} to the proxies' addresses"
+        ));
     }
     None
 }
