@@ -351,6 +351,13 @@ const POSTGRES_READS: &[&str] = &[
     "2025-01-01T03:00:00.4999999Z",
     "2025-01-01T03:00:00.9999999Z",
     "2025-01-01T02:59:59.9999995Z",
+    // rows sit exactly on the hour (odd n) or half a second after it (even n): the instants of the
+    // rows themselves are bounds, so `>=` / `<=` against `>` / `<` shows
+    "2025-01-01T01:00:00Z",
+    "2025-01-01T02:00:00.5Z",
+    "2025-01-01T04:00:00.499999Z",
+    "2025-01-01T04:00:00.5Z",
+    "2025-01-01T04:00:00.5000001Z",
     "2025-01-01T00:00:00Z",
     "2025-01-01T08:30:00+05:30",
     "2025-01-01T10:45:00+07:45",
@@ -368,7 +375,8 @@ async fn qa193_the_database_store_answers_every_bound_like_the_memory_store_and_
     super::s2_vezha91::sql(
         &built,
         "UPDATE app_users u SET created_at = TIMESTAMPTZ '2025-01-01 00:00:00+00' \
-                + (r.n || ' hours')::interval + (r.n || ' milliseconds')::interval \
+                + (r.n || ' hours')::interval \
+                + (CASE WHEN r.n % 2 = 0 THEN '500 milliseconds' ELSE '0' END)::interval \
            FROM (SELECT id, row_number() OVER (ORDER BY email) AS n FROM app_users) r \
           WHERE u.id = r.id",
     )

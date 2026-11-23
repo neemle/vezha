@@ -121,6 +121,15 @@ run "plain: zero tests fail" plain 1 "ran 0 tests"
 fresh; plain_prints "Finished test profile" "running 0 tests"
 run "plain: no 'test result:' line at all fails" plain 1 "no 'test result:' line at all"
 
+fresh; plain_prints "test result: ok. lots passed; 0 failed; 0 ignored"
+run "plain: a result line with no number fails closed (no test counted)" plain 1 "ran 0 tests"
+
+fresh; plain_prints "$(result ok $((plain_floor - 1)) 0)" "test result: ok. many passed; 0 failed; 0 ignored"
+run "plain: an unreadable result line adds nothing (the rest is below the floor)" plain 1 "below the committed floor"
+
+fresh; plain_prints "     Running unittests src/main.rs" "$(result ok $((plain_floor - 3)) 0)" "   Doc-tests vezha_common" "$(result ok 0 0 2)" "$(result ok 3 0)"
+run "plain: doc-test and extra binaries' result lines are summed" plain 0 "plain: ${plain_floor} passed (floor ${plain_floor}) in 3 test binaries"
+
 fresh; plain_prints "test tests::boom ... FAILED" "$(result FAILED $((plain_floor - 1)) 1)"
 run "plain: a failing test (cargo exits 101) fails" plain 1 "FAILED (exit 101)" FAKE_RC=101
 
