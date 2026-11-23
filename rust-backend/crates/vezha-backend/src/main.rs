@@ -13106,7 +13106,10 @@ async fn update_user_role(
                 .map_err(|e| db_error("failed to read user for role change", e))?
         };
         if !found.is_live() {
-            return Err(ApiError::not_found(codes::ERR_ROLE_CHANGE_USER_NOT_FOUND, "user not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
+                "user not found",
+            ));
         }
     } else {
         let store = state.store.read().await;
