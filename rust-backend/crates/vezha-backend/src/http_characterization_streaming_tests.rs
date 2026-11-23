@@ -88,8 +88,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "`read_telemetry_from_redis` does a Redis `GET` of a protobuf sample; the Redis stub (suite 4) speaks only the evaluator's HMGET / HSET / EXPIRE, so only the hub path (this node's agent) and the no-sample answer are recorded",
     ),
     (
-        "hub errors: `Agent not connected` 502 0x000D0012, `Send to agent failed` 500 0x000D0008",
-        "each needs the agent to vanish between `is_online` and the send, or its receiving half to close while the hub still lists it: a race a test cannot force deterministically. (`Command waiter dropped` 500 0x000D0008 is not in this list any more: since VEZHA-248 an agent that disconnects while a command is out ends the call at once, recorded by `an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500`.) What is recorded: no agent (502 0x000D0011, every route), the 30 s timeout (504 0x000D0013, by moving the paused clock in `a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504` for the service command; the same `execute_agent_command_local` serves docker, forensic and integrity), an agent that answers success=false, and an agent that disappeared before the call",
+        "hub errors: `Agent not connected` 502 0x000D0012, `Send to agent failed` 502 0x000D0008 (a 500 before VEZHA-151)",
+        "each needs the agent to vanish between `is_online` and the send, or its receiving half to close while the hub still lists it: a race a test cannot force deterministically. (`Command waiter dropped` 502 0x000D0008 (a 500 before VEZHA-151) is not in this list any more: since VEZHA-248 an agent that disconnects while a command is out ends the call at once, recorded by `an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_502`.) What is recorded: no agent (502 0x000D0011, every route), the 30 s timeout (504 0x000D0013, by moving the paused clock in `a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504` for the service command; the same `execute_agent_command_local` serves docker, forensic and integrity), an agent that answers success=false, and an agent that disappeared before the call",
     ),
     (
         "forensic-report and integrity routes: the 504 timeout and the agent's own error mapping beyond 'success=false'",
@@ -191,7 +191,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "historical_stream_viewer_is_denied / historical_stream_manager_is_denied vs matrix_live_telemetry",
-        "SEVERITY LOW (inconsistent rule, same as suite 2's metrics routes). The historical stream needs cluster Admin (`require_server_cluster_admin_db`, codes 0x00FF0004 / 0x00FF0005), the live stream any member: a Viewer watches live telemetry but not the history of the same server. Proof: snapshots (VEZHA-151)",
+        "SEVERITY LOW (inconsistent rule, same as suite 2's metrics routes). The historical stream needs cluster Admin (`require_server_cluster_admin_db`, codes 0x00FF0004 / 0x00FF0005), the live stream any member: a Viewer watches live telemetry but not the history of the same server. DECIDED by VEZHA-151 (an orchestrator default pending owner veto, see TESTING.md): accept and document. The history exposes the WHOLE STORED HISTORY of a server (any window the retention keeps, per-interval aggregates) while the live stream shows the current sample to any member, so the stricter rule for history is deliberate. Flip: lower the gate of `stream_historical_metrics` to the membership gate of the live stream, and the snapshots of the Viewer and Manager cases of the historical stream. Proof: snapshots (VEZHA-151)",
     ),
     (
         "sse_historical_stream_ends_with_an_error_event_when_the_first_chunk_fails / sse_historical_stream_ends_with_an_error_event_when_a_middle_chunk_fails / sse_historical_stream_ends_with_an_error_event_when_the_last_chunk_fails / sse_historical_stream_ends_with_the_error_event_when_the_metrics_database_goes_away / historical_stream_owner_four_hourly_chunks_then_done",
@@ -199,7 +199,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "control_service_agent_failure_is_a_200_with_success_false / control_container_agent_failure_is_a_200_with_success_false / container_logs_agent_failure_is_a_200_with_success_false / prune_images_agent_failure_is_a_200_with_success_false",
-        "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. Proof: snapshots (VEZHA-151)",
+        "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. DECIDED by VEZHA-151 (an orchestrator default pending owner veto, see TESTING.md): keep both, they are two failure FAMILIES. A DOMAIN failure (the agent ran the command and reports it failed) keeps the shape of its route family: 200 + `success: false` for service, container, logs and prune (a result the UI renders), 500 `0x000D0033` for forensic and integrity (the proxy of a JSON document has no result to render). A TRANSPORT failure (the agent is not connected, the way to it or back broke, the NATS relay failed) is the same on EVERY route since VEZHA-151: 502 (`0x000D0011`, `0x000D0012`, `0x000D0008`, `0x000D0009`, `0x000D000A`, `0x000D000B`, `0x000D0014`), 504 on the 30 s timeout (`0x000D0013`, `0x000D0015`). Proof: snapshots (VEZHA-151)",
     ),
     (
         "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events / live_telemetry_default_flags_omit_services_and_containers / live_telemetry_without_include_processes_has_neither_process_key_nor_process_data_for_any_role / live_telemetry_streams_of_one_server_follow_their_own_include_processes_flag",
@@ -13639,13 +13639,13 @@ async fn a_manager_reaches_only_the_non_blinding_commands_and_a_create_never_nam
 
 /// An agent that goes away while a command is out makes the hub drop the waiter of its stream at
 /// once (VEZHA-248; before, the waiter stayed registered until the 30 s timer ended the call in the
-/// 504 `0x000D0013` and a `timeout` row): the call ends in the 500 `0x000D0008` "Command waiter
+/// 504 `0x000D0013` and a `timeout` row): the call ends in the 502 `0x000D0008` (a 500 before VEZHA-151) "Command waiter
 /// dropped", with the same shape as every other hub error of that code, and leaves the `reply_lost`
 /// row (the command was sent, the way back is lost). The clock is NOT moved: a hub that left the
 /// waiter to its timer would fail the bound of the wait.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500() {
+async fn an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_502() {
     let (mut built, _dirs) = agent_app(AgentScript::Silent).await;
     let mut agent = built.agent.take().expect("the fake agent");
     let route = INTEGRITY_WRITES
@@ -13683,7 +13683,7 @@ async fn an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_d
         .expect("the call did not end at once: the waiter of the ended stream was not dropped");
     assert_eq!(
         (response.status, code_of(&response).as_deref()),
-        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x000D0008")),
+        (StatusCode::BAD_GATEWAY, Some("0x000D0008")),
         "{}",
         response.text()
     );

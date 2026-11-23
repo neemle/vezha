@@ -7,6 +7,6 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
 content-type: application/json
 
 {
-  "code": "0x000D0010",
+  "code": "0x000D0011",
   "error": "Agent not connected"
 }
