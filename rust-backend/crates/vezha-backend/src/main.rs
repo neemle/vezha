@@ -21,6 +21,7 @@ use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use log_gate::{LogGate, Window};
+use path_rejection::ApiPath;
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -182,6 +183,9 @@ mod pagination;
 mod pagination_route_tests;
 #[cfg(test)]
 mod pagination_tests;
+mod path_rejection;
+#[cfg(test)]
+mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
@@ -19285,7 +19289,7 @@ fn is_resize_json(data: &[u8]) -> bool {
 async fn stream_live_telemetry(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Query(query): Query<LiveTelemetryQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
@@ -19884,7 +19888,7 @@ async fn get_telemetry_sample(
 async fn list_services(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ServiceInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -19900,7 +19904,7 @@ async fn list_services(
 async fn control_service(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, service_name, action)): AxumPath<(
+    ApiPath((path_cluster, server_id, service_name, action)): ApiPath<(
         String,
         Uuid,
         String,
@@ -19975,7 +19979,7 @@ async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool
 async fn list_containers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ContainerInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -19991,7 +19995,7 @@ async fn list_containers(
 async fn control_container(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, container_id, action)): AxumPath<(
+    ApiPath((path_cluster, server_id, container_id, action)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20039,7 +20043,7 @@ async fn control_container(
 async fn get_container_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, container_id)): ApiPath<(String, Uuid, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20089,7 +20093,7 @@ fn audit_container_id(id: &str) -> String {
 async fn prune_docker_images(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20142,7 +20146,7 @@ struct ForensicFetchQuery {
 async fn forensic_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Json(body): Json<ForensicStartRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20172,7 +20176,7 @@ async fn forensic_start(
 async fn forensic_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, report_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20188,7 +20192,7 @@ async fn forensic_status(
 async fn forensic_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, report_id)): ApiPath<(String, Uuid, String)>,
     Query(query): Query<ForensicFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20213,7 +20217,7 @@ async fn forensic_fetch(
 async fn forensic_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, report_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20282,7 +20286,7 @@ struct IntegrityDiffFetchQuery {
 async fn integrity_watch_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20295,7 +20299,7 @@ async fn integrity_watch_list(
 async fn integrity_watch_create(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20324,7 +20328,7 @@ async fn integrity_watch_create(
 async fn integrity_watch_get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20338,7 +20342,7 @@ async fn integrity_watch_get(
 async fn integrity_watch_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20367,7 +20371,7 @@ async fn integrity_watch_update(
 async fn integrity_watch_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20397,7 +20401,7 @@ async fn integrity_watch_delete(
 async fn integrity_reset_baseline(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20425,7 +20429,7 @@ async fn integrity_reset_baseline(
 async fn integrity_snapshot_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20439,7 +20443,7 @@ async fn integrity_snapshot_list(
 async fn integrity_snapshot_run_now(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20466,7 +20470,7 @@ async fn integrity_snapshot_run_now(
 async fn integrity_diff_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityDiffRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20505,7 +20509,7 @@ async fn integrity_diff_start(
 async fn integrity_diff_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
+    ApiPath((path_cluster, server_id, watch_id, report_id)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20527,7 +20531,7 @@ async fn integrity_diff_status(
 async fn integrity_diff_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
+    ApiPath((path_cluster, server_id, watch_id, report_id)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20559,7 +20563,7 @@ async fn integrity_diff_fetch(
 async fn integrity_diff_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
+    ApiPath((path_cluster, server_id, watch_id, report_id)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20820,7 +20824,7 @@ struct UpgradeAgentResponse {
 async fn upgrade_agent(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((cluster_id, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<(StatusCode, Json<UpgradeAgentResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = server_id;
@@ -21272,7 +21276,7 @@ async fn require_remote_session_allowed(state: &AppState, server_id: Uuid) -> Re
 async fn ws_terminal(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -21380,7 +21384,7 @@ async fn ws_terminal(
 async fn ws_vnc(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -21492,7 +21496,7 @@ async fn remote_session_has_agent(
 async fn ws_docker_exec(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, container_id)): ApiPath<(String, Uuid, String)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {

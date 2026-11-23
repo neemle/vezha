@@ -194,13 +194,21 @@ fn credentials_of(headers: &HeaderMap) -> HeaderMap {
 }
 
 /// An axum extractor rejection: a refusal status with a `text/plain` body.
+///
+/// (VEZHA-189) Also the 400 of `ApiPath` (a path parameter that is no uuid): its body is the JSON
+/// `{code, error}` of `parse_uuid`, no longer axum's text, so it carries the `ExtractorRefusal`
+/// mark and an anonymous caller still gets the 401 of the route, not the 400.
 pub(crate) fn is_extractor_refusal(response: &Response) -> bool {
     EXTRACTOR_REFUSALS.contains(&response.status())
-        && response
+        && (response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/plain"))
+            || response
+                .extensions()
+                .get::<crate::path_rejection::ExtractorRefusal>()
+                .is_some())
 }
 
 /// The layer: see the module comment.

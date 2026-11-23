@@ -246,6 +246,19 @@ fn only_the_refusal_of_an_extractor_is_recognised() {
     )
         .into_response();
     assert!(!is_extractor_refusal(&json));
+    // ... unless it is the 400 of `ApiPath` (VEZHA-189), which carries the mark of an extractor's
+    let mut marked = (
+        StatusCode::BAD_REQUEST,
+        axum::Json(serde_json::json!({"code": "0x00FF0006", "error": "invalid uuid"})),
+    )
+        .into_response();
+    marked
+        .extensions_mut()
+        .insert(crate::path_rejection::ExtractorRefusal);
+    assert!(is_extractor_refusal(&marked));
+    // the mark does not turn a status outside the refusal statuses into one
+    *marked.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    assert!(!is_extractor_refusal(&marked));
 }
 
 /// Acceptance 1: no credential at all.

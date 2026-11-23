@@ -12914,3 +12914,178 @@ decision" but not "anyone may add with a reason" (the README states both).
 | N1 | note | a bound with sub-microsecond digits | the database store truncates to microseconds (and Postgres rounds a literal), the in-memory store compares nanoseconds: a row exactly on a sub-microsecond bound can differ between the stores. Pre-existing, not changed |
 
 **Verdict: PASS WITH NOTES.** Fixed here: Q1, Q2 / Q3 (tests), Q4, Q7; the notes are documentation (Q5, Q6, N1).
+
+## VEZHA-189: a bad id in the path answers one fixed JSON text, and `uuid` is no longer held back
+
+**Decision (the orchestrator's default, reversible, pending the owner's veto).** Of the two options of the ticket
+(accept the new parser text and re-record, or keep the answer stable by mapping the error ourselves) the second was
+taken: the text of an invalid server id was a parser detail on the wire (`UUID parsing failed: invalid character:
+found `n` at 1`, plus the value quoted back), the same class as the leaks VEZHA-176 and VEZHA-182 closed, and it
+moved with the `uuid` crate (1.29 counts the position from 0). Now the answer does not depend on the crate at all, and
+the hold-back of `uuid` at 1.23.1 (VEZHA-52 phase 1) is lifted.
+
+**The mapper.** `src/path_rejection.rs`: `ApiPath<T>` is `axum::extract::Path<T>` whose rejection is an `ApiError`;
+`path_rejection_error` is the ONE mapper. A path parameter that does not parse (every rejection axum answers 400) is
+`400 {"code": "0x00FF0006", "error": "invalid uuid"}`: the answer of `parse_uuid`, byte for byte, which the sibling
+server routes (`historical-metrics-stream`, the `Path<(String, String)>` routes) already gave. No new code for it, and nothing
+of the parser, the parameter name or the value. A rejection that is the server's own mistake (an extractor that does not fit its
+route, axum's 500) is `500 {"code": "0x00FF000E", "error": "internal error"}` (`codes::ERR_PATH_EXTRACTOR_MISMATCH`, new), with the
+rejection text in the log only. The order of the checks did not change: the extraction still comes before the
+authentication, as with axum's own extractor, and the VEZHA-94 layer (`auth_first`) still answers the 401 / Origin 403 of the
+route to an anonymous caller. That layer recognised an extractor's refusal by its `text/plain` body, which is gone; the
+first version of this item therefore turned the anonymous answer into the 400 (6 plain tests of `auth_first_tests` and
+`auth_first_qa_tests` failed: an oracle regression, found by the plain tier). The fix: `ApiPath`'s rejection (`PathRefusal`) puts
+the response extension `ExtractorRefusal` on its 400, and `auth_first::is_extractor_refusal` accepts a refusal status with that
+mark as well as a `text/plain` one (a 500 with the mark is still no refusal). A valid caller gets the JSON 400. One test of
+`auth_first_qa_tests` (`a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token`) now expects the fixed JSON
+for a 2000-character server segment instead of axum's text (the point of that test, a non-empty whole answer, is kept), and
+`is_extractor_refusal`'s unit test pins the mark; `only_the_400_is_marked_as_an_extractor_refusal` pins the mapper side.
+
+**Routes covered (27 handlers: every one that took a `Uuid` out of the path with `AxumPath`).** The three streaming
+routes of the ticket (`live-telemetry`, `services`, `terminal`) and the other server routes with `{server_id}`:
+service control, docker containers / logs / exec / prune, forensic start / status / fetch / delete, the integrity watch
+and snapshot routes, agent upgrade, VNC. Their invalid-id answer was the same leaking text; only the three snapshots
+below recorded it (the other routes had no snapshot of an invalid id; their tests pass unchanged).
+
+**How to revert.** Replace `ApiPath` by `AxumPath` (and drop the `use path_rejection::ApiPath;` line) in the 27 handler
+signatures, delete `src/path_rejection.rs`, its `mod` line and the `ERR_PATH_EXTRACTOR_MISMATCH` constant, restore the three
+snapshots (`git show 156c25d8:<path>`), and put `uuid` back to 1.23.1 (`cargo update -p uuid --precise 1.23.1`, then the
+hold-back comment in `Cargo.toml` and the paragraph in `ci/README.md`). Anything between (the mapper kept, `uuid` held)
+is also valid.
+
+**`Cargo.lock`.** `uuid` 1.23.1 -> 1.29.3 (the newest 1.29.x in the registry cache), and ONLY that: `version` and `checksum`
+of the `uuid` entry, 2 lines. (`cargo update -p uuid --precise 1.29.3` also flipped `tempfile`'s `getrandom` from
+0.4.3 to 0.3.4; that was undone by hand and `cargo test --locked` accepts the file, so the lock is exactly the uuid bump.)
+The hold-back comment in `rust-backend/Cargo.toml` and the "Held-back dependency update" paragraph of `ci/README.md`
+are removed; no CI script or self-test mentioned the pin (the only mention was that paragraph), so no guard changed. The
+agent has its own lock and is not touched.
+
+**The three snapshots, reviewed one by one** (all in `snapshots/streaming/`; each diff changes only the content type and the body,
+and the new body equals the recorded `historical_stream_invalid_server_id`):
+
+| snapshot | before (recorded on 1.23.1; 1.29.3 says `at 0`) | after |
+|---|---|---|
+| `live_telemetry_invalid_server_id` | `400`, `text/plain; charset=utf-8`, `Invalid URL: Cannot parse `server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 1` | `400`, `application/json`, `{"code": "0x00FF0006", "error": "invalid uuid"}` |
+| `services_invalid_server_id` | the same text | the same JSON |
+| `terminal_invalid_server_id` | the same text (the WebSocket handshake is refused before the upgrade) | the same JSON |
+
+No snapshot contains `UUID parsing failed` or `invalid character` any more.
+
+**Tests.** The three snapshot cases above (DB tier, `http_characterization_streaming_tests::database_cases_match_their_snapshots`);
+in `path_rejection::tests` (plain): `a_bad_uuid_is_400_with_the_fixed_json_answer` (status, content type, the two keys),
+`the_answer_is_the_same_whatever_the_parser_says` (eight shapes of bad id, the one that moved between 1.23 and 1.29 among
+them: the body is exactly the fixed JSON and contains no parser wording, no parameter name and no part of the value, so it
+cannot change with the crate), `a_valid_uuid_passes` (hyphenated and simple spellings),
+`an_extractor_that_does_not_fit_its_route_is_a_fixed_500`, `the_text_is_the_one_of_parse_uuid` (the mapper and `parse_uuid`
+cannot drift apart), `no_handler_takes_a_uuid_from_the_path_with_the_axum_extractor` (source pin: no `AxumPath<..Uuid..>` left
+in `main.rs`, the three streaming handlers use `ApiPath`) and the self-test of its scan.
+
+**Planted failure.** The three streaming handlers switched back to `AxumPath` (in the build container only, restored): the
+three snapshots fail, now on 1.29.3, showing `content-type: text/plain; charset=utf-8` and `Invalid URL: Cannot parse
+`server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 0` (the parser text is back, and
+the position moved). Restored; nothing planted is in the tree.
+
+**Gates of the item (Linux container, uuid 1.29.3).** fmt clean; clippy 153 warnings in 24 groups (baseline untouched, nothing
+new); plain tier `cargo test --workspace --locked` 1628 passed (floor unchanged); DB tests with the filter `characterization`
+(it includes `http_characterization_streaming_tests` and `http_characterization_tests`; 4 threads) 626 passed;
+`check-toolchain-pin`, `check-ci-guards`, `test-toolchain-pin`, `test-unused-deps` and `test-verify-action-pins` green on Linux;
+the swagger snapshot is not in the diff.
+
+### VEZHA-189 QA (independent)
+
+Branch `qa2-189` (tip of the developer `7c6164ef`). Verdict: **PASS WITH NOTES** (no defect in the change; one low gap next to it, F1).
+
+**Mutants (production code mutated in a scratch copy of the container, run-time switch `QA_MUTANT=<n>` in ONE test binary; nothing
+is left in the tree).** Tier columns: dev = the developer's tests before this QA, new = tests added here, DB = the DB-tier tests
+(`database_cases_match_their_snapshots` of the streaming suite and `qa_vezha189`).
+
+| # | mutant | result |
+|---|---|---|
+| 1 | mapper answers the parser text for ONE shape of bad id (the wrong length) | red: dev (`a_long_extractor_text_on_an_upgrade_route...`), new (spellings, odd segments) |
+| 2 | status 422 instead of 400 | red: dev (14), new, DB (snapshots, matrix) |
+| 3 | `ApiPath` not applied to ONE of the 27 handlers (`integrity_diff_fetch`: axum's own text) | red: new only (`a_valid_caller_gets_the_fixed_400_on_every_converted_route`, the `%FF` test, DB `...everywhere`). SURVIVED the developer's runtime tests (3 snapshots cover 3 routes); the source pin catches the source form of it. New tests added |
+| 4 | the response extension missing: an ANONYMOUS caller gets the 400, not the 401 | red: dev (5 of `auth_first*`), new, DB matrix |
+| 5 | the mark also on the 500 of a mismatch | red: dev (`only_the_400_is_marked...`), new. Green in the DB tier (the layer's status check hides it): the plain unit test is the guard |
+| 51 | the layer takes the mark alone as a refusal (no status check) | red: dev (`only_the_refusal_of_an_extractor_is_recognised`) |
+| 52 | the layer ignores the mark | red: dev (5), new, DB matrix |
+| 6 | the 500 of a mismatch carries the rejection text | red: dev, new |
+| 7 | the mapper answers 200 | red: dev (14), new, DB |
+| 8 | the simple spelling (32 hex) refused | red: dev (`a_valid_uuid_passes`), new (spellings) |
+| 9 | a long value (over 400 characters) echoed in the answer | red: dev, new (odd segments) |
+| 10 | invalid UTF-8 in the segment answers 500 | red: new only (odd segments, `%FF` test) |
+| 11 | the upper-case hyphenated spelling refused | red: new only (spellings) |
+| 13 | the 400 / 500 branches swapped | red: dev, new, DB |
+| 14 | another code than `0x00FF0006` | red: dev, new |
+| 15 | the 400 body is `text/plain` | red: dev, new |
+
+Not a mutation of the mapper, tested instead: the mark on a route whose caller is authenticated but forbidden. The mark is put
+only by `PathRefusal` on a 400 (and never on a 403 / 404), the layer acts only on the refusal statuses, and the DB matrix below
+shows the 403 / 404 / 200 of every valid caller unchanged. Mutant 3 and 10 and 11 were survivors of the developer's tests; each now
+has a test. An id of 1000 and of 20000 characters, bytes that are no UTF-8 (`%FF`, `%C3%28`, `%C0%AF`, a surrogate), an encoded NUL,
+`..`, an extra segment, a trailing slash and a double slash are driven in `odd_segments_...`: the answer is the fixed 400 or a
+route miss, never a plain-text refusal, never parser wording.
+
+**`ApiPath` against `parse_uuid`.** `apipath_and_parse_uuid_agree_on_every_spelling_of_an_id` (29 spellings): hyphenated, upper,
+mixed, simple, urn (any case), braced, leading / trailing space, newline, tab, NUL, `+`, a missing hyphen, 31 / 33 hex, 35 / 37
+characters, fullwidth digits, an encoded hyphen / digit / slash, a double encoding, nil, max. For each, `Uuid::parse_str` on the
+decoded text, the `ApiPath` route (`.../services`) and the `parse_uuid` route (`.../servers/{id}`) say the same (valid = passes,
+else the fixed 400); no parser wording in any of them.
+
+**Routes.** 108 routes in the router, 27 `ApiPath` handlers (the list is derived from the route inventory and the signatures, and
+equals the number of `ApiPath<` in `main.rs`). Every other route with a path parameter (95 route / parameter cells, `AxumPath<String>`
+and `AxumPath<(String, String)>`) parses the id with `parse_uuid`: `not-a-uuid` in any parameter is JSON everywhere
+(`the_routes_that_parse_the_id_themselves_answer_json_to_a_malformed_id`). Not covered by `ApiPath`: those ~80 String routes,
+`/api/downloads/{filename}` (public, a file name, `axum::extract::Path<String>`), and the test stub `oidc_stub` (not a product route).
+No `Path<(Uuid, Uuid)>`, nested router or cluster-mode router with a uuid path exists. Query strings with a `Uuid` are out of scope.
+
+**Matrix (DB tier, `qa_vezha189`; status and code; the three streaming routes and three others).** Rows of the output of the test
+(`--nocapture`); `S` = the stream would open (not driven in process).
+
+| route | anonymous | bad token | outsider (valid user) | Viewer | Owner | platform admin |
+|---|---|---|---|---|---|---|
+| live-telemetry valid / malformed / unknown | 401 `000E0004` x3 | 401 `0001001E` x3 | 403 `00030022` / 400 `00FF0006` / 404 `00030024` | S / 400 / 404 | S / 400 / 404 | S / 400 / 404 |
+| services | 401 `00010023` x3 | 401 `0001001E` x3 | 403 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 |
+| terminal (a GET that is no handshake) | 400 upgrade text / 401 `000B0001` / 400 upgrade text | 400 upgrade / 401 `0001001E` / 400 upgrade | 400 upgrade / 400 `00FF0006` / 400 upgrade | S / 400 / 400 upgrade | S / 400 / 400 upgrade | S / 400 / 400 upgrade |
+| containers | 401 x3 | 401 x3 | 403 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 |
+| prune (POST) | 401 x3 | 401 x3 | 403 / 400 / 404 | 403 `000B000A` / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 |
+| integrity watches | 401 x3 | 401 x3 | 403 / 400 / 404 | 403 `000B000D` / 400 / 404 | 500 `000D0034`* / 400 / 404 | 500* / 400 / 404 |
+
+`*` the fake agent of the suite answers the integrity proxy with no JSON; see N3. Reading: a caller without a valid credential never
+sees the 400 (the layer of VEZHA-94 answers the 401 of the route, whichever the id), a valid caller sees the fixed 400 before
+membership is asked (as it saw axum's text before), and the 403 / 404 / 200 of the route are untouched. A second DB test drives
+the malformed server id as Owner and as platform admin on every converted route taken from the inventory (54 calls).
+
+**Tests added.** `src/path_rejection_qa_tests.rs` (plain, 10 + 1 ignored): the 27 handlers of the source, the fixed 400 for a valid
+caller on EVERY converted route with 6 shapes of bad id (162 calls; TL item 4), anonymous / bad token get the 401 (not the 400) on
+every converted route, an unknown id is not taken for a malformed one, the 29 spellings, odd segments, `%FF` in a String segment of a
+converted route (TL optional item), no recorded snapshot contains parser text (1089 snapshots), the 500 of a mismatch leaks nothing,
+the String routes answer JSON to `not-a-uuid`; the ignored one is F1. `http_characterization_streaming_tests/qa_vezha189.rs` (DB, 2).
+TL items folded in: (1) the source pin of `path_rejection.rs` now scans every spelling of the axum extractor (`Path<`,
+`axum::extract::Path<`, the `AxumPath` alias) and not `ApiPath`, with a self-test; (3) the 400 branch of the mapper logs
+`rejection.body_text()` at debug level (log only); (4) the inventory-driven test above.
+
+**Uuid upgrade.** `git diff 156c25d8 7c6164ef -- rust-backend/Cargo.lock` is the `uuid` entry only (version and checksum: 1.23.1 ->
+1.29.3, 2 lines). `cargo tree -i uuid`: one `uuid 1.29.3`, used by `mock-agent`, `postgres-types` (through `tokio-postgres`) and
+`vezha-backend`; the workspace requirement is `1.18.1` (caret), nobody pins below 1.29. The agent has its own lock, untouched (no
+diff in `agent/`, `proto/`, `stack/`).
+
+**Findings.**
+- **F1 (low, not fixed): a segment that is not UTF-8 (`%FF`) in a String path parameter of the ~80 routes that did not move to
+  `ApiPath` is answered by axum itself: `400 text/plain`, `Invalid URL: Invalid UTF-8 in `cluster_id``** (95 cells,
+  e.g. `GET /api/clusters/%FF`). No parser text, no value, but a framework text naming a parameter, and not the JSON envelope; the
+  anonymous caller still gets the 401 (the layer). Fix, when wanted: take the String routes through `ApiPath` as well (they call
+  `parse_uuid` right after, so "invalid uuid" is exactly their answer); it touches ~80 signatures (or the `Path as AxumPath` alias),
+  so it was left to the owner. Pinned by the ignored test `the_routes_that_parse_the_id_themselves_answer_json_to_invalid_utf8_too`.
+- N1 (note, VEZHA-94 by design, unchanged): on the tunnel routes a well-formed id with a request that is no handshake is refused
+  with the upgrade extractor's fixed text before the credential is looked at, while a malformed id is the 401: an anonymous caller
+  can tell the shape of an id, nothing more.
+- N2 (note, pre-existing, not this item): a valid user outside the cluster gets `403 00030022` for an existing server and
+  `404 00030024` for an unknown one on the same cluster path (the matrix above): an existence oracle for server ids (unguessable v4
+  ids; the tests of VEZHA-146 pin the wrong-cluster answers).
+- N3 (note, pre-existing, VEZHA-176 / 182 class): `run_agent_json_command` answers `500 000D0034 invalid agent JSON: <serde_json text>`
+  and `000D0033` echoes the agent's own error text, to the client.
+- N4 (note): a missing or ill-typed JSON body is still a `415 / 422 text/plain` (the `Json` extractor) for a valid caller, by design of VEZHA-94.
+
+**Gates (Linux container).** fmt clean; clippy 153 warnings in 24 groups (no new group; baselines untouched); plain tier
+`cargo test --workspace --locked` 1638 passed (floor 1490); DB filters `http_characterization_streaming_tests`, `auth_first`,
+`http_characterization_tests` (4 threads) 238 passed.

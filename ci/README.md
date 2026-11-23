@@ -554,14 +554,6 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   `#[expect(clippy::result_large_err)]`, so a threshold raised above 177 makes the gate fail on
   `unfulfilled_lint_expectations` instead of silently hiding larger errors; change the array length with
   the threshold.
-- **Held-back dependency update.** `rust-backend/Cargo.lock` keeps `uuid` at 1.23.1 although
-  1.29.x is semver-compatible: 1.29 reports the invalid-character position 0-based, which changes
-  the recorded body of the `streaming/{live_telemetry,services,terminal}_invalid_server_id`
-  snapshots (a client-visible response text). A plain `cargo update` brings it back and fails the DB
-  tier until the owner has reviewed and re-recorded those three snapshots. The decision (accept the
-  new text and lift the hold-back, or map the error ourselves) is VEZHA-189; until then check after
-  every `cargo update` that `uuid` is still 1.23.1 (`grep -A1 'name = "uuid"' rust-backend/Cargo.lock`).
-  The reason is also written next to `uuid` in `rust-backend/Cargo.toml`.
 - **Held-back dependency update: backend tonic 0.12 / prost 0.13** (VEZHA-52 phase 2). The agent
   moved to tonic 0.14 / prost 0.14 (it clears the rustls 0.22, webpki 0.102, h2 0.3 and pemfile
   advisories); the backend stays on 0.12 / 0.13 because 0.14 changes the `Debug` text of

@@ -3,6 +3,9 @@ GET /api/clusters/{cluster_id}/servers/not-a-uuid/services
 > database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 
 400 Bad Request
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Invalid URL: Cannot parse `server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 1
+{
+  "code": "0x00FF0006",
+  "error": "invalid uuid"
+}
