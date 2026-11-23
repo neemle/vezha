@@ -429,6 +429,40 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 | `banned-crates.txt` | one crate name per line, the reason in the comment lines above it (required) | `Cargo.lock` of the backend or the agent lists the crate (checked by `audit-gate.sh` before `cargo audit`, no network needed) |
 | `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers) and `agent <n>` (the host agent): minimum passed tests | a tier ran fewer tests, none, or printed no `test result:` line |
 
+### Policy for `banned-crates.txt` (VEZHA-193)
+
+The list is a decision, not a scan result, so it has its own rules (the file's header says the same in short):
+
+- **Who may add an entry.** Any developer, in the commit that needs it, with a reason (below). It needs no
+  owner approval, because a new entry only makes the gate stricter. The gate fails when a lockfile lists the
+  crate, so the commit that adds the entry must already be free of it (`cargo tree -i <crate>` is empty in
+  `rust-backend/` and in `agent/`) or must remove the dependency in the same commit.
+- **Who may remove an entry.** Only the owner. A removal takes a crate back, which is the decision the list
+  exists to keep; it is not cleanup, and a dependency that "needs it again" is not a reason (that dependency
+  has to go, or the owner decides). The commit that removes a line names the owner's decision in its message
+  and in the tracker item.
+- **The reason is required and has a format.** Comment lines directly above the crate name, no blank line
+  between them (`baseline.py` refuses a name with no comment lines above it, and a blank line drops the
+  block): first the cause (an advisory id, or the decision: unmaintained, licence, a replacement), then what
+  replaced the crate and where (so a reader knows what to use instead), then what must not pull it in again or
+  who decides to take it back. One crate name per line, nothing else on the line, no duplicates. The gate
+  prints the reason lines in its failure message, so write them for the developer whose build just failed.
+- **Do not list the dependencies of a banned crate "to be safe".** `chrono` is banned; its own dependencies
+  (`iana-time-zone`, `android-tzdata`, ...) are not, because they cannot enter a lockfile without a crate
+  that needs them, and the chrono entry already stops chrono's route. Add such a crate only when it has come
+  back by another route. `iana-time-zone` is the case in point: it left both lockfiles with chrono
+  (VEZHA-52; none today). If a later change brings it back without chrono (another crate depending on it, a
+  driver feature), the developer either removes that dependency or adds `iana-time-zone` with a reason line
+  saying who pulled it in and why that is not accepted. A list that bans everything chrono once touched would
+  fail for crates that are fine on their own.
+- **Reason format, an example:**
+
+  ```
+  # <crate>: <RUSTSEC id or the decision> (<why>). Replaced by <what> (<where>).
+  # <what must not pull it in again / who decides to take it back>.
+  <crate>
+  ```
+
 The gates fail closed: a missing baseline file or a duplicated baseline entry is an error with one
 clear line, and `clippy-gate.sh` rejects a report that is empty, not cargo JSON, or has no successful
 `build-finished` / any `compiler-artifact` message (an exit-0 run that checked nothing is not "all
