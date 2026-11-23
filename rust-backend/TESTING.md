@@ -8173,21 +8173,22 @@ no test renamed or removed; no floor raised (plain 1288, DB tier 977).
 
 **F4.** The rule was suite 3's alone (the platform-admin suite; the ticket text says suite 2) (`database_cases()` flipped every non-GET `Db::Shared` case to `Db::Own`).
 Now `characterization::promote_writes_to_own_databases` does it for every suite inside `run_suite`: 51 cases
-of suites 1, 4 and 5 (`db_login_*`, `db_refresh_*`, `db_oidc_exchange_*`, the integrity / forensic cases of
+(plus the 23 audit-writing GET cases found by QA, see the QA notes below) of suites 1, 4 and 5 (`db_login_*`, `db_refresh_*`, `db_oidc_exchange_*`, the integrity / forensic cases of
 suite 4 and the service, container and image-prune control cases of suite 5) were non-GET cases on the shared
 database; they now get their own. A case snapshot does not name its database, so nothing was re-recorded, and
 the DB tier of all five suites passes. A MATRIX is different: its snapshot header says `every cell reads one
 shared fixture database; the routes do not change it`, so moving a write matrix to `Db::Own` re-records the
-file, which this ticket does not do. Twelve matrices still have a write route on the shared database
+file, which this ticket does not do. Fourteen matrices (twelve found by the dev, plus the two container-log matrices of
+suite 5 found by QA) still have a write route on the shared database
 (suite 4: `post_forensic_report`, `delete_forensic_report`, `post_integrity_watch`, `put_integrity_watch`,
 `delete_integrity_watch`, `post_integrity_reset_baseline`, `post_integrity_run_now`, `post_integrity_diff`,
-`delete_integrity_diff`; suite 5: `post_control_service`, `post_control_container`, `post_prune_images`). They
+`delete_integrity_diff`; suite 5: `post_control_service`, `post_control_container`, `post_prune_images`, `get_container_logs`, `get_container_logs_without_an_agent`). They
 are listed in `SHARED_WRITE_MATRICES` with the reason; `run_suite` refuses a write matrix that is not on the
 list, and the plain test `every_shared_write_matrix_is_listed_and_every_listed_one_is_real` fails for an entry
 that is stale, so the list can only shrink. **Owner note:** an allowed call of those matrices (the owner's cell)
 writes an audit row into the database the other cells share; the answers recorded today do not depend on it,
 but a regression that let a denied cell through would leak into the cells after it. The follow-up is
-`write_matrix` + a re-recorded header for each of the twelve.
+`write_matrix` + a re-recorded header for each of the fourteen.
 
 **F5.** Before, any 401 or 403 satisfied the denial half of `assert_every_route_has_a_success_and_a_denial`, so
 the 401 of the anonymous sweep or the 403 of a blocked account was enough for a route whose ROLE check was never
@@ -8226,8 +8227,8 @@ probably true of other entries whose proof test was renamed with its fix and who
 `update_member_role_of_the_owner_is_denied`) and the role gate by `matrix_put_member` / `matrix_delete_member`
 (callers against ONE target, a Viewer). What was missing is the other dimension in one place; two new matrices
 (`matrix_put_member_by_target_rank`, `matrix_delete_member_by_target_rank`, suite 2, database tier, an own database per cell) run
-the platform admin, the owner, an Admin and a Manager against the owner, an Admin, a Manager and a Viewer of cluster A, with
-the member count (DELETE) or the Manager count (PUT) as the probe. Two new snapshot files, no existing one changed. Read the Admin x Admin cell as an Admin acting on ITSELF (the fixture has one Admin member; an Admin against another Admin of equal rank is `remove_member_equal_rank_is_denied`).
+the platform admin, the owner, an Admin and a Manager against the owner, an Admin (the caller's own row), a SECOND Admin (the fixture's blocked user, a peer; target only), a Manager and a Viewer of cluster A (five targets, since QA), with
+the member count (DELETE) or the Manager count (PUT) as the probe. Two new snapshot files, no existing one changed. Read the `{admin_user_id}` rows as an Admin acting on ITSELF (the self exception of `remove_cluster_member`) and the `{blocked_user_id}` rows as the peer: PUT demotes it (200, no target-rank check), DELETE refuses an Admin (403 `0x00020020`) and allows the owner and the platform admin.
 
 **F9.** The probe SQL catalogue is DEFERRED: about 280 `probe(...)` call sites in seven files, each with its own
 `{name}` placeholders, would be one very large mechanical change with no behaviour to prove it against except
@@ -8317,6 +8318,34 @@ the `GET /api/clusters` entry of `SIGNED_IN_USER_ROUTES` removed (the guard of s
 do not count) and a stale entry for a route that has a role denial (`every_route_has_a_recorded_success_and_denial`), the
 method-only F4 rule restored (`a_get_that_audits_is_a_write_and_a_plain_get_is_not`). Stale pins: an independent scan of the
 112 `PINNED_QUESTIONABLE` entries (328 names, `fn` / `mod` / macro arms / snapshot names) found none beyond the two fixed by F6.
+
+**TL of VEZHA-78 (branch `vezha78-tl`).** Re-verified on the integration tip `1df60c21`: every changed Rust hunk sits in a
+`#[cfg(test)]` module (`main.rs` declares `characterization`, `oidc_stub`, `pg_test_harness`, `auth_tests`, `app_config_tests`
+and the `http_characterization_*` files under `#[cfg(test)]`); the test list (`--list` and `--ignored --list`) of `1df60c21`
+against the tip differs by additions only: plain 2569 -> 2595 (26 new, 0 removed or renamed; the dev count of 25 plus QA's
+`a_get_that_audits_is_a_write_and_a_plain_get_is_not`), ignored 1114 -> 1114. Plain tier 1481 passed, 0 failed. Swagger pin
+unchanged (100751 B, sha256 `77007a05...ccd8cb383`). Cost of the F4 rule, measured: the five `database_cases_match_their_snapshots`
+tests (the only tests that run the cases and matrices) took 175 s on the `1df60c21` binary and 178 s on the tip (both run at the same time
+on two disposable Postgres servers of the same host), i.e. +3 s (about 2 %) for 74 more cases with their own database; `CONCURRENCY` (6)
+and the harness's capacity gate bound the databases and connections alive at once, so the `max_connections=100` budget is not
+widened. The two rank matrices were read cell by cell against `update_member_role` and `remove_cluster_member` (Owner 1, Admin 2,
+Manager 3, Viewer 4; platform admin and owner are rank 1): every cell follows the handlers. The empty-run guard of `finish` is skipped
+whenever `VEZHA_CASE` is set (a local filtered run stays green and still prints the existing `WARNING: VEZHA_CASE matched no case`).
+Corrections made by TL: the dev's F4 and F8 paragraphs above still said twelve matrices / 51 cases and an Admin x Admin cell that is
+"ITSELF" only; they now say fourteen / 51 + 23 and describe the five targets.
+
+Owner notes (TL):
+1. `request_can_write` is a hand-kept list of route suffixes (`/terminal`, `/vnc`, container `/logs` and `/exec`). A new audited GET
+   (a new tunnel, a new audited read) is not seen by the F4 rule until someone adds it, and it then shares a database silently.
+   The natural follow-up is a test that reads the audit-writing handlers (or the audit event names) and fails when a GET route
+   that writes is not recognised.
+2. `matrix_put_member_by_target_rank` uses the body `{"role":"Manager"}`, so no Admin or owner cell can reach the rule `cannot assign role
+   higher than own` (`0x0002002B`): it is a dead branch (`Owner` is not a valid role to grant), pinned in suite 2. The matrix is
+   therefore a record that PUT has NO target-rank check (an Admin demotes a peer Admin, DELETE refuses it), not a test of the grant rule.
+3. The 14 write matrices in `SHARED_WRITE_MATRICES` remain the real risk of the shared-database design: the follow-up (`write_matrix` and
+   a re-recorded header each) is cheap (about 0.6 s per cell) and should be one ticket.
+4. The new `source_fn_names` scan reads every `.rs` file of `src` at run time (`CARGO_MANIFEST_DIR`): it needs the source tree next
+   to the test binary, as the snapshot tests already do; a test run from an installed binary without the tree would fail it.
 
 ## 3. Writing a test that needs a database
 
