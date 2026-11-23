@@ -3648,6 +3648,7 @@ mod dev132;
 // VEZHA-132 independent QA
 mod qa132;
 // VEZHA-81 batch 3: notifications of a deleted owner's cluster
+mod qa_vezha81;
 mod vezha81_notify;
 // VEZHA-110 independent QA
 mod qa110;

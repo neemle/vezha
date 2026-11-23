@@ -69,6 +69,7 @@ mod enrolment_audit_tests;
 mod ingest_mode_tests;
 mod message_limits_tests;
 mod policy_refresh_tests;
+mod qa_vezha164;
 mod telemetry_ingest_tests;
 
 const SUITE: &str = "grpc";
@@ -4308,15 +4309,53 @@ async fn a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster
             won,
             "round {round}: servers"
         );
+        // The trial is minted once per CUSTOMER (VEZHA-164) and this round started with none
+        // (`forget_trials`). The other cluster's join always succeeded (checked above), so at
+        // least one join of the owner found no trial, and exactly one join (that one or the main
+        // cluster's winner) mints it, whatever the order: the delta is 1, never `won + 1`
+        // (the old expectation passed only while the main join lost the race to the new code).
         assert_eq!(
             after.licences - before.licences,
-            won + 1, // + the other cluster's join (same owner)
-            "round {round}: licences"
+            1,
+            "round {round}: licences (one trial for the owner, won = {won})"
         );
+        // that trial has exactly one assignment, on a server of the main cluster (its winning
+        // join) or of the other cluster; a join that minted nothing made no assignment: the
+        // server, licence and assignment of a join come together or not at all.
+        assert_eq!(
+            world
+                .count(&format!(
+                    "SELECT count(*) FROM server_license_assignments a \
+                     JOIN licenses l ON l.id = a.license_id \
+                     WHERE l.customer_id = '{owner}' AND l.is_trial"
+                ))
+                .await,
+            1,
+            "round {round}: the one trial has exactly one assignment"
+        );
+        let holder_cluster = world
+            .text(&format!(
+                "SELECT s.cluster_id::text FROM server_license_assignments a \
+                 JOIN licenses l ON l.id = a.license_id \
+                 JOIN servers s ON s.id = a.server_id \
+                 WHERE l.customer_id = '{owner}' AND l.is_trial"
+            ))
+            .await;
+        let main_holds_it = holder_cluster == main.to_string();
+        assert!(
+            main_holds_it || holder_cluster == other.to_string(),
+            "round {round}: the trial sits on a server of one of the two clusters"
+        );
+        if main_holds_it {
+            assert_eq!(
+                won, 1,
+                "round {round}: only a winning main join can hold it"
+            );
+        }
         assert_eq!(
             after.assignments - before.assignments,
-            won,
-            "round {round}: assignments"
+            i64::from(main_holds_it),
+            "round {round}: assignments of the main cluster (won = {won})"
         );
         assert_eq!(
             join_orphans(&world, main, owner).await,

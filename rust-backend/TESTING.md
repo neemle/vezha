@@ -4579,6 +4579,69 @@ fails on its own in 2 of 3 runs ("round N: licences", 1 against 2): it expects t
 the same owner next to the first cluster's join, which the one-trial-per-customer rule (VEZHA-164) now allows only once. Needs the
 test's expectation reconciled with the rule (or `forget_trials` made to cover it); left for the owner of the VEZHA-164 tests.
 
+#### BERSERK QA (VEZHA-164, independent QA 2, branch `berserk-qa2` from `3f2e793a`)
+
+**The tip did not compile (found first, fixed).** `3f2e793a` failed `cargo test --no-run` with "this file contains an
+unclosed delimiter" in `src/berserk_s2g2_tests.rs`: the fix3 merge (`b40d28f9`) kept both sides' appended tests but lost the
+last three lines of the VEZHA-76 test `a_paused_cancelled_or_deleted_licence_does_not_release_the_previous_assignment`
+(`    }`, `}` and the blank line), so the loop and the function were never closed. Rebuilt the file from the fix1 side plus
+the fix3 tail (`fdc8b17f`, three lines). Nothing of the developers' runs could have caught it (each ran its own branch); the
+lesson for the integration step is "`cargo test --no-run` on the merge tip before reporting it".
+
+**The join race test (`a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster_without_error`).**
+Verdict: a TEST defect, not a regression of fix1 and not a product bug. Evidence: (1) the test file and `grpc_modes.rs`
+are byte-identical between the pre-fix1 tip `4554f0e3` and `3f2e793a` (`git diff --stat` empty for both), and the
+one-trial rule (`NOT EXISTS`, `ON CONFLICT DO NOTHING`, the partial unique index) is older than both; (2) the test expected
+`won + 1` licences for the owner ("the main cluster's join plus the other cluster's join, same owner"), which is the
+unlimited-trial rule that VEZHA-164 removed; with `forget_trials()` at the top of a round the owner has no trial, so
+exactly ONE of the (up to) two joins mints it and the delta is 1, never `won + 1`; (3) the assertion is therefore true only
+when the main join LOSES the race to the HTTP mint of the new code (`won = 0`, delta `0 + 1`) and false when it wins
+(`won = 1`, delta 1 against 2): on an idle host the mint wins almost every round, so the whole DB tier "passed before fix1"
+by that race, and on a loaded host the join sometimes wins ("round N: licences", 1 against 2). Runs on the pre-fix1 tree
+(source extracted from `4554f0e3` into a scratch directory, its own target dir): 6 of 6 green alone; on `3f2e793a` with the
+old test: 4 of 4 green alone: I did NOT reproduce the failure, which is what the explanation predicts on a quiet machine.
+Fix: the test now states the rule in both directions: the licence delta is exactly 1, the owner's one trial has exactly ONE
+assignment, it sits on a server of the main cluster (only a winning join can hold it, asserted) or of the other cluster, and
+the main cluster's assignment delta is 1 exactly when the main cluster holds it (`won` is not the oracle any more). The
+rest of the test (no error leaks, server + licence + assignment atomic, the minted code is the stored one) is unchanged.
+New deterministic companion (`grpc_ingress_tests/qa_vezha164.rs::a_main_join_and_a_join_of_another_cluster_of_one_owner_mint_one_trial_with_one_assignment`):
+no new code is minted, so BOTH joins succeed in every round (15 rounds, `forget_trials` each), the owner has exactly one
+trial and one assignment, one of the two new servers holds it, and `join_orphans` finds no licence without an assignment;
+the old expectation (`won + 1` = 2) fails it every round.
+
+**Mutations (production code, scratch copy, nothing left in the tree).**
+
+| # | mutation | result |
+|---|---|---|
+| M8 | a soft-deleted trial licence no longer counts: `AND deleted_at IS NULL` added to the join statement's `NOT EXISTS` and to the partial unique index | RED: `a_customer_gets_one_free_trial_only_whatever_the_joins_and_the_deletions`, `berserk_s2g2_tests::without_the_unique_index_the_statement_alone_mints_one_trial_and_the_startup_restores_the_index` |
+
+(The documented mutations of the developers, `NOT EXISTS` dropped, `ON CONFLICT` dropped, `is_trial` written FALSE, a
+non-unique index, were not repeated: they were read, and the one the legacy-column variant would need cannot be planted
+alone because both variants share ONE licence-insert text, so the `full_columns = false` test is the same statement with a
+different server insert.) Eight other mutations of this QA hit VEZHA-75, 76, 81 and 125 (see their sections).
+
+**Edge cases and tests added** (`grpc_ingress_tests/qa_vezha164.rs`, DB tier, real Enrollment server, all green alone):
+`two_owners_joining_at_the_same_moment_each_get_their_own_trial` (two owners, 15 rounds: each exactly one trial, each
+assigned once: the rule is per customer, not per platform); the cross-cluster race above;
+`the_codes_of_a_deleted_owner_are_refused_like_wrong_ones_and_work_again_when_restored` (join code and reconnect code of a
+deleted owner: the refusal is byte-identical to a wrong code's for the same call, nothing is created or spent, both codes
+are still stored; after the owner is restored the SAME codes work, the joined server exists, no second trial is minted and
+the later server is unlicensed). No leak: the refusal text of a deleted owner is the generic one (no owner standing).
+Found, not a bug: a trial whose server was deleted stays attachable to ONE server at a time through the assign route (documented
+by the developers), so a customer can rotate one trial licence over servers within its 30 days; it never mints a second
+licence. Verdict: **PASS WITH NOTES** (the notes: the flaky test was a test defect, now fixed; the unbuildable tip).
+
+**Gates of BERSERK QA 2 (all five tickets, tip of `berserk-qa2`).** `cargo fmt --all --check` clean. Clippy gate
+(`scripts/ci/clippy-gate.sh backend`, baselines untouched): 153 warnings in 24 groups (limits 155 / 24), "nothing new relative
+to the baseline". Plain tier `cargo test --workspace --locked`: 1592 passed, 0 failed (floor 1490). New DB tests (13): all
+green run alone (`-- --ignored qa_vezha a_join_races`; the refused-attach test after its own planted failure). DB filters of
+the five tickets (`http_characterization_clusters_tests berserk_s2g2 grpc_ingress_tests cluster_owner_deleted_tests alert_eval
+http_characterization_alerts_tests licence qa_vezha`, 4 threads, 655 tests, 937 s on a shared host): 654 passed, 1 failed:
+`keyed_upgrade_over_nats_is_signed` ("start the child test process: NotFound"): the test re-executes its own test binary
+and this run's binary was replaced by a rebuild of the working tree while it ran (a QA-side artefact, hit by the earlier baseline run of the same filters for the same reason; the test passes alone on the
+final binary: re-run it alone after any rebuild). The DB tests of the new files need the DB filters above plus a Postgres
+(`scripts/ci/start-postgres.sh -c max_connections=100`).
+
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 
 The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
@@ -5245,6 +5308,28 @@ plus the new write-route HTTP test and the notify tests alone; the swagger pin i
 **Still owes:** the in-flight telemetry of a deleted owner's cluster is not tested end to end (the evaluator's input is a NATS
 message; the test fires rules directly as the other evaluator tests do); `GET /api/alert-rules` (above); the websocket and
 streaming routes with a deleted owner are tested at the helper level only (unchanged).
+
+#### BERSERK QA (VEZHA-81, independent QA 2)
+
+Mutations (production code in a scratch copy, run against the DB filters of the ticket; a surviving mutation is a finding):
+
+| # | mutation | result |
+|---|---|---|
+| M9 | the SQL form of the rule (`cluster_visible_to_members_sql!`) does not hide the cluster of an owner who is deleted AND blocked (`AND od.blocked_at IS NULL`) | RED: `cluster_owner_deleted_tests::on_the_database_every_resolver_helper_refuses_members_of_a_deleted_owners_cluster`, `on_the_database_without_the_grants_table_the_same_holds` |
+| M10 | the dispatch applies the recipient filter to the explicit-target path only (a rule WITHOUT a target tells its creator unfiltered) | RED: `vezha81_notify::the_creator_of_a_rule_in_a_deleted_owners_cluster_is_not_told_either`, `the_resolved_notice_of_a_deleted_owners_cluster_goes_to_a_platform_admin_only` |
+| M11 | `target_may_be_notified` no longer asks `recipient_sees_cluster` (the deleted-owner rule) | RED: `vezha81_notify::a_member_of_a_deleted_owners_cluster_is_not_a_notification_target` |
+| R1 | the filter is applied to the RULE path only: a GROUP incident (no target, tells its creator) is sent unfiltered (`None if to.what == "group" => Ok(true)`) | all of the developers' tests stayed GREEN (they drive rules only); RED only for the new `alert_eval::tests::qa_vezha81::a_group_of_a_deleted_owners_cluster_tells_only_a_platform_admin_creator` (a surviving mutation = finding: no test drove the group call site; fixed by the new test, severity MEDIUM for the gap, the production code is right) |
+
+(M12 and R13, the ownership helper, are listed under VEZHA-125; they also turn the rule tests red.)
+
+Edge cases: a deleted owner while an incident is open (the incident is raised and kept, only the recipients are filtered: the
+existing `the_resolved_notice...` pins the resolved notice; the new group test pins the open-then-fire sequence for a group,
+through the phases active, deleted, restored: while deleted only a platform-admin creator is told, the Manager creator is not,
+both again after the restore); the agent side for a deleted owner and a restore (join code and reconnect code refused like
+wrong codes, usable again after the restore): `grpc_ingress_tests/qa_vezha164.rs`. Leak check (log capture): the existing
+`vezha81_notify` test already asserts that the refusal log line names no address; nothing new leaks in the HTTP answers (the
+hidden cluster answers as a non-member's, pinned by the developers' matrix).
+Tests added: `alert_eval/tests/qa_vezha81.rs` (1). Verdict: **PASS WITH NOTES** (one coverage gap, the group path, closed).
 
 ### The platform-admin role is driven in Keycloak (VEZHA-84)
 
@@ -6390,6 +6475,23 @@ asserts a non-member's 403 `0x00050008` / `0x0005000C` for a rule a Manager made
   | P12 in-memory update twin: no ownership check | the same 2 |
 
   The in-memory arms (P10 to P12) are seen ONLY by the two in-memory tests: before this batch only the older one saw them.
+
+#### BERSERK QA (VEZHA-125, independent QA 2)
+
+| # | mutation | result |
+|---|---|---|
+| M12 | `caller_may_modify_cluster_object`: the creator branch (`Some(_) if is_creator => true`) removed | RED: `berserk_s2g2::a_manager_who_is_not_the_creator_is_refused_for_the_viewers_items_and_nothing_is_written`, `vezha105::a_viewer_still_reads_rules_groups_and_favorites_and_its_own_rules_stay_editable`, `vezha106::a_refused_unknown_invalid_or_duplicate_write_leaves_no_audit_row` and the database snapshot cases (the plain truth table `the_rule_is_creator_admin_owner_and_nothing_else` is red too) |
+| R13 | the "any other user's item" rung lowered from Admin to Manager (`cluster_role_rank("Manager")`), creator branch kept | RED: the plain truth table, `berserk_s2g2::a_manager_who_is_not_the_creator...`, and the new `qa_vezha125::a_rule_follows_its_stored_creator_and_the_refusal_leaks_nothing` |
+
+Edge cases and tests added (`http_characterization_alerts_tests/qa_vezha125.rs`, DB tier, real routes): a Viewer deleting
+ANOTHER user's favorite (the Owner's) is refused with the favorite family's 403 (`0x000F0009`), the row stays, the body is
+byte-identical to a non-member's and carries neither the creator's id, an address, the pattern nor SQL words; the same
+Viewer deletes their OWN favorite. Rules: a Viewer editing the Manager's rule is refused and the body leaks no creator id
+or SQL; the Manager edits their own rule; "transfer" (there is NO transfer route, so the stored creator is changed in the
+table, the nearest thing): the old creator (the Manager) is refused at once, the new creator (the Viewer) may edit, the Owner,
+a cluster Admin and a platform admin still may, nothing else changed. A legacy grant holder and unknown role texts are the
+developers' `vezha105_qa` tests. Not run (owed by design): the in-memory twin has no group or favorite routes.
+Verdict: **PASS** (no surviving mutation, no leak found).
 
 ### Dashboard session counts (VEZHA-149)
 
@@ -10560,6 +10662,31 @@ Red on the old code (throwaway build with the release condition of both statemen
 made at once, so a test that only catches one of them was not separated (the assign tests and the issue test each name their own
 route, so each fails on its own statement).
 
+#### BERSERK QA (VEZHA-76, independent QA 2)
+
+Mutations (scratch copy, DB filters of the ticket plus the new tests):
+
+| # | mutation | result |
+|---|---|---|
+| M4 | `licence_in_force_today!` without the `end_date >= CURRENT_DATE` term | RED: `a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_dates` ("ended yesterday") |
+| M5 | `licence_in_force_today!` without the `is_active` term | the developers' tests stayed GREEN (`a_paused_cancelled_or_deleted_licence_does_not_release...` sets `is_active = FALSE` together with `cancelled_at = NOW()`, so the `cancelled_at` term covers for it): SURVIVED; RED for the new `qa_vezha76::every_term_of_the_in_force_test_decides_alone...` ("is_active alone: the previous assignment is kept") |
+| M6 | `ISSUE_LICENSE_SQL` released without the `$7 >= CURRENT_DATE` (end) term | RED: `issuing_a_licence_that_starts_later_keeps_the_previous_licence_in_force_today` |
+| R7 | `ISSUE_LICENSE_SQL` released without the `$5 <= CURRENT_DATE` (start) term | RED: the same test (the start-later case) |
+| R6 | the fragment's start term `start_date < CURRENT_DATE` (a licence that starts today does not release) | RED: `a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_dates` ("starts today"), `qa_vezha76::every_term...` |
+| R14 | the `released` step no longer waits for the NEW assignment to exist (`AND EXISTS (SELECT 1 FROM new_assignment)` removed) | the developers' tests (the route test of the trial refusal included) stayed GREEN (SURVIVED, a finding: no test refused an attach for a server that already had an assignment; the fixture's db-01 has none); RED for the new `qa_vezha76::a_refused_attach_leaves_the_previous_assignment_open` ("the refused attach of a held trial closed nothing": 0 open rows against 1). The production statement is right: the finding is a test gap, closed |
+
+Edge cases (`http_characterization_clusters_tests/qa_vezha76.rs`): every term of the fragment flipped ALONE through the real
+assign route (`is_active`, `cancelled_at`, `paused_at` (also in the past), `deleted_at`, ended yesterday, starts tomorrow:
+the previous assignment stays open; starts today, ends today, a one-day licence of today: it is released), the new row is
+always stored open and the server never ends with no open assignment; the refusal of an attach (a trial held by another
+server, an unknown licence) closes nothing (the new test for R14). The licence resolver's own day edges were already
+pinned by the developers. Known limit unchanged (the previous assignment is not closed when a later-starting licence
+starts: both license the server, the higher level wins). Observation, not a bug: `ISSUE_LICENSE_SQL` repeats the two date
+terms of the fragment as text (`$5 <= CURRENT_DATE AND $7 >= CURRENT_DATE`) instead of the macro, which cannot be used
+there because the licence is inserted by the same statement: the two must be kept in step by hand (both are now mutated and
+caught). The DB tier of the licence tests crosses the database's midnight only if a run does; not guarded (as before).
+Verdict: **PASS WITH NOTES** (one surviving mutation in the developers' tests, M5, closed by a new test; R14 see above).
+
 ### VEZHA-75 BERSERK: `onlineServers` of the cluster stats is the connected, unpaused agents
 
 **Status of the decision: an ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1, rulebook 0.22). The
@@ -10687,6 +10814,32 @@ situation), `online_servers_counts_an_agent_connected_to_another_process_...` re
 
 Owing: the dashboard definition (above); no test runs a real ingress and a real business-api as two processes (the two-hub test
 stands for it); the up-to-`offline_threshold_seconds` lag after a disconnect is documented, not pinned by a test.
+
+#### BERSERK QA (VEZHA-75, independent QA 2)
+
+| # | mutation | result |
+|---|---|---|
+| M2 | `ONLINE_SERVERS_SQL` without `NOT platform_paused` | RED: `online_servers_is_the_unpaused_servers_seen_within_the_threshold...`, `stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_be_read` (the column is no longer read, so the planted failure no longer makes a 500) |
+| M1 | the threshold typed as `make_interval(secs => $2 * 0 + 120)` (a constant 120 s instead of the cluster's) | INVALID as planted: `$2` is then typed as an integer and every stats call is a 500 (everything red for the wrong reason); replaced by M1' |
+| M1' | the same with `$2::float8 * 0 + 120` (a constant 120 s, the cluster's own threshold ignored) | RED: `online_servers_is_the_unpaused_servers_seen_within_the_threshold...` (its 110 s case against 100 s) and all three new threshold tests |
+
+The developers' tests are sharp at 90 s / 110 s around a 100 s threshold; a threshold off by 30 s would not have been told
+from the right one at the edge by anything finer, so the new tests pin 97 s / 103 s (a 3 s margin that survives a loaded
+host, the `last_seen_at` is written relative to `NOW()` of the database, re-aged every round where the margin is 5 s).
+
+Edge cases and tests added (`http_characterization_clusters_tests/qa_vezha75.rs`, DB tier, real route and SQL, all green):
+`the_online_threshold_is_sharp_and_a_future_last_seen_counts` (97 s ago online, 103 s ago not; a `last_seen_at` 5 s, a day
+and a year IN THE FUTURE counts as online: the strict `>` against `NOW() - threshold` has no upper bound: a note, not a bug,
+only a database clock behind an agent's can produce it and the agent hello writes the database's `NOW()`);
+`each_cluster_is_judged_by_its_own_threshold` (the same 150 s age in clusters A and B, thresholds (120, 200), (200, 120),
+(145, 155), (155, 145): A and B answer per their own number); `extreme_thresholds_never_fail_the_stats` (0, -5 and
+`i32::MAX`: the route accepts any integer, pinned since VEZHA-45; 0 and negative give 0 online, `i32::MAX` (68 years) gives 1,
+no 500); `the_failed_count_leaks_no_sql_names_and_its_log_line_no_token` (log capture: a renamed `last_seen_at` column makes
+the count fail: 500, the body names no column, table, SQL or driver word; the warning is logged and carries no bearer token).
+Exactly-at-the-threshold (`last_seen_at = NOW() - threshold` to the microsecond) is not testable through the route: the
+statement's `NOW()` moves on between the write and the read, so the strict versus non-strict comparison is an equivalent
+mutant; recorded, not asserted. Verdict: **PASS WITH NOTES** (notes: future `last_seen_at` counts; negative and zero thresholds
+are accepted by the cluster routes and make every server offline).
 
 ### VEZHA-70 BERSERK: cluster invitations are accepted at sign-in, duplicates are refused
 
