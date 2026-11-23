@@ -140,3 +140,78 @@ async fn every_term_of_the_in_force_test_decides_alone_whether_the_previous_assi
         );
     }
 }
+
+const DB_ASSIGNMENTS: &str =
+    "/api/clusters/{cluster_id}/servers/{db_server_id}/license-assignments";
+
+/// The release of the previous assignment waits for the NEW assignment to exist: an attach that is
+/// refused (a free trial that another server holds; a licence that does not exist) leaves the
+/// server's current assignment open. Mutation found by this QA: with the `EXISTS (SELECT 1 FROM
+/// new_assignment)` term of the `released` step removed, every test of the ticket stayed green,
+/// because no test refused an attach for a server that already had an assignment (the fixture's
+/// db-01 has none): the refused attach of a held, in-force trial closed the old assignment and
+/// left the server with no licence at all (the original VEZHA-76 bug, through the refusal).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_refused_attach_leaves_the_previous_assignment_open() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    // db-01 holds the spare licence (in force)
+    let body = format!(r#"{{"licenseId":"{spare}"}}"#);
+    let first = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        DB_ASSIGNMENTS,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let open = format!(
+        "SELECT count(*)::text FROM server_license_assignments \
+         WHERE server_id = '{{db_server_id}}' AND license_id = '{spare}' AND deactivated_at IS NULL"
+    );
+    assert_eq!(scalar(&built, &open).await, "1", "the premise");
+    // the Total licence is the customer's trial and web holds it: db-01 is refused it
+    exec_sql(
+        &built,
+        &format!("UPDATE licenses SET is_trial = TRUE WHERE id = '{total}'"),
+    )
+    .await;
+    let body = format!(r#"{{"licenseId":"{total}"}}"#);
+    let refused = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        DB_ASSIGNMENTS,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.text());
+    assert_eq!(
+        scalar(&built, &open).await,
+        "1",
+        "the refused attach of a held trial closed nothing"
+    );
+    // a licence that does not exist: refused, nothing closed
+    let body = format!(r#"{{"licenseId":"{}"}}"#, uuid::Uuid::new_v4());
+    let unknown = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        DB_ASSIGNMENTS,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
+    assert_eq!(
+        scalar(&built, &open).await,
+        "1",
+        "an unknown licence closed nothing"
+    );
+}
