@@ -32,7 +32,20 @@
 #      notice. A deliberate move changes both files. The same holds for the host agent
 #      (agent/clippy.toml + agent/tests/clippy_threshold_canary.rs, VEZHA-246) once one of the two
 #      exists; both are required (require_agent_canary=1 below, set when VEZHA-246 was merged), so
-#      the absence of either is an error.
+#      the absence of either is an error;
+#   4. every `uses:` in .github/**/*.yml|*.yaml (workflows and composite actions) is pinned by
+#      commit (VEZHA-245): `uses: owner/repo[/path]@<40 lowercase hex>`. A tag or a branch
+#      (@v4, @master, @main) is mutable: whoever controls the upstream repo can move it, and every
+#      run then executes the moved code with this repo's token. Exempt, because they carry no
+#      mutable remote ref: local actions and reusable workflows of this repo (`uses: ./...`, they are
+#      reviewed in the same commit as the workflow that calls them). `docker://image` is NOT exempt:
+#      a tag of an image is as mutable as a git tag, so it passes only with a digest
+#      (`docker://image@sha256:<64 hex>`). Anything the scan cannot read (an empty or multi-line
+#      value, a flow-style `{uses: ...}`, an expression, an alias, a ref-less name) fails closed. The
+#      check lives in this script, so it is as hard to drop as the others (setup-rust.sh runs it in
+#      every Rust job, lint-rust runs it as a step, both guarded above). It does not prove that the
+#      SHA belongs to the tag in the trailing comment, nor that it is on the upstream's default
+#      history: ci/README.md ("GitHub Actions pins") has the gh commands that do.
 #
 # What it cannot do (review, CODEOWNERS and the required status checks, see ci/README.md): stop one
 # commit that removes a guard and this script's own checks together; notice a step that runs a
@@ -282,8 +295,79 @@ check_canary backend rust-backend/clippy.toml rust-backend/crates/vezha-backend/
 check_canary agent agent/clippy.toml agent/tests/clippy_threshold_canary.rs agent/Cargo.toml "$require_agent_canary"
 [ -f agent/clippy.toml ] || [ -f agent/tests/clippy_threshold_canary.rs ] || canaries="${canaries}, agent not present"
 
+# 4. every third-party `uses:` is pinned by a 40-hex commit SHA (VEZHA-245). Line-based scan of the
+# block-style YAML under .github (plain POSIX awk; no `{40}` interval, mawk 1.3.3 lacks it): the
+# `uses:` key at the start of a (list item) line is parsed, a `uses` key anywhere else on a line
+# (flow mapping) is refused because it cannot be read reliably. Comment lines are skipped; text in a
+# `run: |` script that looks like a `uses:` line is flagged too (fails closed, rename it).
+# shellcheck disable=SC2016
+pins_awk='
+function fail(msg) { print FILENAME ":" FNR ": " msg; bad++ }
+function nothex(s) { return (length(s) == 0 || s ~ /[^0-9a-f]/) }
+BEGIN { SQ = "\047" }
+{ sub(/\r$/, "") }
+/^[ \t]*#/ { next }
+{
+  line = $0
+  if (line ~ ("[{,][ \t]*[\"" SQ "]?uses[\"" SQ "]?[ \t]*:")) { fail("a flow-style uses: cannot be read (use block style): " line); next }
+  if (line !~ ("^[ \t]*(-[ \t]+)*[\"" SQ "]?uses[\"" SQ "]?[ \t]*:")) next
+  v = line
+  sub(/^[^:]*:[ \t]*/, "", v)
+  sub(/^#.*$/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
+  if (v ~ /^".*"$/ || v ~ ("^" SQ ".*" SQ "$")) v = substr(v, 2, length(v) - 2)
+  if (v == "") { fail("uses: has no value on its line (multi-line values cannot be read)"); next }
+  if (substr(v, 1, 2) == "./") { nlocal++; next }
+  if (substr(v, 1, 9) == "docker://") {
+    i = index(v, "@sha256:")
+    if (i == 0 || length(substr(v, i + 8)) != 64 || nothex(substr(v, i + 8))) { fail("uses: " v " is a docker image without an @sha256:<64 hex> digest"); next }
+    pinned++; next
+  }
+  n = index(v, "@")
+  if (n == 0) { fail("uses: " v " has no @<commit sha>"); next }
+  name = substr(v, 1, n - 1); ref = substr(v, n + 1)
+  if (name !~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\/[^@ \t]+)?$/) { fail("uses: " v " is not owner/repo[/path]@sha (or ./local, docker://image@sha256:...)"); next }
+  if (length(ref) != 40 || nothex(ref)) { fail("uses: " name "@" ref " is not pinned by a 40-hex lowercase commit SHA (a tag or branch can be moved upstream; see ci/README.md, GitHub Actions pins)"); next }
+  pinned++
+}
+END { print "COUNT " pinned + 0 " " nlocal + 0 " " bad + 0 }'
+
+pins=0
+locals=0
+if [ ! -d .github/workflows ]; then
+  report ".github/workflows is missing (the action pins were not checked)"
+else
+  yml_files=$(find .github -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+  if [ -z "$yml_files" ]; then
+    report ".github holds no *.yml / *.yaml (the action pins were not checked)"
+  else
+    pin_rc=0
+    # shellcheck disable=SC2086 # the names come from find over .github: no spaces or globs
+    pin_out=$(awk "$pins_awk" $yml_files) || pin_rc=$?
+    if [ "$pin_rc" -ne 0 ]; then
+      report "the action pin scan failed to run (awk exit $pin_rc)"
+    else
+      # awk prints each violation as it reads, and ONE summary line (COUNT pinned local violations) at the end
+      pin_counts=$(printf '%s\n' "$pin_out" | sed -n 's/^COUNT //p')
+      case "$pin_counts" in
+        *[!0-9\ ]*|'') report "the action pin scan printed no summary (awk too old?): $pin_out" ;;
+        *)
+          # shellcheck disable=SC2086
+          set -- $pin_counts
+          pins=$1; locals=$2
+          printf '%s\n' "$pin_out" | sed -n '/^COUNT /!p' | while IFS= read -r v; do echo "check-ci-guards: $v" >&2; done
+          if [ "$3" -ne 0 ]; then
+            report "$3 uses: line(s) not pinned by a 40-hex commit SHA (listed above; pin them, see ci/README.md, GitHub Actions pins)"
+          elif [ "$pins" -eq 0 ]; then
+            report "no pinned uses: found under .github (the scan would then check nothing; is the workflow format unreadable?)"
+          fi
+          ;;
+      esac
+    fi
+  fi
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps and $setups setup-rust.sh steps unconditional in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries)"
+echo "check-ci-guards: OK: $steps guard steps and $setups setup-rust.sh steps unconditional in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local)"

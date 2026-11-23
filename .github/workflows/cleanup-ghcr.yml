@@ -42,7 +42,7 @@ jobs:
           - vezha-landing/vezha-api
     steps:
       - name: Delete all untagged versions of ${{ matrix.package }}
-        uses: actions/delete-package-versions@v5
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0 (v5), 2024-01-15
         with:
           owner: neemle
           package-name: ${{ matrix.package }}
@@ -52,7 +52,7 @@ jobs:
           token: ${{ secrets.GHCR_CLEANUP_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Keep only last 5 tagged versions of ${{ matrix.package }}
-        uses: actions/delete-package-versions@v5
+        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0 (v5), 2024-01-15
         with:
           owner: neemle
           package-name: ${{ matrix.package }}

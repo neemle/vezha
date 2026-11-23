@@ -101,7 +101,8 @@ in plain scripts so they can be run in a container:
   The host agent's `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` (VEZHA-246)
   are checked the same way, and are required (`require_agent_canary=1` at the top of the script;
   the switch is kept so the self-test can show both states: 0 would let a tree without both pass).
-  The two thresholds are each pinned to their own canary, not to each other.
+  The two thresholds are each pinned to their own canary, not to each other. It also fails on any
+  `uses:` under `.github/` that is not pinned by a 40-hex commit SHA (VEZHA-245, "GitHub Actions pins").
 - `test-toolchain-pin.sh` covers both scripts: it plants each of those deletions and mismatches in
   a copy of the tree, and it runs `setup-rust.sh` in the copy with a fake `rustup`/`rustc`/`cargo`
   (no install, no network) to show that a bumped Dockerfile, a deleted `ci.yml` step or a deleted
@@ -246,6 +247,55 @@ is set (`VEZHA_UPDATE_SNAPSHOTS`, `VEZHA_UPDATE_SNAPSHOT`, `VEZHA_CASE`, `VEZHA_
 uses plain `cargo test` (never nextest, see `rust-backend/TESTING.md`) and, at the end, fails if
 `git diff -- '*.snap'` shows a change or a `.snap` file was created: update mode makes every
 comparison pass, so a green run alone proves nothing about snapshots.
+
+## GitHub Actions pins (VEZHA-245)
+
+**Policy.** Every `uses:` in `.github/` (the three workflows, and any composite action added later)
+names a third-party action by the full 40-hex lowercase commit SHA, never by a tag or a branch:
+`uses: actions/checkout@<40 hex> # v4.4.0 (v4), 2026-07-16`. A tag such as `@v4` is a pointer its
+owner can move at any time, and every run would then execute the moved code with this repo's token
+(and, in `release.yml`, with `packages: write` and the release secrets). The trailing comment is the
+convention for humans: `# <exact release> (<floating major the old line used>), <commit date>`;
+`dtolnay/rust-toolchain` has no releases and is pinned to a dated `master` commit (VEZHA-190).
+`scripts/ci/check-ci-guards.sh` (section 4 of its header; run by every Rust job through
+`setup-rust.sh` and as a `lint-rust` step, so it is guarded like the other checks) fails on anything
+else: a tag, a branch, a 39- or 41-char or uppercase ref, a missing `@`, an expression, an alias, a
+flow-style `{uses: ...}` or a multi-line value (these cannot be read, so they fail closed). Exempt:
+`uses: ./...` (a local action or reusable workflow of this repo, reviewed in the same commit);
+`docker://image` is not exempt, it passes only with `@sha256:<64 hex>`. The self-test
+(`test-toolchain-pin.sh`, the `pins:` cases) plants each of these in a copy of the tree. The guard
+does not prove the SHA belongs to the tag in the comment: that is the re-verification below.
+
+**Re-verifying a pin** (needs `gh`; OWNER/REPO and TAG from the pinned line and its comment):
+
+```bash
+# 1. the commit the tag points to (a lightweight tag points at the commit, an annotated one at a tag object)
+gh api repos/OWNER/REPO/git/ref/tags/TAG --jq '.object.type + " " + .object.sha'
+# 2. only when the type is `tag`: dereference it to the commit
+gh api repos/OWNER/REPO/git/tags/<sha from 1> --jq .object.sha
+# 3. the commit exists in that repo, and its date (the date in the comment)
+gh api repos/OWNER/REPO/commits/<commit sha> --jq '.sha + " " + .commit.committer.date'
+# 4. the commit sha must equal the pinned one; for a floating major (v4), which release is it?
+gh api "repos/OWNER/REPO/git/matching-refs/tags/v4." --paginate --jq '.[] | .ref + " " + .object.sha'
+#    (compare each sha, dereferenced as in 2 when annotated, with the pinned commit)
+# 5. optional cross-check: the tag and the pinned commit are the same commit
+gh api repos/OWNER/REPO/compare/TAG...<pinned sha> --jq '.status'   # identical
+```
+
+A SHA that does not exist in the upstream repo (a typo, or a commit that lives only in a fork of it)
+fails at the job's "Set up job" step, which is how a wrong pin shows on the first CI run.
+`arduino/setup-protoc` publishes `v3` as a **branch** (equal to the `v3.0.0` tag today), so check it
+with `git/matching-refs/heads/v3` as well.
+
+**How Dependabot moves them.** `.github/dependabot.yml` (ecosystem `github-actions`, directory `/`,
+weekly, all updates in one grouped pull request, at most 5 open) proposes the bump of the SHA and its
+`# <tag>` comment together. A pull request from Dependabot is reviewed like code: run steps 1-4
+for each changed line, read the upstream release notes and diff (`compare/OLD...NEW`), and fix the
+comment by hand when Dependabot leaves the date or the `(vN)` part stale (it rewrites the version
+it finds in the comment, not the date). The guard keeps passing, because a Dependabot pin is again a
+40-hex SHA; a pull request that puts a tag back fails `lint-rust` and every other Rust job. Dependabot
+needs the repository's "Dependabot version updates" setting enabled (a repository setting, not a
+file: not proven by this tree).
 
 ## Baselines (`ci/baselines/`)
 
@@ -513,6 +563,15 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   without GitHub: that the `steps.setup-rust.outcome == 'success'`
   condition skips the later `lint-rust` gates after a failed guard, and that a required status check
   is configured for the jobs (repository settings).
+- **The action pins** (VEZHA-245): the 13 SHAs were resolved and cross-checked with `gh api` (tag to commit,
+  commit exists, release tag of the same commit), the workflows were parsed with PyYAML (inside an
+  `alpine` container; `actionlint` was not available), and `check-ci-guards.sh` and its `pins:` cases ran
+  in the `vezha165-live:1` image (mawk). Only a GitHub run shows that each action still starts at its
+  pinned commit; a push run cannot exercise the pins of jobs that do not run on `push`: `release.yml`
+  (tags and `workflow_dispatch`: `actions/cache`, `upload-artifact`, `download-artifact`,
+  `docker/login-action`, `docker/metadata-action`, `softprops/action-gh-release`),
+  `cleanup-ghcr.yml` (weekly or manual: `actions/delete-package-versions`) and the pull-request-only jobs
+  of `ci.yml` (`arduino/setup-protoc`). Dependabot's own run is a repository setting.
 - **The agent clippy.toml and the Dockerfile line endings** (VEZHA-246): no image was built (only
   `docker build --check`, which pulls nothing); the Windows and macOS agent code (cfg-gated, `enigo`
   feature) was not linted; a Windows checkout with `core.autocrlf=true` was simulated in a clone, not on

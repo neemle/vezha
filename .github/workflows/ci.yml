@@ -39,7 +39,7 @@ jobs:
       PG_PORT: "54330"
       PG_CONTAINER: vezha-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           persist-credentials: false
 
@@ -47,7 +47,7 @@ jobs:
         timeout-minutes: 10
         run: bash scripts/ci/setup-rust.sh
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
           workspaces: rust-backend
           key: backend-tests
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           persist-credentials: false
 
@@ -131,7 +131,7 @@ jobs:
         timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
           workspaces: |
             rust-backend
@@ -176,7 +176,7 @@ jobs:
     # message); the step limit sits just above it and the job limit above all steps.
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           persist-credentials: false
 
@@ -189,7 +189,7 @@ jobs:
         timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
           workspaces: agent
           key: agent-tests
@@ -208,9 +208,9 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0 (v4), 2025-04-02
         with:
           node-version: 24
           cache: npm
@@ -232,16 +232,16 @@ jobs:
     needs: [test-backend, test-frontend]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
 
       - name: Ensure .docker-certs exists
         run: mkdir -p .docker-certs
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
 
       - name: Build services image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
         with:
           context: .
           file: Dockerfile.services
@@ -256,16 +256,16 @@ jobs:
     needs: [test-backend]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
 
       - name: Ensure .docker-certs exists
         run: mkdir -p .docker-certs
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
 
       - name: Build agent binary
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
         with:
           context: .
           file: docker/Dockerfile.agent-linux
@@ -303,7 +303,7 @@ jobs:
             target: aarch64-apple-darwin
             suffix: aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
 
       # The toolchain version has ONE source, ci/RUST_VERSION (VEZHA-190); scripts/ci/check-toolchain-pin.sh
       # (job lint-rust) fails when a workflow, Dockerfile or the README says otherwise. The action
@@ -323,11 +323,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install protoc
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
           workspaces: agent
           key: macos-${{ matrix.suffix }}
@@ -351,7 +351,7 @@ jobs:
     needs: [test-backend]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
 
       - name: Read the pinned Rust version
         id: rust-version
@@ -367,11 +367,11 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Install protoc
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2), 2026-10-20
         with:
           workspaces: agent
           key: windows-x86_64
@@ -399,7 +399,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
@@ -413,8 +413,8 @@ jobs:
     name: Node security audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0 (v4), 2025-04-02
         with:
           node-version: 24
       # jspdf → dompurify: DOMPurify XSS via HTML we don't ingest.
@@ -434,16 +434,16 @@ jobs:
     needs: [test-backend, test-frontend]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
 
       - name: Ensure .docker-certs exists
         run: mkdir -p .docker-certs
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0 (v3), 2025-12-16
 
       - name: Build production image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2 (v6), 2026-02-12
         with:
           context: .
           file: Dockerfile.production

@@ -1,0 +1,18 @@
+# Dependabot version updates (VEZHA-245).
+#
+# Every third-party `uses:` in .github/workflows is pinned by the full 40-hex commit SHA of a
+# release (scripts/ci/check-ci-guards.sh rejects anything else). The pins therefore never move on
+# their own: this file lets Dependabot propose the move as ONE weekly pull request that bumps the
+# SHA and the trailing `# <tag>, <date>` comment together, so a reviewer sees every new commit.
+# The policy and the commands that re-verify a pin are in ci/README.md ("GitHub Actions pins").
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"

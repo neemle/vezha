@@ -196,7 +196,7 @@ fresh; edit $ci "s|$self_step|&\n        working-directory: /tmp|";         meta
 fresh; edit $ci "s|$pin_step|&\n        env:\n          PATH: /nonexistent|"; meta "meta: an env: override on the pin guard step" 1
 fresh; edit $ci 's#^        run: bash scripts/ci/check-toolchain-pin.sh$#&\n          || true#'; meta "meta: a continuation line after the pin guard run:" 1
 fresh; edit $ci 's#^        run: bash scripts/ci/test-toolchain-pin.sh$#&\n        run: echo noop#'; meta "meta: a second run: key on the self-test step" 1
-fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/c\      - uses: actions/checkout@v4\n        with:\n          run: bash scripts/ci/check-toolchain-pin.sh'; meta "meta: the pin guard run: moved into a with: input" 1
+fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/c\      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          run: bash scripts/ci/check-toolchain-pin.sh'; meta "meta: the pin guard run: moved into a with: input" 1
 fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/c\      - name: fake\n        run: |\n          echo hi\n          run: bash scripts/ci/check-toolchain-pin.sh'; meta "meta: the pin guard run: text inside another step's script" 1
 fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/c\      - {name: pin, run: bash scripts/ci/check-toolchain-pin.sh, if: false}'; meta "meta: the pin guard as a flow mapping with if: false" 1
 fresh; edit $ci 's|^    name: Rust fmt + clippy$|&\n    "if": false|';                 meta "meta: a quoted job-level \"if\" on lint-rust" 1
@@ -216,6 +216,76 @@ fresh; edit $ci 's/$/\r/'; edit $ci "s|$self_step|&\r\n        if: false|"; meta
 fresh; edit $ci 's/$/\r/'; edit $ci 's#^        run: bash scripts/ci/check-toolchain-pin.sh\r$#        run: bash scripts/ci/check-toolchain-pin.sh || true\r#'; meta "meta: a CRLF ci.yml with the pin guard made non-fatal" 1
 fresh; edit $ci '/^jobs:$/,$ s/^\( \+\)/\1  /';                              meta "meta: a ci.yml indented by two more columns under jobs: passes" 0
 fresh; edit $ci '/^jobs:$/,$ s/^\( \+\)/\1  /'; edit $ci 's|^ *- name: Toolchain pin guard self-test.*$|&\n          if: false|'; meta "meta: the same, with the self-test step conditional" 1
+
+# --- every third-party `uses:` is pinned by a 40-hex commit SHA (VEZHA-245) -----------------------
+# plant FILE LINE...: a minimal workflow (or composite action) file in the copy whose only step is the
+# given line(s); meta_says PATTERN LABEL: the last meta run printed a violation that matches PATTERN
+sha=11d5960a326750d5838078e36cf38b85af677262
+plant() {
+  local f="$tmp/t/$1"
+  shift
+  mkdir -p "$(dirname "$f")"
+  { printf 'name: planted\non: push\njobs:\n  planted:\n    runs-on: ubuntu-latest\n    steps:\n'; printf '%s\n' "$@"; } >"$f"
+}
+meta_says() {
+  if ! grep -Eq -- "$1" "$tmp/out"; then
+    echo "FAIL $2: the output does not say '$1'"; sed -e 's/^/     | /' "$tmp/out"
+    failures=$((failures + 1))
+  fi
+}
+# the ticket's case: a mutable tag in a real workflow, and the same tag planted next to everything else
+fresh; edit $ci "s|uses: actions/checkout@[0-9a-f]\{40\}.*\$|uses: actions/checkout@v4|"; meta "pins: actions/checkout@v4 planted in ci.yml fails" 1
+meta_says 'ci\.yml:[0-9]+: uses: actions/checkout@v4 is not pinned by a 40-hex' "pins: the planted tag is named with file and line"
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@v4";               meta "pins: a planted actions/checkout@v4 fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@$sha # v4.4.0 (v4), 2026-07-16"; meta "pins: a 40-hex pin with a dated comment passes" 0
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@$sha";            meta "pins: a 40-hex pin without a comment passes" 0
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@${sha%?}";        meta "pins: a 39-hex ref fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@${sha}0";         meta "pins: a 41-hex ref fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@$(printf %s "$sha" | tr a-f A-F)"; meta "pins: an uppercase-hex ref fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@${sha%??}zz";     meta "pins: a 40-char non-hex ref fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@main";            meta "pins: a branch ref fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@v4.4.0";          meta "pins: an exact release tag fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout";                 meta "pins: a ref-less uses fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@$sha@v4";         meta "pins: a second @ fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: owner/repo/sub/dir@$sha";          meta "pins: a pinned action in a sub path passes" 0
+fresh; plant .github/workflows/planted.yml "      - uses: owner/repo/sub/dir@v1";            meta "pins: a tag on an action in a sub path fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: \"actions/checkout@v4\"";          meta "pins: a double-quoted tag fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: 'actions/checkout@v4' # note";     meta "pins: a single-quoted tag with a comment fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: \"actions/checkout@$sha\"";        meta "pins: a double-quoted pin passes" 0
+fresh; plant .github/workflows/planted.yml "      - \"uses\": actions/checkout@v4";          meta "pins: a quoted uses key fails" 1
+fresh; plant .github/workflows/planted.yml "      - name: x" "        uses: actions/checkout@v4"; meta "pins: a uses key after a name key fails" 1
+fresh; plant .github/workflows/planted.yml "      - name: x" "        uses:   actions/checkout@v4   "; meta "pins: a uses with extra blanks fails" 1
+fresh; plant .github/workflows/planted.yml "      - {uses: actions/checkout@v4}";            meta "pins: a flow-style uses fails (cannot be read)" 1
+fresh; plant .github/workflows/planted.yml "      - {name: x, uses: actions/checkout@$sha}"; meta "pins: a flow-style uses fails closed even with a SHA" 1
+fresh; plant .github/workflows/planted.yml "      - uses: >-" "          actions/checkout@v4"; meta "pins: a multi-line uses value fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses:" "          actions/checkout@v4"; meta "pins: a uses with the value on the next line fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: \${{ matrix.action }}";            meta "pins: an expression as the action fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: *checkout";                        meta "pins: a YAML alias as the action fails" 1
+# reusable workflows are `uses:` too, at the job level
+fresh; printf 'name: planted\non: push\njobs:\n  call:\n    uses: owner/repo/.github/workflows/x.yml@v1\n' >"$tmp/t/.github/workflows/planted.yml"; meta "pins: a reusable workflow on a tag fails" 1
+fresh; printf 'name: planted\non: push\njobs:\n  call:\n    uses: owner/repo/.github/workflows/x.yml@%s\n' "$sha" >"$tmp/t/.github/workflows/planted.yml"; meta "pins: a reusable workflow on a SHA passes" 0
+# local actions and workflows of this repo are exempt; docker:// images only with a digest
+fresh; plant .github/workflows/planted.yml "      - uses: ./.github/actions/local";          meta "pins: a local action passes" 0
+fresh; printf 'name: planted\non: push\njobs:\n  call:\n    uses: ./.github/workflows/ci.yml\n' >"$tmp/t/.github/workflows/planted.yml"; meta "pins: a local reusable workflow passes" 0
+fresh; plant .github/workflows/planted.yml "      - uses: ../outside@v1";                    meta "pins: a ../ path is not a local action and fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: docker://alpine:3.20";             meta "pins: a docker:// image on a tag fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: docker://alpine@sha256:$sha$sha";  meta "pins: a docker:// digest of 80 hex fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: docker://alpine@sha256:$(printf '%064d' 7)"; meta "pins: a docker:// image with a sha256 digest passes" 0
+# every file under .github is scanned, not only ci.yml
+fresh; plant .github/workflows/planted.yaml "      - uses: actions/checkout@v4";              meta "pins: a .yaml workflow is scanned" 1
+fresh; plant .github/actions/x/action.yml "      - uses: actions/checkout@v4";               meta "pins: a composite action is scanned" 1
+fresh; edit .github/workflows/release.yml "0,/uses: actions\/cache@[0-9a-f]\{40\}.*\$/s||uses: actions/cache@v4|"; meta "pins: a tag planted in release.yml fails" 1
+fresh; edit .github/workflows/cleanup-ghcr.yml "0,/uses: actions\/delete-package-versions@[0-9a-f]\{40\}.*\$/s||uses: actions/delete-package-versions@v5|"; meta "pins: a tag planted in cleanup-ghcr.yml fails" 1
+# text that merely mentions a uses: line is not a step
+fresh; plant .github/workflows/planted.yml "      # - uses: actions/checkout@v4" "      - run: echo ok"; meta "pins: a commented-out tag passes" 0
+# line endings
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@$sha # v4"; edit .github/workflows/planted.yml 's/$/\r/'; meta "pins: a CRLF workflow with a pin passes" 0
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@v4"; edit .github/workflows/planted.yml 's/$/\r/'; meta "pins: a CRLF workflow with a tag fails" 1
+# the scan cannot be starved: no workflows, or no uses: at all, is an error, not a pass
+fresh; rm -f "$tmp/t/.github/workflows/"*; rmdir "$tmp/t/.github/workflows"; meta "pins: no .github/workflows fails (nothing checked)" 1
+meta_says '\.github/workflows is missing' "pins: the missing workflows directory is named"
+# the Rust jobs run the same check through setup-rust.sh, before the toolchain install
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@v4";              setup "pins: setup-rust.sh fails the Rust jobs on a planted tag" 1; not_installed "pins: a planted tag"
 
 # --- setup-rust.sh: the calls must really run first (the dev version only looked for the lines) ------
 pin_call='^bash "$root/scripts/ci/check-toolchain-pin.sh"$'
