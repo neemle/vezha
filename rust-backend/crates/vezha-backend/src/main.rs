@@ -9332,68 +9332,25 @@ async fn get_cluster_stats(
         .await
         .map_err(|err| db_error("failed to load cluster stats", err))?;
 
-    // Count online servers via recent metrics in the metrics DB,
-    // falling back to last_seen_at in the business DB.
-    let threshold = cluster.offline_threshold_seconds as f64;
-    let mut online_count: i64 = 0;
-    let mut metrics_query_ok = false;
-
+    // VEZHA-75: `onlineServers` has ONE definition that does not look at the metrics database:
+    // a server is online when its agent stream is registered in the hub right now (the notion the
+    // "agent connected" checks use) and the server is not platform-paused; a paused server never
+    // counts. The same hub state gives the same answer with and without a metrics database.
     let server_rows = client
         .query(
-            "SELECT id FROM servers WHERE cluster_id = $1",
+            "SELECT id, platform_paused FROM servers WHERE cluster_id = $1",
             &[&cluster_id],
         )
         .await
         .map_err(|err| db_error("failed to list servers for online count", err))?;
 
-    let sids: Vec<String> = server_rows
-        .iter()
-        .map(|r| r.get::<_, Uuid>("id").to_string())
-        .collect();
-
-    if !sids.is_empty() {
-        if let Some(ref met_pool) = state.metrics_db {
-            if let Ok(mdb) = met_pool.get().await {
-                match mdb
-                    .query_one(
-                        "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
-                     FROM metric_samples \
-                     WHERE server_id = ANY($1) \
-                     AND recorded_at > NOW() - make_interval(secs => $2)",
-                        &[&sids, &threshold],
-                    )
-                    .await
-                {
-                    Ok(r) => {
-                        online_count = r.get("cnt");
-                        metrics_query_ok = true;
-                    }
-                    Err(e) => {
-                        warn!(%e, "online servers query failed, falling back to last_seen_at");
-                    }
-                }
-            }
+    let mut online_count: i64 = 0;
+    for row in &server_rows {
+        if row.get::<_, bool>("platform_paused") {
+            continue;
         }
-
-        // Fallback: use last_seen_at from the business DB when metrics DB
-        // is unavailable or the metrics query failed.
-        if !metrics_query_ok {
-            match client
-                .query_one(
-                    "SELECT COUNT(*)::BIGINT AS cnt FROM servers \
-                 WHERE cluster_id = $1 \
-                 AND last_seen_at > NOW() - make_interval(secs => $2)",
-                    &[&cluster_id, &threshold],
-                )
-                .await
-            {
-                Ok(r) => {
-                    online_count = r.get("cnt");
-                }
-                Err(e) => {
-                    warn!(%e, "last_seen_at fallback query failed");
-                }
-            }
+        if state.agent_hub.is_online(row.get::<_, Uuid>("id")).await {
+            online_count += 1;
         }
     }
 

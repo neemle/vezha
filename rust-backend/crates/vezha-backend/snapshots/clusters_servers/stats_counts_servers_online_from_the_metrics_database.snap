@@ -8,7 +8,7 @@ content-type: application/json
 
 {
   "activeIncidents": 2,
-  "onlineServers": 2,
+  "onlineServers": 0,
   "totalServers": 2,
   "unacknowledgedIncidents": 2
 }
