@@ -22,7 +22,7 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
-use tracing::error;
+use tracing::{debug, error};
 
 use crate::ApiError;
 
@@ -78,6 +78,8 @@ where
 /// only. The text never contains the rejection, the parameter name or the value.
 pub(crate) fn path_rejection_error(rejection: &PathRejection) -> ApiError {
     if rejection.status() == StatusCode::BAD_REQUEST {
+        // the parser's wording is for the log only (VEZHA-189 TL), never for the response
+        debug!(rejection = %rejection.body_text(), "a path parameter was refused");
         ApiError::bad_request(0x00FF0006, INVALID_PATH_PARAMETER_TEXT)
     } else {
         error!(rejection = %rejection.body_text(), "the path extractor does not fit its route");
@@ -251,12 +253,25 @@ mod tests {
         assert_eq!(message, INVALID_PATH_PARAMETER_TEXT);
     }
 
-    /// The types written inside `AxumPath<...>` in `source`, one per extractor.
+    /// The types written inside a `Path<...>` of axum in `source`, one per extractor, whatever the
+    /// spelling: `AxumPath<..>` (the alias `main.rs` imports), `Path<..>`, `axum::extract::Path<..>`.
+    /// `ApiPath<..>` (this module's extractor) is the one that is allowed, and is not counted.
     fn axum_path_types(source: &str) -> Vec<String> {
         let mut found = Vec::new();
         let mut rest = source;
-        while let Some(at) = rest.find("AxumPath<") {
-            let after = &rest[at + "AxumPath<".len()..];
+        while let Some(at) = rest.find("Path<") {
+            let before = &rest[..at];
+            let ident_len = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .count();
+            let ident = &before[before.len() - ident_len..];
+            let after = &rest[at + "Path<".len()..];
+            if ident == "Api" {
+                rest = after;
+                continue;
+            }
             let end = if after.starts_with('(') {
                 after.find(")>").map(|i| i + 1)
             } else {
@@ -308,5 +323,8 @@ mod tests {
             axum_path_types(source),
             ["String", "(String, Uuid)", "( String, Uuid, )"]
         );
+        // (VEZHA-189 TL) the other spellings of the same extractor are seen as well, `ApiPath` is not
+        let source = "a: Path<Uuid>, b: axum::extract::Path<(String, Uuid)>, c: extract::Path<Uuid>, d: ApiPath<Uuid>";
+        assert_eq!(axum_path_types(source), ["Uuid", "(String, Uuid)", "Uuid"]);
     }
 }

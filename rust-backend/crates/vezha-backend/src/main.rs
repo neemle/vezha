@@ -183,6 +183,8 @@ mod pagination_route_tests;
 mod pagination_tests;
 mod path_rejection;
 #[cfg(test)]
+mod path_rejection_qa_tests;
+#[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
 mod platform_admin_constraint_tests;
