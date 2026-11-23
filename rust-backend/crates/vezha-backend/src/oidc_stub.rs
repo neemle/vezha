@@ -513,6 +513,9 @@ struct StubClaims {
     name: String,
     #[serde(default)]
     preferred_username: String,
+    /// VEZHA-70: echoed by userinfo only when the token carries it.
+    #[serde(default)]
+    email_verified: Option<serde_json::Value>,
 }
 
 /// `status` + `body` verbatim with a JSON content type.
@@ -582,13 +585,16 @@ async fn serve_userinfo(
                 .claims
         }
     };
-    Ok(Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "sub": claims.sub,
         "email": claims.email,
         "name": claims.name,
         "preferred_username": claims.preferred_username,
-    }))
-    .into_response())
+    });
+    if let Some(verified) = claims.email_verified {
+        body["email_verified"] = verified;
+    }
+    Ok(Json(body).into_response())
 }
 
 impl OidcStub {
@@ -855,6 +861,9 @@ fn mint_token(default_issuer: &str, spec: &TokenSpec) -> String {
     if let Some(roles) = &spec.realm_roles {
         claims["realm_access"] = serde_json::json!({ "roles": roles });
     }
+    if let Some(verified) = &spec.email_verified {
+        claims["email_verified"] = verified.clone();
+    }
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = spec.kid.clone();
     let key = match spec.signer {
@@ -880,6 +889,9 @@ pub(crate) struct TokenSpec {
     /// Seconds from now; negative = already expired (mind the 60 s leeway).
     pub(crate) expires_in: i64,
     pub(crate) issued_at_offset: i64,
+    /// VEZHA-70: the raw `email_verified` claim; `None` omits it (what a token without the
+    /// claim looks like, the default: such a token accepts no invitation).
+    pub(crate) email_verified: Option<serde_json::Value>,
 }
 
 impl TokenSpec {
@@ -895,7 +907,20 @@ impl TokenSpec {
             issuer: None,
             expires_in: 3600,
             issued_at_offset: 0,
+            email_verified: None,
         }
+    }
+
+    /// The identity provider asserts (`true`) or denies (`false`) the e-mail (VEZHA-70).
+    pub(crate) fn email_verified(mut self, verified: bool) -> Self {
+        self.email_verified = Some(serde_json::Value::Bool(verified));
+        self
+    }
+
+    /// Any raw `email_verified` claim value (a string, a number, `null`, ...).
+    pub(crate) fn email_verified_raw(mut self, value: serde_json::Value) -> Self {
+        self.email_verified = Some(value);
+        self
     }
 
     pub(crate) fn sub(mut self, sub: Uuid) -> Self {

@@ -9203,3 +9203,85 @@ begins), the new assignment would keep `CURRENT_DATE + 1` and the release would 
 **Owing** (berserk, settled by the orchestrator): a test for the midnight rollover itself (the database tests read the
 date and would fail only if it moved during the call, like their siblings); a planted failure of the new tests; the same
 fix for the server-issue route with a future start date.
+
+### VEZHA-70 BERSERK: cluster invitations are accepted at sign-in, duplicates are refused
+
+**Decision, an ORCHESTRATOR DEFAULT of the berserk run, PENDING THE OWNER'S VETO** (rulebook 0.22; reversible, see "How
+to revert"): the invitation feature is **unfinished, not removed**, so it is implemented. Before this change an invitation
+(`POST /api/clusters/{id}/members` with an address that has no account) was stored and then lived for ever: nothing turned
+it into a membership, and the same invitation could be stored again and again (the duplicate code `0x00020016` could not
+fire, the table had no unique index).
+
+**Acceptance** (`accept_pending_invitations` and `ACCEPT_PENDING_INVITATIONS_SQL` in `main.rs`, called by
+`ensure_oidc_user_db`, which every sign-in and every authenticated request goes through, for a new user and for an
+existing one):
+
+* **The `email_verified` rule (security).** Only when the identity provider asserts `email_verified = true` for the token
+  (userinfo claim `email_verified`: the JSON boolean `true`, or the string `"true"` which some providers send; read by
+  `deserialize_email_verified`). An absent, `false`, `null`, numeric, array or any other value is **not verified: nothing
+  is accepted, nothing fails, the invitation stays pending** and is taken at the first later request that carries a
+  verified claim. Without this rule anybody who registers an address they do not own would inherit that address's
+  invitations. In the in-memory mode (no database) there are no invitations.
+* **Who.** The match is the token's e-mail, lower-cased, against `lower(cluster_invitations.email)`. A **blocked or
+  deleted** account never accepts (checked in Rust and again inside the statement). Only the grantable roles `Admin`,
+  `Manager`, `Viewer` are accepted, so no invitation can ever create an Owner (an invitation row that records any other
+  role is left alone, pending).
+* **One statement, idempotent.** A single data-modifying CTE: `me` (the live account) -> `pending` (one row per cluster)
+  -> `granted` (`INSERT INTO cluster_members ... ON CONFLICT (cluster_id, user_id) DO UPDATE`, the role becomes the
+  HIGHER of the existing and the invited one, never a downgrade; Owner 1, Admin 2, Manager 3, Viewer 4) -> `consumed`
+  (the matching invitations are DELETED: the table has no state column, so "consumed" means removed). All or nothing, and
+  safe against parallel sign-ins (the `(cluster_id, user_id)` key makes the second accept an update of the same row).
+* **It never fails the sign-in.** Any database error is logged at `warn` with the user id and the SQLSTATE only (never the
+  address, never the server's message) and the sign-in goes on; the invitation stays pending.
+* The accepted memberships are mirrored into `store.cluster_members` (as `add_cluster_member` does).
+
+**Duplicates.** `idx_cluster_invitations_cluster_email`, a UNIQUE index on `(cluster_id, lower(email))`, is created in
+`BUSINESS_SCHEMA_SQL` (idempotent) AFTER the one data fix of this change: a `DO` block that first deletes, from
+`cluster_invitations`, every row that repeats a `(cluster_id, lower(email))` of an OLDER row (the oldest `created_at`, then
+the lowest `id`, is kept; because the index is on `lower(email)` the dedupe covers case variants too, otherwise the index
+could not be built), then creates the index. The block runs inside an `EXCEPTION WHEN OTHERS` handler: if anything fails
+(for example another start-up creating the index at the same moment) the block rolls back as a whole, a `WARNING` is
+raised and the start-up goes on, so **it never fails the start-up**; a second run finds nothing to delete. A plain index
+`idx_cluster_invitations_email (lower(email))` keeps the lookup of the acceptance statement cheap (it runs once per
+authenticated request). No other data is changed. The route already turned a unique violation (23505) into
+`409 0x00020016 "invitation already pending for this email"`; with the index it now fires (same cluster, the address in
+any case, any role). Inviting an address that already has an account still adds the member directly (as before); the same
+address may be invited into another cluster.
+
+The "cannot grant a role higher than own" branches `0x00020014`, `0x0002002B`, `0x00020043` are unchanged and still
+unreachable (owner note: kept, not deleted here).
+
+**Pins flipped deliberately** (`http_characterization_clusters_tests.rs`): (1) the `PINNED_QUESTIONABLE` entry
+`an_invitation_is_never_accepted_when_the_invited_person_signs_in` is removed, and its test of the same name (which
+pinned "no membership appeared, the invitation is still pending") is replaced by
+`a_pending_invitation_becomes_a_membership_at_the_first_verified_sign_in` in `http_characterization_clusters_tests/vezha70.rs`;
+(2) in the dead-branches entry `0x00020016` leaves the unreachable list; (3) the case
+`add_member_duplicate_invitation_is_accepted` is renamed `add_member_duplicate_invitation_is_a_conflict` and its snapshot
+`snapshots/clusters_servers/add_member_duplicate_invitation_is_a_conflict.snap` now records `409 0x00020016` and
+`invitations of cluster A: 1 -> 1` (was `200 {"invited": true}` and `1 -> 2`); (4) the "70 (invitations)" mention in the
+tracker comment of that list. The OIDC stub (`oidc_stub.rs`) gained `TokenSpec::email_verified(bool)` /
+`email_verified_raw(Value)` (the default token carries NO claim, i.e. unverified) and echoes the claim from userinfo. No
+swagger, proto, route or response shape changed.
+
+**New tests** (`vezha70.rs`): plain `the_email_verified_claim_is_true_only_for_a_true_assertion`; database tier
+`a_pending_invitation_becomes_a_membership_at_the_first_verified_sign_in`,
+`an_email_the_provider_does_not_assert_as_verified_accepts_nothing` (absent, false, null, "false", 1, [true]; then the
+string "true" accepts), `an_existing_membership_keeps_the_higher_role_and_the_email_matches_in_any_case` (upper-case
+address; no downgrade; upgrade; an Owner invitation is never turned into anything), `a_blocked_or_deleted_user_never_accepts`,
+`parallel_first_sign_ins_accept_once` (8 parallel first sign-ins, 3 clusters, one row each),
+`a_failing_acceptance_never_fails_the_sign_in` (planted failure: a `NOT VALID` check constraint that refuses the insert;
+the sign-in answers 200 and the invitation stays; after the constraint is dropped the next request accepts),
+`a_duplicate_pending_invitation_is_refused_in_any_case`,
+`the_startup_schema_dedupes_keeping_the_oldest_and_is_idempotent` (drops the index, plants duplicates in three cases, runs
+`BUSINESS_SCHEMA_SQL` twice: the oldest stays, the index exists, no failure).
+
+**How to revert** (if the owner vetoes): in `ensure_oidc_user_db` remove the two `accept_pending_invitations` calls (and
+the function, the SQL constant, `OidcUserSync::accepted_invitations`, the `email_verified` claim field and its
+deserializer); remove the `DO` block of VEZHA-70 and the two indexes from `BUSINESS_SCHEMA_SQL` (an existing database
+keeps the two indexes until `DROP INDEX idx_cluster_invitations_cluster_email, idx_cluster_invitations_email;` is run by
+hand, and the DELETED duplicate rows are not restored: the dedupe is a one-way data fix); put the `PINNED_QUESTIONABLE`
+entry, the old test, the old case name and its snapshot back; remove `vezha70.rs` and this section. `git revert` of the
+VEZHA-70 commit does the code and tests; the index and the deleted duplicates need the manual statement above on a
+database that already started with the change.
+
+**Owing** (berserk, settled by the orchestrator): see the dev report of the run (untested branches, the owner's veto).

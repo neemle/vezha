@@ -79,6 +79,7 @@ use super::cluster_fixture;
 use super::http_harness::{TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
 
+mod vezha70;
 mod vezha77;
 
 const SUITE_NAME: &str = "clusters_servers";
@@ -139,7 +140,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
     // left deactivated on failure: fixed, one statement), 68 (otps rows left behind: fixed, one statement each), 69 ({cluster_id}
-    // ignored in the path), 70 (invitations), 71 (dropped response fields: fixed in VEZHA-71),
+    // ignored in the path), 70 (invitations: fixed in VEZHA-70, see TESTING.md), 71 (dropped response fields: fixed in VEZHA-71),
     // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade
     // sidecar path / 500 / debug text: fixed in VEZHA-74, `upgrade_agent_binary_not_installed`
     // is now a 503 `0x000D0017` and `upgrade_agent_unsupported_os` has plain text; the pin is
@@ -200,13 +201,12 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "self-removal is allowed only to Admins (the caller must already outrank Viewer / Manager to reach the handler's rule), so ordinary members cannot leave a cluster",
     ),
     (
-        "(no case can reach it) 0x00020014, 0x0002002B, 0x00020043, 0x00020016",
-        "dead branches: 'cannot grant/assign a role higher than own' can never fire (callers are Owner-rank or Admin, and Owner is not a valid role to grant); 0x00020016 'invitation already pending' needs a unique index that BUSINESS_SCHEMA_SQL does not create (add_member_duplicate_invitation_is_accepted stores a second row)",
+        "(no case can reach it) 0x00020014, 0x0002002B, 0x00020043",
+        "dead branches: 'cannot grant/assign a role higher than own' can never fire (callers are Owner-rank or Admin, and Owner is not a valid role to grant); 0x00020016 'invitation already pending' is REACHABLE since VEZHA-70 (unique index on (cluster_id, lower(email)), add_member_duplicate_invitation_is_a_conflict)",
     ),
-    (
-        "an_invitation_is_never_accepted_when_the_invited_person_signs_in",
-        "invitations are only created, listed, re-roled and cancelled: nothing turns a pending invitation into a membership when the invited person signs up or in, and no mail is sent; the invitation list grows with duplicates (add_member_duplicate_invitation_is_accepted)",
-    ),
+    // VEZHA-70: the pin "an_invitation_is_never_accepted_when_the_invited_person_signs_in" is
+    // gone on purpose: a pending invitation now becomes a membership at the sign-in of a
+    // VERIFIED e-mail (no mail is sent still).
     // ---- validation and shape ----------------------------------------------
     (
         "create_cluster_empty_name_and_negative_threshold_are_accepted / update_cluster_*",
@@ -841,7 +841,7 @@ fn member_cases() -> Vec<Case> {
             .json(r#"{"email":"viewer@vezha.test","role":"Viewer"}"#)
             .shared_db()
             .probes(membership_probes),
-        case("add_member_duplicate_invitation_is_accepted", "POST", MEMBERS)
+        case("add_member_duplicate_invitation_is_a_conflict", "POST", MEMBERS)
             .bearer_of(Owner)
             .json(r#"{"email":"pending@vezha.test","role":"Viewer"}"#)
             .own_db()
@@ -3723,61 +3723,6 @@ async fn the_creator_of_a_cluster_is_its_owner_without_a_member_row() {
     );
 }
 
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_invitation_is_never_accepted_when_the_invited_person_signs_in() {
-    assert_clean_environment();
-    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let invited = call(
-        &built,
-        Some(Who::Owner),
-        "POST",
-        MEMBERS,
-        Some(r#"{"email":"new.person@vezha.test","role":"Admin"}"#),
-    )
-    .await;
-    assert_eq!(invited.json()["invited"], true);
-
-    // The invited person signs in for the first time (the API creates the
-    // app_users row from the token) and looks for the cluster.
-    let token = built
-        .app
-        .stub
-        .mint(&TokenSpec::user("new.person@vezha.test"));
-    let clusters = built
-        .app
-        .fetch(
-            TestRequest::new("GET", "/api/clusters")
-                .bearer(&token)
-                .client_ip(&next_client_ip()),
-        )
-        .await;
-    assert_eq!(clusters.status, StatusCode::OK, "{}", clusters.text());
-    assert_eq!(
-        clusters.json(),
-        serde_json::json!([]),
-        "no membership appeared"
-    );
-    assert_eq!(
-        scalar(
-            &built,
-            "SELECT count(*)::text FROM cluster_invitations WHERE email = 'new.person@vezha.test'"
-        )
-        .await,
-        "1",
-        "the invitation is still pending"
-    );
-    assert_eq!(
-        scalar(
-            &built,
-            "SELECT count(*)::text FROM app_users WHERE email = 'new.person@vezha.test'"
-        )
-        .await,
-        "1",
-        "the user exists now"
-    );
-}
-
 // ---- licence assignment and licence ownership (VEZHA-73) ---------------------
 
 /// The licence behind the ACTIVE assignment(s) of server web, comma-separated.
@@ -4515,7 +4460,10 @@ async fn a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow()
         let held = held.unwrap_or_else(|| {
             panic!("{label}: the resolver finds no licence in force (a gap day), judged on {judged_on:?}")
         });
-        assert_eq!(held.level, level, "{label}: the effective level is the new one");
+        assert_eq!(
+            held.level, level,
+            "{label}: the effective level is the new one"
+        );
         assert_eq!(
             crate::datetime::day_to_string(held.expires_on),
             "2099-12-31",
@@ -4568,7 +4516,11 @@ async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_forc
             .licence
             .map(|l| l.level)
     };
-    assert_eq!(level_of_db_server().await, None, "no assignment: no licence");
+    assert_eq!(
+        level_of_db_server().await,
+        None,
+        "no assignment: no licence"
+    );
     let path = "/api/clusters/{cluster_id}/servers/{db_server_id}/license-assignments";
     let body = format!(r#"{{"licenseId":"{total}"}}"#);
     for round in 1..=2 {
@@ -4609,7 +4561,10 @@ async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_forc
     )
     .await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.text());
-    assert_eq!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, rows_before);
+    assert_eq!(
+        scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+        rows_before
+    );
 }
 
 /// VEZHA-67 QA: the malformed and the unknown ids, before the statement, change nothing. A
