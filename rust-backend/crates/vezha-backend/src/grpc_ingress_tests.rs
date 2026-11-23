@@ -67,6 +67,7 @@ mod agent_frames_tests;
 mod berserk_s2g2_tests;
 mod enrolment_audit_tests;
 mod geo_fail_closed_tests;
+mod geo_refresh_tests;
 mod ingest_mode_tests;
 mod message_limits_tests;
 mod policy_refresh_tests;

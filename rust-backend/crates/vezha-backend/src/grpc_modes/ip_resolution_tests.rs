@@ -91,6 +91,22 @@ fn nothing_that_decides_reads_agent_public_ip() {
     }
 }
 
+/// VEZHA-161 TL review: which causes a LIVE stream's refresh treats as permanent (the stream ends
+/// with the refusal) and which as transient (it keeps its last geo state for the tick).
+#[test]
+fn only_a_cause_that_may_pass_keeps_a_live_stream() {
+    assert!(GeoUndecided::RulesUnreadable.is_transient());
+    assert!(GeoUndecided::LookupFailed.is_transient());
+    for permanent in [
+        GeoUndecided::NoDatabase,
+        GeoUndecided::NoAddress,
+        GeoUndecided::AddressNotFound,
+        GeoUndecided::Ipv6AgainstIpv4Database,
+    ] {
+        assert!(!permanent.is_transient(), "{permanent:?}");
+    }
+}
+
 #[test]
 fn the_refusal_is_one_fixed_text_that_names_no_cause() {
     for cause in [
@@ -98,6 +114,7 @@ fn the_refusal_is_one_fixed_text_that_names_no_cause() {
         GeoUndecided::NoDatabase,
         GeoUndecided::NoAddress,
         GeoUndecided::AddressNotFound,
+        GeoUndecided::Ipv6AgainstIpv4Database,
         GeoUndecided::LookupFailed,
     ] {
         let status = cause.status();

@@ -4803,7 +4803,7 @@ async fn resolve_admission(
     // The policy (licence, pause, geo blocks) is decided BEFORE the hello is written to the
     // server row: a hello refused because its geo check cannot be made (VEZHA-161) leaves no
     // version, address or `last_seen_at` behind.
-    let policy = resolve_server_policy(db, server_id, client_ip, geoip).await?;
+    let policy = resolve_hello_policy(db, server_id, client_ip, geoip).await?;
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
     //
@@ -5614,8 +5614,37 @@ struct ServerPolicy {
     /// refresh of a live stream judges the owner with the row it reads anyway, not with a second
     /// query per stream).
     owner: crate::owner_standing::OwnerStanding,
+    /// `Some` when geo rules apply and the check could not be made (VEZHA-161 TL review). The
+    /// hello refuses on it (`resolve_hello_policy`); the 30 s refresh of a live stream decides
+    /// what to do with it by its cause (`run_policy_loop`), and the rest of the policy above is
+    /// valid either way (the owner gate, the licence, the collectors do not wait for the geo step).
+    geo_undecided: Option<GeoUndecided>,
 }
 
+/// The policy of a HELLO: the policy of `resolve_server_policy`, or the fixed refusal when the
+/// geo check cannot be made (fail closed, VEZHA-161).
+async fn resolve_hello_policy(
+    db: &Client,
+    server_id: Uuid,
+    client_ip: Option<IpAddr>,
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+) -> Result<ServerPolicy, Status> {
+    let policy = resolve_server_policy(db, server_id, client_ip, geoip).await?;
+    if let Some(undecided) = policy.geo_undecided {
+        if let Some(held_back) = GEO_UNDECIDED_LOG.due(std::time::Instant::now()) {
+            warn!(
+                reason = undecided.as_str(),
+                held_back,
+                "geo blocks are configured and the check could not be made: the hello is refused (fail closed). Logged at most once every 10 seconds"
+            );
+        }
+        return Err(undecided.status());
+    }
+    Ok(policy)
+}
+
+/// The policy of a server. A geo check that cannot be made does NOT fail this function: it is
+/// reported in `ServerPolicy::geo_undecided` and the rest of the policy is complete.
 async fn resolve_server_policy(
     db: &Client,
     server_id: Uuid,
@@ -5680,7 +5709,8 @@ async fn resolve_server_policy(
 
     let effective_ip = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
 
-    check_geo_blocks(db, geoip, client_ip, owner_id, &mut mode, &mut reasons).await?;
+    let geo_undecided =
+        check_geo_blocks(db, geoip, client_ip, owner_id, &mut mode, &mut reasons).await;
 
     let ip_policy = resolve_ip_policy(db, owner_id).await;
 
@@ -5705,6 +5735,7 @@ async fn resolve_server_policy(
         pinned_ip,
         enabled_collectors,
         owner,
+        geo_undecided,
     })
 }
 
@@ -5851,8 +5882,9 @@ enum GeoUndecided {
     NoAddress,
     /// Rules apply and the database has no record for the address.
     AddressNotFound,
-    /// Rules apply and the database cannot be asked about this address (an IPv6 address against
-    /// an IPv4-only database) or answered unreadably.
+    /// Rules apply and the address is IPv6 while the database is IPv4-only: it cannot be asked.
+    Ipv6AgainstIpv4Database,
+    /// Rules apply and the lookup itself failed or answered unreadably.
     LookupFailed,
 }
 
@@ -5863,8 +5895,21 @@ impl GeoUndecided {
             GeoUndecided::NoDatabase => "no-geoip-database",
             GeoUndecided::NoAddress => "no-client-address",
             GeoUndecided::AddressNotFound => "address-not-found",
+            GeoUndecided::Ipv6AgainstIpv4Database => "ipv6-against-ipv4-database",
             GeoUndecided::LookupFailed => "lookup-failed",
         }
+    }
+
+    /// True for a cause that may be gone at the next refresh (the rules could not be read for the
+    /// moment, the lookup failed): a LIVE stream keeps its last geo state for that tick. The other
+    /// causes are the same at every tick (no database, no usable address, an address the database
+    /// does not know, IPv6 against an IPv4 database): a live stream that meets one while rules
+    /// exist ends with the refusal a hello gets (VEZHA-161 TL review).
+    fn is_transient(self) -> bool {
+        matches!(
+            self,
+            GeoUndecided::RulesUnreadable | GeoUndecided::LookupFailed
+        )
     }
 
     /// The refusal: always the same status, whatever the cause.
@@ -5877,6 +5922,12 @@ impl GeoUndecided {
 const GEO_UNDECIDED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
 static GEO_UNDECIDED_LOG: crate::log_gate::IntervalGate =
     crate::log_gate::IntervalGate::new(GEO_UNDECIDED_LOG_INTERVAL);
+
+/// At most one warning in this long about live streams whose geo check could not be made at the
+/// policy refresh (one gate for all the streams: the refresh runs every 30 s per stream).
+const GEO_REFRESH_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
+static GEO_REFRESH_UNDECIDED_LOG: crate::log_gate::IntervalGate =
+    crate::log_gate::IntervalGate::new(GEO_REFRESH_LOG_INTERVAL);
 
 /// The geo and IP rules that apply to an owner's hello: the owner's own blocks and the global
 /// blocks of the types the ingress enforces (`Ingress`, `Total`), as `(level, code)`.
@@ -5926,25 +5977,16 @@ async fn check_geo_blocks(
     owner_id: Uuid,
     mode: &mut i32,
     reasons: &mut Vec<i32>,
-) -> Result<(), Status> {
+) -> Option<GeoUndecided> {
     match decide_geo(db, geoip, client_ip, owner_id).await {
         Ok(true) => {
             info!("geo blocked");
             *mode = 2;
             reasons.push(3); // GeoBlocked
-            Ok(())
+            None
         }
-        Ok(false) => Ok(()),
-        Err(undecided) => {
-            if let Some(held_back) = GEO_UNDECIDED_LOG.due(std::time::Instant::now()) {
-                warn!(
-                    reason = undecided.as_str(),
-                    held_back,
-                    "geo blocks are configured and the check could not be made: the hello is refused (fail closed). Logged at most once every 10 seconds"
-                );
-            }
-            Err(undecided.status())
-        }
+        Ok(false) => None,
+        Err(undecided) => Some(undecided),
     }
 }
 
@@ -5961,6 +6003,9 @@ async fn decide_geo(
     }
     let reader = geoip.ok_or(GeoUndecided::NoDatabase)?;
     let ip = client_ip.ok_or(GeoUndecided::NoAddress)?.to_canonical();
+    if ip.is_ipv6() && reader.metadata.ip_version == 4 {
+        return Err(GeoUndecided::Ipv6AgainstIpv4Database);
+    }
     let city: maxminddb::geoip2::City = reader
         .lookup(ip)
         .map_err(|_| GeoUndecided::LookupFailed)?
@@ -6044,6 +6089,9 @@ async fn run_policy_loop(
                 }
             };
             // (the policy statement also reads the owner's standing: no second query per stream)
+            // A geo check that cannot be made is NOT a failure of this step (VEZHA-161 TL
+            // review): it comes back in `policy.geo_undecided` and the rest of the policy (the
+            // owner gate, the licence, the collectors) is used as always.
             match resolve_server_policy(&db, server_id, client_ip, geoip).await {
                 Ok(p) => Ok((db, p)),
                 Err(e) => {
@@ -6053,7 +6101,7 @@ async fn run_policy_loop(
             }
         })
         .await;
-        let Ok((db, policy)) = stepped else {
+        let Ok((db, mut policy)) = stepped else {
             continue;
         };
         // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
@@ -6065,6 +6113,40 @@ async fn run_policy_loop(
         if !owner_gate(Some(policy.owner), "server", server_id) {
             owner_out.cancel();
             break;
+        }
+
+        // The geo step (VEZHA-161 TL review). Rules exist and the check cannot be made:
+        //  * a cause that is the same at every tick (no GeoIP database, no usable address, an
+        //    address the database does not know, IPv6 against an IPv4 database) ends the stream
+        //    with the refusal a hello gets: the agent reconnects and is refused at its hello, one
+        //    fixed status. A stream admitted while the owner had no rules must not stay
+        //    unchecked for ever.
+        //  * a transient cause (the rules could not be read, the lookup failed) keeps the last geo
+        //    state of the stream for this tick; the rest of the tick runs.
+        if let Some(undecided) = policy.geo_undecided {
+            if let Some(held_back) = GEO_REFRESH_UNDECIDED_LOG.due(std::time::Instant::now()) {
+                warn!(
+                    reason = undecided.as_str(),
+                    ends_the_stream = !undecided.is_transient(),
+                    held_back,
+                    "geo blocks are configured and the check of a live stream could not be made at the policy refresh. Logged at most once per interval"
+                );
+            }
+            if !undecided.is_transient() {
+                tokio::select! {
+                    _ = hub.send_bounded(server_id, generation, tx, Err(undecided.status())) => {}
+                    _ = cancel.cancelled() => {}
+                }
+                owner_out.cancel();
+                break;
+            }
+            // the last geo state: a stream that was told GeoBlocked stays blocked
+            if ingest_gate.dropping() == Some(crate::metrics::IngestDropReason::GeoBlocked) {
+                policy.ingest_mode = 2;
+                if !policy.ignore_reasons.contains(&3) {
+                    policy.ignore_reasons.push(3);
+                }
+            }
         }
 
         // Cache license days for live-view injection
