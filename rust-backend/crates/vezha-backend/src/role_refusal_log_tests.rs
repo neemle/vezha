@@ -1344,7 +1344,19 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
 
 /// Handlers that look at the caller's cluster role and refuse nobody for it: they decide what an
 /// answer contains, not whether it is given.
-const READS_THE_ROLE_ONLY: [(&str, &str); 2] = [
+const READS_THE_ROLE_ONLY: [(&str, &str); 5] = [
+    (
+        "require_may_modify_cluster_object_db",
+        "the ownership gate of VEZHA-125: the creator or a cluster Admin / Owner; it refuses with the family's own ownership 403 (listed under NOT_A_ROLE_GATE as ownership), not as a role refusal",
+    ),
+    (
+        "update_alert_rule",
+        "the in-memory twin of the ownership gate of VEZHA-125 (`0x00050008`, ownership, see NOT_A_ROLE_GATE)",
+    ),
+    (
+        "delete_alert_rule",
+        "the in-memory twin of the ownership gate of VEZHA-125 (`0x0005000C`, ownership, see NOT_A_ROLE_GATE)",
+    ),
     (
         "list_process_favorites",
         "shows the full command-line patterns only from the container-logs level (VEZHA-215)",
