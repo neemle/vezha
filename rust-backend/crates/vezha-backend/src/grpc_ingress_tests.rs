@@ -70,6 +70,7 @@ mod geo_fail_closed_tests;
 mod ingest_mode_tests;
 mod message_limits_tests;
 mod policy_refresh_tests;
+mod qa_vezha161;
 mod qa_vezha164;
 mod telemetry_ingest_tests;
 

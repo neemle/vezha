@@ -901,7 +901,9 @@ impl OpenStream {
                 .expect("the gRPC client is ready");
             let mut request = tonic::Request::new(ReceiverStream::new(outbound));
             for (name, value) in &metadata {
-                request.metadata_mut().insert(
+                // `append`, not `insert`: a key given twice is two header lines on the wire
+                // (VEZHA-161 QA: two `x-forwarded-for` lines are one list for the ingress)
+                request.metadata_mut().append(
                     tonic::metadata::MetadataKey::from_bytes(name.as_bytes())
                         .expect("a metadata key"),
                     value.parse().expect("a metadata value"),
