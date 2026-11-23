@@ -922,9 +922,8 @@ struct OidcConfig {
     /// the userinfo endpoint round-trip — anyone who could intercept or
     /// cache that response could mint a fake "platform-admin" claim.
     jwks_url: String,
-    /// Lazily populated, cached for `JWKS_CACHE_TTL`. RwLock so the
-    /// hot path (read for verify) doesn't serialise on the
-    /// once-per-hour refresh.
+    /// Lazily populated, cached for `jwks_ttl` (default `JWKS_CACHE_TTL`, 5 min). RwLock so the
+    /// hot path (read for verify) doesn't serialise on the refresh.
     jwks_cache: Arc<tokio::sync::RwLock<JwksCacheInner>>,
     client_id: String,
     client_secret: Option<String>,
@@ -941,6 +940,13 @@ struct OidcConfig {
     /// (VEZHA-213): while the JWKS endpoint is down EVERY authenticated request
     /// ends there, so an unbounded warning would be one line per request.
     admin_unverified_warn: Arc<WarnThrottle>,
+    /// `OIDC_AUDIENCE` (VEZHA-55): when not empty, `verify_admin_role` elevates only a token
+    /// whose `aud` contains one of these or whose `azp` is one of these. Empty: not checked.
+    audiences: Vec<String>,
+    /// How long a fetched key set is trusted (`OIDC_JWKS_TTL_SECONDS`, default 300 s).
+    jwks_ttl: StdDuration,
+    /// The clock the key set's age is read from (a test moves it).
+    jwks_clock: Arc<JwksClock>,
 }
 
 /// At most one log line per window, counting what it swallowed (VEZHA-213).
@@ -982,9 +988,82 @@ struct JwksCacheInner {
     keys: HashMap<String, jsonwebtoken::DecodingKey>,
     /// Instant of last successful fetch. None means "never fetched".
     fetched_at: Option<Instant>,
+    /// Start of the current window of forced refetches for unknown kids, and how many of
+    /// them it has used (VEZHA-55: a flood of unknown kids must not hammer the IdP).
+    unknown_kid_window: Option<(Instant, u32)>,
 }
 
-const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(60 * 60);
+impl JwksCacheInner {
+    fn empty() -> Self {
+        Self {
+            keys: HashMap::new(),
+            fetched_at: None,
+            unknown_kid_window: None,
+        }
+    }
+}
+
+/// The DEFAULT lifetime of the cached key set (VEZHA-55: it was 1 h): a key withdrawn at
+/// the identity provider stops verifying admin tokens after this long. `OIDC_JWKS_TTL_SECONDS`
+/// overrides it within `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
+const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(300);
+/// Floor and ceiling of `OIDC_JWKS_TTL_SECONDS` (a value outside is clamped).
+const JWKS_TTL_MIN: StdDuration = StdDuration::from_secs(60);
+const JWKS_TTL_MAX: StdDuration = StdDuration::from_secs(3600);
+/// A kid the fresh cache lacks forces a refetch (a key rotation), but at most this many
+/// times per `JWKS_UNKNOWN_KID_WINDOW` per process; past it the token is "could not verify"
+/// (`AdminVerdict::Unknown`: not elevated, nothing written) without a call to the IdP.
+const JWKS_UNKNOWN_KID_BURST: u32 = 8;
+const JWKS_UNKNOWN_KID_WINDOW: StdDuration = StdDuration::from_secs(60);
+
+/// The clock of the JWKS cache: the monotonic clock plus an offset that only a test moves
+/// (`advance`), so a test ages the cache past its lifetime without sleeping.
+#[derive(Default)]
+struct JwksClock {
+    offset_millis: std::sync::atomic::AtomicU64,
+}
+
+impl JwksClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+            + StdDuration::from_millis(self.offset_millis.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
+    fn advance(&self, by: StdDuration) {
+        self.offset_millis.fetch_add(
+            u64::try_from(by.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+/// `OIDC_JWKS_TTL_SECONDS` as a lifetime: absent or unparsable -> the default (an
+/// unparsable value is logged), anything else clamped to `JWKS_TTL_MIN..=JWKS_TTL_MAX`.
+fn jwks_ttl_from_setting(raw: Option<&str>) -> StdDuration {
+    let Some(raw) = raw else {
+        return JWKS_CACHE_TTL;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(seconds) => StdDuration::from_secs(seconds).clamp(JWKS_TTL_MIN, JWKS_TTL_MAX),
+        Err(_) => {
+            warn!("OIDC_JWKS_TTL_SECONDS is not a whole number of seconds; using the default");
+            JWKS_CACHE_TTL
+        }
+    }
+}
+
+/// `OIDC_AUDIENCE`: comma-separated, blanks dropped.
+fn audiences_from_setting(raw: Option<&str>) -> Vec<String> {
+    raw.map(|list| {
+        list.split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
 
 /// The bound on one call to the identity provider (userinfo, JWKS, token, admin API).
 #[cfg(not(test))]
@@ -2845,6 +2924,10 @@ struct OidcSettings {
     service_client_secret: Option<String>,
     admin_username: String,
     admin_password: String,
+    /// `OIDC_AUDIENCE` (comma-separated); empty = the audience is not checked.
+    audiences: Vec<String>,
+    /// `OIDC_JWKS_TTL_SECONDS`, clamped to 60..=3600 s; default 300 s.
+    jwks_ttl: StdDuration,
 }
 
 impl OidcSettings {
@@ -2870,6 +2953,10 @@ impl OidcSettings {
             service_client_secret: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_SECRET"]),
             admin_username: first_present(lookup, &["KEYCLOAK_ADMIN"]).unwrap_or_default(),
             admin_password: first_present(lookup, &["KEYCLOAK_ADMIN_PASSWORD"]).unwrap_or_default(),
+            audiences: audiences_from_setting(first_present(lookup, &["OIDC_AUDIENCE"]).as_deref()),
+            jwks_ttl: jwks_ttl_from_setting(
+                first_present(lookup, &["OIDC_JWKS_TTL_SECONDS"]).as_deref(),
+            ),
         })
     }
 }
@@ -2888,6 +2975,8 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         service_client_secret,
         admin_username,
         admin_password,
+        audiences,
+        jwks_ttl,
     } = settings;
 
     let issuer = issuer_url.trim_end_matches('/');
@@ -2909,16 +2998,22 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
 
     let (admin_base_url, realm) = parse_keycloak_base_and_realm(issuer);
 
+    // Once per process (this is built once at startup): say that the admin role is verified
+    // without looking at the token's audience until OIDC_AUDIENCE is set (VEZHA-55).
+    if audiences.is_empty() {
+        warn!(
+            "OIDC_AUDIENCE is not set: the admin role is verified (signature, issuer, expiry, \
+             role) but the token's audience (aud/azp) is NOT checked"
+        );
+    }
+
     Ok(Arc::new(OidcConfig {
         issuer_url: issuer.to_string(),
         external_issuer_url,
         token_url,
         userinfo_url,
         jwks_url,
-        jwks_cache: Arc::new(tokio::sync::RwLock::new(JwksCacheInner {
-            keys: HashMap::new(),
-            fetched_at: None,
-        })),
+        jwks_cache: Arc::new(tokio::sync::RwLock::new(JwksCacheInner::empty())),
         client_id,
         client_secret,
         scope,
@@ -2930,6 +3025,9 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         service_client_id,
         service_client_secret,
         admin_unverified_warn: Arc::new(WarnThrottle::new()),
+        audiences,
+        jwks_ttl,
+        jwks_clock: Arc::new(JwksClock::default()),
     }))
 }
 
@@ -5650,7 +5748,9 @@ enum PausedRule {
 /// Three situations, told apart on purpose (VEZHA-96):
 ///
 /// * no business database (`state.business_db` is `None`, the in-memory mode of
-///   the dev and test builds): there is no status to look up, so it passes;
+///   the dev and test builds): the in-memory store is asked instead and answers with the
+///   same codes (`in_memory_account_standing`, VEZHA-55); a user the store does not
+///   hold is refused with the same 503 (it used to pass);
 /// * a pool, but the status cannot be read (`pool.get()` fails: the connection is
 ///   gone and the reconnect failed; or the query fails): the request is REFUSED
 ///   with 503 `0x00010028`, for everybody (a healthy user as well: that account
@@ -5666,9 +5766,24 @@ enum PausedRule {
 /// No retry: nothing nearby retries a lookup, and the pool already reconnects once
 /// per `get()`. The caller decides what a 503 means for it.
 async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
-    read_account_standing(state, user_id, PausedRule::Allow)
-        .await
-        .map(|_| ())
+    let row = read_account_standing(state, user_id, PausedRule::Allow).await?;
+    require_an_answer(state, user_id, row)
+}
+
+/// A REQUEST is let through only on an answer (VEZHA-55): in the in-memory mode a user the
+/// store does not hold is `AccountRow::Missing`, and that is not "nothing marks it blocked"
+/// as it is for a database row (which `ensure_oidc_user_db` has just created or loaded): the
+/// store cannot answer, so the request is refused with the fixed 503. (The session watchdog
+/// reads `read_account_standing` itself and treats the same row as "no platform authority".)
+fn require_an_answer(state: &AppState, user_id: &Uuid, row: AccountRow) -> Result<(), ApiError> {
+    if row == AccountRow::Missing && state.business_db.is_none() {
+        warn!(
+            %user_id,
+            "account status lookup: the in-memory store holds no such user; refusing the request"
+        );
+        return Err(account_status_unavailable());
+    }
+    Ok(())
 }
 
 /// `reject_if_blocked_or_deleted` that also refuses a platform-paused non-admin account with
@@ -5677,18 +5792,16 @@ async fn reject_if_blocked_deleted_or_paused(
     state: &AppState,
     user_id: &Uuid,
 ) -> Result<(), ApiError> {
-    read_account_standing(state, user_id, PausedRule::Refuse)
-        .await
-        .map(|_| ())
+    let row = read_account_standing(state, user_id, PausedRule::Refuse).await?;
+    require_an_answer(state, user_id, row)
 }
 
 /// The row `reject_if_blocked_or_deleted` read, as far as the session watchdog needs it
 /// (VEZHA-219): the STORED platform-admin flag, read with the status in the same statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccountRow {
-    /// No business database (the in-memory mode): nothing was looked up.
-    NoDatabase,
-    /// A database, and no `app_users` row for the id.
+    /// No `app_users` row for the id (or, in the in-memory mode, no user in the store: a request
+    /// then gets the 503, see `require_an_answer`).
     Missing,
     /// The row: `app_users.is_admin`.
     Stored { is_admin: bool },
@@ -5701,7 +5814,10 @@ async fn read_account_standing(
     paused: PausedRule,
 ) -> Result<AccountRow, ApiError> {
     let Some(ref pool) = state.business_db else {
-        return Ok(AccountRow::NoDatabase);
+        // No business database (the in-memory mode of the dev and test builds): the store
+        // is the account record and answers with the same codes as the database does
+        // (VEZHA-55). It fails CLOSED when it cannot answer: it no longer passes.
+        return in_memory_account_standing(state, user_id, paused).await;
     };
     let guard = pool.get().await.map_err(|err| {
         warn!(
@@ -5748,6 +5864,37 @@ async fn read_account_standing(
             })
         }
     }
+}
+
+/// The account standing in the in-memory mode (VEZHA-55): the classification
+/// `read_account_standing` makes of a database row, made of the store's `User`.
+/// Deleted -> 403 `0x00010016`, blocked -> 403 `0x00010017`, platform-paused under
+/// `PausedRule::Refuse` and not an admin -> 403 `0x00010029`. A user the store does not
+/// hold is not "no row": every flow that authenticates a user puts it in the store first,
+/// so its absence means the store cannot answer: `AccountRow::Missing`, which a request
+/// answers with the fixed 503 (`require_an_answer`).
+async fn in_memory_account_standing(
+    state: &AppState,
+    user_id: &Uuid,
+    paused: PausedRule,
+) -> Result<AccountRow, ApiError> {
+    let store = state.store.read().await;
+    let Some(user) = store.users.get(user_id) else {
+        return Ok(AccountRow::Missing);
+    };
+    if user.deleted_at.is_some() {
+        return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
+    }
+    if user.blocked_at.is_some() {
+        return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
+    }
+    if user.platform_paused && paused == PausedRule::Refuse && !user.is_admin {
+        // the code is spelled as a literal (the role-refusal source scan classifies by it)
+        return Err(ApiError::forbidden(0x00010029, ACCOUNT_PAUSED_MESSAGE));
+    }
+    Ok(AccountRow::Stored {
+        is_admin: user.is_admin,
+    })
 }
 
 async fn exchange_oidc_token(
@@ -6242,8 +6389,10 @@ impl AdminVerdict {
 ///
 /// Note on issuer validation: Keycloak token-bound issuers can be
 /// either the internal or external URL depending on deployment, so
-/// we accept either. `aud` is not validated — Keycloak's default
-/// audience policy doesn't include our backend's client_id. The exp
+/// we accept either. `aud`/`azp` are validated ONLY when `OIDC_AUDIENCE` is set
+/// (VEZHA-55; Keycloak's default audience policy doesn't include our backend's
+/// client_id, so an unset variable keeps the old behaviour): a token for none of the
+/// configured audiences is `NoClaim` (not elevated, nothing written). The exp
 /// check is automatic via jsonwebtoken's `validate_exp = true`.
 async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
     let header = match jsonwebtoken::decode_header(token) {
@@ -6269,15 +6418,21 @@ async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
 
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
     validation.set_issuer(&[oidc.issuer_url.as_str(), oidc.external_issuer_url.as_str()]);
-    // Don't enforce `aud` — Keycloak puts client_id there only for
+    // The library does not enforce `aud` — Keycloak puts client_id there only for
     // tokens issued for this client, but tokens issued for other
-    // realm clients (CLI, kcadm, service accounts) won't match.
+    // realm clients (CLI, kcadm, service accounts) won't match. When `OIDC_AUDIENCE`
+    // is set it is checked below, from the claims, once the signature has verified
+    // (VEZHA-55).
     validation.validate_aud = false;
 
     #[derive(serde::Deserialize)]
     struct Claims {
         #[serde(default)]
         realm_access: Option<RealmAccess>,
+        #[serde(default)]
+        aud: Option<serde_json::Value>,
+        #[serde(default)]
+        azp: Option<String>,
     }
     #[derive(serde::Deserialize)]
     struct RealmAccess {
@@ -6287,6 +6442,20 @@ async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
 
     match jsonwebtoken::decode::<Claims>(token, &key, &validation) {
         Ok(data) => {
+            // `OIDC_AUDIENCE` set (VEZHA-55): the token must be for one of those audiences
+            // (`aud` is, or lists, one of them) or issued to one of those clients (`azp`).
+            // Anything else gets no elevation and, like a client whose scope leaves the roles
+            // out, writes nothing: `NoClaim` (a token of another client of the realm must not
+            // demote a stored admin). It never grants authentication.
+            if !oidc.audiences.is_empty()
+                && !token_audience_matches(
+                    &oidc.audiences,
+                    data.claims.aud.as_ref(),
+                    data.claims.azp.as_deref(),
+                )
+            {
+                return AdminVerdict::NoClaim;
+            }
             // No `realm_access.roles` at all (VEZHA-219): the token is silent, not a "no".
             let Some(roles) = data.claims.realm_access.and_then(|ra| ra.roles) else {
                 return AdminVerdict::NoClaim;
@@ -6300,6 +6469,25 @@ async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
         // A failed authentication (signature, expiry, issuer, ...): not Unknown.
         Err(_) => AdminVerdict::NotAdmin,
     }
+}
+
+/// Whether a token's `aud` (a string or a list of strings) holds one of the configured
+/// audiences, or its `azp` is one of them (VEZHA-55). A missing or malformed claim matches
+/// nothing.
+fn token_audience_matches(
+    configured: &[String],
+    aud: Option<&serde_json::Value>,
+    azp: Option<&str>,
+) -> bool {
+    let in_aud = match aud {
+        Some(serde_json::Value::String(one)) => configured.iter().any(|c| c == one),
+        Some(serde_json::Value::Array(list)) => list
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|one| configured.iter().any(|c| c == one)),
+        _ => false,
+    };
+    in_aud || azp.is_some_and(|azp| configured.iter().any(|c| c == azp))
 }
 
 /// Why the JWKS could not be used: the endpoint did not give a key set (VEZHA-213).
@@ -6325,6 +6513,11 @@ fn warn_admin_unverified(oidc: &OidcConfig, cause: &JwksUnavailable) {
     );
 }
 
+/// Whether a key set fetched at `fetched_at` is still inside the configured lifetime.
+fn jwks_is_fresh(oidc: &OidcConfig, fetched_at: Option<Instant>) -> bool {
+    fetched_at.is_some_and(|t| oidc.jwks_clock.now().saturating_duration_since(t) < oidc.jwks_ttl)
+}
+
 /// Look up a JWK by `kid`. On cache miss or stale cache, refetch the
 /// JWKS once and look again. `Ok(None)`: the key set (fresh or just fetched)
 /// publishes no such key. `Err`: the JWKS endpoint could not be fetched or its
@@ -6335,10 +6528,7 @@ async fn get_jwks_key(
 ) -> Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable> {
     {
         let cache = oidc.jwks_cache.read().await;
-        let fresh = cache
-            .fetched_at
-            .map(|t| t.elapsed() < JWKS_CACHE_TTL)
-            .unwrap_or(false);
+        let fresh = jwks_is_fresh(oidc, cache.fetched_at);
         if fresh {
             if let Some(k) = cache.keys.get(kid) {
                 return Ok(Some(k.clone()));
@@ -6352,15 +6542,32 @@ async fn get_jwks_key(
     // the same lock pick up our refreshed keys, so the JWKS endpoint
     // sees at most one fetch per refresh window per process.
     let mut cache = oidc.jwks_cache.write().await;
-    let now_fresh = cache
-        .fetched_at
-        .map(|t| t.elapsed() < JWKS_CACHE_TTL)
-        .unwrap_or(false);
+    let now_fresh = jwks_is_fresh(oidc, cache.fetched_at);
     if !now_fresh || !cache.keys.contains_key(kid) {
+        if now_fresh {
+            // A fresh key set without this kid (a rotation, or a flood of made-up kids):
+            // the refetch is allowed a bounded number of times per window (VEZHA-55).
+            let now = oidc.jwks_clock.now();
+            let (started, used) = match cache.unknown_kid_window {
+                Some((started, used))
+                    if now.saturating_duration_since(started) < JWKS_UNKNOWN_KID_WINDOW =>
+                {
+                    (started, used)
+                }
+                _ => (now, 0),
+            };
+            if used >= JWKS_UNKNOWN_KID_BURST {
+                cache.unknown_kid_window = Some((started, used));
+                return Err(JwksUnavailable(
+                    "unknown key id: the forced refetch budget of this window is used up".into(),
+                ));
+            }
+            cache.unknown_kid_window = Some((started, used + 1));
+        }
         match refresh_jwks(&oidc.http_client, &oidc.jwks_url).await {
             Ok(new_keys) => {
                 cache.keys = new_keys;
-                cache.fetched_at = Some(Instant::now());
+                cache.fetched_at = Some(oidc.jwks_clock.now());
             }
             // The cache is not touched: a failed fetch neither empties it nor
             // marks it fresh.
@@ -22255,14 +22462,6 @@ async fn ask_the_session_gates(
         Ok(AccountRow::Stored { is_admin }) => is_admin,
         // no row: no platform authority either (the user is not known to us)
         Ok(AccountRow::Missing) => false,
-        // no business database (dev and test builds): the stored flag is the store's
-        Ok(AccountRow::NoDatabase) => state
-            .store
-            .read()
-            .await
-            .users
-            .get(&user_id)
-            .is_some_and(|user| user.is_admin),
         // VEZHA-96: the status could not be read at this tick (the check answers 503
         // then). The session was authorised at its upgrade and a database hiccup must
         // not end every open terminal: keep it, the next tick asks again. (A new upgrade

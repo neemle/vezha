@@ -932,6 +932,15 @@ fn mint_token(default_issuer: &str, spec: &TokenSpec) -> String {
     if let Some(verified) = &spec.email_verified {
         claims["email_verified"] = verified.clone();
     }
+    for (name, over) in [("aud", &spec.aud), ("azp", &spec.azp)] {
+        match over.as_deref() {
+            Some(serde_json::Value::Null) => {
+                claims.as_object_mut().expect("claims").remove(name);
+            }
+            Some(value) => claims[name] = value.clone(),
+            None => {}
+        }
+    }
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = spec.kid.clone();
     let key = match spec.signer {
@@ -960,6 +969,10 @@ pub(crate) struct TokenSpec {
     /// VEZHA-70: the raw `email_verified` claim; `None` omits it (what a token without the
     /// claim looks like, the default: such a token accepts no invitation).
     pub(crate) email_verified: Option<serde_json::Value>,
+    /// `Some(v)` replaces the `aud` claim (`"account"` otherwise); `Value::Null` omits it.
+    pub(crate) aud: Option<Box<serde_json::Value>>,
+    /// `Some(v)` replaces the `azp` claim (the stub's client id otherwise); `Value::Null` omits it.
+    pub(crate) azp: Option<Box<serde_json::Value>>,
 }
 
 impl TokenSpec {
@@ -976,6 +989,8 @@ impl TokenSpec {
             expires_in: 3600,
             issued_at_offset: 0,
             email_verified: None,
+            aud: None,
+            azp: None,
         }
     }
 
@@ -988,6 +1003,18 @@ impl TokenSpec {
     /// Any raw `email_verified` claim value (a string, a number, `null`, ...).
     pub(crate) fn email_verified_raw(mut self, value: serde_json::Value) -> Self {
         self.email_verified = Some(value);
+        self
+    }
+
+    /// Sets the `aud` claim (a string or a list; `Value::Null` omits it).
+    pub(crate) fn aud(mut self, aud: serde_json::Value) -> Self {
+        self.aud = Some(Box::new(aud));
+        self
+    }
+
+    /// Sets the `azp` claim (`Value::Null` omits it).
+    pub(crate) fn azp(mut self, azp: serde_json::Value) -> Self {
+        self.azp = Some(Box::new(azp));
         self
     }
 

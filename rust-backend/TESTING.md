@@ -168,8 +168,9 @@ one is introduced). The production HTTP client honours proxy environment
 variables, so behind a corporate proxy run these tests with `NO_PROXY=127.0.0.1`.
 Still not covered after VEZHA-44: the IdP admin endpoint that creates a Keycloak
 user for self-serve registration (the block / unblock / delete calls are
-covered since VEZHA-46, see below) and behaviours tracked in VEZHA-55 (no
-`aud` check; the fail-open blocked check on a DB error was fixed by VEZHA-96, see below).
+covered since VEZHA-46, see below) and the userinfo-trust behaviour of VEZHA-55 (an owner note, see "VEZHA-55
+BERSERK: auth hardening" at the end; the fail-open blocked check on a DB error was fixed by VEZHA-96, the in-memory one
+and the `aud` check by VEZHA-55).
 
 ### Database faults and the status lookup (VEZHA-96)
 
@@ -192,7 +193,7 @@ are in `src/auth_db_outage_tests.rs`; its header says which route shows the bug 
 answer and why.
 
 The rule they pin (`reject_if_blocked_or_deleted`): no business database (in-memory mode) =
-no lookup, passes; a pool whose `get()` or query fails = 503 `0x00010028`, the same body for
+the in-memory store answers (VEZHA-55; it used to pass without a lookup), a user it does not hold is the same 503; a pool whose `get()` or query fails = 503 `0x00010028`, the same body for
 every user and route, the cause in a warn log, healthy users refused too; a lookup that
 succeeds = 403 `0x00010016` / `0x00010017` or pass. The session watchdog keeps an
 open session through a tick that gets the 503 (it only closes on the 403 codes; since VEZHA-139
@@ -9623,3 +9624,49 @@ VEZHA-70 commit does the code and tests; the index and the deleted duplicates ne
 database that already started with the change.
 
 **Owing** (berserk, settled by the orchestrator): see the dev report of the run (untested branches, the owner's veto).
+
+### VEZHA-55 BERSERK: auth hardening (fail-closed standing, audience, JWKS lifetime, userinfo trust)
+
+**Status of the four decisions: ORCHESTRATOR DEFAULTS, pending the owner's veto** (BERSERK run 1, rulebook 0.22; the
+owner never decided the four items of the ticket). Each is reversible; the way back is stated per item.
+
+| # | Decision | Before | Now | How to revert |
+|---|---|---|---|---|
+| 1 | `reject_if_blocked_or_deleted` (and `reject_if_blocked_deleted_or_paused`, `require_user_allowing_paused`, the watchdog read: all go through `read_account_standing`) fails CLOSED | a DB error was already a 503 `0x00010028` since VEZHA-96; the in-memory mode (no business DB) passed whoever the user was | the in-memory mode asks the store (`in_memory_account_standing`): deleted 403 `0x00010016`, blocked 403 `0x00010017`, platform-paused non-admin 403 `0x00010029` under `PausedRule::Refuse` (the same codes as the database); a user the store does not hold gets the fixed 503 `0x00010028` ("account status temporarily unavailable", no cause in the body) | make the no-database branch of `read_account_standing` pass again (before VEZHA-55 it returned `AccountRow::NoDatabase`, which passed) |
+| 2 | `verify_admin_role` validates the audience when `OIDC_AUDIENCE` is set | `aud` was never looked at | with `OIDC_AUDIENCE=a,b` (comma-separated, blanks dropped) a token elevates only when `aud` (a string, or a list holding it) is one of them OR `azp` is one of them; a token for none gets `AdminVerdict::NoClaim` (not elevated, NOTHING written: a token of another client of the realm must not demote a stored admin); a bad signature is still `NotAdmin`; it never grants authentication (the userinfo endpoint still decides that). Unset: nothing changes, and ONE warn at startup says the audience is not checked | unset `OIDC_AUDIENCE` |
+| 3 | JWKS cache lifetime | `JWKS_CACHE_TTL` = 1 h | default 300 s, `OIDC_JWKS_TTL_SECONDS` clamps to 60..3600 (an unparsable value = the default, with a warn); an unknown kid still forces a refetch, but at most `JWKS_UNKNOWN_KID_BURST` (8) times per `JWKS_UNKNOWN_KID_WINDOW` (60 s) per process; past it the token is `Unknown` (not elevated, nothing written) with no call to the IdP; a stale or never-fetched cache is still refetched on every request that needs it (unchanged) | `OIDC_JWKS_TTL_SECONDS=3600` restores the old lifetime; the burst is a constant (raise it) |
+| 4 | Authentication delegated to the userinfo endpoint | the IdP's answer is trusted for identity | UNCHANGED, documented (the owner note below) | n/a |
+
+**New environment variables (not added to `stack/`, which is owner-only; the owner adds them to `stack.env` if wanted):**
+`OIDC_AUDIENCE` (optional, comma-separated; unset = audience not checked) and `OIDC_JWKS_TTL_SECONDS` (optional, whole
+seconds, default 300, clamped to 60..3600). Both are read by `OidcSettings::from_lookup`. With both unset the only changes
+of behaviour are the 300 s lifetime (was 1 h), the unknown-kid budget, and decision 1.
+
+**Owner note, decision 4 (userinfo trust):** `fetch_oidc_profile` asks the IdP's userinfo endpoint who the bearer is; a
+401/403 from it is a 401, and whatever it vouches for is authenticated as an ordinary user. So the IdP is TRUSTED for
+identity (e-mail, subject, name): if the userinfo endpoint is compromised or answers for a token it should not, that
+person is signed in as an ordinary user. Only the admin role is verified locally (signature against the cached JWKS,
+issuer, expiry, role, and the audience when configured); the local verifier can deny admin, never grant authentication.
+The test `app_verifier_denies_admin_even_if_the_idp_vouches_for_a_forged_token` pins this. Moving authentication to local
+validation (decode the token for identity too) is a design change and is not done here.
+
+**Pins changed on purpose:**
+
+| Pin | Where | Was | Now |
+|---|---|---|---|
+| `no_business_database_means_no_status_lookup` | `auth_db_outage_tests.rs` | the in-memory check passed for any user (fail open) | `in_memory_standing_comes_from_the_store_and_fails_closed_without_it` (+ `in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router`) |
+| `verifier_keeps_trusting_a_cached_key_after_it_is_withdrawn` | `auth_tests.rs` | a withdrawn key kept verifying for up to 1 h | `verifier_stops_trusting_a_withdrawn_key_once_the_cache_lifetime_is_over`: still verifies at 299 s, gone after 301 s (the cache's injectable clock, `JwksClock::advance`; nothing sleeps) |
+
+New tests: `jwks_ttl_setting_is_clamped_and_defaults`, `jwks_cache_obeys_the_configured_lifetime`,
+`unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later`, `audience_unset_checks_nothing`,
+`audience_set_elevates_only_a_matching_aud_or_azp` (all in `auth_tests.rs`). `TokenSpec::aud` / `azp` in `oidc_stub.rs`
+set or (with `Value::Null`) omit the claims. The swagger is unchanged (pin 100751 B, sha256
+`77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`): no documented answer changed (the in-memory 503 is the
+same fixed answer the database mode already documents).
+
+**Owing** (berserk, settled by the orchestrator): a router-level test of `OIDC_AUDIENCE` (admin route 403 for a wrong
+audience, 200 for a right one, `/api/auth/me` for both); a log-capture test of the single startup warn and of the unparsable
+`OIDC_JWKS_TTL_SECONDS` warn; a test of the watchdog in the in-memory mode with a user the store does not hold (503, kept
+until the unanswered-tick limit); a planted failure for each new test; the unknown-kid refusal says "JWKS unavailable" in
+the (throttled) admin-unverified warn, wording not refined; comments elsewhere that still say "hourly" (the `OidcConfig`
+cache field, the module header of `auth_admin_sync_tests.rs`).
