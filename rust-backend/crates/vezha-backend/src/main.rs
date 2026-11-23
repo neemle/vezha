@@ -3411,6 +3411,26 @@ CREATE TABLE IF NOT EXISTS licenses (
     deleted_at TIMESTAMPTZ NULL
 );
 
+-- VEZHA-164: the free 30-day Total trial of a customer is minted AT MOST ONCE. `is_trial` marks
+-- the licence that the join of an agent (`redeem_join_otp_sql`) mints; a licence issued by an
+-- admin is never one. Only licences minted after this column exists are marked: no rule tells a
+-- trial minted earlier from an admin's licence with exactly the same fields, so no existing row
+-- is touched (the default is FALSE) and a customer whose trials were minted before the column
+-- can still get ONE more. The index is the backstop of the join statement's NOT EXISTS: two
+-- joins that race both see no trial, the second one's insert meets the first one's row and (ON
+-- CONFLICT DO NOTHING) mints nothing, the server is created without a trial and nothing fails.
+-- A trial that was soft-deleted or ended stays a row and still counts (a deleted server does
+-- not give a new trial).
+ALTER TABLE licenses ADD COLUMN IF NOT EXISTS is_trial BOOLEAN NOT NULL DEFAULT FALSE;
+DO $vezha164$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_one_trial_per_customer
+        ON licenses (customer_id) WHERE is_trial;
+EXCEPTION WHEN unique_violation OR duplicate_table THEN
+    RAISE WARNING 'VEZHA-164: idx_licenses_one_trial_per_customer was NOT created (another start-up is creating it right now); no row was changed; the join statement still mints at most one trial per customer through its NOT EXISTS';
+END
+$vezha164$;
+
 CREATE TABLE IF NOT EXISTS server_license_assignments (
     id UUID PRIMARY KEY,
     server_id UUID NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
@@ -15078,11 +15098,18 @@ async fn list_server_license_assignments(
 ///   fails the whole statement: the attach answers 500 and nothing changed.
 ///
 /// The one row returned is the assignment as the response shows it; no row means the licence
-/// does not exist (and nothing was changed).
+/// does not exist (and nothing was changed), or (VEZHA-164) that it is a customer's free trial
+/// that another server holds right now: a trial is bound to ONE server, so the attach is refused
+/// the way an unknown licence is (nothing was changed). A trial nobody holds (its server was
+/// deleted) can still be attached, to one server at a time.
 const ASSIGN_LICENSE_SQL: &str = concat!(
     "WITH new_assignment AS ( \
        INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
        SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE + 1 FROM licenses l WHERE l.id = $2::uuid \
+         AND (NOT l.is_trial OR NOT EXISTS ( \
+               SELECT 1 FROM server_license_assignments held \
+               WHERE held.license_id = l.id AND held.deactivated_at IS NULL \
+                 AND held.server_id <> $1::uuid)) \
        RETURNING id, server_id, license_id, activates_at, deactivated_at \
      ), released AS ( \
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \

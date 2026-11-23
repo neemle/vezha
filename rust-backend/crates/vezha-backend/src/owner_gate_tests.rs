@@ -1168,6 +1168,7 @@ async fn joins_racing_an_owner_who_is_blocked_and_unblocked_are_all_or_nothing()
         results.push(within("a racing join", STEP, join).await.expect("joined"));
     }
     let (mut made, mut refused) = (0, 0);
+    let mut licensed = 0i64;
     for (cluster, result) in clusters.iter().zip(&results) {
         let row = world
             .admin
@@ -1190,11 +1191,15 @@ async fn joins_racing_an_owner_who_is_blocked_and_unblocked_are_all_or_nothing()
         match result {
             Ok(joined) => {
                 made += 1;
+                // VEZHA-164: the owner's one trial goes to the first join that wins, the
+                // others make their server without a licence
                 assert_eq!(
-                    (servers, assignments, codes),
-                    (1, 1, 0),
-                    "a join that answered made its server and licence once and used its code: {joined:?}"
+                    (servers, codes),
+                    (1, 0),
+                    "a join that answered made its server once and used its code: {joined:?}"
                 );
+                assert!(assignments <= 1, "at most the one trial: {joined:?}");
+                licensed += assignments;
             }
             Err(status) => {
                 refused += 1;
@@ -1208,6 +1213,11 @@ async fn joins_racing_an_owner_who_is_blocked_and_unblocked_are_all_or_nothing()
         }
     }
     eprintln!("race: {made} joins made, {refused} refused (of {CLUSTERS})");
+    assert_eq!(
+        licensed,
+        i64::from(made > 0),
+        "the owner got its one trial if any join was made, and never a second"
+    );
     // the owner is out for good: no join succeeds any more
     world
         .exec(&format!(
