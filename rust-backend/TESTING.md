@@ -1107,7 +1107,12 @@ How the runner behaves (details in the `characterization.rs` header):
   start date. A start date in the future therefore leaves the server with NO licence until that
   day, and an ignored server is switched to 'Active' anyway (both as `assign_license_to_server`
   leaves a gap; before this ticket the issue kept the old assignment, which was the double
-  active one). Options for the owner: (a) keep this (the new licence replaces the old at once,
+  active one). **OWNER DECISION to confirm (BERSERK fix batch 5, supersedes the VEZHA-76 fix batch 1 change
+  of this route):** option (a) STANDS for the issue route: the issue (admin) releases everything today even for a
+  future or ended licence (the VEZHA-85 decision, the server is unlicensed until the start date), while the assign
+  route keeps the old assignment until the new licence is in force (VEZHA-76). The two routes differ on purpose;
+  see "BERSERK fix batch 5" at the end of this file for the reason and what flips if the owner wants them equal.
+  Options for the owner: (a) keep this (the new licence replaces the old at once,
   simple, what the pin `a_future_start_replaces_every_current_and_pending_assignment_today`
   records); (b) deactivate the old assignments only when the start date is today or past, and
   otherwise keep them until the start (then the server holds two non-deactivated assignments
@@ -10639,6 +10644,12 @@ The predicate is one SQL fragment, `licence_in_force_today!("nl")` (`is_active`,
 used by `ASSIGN_LICENSE_SQL`'s `released` step; `ISSUE_LICENSE_SQL` checks `$5 <= CURRENT_DATE <= $7` (the licence is created in
 the same statement, so it is neither paused nor cancelled). Swagger unchanged.
 
+**SUPERSEDED for the issue route by BERSERK fix batch 5** (see the section at the end of this file): the `ISSUE_LICENSE_SQL`
+part of this batch (the `$5 <= CURRENT_DATE <= $7` condition of its `released` step) was reverted, because it overrode the
+VEZHA-85 owner decision pinned by `a_future_start_replaces_every_current_and_pending_assignment_today` and by the snapshot
+`platform_admin/issue_license_of_one_day_is_a_zero_month_licence`. Only the assign route (`ASSIGN_LICENSE_SQL`) keeps this
+batch's rule. The descriptions of the issue route below (the issue test, mutations M6 and R7) are history.
+
 KNOWN LIMIT (owner decision owed): the previous assignment is not closed when the new licence later starts. The resolver reads
 `deactivated_at IS NOT NULL` as a flag, not a date, and `deactivated_at` has other readers (`deactivated` in two loaders, the
 pending label, the trial-held check, the `released` steps), so a scheduled release needs a date-aware `deactivated_at` (or an
@@ -12003,4 +12014,38 @@ here: choosing which decision stands is not a QA call.
 (b) New test M2 coverage: `qa_vezha80::a_delete_waits_for_an_unblock_of_the_same_customer_parked_in_keycloak` was not re-run under
 M2 (the developers' two tests already kill it); it passes on the clean tree. (c) Verdicts: VEZHA-91 PASS, VEZHA-88 PASS,
 VEZHA-84 PASS WITH NOTES, VEZHA-146 PASS WITH NOTES, VEZHA-80 PASS WITH NOTES; the pass as a whole is conditional on Finding 0
-(fixed) and Finding 1 (open).
+(fixed) and Finding 1 (open; settled by BERSERK fix batch 5 below).
+
+## BERSERK fix batch 5: the issue route keeps the VEZHA-85 release, the assign route keeps the VEZHA-76 fix
+
+QA of the run at tip `7ddc1087` found two DB tests red, reproducibly: `a_future_start_replaces_every_current_and_pending_assignment_today`
+and the snapshot case `platform_admin/issue_license_of_one_day_is_a_zero_month_licence`. Cause: VEZHA-76 fix batch 1 (`c74d4898`)
+changed BOTH `ASSIGN_LICENSE_SQL` and `ISSUE_LICENSE_SQL` to release the server's previous assignments only when the new licence is
+in force today, which overrode an earlier OWNER DECISION of VEZHA-85 (pinned by those two tests, section "VEZHA-85" above):
+with a start date in the future (or an already ended licence) the issue replaces EVERY non-deactivated assignment of the
+server today, in force and pending, and the new assignment activates on the licence's start date; until then the server holds no
+licence. A prior owner decision pinned by tests is not for the orchestrator to override silently.
+
+**OWNER DECISION to confirm (taken by the orchestrator, pending the owner):** issue (admin) releases everything today even for a
+future/ended licence (VEZHA-85 decision, the server is unlicensed until the start date); assign keeps the old assignment
+until the new licence is in force (VEZHA-76). The two routes now differ ON PURPOSE:
+
+* Why they differ. The assign route attaches an EXISTING licence, usually one made by `create_license`, whose default start is
+  TOMORROW: releasing the old assignment for it left the server with no licence at all through the front door, with nobody
+  having asked for a gap (the original VEZHA-76 bug). The issue route is an admin act that names the start date itself (the
+  request carries `startDate`/`endDate` and creates the licence in the same statement), and the owner decided in VEZHA-85 that
+  the new licence replaces the old at once.
+* What changed in this batch: `ISSUE_LICENSE_SQL` lost the `$5::date <= CURRENT_DATE AND $7::date >= CURRENT_DATE` term of its
+  `released` step (back to the statement of `ca4cc606`, doc comment updated); `ASSIGN_LICENSE_SQL` and `licence_in_force_today!`
+  are untouched. The test of the issue route is back to the VEZHA-85 behaviour under its original name
+  `issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_until_its_start_day` (starts today: the Total is
+  replaced and the 720 licenses; starts in five days: one open row, the new one, no licence today; ended yesterday: one open
+  row, no licence); the assign-route tests, `qa_vezha76`, `qa_vezha75` and the VEZHA-164 tests do not touch the issue route and
+  are unchanged. The snapshot is byte-identical to its state before fix batch 1.
+* What flips if the owner wants the routes EQUAL. One decision for both statements: (1) the VEZHA-76 rule for both (keep the old
+  assignment until the new licence is in force): put the `$5 <= CURRENT_DATE <= $7` term back in `ISSUE_LICENSE_SQL`'s `released`
+  step (the revert of this batch's `main.rs` hunk) and rewrite `a_future_start_replaces_every_current_and_pending_assignment_today`,
+  the snapshot `issue_license_of_one_day_is_a_zero_month_licence` and the test named above; (2) the VEZHA-85 rule for both
+  (release at once): drop the `licence_in_force_today!` term from `ASSIGN_LICENSE_SQL` and flip the VEZHA-76 assign tests back,
+  which re-opens the original no-licence gap for the default create route. A third option, a release dated to the start day,
+  needs `licence_resolver::in_force` to read `deactivated_at` as a date (no migration) and is not done here.
