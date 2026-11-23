@@ -261,7 +261,7 @@ const NOT_DECIDERS: &[(&str, &str)] = &[
         "start-up load of the in-memory store",
     ),
     (
-        "ensure_oidc_user_for_access_token",
+        "ensure_oidc_user_for_profile",
         "sign-in sync of accepted invitations",
     ),
     (

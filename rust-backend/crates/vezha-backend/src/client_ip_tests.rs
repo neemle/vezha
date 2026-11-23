@@ -524,14 +524,20 @@ async fn http_with_two_trusted_hops_the_client_is_the_second_entry_from_the_righ
 #[tokio::test]
 async fn http_a_caller_cannot_send_the_internal_address_header() {
     assert_clean_environment();
-    // no trusted proxy and no peer (no socket): there is no address, the throttle falls open.
-    // Were the caller's own value kept, the second request would be throttled.
+    // no trusted proxy and no peer (no socket): there is no address, the throttle FAILS CLOSED
+    // (VEZHA-64 (5): the shared `unknown` bucket, process-global, so the first request may have
+    // been refused by another test's use of the window: all after it are refused).
     let app = app_with_count("0").await;
     let planted = next_client_ip();
+    let mut statuses = Vec::new();
     for _ in 0..3 {
         let r = login(&app, &[(RESOLVED_HEADER, planted.as_str())], None).await;
-        assert_eq!(r.status, NOT_THROTTLED);
+        statuses.push(r.status);
     }
+    assert!(
+        statuses[1..].iter().all(|s| *s == THROTTLED),
+        "{statuses:?}"
+    );
     // with a peer, the planted value is not the key either: two different values, one bucket
     let peer = peer_of(&next_client_ip());
     let (one, two) = (next_client_ip(), next_client_ip());

@@ -1,6 +1,6 @@
 POST /api/auth/login
 > idp: /token issues tokens for a valid platform admin
-> body: {"email":"User@Vezha.Test","password":"<secret>"}
+> body: {"email":"Admin@Vezha.Test","password":"<secret>"}
 
 200 OK
 content-type: application/json

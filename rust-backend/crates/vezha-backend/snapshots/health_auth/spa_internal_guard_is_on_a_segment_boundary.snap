@@ -1,4 +1,4 @@
-POST /some-page
+GET /healthzzz
 > web root: a directory with index.html, main-3BWOMYVS.js and logo.svg
 
 200 OK

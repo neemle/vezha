@@ -20,8 +20,8 @@
 //!   client), and a test can choose its own with `config_value`.
 //! * **Auth rate limit.** `enforce_auth_rate_limit` is a PROCESS-GLOBAL static
 //!   (`AUTH_RATE_LIMIT`): one request per 5 s per `(route label, client IP)`,
-//!   for `login`, `refresh` and `register` only (`refresh-cookie`,
-//!   `oidc-exchange` and `logout` are deliberately not limited). It FAILS OPEN
+//!   for `login`, `refresh` and `register` (VEZHA-64: `refresh-cookie`, `oidc-exchange` and `logout` are
+//!   counted too, 20 per window). It FAILS CLOSED (VEZHA-64: the shared `unknown` bucket)
 //!   when no client IP can be extracted. The limiter runs AFTER the `Json`
 //!   extractor, so a request that is rejected for a malformed body does not
 //!   use up the window. Because the static is shared by every test thread, two
@@ -34,10 +34,10 @@
 //! * **CSRF.** The only global layer is `csrf_guard` (there is NO CORS layer
 //!   and no global security-header layer in `build_router`; security headers
 //!   are added by the SPA file server only). The guard acts when ALL hold:
-//!   the method is POST/PUT/PATCH/DELETE, the path starts with `/api`, the path
+//!   the method is POST/PUT/PATCH/DELETE, the path is `/api` or below it (segment boundary, VEZHA-64), the path
 //!   is not one of the seven exempt `/api/auth/*` routes, the request has NO
-//!   `Authorization` header, and its `Cookie` header CONTAINS the substring
-//!   `auth_token=`. It then requires a non-empty `X-CSRF-Token` header equal
+//!   `Authorization` header, and its `Cookie` header HAS a cookie named exactly
+//!   `auth_token` (a non-empty value; VEZHA-64). It then requires a non-empty `X-CSRF-Token` header equal
 //!   (constant time) to the `csrf_token` cookie, else 403 `0x00010027`. It does
 //!   not look at whether the cookie holds a valid token. Bearer requests and
 //!   cookie-less requests pass. [`TestRequest::csrf`] sets both halves.

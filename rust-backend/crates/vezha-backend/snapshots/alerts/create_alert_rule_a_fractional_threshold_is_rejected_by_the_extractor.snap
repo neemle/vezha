@@ -4,6 +4,9 @@ POST /api/clusters/{cluster_id}/alert-rules
 > body: {"clusterId":"{cluster_id}","comparator":"Above","critEnabled":false,"metricKey":"cpu.total","warnEnabled":true,"warnThreshold":80.5}
 
 422 Unprocessable Entity
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to deserialize the JSON body into the target type: warnThreshold: invalid type: floating point `80.5`, expected i32 at line 1 column 136
+{
+  "code": "0x00FF0010",
+  "error": "the request body does not fit the route"
+}

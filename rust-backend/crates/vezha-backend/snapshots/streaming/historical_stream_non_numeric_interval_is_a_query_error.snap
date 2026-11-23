@@ -5,6 +5,9 @@ GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?int
 > transport: plain HTTP over a loopback socket (the router served by axum::serve)
 
 400 Bad Request
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to deserialize query string: intervalMinutes: invalid digit found in string
+{
+  "code": "0x00FF000E",
+  "error": "the request could not be read"
+}

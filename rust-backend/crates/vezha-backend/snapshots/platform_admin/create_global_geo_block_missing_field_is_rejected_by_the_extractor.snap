@@ -3,6 +3,9 @@ POST /api/platform-admin/global-geo-blocks
 > body: {"level":"Country"}
 
 422 Unprocessable Entity
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to deserialize the JSON body into the target type: missing field `code` at line 1 column 19
+{
+  "code": "0x00FF0010",
+  "error": "the request body does not fit the route"
+}

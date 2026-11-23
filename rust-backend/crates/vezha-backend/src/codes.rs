@@ -95,6 +95,25 @@ pub(crate) const ERR_REMOTE_SESSION_NO_LICENCE: u64 = 0x000B0010;
 /// 503: the remote-session gate could not read the paused flag or the licence; it fails closed.
 pub(crate) const ERR_REMOTE_SESSION_GATE_UNAVAILABLE: u64 = 0x000B0011;
 
+// ---------------------------------------------------------------------------------------------
+// 0x000A: Prometheus and /metrics (VEZHA-64)
+// ---------------------------------------------------------------------------------------------
+
+/// 403: `GET /metrics` by an authenticated caller who is neither a platform admin nor the static
+/// scrape token (the exposition carries global counts).
+pub(crate) const ERR_METRICS_ADMIN_ONLY: u64 = 0x000A0004;
+
+// ---------------------------------------------------------------------------------------------
+// 0x00FF: request shape (VEZHA-64)
+// ---------------------------------------------------------------------------------------------
+
+/// 400: an extractor (body, query or path) refused the request; the framework text is dropped.
+pub(crate) const ERR_REQUEST_REJECTED_BAD_REQUEST: u64 = 0x00FF000E;
+/// 415: the body's content type is not the one the route reads.
+pub(crate) const ERR_REQUEST_REJECTED_MEDIA_TYPE: u64 = 0x00FF000F;
+/// 422: the body is well-formed but does not fit the route's shape.
+pub(crate) const ERR_REQUEST_REJECTED_UNPROCESSABLE: u64 = 0x00FF0010;
+
 /// The name `codes.rs` gives the code written as `hex` (`"0x00050006"`), when it names it (for the
 /// source scans that look for a code at a call that may spell it either way).
 #[cfg(test)]

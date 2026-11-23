@@ -79,11 +79,17 @@ fn leaks(answer: &HttpResponse) -> bool {
         && !UPGRADE_TEXTS.contains(&answer.text().as_str())
 }
 
+/// An extractor's refusal as a caller with a credential sees it: the framework's text (the 413
+/// and the upgrade refusals stay as they are) or, since VEZHA-64 (6), the JSON envelope with
+/// one of the three fixed codes.
 fn is_text_refusal(answer: &HttpResponse) -> bool {
     answer.status.is_client_error()
-        && answer
+        && (answer
             .header("content-type")
             .is_some_and(|value| value.starts_with("text/plain"))
+            || ["0x00FF000E", "0x00FF000F", "0x00FF0010"]
+                .iter()
+                .any(|code| answer.text().contains(code)))
 }
 
 /// Every method, every authenticated path, a body or query that fits nothing, no credential: no

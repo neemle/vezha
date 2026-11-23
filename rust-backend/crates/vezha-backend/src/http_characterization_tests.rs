@@ -91,18 +91,19 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "GET /api/downloads/{filename}, success",
-        "the handler reads the absolute path /app/downloads (not configurable without a production change); \
+        "since VEZHA-64 (8) the handler reads `state.agent_binary_dir` (a temp dir would reach the success path in-process: owed); \
          only the 404 paths are pinned, and the known-name case is skipped when /app/downloads exists",
     ),
     (
         "aux-mode HTTP surface (`run_aux_mode`: /healthz, /api/health, /readyz, /metrics, /)",
-        "the router is built inline in a function that binds a socket, so it cannot be driven \
-         in-process without a production change; the route inventory does not see it either (VEZHA-64)",
+        "characterised OUTSIDE this suite since VEZHA-64: `build_aux_router` is its own function, the \
+         route inventory has `aux_router_inventory_is_pinned` and the answers are \
+         `aux_router_answers_what_it_is_pinned_to` (route_inventory_tests.rs); the aux serve loop is not run",
     ),
     (
         "auth rate limiter: window length, sweep and entry cap",
         "the 5 s window needs a clock seam (or a 5 s wait) and the over-cap eviction needs thousands of \
-         distinct client IPs; only the one-request-per-window behaviour and the first-XFF-entry keying are pinned",
+         distinct client IPs; only the one-request-per-window behaviour and the resolved-address keying are pinned (VEZHA-64: the burst of the cookie routes and the shared `unknown` bucket are owed tests)",
     ),
     (
         "auth cookies without Secure",
@@ -121,27 +122,27 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "metrics_with_user_token",
-        "/metrics accepts any authenticated user, not an admin or scrape scope (VEZHA-64)",
+        "DECIDED by VEZHA-64 (1): a plain signed-in user is now refused with 403 `0x000A0004`; /metrics is for a platform admin or the static scrape token (the snapshot flipped)",
     ),
     (
-        "spa_answers_post_too / spa_internal_prefix_is_matched_by_prefix",
-        "SPA fallback answers POST with index.html; the internal-path guard is a prefix match (VEZHA-64)",
+        "spa_post_is_405 / spa_internal_guard_is_on_a_segment_boundary",
+        "DECIDED by VEZHA-64 (2): the SPA fallback answers GET and HEAD only (405 otherwise) and the internal-path guard is on a path-segment boundary (the snapshots flipped)",
     ),
     (
         "login_* (email vs IdP identity)",
-        "login does not compare the submitted email with the identity the IdP returns (VEZHA-64)",
+        "DECIDED by VEZHA-64 (3): login compares the submitted email with the identity the IdP returns (case-insensitive) and refuses a mismatch like bad credentials; the mismatch case is owed (berserk debt)",
     ),
     (
         "csrf_*",
-        "the guard matches the substring `auth_token=` in the Cookie header and never checks the cookie holds a valid token (VEZHA-64)",
+        "DECIDED by VEZHA-64 (4): the guard reads the cookie `auth_token` by exact name and `/api` on a segment boundary; it still never checks that the cookie holds a valid token (owner note: the bearer is validated downstream)",
     ),
     (
         "login_rate_limited / the XFF rotation case",
-        "the limiter keys on the client address (the TRUSTED_PROXY_COUNTth X-Forwarded-For entry from the right, else the TCP peer: VEZHA-209; it was a client-supplied first entry, VEZHA-64) and fails open without an address",
+        "the limiter keys on the client address (the TRUSTED_PROXY_COUNTth X-Forwarded-For entry from the right, else the TCP peer: VEZHA-209) and, since VEZHA-64 (5), fails CLOSED without an address (the shared `unknown` bucket) and also counts refresh-cookie, oidc-exchange and logout (a burst of 20 per window)",
     ),
     (
-        "extractor error cases (400/415/422)",
-        "framework rejections are text/plain, not the JSON {code,error} envelope; text is framework-owned and may change on a dependency bump (VEZHA-64)",
+        "login_malformed_json / login_missing_field / login_without_content_type / login_without_body",
+        "DECIDED by VEZHA-64 (6): framework rejections (400/415/422) are the JSON {code,error} envelope with the fixed codes 0x00FF000E/F/10 (the snapshots flipped); the framework text is dropped",
     ),
 ];
 
@@ -335,12 +336,13 @@ fn mem_cases() -> Vec<Case> {
         .env(Env::SpaFiles),
         case("spa_unknown_api_path_is_404", "GET", "/api/does-not-exist").env(Env::SpaFiles),
         case(
-            "spa_internal_prefix_is_matched_by_prefix",
+            "spa_internal_guard_is_on_a_segment_boundary",
             "GET",
             "/healthzzz",
         )
         .env(Env::SpaFiles),
-        case("spa_answers_post_too", "POST", "/some-page").env(Env::SpaFiles),
+        case("spa_post_is_405", "POST", "/some-page").env(Env::SpaFiles),
+        case("spa_apiary_is_a_spa_route", "GET", "/apiary").env(Env::SpaFiles),
         case("spa_without_index_is_404", "GET", "/dashboard").env(Env::SpaEmpty),
         // ---- global csrf_guard (vehicle: an unsafe request to an unknown /api path) ----
         case(
@@ -478,9 +480,18 @@ fn mem_cases() -> Vec<Case> {
             .idp(IssueTokens)
             .covers(&["POST /api/auth/login"]),
         case("login_ok_admin", "POST", "/api/auth/login")
-            .json(LOGIN_BODY)
+            .json(r#"{"email":"Admin@Vezha.Test","password":"correct horse"}"#)
             .who(Who::Admin)
             .idp(IssueTokens),
+        // VEZHA-64 (3): the identity the IdP vouches for is not the one the caller named
+        case(
+            "login_identity_mismatch_is_refused_like_bad_credentials",
+            "POST",
+            "/api/auth/login",
+        )
+        .json(LOGIN_BODY)
+        .who(Who::Admin)
+        .idp(IssueTokens),
         case("login_invalid_credentials", "POST", "/api/auth/login").json(LOGIN_BODY),
         case("login_empty_credentials", "POST", "/api/auth/login")
             .json(r#"{"email":"  ","password":""}"#),
@@ -550,11 +561,12 @@ fn mem_cases() -> Vec<Case> {
         case("refresh_idp_rejects_the_token", "POST", "/api/auth/refresh")
             .json(r#"{"refreshToken":"refresh-token-1"}"#),
         case(
-            "refresh_snake_case_field_is_not_accepted",
+            "refresh_snake_case_field_is_accepted",
             "POST",
             "/api/auth/refresh",
         )
-        .json(r#"{"refresh_token":"refresh-token-1"}"#),
+        .json(r#"{"refresh_token":"refresh-token-1"}"#)
+        .idp(IssueTokens),
         // ---- auth: refresh-cookie -------------------------------------
         case(
             "refresh_cookie_without_cookie",
@@ -605,7 +617,9 @@ fn db_cases() -> Vec<Case> {
     use Idp::*;
     vec![
         case("db_health_ok", "GET", "/api/health"),
-        case("db_metrics_counts_the_seeded_rows", "GET", "/metrics").creds(Bearer),
+        case("db_metrics_counts_the_seeded_rows", "GET", "/metrics")
+            .creds(Bearer)
+            .who(Who::Admin),
         case("db_me_seeded_user", "GET", "/api/auth/me").creds(Bearer),
         case("db_me_platform_admin", "GET", "/api/auth/me")
             .creds(Bearer)
@@ -617,14 +631,14 @@ fn db_cases() -> Vec<Case> {
             .creds(Bearer)
             .who(Who::Deleted),
         case("db_login_seeded_user", "POST", "/api/auth/login")
-            .json(LOGIN_BODY)
+            .json(r#"{"email":"Outsider@Vezha.Test","password":"correct horse"}"#)
             .idp(IssueTokens),
         case("db_login_blocked_user", "POST", "/api/auth/login")
-            .json(LOGIN_BODY)
+            .json(r#"{"email":"Blocked@Vezha.Test","password":"correct horse"}"#)
             .who(Who::Blocked)
             .idp(IssueTokens),
         case("db_login_deleted_user", "POST", "/api/auth/login")
-            .json(LOGIN_BODY)
+            .json(r#"{"email":"Deleted@Vezha.Test","password":"correct horse"}"#)
             .who(Who::Deleted)
             .idp(IssueTokens),
         case("db_refresh_blocked_user", "POST", "/api/auth/refresh")
@@ -866,7 +880,7 @@ async fn rate_limit_does_not_apply_to_refresh_cookie_oidc_exchange_or_logout() {
 }
 
 #[tokio::test]
-async fn rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_fails_open_without_an_address()
+async fn rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_fails_closed_without_an_address()
  {
     assert_clean_environment();
     // The harness plays one trusted proxy (TRUSTED_PROXY_COUNT=1): the key is the entry
@@ -905,15 +919,14 @@ async fn rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_f
             .no_client_ip()
             .header("x-real-ip", &real)
     };
+    // VEZHA-64 (5): a request with no address (X-Real-IP is no address; no header, no peer: a
+    // request that did not come over a socket) is counted in the ONE shared `unknown` bucket, so
+    // the limiter fails CLOSED. The bucket is process-global and other tests may have used the
+    // window, so the first request may be refused as well; what is pinned: all after it are.
+    let mut statuses = Vec::new();
     for _ in 0..3 {
-        assert_eq!(
-            app.fetch(via_real_ip()).await.status,
-            StatusCode::BAD_REQUEST
-        );
+        statuses.push(app.fetch(via_real_ip()).await.status);
     }
-
-    // With no address at all (no header, no peer: a request that did not come over a
-    // socket) the limiter fails open.
     for _ in 0..3 {
         let r = app
             .fetch(
@@ -922,8 +935,14 @@ async fn rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_f
                     .no_client_ip(),
             )
             .await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        statuses.push(r.status);
     }
+    assert!(
+        statuses[1..]
+            .iter()
+            .all(|s| *s == StatusCode::TOO_MANY_REQUESTS),
+        "{statuses:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

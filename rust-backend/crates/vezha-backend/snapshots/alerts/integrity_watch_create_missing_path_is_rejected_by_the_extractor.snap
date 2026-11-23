@@ -5,9 +5,12 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches
 > body: {}
 
 422 Unprocessable Entity
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to deserialize the JSON body into the target type: missing field `path` at line 1 column 2
+{
+  "code": "0x00FF0010",
+  "error": "the request body does not fit the route"
+}
 
 agent commands the backend relayed over NATS:
   (none)

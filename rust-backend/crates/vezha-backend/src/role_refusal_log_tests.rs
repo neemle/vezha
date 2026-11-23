@@ -1057,6 +1057,10 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x00070002, "membership: the outsider of the audit route"),
     (0x00070004, "membership: the outsider of the audit route"),
     (0x000A0002, "membership"),
+    (
+        0x000A0004,
+        "/metrics is for a platform admin or the scrape token (VEZHA-64): a platform-level gate, not a cluster or server role",
+    ),
     (0x000F0002, "membership"),
     // the object belongs to another user (the creator, the cluster owner or a platform admin)
     (0x00050006, "ownership of an alert rule"),

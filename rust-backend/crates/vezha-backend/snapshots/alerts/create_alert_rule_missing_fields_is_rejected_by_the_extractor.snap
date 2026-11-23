@@ -4,6 +4,9 @@ POST /api/clusters/{cluster_id}/alert-rules
 > body: {"metricKey":"cpu.total"}
 
 422 Unprocessable Entity
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to deserialize the JSON body into the target type: missing field `clusterId` at line 1 column 25
+{
+  "code": "0x00FF0010",
+  "error": "the request body does not fit the route"
+}
