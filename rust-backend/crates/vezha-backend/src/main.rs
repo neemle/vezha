@@ -95,6 +95,8 @@ mod codes;
 mod connection_string_tests;
 mod datetime;
 #[cfg(test)]
+mod datetime_oracle_tests;
+#[cfg(test)]
 mod datetime_tests;
 #[cfg(test)]
 mod db_fault_harness;

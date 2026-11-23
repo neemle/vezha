@@ -12428,3 +12428,34 @@ Written in `ci/README.md` ("Policy for `banned-crates.txt`"): any developer adds
 above it, as `baseline.py` already requires); only the owner removes one; the reason format; and the `iana-time-zone` case
 (chrono's dependency is not banned in advance, and is added with a reason line only if it comes back without chrono). The
 file under `ci/baselines` is not edited.
+
+### B. The Postgres oracle test, promoted to the database tier
+
+`src/datetime_oracle_tests.rs` (registered in `main.rs` next to `datetime_tests`, `#[cfg(test)]`, three `#[ignore]`d tests
+that each build a disposable database through `pg_test_harness::TestDb`) is the TL's throw-away test of the VEZHA-52 phase 3
+review (local branch `vezha52-p3tl-oracle`), rewritten: the golden tables of `datetime_tests.rs` prove "same as chrono",
+here **the server decides what is right**.
+
+| Test | What Postgres decides |
+|------|-----------------------|
+| `add_months_agrees_with_postgres_date_plus_make_interval` | `add_months(d, n)` equals `(d + make_interval(months => n))::date` for ~80,000 random dates (years -4700..262142, concentrated on month ends and leap days) and counts from 0 to 6.3 million; where Postgres' result is outside the facade's range, `add_months` must answer `None` (the facade reads such a date as an error). |
+| `timestamptz_round_trips_and_texts_agree_with_postgres_in_14_session_zones` | 14 session zones (UTC, +14, -12, half-hour and 45-minute offsets, a 30-minute DST shift, a zone that skipped a day, a rule that changed): the instant sent comes back unchanged, `EXTRACT(EPOCH)` agrees, `to_rfc3339` prints what `to_char` prints for the same UTC instant (years 1..9999), and the zone offset Postgres prints (`TZH:TZM`) is read back by the strict reader (the colon-less `TZHTZM` form is refused: that is why the customer list answers 400 for it, part A). |
+| `offset_and_fraction_strings_are_read_the_way_postgres_reads_them` | 21 curated strings (fractions of 1 to 6 digits, `Z` / `z`, offsets -12:00 to +14:00 with minutes, space and `t`, year 1 and 9999) and ~30,000 generated ones: `parse_rfc3339(s)` and `s::timestamptz` give the same instant. |
+
+Fixed seeds (the same inputs on every run, so a red run reproduces); the loops are sized (`MONTH_BATCHES`,
+`ZONE_BATCHES`, `PARSE_BATCHES`) for 17 s on an idle machine and about 30 s on a loaded one (the three run in parallel under the
+CI's 8 threads, so the wall time is the longest of them). The throw-away version also tested the removed permissive reader;
+those asserts are gone with it, and the `catch_unwind` around the day constructor is replaced by the leap-year rule (the
+`add_months` it ran against still panicked in the original; it answers `None` since VEZHA-130).
+
+**Floor.** DB floor 1236 -> 1239 in the same commit (the plain tier is untouched: the file is in the database tier only).
+
+**Planted failure (B).** `add_months` mutated so that a day past the 29th is clamped one day short
+(`day.min(last.saturating_sub(1).max(28))`): `add_months_agrees_with_postgres_date_plus_make_interval` red
+(`1969-05-31 + 1059832 months`: ours 29, Postgres 30), the other two green as they should be. Restored; the tree holds no mutation.
+
+### How to revert VEZHA-193
+
+Each part is its own commit: revert B (delete the file and its `mod` line, floor `db 1236`), A (see "Revert" above; snapshot rows
+back), C (the NOTICE instead of the failure, and the floors, which the next test commit would then have to raise again by
+hand), D (README text only).
