@@ -4903,9 +4903,10 @@ A planted mutation (`if owner_hides_cluster && false`) fails the database helper
 
 **Owner notes (NOT done here):** NO cascade and NO ownership transfer: a deleted customer's clusters, servers and licences
 stay as rows, reachable only by a platform admin; whether a delete should instead cascade, transfer the cluster to a
-member, or refuse while the customer owns a cluster is the owner's decision (VEZHA-81 asked for it). Notifications and
-alert evaluation of such a cluster are untouched (`alert_eval::target_may_be_notified` is the recipient rule, not a
-caller's access); an invitation to such a cluster can still be accepted (the member row is added and then refused like
+member, or refuse while the customer owns a cluster is the owner's decision (VEZHA-81 asked for it). Alert EVALUATION of
+such a cluster is untouched (incidents are still raised; the notification RECIPIENT is filtered since fix batch 3, see
+"BERSERK fix batch 3 (VEZHA-81)" below: this paragraph first said the dispatch was untouched, which was a leak); an
+invitation to such a cluster can still be accepted (the member row is added and then refused like
 any other); there is no restore route (the platform admin's customer routes cannot clear `deleted_at`): a restore is a
 schema-level change by an operator.
 
@@ -5037,9 +5038,121 @@ and the 14 functions of `main.rs` the ticket touched): 81/81 lines, 121/121 regi
   request, against round 1's 69.5 s at load 9 to 11. The test sits just
   above the runner's "running for over 60 seconds" line, so that warning will still be printed for it (the cause
   of the remaining time was not analysed further).
-* STILL OWES: nothing line-wise. Mutants for the invitation accept path and `alert_eval::target_may_be_notified`
-  (by design untouched); a fault test per statement of the in-memory twin does not exist (no statements);
+* STILL OWES: nothing line-wise. Mutants for the invitation accept path; `alert_eval::target_may_be_notified` is no longer
+  "by design untouched" (it leaked: fixed and mutated in "BERSERK fix batch 3 (VEZHA-81)" below); a fault test per statement of the in-memory twin does not exist (no statements);
   the `get_cluster_my_role` / `update_cluster` inline reads still duplicate `get_caller_cluster_role_db` (drift).
+
+#### BERSERK fix batch 3 (VEZHA-81): the notification dispatch, the guards, the write routes
+
+The TL review of the run branch found a MAJOR leak: `alert_eval::target_may_be_notified` decided who may be told about a
+cluster's alerts and incidents from `clusters.owner_id`, `cluster_members` and the grants with no owner-standing check, so
+the members (and grant holders) of a deleted owner's cluster still received alert and incident notices through their push
+channels: the cluster's data left through a door the HTTP routes had closed. The source guard did not look there (it read
+`main.rs` only). Fixed here.
+
+**The rule in the dispatch.** `alert_eval::recipient_sees_cluster(db, cluster, user)` asks the one central function,
+`owner_standing::cluster_hidden_from_caller(db, cluster, <the user's stored admin flag>)` (nothing is re-implemented; the
+admin flag is `owner_standing::read_user`): a cluster of a deleted owner is hidden from everyone but a platform admin, the
+owner and the members and grant holders included, exactly as the HTTP answers. Two doors use it, both in
+`send_notification_requests` (one place for the alert, the group alert and the resolved notice):
+* an EXPLICIT target (`rule.target_user_id`): `target_may_be_notified` = visibility first, then the old membership rule
+  (owner, member, grant holder, platform admin). That function is also what the rule-WRITE route asks (VEZHA-108), so a
+  platform admin can no longer name a member of a deleted owner's cluster as a target either (the route and the dispatch
+  still agree: `database_the_route_and_the_dispatch_agree_on_every_kind_of_target` passes);
+* NO target (the creator is told): until now not checked at all, so a member who created a rule kept receiving it. Now
+  `recipient_sees_cluster(creator)`; the creator's own MEMBERSHIP is still not asked (unchanged: a creator who left the
+  cluster is still told; that is a separate, older question, VEZHA-132). A refused dispatch is the existing `non_member`
+  skip counter and one warning line (ids only, no address; the text now says "or its owner is deleted").
+
+**Decision, recorded: does the evaluator still FIRE rules for such a cluster? Yes; only the RECIPIENT is filtered.** The
+evaluator is driven by `vezha.telemetry.accepted`, i.e. by agents' telemetry, and there is no offline detection in
+`alert_eval`; the agents and servers of a deleted owner's cluster are refused by `owner_standing` since VEZHA-163, so the
+stream normally dries up on its own (a message already on NATS, or an agent not yet reconnected, may still produce an
+incident). Stopping the firing would need a read of the owner on the hot telemetry path and would change incident history
+for a customer who may be restored (clearing `deleted_at` restores everything, nothing was lost); the ticket text asks only
+that members stop SEEING the cluster. So incidents and their audit rows are raised as before and nobody but a platform admin
+is notified. If the owner wants firing to stop too, add `owner_standing::read_owner_of_cluster(..).state.may_run_agents()`
+to the evaluator's rule load; no test pins firing for a deleted owner except
+`a_member_of_a_deleted_owners_cluster_is_not_a_notification_target`, which asserts the incident count rises in every phase.
+
+**Source guard, widened** (`cluster_owner_deleted_tests.rs`): `cluster_access_is_decided_only_by_the_central_helpers_in_every_other_module`
+reads EVERY production module of `src/` at run time (all `.rs` but `*_tests.rs`, the `*_tests` / `tests` directories and the
+three fixture modules `characterization.rs`, `cluster_fixture.rs`, `oidc_stub.rs`; a new module is scanned automatically). A
+function there that reads `cluster_members`, `cluster_access_grants` or compares `owner_id = $` in SQL must be on
+`OTHER_DECIDERS` (today: `alert_eval.rs::target_may_be_notified`) and must ASK the standing, directly or through a wrapper
+(a fixpoint over the call graph: `asking_functions`), the wrapper must hold `cluster_hidden_from_caller`, and the dispatch
+must filter both the target and the creator. `the_rule_is_defined_once_in_owner_standing` now counts `od.deleted_at` in every
+module. A grep of production code (outside tests) for `cluster_members` / `cluster_access_grants` / `owner_id =` found only
+`main.rs` and `alert_eval.rs`; `grpc_modes.rs` reads `c.owner_id` for the licence and IP policy of an ingest, not for access.
+`incident_visibility.rs` decides through `get_member_role_db`.
+
+**Route guard, tightened** (minor findings): `every_cluster_route_handler_reaches_the_central_resolver` matched substrings
+(`verify_server_`, `has_cluster_access(`: a comment or a longer name satisfied it). It now matches EXACT names as CALLS at an
+identifier boundary (`calls`, itself tested: `the_guards_call_matcher_is_exact`) against `RESOLVER_NAMES` (the twenty exact
+functions and the macro), and every listed name must itself ask the standing (same fixpoint). It covers the routes OUTSIDE
+`/api/clusters/{cluster_id}`: `/api/prometheus/server/{server_id}` (`require_server_cluster_admin_db`) and
+`/api/prometheus/user/{user_id}` (the SQL macro), and every other route of `route_inventory.snap` must be on
+`ROUTES_OUTSIDE_THE_GUARD` with a reason, else the test fails (72 handlers are checked). Out of the guard by decision, with
+its reason in the table: `GET /api/alert-rules` (`list_my_alert_rules`: the caller's own rules across clusters, no membership
+check at all; filtering would also change the answer for members who left a cluster; an OWNER DECISION, unchanged).
+
+**Tests added.** Database tier: `alert_eval::tests::vezha81_notify` (`a_member_of_a_deleted_owners_cluster_is_not_a_notification_target`:
+owner, Admin, Manager, Viewer, grant holder and platform admin as explicit targets across active / deleted / restored /
+deleted again / restored again: all six told, then only the platform admin, then all six again; the incident is raised in
+every phase; the refusal is counted and logged without an address. `the_creator_of_a_rule_in_a_deleted_owners_cluster_is_not_told_either`:
+the same table with no target. `the_resolved_notice_of_a_deleted_owners_cluster_goes_to_a_platform_admin_only`.
+`the_check_keeps_its_answers_for_unknown_users_and_clusters`) and
+`http_characterization_admin_tests::the_write_routes_of_a_deleted_customers_cluster_are_refused_to_members_and_restore_is_immediate`
+(the invitation create, update and delete routes and the join-code and reconnect-code mints, asked by the cluster Admin,
+Manager and Viewer: the outsider's bytes, status not 2xx, and the counts of invitations, join codes, reconnect codes, OTP rows
+and members unchanged; the platform admin keeps them; three delete/restore flips in a row with the next request answering
+at once, no wait, so no cache sits between the stored mark and the answer, and the member's mint works again after the
+restore). Plain tier: the three guard tests above.
+
+**Red on the old code (planted failures, each in a scratch copy of the tree; the committed tree is never mutated).**
+The "old code" of the dispatch is M1 (the recipient rule always true) and M2 (the creator door open, the target door closed).
+Every mutation below was RED (the control run of the same filter, unmutated, was green: 26 tests). Two methods: M1, M2, M3,
+M5, M6, M7, M8, M4, M15, M16, M17 as a source mutation with a rebuild per mutation (compile-time: the macro text cannot be
+switched at run time); M1 to M5, M8 to M14 and M17 again as a run-time switch in one build (`VEZHA_MUT=<name>`, scratch only). The
+filter is `cluster_owner_deleted`, `vezha81`, the write-route test, the deleted-customers HTTP test, the route/dispatch
+agreement test and the Prometheus scrape test. "Red" lists which tests caught it.
+
+| Mutation (one at a time) | Red tests |
+| --- | --- |
+| M1 `recipient_sees_cluster` always true (the old dispatch) | the three `vezha81_notify` DB tests; the other-module guard (source build) |
+| M2 the creator door open (`None => Ok(true)`), target door closed | `the_creator_of_a_rule_..._is_not_told_either`; the guard (the dispatch must filter both doors) |
+| M3 `target_may_be_notified` skips the visibility check | `a_member_of_a_deleted_owners_cluster_is_not_a_notification_target`, `the_resolved_notice_...`; the guard |
+| M4 the rule also hides for a BLOCKED owner | `only_a_deleted_owner_hides_...`, the in-memory table, both DB helper tests, the single-definition guard |
+| M5 the rule never hides (`hides_cluster_from_members` = false) | 10 tests: the three notify tests, the rule test, the in-memory test, both DB helper tests, both HTTP tests, the single-definition guard |
+| M6 the macro inverted (`deleted_at IS NULL`) | the SQL-form test, both DB helper tests, both HTTP tests |
+| M7 the macro without the platform-admin exemption | the SQL-form test, both DB helper tests, the deleted-customers HTTP test |
+| M8 `cluster_hidden_from_caller` without the admin exemption | the three notify tests, the deleted-customers HTTP test |
+| M9 `get_caller_cluster_role_db` ignores the owner's standing | both DB helper tests, both HTTP tests |
+| M10 `has_cluster_access_db` skips the gate | both DB helper tests, both HTTP tests |
+| M11 `get_member_role_db` skips the gate | both DB helper tests, the deleted-customers HTTP test |
+| M12 `has_cluster_membership_with` skips the gate (db path) | both DB helper tests (HTTP tests stay green: the route gates also stand on another helper) |
+| M13 `has_cluster_access` (in-memory) skips the gate | `in_memory_a_deleted_owners_cluster_has_no_role_...` (ONE test) |
+| M14 `get_caller_cluster_role_mem` skips the gate | the same single in-memory test |
+| M15 `list_clusters` / `get_cluster` drop the SQL fragment | the deleted-customers HTTP test, the write-route test, the decider guard |
+| M16 `get_prometheus_user_metrics` drops the SQL fragment | `a_deleted_owners_servers_leave_the_prometheus_scrape_of_a_member`, the decider guard, the route guard |
+| M17 `get_cluster_my_role` (db) skips the gate | the deleted-customers HTTP test, the route guard |
+
+Weak spots the mutations showed: M12 is caught by the helper tests only (no HTTP route depends on it alone), M13 and M14
+by one in-memory test each. Not mutated: the SQL of `update_cluster`'s Admin-member branch (not a separate site of its
+own: it asks `cluster_hidden_from_caller_db`, line 6998; its HTTP cell is in the deleted-customers test) and
+`has_cluster_membership_with`'s in-memory arm.
+
+**Gates of the batch (VEZHA-81 and VEZHA-125, last tree):** `cargo fmt --all --check` clean (one line of `update_user_role`
+the tip left unformatted is reformatted in its own commit); clippy 153 warnings in 24 (lint, file) groups (baseline 171 in
+26, never refreshed; the gate answers "nothing new relative to the baseline"); plain tier `cargo test --workspace --locked`
+1589 passed, 0 failed (floor 1490); database tests of the touched suites (`cluster_owner_deleted`, `alert_eval`, `notify`,
+`http_characterization_alerts_tests`, `berserk_s2g2`, `http_characterization_clusters_tests`, 4 threads) 406 passed, 0 failed,
+plus the new write-route HTTP test and the notify tests alone; the swagger pin is unchanged (the document was not touched:
+100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383` LF-normalised, its plain test is in the 1589).
+
+**Still owes:** the in-flight telemetry of a deleted owner's cluster is not tested end to end (the evaluator's input is a NATS
+message; the test fires rules directly as the other evaluator tests do); `GET /api/alert-rules` (above); the websocket and
+streaming routes with a deleted owner are tested at the helper level only (unchanged).
 
 ### The platform-admin role is driven in Keycloak (VEZHA-84)
 
@@ -5999,6 +6112,22 @@ rules above together with the old snapshot cells. Softer: set `CLUSTER_OBJECT_MO
 (the model without the Admin: creator, Owner, platform admin; the five Admin cells below and the four
 `..._by_the_cluster_admin_is_accepted` cases flip back to denied).
 
+**Owner decisions (recorded plainly; BERSERK fix batch 3).**
+1. **A creator keeps the right to update and delete their OWN items after they are demoted to Viewer.** The rule asks
+   "is the caller the creator" only after it knows the caller still has a role in the cluster (`Some(_) if is_creator`);
+   it does not ask which role. So a Manager who made a rule, a group or a favorite and was later demoted to Viewer can
+   still edit and delete it (and ONLY their own: a Viewer who is not the creator is refused). This is deliberate (a
+   Viewer may not CREATE, VEZHA-105, but an item that already exists stays the creator's to maintain until they leave the
+   cluster or are removed from it: a creator with no role row is refused, VEZHA-121). If the owner wants the right to
+   follow the CURRENT role, change the `Some(_) if is_creator` arm to require `rank <= cluster_role_rank("Manager")`
+   (one line, `caller_may_modify_cluster_object`); the tests that would flip are named under "BERSERK fix batch 3" below.
+   Pinned by the pure truth table `vezha125::the_rule_is_creator_admin_owner_and_nothing_else` (a Viewer's own item: yes,
+   another user's: no) and, through the in-memory HTTP routes, by the row "Viewer member, the creator (demoted)" of
+   `in_memory_the_ownership_table_of_rule_update_and_delete_is_complete`. Owed: the same cell on the database tier for a
+   favorite and a group (the rule is one helper for all five handlers, so the table covers it; a per-family DB cell is not written).
+2. An access-grant holder ranks as Owner on every gate, so they may modify anyone's item (unchanged from stage 2).
+3. A platform admin always may; the cluster Owner always may (both above the Admin rank).
+
 **Snapshots re-recorded: ONLY these cells (each: before -> after, reason).**
 
 | Snapshot | Cell | Before | After | Reason |
@@ -6098,6 +6227,40 @@ fault test); the in-memory arm `125_mem` (the in-memory ownership rule of update
 caught by TWO tests (`in_memory_the_rule_routes_and_my_role_...` and the new
 `in_memory_a_deleted_owners_cluster_refuses_its_members_the_reads_and_the_writes`, which now also
 asserts a non-member's 403 `0x00050008` / `0x0005000C` for a rule a Manager made). No production change.
+
+#### BERSERK fix batch 3 (VEZHA-125): owner decision, planted failures of the helper, the in-memory twins
+
+* **Owner decision recorded** (see "Owner decisions" above): a creator keeps update and delete on their own items after a
+  demotion to Viewer.
+* **In-memory twins through the HTTP harness, the whole table** (`berserk_s2g2_tests::in_memory_the_ownership_table_of_rule_update_and_delete_is_complete`,
+  plain tier, no database): the in-memory rule routes `PUT` and `DELETE` (`0x00050008`, `0x0005000C`) for every cell of the
+  rule: not the creator (cluster owner, Admin member, platform admin may; Manager, Viewer, outsider may not and the rule is
+  byte-identical afterwards), the creator (Admin, Manager, a Viewer demoted from Manager, the owner and a platform admin may; a
+  creator who left the cluster may not). The in-memory store has NO group or favorite routes (the group and favorite handlers
+  answer 404 `0x00050019` / need the database), so rules are the only family with an in-memory twin; "update and delete of
+  groups and favorites in memory" has nothing to test.
+* **Planted failures of `caller_may_modify_cluster_object`, one per arm** (a scratch copy of the tree with a run-time switch
+  per mutation, built once, each mutation run alone against the rule-ownership tests: `vezha125`, the in-memory table, the
+  DB delete cells, the grant holder, the Viewer-made-items and update-route tests, the in-memory rule routes; the committed
+  tree is not mutated):
+  The control (nothing mutated) was green; every mutation below was RED:
+
+  | Mutation | Red tests |
+  | --- | --- |
+  | P1 arm `None => true` (a non-member may modify) | 6 of 8: the in-memory table and routes, the update-routes and delete-cells DB tests, the grant-holder test, the truth table |
+  | P2 arm `is_creator => false` (a creator loses the right) | 5 of 8: the in-memory table and routes, the update-routes and delete-cells DB tests, the truth table |
+  | P3 rank arm always true (every member may modify) | 6 of 8: both in-memory tests, the Viewer-made-items test, the truth table, the delete-cells and update-routes tests |
+  | P4 rank arm always false (only the creator may) | 7 of 8 (all but the source scan `every_update_and_delete_route_decides_through_the_one_helper`) |
+  | P5 comparison reversed (`rank >=`) | 7 of 8 (the same exception) |
+  | P6 constant `Admin` -> `Owner` (the Admin loses the right) | 5 of 8: the in-memory table, the update-routes test, the Viewer-made-items test, the truth table, the delete cells |
+  | P7 constant `Admin` -> `Manager` (a Manager may modify) | 3 of 8: the in-memory table, the Viewer-made-items test, the truth table |
+  | P8 wrapper: `creator_id == auth.user_id` always false | 2: the update-routes and delete-cells DB tests (the pure truth table cannot see the wrapper) |
+  | P9 wrapper: always true (everyone is the creator) | 3: the Viewer-made-items test, the update-routes, the delete cells |
+  | P10 in-memory update twin: the creator test always true | 2: the in-memory table and the in-memory routes test |
+  | P11 in-memory delete twin: the same | the same 2 |
+  | P12 in-memory update twin: no ownership check | the same 2 |
+
+  The in-memory arms (P10 to P12) are seen ONLY by the two in-memory tests: before this batch only the older one saw them.
 
 ### Dashboard session counts (VEZHA-149)
 
