@@ -5843,7 +5843,18 @@ enum PausedRule {
 /// No retry: nothing nearby retries a lookup, and the pool already reconnects once
 /// per `get()`. The caller decides what a 503 means for it.
 async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
-    let row = read_account_standing(state, user_id, PausedRule::Allow).await?;
+    reject_by_standing(state, user_id, PausedRule::Allow).await
+}
+
+/// The one standing check of a request (VEZHA-91, VEZHA-55): the row under `paused`, then the
+/// fixed 503 when the store cannot answer. `reject_if_blocked_or_deleted` is `Allow`, the
+/// authenticated request (`require_user_with`) passes its own rule.
+async fn reject_by_standing(
+    state: &AppState,
+    user_id: &Uuid,
+    paused: PausedRule,
+) -> Result<(), ApiError> {
+    let row = read_account_standing(state, user_id, paused).await?;
     require_an_answer(state, user_id, row)
 }
 
@@ -5864,13 +5875,14 @@ fn require_an_answer(state: &AppState, user_id: &Uuid, row: AccountRow) -> Resul
 }
 
 /// `reject_if_blocked_or_deleted` that also refuses a platform-paused non-admin account with
-/// 403 `0x00010029` (VEZHA-91): what every authenticated request but `GET /api/auth/me` asks.
+/// 403 `0x00010029` (VEZHA-91): what every authenticated request but `GET /api/auth/me` asks
+/// (`require_user_with` passes `PausedRule::Refuse`; the tests name this one).
+#[cfg(test)]
 async fn reject_if_blocked_deleted_or_paused(
     state: &AppState,
     user_id: &Uuid,
 ) -> Result<(), ApiError> {
-    let row = read_account_standing(state, user_id, PausedRule::Refuse).await?;
-    require_an_answer(state, user_id, row)
+    reject_by_standing(state, user_id, PausedRule::Refuse).await
 }
 
 /// The row `reject_if_blocked_or_deleted` read, as far as the session watchdog needs it
@@ -16480,6 +16492,17 @@ async fn stream_historical_metrics(
         user_id,
         SessionRecheck::RemoteControl {
             server_id: server_uuid,
+    require_user_with(state, token, PausedRule::Refuse).await
+}
+
+/// The one authenticated-request entry point (VEZHA-91): the user of the access token, then the
+/// standing check under `paused` (`PausedRule::Refuse` for every request, `Allow` for
+/// `GET /api/auth/me` alone).
+async fn require_user_with(
+    state: &AppState,
+    token: &str,
+    paused: PausedRule,
+) -> Result<AuthContext, ApiError> {
             auth,
         },
     );
@@ -16496,7 +16519,7 @@ async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthConte
 
 async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
     let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
-    reject_if_blocked_deleted_or_paused(state, &user.id).await?;
+    reject_by_standing(state, &user.id, paused).await?;
     Ok(AuthContext {
         user_id: user.id,
         is_admin: user.is_admin,
@@ -16511,12 +16534,7 @@ async fn require_user_allowing_paused(
 ) -> Result<AuthContext, ApiError> {
     let token = extract_bearer_token(headers)
         .ok_or_else(|| ApiError::unauthorized(0x00010023, "missing bearer token"))?;
-    let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
-    reject_if_blocked_or_deleted(state, &user.id).await?;
-    Ok(AuthContext {
-        user_id: user.id,
-        is_admin: user.is_admin,
-    })
+    require_user_with(state, token, PausedRule::Allow).await
 }
 
 async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
