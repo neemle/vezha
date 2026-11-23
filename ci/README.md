@@ -8,9 +8,10 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | Job | What it does | Script |
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain (`setup-rust.sh` first runs the pin guard and the guard meta-check, so this job fails on drift too, VEZHA-243); **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `fmt-gate.sh`, `clippy-gate.sh` |
 | `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
+| `unused-deps` | **report only** (VEZHA-244): pinned toolchain, `cargo-machete` 0.10.1 installed `--locked`, then a source-text scan of `rust-backend/` and `agent/`; findings go to the log and the step summary and never fail the workflow (see "Unused dependencies (report only)" below) | `setup-rust.sh`, `unused-deps.sh` |
 | `test-frontend`, `audit-node`, `build*`, `build-agent-*` | unchanged | |
 
 VEZHA-54 (no backend test ever ran in CI): the old job built `Dockerfile.tests`, but BuildKit skipped
@@ -250,6 +251,73 @@ is set (`VEZHA_UPDATE_SNAPSHOTS`, `VEZHA_UPDATE_SNAPSHOT`, `VEZHA_CASE`, `VEZHA_
 uses plain `cargo test` (never nextest, see `rust-backend/TESTING.md`) and, at the end, fails if
 `git diff -- '*.snap'` shows a change or a `.snap` file was created: update mode makes every
 comparison pass, so a green run alone proves nothing about snapshots.
+
+## Unused dependencies (report only)
+
+VEZHA-244. Neither the compiler's `unused-crate-dependencies` lint nor cargo notices a crate that is
+declared and never used (VEZHA-190: QA planted an unused `itoa` and nothing warned; `async-trait` and
+`thiserror` of the agent were found by grep only). The job `unused-deps` runs
+[cargo-machete](https://github.com/bnjbvr/cargo-machete) over both workspaces so such crates show up
+in a list.
+
+**How it runs.** `scripts/ci/unused-deps.sh` takes `cargo-machete` from `PATH` (it installs nothing),
+runs it once in `rust-backend/` and once in `agent/` (a scan per workspace root), prints one table
+(root, crate, dependency, manifest) and a last line `unused-deps: N findings (report-only)`, and
+appends the same table to the GitHub step summary (`GITHUB_STEP_SUMMARY`). The job installs the tool
+with `cargo install cargo-machete --locked --version =0.10.1` (the `CARGO_MACHETE_VERSION` of the job
+is the one place to bump; 0.10.1 is the current stable release on crates.io, published 2026-11-16,
+not yanked) after `setup-rust.sh`, so it uses the pinned toolchain. Install and scan took 13 s and
+under 3 s on the 24-core development machine; on a hosted runner the install is expected to take
+about a minute, so it is not cached (the same choice as `cargo install cargo-audit` in `audit-rust`:
+no cache key to keep right, nothing to poison). The job has `timeout-minutes: 15`.
+
+**Report-only, three ways.** Findings never fail the script (it exits 0 whatever machete found).
+Both tool steps and the job itself are `continue-on-error: true`, no other job `needs:` it, and it
+is not a required status check, so a finding, a crates.io outage or a broken install cannot turn the
+workflow red. The script exits 2 when the tool itself cannot run (not on `PATH`, crashed or killed,
+or exit 1 with output it cannot read as a finding), so a broken tool shows as a failed (but
+non-blocking) step instead of a clean "0 findings". `scripts/ci/test-unused-deps.sh`, a step of
+`lint-rust`, proves each of these against a fake `cargo-machete` (findings, none, tool missing,
+crash, killed, odd output, CRLF, odd names).
+
+**What it sees.** machete is a text scan, not a compile: a dependency is reported when its crate
+name appears in none of the crate's `*.rs` files. So it sees every `cfg`-gated mention whatever the
+target: `scrap` (macOS only) is used in `agent/src/vnc/capture.rs` under `cfg(target_os = "macos")`
+and is not reported on Linux; `wmi` (Windows) was dropped by VEZHA-52; the other target-specific
+crates (`nix`, `winapi`) are not reported either. And it misses a crate that only generated code uses. It is deliberately run
+without `--with-metadata` (that needs `cargo metadata`, may rewrite `Cargo.lock`, and then reports the
+build-dependencies `protoc-bin-vendored` and `tonic-prost-build` as unused, which they are not).
+
+**Findings at the date of VEZHA-244 (2026-11-23, tree `fbc21d47`).** 3 findings, 0 true positives:
+
+| Root | Crate | Dependency | Verdict | Reason |
+|------|-------|------------|---------|--------|
+| `rust-backend` | `mock-agent` | `prost` | false positive | the code generated by `tonic::include_proto!("vezha.v1")` (built by `build.rs` into `OUT_DIR`) derives `::prost::Message`; the text of `src/main.rs` only names `prost_types` and `proto::...` |
+| `rust-backend` | `mock-agent` | `tonic-prost` | false positive | the generated gRPC client names `tonic_prost::ProstCodec` (`codec_path` of `tonic-prost-build` 0.14); `src/main.rs` never writes `tonic_prost` |
+| `agent` | `vezha-agent` | `tonic-prost` | false positive | the same generated client code (`tonic::include_proto!` in `src/grpc/mod.rs`) |
+
+`async-trait` and `thiserror` (the two true positives that motivated the ticket) are gone since
+VEZHA-190, and `scrap` / `wmi` are not findings (above). So the list to act on today is empty: the
+three lines above show in every run until an ignore entry exists, and a **new** line is the signal.
+`vezha-backend` and the `agent`'s own `prost` (used by tests) are clean.
+
+**Owner notes.**
+- The false positives can be silenced with `[package.metadata.cargo-machete] ignored = ["prost",
+  "tonic-prost"]` in `rust-backend/crates/mock-agent/Cargo.toml` and `ignored = ["tonic-prost"]` in
+  `agent/Cargo.toml`. VEZHA-244 did not add them: it may not touch a product manifest, and a
+  report that is red by design on three known lines is only a nuisance while nothing gates on it.
+  Do it in a ticket that may edit those manifests, before any gate.
+- To promote it to a gate later: first add the ignore entries above (so the baseline is empty), then
+  make `unused-deps.sh` exit 1 when `total` is greater than 0 (keep exit 2 for a broken tool), drop
+  `continue-on-error` from the job and from both tool steps (a gate that can be skipped is no gate), update `test-unused-deps.sh` (its case 1 and the "no `exit 1`" check state
+  today's report-only contract), and add the job to the required status checks. An allow-list in
+  `ci/baselines/` is not the way: the ignore list lives next to the crate in its `Cargo.toml`, where
+  the reason is reviewed with the dependency.
+- The findings are **not** in `ci/baselines/` (no file there, no refresh): a baseline file is for
+  gates that compare against it, and this job compares with nothing.
+- A machete bump is a one-line change of `CARGO_MACHETE_VERSION`; re-run the script in a container
+  (`cargo install cargo-machete --locked --version =X`, then `bash scripts/ci/unused-deps.sh`) and update
+  the findings table above.
 
 ## GitHub Actions pins (VEZHA-245)
 

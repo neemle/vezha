@@ -120,6 +120,12 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-agent-tests.sh
 
+      # VEZHA-244: the report-only unused-dependency script (job unused-deps) against a fake
+      # cargo-machete: findings never fail it, a missing or crashing tool does (exit 2). No compile.
+      - name: Unused-deps report self-test (fake cargo-machete)
+        timeout-minutes: 3
+        run: bash scripts/ci/test-unused-deps.sh
+
       # setup-rust.sh runs the pin guard first (VEZHA-243): on drift this step fails and the gates
       # below are skipped instead of running against the runner's default toolchain.
       - name: Install pinned Rust toolchain
@@ -408,6 +414,43 @@ jobs:
       - name: cargo audit against the committed baselines
         timeout-minutes: 20
         run: bash scripts/ci/audit-gate.sh all
+
+  # ── Unused dependencies (REPORT ONLY) ───────────────────────────────
+  # VEZHA-244: cargo-machete over rust-backend/ and agent/ (a source-text scan, no compile): the
+  # compiler's unused-crate-dependencies lint and cargo itself do not see an unused crate, and two
+  # unused agent crates were found by grep only (VEZHA-190). It never fails the workflow, so it is a
+  # list to read, not a gate: the job and both tool steps are continue-on-error, no other job
+  # `needs:` it and it needs none, and it is not a required check. Findings (and the known false
+  # positives from generated code) are in the job log, the step summary and ci/README.md
+  # ("Unused dependencies (report only)"); ci/baselines/ is not involved. Promote it to a gate
+  # later only by an owner decision (README). The tool is installed pinned and --locked on every run,
+  # uncached, like cargo-audit in audit-rust: about a minute on a hosted runner, and no cache whose
+  # key could go stale or be poisoned; the version below is the only place to bump it.
+  unused-deps:
+    name: Unused dependencies (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    env:
+      CARGO_MACHETE_VERSION: "0.10.1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        timeout-minutes: 10
+        run: bash scripts/ci/setup-rust.sh
+
+      - name: Install cargo-machete (pinned, --locked)
+        continue-on-error: true
+        timeout-minutes: 10
+        run: cargo install cargo-machete --locked --version "=${CARGO_MACHETE_VERSION}"
+
+      - name: cargo-machete (report only)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash scripts/ci/unused-deps.sh
 
   audit-node:
     name: Node security audit
