@@ -260,8 +260,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED by VEZHA-128 (the first four cases were re-recorded as refusals: 200 with a relayed command -> 400 and no command): validation of what is forwarded to the agent was shape-only, and is now exact before anything is published. A snapshot stamp was any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`); it is now `baseline` or `YYYYMMDDTHHMMSSZ` of a date and time that exist (0x000D0045; wrong length stays 0x000D0044). The watch root `/` was accepted; `/` and what normalises to it (`//`, `/./`, `/a/..`) answer 400 0x000D0048, every other root is passed on as written. The diff status / fetch / delete routes did not validate the watch id (only the report id); they now answer 0x000D0035 / 0x000D0036 like the other watch routes. An include / exclude pattern containing a newline was silently split in two on the agent (patterns travel newline-joined); a newline, CR, tab or any other control character now answers 400 0x000D0049 (NUL keeps 0x000D0046). QA: the root of a Windows drive (`C:\\`, `c:/`) is refused like `/` (0x000D0048), and a control character in the path (0x000D0042) or in the name (0x000D004A) is refused. STILL OPEN: the first path byte is the only absoluteness test (`C:` anything is a Windows path), and the agent also splits a pattern at a comma. Proof: the snapshots and the tests `the_integrity_proxies_refuse_malformed_input_and_publish_nothing` / `the_integrity_input_checks_run_after_the_authentication_the_role_and_the_licence_gates` (VEZHA-128)",
     ),
     (
-        "integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs / forensic_start_as_a_platform_admin_still_needs_the_total_licence",
-        "the licence gate shared by the integrity routes answers `Web log forensics requires the Total license` (403 0x000D0032) for directory integrity too, and a platform admin is not exempt. Proven by the snapshots (VEZHA-129)",
+        "integrity_watch_list_on_a_server_without_a_total_licence / integrity_watch_list_as_a_platform_admin_skips_the_total_licence / integrity_snapshot_run_now_as_a_platform_admin_skips_the_total_licence_and_is_audited / forensic_start_as_a_platform_admin_still_needs_the_total_licence",
+        "FIXED by VEZHA-129 (the case `integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs` was re-recorded under the new name, same 403 0x000D0032, new text): the twelve integrity routes shared the licence gate of the web forensics routes, so a caller without the Total licence read `Web log forensics requires the Total license` about directory integrity, and a platform admin was refused like anybody else (every other route with an admin override lets the platform admin through). Now the integrity routes have their own gate (`require_integrity_license`): the same check, the text `Directory integrity monitoring requires the Total license` (same code 0x000D0032: no client reads the text, and forensics shares the code), and a platform admin is exempt (the licence is not even read; the command reaches the agent and an accepted write leaves its audit row as before: the run-now case shows `audit_log rows 3 -> 4`). An ORCHESTRATOR DEFAULT pending an owner veto (the owner answered `no preference`), see TESTING.md. UNCHANGED on purpose: the four forensic routes keep their text AND their refusal of a platform admin (`forensic_start_as_a_platform_admin_still_needs_the_total_licence`, same bytes as before). Proven by the snapshots and the matrices of suite 5 (VEZHA-129)",
     ),
     (
         "create_alert_rule_bad_body_is_rejected_before_authentication / forensic_start_bad_body_is_rejected_before_authentication / list_incidents_bad_page_is_rejected_before_authentication / create_alert_rule_missing_fields_is_rejected_by_the_extractor / list_incidents_page_must_be_a_number",
@@ -2059,11 +2059,22 @@ fn proxy_cases() -> Vec<Case> {
             .json(FORENSIC_BODY)
             .env(json)
             .shared_db(),
-        case("integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs", "GET",
+        case("integrity_watch_list_on_a_server_without_a_total_licence", "GET",
             "/api/clusters/{cluster_id}/servers/{db_server_id}/integrity/watches")
             .bearer_of(Owner)
             .env(json)
             .shared_db(),
+        case("integrity_watch_list_as_a_platform_admin_skips_the_total_licence", "GET",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/integrity/watches")
+            .bearer_of(Admin)
+            .env(json)
+            .shared_db(),
+        case("integrity_snapshot_run_now_as_a_platform_admin_skips_the_total_licence_and_is_audited", "POST",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/integrity/watches/{watch_id}/snapshots/run-now")
+            .bearer_of(Admin)
+            .env(json)
+            .own_db()
+            .probes(none),
         case("forensic_start_as_a_platform_admin_still_needs_the_total_licence", "POST",
             "/api/clusters/{cluster_id}/servers/{db_server_id}/web-stats/forensic-report")
             .bearer_of(Admin)

@@ -18948,7 +18948,7 @@ async fn integrity_watch_list(
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Watch configuration (watched directories, globs): Manager or higher (VEZHA-216).
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     run_agent_json_command(&state, server_id, 34, HashMap::new()).await
 }
 
@@ -18963,7 +18963,7 @@ async fn integrity_watch_create(
     // Every write of the integrity feature changes what runs on the host: Manager or
     // higher (VEZHA-104). The read routes stay membership-only.
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     let params = build_watch_set_params(None, &body)?;
     run_agent_json_command_audited(
         &state,
@@ -18989,7 +18989,7 @@ async fn integrity_watch_get(
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?; // same char set as a report id
     let params = HashMap::from([("watch_id".to_string(), watch_id)]);
     run_agent_json_command(&state, server_id, 24, params).await
@@ -19005,7 +19005,7 @@ async fn integrity_watch_update(
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // An update can switch the monitoring off (excludes `**`): Admin or Owner (VEZHA-211).
     let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?;
     let params = build_watch_set_params(Some(&watch_id), &body)?;
     run_agent_json_command_audited(
@@ -19033,7 +19033,7 @@ async fn integrity_watch_delete(
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Deleting a watch removes its snapshots and baseline: Admin or Owner (VEZHA-211).
     let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
     run_agent_json_command_audited(
@@ -19063,7 +19063,7 @@ async fn integrity_reset_baseline(
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // A reset wipes every snapshot taken so far: Admin or Owner (VEZHA-211).
     let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
     run_agent_json_command_audited(
@@ -19090,7 +19090,7 @@ async fn integrity_snapshot_list(
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id)]);
     run_agent_json_command(&state, server_id, 28, params).await
@@ -19104,7 +19104,7 @@ async fn integrity_snapshot_run_now(
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
     run_agent_json_command_audited(
@@ -19132,7 +19132,7 @@ async fn integrity_diff_start(
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?;
     validate_snapshot_ts(&body.from_ts)?;
     validate_snapshot_ts(&body.to_ts)?;
@@ -19175,7 +19175,7 @@ async fn integrity_diff_status(
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     // the watch id is not sent to the agent, but it is checked like on the other watch routes
     // (VEZHA-128)
     validate_report_id(&watch_id)?;
@@ -19200,7 +19200,7 @@ async fn integrity_diff_fetch(
     // The chunks ARE the diff (paths, sizes and hashes of the watched files): Manager or
     // higher (VEZHA-216).
     verify_server_forensics_read_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     validate_report_id(&watch_id)?; // not sent to the agent, checked like the other watch routes (VEZHA-128)
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
@@ -19229,7 +19229,7 @@ async fn integrity_diff_delete(
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
-    require_total_license(&state, server_id).await?;
+    require_integrity_license(&state, server_id, &auth).await?;
     // not sent to the agent, but checked like the other watch routes (VEZHA-128)
     validate_report_id(&watch_id)?;
     validate_report_id(&report_id)?;
@@ -19373,7 +19373,43 @@ fn validate_report_id(s: &str) -> Result<(), ApiError> {
 /// (VEZHA-214); the next free code of the 0x000D family.
 const ERR_LICENSE_LEVEL_UNAVAILABLE: u64 = 0x000D0047;
 
+/// The Total gate of the WEB FORENSICS routes: the text names the web log feature. A platform
+/// admin is NOT exempt here (pinned by `forensic_start_as_a_platform_admin_still_needs_the_total_licence`).
 async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
+    require_total_license_or_refuse(
+        state,
+        server_id,
+        "Web log forensics requires the Total license",
+    )
+    .await
+}
+
+/// Refusal text of the integrity routes' licence gate (VEZHA-129). The code stays `0x000D0032`
+/// (the licence-required code, shared with the forensics gate); only the text names the feature.
+const INTEGRITY_LICENSE_REFUSAL: &str = "Directory integrity monitoring requires the Total license";
+
+/// The Total gate of the DIRECTORY INTEGRITY routes (VEZHA-129; before it they used
+/// `require_total_license` and answered with the web forensics text). Same licence check, its own
+/// text, and a platform admin is exempt exactly as on the other routes that carry an admin
+/// override (`auth.is_admin`, as in `require_license_of_cluster_owner_db`): the licence is then
+/// not even read. ORCHESTRATOR DEFAULT pending an owner veto (TESTING.md, VEZHA-129): to revert,
+/// call `require_total_license` (the forensics gate) in the twelve integrity handlers instead.
+async fn require_integrity_license(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<(), ApiError> {
+    if auth.is_admin {
+        return Ok(());
+    }
+    require_total_license_or_refuse(state, server_id, INTEGRITY_LICENSE_REFUSAL).await
+}
+
+async fn require_total_license_or_refuse(
+    state: &AppState,
+    server_id: Uuid,
+    refusal: &'static str,
+) -> Result<(), ApiError> {
     let Some(ref pool) = state.business_db else {
         // In-memory store is used in dev/tests only; skip enforcement.
         return Ok(());
@@ -19395,10 +19431,7 @@ async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), 
     if level == "Total" {
         Ok(())
     } else {
-        Err(ApiError::forbidden(
-            0x000D0032,
-            "Web log forensics requires the Total license",
-        ))
+        Err(ApiError::forbidden(0x000D0032, refusal))
     }
 }
 

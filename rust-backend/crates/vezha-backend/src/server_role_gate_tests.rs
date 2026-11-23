@@ -1111,3 +1111,102 @@ fn swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_
         assert!(spec["paths"].get(stale).is_none(), "{stale} is back");
     }
 }
+
+/// VEZHA-129: the twelve integrity handlers call the integrity licence gate (own refusal text, a
+/// platform admin exempt) and the four forensic handlers keep the forensics gate; the gate comes
+/// right after the role gate and before anything is validated or sent. A handler that goes back
+/// to the shared gate, or a forensic one that moves to the integrity gate, fails here. The two
+/// texts are fixed and name their own feature, over the one code `0x000D0032`.
+#[test]
+fn the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs() {
+    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let source = &full[..full
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("the tests module of main.rs")];
+    let handler = |name: &str| -> String {
+        let at = source
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("no async fn {name}"));
+        source[at..].split("\n}\n").next().unwrap().to_string()
+    };
+    const INTEGRITY: [&str; 12] = [
+        "integrity_watch_list",
+        "integrity_watch_create",
+        "integrity_watch_get",
+        "integrity_watch_update",
+        "integrity_watch_delete",
+        "integrity_reset_baseline",
+        "integrity_snapshot_list",
+        "integrity_snapshot_run_now",
+        "integrity_diff_start",
+        "integrity_diff_status",
+        "integrity_diff_fetch",
+        "integrity_diff_delete",
+    ];
+    const FORENSIC: [&str; 4] = [
+        "forensic_start",
+        "forensic_status",
+        "forensic_fetch",
+        "forensic_delete",
+    ];
+    for name in INTEGRITY {
+        let body = handler(name);
+        let gate = body
+            .find("require_integrity_license(&state, server_id, &auth)")
+            .unwrap_or_else(|| panic!("{name} does not call require_integrity_license"));
+        assert!(
+            !body.contains("require_total_license("),
+            "{name} calls the forensics licence gate"
+        );
+        let role = body
+            .find("verify_server_")
+            .unwrap_or_else(|| panic!("{name} has no role gate"));
+        assert!(
+            role < gate,
+            "{name}: the licence gate comes before the role gate"
+        );
+        for later in ["validate_", "run_agent_json_command"] {
+            if let Some(at) = body.find(later) {
+                assert!(gate < at, "{name}: {later} comes before the licence gate");
+            }
+        }
+    }
+    for name in FORENSIC {
+        let body = handler(name);
+        assert!(
+            body.contains("require_total_license(&state, server_id)"),
+            "{name} lost the forensics licence gate"
+        );
+        assert!(
+            !body.contains("require_integrity_license("),
+            "{name} calls the integrity licence gate"
+        );
+    }
+    // every call of the shared gate in main.rs is one of the four forensic handlers
+    assert_eq!(
+        source
+            .matches("require_total_license(&state, server_id)")
+            .count(),
+        FORENSIC.len()
+    );
+    assert_eq!(
+        source
+            .matches("require_integrity_license(&state, server_id, &auth)")
+            .count(),
+        INTEGRITY.len()
+    );
+    // the texts: one per feature, the code shared
+    assert_eq!(
+        INTEGRITY_LICENSE_REFUSAL,
+        "Directory integrity monitoring requires the Total license"
+    );
+    assert!(!INTEGRITY_LICENSE_REFUSAL.contains("forensics"));
+    assert!(source.contains("\"Web log forensics requires the Total license\""));
+    assert_eq!(
+        source
+            .matches("ApiError::forbidden(0x000D0032, refusal)")
+            .count(),
+        1,
+        "one place builds the licence refusal, for both gates"
+    );
+}
