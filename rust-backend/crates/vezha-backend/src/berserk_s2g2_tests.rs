@@ -906,18 +906,66 @@ async fn in_memory_the_ownership_table_of_rule_update_and_delete_is_complete() {
     let rule_body = MEM_RULE.replace("{c}", &cluster);
     // (label, who asks, the actor's role in the cluster, the rule is the asker's own, allowed)
     let cases: [(&str, &str, Option<&str>, bool, bool); 12] = [
-        ("Admin member, not the creator", "actor", Some("Admin"), false, true),
-        ("Manager member, not the creator", "actor", Some("Manager"), false, false),
-        ("Viewer member, not the creator", "actor", Some("Viewer"), false, false),
+        (
+            "Admin member, not the creator",
+            "actor",
+            Some("Admin"),
+            false,
+            true,
+        ),
+        (
+            "Manager member, not the creator",
+            "actor",
+            Some("Manager"),
+            false,
+            false,
+        ),
+        (
+            "Viewer member, not the creator",
+            "actor",
+            Some("Viewer"),
+            false,
+            false,
+        ),
         ("outsider, not the creator", "actor", None, false, false),
-        ("Admin member, the creator", "actor", Some("Admin"), true, true),
-        ("Manager member, the creator", "actor", Some("Manager"), true, true),
+        (
+            "Admin member, the creator",
+            "actor",
+            Some("Admin"),
+            true,
+            true,
+        ),
+        (
+            "Manager member, the creator",
+            "actor",
+            Some("Manager"),
+            true,
+            true,
+        ),
         // VEZHA-125 owner decision: a creator keeps the right after a demotion to Viewer
-        ("Viewer member, the creator (demoted)", "actor", Some("Viewer"), true, true),
+        (
+            "Viewer member, the creator (demoted)",
+            "actor",
+            Some("Viewer"),
+            true,
+            true,
+        ),
         // a creator who left is a non-member (VEZHA-121)
         ("creator who left the cluster", "actor", None, true, false),
-        ("the cluster owner, not the creator", "owner", None, false, true),
-        ("a platform admin, not the creator", "admin", None, false, true),
+        (
+            "the cluster owner, not the creator",
+            "owner",
+            None,
+            false,
+            true,
+        ),
+        (
+            "a platform admin, not the creator",
+            "admin",
+            None,
+            false,
+            true,
+        ),
         ("the cluster owner, the creator", "owner", None, true, true),
         ("a platform admin, the creator", "admin", None, true, true),
     ];
