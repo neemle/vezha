@@ -166,8 +166,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "FIXED by VEZHA-145 (SEVERITY LOW; the terminal's audit part by VEZHA-138). It was: the `{cluster_id}` of the path was ignored by every route here (the server id alone decided; the terminal parsed it, a malformed one was a 400). Now a path whose cluster is not the cluster that OWNS the server answers exactly like an unknown server id of the route (404 0x00030024, before membership and role, for every caller including a platform admin; a malformed cluster id counts as another cluster, where the terminal said 400), nothing is started, published or audited, and the rows of a session on the right path go under the owning cluster. Proof: snapshots and the dedicated tests `tunnel_*_follows_the_cluster_of_the_server_not_the_one_of_the_path`, `container_control_through_the_path_of_another_cluster_is_refused_like_an_unknown_server`, `every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server` (VEZHA-145)",
     ),
     (
-        "tunnel_terminal_needs_no_licence_and_ignores_a_paused_server",
-        "SEVERITY LOW-MEDIUM (a business rule to confirm). Terminal, VNC and exec check the caller's role only, never the server's licence or its paused / ingest-ignored state: the paused, unlicensed db-01 gets a working terminal. Proof: test (VEZHA-146)",
+        "tunnels_refuse_a_paused_or_unlicensed_server_before_any_session_or_audit_row",
+        "SEVERITY LOW now (was LOW-MEDIUM, a business rule; FIXED by VEZHA-146 as an ORCHESTRATOR DEFAULT PENDING OWNER VETO, see TESTING.md for how to revert). It was: terminal, VNC and exec checked the caller's role only, never the server's licence or paused state, so the paused, unlicensed db-01 got a working terminal. Now, after the role gate (and the container id check of the exec), BEFORE the upgrade: a server paused by the platform is a 403 0x000B000F, a server with no licence in force a 403 0x000B0010 (paused is answered first), a lookup that fails a 503 0x000B0011; no session starts and no TerminalOpen / VncOpen / DockerExecOpen row is written. NOT exempt: a platform admin passes the role gate as before, not this one. STILL OPEN: a session already open when the server is paused or its licence lapses is not ended (the watchdog re-checks the role gate only), and an ingest mode of Ignore alone (neither paused nor unlicensed) does not refuse. Proof: test (VEZHA-146)",
     ),
     (
         "tunnel_terminal_an_exited_notification_relays_its_payload_and_closes_the_socket",
@@ -2119,6 +2119,9 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
     // now, survives the ticks before the last one (its row is untouched, asserted), and is
     // revoked (the server row deleted) just before the last tick: it ends only if the watchdog
     // of a session that has already passed three ticks ticks a fourth time and re-checks it.
+    // db-01 is paused and unlicensed in the fixture: a session on it needs the licence and the
+    // unpaused state since VEZHA-146
+    license_db_server(&built).await;
     let late_agent = connect_db_server_agent(&built).await;
     let late_mark = late_agent.mark();
     let late_outcome = ws_connect(
@@ -4035,7 +4038,12 @@ fn the_path_cluster_owns_the_server_only_when_it_is_the_same_uuid() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_needs_no_licence_and_ignores_a_paused_server() {
+async fn tunnels_refuse_a_paused_or_unlicensed_server_before_any_session_or_audit_row() {
+    // VEZHA-146 (an orchestrator default pending owner veto, TESTING.md): the terminal, VNC and
+    // docker exec of a server that is paused (403 0x000B000F) or has no licence in force (403
+    // 0x000B0010) are refused at the handshake, nothing is started and no open row is written.
+    // The ORIGINAL pin of this test (VEZHA-48) was the opposite: the paused, unlicensed db-01
+    // got a working terminal.
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     // db-01 is paused, ingest mode Ignore and has no licence assignment at all
     let paused = scalar(
@@ -4052,6 +4060,73 @@ async fn tunnel_terminal_needs_no_licence_and_ignores_a_paused_server() {
     let other = connect_db_server_agent(&built).await;
     let mark = other.mark();
     let addr = built.socket().await.addr();
+    let db_server = built.fixture.as_ref().unwrap().id("db_server_id");
+    let set_paused = |paused: bool| {
+        let built = &built;
+        async move {
+            run_sql(
+                built,
+                "db-01 paused flag",
+                &format!("UPDATE servers SET platform_paused = {paused} WHERE id = '{db_server}'"),
+            )
+            .await;
+        }
+    };
+    // every caller the role gate lets in, the platform admin included, is refused by the
+    // gate, on each of the three routes, with no audit open row
+    let routes = [
+        (
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/terminal",
+            "TerminalOpen",
+        ),
+        (
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/vnc",
+            "VncOpen",
+        ),
+        (
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/docker/containers/c0ffee0123/exec",
+            "DockerExecOpen",
+        ),
+    ];
+    let expect_refused = |expected: &'static str| {
+        let built = &built;
+        async move {
+            for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+                for (path, action) in routes {
+                    let outcome = ws_connect(addr, &resolve(built, path), &auth(built, who)).await;
+                    let WsOutcome::Refused(response) = outcome else {
+                        panic!("{path}: {who:?} opened a session on a server that must refuse it");
+                    };
+                    assert_eq!(response.status, StatusCode::FORBIDDEN, "{path} {who:?}");
+                    assert_eq!(
+                        super::characterization::code_of(&response).as_deref(),
+                        Some(expected),
+                        "{path} {who:?}"
+                    );
+                    let rows = scalar(
+                        built,
+                        &format!(
+                            "SELECT count(*)::text FROM audit_log WHERE action = '{action}' \
+                             AND resource_id = '{{db_server_id}}'"
+                        ),
+                    )
+                    .await;
+                    assert_eq!(rows, "0", "{path}: an audit open row for a refused attempt");
+                }
+            }
+        }
+    };
+    // paused AND unlicensed: the paused refusal is the one answered
+    expect_refused("0x000B000F").await;
+    // unpaused, still no licence
+    set_paused(false).await;
+    expect_refused("0x000B0010").await;
+    // licensed but paused: refused as paused
+    license_db_server(&built).await;
+    set_paused(true).await;
+    expect_refused("0x000B000F").await;
+    // licensed and unpaused: the terminal works as it always did
+    set_paused(false).await;
     let outcome = ws_connect(
         addr,
         &resolve(
@@ -4062,11 +4137,11 @@ async fn tunnel_terminal_needs_no_licence_and_ignores_a_paused_server() {
     )
     .await;
     let WsOutcome::Open(mut ws, _) = outcome else {
-        panic!("the terminal of an unlicensed paused server was refused");
+        panic!("the terminal of a licensed, unpaused server was refused");
     };
     let session = other.session_of(8, mark).await;
     ws.send_binary(b"id\r").await;
-    within("the bytes at the paused server's agent", STEP, async {
+    within("the bytes at the db-01 agent", STEP, async {
         loop {
             if other.received_since(mark).iter().any(|r| {
                 matches!(r, Received::TerminalData { session_id, data, .. } if *session_id == session && data == b"id\r")
@@ -4076,6 +4151,24 @@ async fn tunnel_terminal_needs_no_licence_and_ignores_a_paused_server() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
+    .await;
+}
+
+/// db-01 made fit for a remote-control session (VEZHA-146): unpaused and holding the spare
+/// licence (360, in force since 2020). A test that opens a tunnel on db-01 calls it first.
+async fn license_db_server(built: &Built) {
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        built,
+        "db-01 licensed and unpaused",
+        &format!(
+            "UPDATE servers SET platform_paused = false WHERE id = '{server}'; \
+             INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+             VALUES (gen_random_uuid(), '{server}', '{license}', DATE '2020-01-01')",
+            server = fixture.id("db_server_id"),
+            license = fixture.id("spare_license_id"),
+        ),
+    )
     .await;
 }
 

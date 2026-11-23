@@ -8893,3 +8893,57 @@ depends on the test stage, so building it runs the tests (VEZHA-54), and `releas
 docker-compose `test` profile still use it.
 
 VEZHA-87 FIX (test only): the wait of the lock-held tests for the handler's statement to queue in `pg_stat_activity` (`put_held_at_the_row_lock` and the other helpers of that shape in `http_characterization_admin_tests.rs` and `platform_admin_race_qa_tests.rs`) is `pg_test_harness::wait_for_a_queued_statement`: it polls every 25 ms up to 90 s (`QUEUED_STATEMENT_DEADLINE`) instead of 200 fixed polls (about 10 s, too short for a loaded hosted runner), counts only the test's own database (another test running the same statement no longer hides the waiter), and on failure says how long it waited and how many statements with that prefix it saw. The rival always releases the lock before the assert.
+
+### VEZHA-146 BERSERK: terminal, VNC and docker exec refuse a paused or unlicensed server
+
+**Status of the decision: an ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1,
+rulebook 0.22). The business rule was never confirmed by the owner. Before this change the three
+remote-control upgrade routes (`.../terminal`, `.../vnc`, `.../docker/containers/{id}/exec`) checked
+the caller's role only (VEZHA-48 pinned that: the paused, unlicensed db-01 got a working terminal).
+
+What the default does. After the Origin, token, path-cluster and Admin role gates (and, for exec,
+the container-id check, so a bad id keeps its 400) and BEFORE the WebSocket upgrade,
+`require_remote_session_allowed` (main.rs) answers:
+
+| answer | when |
+|---|---|
+| 403 `0x000B000F` "Remote-control sessions are not available on a paused server" | `servers.platform_paused` is true (answered first) |
+| 403 `0x000B0010` "An active license is required for remote-control sessions on this server" | no licence in force (`try_effective_license_level` is `None`: the one resolver of the agent handshake; a paused, deleted, expired or not-yet-active licence does not count) |
+| 503 `0x000B0011` | the paused flag or the licence could not be read (fails closed, never an open session) |
+
+A refused attempt starts nothing, registers nothing and writes no `TerminalOpen` / `VncOpen` /
+`DockerExecOpen` audit row (it is a plain handshake answer, like the role refusal). A licensed,
+unpaused server behaves as before. NOT exempt: a platform admin passes the role gate as before and
+this gate like everyone else (the Total gate of the forensics routes has no exemption either); any
+level of licence passes (360, 720, Total), only "no licence" (Free) is refused. With no business
+database (dev and tests only) the licence is not enforced, as in `require_total_license`; the
+in-memory store's paused flag still is. The codes are in `NOT_A_ROLE_GATE`
+(`role_refusal_log_tests.rs`): they are about the server's state, not the caller's role.
+
+Reconciliation note. The ticket text said to reuse "the licence check the service/container control
+routes use" and "the existing paused-server refusal". On this branch NEITHER exists: `control_service`,
+`control_container` and the prune route check the role only, and the only licence gate of the
+remote-action family is the Total gate of the forensics routes (`require_total_license`, 403
+`0x000D0032`, text about web log forensics, so unusable here). The gate is therefore new, built on the
+resolver and the stored flag the agent handshake already uses; the service / container control and
+prune routes are NOT changed by this ticket.
+
+Pins flipped on purpose (`http_characterization_streaming_tests.rs`):
+`tunnel_terminal_needs_no_licence_and_ignores_a_paused_server` (VEZHA-48) became
+`tunnels_refuse_a_paused_or_unlicensed_server_before_any_session_or_audit_row` (all three routes,
+three callers including the platform admin, the three states, no audit open row, and the licensed
+unpaused terminal still working); its `PINNED_QUESTIONABLE` entry now says FIXED and lists what is
+still open; the watchdog tests that open a terminal on the paused, unlicensed db-01 now first call
+`license_db_server`. No snapshot file changed (the matrices run on web-01, which is licensed and
+unpaused). Swagger is NOT changed (pin 100751 bytes, sha256 `77007a05...b383`): the document does not
+yet name the two new 403s or the 503.
+
+How to REVERT if the owner vetoes: delete the three `require_remote_session_allowed(&state,
+server_id).await?;` calls (in `ws_terminal`, `ws_vnc`, `ws_docker_exec`), then the function, its
+constant `ERR_REMOTE_SESSION_GATE_UNAVAILABLE` and the two entries in `NOT_A_ROLE_GATE`; restore the
+test and the `PINNED_QUESTIONABLE` entry of VEZHA-48 (`git revert` of the VEZHA-146 commit does all
+of it), and remove this section.
+
+Still open (not done by this ticket): a session that is already open when the server is paused or
+its licence lapses is NOT ended (the watchdog re-checks the role gate only); an ingest mode of
+`Ignore` on its own does not refuse; service / container control and prune are not gated.

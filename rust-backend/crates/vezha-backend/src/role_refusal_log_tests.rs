@@ -1018,6 +1018,12 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     // a business rule, not a role
     (0x0003001F, "the agent's own service cannot be controlled"),
     (0x000D0032, "the licence plan"),
+    // the remote-session gate (VEZHA-146): the server's state, not the caller's role
+    (
+        0x000B000F,
+        "a paused server opens no remote-control session",
+    ),
+    (0x000B0010, "no licence in force: no remote-control session"),
 ];
 
 /// The production part of main.rs.
