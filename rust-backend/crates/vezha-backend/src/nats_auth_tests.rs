@@ -491,8 +491,11 @@ fn the_logged_url_has_no_user_info() {
             "nats://a:b@h1:4222, nats://c@h2:4222",
             "nats://h1:4222,nats://h2:4222",
         ),
-        // an @ after the authority is not user info
-        ("nats://host:4222/p@q", "nats://host:4222/p@q"),
+        // BERSERK QA: an '@' after a '/' used to be kept ("not user info"); a password may hold
+        // a '/', '?' or '#', so the user info now ends at the last '@' of the part
+        ("nats://host:4222/p@q", "nats://q"),
+        ("nats://svc:pa/ss@host:4222", "nats://host:4222"),
+        ("nats://svc:pa?ss#x@host:4222", "nats://host:4222"),
     ] {
         assert_eq!(strip_userinfo(raw), shown, "{raw}");
     }

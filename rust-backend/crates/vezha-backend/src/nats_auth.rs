@@ -48,7 +48,9 @@
 //! The replay memory is bounded ([`REPLAY_CACHE_CAPACITY`] nonces). Expired entries are purged at
 //! every insert; when it is still full the oldest entry is evicted AND the timestamp of the
 //! evicted entry becomes a low-water mark: a message dated at or before it is refused as stale
-//! (it can no longer be told from a replay). So the bound never opens a replay hole; under an
+//! (it can no longer be told from a replay). The entries are ordered by TIMESTAMP, so expiry and
+//! eviction take the smallest one: a message dated ahead of the clock cannot raise the mark to its
+//! future timestamp and make honest traffic stale. So the bound never opens a replay hole; under an
 //! overload the price is a refused old message, never an accepted replayed one.
 //!
 //! The sender's timestamp is `max(now, last timestamp of this process)`: NON-DECREASING, never
@@ -77,7 +79,7 @@
 //! token, credentials file, TLS) read through the application config, and the URL stripped of its
 //! user info for the logs.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -141,7 +143,13 @@ impl AuthError {
 
 struct ReplayCache {
     seen: HashSet<[u8; NONCE_LEN]>,
-    order: VecDeque<(u64, [u8; NONCE_LEN])>,
+    /// The remembered messages ordered by TIMESTAMP (then by arrival): expiry and eviction take
+    /// the smallest timestamp. Ordered by arrival instead, a message dated ahead of the clock sat
+    /// at the front, blocked the purge of everything behind it and, evicted from a full memory,
+    /// raised the low-water mark to its FUTURE timestamp: every honest message was then refused
+    /// as stale (BERSERK QA).
+    order: BTreeMap<(u64, u64), [u8; NONCE_LEN]>,
+    arrivals: u64,
     low_water: u64,
     capacity: usize,
 }
@@ -150,7 +158,8 @@ impl ReplayCache {
     fn new(capacity: usize) -> Self {
         Self {
             seen: HashSet::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            arrivals: 0,
             low_water: 0,
             capacity: capacity.max(1),
         }
@@ -159,10 +168,9 @@ impl ReplayCache {
     /// Remembers a message that VERIFIED and is inside the window, or says why not.
     fn admit(&mut self, ts: u64, nonce: [u8; NONCE_LEN], now: u64) -> Result<(), AuthError> {
         // an entry older than the window cannot be accepted any more: forget it
-        while let Some(&(front_ts, front_nonce)) = self.order.front() {
-            if front_ts.saturating_add(FRESHNESS_WINDOW_MS) < now {
-                self.order.pop_front();
-                self.seen.remove(&front_nonce);
+        while let Some(entry) = self.order.first_entry() {
+            if entry.key().0.saturating_add(FRESHNESS_WINDOW_MS) < now {
+                self.seen.remove(&entry.remove());
             } else {
                 break;
             }
@@ -174,7 +182,7 @@ impl ReplayCache {
             return Err(AuthError::Replayed);
         }
         if self.order.len() >= self.capacity {
-            if let Some((evicted_ts, evicted_nonce)) = self.order.pop_front() {
+            if let Some(((evicted_ts, _), evicted_nonce)) = self.order.pop_first() {
                 self.seen.remove(&evicted_nonce);
                 self.low_water = self.low_water.max(evicted_ts);
             }
@@ -184,7 +192,8 @@ impl ReplayCache {
             }
         }
         self.seen.insert(nonce);
-        self.order.push_back((ts, nonce));
+        self.arrivals += 1;
+        self.order.insert((ts, self.arrivals), nonce);
         Ok(())
     }
 
@@ -757,8 +766,11 @@ pub(crate) fn strip_userinfo(url: &str) -> String {
                 Some(i) => (&part[..i + 3], &part[i + 3..]),
                 None => ("", part),
             };
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            match rest[..authority_end].rfind('@') {
+            // The user info ends at the LAST '@' of the part, wherever the '/', '?' or '#' that a
+            // careless password holds (base64 passwords contain '/' and '+') would have ended
+            // the authority: cutting at the authority left such a password in the log (BERSERK
+            // QA). A NATS URL has no path or query, so nothing real is lost.
+            match rest.rfind('@') {
                 Some(at) => format!("{scheme}{}", &rest[at + 1..]),
                 None => part.to_string(),
             }

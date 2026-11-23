@@ -83,6 +83,7 @@ mod keyed_upgrade;
 mod qa_vezha75;
 mod qa_vezha76;
 mod vezha70;
+mod vezha70_qa;
 mod vezha77;
 
 const SUITE_NAME: &str = "clusters_servers";

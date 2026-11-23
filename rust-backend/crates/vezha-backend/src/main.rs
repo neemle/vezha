@@ -65,6 +65,8 @@ mod auth_first_qa_tests;
 #[cfg(test)]
 mod auth_first_tests;
 #[cfg(test)]
+mod auth_qa_tests;
+#[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
 mod berserk_s2g2_tests;
@@ -160,6 +162,8 @@ mod nats_auth_tests;
 mod nats_command_error_tests;
 #[cfg(test)]
 mod nats_keyed_tests;
+#[cfg(test)]
+mod nats_qa_tests;
 #[cfg(test)]
 mod nats_stub;
 mod nonce_cache;

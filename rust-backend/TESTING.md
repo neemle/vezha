@@ -11570,6 +11570,161 @@ touched suites alone (filters `nats_ grpc_modes:: vezha70 auth_ jwks http_charac
 100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`, held by the plain-tier pin test). The whole
 database tier was not run (a gate agent does it).
 
+
+### BERSERK QA (run 1, QA agent 3): VEZHA-70, VEZHA-55, VEZHA-210 at `dfff4ffa`
+
+Branch `berserk-qa3` (the tip `dfff4ffa`). Independent QA: the production code was mutated by this agent with
+mutations DIFFERENT from the ones the developers documented. Method: the mutations were compiled into ONE test binary,
+each behind a run-time switch (`QA3_MUT=<name>` read by a throwaway `qm()` helper), so one build ran every mutant; the
+filter sets of the tickets were run once per mutant and a mutant counts as KILLED when at least one test goes red. The
+helper and all switches were removed again (nothing mutated is committed; `git diff` of the production files shows only
+the fixes listed below). Filters: `nats_ keyed tunnel_closed_tests nats_auth_handler` (plain), `auth_ jwks audience oidc
+in_memory_standing` (plain), `vezha70 invitation` (database tier, `--include-ignored`, 4 threads).
+
+**Finding 0 (BLOCKER at the tip, fixed): the test tree did not compile at `dfff4ffa`.** The merge of fix batch 3
+(`b40d28f9`) dropped the two closing lines (`    }` and `}`) of
+`berserk_s2g2_tests::a_paused_cancelled_or_deleted_licence_does_not_release_the_previous_assignment`; the next doc comment
+then sat inside the function ("this file contains an unclosed delimiter", `cargo test --no-run` failed). Put back (commit
+`14438b7c`), the file is otherwise as in `c74d4898`.
+
+#### VEZHA-210 BERSERK QA
+
+Mutations (production code, NOT the dev ones). KILLED = at least one existing test red; SURVIVED = all existing tests green
+(a finding: a new test below kills it).
+
+| # | Mutation | Result |
+|---|---|---|
+| 1 | `verify` checks freshness BEFORE the MAC | KILLED (`an_altered_payload_subject_timestamp_nonce_or_tag_is_refused`, `unsigned_and_truncated_messages_are_refused`: the reason of a forged old message changes to `Stale`) |
+| 2 | freshness window one millisecond short (`> W-1`, the 60 s edge refused) | KILLED (`a_stale_or_future_timestamp_is_refused_and_the_window_edges_are_inclusive`) |
+| 3 | freshness window one millisecond long (`> W+1`) | KILLED (same test, `a_replayed_message_is_refused_inside_the_window`) |
+| 4 | MAC without the subject length prefix | SURVIVED -> `nats_qa_tests::the_subject_length_prefix_stops_a_byte_moved_from_the_header_into_the_subject` KILLS it (see note 1) |
+| 5 | reply MAC that treats `Some("")` as no reply | SURVIVED -> `an_empty_reply_subject_is_not_the_same_as_no_reply` KILLS it |
+| 6 | replay memory capacity off by one (`> capacity`) | KILLED (3 replay-memory tests) |
+| 7 | low-water mark not raised on eviction | KILLED (the same 3) |
+| 8 | low-water compare `ts < low_water` instead of `<=` | KILLED (2) |
+| 9 | expired entries purged one millisecond early (`<=`) | SURVIVED -> `a_replay_on_the_last_acceptable_millisecond_is_refused` KILLS it: with this mutation a message dated exactly one window ago is accepted, and accepted AGAIN at the same instant (a real replay hole at the edge) |
+| 10 | unkeyed receiver drops `VZN1` only when longer than 60 bytes | KILLED (`an_unkeyed_receiver_drops_a_message_with_the_envelope_magic`) |
+| 11 | `next_ts` returns the wall clock (not non-decreasing) | KILLED (`timestamps_of_one_process_never_decrease_...`) |
+| 12 | envelope of exactly 60 bytes (empty payload) read as truncated (`<=`) | KILLED (`an_empty_payload_is_signed_too`, `keyed_relayed_frames_and_closed_messages_are_signed`) |
+| 13 | key of exactly 32 bytes refused (`<=`) | KILLED (11 tests) |
+| 14 | `strip_userinfo` cuts at the FIRST `@` of the user info | SURVIVED -> `a_password_with_an_at_sign_is_fully_stripped` KILLS it |
+| 15 | warn cuts the subject at 81 characters, not 80 | SURVIVED (the dev test asserted the 80-character prefix is there, not that the 81st is absent) -> `the_logged_subject_is_cut_at_exactly_80_characters` KILLS it |
+
+**Findings.**
+
+1. (LOW-MEDIUM, FIXED: small and obviously right; revert by restoring the `authority_end` cut) `strip_userinfo` left a password
+   in the connect log when it holds a `/`, `?` or `#` (`nats://svc:pa/ss@host:4222` was logged as is: the authority was cut at
+   the `/`, no `@` was found). Base64 passwords contain `/` and `+`; the client rejects such a URL, so the connect-failure warn
+   (`warn_nats_connect_failed`) and the "connected" line print the stripped URL, which was not stripped. The user info now ends at
+   the LAST `@` of the part. Behaviour change by design: `nats://host:4222/p@q` (a path with an `@`: no NATS URL has a path) is now
+   shown as `nats://q`; the dev pin `the_logged_url_has_no_user_info` was changed for it and gained the password cases. Still NOT
+   handled: a password holding a `,` (the list separator splits the URL first); percent-encode such a password.
+2. (MEDIUM-LOW, FIXED: about 15 lines, behaviour of the replay tests unchanged; revert by restoring the `VecDeque`) The replay memory
+   was purged from the FRONT of an INSERTION-ordered queue, not by timestamp. A verified message dated ahead of the receiver's
+   clock (a keyed sender whose clock runs fast; up to +60 s is accepted) sat at the front and blocked the purge of every later,
+   older entry until it expired; when the memory filled (16 384 entries: about 180 messages a second over the 90 s such an entry
+   lives) the FRONT entry was evicted and its FUTURE timestamp became the low-water mark, so every honest message dated at or
+   before it was refused as `Stale` until the clock caught up. Probe with a capacity of 100: one message 30 s ahead, then 200
+   honest messages one per millisecond: 101 of 200 refused. The memory is now a `BTreeMap<(ts, arrival), nonce>`: expiry and
+   eviction take the smallest timestamp, the same 200 messages are all accepted, the fast message and the recent ones are still
+   replays, the evicted old ones are `Stale` (test `a_message_dated_ahead_of_the_clock_does_not_make_honest_traffic_stale`, RED on
+   the old structure: 101 refused). It needed a valid MAC, so it was a robustness problem of a mis-clocked or compromised keyed
+   node (the dev notes list a "clock-skew effect"), not an authentication bypass.
+3. (NOTE) The replay memory is per process: the same signed message handed to two receivers (two ingress nodes, or a node after
+   a restart) verifies at both inside the 60 s window (`the_replay_memory_is_per_receiver` pins it). The subject is bound to one
+   agent and session, so a replay lands where the agent is not connected or on the same agent twice; the NATS server's
+   per-subject permissions remain the other half.
+4. (NOTE, equivalent in practice) Mutation 4 is not exploitable at the tip: moving a byte from the header into the subject makes the
+   timestamp garbage and the freshness check refuses it. The length prefix is defence in depth; the new test reads the receiver's
+   clock as the moved timestamp so that only the MAC is left to refuse.
+5. (NOTE) A message dated `0` is always `Stale` (the low-water mark starts at 0 and the test is `ts <= low_water`); irrelevant for a
+   wall clock.
+
+Edge cases walked (all green on the tip unless a finding says otherwise): truncation at EVERY length 0..=77 of an 18-byte payload
+message (below 60 bytes `Unsigned`, from 60 `BadSignature`), a flip of EVERY bit of EVERY byte (magic bytes `Unsigned`, the rest
+`BadSignature`), an appended and a prepended byte, the subject in another case / with a trailing dot / space / extra token / empty,
+the same message to two receivers (finding 3), a 16 KB and a 1 MB payload (round trip, a flipped first, middle or last payload byte
+refused, overhead 60), timestamps 0, 1, `u64::MAX - 1`, `u64::MAX` against clocks 0, 1, now, `u64::MAX` (no panic; far future is
+`Stale` and never reaches the replay memory), an empty reply versus no reply.
+
+Secret leaks (log capture): the rejection warn carries reason, the subject cut at 80 characters and the held-back count, never the
+payload or the key (re-asserted with a payload marker and the key bytes); the connect-failure and "connected" lines carry the URL
+stripped of user info (finding 1 closes the `/ ? #` hole); `NatsSettings`, `NatsCredentials` and `NatsAuth` `Debug` show forms only
+(dev tests); no error of the settings echoes a value.
+
+Tests added (`src/nats_qa_tests.rs`, plain tier, 12; `a_message_dated_ahead_of_the_clock_does_not_make_honest_traffic_stale` is finding 2, `a_message_verified_concurrently_is_delivered_exactly_once` (8 threads, one delivery) and `the_real_capacity_is_bounded_and_no_replay_gets_through` (20 000 messages at the real capacity) are exploratory): `the_subject_length_prefix_stops_a_byte_moved_from_the_header_into_the_subject`,
+`an_empty_reply_subject_is_not_the_same_as_no_reply`, `a_replay_on_the_last_acceptable_millisecond_is_refused`,
+`the_logged_subject_is_cut_at_exactly_80_characters`, `a_password_with_an_at_sign_is_fully_stripped` (also the `/ + =` passwords),
+`tampering_fuzz_nothing_altered_verifies`, `the_replay_memory_is_per_receiver`, `big_payloads_round_trip_and_stay_bound_to_every_byte`,
+`timestamp_extremes_do_not_panic_and_are_stale`. Each of the first five went RED against its mutation (table above).
+
+Verdict VEZHA-210: **PASS WITH NOTES** (the envelope, the verification order and the unkeyed drop are sound; five mutations survived
+the dev suite and are now pinned, one small log leak and one replay-memory robustness problem were fixed; the per-process
+replay memory and the unsigned subjects remain owner notes).
+
+#### VEZHA-55 BERSERK QA
+
+| # | Mutation | Result |
+|---|---|---|
+| 1 | an EMPTY `aud` list counts as a match | SURVIVED -> `auth_qa_tests::the_audience_rule_matches_only_an_exact_configured_value` and `the_verifier_refuses_every_odd_audience_shape` KILL it |
+| 2 | `azp` matches by PREFIX of a configured audience | SURVIVED -> the same two tests KILL it (`vezha-backend-evil`) |
+| 3 | the failure backoff stamped with the real clock instead of the cache's injectable clock | KILLED (`a_failing_jwks_endpoint_is_asked_once_per_backoff_window_and_recovery_follows_it`) |
+| 4 | single flight released BEFORE the network call | KILLED (`concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_is_one_fetch`) |
+| 5 | the failure memory not cleared on a successful fetch | KILLED (`a_failing_jwks_endpoint_is_asked_once_per_backoff_window_and_recovery_follows_it`) |
+| 6 | an empty/unusable key set accepted as a fetch | KILLED (`a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone`) |
+
+Edge cases: `aud` as nested array, object, number, bool, null, empty string, empty list, near misses (case, padding, prefix,
+suffix) against the pure rule and through the real verifier (`NoClaim`, no write); `azp` equal to the audience with an empty `aud`
+(admin); `azp` that merely STARTS with the audience (`NoClaim`); JWKS answering an RSA entry with an unusable modulus, `keys: null`,
+a bare list, a numeric kid, `{}`, an empty body, an entry without kid and kty: all `Unknown`, nothing cached, the failure remembered
+(500, garbage and `{"keys":[]}` were already covered by the dev tests; a slow endpoint by `a_slow_jwks_fetch_does_not_block_...`).
+NOTE (not a defect of the audience rule): a signed token whose `azp` is not a string (`"azp": 7`) fails to parse as claims and is a
+`NotAdmin` (a failed authentication) even with a matching `aud`, so it would demote a stored administrator for that request; the
+realm controls the claim, the token is signed by it. Secret leaks: the `admin-unverified` warn carries the JWKS URL and the fetch
+error (configuration, no token, no claim); nothing new.
+Tests added (`src/auth_qa_tests.rs`, plain): `the_audience_rule_matches_only_an_exact_configured_value`,
+`the_verifier_refuses_every_odd_audience_shape`, `odd_key_sets_are_unknown_and_a_mixed_set_keeps_its_good_key`.
+Verdict VEZHA-55: **PASS WITH NOTES** (two surviving mutations of the audience rule, now pinned; the JWKS backoff and single flight
+are killed by their tests).
+
+#### VEZHA-70 BERSERK QA
+
+| # | Mutation | Result |
+|---|---|---|
+| 1 | acceptance without the `email_verified` check | KILLED (`a_sign_in_without_a_verified_email_...`, `an_email_the_provider_does_not_assert_as_verified_accepts_nothing`) |
+| 2 | `email_verified` string claim accepts ANY string | KILLED (`the_email_verified_claim_is_true_only_for_a_true_assertion`, ...) |
+| 3 | blocked/deleted check removed from the Rust guard only | SURVIVED, EQUIVALENT: the statement checks the same inside (`me`), two layers (defence in depth) |
+| 4 | blocked/deleted check removed from the SQL only | SURVIVED, EQUIVALENT (the Rust guard returns first) |
+| 5 | both layers removed | KILLED (`a_blocked_or_deleted_user_never_accepts`) |
+| 6 | invitation not deleted after acceptance | KILLED (7 tests) |
+| 7 | a lower invited role replaces a higher existing role (downgrade) | KILLED (`an_existing_membership_keeps_the_higher_role_and_...`) |
+| 8 | `is_valid_cluster_role` accepts `Owner` | KILLED (`an_owner_invitation_is_refused_...`) |
+| 9 | an `Owner` invitation row is granted | KILLED (`an_existing_membership_keeps_the_higher_role_...`) |
+| 10 | the e-mail match is case-sensitive | KILLED (`an_existing_membership_keeps_the_higher_role_...`, `parallel_first_sign_ins_accept_once`) |
+| 11 | match by PREFIX of the e-mail (`LIKE lower($2) \|\| '%'`) | run against the NEW tests only (the dev suite has no look-alike address, so it very probably survives): KILLED by `vezha70_qa::one_sign_in_takes_three_clusters_and_leaves_look_alike_addresses_pending` |
+| 12 | plus-tag folded (`a+x@d` taken by `a@d`) | KILLED by the same new test (not run against the dev suite alone) |
+| 13 | the consume DELETE not tied to the live account, Rust guard off (a blocked person's invitation deleted unaccepted) | KILLED by `vezha70_qa::a_blocked_persons_invitation_waits_for_the_unblock` (not run against the dev suite alone) |
+
+Edge cases (database tier): one sign-in (refresh-cookie) of an EXISTING person takes invitations of THREE clusters (exact, upper case,
+and one more) with the invited roles, and leaves a plus-tagged address, a padded address, `<address>.evil` and `x<address>` pending;
+the plus-tagged person takes only the plus-tagged invitation; a second sign-in changes nothing; a blocked person refused (403) twice
+keeps the invitation and takes it at the first sign-in after the unblock. Address padding and case at the ROUTE are already pinned by
+the dev test (`a_duplicate_pending_invitation_is_refused_in_any_case`: 409 for the padded and other-case spelling: the route trims and
+lower-cases). The token's own e-mail is trimmed and lower-cased by `fetch_oidc_profile`. Secret leaks: the acceptance-failure warn carries
+the user id and the SQLSTATE only (dev test with log capture); nothing new.
+Tests added (`src/http_characterization_clusters_tests/vezha70_qa.rs`, database tier):
+`one_sign_in_takes_three_clusters_and_leaves_look_alike_addresses_pending`, `a_blocked_persons_invitation_waits_for_the_unblock`.
+Verdict VEZHA-70: **PASS** (no production defect found; the two single-layer survivors are equivalent by design; the look-alike
+address and unconsumed-invitation edges are now pinned).
+
+**Gates of the QA batch** (container `vezha165-live:1`, toolchain 1.100.0, branch `berserk-qa3`, tip after the last commit): `cargo fmt
+--all --check` clean; `clippy-gate.sh backend` 153 warnings in 24 groups (ceiling 155 / 24, "nothing new relative to the baseline",
+baselines NOT refreshed); plain tier `cargo test --workspace --locked` 1620 passed / 0 failed (floor 1490); database filters
+`nats_ grpc_modes:: vezha70 auth_ jwks oidc http_characterization_clusters_tests` (`--include-ignored`, 4 threads, own Postgres) 546 passed
+/ 0 failed (run before the last two plain tests of `nats_qa_tests` were added; the two database tests of `vezha70_qa` were re-run alone on
+the final tree: 2 passed). The whole database tier was not run. Swagger, proto, `Cargo.lock`, `stack/`, `ci/baselines/` not touched. Production
+changes of this QA: two (the `strip_userinfo` cut and the timestamp-ordered replay memory, both in `nats_auth.rs`); the rest is tests.
+
 ## BERSERK stage 3: architectural drift (§201.1/§201.2) and duplicate detection (§302.4) over the run's diff
 
 Run 1 (VEZHA-91, 88, 125/105, 146, 76, 164, 84, 75, 70, 55, 80, 81, 210), stage 3, worker branch `berserk-s3-a`
