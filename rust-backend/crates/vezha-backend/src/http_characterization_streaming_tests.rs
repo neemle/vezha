@@ -66,6 +66,7 @@ use super::pg_test_harness::TestDb;
 
 mod berserk_s2_g1;
 mod berserk_s2g2b;
+mod qa_vezha146;
 
 const SUITE_NAME: &str = "streaming";
 
