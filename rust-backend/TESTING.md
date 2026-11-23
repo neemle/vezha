@@ -13476,8 +13476,8 @@ the tree, all passed). `agent 147` is untouched.
 | `cargo build --tests --workspace --locked` | clean, no warning (first build of the merged tree compiled without an error) |
 | `cargo fmt --all --check` | clean |
 | `scripts/ci/clippy-gate.sh backend` (no refresh) | 150 warnings in 23 groups (limit 155 / 24), nothing new relative to the baseline; eight groups improved, baselines not refreshed |
-| `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` | 1668 passed, 0 failed, 1256 ignored |
-| `FLOOR_SLACK=0 scripts/ci/backend-tests.sh db` (the whole tier, no rebuild while it ran) | see the line below |
+| `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` | 1668 passed, 0 failed, 1256 ignored (floor 1668). Environment note: the script's final "snapshot drift" step runs `git`, which does not work in the container (the worktree's `.git` file points at a Windows path), so it printed a failure there for both tiers; the drift was checked with `git status` on the host after each tier: no snapshot changed |
+| `FLOOR_SLACK=0 scripts/ci/backend-tests.sh db` (the whole tier, no rebuild while it ran) | 1256 passed, 0 failed, 0 ignored (floor 1256) in 504 s. The first run of the tier, before the seven fixes above, was 1249 passed / 7 failed; the seven were repaired and re-run alone (`--test-threads 2`, all green) before this final full run |
 | frontend `npm ci`, `npm run test:ci`, `npm run build` (node 24, volume `b2d198-nm`) | 76 files, 1090 tests passed; the production build succeeds (the CommonJS warnings of jspdf / html2canvas are old) |
 | `check-toolchain-pin`, `check-ci-guards`, `test-backend-tests`, `test-unused-deps`, `test-verify-action-pins`, `test-toolchain-pin`, `test-agent-tests` | all OK |
 | `scripts/ci/agent-tests.sh` | 147 passed (floor 147), the agent is untouched |
