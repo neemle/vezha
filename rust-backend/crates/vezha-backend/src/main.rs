@@ -70,6 +70,8 @@ mod auth_qa_tests;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
+mod berserk2_s2a_tests;
+#[cfg(test)]
 mod berserk_s2g2_tests;
 #[cfg(test)]
 mod berserk_s2g2b_tests;
