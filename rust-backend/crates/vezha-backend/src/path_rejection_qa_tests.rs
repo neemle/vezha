@@ -444,9 +444,7 @@ async fn invalid_utf8_in_a_string_segment_of_a_converted_route_is_the_same_fixed
                 .map(|segment| {
                     if segment == parameter {
                         "%FF"
-                    } else if segment == "{server_id}" {
-                        ID
-                    } else if segment == "{cluster_id}" {
+                    } else if segment == "{server_id}" || segment == "{cluster_id}" {
                         ID
                     } else if segment.starts_with('{') {
                         "x1"
