@@ -80,6 +80,8 @@ use super::http_harness::{TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
 
 mod keyed_upgrade;
+mod qa_vezha75;
+mod qa_vezha76;
 mod vezha70;
 mod vezha77;
 
