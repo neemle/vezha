@@ -3053,7 +3053,44 @@ async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()>
         .batch_execute(sql)
         .await
         .with_context(|| format!("failed to apply {label} database migration"))?;
+    if label == "business" {
+        report_missing_trial_index(&client).await;
+    }
     Ok(())
+}
+
+/// VEZHA-164 (BERSERK fix batch 1): the start-up schema block that builds
+/// `idx_licenses_one_trial_per_customer` downgrades its own failure to a WARNING (it must not
+/// stop a start-up), and a warning raised inside the SQL script is only a database notice nobody
+/// reads. So after the script this checks that the index really exists and, when it does not,
+/// logs an ERROR (never fails the start-up: the join statement's NOT EXISTS still mints at most
+/// one trial per customer; only the backstop against two racing joins is missing). Returns
+/// `true` when the index is absent. A failing check is logged and counts as "not absent".
+async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {
+    match client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = \
+             'idx_licenses_one_trial_per_customer')",
+            &[],
+        )
+        .await
+    {
+        Ok(row) if !row.get::<_, bool>(0) => {
+            error!(
+                "VEZHA-164: idx_licenses_one_trial_per_customer is ABSENT after the start-up schema script: \
+                 either another start-up was creating it, or a customer holds more than one trial licence \
+                 (SELECT customer_id FROM licenses WHERE is_trial GROUP BY customer_id HAVING count(*) > 1). \
+                 The join statement still mints at most one trial per customer through its NOT EXISTS, but two \
+                 racing joins are no longer stopped by the index; review the rows and restart"
+            );
+            true
+        }
+        Ok(_) => false,
+        Err(err) => {
+            warn!(%err, "could not check that idx_licenses_one_trial_per_customer exists");
+            false
+        }
+    }
 }
 
 /// How long `connect_postgres` waits for the TCP connect, the startup handshake and the
@@ -3681,7 +3718,7 @@ BEGIN
     CREATE UNIQUE INDEX IF NOT EXISTS idx_licenses_one_trial_per_customer
         ON licenses (customer_id) WHERE is_trial;
 EXCEPTION WHEN unique_violation OR duplicate_table THEN
-    RAISE WARNING 'VEZHA-164: idx_licenses_one_trial_per_customer was NOT created (another start-up is creating it right now); no row was changed; the join statement still mints at most one trial per customer through its NOT EXISTS';
+    RAISE WARNING 'VEZHA-164: idx_licenses_one_trial_per_customer was NOT created (SQLSTATE %): either another start-up is creating it right now, or a customer already holds more than one trial licence (is_trial) so the unique index cannot be built; no row was changed; the join statement still mints at most one trial per customer through its NOT EXISTS, and the start-up logs an ERROR while the index is absent', SQLSTATE;
 END
 $vezha164$;
 
@@ -4760,6 +4797,7 @@ async fn build_app_state_from(
                 .batch_execute(BUSINESS_SCHEMA_SQL)
                 .await
                 .context("failed to ensure business database schema for business-api mode")?;
+            report_missing_trial_index(client).await;
 
             sync_legacy_users_into_app_users(client).await?;
             hydrate_store_from_business_db(client, &mut store).await?;
@@ -9744,6 +9782,14 @@ async fn acknowledge_incident(
     Ok(Json(incident_response_from_row(&updated_row)))
 }
 
+/// VEZHA-75: the servers of cluster `$1` that count as online with offline threshold `$2`
+/// (seconds): not platform-paused and seen (`servers.last_seen_at`, written by the agent hello and
+/// by the presence refresh of a live stream, in whichever process holds the stream) within the
+/// threshold.
+const ONLINE_SERVERS_SQL: &str = "SELECT COUNT(*)::BIGINT AS online_servers FROM servers \
+     WHERE cluster_id = $1 AND NOT platform_paused \
+     AND last_seen_at > NOW() - make_interval(secs => $2)";
+
 async fn get_cluster_stats(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -9792,27 +9838,20 @@ async fn get_cluster_stats(
         .await
         .map_err(|err| db_error("failed to load cluster stats", err))?;
 
-    // VEZHA-75: `onlineServers` has ONE definition that does not look at the metrics database:
-    // a server is online when its agent stream is registered in the hub right now (the notion the
-    // "agent connected" checks use) and the server is not platform-paused; a paused server never
-    // counts. The same hub state gives the same answer with and without a metrics database.
-    let server_rows = client
-        .query(
-            "SELECT id, platform_paused FROM servers WHERE cluster_id = $1",
-            &[&cluster_id],
+    // VEZHA-75: `onlineServers` has ONE definition that looks neither at the metrics database nor
+    // at THIS process's agent hub: online = not platform-paused AND `servers.last_seen_at` newer
+    // than the cluster's own `offline_threshold_seconds` (what the old fallback used; the agent
+    // hello and the presence refresh of the stream, every 30 s, keep the column fresh). The hub is
+    // per process: in production the agents connect to the ingress mode while this route is served
+    // by the business API, whose hub is empty, so a hub check counted 0 for every cluster.
+    let online_row = client
+        .query_one(
+            ONLINE_SERVERS_SQL,
+            &[&cluster_id, &f64::from(cluster.offline_threshold_seconds)],
         )
         .await
-        .map_err(|err| db_error("failed to list servers for online count", err))?;
-
-    let mut online_count: i64 = 0;
-    for row in &server_rows {
-        if row.get::<_, bool>("platform_paused") {
-            continue;
-        }
-        if state.agent_hub.is_online(row.get::<_, Uuid>("id")).await {
-            online_count += 1;
-        }
-    }
+        .map_err(|err| db_error("failed to count online servers", err))?;
+    let online_count: i64 = online_row.get("online_servers");
 
     Ok(Json(ClusterStatsResponse {
         total_servers: stats_row.get("total_servers"),
@@ -11921,6 +11960,31 @@ async fn admin_set_ip_stick_mode(
 // so that a query can `concat!` them in. Use them in every query that feeds
 // `license_response_from_row` / `assignment_response_from_row`.
 
+/// The condition "this licence licenses a server today" for the `licenses` row aliased `$alias`
+/// (BERSERK fix batch 1, VEZHA-76): the licence-side conditions of `licence_resolver::in_force`
+/// (`is_active`, not paused, not deleted, `start_date <= today <= end_date`; a cancel also sets
+/// `cancelled_at`), on the DATABASE's `CURRENT_DATE`. An assignment statement releases the
+/// server's previous assignment only when the NEW licence passes this, so the server is never
+/// left with no licence today.
+macro_rules! licence_in_force_today {
+    ($alias:literal) => {
+        concat!(
+            $alias,
+            ".is_active AND ",
+            $alias,
+            ".paused_at IS NULL AND ",
+            $alias,
+            ".cancelled_at IS NULL AND ",
+            $alias,
+            ".deleted_at IS NULL AND ",
+            $alias,
+            ".start_date <= CURRENT_DATE AND ",
+            $alias,
+            ".end_date >= CURRENT_DATE"
+        )
+    };
+}
+
 /// A `licenses` row's label: not paused, cancelled or deleted, and today within its dates.
 macro_rules! license_is_active_today {
     () => {
@@ -13106,7 +13170,10 @@ async fn update_user_role(
                 .map_err(|e| db_error("failed to read user for role change", e))?
         };
         if !found.is_live() {
-            return Err(ApiError::not_found(codes::ERR_ROLE_CHANGE_USER_NOT_FOUND, "user not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
+                "user not found",
+            ));
         }
     } else {
         let store = state.store.read().await;
@@ -15660,8 +15727,12 @@ const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
 ///   server still exists: every later step reads FROM it, so a server deleted since the lookup
 ///   gets nothing written. It also returns the server's cluster, the scope of the audit row.
 /// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`,
-///   as `assign_license_to_server` does), so the new one is the only active assignment. It does
-///   not see the assignment inserted below: a statement has one snapshot.
+///   as `assign_license_to_server` does), so the new one is the only active assignment, BUT ONLY
+///   when the new licence is in force today (`$5 <= CURRENT_DATE <= $7`; the licence is created
+///   here, so it is neither paused nor cancelled): a licence that starts later (or is over)
+///   would leave the server with no licence today, so the previous assignment stays active
+///   (BERSERK fix batch 1, VEZHA-76 TL: same rule as `ASSIGN_LICENSE_SQL`). It does not see the
+///   assignment inserted below: a statement has one snapshot.
 /// * `new_license` and `new_assignment` insert the licence and its assignment (activating on the
 ///   licence's start date, as before). An error in any step undoes the others: no licence is
 ///   left without its assignment and no assignment is deactivated for a licence that was not
@@ -15680,6 +15751,7 @@ const ISSUE_LICENSE_SQL: &str = concat!(
      ), released AS ( \
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
        WHERE server_id = (SELECT id FROM locked) AND deactivated_at IS NULL \
+         AND $5::date <= CURRENT_DATE AND $7::date >= CURRENT_DATE \
        RETURNING id \
      ), new_license AS ( \
        INSERT INTO licenses \
@@ -15841,8 +15913,16 @@ async fn list_server_license_assignments(
 ///   and the new one licenses it from today: exactly one in force, no gap day, no overlap day.
 ///   To revert, put `CURRENT_DATE + 1` back here (the old one-day gap returns).
 /// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`)
-///   only when `new_assignment` produced its row. It does not see the row inserted above (a
-///   statement has one snapshot). An error anywhere, a failing insert included, undoes the
+///   only when `new_assignment` produced its row AND the new licence is in force today
+///   (`licence_in_force_today!`: not paused, cancelled, deleted or expired, `start_date` reached;
+///   the licence-side conditions of the resolver). A licence that does not license the server
+///   today (the DEFAULT create route starts it TOMORROW) would leave the server with no licence
+///   at all, the original VEZHA-76 bug, so then the previous assignment stays active and the new
+///   one is stored next to it (BERSERK fix batch 1, an orchestrator default pending the owner's
+///   veto: the answer is still 201). Known limit: the previous assignment is not closed when the
+///   new licence later starts (the resolver reads `deactivated_at` as a flag, not a date), so the
+///   two then license the server together and the higher level wins. It does not see the row
+///   inserted above (a statement has one snapshot). An error anywhere, a failing insert included, undoes the
 ///   other step: the current assignment stays active.
 /// * `audit` (VEZHA-82, extended by VEZHA-194) is the one `LicenseAssign` row of EVERY successful
 ///   attach (owner, cluster Admin and platform admin alike), written FROM `new_assignment` (so
@@ -15869,6 +15949,9 @@ const ASSIGN_LICENSE_SQL: &str = concat!(
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
        WHERE server_id = $1::uuid AND deactivated_at IS NULL \
          AND EXISTS (SELECT 1 FROM new_assignment) \
+         AND EXISTS (SELECT 1 FROM licenses nl WHERE nl.id = $2::uuid AND ",
+    licence_in_force_today!("nl"),
+    ") \
        RETURNING id \
      ), audit AS ( \
        INSERT INTO audit_log \
