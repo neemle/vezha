@@ -4233,7 +4233,9 @@ async fn a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster
     // of a server of the same cluster + a join of another cluster, all at once, `qa_rounds() * 10`
     // times: no join, mint or reconnect answers with an error other than the used-code refusal (no
     // deadlock or serialization failure leaks as an Internal error), the new code is the one
-    // stored, and a join made a server, a licence and an assignment together or none of them.
+    // stored, and a join made a server (with the owner's trial licence and its assignment when it
+    // won the trial race, without them when it lost it) or nothing; a licence never lacks its
+    // assignment. Every assertion holds for both outcomes of each race.
     let world = World::create().await;
     let main = world.id("c_main");
     let other = world.id("c_other");
@@ -4357,10 +4359,26 @@ async fn a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster
             i64::from(main_holds_it),
             "round {round}: assignments of the main cluster (won = {won})"
         );
+        // What a join leaves behind, whatever the order of the races. A licence is only ever minted
+        // together with the assignment that attaches it (checked above: the one trial has one
+        // assignment), so the owner has no licence without an assignment beyond those the round
+        // started with. A SERVER without an assignment is legitimate: the join that loses the
+        // trial race (the other cluster's join of the same owner minted the trial first) enrols
+        // its server without a trial (`the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors`),
+        // so each server the main cluster gained (`won`, 0 or 1) is unassigned unless it holds the
+        // trial: the unassigned servers of the main cluster grow by `won - main_holds_it` and no
+        // more (never by a server in an error state or a half-made join). Asserting that they
+        // are unchanged (the old expectation) held only while the main join won the trial race
+        // or lost the code race: CI run 45236237561 failed it with (4, 0) against (3, 0).
+        let (orphan_servers, orphan_licences) = join_orphans(&world, main, owner).await;
         assert_eq!(
-            join_orphans(&world, main, owner).await,
-            orphans,
-            "round {round}"
+            orphan_servers - orphans.0,
+            won - i64::from(main_holds_it),
+            "round {round}: servers of the main cluster without an assignment (won = {won}, main holds the trial = {main_holds_it})"
+        );
+        assert_eq!(
+            orphan_licences, orphans.1,
+            "round {round}: a licence of the owner without an assignment"
         );
         assert_eq!(
             world

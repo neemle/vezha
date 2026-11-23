@@ -4647,6 +4647,37 @@ and this run's binary was replaced by a rebuild of the working tree while it ran
 final binary: re-run it alone after any rebuild). The DB tests of the new files need the DB filters above plus a Postgres
 (`scripts/ci/start-postgres.sh -c max_connections=100`).
 
+#### BERSERK run 1, fix batch 6: the join race test failed in CI on its orphan-server assertion (VEZHA-164)
+
+**Failure.** CI run 45236237561 on `64116fb3` ("Backend tests / Integration tests (database tier)"): one failure out of
+1236, `a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster_without_error`, at the last
+`join_orphans` assertion: "round 4: left: (4, 0) right: (3, 0)". It had passed on every quiet local run of QA 2.
+
+**Diagnosis (confirmed).** The assertion `join_orphans(main, owner) == orphans` (servers of the main cluster without an
+assignment, licences of the owner without one, both unchanged by the round) was true only when the main cluster's join
+did not win, or won the trial. Under the one-trial-per-customer rule (VEZHA-164) the round has two joins of one owner
+(the main cluster's and the other cluster's, `forget_trials()` starts every round without a trial) and exactly one of them
+mints the trial; the loser enrols its server WITHOUT a licence and assignment and never errors
+(`the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors`). A main join that wins the race for the join code
+but loses the trial race therefore leaves one server of the main cluster without an assignment: the count grows by one,
+legitimately. Which join gets the trial is a race, so the test was race-dependent (a quiet host nearly always let the
+main join lose the code race to the HTTP mint, or win the trial). Reproduced on the unfixed binary with 16 `yes`
+processes and three copies of the test running side by side (4 test threads each, `VEZHA166_QA_ROUNDS=20`, 200 rounds
+per run): 18 of 24 runs failed, every one with the orphan count one higher than the start of the round
+(`left: (n + 1, 0) right: (n, 0)`), the first at round 2 to 5 in most runs. With the new expectation, the same load and
+settings: 27 of 27 runs green (5400 rounds); alone on a quiet host the test passed 200 rounds in 17 s both before and
+after, which is why it was never seen locally. Gates: fmt clean, clippy 153 warnings in 24 groups, plain tier 1620 passed,
+the whole `grpc_ingress_tests` filter (213 database tests, 4 threads) green.
+
+**Fixed expectation.** The orphan servers of the main cluster grow by exactly `won - (1 if the main cluster holds the
+trial else 0)`, and the orphan licences of the owner do not change (a minted licence always has its assignment). The
+atomicity properties stay asserted for both outcomes of every race: the owner's licence delta is 1, the one trial has
+exactly one assignment, only a winning main join can hold it, the main cluster's assignment delta is `main_holds_it`,
+the minted code is the stored one, no join, mint or reconnect answers with an error other than the used-code refusal.
+The other racing tests added by QA 2 (`qa_vezha164.rs`: both joins win in every round, so the assertions are
+order-independent: licences 1, assignments 1 split between the two clusters, no orphan licence) hold for either order
+of the trial race and were not changed.
+
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 
 The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
