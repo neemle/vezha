@@ -2354,11 +2354,22 @@ async fn run_work(
 pub(crate) async fn run_suite(suite: &Suite, tier: Tier) {
     assert_clean_environment();
     let filter = case_filter();
-    let cases: Vec<Case> = (suite.cases)()
+    let (all_cases, all_matrices) = ((suite.cases)(), (suite.matrices)());
+    // (VEZHA-78 F4) judged on the whole table, not on the filtered selection
+    let mut all_cases = all_cases;
+    promote_writes_to_own_databases(&mut all_cases);
+    let sharing = shared_write_matrix_problems(suite.name, &all_matrices, SHARED_WRITE_MATRICES);
+    assert!(
+        sharing.is_empty(),
+        "suite `{}`: a write shares a database:\n{}",
+        suite.name,
+        sharing.join("\n")
+    );
+    let cases: Vec<Case> = all_cases
         .into_iter()
         .filter(|c| c.tier() == tier && selected_by_filter(c.name, filter))
         .collect();
-    let matrices: Vec<Matrix> = (suite.matrices)()
+    let matrices: Vec<Matrix> = all_matrices
         .into_iter()
         .filter(|m| m.tier() == tier && selected_by_filter(&m.snapshot_name(), filter))
         .collect();
@@ -2375,22 +2386,7 @@ pub(crate) async fn run_suite(suite: &Suite, tier: Tier) {
         .chain(matrices.iter().map(Work::Matrix))
         .collect();
 
-    // Lanes: all shared-database work of one environment runs in order on
-    // one app; every other item is a lane of its own.
-    let mut lanes: Vec<Vec<&Work<'_>>> = Vec::new();
-    let mut shared_lane: BTreeMap<String, usize> = BTreeMap::new();
-    for item in &items {
-        match item.shared_env() {
-            Some(env) => {
-                let index = *shared_lane.entry(format!("{env:?}")).or_insert_with(|| {
-                    lanes.push(Vec::new());
-                    lanes.len() - 1
-                });
-                lanes[index].push(item);
-            }
-            None => lanes.push(vec![item]),
-        }
-    }
+    let lanes = plan_lanes(&items);
 
     let (dirs_ref, shared_ref) = (&dirs, &shared);
     let results: Vec<Vec<Result<(), String>>> = stream::iter(lanes.iter())
@@ -2405,14 +2401,135 @@ pub(crate) async fn run_suite(suite: &Suite, tier: Tier) {
         .collect()
         .await;
 
+    finish(suite, tier, collect_failures(results), total);
+}
+
+/// Lanes: all shared-database work of one environment runs in order on one
+/// app; every other item is a lane of its own. (VEZHA-78: extracted from
+/// [`run_suite`] so that it can be tested.)
+fn plan_lanes<'w, 'a>(items: &'w [Work<'a>]) -> Vec<Vec<&'w Work<'a>>> {
+    let mut lanes: Vec<Vec<&Work<'_>>> = Vec::new();
+    let mut shared_lane: BTreeMap<String, usize> = BTreeMap::new();
+    for item in items {
+        match item.shared_env() {
+            Some(env) => {
+                let index = *shared_lane.entry(format!("{env:?}")).or_insert_with(|| {
+                    lanes.push(Vec::new());
+                    lanes.len() - 1
+                });
+                lanes[index].push(item);
+            }
+            None => lanes.push(vec![item]),
+        }
+    }
+    lanes
+}
+
+/// Every failure of every lane, in a stable order (concurrent completion order
+/// is not stable). (VEZHA-78: extracted from [`run_suite`].)
+fn collect_failures(results: Vec<Vec<Result<(), String>>>) -> Vec<String> {
     let mut failures: Vec<String> = results
         .into_iter()
         .flatten()
         .filter_map(Result::err)
         .collect();
-    // Concurrent completion order is not stable; report in a stable order.
     failures.sort();
-    finish(suite, tier, failures, total);
+    failures
+}
+
+/// (VEZHA-78 F4) A request that can write never shares a database. A shared
+/// database is built once per run and every shared case reads it, so a write
+/// (even one that is EXPECTED to be refused: a regression that let it through
+/// would be the very case that matters) would leak into every case after it
+/// and make their snapshots depend on the order. Suite 2 enforced this for its
+/// own table; this is the rule for every suite.
+///
+/// "Can write" is every method except GET. `run_suite` moves such a CASE to its
+/// own database ([`promote_writes_to_own_databases`]; a case snapshot does not
+/// say which database it ran on, so no snapshot changes), and refuses a MATRIX
+/// that has a write route on the shared database unless it is listed in
+/// [`SHARED_WRITE_MATRICES`] ([`shared_write_matrix_problems`]; the snapshot of
+/// a matrix names its database in the header, so moving one is a re-recording).
+fn promote_writes_to_own_databases(cases: &mut [Case]) -> usize {
+    let mut promoted = 0;
+    for case in cases {
+        if case.db == Db::Shared && case.method != "GET" {
+            case.db = Db::Own;
+            promoted += 1;
+        }
+    }
+    promoted
+}
+
+/// `(suite, matrix, reason)`: matrices that still have a write route on the
+/// SHARED database. Found by VEZHA-78 F4 and left as they are because the
+/// header of their snapshot says `every cell reads one shared fixture database;
+/// the routes do not change it`, and VEZHA-78 changes no snapshot. Each is a
+/// real hazard (an allowed call leaves an audit row, a denied one would write
+/// if the role check regressed) for the follow-up that moves it to `Db::Own`
+/// and re-records the header. `every_shared_write_matrix_is_listed_and_every_listed_one_is_real`
+/// keeps the list from growing or going stale.
+pub(crate) const SHARED_WRITE_MATRICES: &[(&str, &str, &str)] = &[
+    ("alerts", "post_forensic_report", SHARED_HEADER_REASON),
+    ("alerts", "delete_forensic_report", SHARED_HEADER_REASON),
+    ("alerts", "post_integrity_watch", SHARED_HEADER_REASON),
+    ("alerts", "put_integrity_watch", SHARED_HEADER_REASON),
+    ("alerts", "delete_integrity_watch", SHARED_HEADER_REASON),
+    (
+        "alerts",
+        "post_integrity_reset_baseline",
+        SHARED_HEADER_REASON,
+    ),
+    ("alerts", "post_integrity_run_now", SHARED_HEADER_REASON),
+    ("alerts", "post_integrity_diff", SHARED_HEADER_REASON),
+    ("alerts", "delete_integrity_diff", SHARED_HEADER_REASON),
+    ("streaming", "post_control_service", SHARED_HEADER_REASON),
+    ("streaming", "post_control_container", SHARED_HEADER_REASON),
+    ("streaming", "post_prune_images", SHARED_HEADER_REASON),
+];
+
+const SHARED_HEADER_REASON: &str = "a write matrix on the shared database; its snapshot header says the database is shared and unchanged, so moving it to Db::Own re-records the file (VEZHA-78 changes no snapshot)";
+
+/// What is wrong with the matrices of `suite` against the exemption list
+/// `exempt`: a write route on the shared database that is not listed, and a
+/// listed matrix that no longer exists or no longer has one (stale).
+fn shared_write_matrix_problems(
+    suite: &str,
+    matrices: &[Matrix],
+    exempt: &[(&str, &str, &str)],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let writes_on_shared =
+        |m: &Matrix| m.db == Db::Shared && m.routes.iter().any(|route| route.method != "GET");
+    for matrix in matrices.iter().filter(|m| writes_on_shared(m)) {
+        let listed = exempt
+            .iter()
+            .any(|(s, name, _)| *s == suite && *name == matrix.name);
+        if !listed {
+            let writes: Vec<String> = matrix
+                .routes
+                .iter()
+                .filter(|route| route.method != "GET")
+                .map(|route| format!("{} {}", route.method, route.path))
+                .collect();
+            problems.push(format!(
+                "matrix `{}` has {} on the SHARED database: a write matrix needs Db::Own (`write_matrix`)",
+                matrix.name,
+                writes.join(", ")
+            ));
+        }
+    }
+    for (_, name, _) in exempt.iter().filter(|(s, _, _)| *s == suite) {
+        if !matrices
+            .iter()
+            .any(|m| m.name == *name && writes_on_shared(m))
+        {
+            problems.push(format!(
+                "SHARED_WRITE_MATRICES lists `{suite}` / `{name}`, which is not a write matrix on the shared database (any more): delete the entry"
+            ));
+        }
+    }
+    problems
 }
 
 // ---------------------------------------------------------------------------
@@ -2710,17 +2827,261 @@ pub(crate) fn assert_reasons_documented(suite: &Suite) {
     }
 }
 
-/// `(route key, status)` pairs recorded in a case's snapshot file: the first
-/// `NNN reason` line.
-fn case_outcomes(suite: &Suite, case: &Case, inventory: &[(String, String)]) -> Vec<(String, u16)> {
-    let Some(key) = inventory_key_for(inventory, case.method, case.path) else {
-        return Vec::new();
+/// The names a `pinned` entry's first element points at (VEZHA-78 F6): the
+/// entry is `"name / name (a remark) / prefix_*_suffix / a vs b"`: parenthesised
+/// remarks are dropped, `" / "` and `" vs "` separate names, and a piece that
+/// names no test (`code reading`, `the dedicated tests named under Proof`,
+/// `dedicated test`) is not a name. A piece that is not shaped like a name (it
+/// has spaces, capitals, ...) is prose and is kept: [`pinned_name_problems`]
+/// skips it, because it points at nothing that could be looked up.
+fn pinned_names(what: &str) -> Vec<String> {
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for c in what.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    plain
+        .split(" / ")
+        .flat_map(|piece| piece.split(" vs "))
+        .map(|piece| piece.trim().to_string())
+        .filter(|piece| {
+            !piece.is_empty()
+                && !piece.starts_with("code reading")
+                && !piece.starts_with("the dedicated tests")
+                && !piece.starts_with("dedicated test")
+        })
+        .collect()
+}
+
+/// `*` matches any run of characters (including none); nothing else is special.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let (first, rest) = parts.split_first().expect("split yields one part at least");
+    let Some(mut tail) = name.strip_prefix(first) else {
+        return false;
     };
+    let Some((last, middle)) = rest.split_last() else {
+        return tail.is_empty();
+    };
+    for part in middle {
+        match tail.find(part) {
+            Some(at) => tail = &tail[at + part.len()..],
+            None => return false,
+        }
+    }
+    tail.ends_with(last)
+}
+
+/// A name as a test, case or snapshot is named: `[a-z0-9_*]`, with `::` paths.
+fn is_name_shaped(piece: &str) -> bool {
+    !piece.is_empty()
+        && piece
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '*' | ':'))
+}
+
+/// What is wrong with the names of a `pinned` table (VEZHA-78 F6): a plain name
+/// that `exists` does not know (a `module::path` is looked up by its last
+/// segment), a pattern for which `pattern_exists` finds nothing. A pinned
+/// entry that points at a renamed or deleted test or snapshot is a pin nobody
+/// can find. Prose pieces (`code reading`, `the XFF rotation case`) are not
+/// looked up.
+fn pinned_name_problems(
+    pinned: Table,
+    exists: &dyn Fn(&str) -> bool,
+    pattern_exists: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (what, _) in pinned {
+        for name in pinned_names(what).iter().filter(|n| is_name_shaped(n)) {
+            let last = name.rsplit("::").next().unwrap_or(name);
+            if name.contains('*') {
+                if !pattern_exists(name) {
+                    problems.push(format!(
+                        "pinned pattern `{name}` matches no case, snapshot or test function"
+                    ));
+                }
+            } else if !exists(last) {
+                problems.push(format!(
+                    "pinned name `{name}` is neither a case, a snapshot nor a test function"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Every `fn <name>` and `mod <name>` that appears in a source file of this
+/// crate, and every `name => ...` arm of a test-generating macro, read once.
+fn source_fn_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        fn walk(dir: &Path, names: &mut std::collections::HashSet<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, names);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    for line in text.lines() {
+                        // a test generated by a macro: `name_of_the_test => (args),`
+                        let head: String = line
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !head.is_empty()
+                            && line.trim_start()[head.len()..]
+                                .trim_start()
+                                .starts_with("=>")
+                        {
+                            names.insert(head);
+                        }
+                        for keyword in ["fn ", "mod "] {
+                            let mut rest = line;
+                            while let Some(at) = rest.find(keyword) {
+                                let after = &rest[at + keyword.len()..];
+                                let name: String = after
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                    .collect();
+                                if !name.is_empty() {
+                                    names.insert(name);
+                                }
+                                rest = after;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut names,
+        );
+        names
+    })
+}
+
+/// (VEZHA-78 F6) Every name in the suite's `pinned` table exists: as a case, a
+/// matrix, a snapshot of the suite or a test function (or module) of this crate.
+pub(crate) fn assert_pinned_names_exist(suite: &Suite) {
+    let mut snapshot_names = all_snapshot_names(suite);
+    snapshot_names.extend(recorded_names(&snapshots_dir(), suite.name));
+    let exists =
+        |name: &str| snapshot_names.iter().any(|n| n == name) || source_fn_names().contains(name);
+    let pattern_exists = |pattern: &str| {
+        snapshot_names.iter().any(|n| glob_matches(pattern, n))
+            || source_fn_names().iter().any(|n| glob_matches(pattern, n))
+    };
+    let problems = pinned_name_problems(suite.pinned, &exists, &pattern_exists);
+    assert!(
+        problems.is_empty(),
+        "suite `{}` pins names that do not exist:\n{}",
+        suite.name,
+        problems.join("\n")
+    );
+}
+
+/// Who produced a recorded status, for the guards that ask for a role denial
+/// (VEZHA-78 F5): a 401 of an anonymous or broken credential, or the 403 of a
+/// blocked or deleted account, says nothing about the role checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Caller {
+    /// No credentials at all.
+    Anonymous,
+    /// Credentials the server cannot accept: a malformed, expired or wrong
+    /// scheme token, a cookie that is not the access cookie, a CSRF mismatch.
+    BrokenCredentials,
+    /// A valid token of a blocked or deleted account: refused for its state.
+    AccountState,
+    /// A valid token of a user who is judged by the role / membership checks.
+    Authenticated,
+}
+
+impl Caller {
+    fn of_case(case: &Case) -> Caller {
+        match case.creds {
+            Creds::None => Caller::Anonymous,
+            Creds::BadBearer
+            | Creds::ExpiredBearer
+            | Creds::BasicScheme
+            | Creds::CookieMismatchedCsrf
+            | Creds::UnrelatedCookie
+            | Creds::RefreshCookie => Caller::BrokenCredentials,
+            Creds::Bearer | Creds::Cookie | Creds::CookieCsrf | Creds::BearerAndCookie => {
+                Caller::of_actor(Actor::As(case.who))
+            }
+        }
+    }
+
+    fn of_actor(actor: Actor) -> Caller {
+        match actor {
+            Actor::Anonymous => Caller::Anonymous,
+            Actor::As(Who::Blocked | Who::Deleted) => Caller::AccountState,
+            Actor::As(_) => Caller::Authenticated,
+        }
+    }
+
+    /// The caller a matrix row label stands for (labels are `Who::short`).
+    fn of_row_label(label: &str) -> Option<Caller> {
+        if label == Actor::Anonymous.label() {
+            return Some(Caller::Anonymous);
+        }
+        ALL_WHO
+            .iter()
+            .find(|who| who.short() == label)
+            .map(|who| Caller::of_actor(Actor::As(*who)))
+    }
+}
+
+/// Every [`Who`], to read a matrix row label back.
+const ALL_WHO: [Who; 9] = [
+    Who::User,
+    Who::Admin,
+    Who::Blocked,
+    Who::Deleted,
+    Who::Owner,
+    Who::ClusterAdmin,
+    Who::Manager,
+    Who::Viewer,
+    Who::Outsider,
+];
+
+/// One recorded status of a route: `(route key, status, who got it)`.
+type Outcome = (String, u16, Caller);
+
+/// `(route key, status, caller)` recorded in a case's snapshot file: the first
+/// `NNN reason` line.
+fn case_outcomes(suite: &Suite, case: &Case, inventory: &[(String, String)]) -> Vec<Outcome> {
     let Ok(text) = std::fs::read_to_string(
         snapshots_dir()
             .join(suite.name)
             .join(format!("{}.snap", case.name)),
     ) else {
+        return Vec::new();
+    };
+    case_outcomes_from_text(case, inventory, &text)
+}
+
+/// [`case_outcomes`] over the text of the snapshot.
+fn case_outcomes_from_text(
+    case: &Case,
+    inventory: &[(String, String)],
+    text: &str,
+) -> Vec<Outcome> {
+    let Some(key) = inventory_key_for(inventory, case.method, case.path) else {
         return Vec::new();
     };
     text.lines()
@@ -2729,17 +3090,13 @@ fn case_outcomes(suite: &Suite, case: &Case, inventory: &[(String, String)]) -> 
             (line.len() > 3 && line.as_bytes()[3] == b' ' && (100..600).contains(&status))
                 .then_some(status)
         })
-        .map(|status| vec![(key, status)])
+        .map(|status| vec![(key, status, Caller::of_case(case))])
         .unwrap_or_default()
 }
 
-/// `(route key, status)` pairs recorded in a matrix snapshot: a route header
+/// `(route key, status, caller)` recorded in a matrix snapshot: a route header
 /// line starts a block, indented rows carry `<actor> <status> ...`.
-fn matrix_outcomes(
-    suite: &Suite,
-    matrix: &Matrix,
-    inventory: &[(String, String)],
-) -> Vec<(String, u16)> {
+fn matrix_outcomes(suite: &Suite, matrix: &Matrix, inventory: &[(String, String)]) -> Vec<Outcome> {
     let Ok(text) = std::fs::read_to_string(
         snapshots_dir()
             .join(suite.name)
@@ -2747,16 +3104,23 @@ fn matrix_outcomes(
     ) else {
         return Vec::new();
     };
+    matrix_outcomes_from_text(inventory, &text)
+}
+
+/// [`matrix_outcomes`] over the text of the snapshot. A row whose label is not
+/// a known actor is still counted (as `BrokenCredentials`, which no guard
+/// accepts as a role denial) so that a renamed label cannot satisfy a guard.
+fn matrix_outcomes_from_text(inventory: &[(String, String)], text: &str) -> Vec<Outcome> {
     let mut out = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
         match (route_header(line), &current) {
             (Some((method, path)), _) => current = inventory_key_for(inventory, method, path),
             (None, Some(key)) if line.starts_with("  ") => {
-                let status = line
-                    .split_whitespace()
-                    .find_map(|token| token.parse::<u16>().ok().filter(|s| (100..600).contains(s)));
-                out.extend(status.map(|status| (key.clone(), status)));
+                if let Some((label, status)) = matrix_row_outcome(line) {
+                    let caller = Caller::of_row_label(label).unwrap_or(Caller::BrokenCredentials);
+                    out.push((key.clone(), status, caller));
+                }
             }
             _ => {}
         }
@@ -2772,50 +3136,141 @@ fn route_header(line: &str) -> Option<(&str, &str)> {
         .then_some((method, path))
 }
 
+/// `(suite, route key, reason)`: routes that any signed-in user may call, so
+/// there is no role to be denied (found by VEZHA-78 F5: the old guard was
+/// satisfied by their anonymous 401 or by a blocked account's 403, which prove
+/// nothing about a role). They still need a recorded success and the anonymous
+/// 401; the guard fails when one of them gains a recorded role denial (the
+/// entry is then stale) so the list can only shrink.
+pub(crate) const SIGNED_IN_USER_ROUTES: &[(&str, &str, &str)] = &[
+    (
+        "clusters_servers",
+        "GET /api/clusters",
+        "lists the clusters the CALLER can see (own, member, admin): any signed-in user may call it and an outsider gets an empty list, not a refusal",
+    ),
+    (
+        "clusters_servers",
+        "POST /api/clusters",
+        "any signed-in user may create a cluster of their own: there is no role to hold first (the refusals are the licence and validation answers, not a role)",
+    ),
+    (
+        "alerts",
+        "GET /api/alert-rules",
+        "the alert rules of the CALLER's own clusters: any signed-in user may call it, the answer is filtered by membership, not refused",
+    ),
+    (
+        "alerts",
+        "POST /api/notifications/channels",
+        "a notification channel belongs to the CALLER: any signed-in user may create their own, the refusals are validation answers (VEZHA-126 / VEZHA-127 pin them)",
+    ),
+    (
+        "alerts",
+        "GET /api/notifications/channels",
+        "lists the CALLER's own notification channels: any signed-in user may call it",
+    ),
+    (
+        "alerts",
+        "POST /api/notifications/telegram/link",
+        "starts a Telegram link for the CALLER's own account: any signed-in user may call it",
+    ),
+];
+
+/// (VEZHA-78 F5) A recorded refusal that proves a ROLE check: 403 or 404 (the
+/// API answers an outsider 404 on purpose) to a caller who is signed in and in
+/// good standing. A 401 (anonymous, broken credentials) or the 403 of a blocked
+/// or deleted account is a different check and does not count.
+fn is_role_denial(status: u16, caller: Caller) -> bool {
+    caller == Caller::Authenticated && (status == 403 || status == 404)
+}
+
 /// With `strict_coverage`: every in-scope route (not listed as uncovered) has
-/// a recorded success and a recorded denial (401 or 403), whether from a case
-/// or from a matrix cell.
+/// a recorded success and a recorded role denial (403 or 404 of a signed-in
+/// caller in good standing, see [`is_role_denial`]), whether from a case or
+/// from a matrix cell.
 pub(crate) fn assert_every_route_has_a_success_and_a_denial(suite: &Suite) {
     if !suite.strict_coverage {
         return;
     }
     let inventory = inventory_routes();
-    let mut outcomes: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    let mut outcomes: BTreeMap<String, Vec<(u16, Caller)>> = BTreeMap::new();
     for case in (suite.cases)() {
-        for (key, status) in case_outcomes(suite, &case, &inventory) {
-            outcomes.entry(key).or_default().push(status);
+        for (key, status, caller) in case_outcomes(suite, &case, &inventory) {
+            outcomes.entry(key).or_default().push((status, caller));
         }
     }
     for matrix in (suite.matrices)() {
-        for (key, status) in matrix_outcomes(suite, &matrix, &inventory) {
-            outcomes.entry(key).or_default().push(status);
+        for (key, status, caller) in matrix_outcomes(suite, &matrix, &inventory) {
+            outcomes.entry(key).or_default().push((status, caller));
         }
     }
     let listed: Vec<&str> = suite.uncovered_routes.iter().map(|(k, _)| *k).collect();
+    let open: Vec<&str> = SIGNED_IN_USER_ROUTES
+        .iter()
+        .filter(|(name, _, _)| *name == suite.name)
+        .map(|(_, key, _)| *key)
+        .collect();
+    let problems =
+        success_and_denial_problems(&inventory, &outcomes, &listed, &open, suite.in_scope);
+    assert!(
+        problems.is_empty(),
+        "routes without a recorded success and role denial snapshot:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// The decision of [`assert_every_route_has_a_success_and_a_denial`], on data:
+/// every in-scope route that is not listed has a recorded success (2xx, or the
+/// 101 of a WebSocket) and a recorded ROLE denial ([`is_role_denial`], VEZHA-78
+/// F5: until then any 401 or 403 counted, so an anonymous 401 alone satisfied
+/// it for a route whose role check was never recorded).
+///
+/// `open` are the routes of the suite that any signed-in user may call
+/// ([`SIGNED_IN_USER_ROUTES`]): they need the success, but have no role to be
+/// denied; an entry that is not an in-scope route, or that has a recorded role
+/// denial after all, is stale and reported.
+fn success_and_denial_problems(
+    inventory: &[(String, String)],
+    outcomes: &BTreeMap<String, Vec<(u16, Caller)>>,
+    listed: &[&str],
+    open: &[&str],
+    in_scope: fn(&str) -> bool,
+) -> Vec<String> {
     let mut problems = Vec::new();
-    for (method, path) in &inventory {
-        let key = route_key(method, path);
-        if !(suite.in_scope)(path) || listed.contains(&key.as_str()) {
-            continue;
-        }
-        let statuses = outcomes.get(&key).cloned().unwrap_or_default();
-        // (VEZHA-48) 101 is the success of a WebSocket route
-        if !statuses.iter().any(|s| (200..300).contains(s) || *s == 101) {
+    for key in open {
+        let known = inventory
+            .iter()
+            .any(|(method, path)| in_scope(path) && route_key(method, path) == *key);
+        let denied = outcomes
+            .get(*key)
+            .is_some_and(|recorded| recorded.iter().any(|(s, c)| is_role_denial(*s, *c)));
+        if !known || denied || listed.contains(key) {
             problems.push(format!(
-                "{key}: no recorded success (2xx); recorded {statuses:?}"
-            ));
-        }
-        if !statuses.iter().any(|s| *s == 401 || *s == 403) {
-            problems.push(format!(
-                "{key}: no recorded denial (401/403); recorded {statuses:?}"
+                "SIGNED_IN_USER_ROUTES lists `{key}`, which is not an in-scope covered route without a role denial (any more): delete the entry"
             ));
         }
     }
-    assert!(
-        problems.is_empty(),
-        "routes without a recorded success and denial snapshot:\n{}",
-        problems.join("\n")
-    );
+    for (method, path) in inventory {
+        let key = route_key(method, path);
+        if !in_scope(path) || listed.contains(&key.as_str()) {
+            continue;
+        }
+        let recorded = outcomes.get(&key).cloned().unwrap_or_default();
+        // (VEZHA-48) 101 is the success of a WebSocket route
+        if !recorded
+            .iter()
+            .any(|(s, _)| (200..300).contains(s) || *s == 101)
+        {
+            problems.push(format!(
+                "{key}: no recorded success (2xx); recorded {recorded:?}"
+            ));
+        }
+        if !recorded.iter().any(|(s, c)| is_role_denial(*s, *c)) && !open.contains(&key.as_str()) {
+            problems.push(format!(
+                "{key}: no recorded role denial (403 or 404 to a signed-in caller that is not blocked or deleted); recorded {recorded:?}"
+            ));
+        }
+    }
+    problems
 }
 
 /// `(actor label, status)` of one row of a matrix snapshot
@@ -2844,7 +3299,7 @@ pub(crate) fn assert_every_route_has_a_database_tier_denial(suite: &Suite) {
     let mut denied: Vec<String> = Vec::new();
     for case in (suite.cases)() {
         if case.tier() == Tier::Database && case.creds != Creds::None {
-            for (key, status) in case_outcomes(suite, &case, &inventory) {
+            for (key, status, _) in case_outcomes(suite, &case, &inventory) {
                 if status == 401 || status == 403 {
                     denied.push(key);
                 }
@@ -2909,6 +3364,75 @@ pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] =
     &[("prometheus scrape endpoints", |p| {
         p.starts_with("/api/prometheus/")
     })];
+
+/// (VEZHA-78 F9) The text between the parenthesis that follows `marker` and its
+/// closing one (nested parentheses, quotes of `DEFAULT ''` and `NOW()` included).
+fn parenthesised_after<'a>(sql: &'a str, marker: &str) -> Option<&'a str> {
+    let start = sql.find(marker)? + marker.len();
+    let mut depth = 1usize;
+    for (offset, c) in sql[start..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&sql[start..start + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits at the commas that are not inside parentheses.
+fn split_top_level(list: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let (mut depth, mut current) = (0usize, String::new());
+    for c in list.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    parts.push(current);
+    parts
+        .into_iter()
+        .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// The column definitions of every `CREATE TABLE [IF NOT EXISTS] <table> (...)`
+/// in `sql`, one list per statement, whitespace collapsed and lower-cased.
+fn table_definitions(sql: &str, table: &str) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for marker in [
+        format!("CREATE TABLE IF NOT EXISTS {table} ("),
+        format!("CREATE TABLE {table} ("),
+    ] {
+        let mut rest = sql;
+        while let Some(at) = rest.find(&marker) {
+            let from = &rest[at..];
+            if let Some(body) = parenthesised_after(from, &marker) {
+                found.push(
+                    split_top_level(body)
+                        .into_iter()
+                        .map(|d| d.to_lowercase())
+                        .collect(),
+                );
+            }
+            rest = &rest[at + marker.len()..];
+        }
+    }
+    found
+}
 
 #[cfg(test)]
 mod tests {
@@ -3039,6 +3563,733 @@ mod tests {
         assert!(!matches(
             "/api/clusters/{cluster_id}/servers/{server_id}/terminal"
         ));
+    }
+
+    // ---- VEZHA-78 F6: the runner's own logic ------------------------------
+
+    fn inventory() -> Vec<(String, String)> {
+        vec![
+            ("GET".to_string(), "/api/things/{thing_id}".to_string()),
+            ("DELETE".to_string(), "/api/things/{thing_id}".to_string()),
+            ("GET".to_string(), "/api/other".to_string()),
+        ]
+    }
+
+    #[test]
+    fn panic_messages_are_read_from_strings_str_and_anything_else() {
+        let from_string: Box<dyn std::any::Any + Send> = Box::new(String::from("owned text"));
+        let from_str: Box<dyn std::any::Any + Send> = Box::new("static text");
+        let other: Box<dyn std::any::Any + Send> = Box::new(7_u8);
+        assert_eq!(panic_message(from_string.as_ref()), "owned text");
+        assert_eq!(panic_message(from_str.as_ref()), "static text");
+        assert_eq!(panic_message(other.as_ref()), "<non-text panic payload>");
+    }
+
+    #[tokio::test]
+    async fn a_panic_inside_a_case_becomes_a_failure_naming_the_case() {
+        let suite = &crate::http_characterization_tests::SUITE;
+        // `check` must not compare with a snapshot when the case panicked, so
+        // no snapshot of any suite is read or written here.
+        let formatted = check(suite, "boom", async {
+            let value = 3;
+            assert_eq!(value, 4, "probe count");
+            String::new()
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            formatted
+                .starts_with("case `boom` panicked: assertion `left == right` failed: probe count"),
+            "{formatted}"
+        );
+        let literal = check(suite, "static", async { panic!("plain literal") }).await;
+        assert_eq!(
+            literal,
+            Err("case `static` panicked: plain literal".to_string())
+        );
+        let odd = check(suite, "odd", async { std::panic::panic_any(5_u32) }).await;
+        assert_eq!(
+            odd,
+            Err("case `odd` panicked: <non-text panic payload>".to_string())
+        );
+    }
+
+    #[test]
+    fn failures_of_every_lane_are_collected_and_sorted() {
+        let results = vec![
+            vec![Ok(()), Err("case `zeta` differs".to_string())],
+            vec![Err("case `alpha` panicked: x".to_string())],
+            vec![Ok(())],
+            vec![],
+            vec![
+                Err("case `mid` has no snapshot".to_string()),
+                Ok(()),
+                Err("case `alpha` panicked: x".to_string()),
+            ],
+        ];
+        assert_eq!(
+            collect_failures(results),
+            vec![
+                "case `alpha` panicked: x".to_string(),
+                "case `alpha` panicked: x".to_string(),
+                "case `mid` has no snapshot".to_string(),
+                "case `zeta` differs".to_string(),
+            ]
+        );
+        assert!(collect_failures(vec![vec![Ok(())], vec![]]).is_empty());
+        assert!(collect_failures(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn finish_fails_once_with_the_count_and_every_failure() {
+        let suite = &crate::http_characterization_tests::SUITE;
+        finish(suite, Tier::Memory, Vec::new(), 3);
+        finish(suite, Tier::Database, Vec::new(), 0);
+        let payload = std::panic::catch_unwind(|| {
+            finish(
+                suite,
+                Tier::Memory,
+                vec!["first problem".to_string(), "second problem".to_string()],
+                5,
+            )
+        })
+        .expect_err("a failure must fail the run");
+        let text = panic_message(payload.as_ref());
+        assert!(
+            text.starts_with("2 of 5 snapshot cases failed:\n\nfirst problem\n\nsecond problem"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn lanes_keep_shared_database_work_of_one_environment_in_order_and_run_the_rest_alone() {
+        let a = case("a", "GET", "/x").shared_db();
+        let c = case("c", "GET", "/x").own_db();
+        let b = case("b", "GET", "/x").shared_db();
+        let d = case("d", "GET", "/x").shared_db().env(Env::Metrics);
+        let e = case("e", "GET", "/x");
+        let m = matrix("m", &[Actor::Anonymous], Db::Shared).route("GET", "/x");
+        let items = vec![
+            Work::Case(&a),
+            Work::Case(&c),
+            Work::Case(&b),
+            Work::Case(&d),
+            Work::Case(&e),
+            Work::Matrix(&m),
+        ];
+        let describe = |work: &&Work<'_>| match work {
+            Work::Case(case) => case.name.to_string(),
+            Work::Matrix(matrix) => matrix.name.to_string(),
+        };
+        let lanes: Vec<Vec<String>> = plan_lanes(&items)
+            .iter()
+            .map(|lane| lane.iter().map(describe).collect())
+            .collect();
+        assert_eq!(
+            lanes,
+            vec![
+                vec!["a", "b", "m"], // Plain, shared: one app, in order, matrix included
+                vec!["c"],           // own database: its own lane
+                vec!["d"],           // shared but another environment
+                vec!["e"],           // no database
+            ]
+        );
+    }
+
+    #[test]
+    fn a_case_outcome_is_the_first_status_line_of_its_snapshot() {
+        let inv = inventory();
+        let snapshot = "GET /api/things/{thing_id}\n> auth: bearer token\n\n403 0x00080038 role is required\n\nbody text\n200 not the status\n";
+        let viewer = case("c", "GET", "/api/things/{thing_id}").bearer_of(Who::Viewer);
+        assert_eq!(
+            case_outcomes_from_text(&viewer, &inv, snapshot),
+            vec![(
+                "GET /api/things/{thing_id}".to_string(),
+                403,
+                Caller::Authenticated
+            )]
+        );
+        // a query string is not part of the route; a concrete id still finds it
+        let query = case(
+            "c",
+            "GET",
+            "/api/things/00000000-0000-0000-0000-000000000001?x=1",
+        );
+        assert_eq!(
+            case_outcomes_from_text(&query, &inv, "204 No Content\n"),
+            vec![(
+                "GET /api/things/{thing_id}".to_string(),
+                204,
+                Caller::Anonymous
+            )]
+        );
+        // not a status: too few digits, too many, out of range, no space after
+        for text in ["99 x\n", "2000 x\n", "600 x\n", "403\n", "no status\n", ""] {
+            assert!(
+                case_outcomes_from_text(&viewer, &inv, text).is_empty(),
+                "{text:?}"
+            );
+        }
+        // a request that is no route of the inventory records nothing
+        let stray = case("c", "POST", "/api/things/{thing_id}");
+        assert!(case_outcomes_from_text(&stray, &inv, "200 ok\n").is_empty());
+    }
+
+    #[test]
+    fn the_caller_of_a_case_follows_its_credentials_and_actor() {
+        let base = || case("c", "GET", "/api/other");
+        assert_eq!(Caller::of_case(&base()), Caller::Anonymous);
+        assert_eq!(Caller::of_case(&base().who(Who::Admin)), Caller::Anonymous);
+        assert_eq!(
+            Caller::of_case(&base().bearer_of(Who::Manager)),
+            Caller::Authenticated
+        );
+        assert_eq!(
+            Caller::of_case(&base().creds(Creds::CookieCsrf).who(Who::Viewer)),
+            Caller::Authenticated
+        );
+        assert_eq!(
+            Caller::of_case(&base().bearer_of(Who::Blocked)),
+            Caller::AccountState
+        );
+        assert_eq!(
+            Caller::of_case(&base().bearer_of(Who::Deleted)),
+            Caller::AccountState
+        );
+        for creds in [
+            Creds::BadBearer,
+            Creds::ExpiredBearer,
+            Creds::BasicScheme,
+            Creds::CookieMismatchedCsrf,
+            Creds::UnrelatedCookie,
+            Creds::RefreshCookie,
+        ] {
+            assert_eq!(
+                Caller::of_case(&base().creds(creds).who(Who::Admin)),
+                Caller::BrokenCredentials,
+                "{creds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_actor_label_of_a_matrix_row_is_read_back() {
+        // adding a `Who` variant breaks this match, and so ALL_WHO is updated
+        fn index(who: Who) -> usize {
+            match who {
+                Who::User => 0,
+                Who::Admin => 1,
+                Who::Blocked => 2,
+                Who::Deleted => 3,
+                Who::Owner => 4,
+                Who::ClusterAdmin => 5,
+                Who::Manager => 6,
+                Who::Viewer => 7,
+                Who::Outsider => 8,
+            }
+        }
+        for (position, who) in ALL_WHO.iter().enumerate() {
+            assert_eq!(index(*who), position);
+            assert_eq!(
+                Caller::of_row_label(who.short()),
+                Some(Caller::of_actor(Actor::As(*who)))
+            );
+        }
+        assert_eq!(Caller::of_row_label("anonymous"), Some(Caller::Anonymous));
+        assert_eq!(Caller::of_row_label("somebody else"), None);
+    }
+
+    #[test]
+    fn matrix_outcomes_are_the_rows_under_each_known_route_header() {
+        let inv = inventory();
+        let snapshot = "\
+matrix: things
+> every cell runs on its own fresh copy of the fixture database
+  orphan row      403 rows before any header are not a route's
+
+DELETE /api/things/{thing_id}
+> body: {\"a\":1}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  204 | db: things 1->0
+  Viewer          403 0x00080038 role | db: unchanged
+  blocked         403 0x00010017 account has been blocked
+  ghost           403 an actor label nobody knows
+
+GET /api/not-in-the-inventory
+  Viewer          200 rows of a route that is not registered are dropped
+
+GET /api/other
+  outsider        404 not found
+";
+        let key = |m: &str, p: &str| route_key(m, p);
+        assert_eq!(
+            matrix_outcomes_from_text(&inv, snapshot),
+            vec![
+                (
+                    key("DELETE", "/api/things/{thing_id}"),
+                    401,
+                    Caller::Anonymous
+                ),
+                (
+                    key("DELETE", "/api/things/{thing_id}"),
+                    204,
+                    Caller::Authenticated
+                ),
+                (
+                    key("DELETE", "/api/things/{thing_id}"),
+                    403,
+                    Caller::Authenticated
+                ),
+                (
+                    key("DELETE", "/api/things/{thing_id}"),
+                    403,
+                    Caller::AccountState
+                ),
+                (
+                    key("DELETE", "/api/things/{thing_id}"),
+                    403,
+                    Caller::BrokenCredentials
+                ),
+                (key("GET", "/api/other"), 404, Caller::Authenticated),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_route_header_is_an_upper_case_method_and_an_absolute_path() {
+        assert_eq!(
+            route_header("GET /api/things/{thing_id}"),
+            Some(("GET", "/api/things/{thing_id}"))
+        );
+        assert_eq!(route_header("DELETE /a"), Some(("DELETE", "/a")));
+        assert_eq!(
+            route_header("GET /a?x=1 tail"),
+            Some(("GET", "/a?x=1 tail"))
+        );
+        for not_a_header in [
+            "get /api/x",
+            "GET api/x",
+            "GET",
+            "",
+            "matrix: things",
+            "> body: {\"a\": 1}",
+            "  anonymous       401 0x00010023 missing bearer token",
+            "> header: x-a: /b",
+            "Viewer 403 /x",
+        ] {
+            assert_eq!(route_header(not_a_header), None, "{not_a_header:?}");
+        }
+    }
+
+    // ---- VEZHA-78 F5: the success + role denial guard, on data --------------
+
+    #[test]
+    fn only_a_signed_in_caller_in_good_standing_gets_a_role_denial() {
+        for status in [403, 404] {
+            assert!(is_role_denial(status, Caller::Authenticated));
+            for caller in [
+                Caller::Anonymous,
+                Caller::BrokenCredentials,
+                Caller::AccountState,
+            ] {
+                assert!(!is_role_denial(status, caller), "{status} {caller:?}");
+            }
+        }
+        for status in [200, 201, 204, 400, 401, 409, 500] {
+            assert!(!is_role_denial(status, Caller::Authenticated), "{status}");
+        }
+    }
+
+    fn denial_problems_with(
+        recorded: Vec<(u16, Caller)>,
+        listed: &[&str],
+        open: &[&str],
+    ) -> Vec<String> {
+        let inv = vec![
+            ("GET".to_string(), "/api/in".to_string()),
+            ("GET".to_string(), "/elsewhere".to_string()),
+        ];
+        let mut outcomes = BTreeMap::new();
+        outcomes.insert("GET /api/in".to_string(), recorded);
+        success_and_denial_problems(&inv, &outcomes, listed, open, |p| p.starts_with("/api"))
+    }
+
+    fn denial_problems(recorded: Vec<(u16, Caller)>, listed: &[&str]) -> Vec<String> {
+        denial_problems_with(recorded, listed, &[])
+    }
+
+    #[test]
+    fn the_guard_wants_a_success_and_a_role_denial_per_route() {
+        use Caller::*;
+        // the planted failure of F5: a 401 and a blocked 403 are not enough
+        let weak = denial_problems(
+            vec![
+                (200, Authenticated),
+                (401, Anonymous),
+                (403, AccountState),
+                (401, BrokenCredentials),
+            ],
+            &[],
+        );
+        assert_eq!(weak.len(), 1, "{weak:?}");
+        assert!(
+            weak[0].starts_with("GET /api/in: no recorded role denial"),
+            "{weak:?}"
+        );
+        assert!(denial_problems(vec![(200, Authenticated), (403, Authenticated)], &[]).is_empty());
+        assert!(denial_problems(vec![(101, Authenticated), (404, Authenticated)], &[]).is_empty());
+        // no success: only the denial is there
+        let no_success = denial_problems(vec![(403, Authenticated), (401, Anonymous)], &[]);
+        assert_eq!(no_success.len(), 1, "{no_success:?}");
+        assert!(
+            no_success[0].contains("no recorded success"),
+            "{no_success:?}"
+        );
+        // nothing recorded: both problems
+        assert_eq!(denial_problems(Vec::new(), &[]).len(), 2);
+        // a listed route is not judged; a route out of scope never is
+        assert!(denial_problems(Vec::new(), &["GET /api/in"]).is_empty());
+    }
+
+    #[test]
+    fn a_route_any_signed_in_user_may_call_needs_a_success_but_no_denial_and_goes_stale() {
+        use Caller::*;
+        let open = ["GET /api/in"];
+        // success + the anonymous 401 is all such a route can show
+        assert!(
+            denial_problems_with(vec![(200, Authenticated), (401, Anonymous)], &[], &open)
+                .is_empty()
+        );
+        // it still needs its success
+        let no_success = denial_problems_with(vec![(401, Anonymous)], &[], &open);
+        assert_eq!(no_success.len(), 1, "{no_success:?}");
+        assert!(
+            no_success[0].contains("no recorded success"),
+            "{no_success:?}"
+        );
+        // a recorded role denial makes the entry stale
+        let stale =
+            denial_problems_with(vec![(200, Authenticated), (403, Authenticated)], &[], &open);
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        assert!(stale[0].contains("delete the entry"), "{stale:?}");
+        // so does an entry for a route that is not in scope / not in the inventory
+        let wrong = denial_problems_with(
+            vec![(200, Authenticated), (403, Authenticated)],
+            &[],
+            &["GET /elsewhere", "GET /api/missing"],
+        );
+        assert_eq!(wrong.len(), 2, "{wrong:?}");
+        assert!(
+            wrong.iter().all(|p| p.contains("delete the entry")),
+            "{wrong:?}"
+        );
+    }
+
+    #[test]
+    fn the_signed_in_user_routes_name_a_suite_and_a_reason() {
+        for (suite, key, why) in SIGNED_IN_USER_ROUTES {
+            assert!(
+                suites().iter().any(|s| s.name == *suite) && key.contains(' ') && why.len() > 40,
+                "`{suite}` / `{key}` needs a real suite, a route key and a reason"
+            );
+        }
+    }
+
+    // ---- VEZHA-78 F4: a write never shares a database -----------------------
+
+    #[test]
+    fn a_write_case_on_a_shared_database_moves_to_its_own_and_a_read_does_not() {
+        let mut cases = vec![
+            case("read_shared", "GET", "/x").shared_db(),
+            case("write_own", "POST", "/x").own_db(),
+            case("write_memory", "DELETE", "/x"),
+            case("write_shared", "PUT", "/x").shared_db(),
+            case("patch_shared", "PATCH", "/x").shared_db(),
+            case("post_shared_env", "POST", "/x")
+                .shared_db()
+                .env(Env::Metrics),
+        ];
+        assert_eq!(promote_writes_to_own_databases(&mut cases), 3);
+        let dbs: Vec<Db> = cases.iter().map(|c| c.db).collect();
+        assert_eq!(
+            dbs,
+            vec![Db::Shared, Db::Own, Db::None, Db::Own, Db::Own, Db::Own]
+        );
+        // nothing left to move
+        assert_eq!(promote_writes_to_own_databases(&mut cases), 0);
+    }
+
+    #[test]
+    fn a_write_matrix_on_the_shared_database_must_be_listed_and_a_stale_entry_is_named() {
+        let matrices = vec![
+            matrix("reads", &[Actor::Anonymous], Db::Shared).route("GET", "/x"),
+            matrix("writes_own", &[Actor::Anonymous], Db::Own).route("POST", "/x"),
+            matrix("mixed_shared", &[Actor::Anonymous], Db::Shared)
+                .route("GET", "/x")
+                .route("DELETE", "/y")
+                .route("POST", "/z"),
+            matrix("listed_shared", &[Actor::Anonymous], Db::Shared).route("PUT", "/w"),
+        ];
+        let exempt: &[(&str, &str, &str)] = &[
+            ("s", "listed_shared", "why"),
+            ("other_suite", "mixed_shared", "belongs to another suite"),
+            ("s", "writes_own", "stale: it is on its own database"),
+            ("s", "gone", "stale: no such matrix"),
+        ];
+        let problems = shared_write_matrix_problems("s", &matrices, exempt);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(
+            problems[0].contains("`mixed_shared` has DELETE /y, POST /z on the SHARED database"),
+            "{problems:?}"
+        );
+        assert!(problems[1].contains("`s` / `writes_own`"), "{problems:?}");
+        assert!(problems[2].contains("`s` / `gone`"), "{problems:?}");
+        assert!(shared_write_matrix_problems("s", &matrices[..2], &[]).is_empty());
+    }
+
+    #[test]
+    fn every_shared_write_matrix_is_listed_and_every_listed_one_is_real() {
+        let mut all = Vec::new();
+        for suite in suites() {
+            all.extend(
+                shared_write_matrix_problems(
+                    suite.name,
+                    &(suite.matrices)(),
+                    SHARED_WRITE_MATRICES,
+                )
+                .into_iter()
+                .map(|p| format!("{}: {p}", suite.name)),
+            );
+        }
+        for (suite, matrix, why) in SHARED_WRITE_MATRICES {
+            assert!(
+                suites().iter().any(|s| s.name == *suite) && !matrix.is_empty() && why.len() > 40,
+                "`{suite}` / `{matrix}` needs a real suite and reason"
+            );
+        }
+        assert!(all.is_empty(), "{}", all.join("\n"));
+    }
+
+    // ---- VEZHA-78 F9: the metrics stand-in against the real schema ----------
+
+    #[test]
+    fn table_definitions_are_read_from_a_create_table_statement() {
+        let sql = "CREATE TABLE t (a TEXT NOT NULL,\n  b TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n  c TEXT DEFAULT '');\nCREATE TABLE t_1m (x INT);\nCREATE TABLE IF NOT EXISTS t (z BIGINT)";
+        // the `IF NOT EXISTS` form is read first, then the plain one
+        assert_eq!(
+            table_definitions(sql, "t"),
+            vec![
+                vec!["z bigint".to_string()],
+                vec![
+                    "a text not null".to_string(),
+                    "b timestamptz not null default now()".to_string(),
+                    "c text default ''".to_string()
+                ],
+            ]
+        );
+        assert_eq!(
+            table_definitions(sql, "t_1m"),
+            vec![vec!["x int".to_string()]]
+        );
+        assert!(table_definitions(sql, "missing").is_empty());
+        assert_eq!(split_top_level("a(b, c), d , e"), vec!["a(b, c)", "d", "e"]);
+    }
+
+    /// The stand-in copies: every place that creates `metric_samples` itself
+    /// instead of running `METRICS_SCHEMA_SQL`.
+    const STAND_IN_FILES: [&str; 4] = [
+        "alert_pipeline.rs",
+        "cluster_fixture.rs",
+        "vacuum_route_tests.rs",
+        "http_characterization_admin_tests.rs",
+    ];
+
+    #[test]
+    fn the_metrics_stand_in_tables_have_the_columns_of_the_real_schema() {
+        let real = table_definitions(crate::METRICS_SCHEMA_SQL, "metric_samples");
+        assert_eq!(
+            real.len(),
+            1,
+            "METRICS_SCHEMA_SQL creates metric_samples once"
+        );
+        let real = &real[0];
+        assert_eq!(real.len(), 5, "{real:?}");
+        // the continuous aggregate: its select list names the columns of the 1-minute table
+        let cagg = crate::METRICS_SCHEMA_SQL
+            .split("CREATE MATERIALIZED VIEW IF NOT EXISTS metric_samples_1m")
+            .nth(1)
+            .expect("the schema creates the 1-minute aggregate");
+        let select = cagg
+            .split("SELECT")
+            .nth(1)
+            .and_then(|rest| rest.split("FROM metric_samples").next())
+            .expect("the aggregate has a select list");
+        let real_1m: Vec<String> = split_top_level(select)
+            .into_iter()
+            .map(|item| {
+                item.rsplit_once(" AS ")
+                    .map_or(item.clone(), |(_, name)| name.to_string())
+            })
+            .collect();
+        assert_eq!(
+            real_1m,
+            [
+                "bucket",
+                "server_id",
+                "metric_key",
+                "labels_json",
+                "avg_val",
+                "min_val",
+                "max_val",
+                "sample_count"
+            ]
+        );
+
+        let (mut raw_copies, mut minute_copies) = (0, 0);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for file in STAND_IN_FILES {
+            let text = std::fs::read_to_string(src.join(file)).expect("read a stand-in file");
+            for copy in table_definitions(&text, "metric_samples") {
+                raw_copies += 1;
+                assert_eq!(
+                    &copy, real,
+                    "the stand-in `metric_samples` of {file} drifted from METRICS_SCHEMA_SQL"
+                );
+            }
+            for copy in table_definitions(&text, "metric_samples_1m") {
+                minute_copies += 1;
+                let names: Vec<&str> = copy
+                    .iter()
+                    .map(|d| d.split(' ').next().unwrap_or(""))
+                    .collect();
+                assert_eq!(
+                    names, real_1m,
+                    "the stand-in `metric_samples_1m` of {file} drifted from the aggregate in METRICS_SCHEMA_SQL"
+                );
+            }
+        }
+        // a rename of the statement must not turn this guard into a no-op
+        assert!(
+            raw_copies >= 5 && minute_copies >= 1,
+            "found {raw_copies} raw and {minute_copies} 1-minute stand-ins"
+        );
+    }
+
+    #[test]
+    fn a_stand_in_that_lost_a_column_is_not_equal_to_the_real_table() {
+        // the planted drift: the same table without `labels_json`
+        let drifted = "CREATE TABLE metric_samples (server_id TEXT NOT NULL, metric_key TEXT NOT NULL, metric_value DOUBLE PRECISION NOT NULL, recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW())";
+        let real = table_definitions(crate::METRICS_SCHEMA_SQL, "metric_samples");
+        assert_ne!(table_definitions(drifted, "metric_samples")[0], real[0]);
+        // and a retyped one
+        let retyped = format!(
+            "{}, labels_json JSONB NOT NULL DEFAULT '')",
+            drifted.strip_suffix(')').expect("ends with a parenthesis")
+        );
+        assert_ne!(table_definitions(&retyped, "metric_samples")[0], real[0]);
+    }
+
+    // ---- VEZHA-78 F6: the names of the pinned table -------------------------
+
+    #[test]
+    fn pinned_names_are_split_at_slashes_and_lose_their_remarks() {
+        assert_eq!(
+            pinned_names(
+                "a_test (dedicated test; was b_test) / matrix_x / login_* (email vs IdP identity) / the dedicated tests named under Proof"
+            ),
+            vec!["a_test", "matrix_x", "login_*"]
+        );
+        assert_eq!(pinned_names("code reading"), Vec::<String>::new());
+        assert_eq!(pinned_names("x (a (nested) remark) / y"), vec!["x", "y"]);
+        assert_eq!(
+            pinned_names("dedicated test, no snapshot"),
+            Vec::<String>::new()
+        );
+        assert_eq!(pinned_names("a vs b / c"), vec!["a", "b", "c"]);
+        // prose is kept, and is not name-shaped
+        let prose = pinned_names("login_rate_limited / the XFF rotation case");
+        assert_eq!(prose, vec!["login_rate_limited", "the XFF rotation case"]);
+        assert!(is_name_shaped("alert_eval::tests::a_b1"));
+        assert!(is_name_shaped("login_*"));
+        assert!(!is_name_shaped("the XFF rotation case"));
+        assert!(!is_name_shaped("0x00020014, 0x0002002B"));
+        assert!(!is_name_shaped(""));
+    }
+
+    #[test]
+    fn a_glob_matches_with_stars_only() {
+        assert!(glob_matches("login_*", "login_ok"));
+        assert!(glob_matches("login_*", "login_"));
+        assert!(!glob_matches("login_*", "logout"));
+        assert!(glob_matches("a_*_z", "a_b_c_z"));
+        assert!(!glob_matches("a_*_z", "a_z"));
+        assert!(glob_matches("a*b*c", "axxbyyc"));
+        assert!(!glob_matches("a*b*c", "axxcyyb"));
+        assert!(glob_matches("*", "anything"));
+        assert!(glob_matches("exact", "exact"));
+        assert!(!glob_matches("exact", "exactly"));
+        assert!(glob_matches("a*a", "aa"));
+        assert!(!glob_matches("a*a", "a"));
+    }
+
+    #[test]
+    fn a_pinned_name_that_does_not_exist_is_reported() {
+        let snapshots = ["login_ok", "login_denied", "a_test_fn", "a_module"];
+        let exists = |name: &str| snapshots.contains(&name);
+        let pattern_exists = |pattern: &str| snapshots.iter().any(|n| glob_matches(pattern, n));
+        let good: Table = &[
+            ("login_ok / a_test_fn (dedicated)", "x"),
+            ("login_* (remark)", "x"),
+            ("some::path::to::a_test_fn / a_module", "x"),
+            ("code reading", "x"),
+            (
+                "the XFF rotation case / extractor error cases (400/415/422)",
+                "x",
+            ),
+            ("login_ok vs login_denied", "x"),
+        ];
+        let problems = pinned_name_problems(good, &exists, &pattern_exists);
+        assert!(problems.is_empty(), "{problems:?}");
+        // the planted failures: a renamed test, a pattern that matches nothing,
+        // a path whose last segment is gone, a name behind a `vs`
+        let planted: Table = &[
+            ("login_ok / renamed_test", "x"),
+            ("logout_*", "x"),
+            ("some::path::gone_fn", "x"),
+            ("login_ok vs login_okk", "x"),
+        ];
+        let problems = pinned_name_problems(planted, &exists, &pattern_exists);
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert!(problems[0].contains("`renamed_test`"), "{problems:?}");
+        assert!(
+            problems[1].contains("`logout_*` matches no"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[2].contains("`some::path::gone_fn`"),
+            "{problems:?}"
+        );
+        assert!(problems[3].contains("`login_okk`"), "{problems:?}");
+    }
+
+    #[test]
+    fn the_source_scan_finds_this_very_test() {
+        assert!(source_fn_names().contains("the_source_scan_finds_this_very_test"));
+        assert!(source_fn_names().contains("run_suite"));
+        assert!(!source_fn_names().contains("no_such_function_anywhere_in_the_crate"));
+    }
+
+    #[test]
+    fn every_pinned_name_of_every_suite_exists() {
+        let failed: Vec<String> = suites()
+            .into_iter()
+            .filter_map(|suite| {
+                std::panic::catch_unwind(|| assert_pinned_names_exist(suite))
+                    .err()
+                    .map(|payload| panic_message(payload.as_ref()))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     fn dummy_auth() -> AuthFixture {
