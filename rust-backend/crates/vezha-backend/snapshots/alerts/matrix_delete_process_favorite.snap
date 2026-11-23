@@ -6,7 +6,7 @@ DELETE /api/clusters/{cluster_id}/process-favorites/{viewer_favorite_id}
   anonymous       401 0x00010023 missing bearer token | db: unchanged
   platform admin  204 | db: process favorites 4->3
   owner           204 | db: process favorites 4->3
-  Admin           403 0x000F0009 favorite delete denied | db: unchanged
+  Admin           204 | db: process favorites 4->3
   Manager         403 0x000F0009 favorite delete denied | db: unchanged
   Viewer          204 | db: process favorites 4->3
   outsider        403 0x000F0009 favorite delete denied | db: unchanged

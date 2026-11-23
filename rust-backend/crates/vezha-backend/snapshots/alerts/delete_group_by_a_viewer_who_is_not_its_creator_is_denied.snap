@@ -1,19 +1,15 @@
-POST /api/clusters/{cluster_id}/process-favorites
+DELETE /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
 > auth: bearer token of a cluster Viewer member
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
-> body: {"clusterId":"{cluster_id}","cmdlinePattern":"redis-server","displayName":"redis"}
 
-201 Created
+403 Forbidden
 content-type: application/json
 
 {
-  "clusterId": "<cluster-a>",
-  "cmdlinePattern": "redis-server",
-  "createdAt": "<ts>",
-  "displayName": "redis",
-  "id": "<uuid-1>",
-  "userId": "<viewer>"
+  "code": "0x0005001E",
+  "error": "group delete denied"
 }
 
 database rows, before -> after the call:
-  process favorites: 4 -> 5
+  alert rule groups: 3 -> 3
+  rules attached to a group: 3 -> 3

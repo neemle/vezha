@@ -9,7 +9,7 @@ POST /api/clusters/{cluster_id}/alert-rules
   owner           201 | db: alert rules 5->6
   Admin           201 | db: alert rules 5->6
   Manager         201 | db: alert rules 5->6
-  Viewer          201 | db: alert rules 5->6
+  Viewer          403 0x00050002 cluster access denied | db: unchanged
   outsider        403 0x00050002 cluster access denied | db: unchanged
   blocked         403 0x00010017 account has been blocked | db: unchanged
   deleted         403 0x00010016 account has been deleted | db: unchanged

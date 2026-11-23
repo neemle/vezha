@@ -17,6 +17,13 @@ import { HttpErrorResponse } from '@angular/common/http';
 export const SERVER_ADMIN_ROLES: readonly string[] = ['Owner', 'Admin'];
 export const SERVER_MANAGER_ROLES: readonly string[] = ['Owner', 'Admin', 'Manager'];
 
+/** Cluster roles that may CREATE an alert rule, an alert rule group or a process favorite
+ *  (VEZHA-105): Manager or higher. Mirrors `CLUSTER_OBJECT_CREATE_MIN_ROLE = "Manager"` in the
+ *  backend (POST alert-rules, alert-rule-groups, process-favorites answer 403 to a Viewer);
+ *  reverting that constant to "Viewer" means adding 'Viewer' here. A platform admin and a legacy
+ *  access-grant holder (ranked as Owner) pass it too. */
+export const ALERT_OBJECT_CREATE_ROLES: readonly string[] = ['Owner', 'Admin', 'Manager'];
+
 /** Cluster roles that may mint a join / reconnect OTP: Admin and above on the ladder
  *  Owner > Admin > Manager > Viewer. Mirrors `OTP_MINT_MIN_ROLE = "Admin"` (VEZHA-197); a
  *  product decision to let Managers mint is a change of that constant AND this list. A

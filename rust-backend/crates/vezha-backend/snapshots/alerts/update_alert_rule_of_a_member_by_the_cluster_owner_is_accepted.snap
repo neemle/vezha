@@ -1,0 +1,25 @@
+PUT /api/clusters/{cluster_id}/alert-rules/{manager_rule_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"comparator":"Below","cooldownSeconds":900,"critEnabled":false,"warnThreshold":65}
+
+200 OK
+content-type: application/json
+
+{
+  "channelsJson": null,
+  "clusterId": "<cluster-a>",
+  "comparator": "Below",
+  "cooldownSeconds": 900,
+  "createdAt": "<ts>",
+  "critEnabled": false,
+  "critThreshold": 0,
+  "dimensionFilterJson": null,
+  "groupId": "<group-manager>",
+  "id": "<rule-manager>",
+  "metricKey": "mem.used_pct",
+  "targetUserId": "<manager>",
+  "userId": "<manager>",
+  "warnEnabled": true,
+  "warnThreshold": 65
+}

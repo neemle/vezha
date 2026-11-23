@@ -7,7 +7,7 @@ PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
   anonymous       401 0x00010023 missing bearer token | db: unchanged
   platform admin  200 | db: rules with warn threshold 65 0->1
   owner           200 | db: rules with warn threshold 65 0->1
-  Admin           403 0x00050006 alert rule update denied | db: unchanged
+  Admin           200 | db: rules with warn threshold 65 0->1
   Manager         403 0x00050006 alert rule update denied | db: unchanged
   Viewer          403 0x00050006 alert rule update denied | db: unchanged
   outsider        403 0x00050006 alert rule update denied | db: unchanged
