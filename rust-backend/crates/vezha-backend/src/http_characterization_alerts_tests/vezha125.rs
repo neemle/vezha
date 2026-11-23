@@ -88,8 +88,16 @@ fn every_update_and_delete_route_decides_through_the_one_helper() {
             "{handler}: the in-memory twin of the rule"
         );
         for code in codes {
+            // the code is spelled as the literal or, for the codes the run added, as its
+            // `codes.rs` constant (the same value, `codes::name_of`)
+            // (rustfmt may wrap the call, so the constant is compared without white space)
+            let squashed: String = body.split_whitespace().collect();
+            let spelled_as_literal = body.contains(&format!("ApiError::forbidden({code},"));
+            let spelled_as_constant = crate::codes::name_of(code).is_some_and(|name| {
+                squashed.contains(&format!("ApiError::forbidden(codes::{name},"))
+            });
             assert!(
-                body.contains(&format!("ApiError::forbidden({code},")),
+                spelled_as_literal || spelled_as_constant,
                 "{handler}: the refusal {code} is still the family's own"
             );
         }

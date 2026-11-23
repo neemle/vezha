@@ -1143,8 +1143,18 @@ fn enclosing_fn(source: &str, at: usize) -> String {
         .collect()
 }
 
-/// The first `0x...` literal of `text`.
+/// The first `0x...` literal of `text`, or the value of the first `codes::NAME` constant when
+/// that comes first (the run's codes are named in `codes.rs`, which is where they are resolved).
 fn first_hex(text: &str) -> Option<u64> {
+    if let Some(named) = text.find("codes::") {
+        if text.find("0x").is_none_or(|literal| named < literal) {
+            let name: String = text[named + "codes::".len()..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            return crate::codes::code_of(&name);
+        }
+    }
     let at = text.find("0x")?;
     let digits: String = text[at + 2..]
         .chars()
