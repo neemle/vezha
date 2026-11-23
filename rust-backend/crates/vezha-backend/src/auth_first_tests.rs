@@ -419,6 +419,53 @@ async fn an_expired_token_is_no_credential_for_a_malformed_request_either() {
     assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
 }
 
+/// Stage 1 of run 2 (VEZHA-64 x VEZHA-189): the two extractor mappings compose. The marked 400 of
+/// `ApiPath` (a path id that is no uuid) passes through the envelope layer of VEZHA-64 untouched
+/// (still `0x00FF0006` `invalid uuid`, never the envelope `0x00FF0011`, never wrapped twice); an
+/// anonymous caller still gets the 401 of the route; the text/plain refusal of a body stays
+/// converted to the envelope beside it.
+#[tokio::test]
+async fn the_marked_path_400_passes_the_envelope_layer_untouched() {
+    let app = TestApp::in_memory().await;
+    let user = app.stub.mint(&TokenSpec::user("user@vezha.test"));
+    let uri = format!("/api/clusters/{VALID_ID}/servers/{BAD_ID}/services");
+    let answer = app
+        .fetch(
+            TestRequest::new("GET", &uri)
+                .bearer(&user)
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
+    assert_eq!(answer.header("content-type"), Some("application/json"));
+    assert_eq!(
+        answer.json(),
+        serde_json::json!({"code": "0x00FF0006", "error": "invalid uuid"}),
+        "{}",
+        answer.text()
+    );
+    let anonymous = app
+        .fetch(TestRequest::new("GET", &uri).client_ip(&next_client_ip()))
+        .await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.text()
+    );
+    // the framework text of a body refusal, on the same router, is the envelope
+    let body = app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .bearer(&user)
+                .json_body("{")
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(body.status, StatusCode::BAD_REQUEST, "{}", body.text());
+    assert_eq!(body.json()["code"], "0x00FF0011", "{}", body.text());
+}
+
 /// Acceptance 2: a caller with a valid credential keeps the extractor's own answer.
 #[tokio::test]
 async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {

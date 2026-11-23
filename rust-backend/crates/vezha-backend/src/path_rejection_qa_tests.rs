@@ -637,29 +637,32 @@ async fn the_routes_that_parse_the_id_themselves_answer_json_to_a_malformed_id()
 /// parameter is refused by axum's own extractor with `400 text/plain` (the framework's wording)
 /// on every route that did not move to `ApiPath` (the String routes).
 ///
-/// Integration gate of run 2: this test used to be `#[ignore]`d with the reason "known gap" and so
-/// was run (and failed) by the whole database tier, which runs every `#[ignore]`d test
-/// (`cargo test -- --ignored`). It now PINS the gap (a plain test, no database): the offenders are
-/// exactly the String routes and each one answers axum's "Invalid UTF-8" text. When those routes
-/// move to `ApiPath` the list is empty and this test fails: then turn it into the assertion that
-/// `offenders.is_empty()` (the form it had before).
+/// CLOSED by the VEZHA-64 envelope layer at the stage-1 merge of run 2: the two tickets compose,
+/// `auth_first::envelope_extractor_refusals` turns exactly that text into the JSON envelope
+/// `0x00FF0011` (`the request could not be read`), so no String route answers axum's text any
+/// more. The test used to PIN the gap (the offenders were the String routes, each answering
+/// "Invalid UTF-8"); it now asserts that there is none and pins the envelope the caller gets
+/// instead (an anonymous caller's 401 comes first, `auth_first_tests`).
 #[tokio::test]
-async fn the_routes_that_parse_the_id_themselves_still_answer_axums_text_to_invalid_utf8_known_gap()
-{
+async fn the_routes_that_parse_the_id_themselves_answer_json_to_invalid_utf8() {
     let offenders = text_refusals_of_the_other_routes("%FF").await;
-    assert!(
-        !offenders.is_empty(),
-        "the gap is closed: assert `offenders.is_empty()` here (VEZHA-189 QA finding F1)"
-    );
-    let unexpected: Vec<&String> = offenders
-        .iter()
-        .filter(|o| !o.contains(": 400 Bad Request Invalid URL: Invalid UTF-8 in `"))
-        .collect();
-    assert!(
-        unexpected.is_empty(),
-        "{} of {} offenders are not the known axum text: {:#?}",
-        unexpected.len(),
-        offenders.len(),
-        &unexpected[..unexpected.len().min(5)]
+    assert!(offenders.is_empty(), "{offenders:#?}");
+
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("qa189g@vezha.test"));
+    let answer = app
+        .fetch(
+            TestRequest::new("GET", "/api/clusters/%FF/members")
+                .bearer(&token)
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
+    assert_eq!(answer.header("content-type"), Some("application/json"));
+    assert_eq!(
+        answer.json(),
+        serde_json::json!({"code": "0x00FF0011", "error": "the request could not be read"}),
+        "{}",
+        answer.text()
     );
 }
