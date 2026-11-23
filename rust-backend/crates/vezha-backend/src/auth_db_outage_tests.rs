@@ -1066,6 +1066,17 @@ async fn db_with_a_healthy_database_the_decisions_are_unchanged() {
                 None if route == ADMIN_ROUTE && !user.is_admin => {
                     assert_eq!(response.json()["code"], "0x00080038");
                 }
+                // VEZHA-64: `/metrics` is for a platform admin or the scrape token; an ordinary
+                // signed-in user is refused by the route's own check (the account is not blocked)
+                None if route == METRICS_ROUTE && !user.is_admin => {
+                    assert_eq!(
+                        response.status,
+                        StatusCode::FORBIDDEN,
+                        "{}",
+                        response.text()
+                    );
+                    assert_eq!(response.json()["code"], "0x000A0004");
+                }
                 None => assert_eq!(
                     response.status,
                     StatusCode::OK,
@@ -1179,26 +1190,30 @@ async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
 }
 
 /// What a request to one of the four token routes looks like, from a fresh
-/// client address each time (login and refresh are rate limited per address).
-type TokenRoute = (&'static str, fn() -> TestRequest);
+/// client address each time (login and refresh are rate limited per address). VEZHA-64: the login
+/// takes the e-mail of the account the identity provider answers for (another one is a 401), so
+/// each request is built for the account under test.
+type TokenRoute = (&'static str, fn(&str) -> TestRequest);
 
 const TOKEN_ROUTES: [TokenRoute; 4] = [
-    ("login", || {
+    ("login", |email| {
         TestRequest::new("POST", "/api/auth/login")
-            .json_body(r#"{"email":"someone@vezha.test","password":"correct horse"}"#)
+            .json_body(&format!(
+                r#"{{"email":"{email}","password":"correct horse"}}"#
+            ))
             .client_ip(&next_client_ip())
     }),
-    ("oidc-exchange", || {
+    ("oidc-exchange", |_| {
         TestRequest::new("POST", "/api/auth/oidc-exchange")
             .json_body(r#"{"code":"c","code_verifier":"v","redirect_uri":"http://vezha.test/cb"}"#)
             .client_ip(&next_client_ip())
     }),
-    ("refresh", || {
+    ("refresh", |_| {
         TestRequest::new("POST", "/api/auth/refresh")
             .json_body(r#"{"refreshToken":"the-old-refresh-token"}"#)
             .client_ip(&next_client_ip())
     }),
-    ("refresh-cookie", || {
+    ("refresh-cookie", |_| {
         TestRequest::new("POST", "/api/auth/refresh-cookie")
             .cookie("auth_refresh_token", "the-old-refresh-token")
             .client_ip(&next_client_ip())
@@ -1225,7 +1240,7 @@ async fn db_token_routes_issue_nothing_while_the_status_cannot_be_read() {
                 .set_token_mode(TokenMode::Issue(user.token_spec()));
             for (name, request) in TOKEN_ROUTES {
                 let what = format!("{fault:?} {name} {}", user.email);
-                let outcome = world.send_during(fault, request()).await;
+                let outcome = world.send_during(fault, request(&user.email)).await;
                 assert!(outcome.fired, "{what}: the fault must have happened");
                 assert_refused_as_unavailable(&outcome.response, &what);
                 assert!(
@@ -1239,7 +1254,7 @@ async fn db_token_routes_issue_nothing_while_the_status_cannot_be_read() {
                 );
 
                 // the database is back: the same route decides as a healthy one
-                let after = world.app.fetch(request()).await;
+                let after = world.app.fetch(request(&user.email)).await;
                 let cookies = after.header_all("set-cookie").join("; ");
                 if user.blocked {
                     assert_eq!(

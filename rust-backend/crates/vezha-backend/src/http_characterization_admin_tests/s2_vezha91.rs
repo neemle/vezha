@@ -311,12 +311,14 @@ async fn the_watchdog_ends_the_session_of_a_user_paused_mid_session_and_keeps_an
 }
 
 /// The four routes that hand out tokens (login, code exchange, refresh and its cookie form).
-fn token_routes() -> Vec<(&'static str, TestRequest)> {
+/// VEZHA-64 (3): the login e-mail must be the identity the IdP answers for, so it is `email`.
+fn token_routes(email: &str) -> Vec<(&'static str, TestRequest)> {
     vec![
         (
             "login",
-            TestRequest::new("POST", "/api/auth/login")
-                .json_body(r#"{"email":"someone@vezha.test","password":"correct horse"}"#),
+            TestRequest::new("POST", "/api/auth/login").json_body(&format!(
+                r#"{{"email":"{email}","password":"correct horse"}}"#
+            )),
         ),
         (
             "oidc-exchange",
@@ -358,7 +360,7 @@ async fn the_sign_in_family_lets_a_paused_user_in_and_the_next_request_is_refuse
         .unwrap();
     app.stub
         .set_token_mode(TokenMode::Issue(fx.outsider.token_spec()));
-    for (name, request) in token_routes() {
+    for (name, request) in token_routes(&fx.outsider.email) {
         let response = app.fetch(request.client_ip(&next_client_ip())).await;
         assert_eq!(
             response.status,

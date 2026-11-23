@@ -604,23 +604,32 @@ async fn the_attach_answers_the_documented_refusals_and_leaves_no_row() {
             refused.text()
         );
     }
-    // a body the extractor refuses, for every kind of caller that could attach: no code
+    // a body the extractor refuses, for every kind of caller that could attach: the envelope of
+    // VEZHA-64 (6) with the code of its status (the framework text is dropped)
     for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
-        for (body, status) in [
-            (r#"{"licenseId":"#, StatusCode::BAD_REQUEST),
-            ("{}", StatusCode::UNPROCESSABLE_ENTITY),
-            (r#"{"licenseId":5}"#, StatusCode::UNPROCESSABLE_ENTITY),
-            (r#"{"licenseId":null}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        for (body, status, code) in [
+            (r#"{"licenseId":"#, StatusCode::BAD_REQUEST, "0x00FF0011"),
+            ("{}", StatusCode::UNPROCESSABLE_ENTITY, "0x00FF0013"),
+            (
+                r#"{"licenseId":5}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "0x00FF0013",
+            ),
+            (
+                r#"{"licenseId":null}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "0x00FF0013",
+            ),
         ] {
             let refused = call(&built, Some(who), "POST", ASSIGN_A, Some(body)).await;
             assert_eq!(refused.status, status, "{who:?} {body}: {}", refused.text());
-            assert_eq!(code_of(&refused), None, "{who:?} {body}: no code");
+            assert_eq!(code_of(&refused).as_deref(), Some(code), "{who:?} {body}");
         }
-        // no body (so no content type): the extractor's 415, also without a code
+        // no body (so no content type): the extractor's 415, the same envelope
         let refused = call(&built, Some(who), "POST", ASSIGN_A, None).await;
         assert_eq!(
-            (refused.status, code_of(&refused)),
-            (StatusCode::UNSUPPORTED_MEDIA_TYPE, None),
+            (refused.status, code_of(&refused).as_deref()),
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("0x00FF0012")),
             "{who:?}: {}",
             refused.text()
         );

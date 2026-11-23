@@ -4038,8 +4038,8 @@ async fn a_licence_that_would_end_past_the_last_supported_date_is_a_400() {
 /// text, the value is never echoed); the extractor's text/plain 422 for what is not an `i32`
 /// at all (a number past the `i32` range, a fraction, a string, `null`, a boolean, an array,
 /// an object, no field), which runs before the handler and so before authentication (the serde
-/// message names the value: extractor errors are not in the `{code,error}` envelope, see
-/// PINNED_QUESTIONABLE); and the 201 of the range 0 to 1200 with an end date that equals the
+/// message named the value; since VEZHA-64 (6) the answer is the envelope `0x00FF0013` with a
+/// fixed text and the framework wording is dropped); and the 201 of the range 0 to 1200 with an end date that equals the
 /// one Postgres computes for the same month addition (the arithmetic the licence has always
 /// had: the day is clamped to the end of a shorter month).
 #[tokio::test]
@@ -4117,18 +4117,25 @@ async fn every_boundary_of_a_licence_duration_is_answered_and_none_panics() {
             "{duration}: {}",
             refused.text()
         );
+        // VEZHA-64 (6), stage 1 of run 2: the framework text is dropped; the answer is the
+        // envelope with the fixed code and text (the serde message, which named the value, is gone)
         assert_eq!(
             refused.header("content-type"),
-            Some("text/plain; charset=utf-8"),
+            Some("application/json"),
             "{duration}"
         );
-        let text = refused.text();
-        let expected_head = format!(
-            "Failed to deserialize the JSON body into the target type: durationMonths: {message} at line 1 column "
+        assert_eq!(
+            refused.json(),
+            serde_json::json!({
+                "code": "0x00FF0013",
+                "error": "the request body does not fit the route"
+            }),
+            "{duration}: {}",
+            refused.text()
         );
-        let column = text.strip_prefix(&expected_head);
+        let text = refused.text();
         assert!(
-            column.is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())),
+            !text.contains(message) && !text.contains("Failed to deserialize"),
             "{duration}: {text}"
         );
     }
@@ -4138,10 +4145,10 @@ async fn every_boundary_of_a_licence_duration_is_answered_and_none_panics() {
     )
     .await;
     assert_eq!(absent.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code_of(&absent).as_deref(), Some("0x00FF0013"));
     assert!(
-        absent.text().starts_with(
-            "Failed to deserialize the JSON body into the target type: missing field `durationMonths` at line 1 column "
-        ),
+        !absent.text().contains("durationMonths")
+            && !absent.text().contains("Failed to deserialize"),
         "{}",
         absent.text()
     );

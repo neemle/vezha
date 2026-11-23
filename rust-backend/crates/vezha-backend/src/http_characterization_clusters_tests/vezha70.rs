@@ -43,8 +43,11 @@ async fn sign_in_by(built: &Built, spec: &TokenSpec, route: &str) -> HttpRespons
         .stub
         .set_token_mode(TokenMode::Issue(spec.clone()));
     let request = match route {
-        "login" => TestRequest::new("POST", "/api/auth/login")
-            .json_body(r#"{"email":"someone@vezha.test","password":"correct horse"}"#),
+        // VEZHA-64 (3): the login e-mail must be the identity the IdP answers for (the spec's)
+        "login" => TestRequest::new("POST", "/api/auth/login").json_body(&format!(
+            r#"{{"email":"{}","password":"correct horse"}}"#,
+            spec.email
+        )),
         "oidc-exchange" => TestRequest::new("POST", "/api/auth/oidc-exchange")
             .json_body(r#"{"code":"c","code_verifier":"v","redirect_uri":"http://vezha.test/cb"}"#),
         "refresh" => TestRequest::new("POST", "/api/auth/refresh")
