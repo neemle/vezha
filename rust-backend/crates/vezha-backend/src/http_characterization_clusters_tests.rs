@@ -81,6 +81,7 @@ use super::oidc_stub::TokenSpec;
 
 mod keyed_upgrade;
 mod vezha70;
+mod vezha70_qa;
 mod vezha77;
 
 const SUITE_NAME: &str = "clusters_servers";
