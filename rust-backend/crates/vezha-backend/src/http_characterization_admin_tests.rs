@@ -101,6 +101,7 @@ use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::{TestDb, wait_for_a_queued_statement};
 
 mod qa_vezha146;
+mod qa_vezha193;
 mod qa_vezha80;
 mod qa_vezha84;
 mod qa_vezha88;
@@ -230,8 +231,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "fields that still never carry data, after VEZHA-93 populated what has exactly one authoritative source (GET users: `blockedAt`, added; GET clusters' servers[]: the active licence of GET servers (VEZHA-100), `lastSeenAt` was mapped since VEZHA-173 and web-01 shows it; GET servers: `activeSshSession` / `activeVncSession` from the hub's live sessions of that server, `false` in the snapshots because no snapshot case has a session, proved by `the_platform_admin_server_list_shows_the_live_terminal_and_vnc_sessions_of_a_server`): GET users' isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says (no live definition of either: OWNER DECISION, TESTING.md 'Platform-admin read models'); the customer list's activeSshSessions / activeVncSessions are still the constant 0 (a customer-level sum of the hub's per-node counts, not done by VEZHA-93); activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-86)",
     ),
     (
-        "list_customers_invalid_dates_are_ignored / list_customers_unknown_sort_field_falls_back_to_creation_time / list_customers_page_size_is_clamped_to_200",
-        "the customer list silently ignores an unparsable from / to and an unknown sortField or sortOrder and clamps pageSize, where update_user_license answers 400 for an unparsable date; invalid page numbers are a text/plain 400 from the query extractor (VEZHA-94)",
+        "list_customers_invalid_dates_are_refused / list_customers_unknown_sort_field_falls_back_to_creation_time / list_customers_page_size_is_clamped_to_200",
+        "the customer list silently ignores an unknown sortField or sortOrder and clamps pageSize (an unparsable from / to was ignored too until VEZHA-193, which made it a 400 like update_user_license does for an unparsable date); invalid page numbers are a text/plain 400 from the query extractor (VEZHA-94)",
     ),
     (
         "ip_stick_mode_bad_body_is_rejected_before_authentication / *_rejected_by_the_extractor / pause_user_snake_case_field_is_rejected",
@@ -1455,7 +1456,18 @@ fn customer_cases() -> Vec<Case> {
         case("list_customers_created_window", "GET", "/api/platform-admin/customers?from=2025-01-01T03:00:00Z&to=2025-01-01T05:00:00Z&sortField=email&sortOrder=asc")
             .bearer_of(Admin)
             .shared_db(),
-        case("list_customers_invalid_dates_are_ignored", "GET", "/api/platform-admin/customers?from=yesterday&to=tomorrow&pageSize=2")
+        // VEZHA-193: an unreadable from/to is a 400 (it used to be dropped silently: this case was
+        // `list_customers_invalid_dates_are_ignored`, a 200 with every customer); empty is no filter
+        case("list_customers_invalid_dates_are_refused", "GET", "/api/platform-admin/customers?from=yesterday&to=tomorrow&pageSize=2")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_an_offset_without_a_colon_is_refused", "GET", "/api/platform-admin/customers?to=2025-01-01T03:00:00%2B0000&pageSize=2")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_a_date_without_a_time_is_refused", "GET", "/api/platform-admin/customers?from=2025-01-01&pageSize=2")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_empty_dates_are_no_filter", "GET", "/api/platform-admin/customers?from=&to=&pageSize=2")
             .bearer_of(Admin)
             .shared_db(),
         case("list_customers_invalid_page_is_rejected_by_the_extractor", "GET", "/api/platform-admin/customers?page=-1")

@@ -12,8 +12,8 @@
 //! the chrono implementation over the inputs, they are not hand-written
 //! expectations. Database tier (`#[ignore]`d, `VEZHA_TEST_DATABASE_URL`):
 //! `timestamptz` / `date` round trips through Postgres, the HTTP responses with
-//! fixed instants, the filter parameters that go through the permissive
-//! reader, and the licence end date boundaries.
+//! fixed instants, the customer list filters (strict RFC 3339, a 400 for the
+//! rest, VEZHA-193), and the licence end date boundaries.
 
 use std::panic::AssertUnwindSafe;
 
@@ -261,103 +261,14 @@ const PARSE_RFC3339: &[(&str, Option<&str>)] = &[
         "2020-01-05T10:20:30.5+02:00",
         Some("2020-01-05T08:20:30.500+00:00"),
     ),
-];
-
-/// `parse_rfc3339_lax(input)` and then `to_rfc3339`.
-const PARSE_RFC3339_LAX: &[(&str, Option<&str>)] = &[
-    ("2020-01-05T10:20:30Z", Some("2020-01-05T10:20:30+00:00")),
-    ("2020-01-05t10:20:30z", Some("2020-01-05T10:20:30+00:00")),
-    ("2020-01-05 10:20:30Z", Some("2020-01-05T10:20:30+00:00")),
-    (
-        "2020-01-05T10:20:30+02:00",
-        Some("2020-01-05T08:20:30+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30-03:30",
-        Some("2020-01-05T13:50:30+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30.5Z",
-        Some("2020-01-05T10:20:30.500+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30.123456Z",
-        Some("2020-01-05T10:20:30.123456+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30.123456789012Z",
-        Some("2020-01-05T10:20:30.123456789+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30.000Z",
-        Some("2020-01-05T10:20:30+00:00"),
-    ),
-    ("2020-01-05T10:20:30.0Z", Some("2020-01-05T10:20:30+00:00")),
-    ("2020-01-05T10:20:30", None),
-    (
-        "2020-01-05T10:20:30+0200",
-        Some("2020-01-05T08:20:30+00:00"),
-    ),
-    ("2020-01-05T10:20:30+02", None),
-    (
-        "2020-01-05T10:20:30-00:00",
-        Some("2020-01-05T10:20:30+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30+00:00",
-        Some("2020-01-05T10:20:30+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30+23:59",
-        Some("2020-01-04T10:21:30+00:00"),
-    ),
-    ("2020-01-05T10:20:30+24:00", None),
-    ("2020-01-05T10:20:30+02:60", None),
-    ("2020-01-05T24:00:00Z", None),
-    ("2020-01-05T10:20:61Z", None),
-    ("2020-01-05T10:20:30.Z", None),
-    (" 2020-01-05T10:20:30Z", Some("2020-01-05T10:20:30+00:00")),
-    ("2020-01-05T10:20:30Z ", Some("2020-01-05T10:20:30+00:00")),
-    ("2020-01-05T10:20:30 Z", Some("2020-01-05T10:20:30+00:00")),
-    (
-        "2020-01-05T10:20:30 +02:00",
-        Some("2020-01-05T08:20:30+00:00"),
-    ),
-    ("12020-01-05T10:20:30Z", None),
-    (
-        "+12020-01-05T10:20:30Z",
-        Some("+12020-01-05T10:20:30+00:00"),
-    ),
-    ("0000-01-01T00:00:00Z", Some("0000-01-01T00:00:00+00:00")),
-    (
-        "9999-12-31T23:59:59.999999999Z",
-        Some("9999-12-31T23:59:59.999999999+00:00"),
-    ),
-    ("2020-02-30T10:20:30Z", None),
-    ("2020-01-05T1:2:3Z", Some("2020-01-05T01:02:03+00:00")),
-    ("2020-01-05T10:20Z", None),
-    ("2020-01-05", None),
-    ("", None),
-    ("2020-01-05T10:20:30z", Some("2020-01-05T10:20:30+00:00")),
-    ("2020-01-05T10:20:30+02:00:00", None),
-    ("2020-01-05T10:20:30,5Z", None),
-    ("2020-01-05T10:20:30+2:00", None),
-    (
-        "2020-01-05T10:20:30−02:00",
-        Some("2020-01-05T12:20:30+00:00"),
-    ),
-    ("2020-01-05 T10:20:30Z", None),
-    ("2020-01-05T 10:20:30Z", Some("2020-01-05T10:20:30+00:00")),
-    ("2020-1-5T10:20:30Z", Some("2020-01-05T10:20:30+00:00")),
-    ("1969-12-31T23:59:59Z", Some("1969-12-31T23:59:59+00:00")),
-    (
-        "1969-12-31T23:59:59.5Z",
-        Some("1969-12-31T23:59:59.500+00:00"),
-    ),
-    (
-        "2020-01-05T10:20:30.5+02:00",
-        Some("2020-01-05T08:20:30.500+00:00"),
-    ),
+    // VEZHA-193: the forms the permissive reader (removed) took in the customer list filters are
+    // refused here, and that refusal is now the 400 of the list
+    ("2020-01-05T10:20:30UTC", None),
+    ("2020-01-05T10:20:30 UTC", None),
+    ("2020-01-05T10:20:30-0330", None),
+    ("2020-01- 05T10:20:30Z", None),
+    ("yesterday", None),
+    (" ", None),
 ];
 
 /// `parse_naive_utc(input)` and then `to_rfc3339`.
@@ -393,14 +304,6 @@ const LEAP_SECONDS: &[(&str, (&str, Option<&str>))] = &[
     ),
     (
         "PARSE_RFC3339",
-        ("2020-01-05T10:20:60Z", Some("2020-01-05T10:21:00+00:00")),
-    ),
-    (
-        "PARSE_RFC3339_LAX",
-        ("2020-01-05T23:59:60Z", Some("2020-01-06T00:00:00+00:00")),
-    ),
-    (
-        "PARSE_RFC3339_LAX",
         ("2020-01-05T10:20:60Z", Some("2020-01-05T10:21:00+00:00")),
     ),
     (
@@ -533,14 +436,6 @@ fn strict_rfc3339_matches_the_golden_table() {
 }
 
 #[test]
-fn permissive_rfc3339_matches_the_golden_table() {
-    for (input, expected) in PARSE_RFC3339_LAX {
-        let got = datetime::parse_rfc3339_lax(input).map(datetime::to_rfc3339);
-        assert_eq!(got.as_deref(), *expected, "parse_rfc3339_lax({input:?})");
-    }
-}
-
-#[test]
 fn naive_utc_matches_the_golden_table() {
     for (input, expected) in PARSE_NAIVE_UTC {
         let got = datetime::parse_naive_utc(input).map(datetime::to_rfc3339);
@@ -573,7 +468,6 @@ fn leap_seconds_have_a_recorded_behaviour() {
     for (table, (input, expected)) in LEAP_SECONDS {
         let got = match *table {
             "PARSE_RFC3339" => datetime::parse_rfc3339(input),
-            "PARSE_RFC3339_LAX" => datetime::parse_rfc3339_lax(input),
             "PARSE_NAIVE_UTC" => datetime::parse_naive_utc(input),
             other => panic!("unknown table {other}"),
         }
@@ -596,7 +490,6 @@ fn a_leap_second_at_the_end_of_the_range_is_rejected_by_every_reader() {
         None,
         "the strict reader needs four digits for the year"
     );
-    assert_eq!(datetime::parse_rfc3339_lax("+262142-12-31T23:59:60Z"), None);
     assert_eq!(datetime::parse_naive_utc("+262142-12-31T23:59:60"), None);
     // the second before it is still an ordinary leap second
     assert_eq!(
@@ -1652,17 +1545,35 @@ async fn the_user_licence_expiry_is_echoed_in_utc_whatever_the_input_offset() {
     }
 }
 
-/// The `total` of the customer list for a query string.
-async fn customers_total(built: &super::characterization::Built, query: String) -> u64 {
+/// The customer list for a query string, as the platform admin: (status, body, text).
+async fn customers_answer(
+    built: &super::characterization::Built,
+    query: &str,
+) -> (StatusCode, serde_json::Value, String) {
     let path = format!("/api/platform-admin/customers?pageSize=200&{query}");
     let r = call(built, Some(Who::Admin), "GET", &path, None).await;
-    assert_eq!(r.status, StatusCode::OK, "{query}: {}", r.text());
-    r.json()["total"].as_u64().unwrap()
+    (r.status, r.json(), r.text())
 }
 
+/// The `total` of the customer list for a query string.
+async fn customers_total(built: &super::characterization::Built, query: String) -> u64 {
+    let (status, body, text) = customers_answer(built, &query).await;
+    assert_eq!(status, StatusCode::OK, "{query}: {text}");
+    body["total"].as_u64().unwrap()
+}
+
+/// The fixed texts of the 400 of the customer list filters (VEZHA-193).
+const FROM_REFUSED: &str = "invalid from: expected an RFC 3339 date-time";
+const TO_REFUSED: &str = "invalid to: expected an RFC 3339 date-time";
+
+/// The customer list filters `from` and `to` read strict RFC 3339 only (VEZHA-193): an instant
+/// that parses is applied like the canonical one, an empty or absent one is no filter, and any
+/// other value is a 400 with one code and a fixed text that names the parameter, not the value
+/// and not the reader. Before VEZHA-193 a permissive reader took `+0000`, blanks, `UTC` and
+/// the rest of chrono's `str::parse` forms, and a value even that refused was silently dropped.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_customer_list_filters_read_their_instants_with_the_permissive_reader() {
+async fn the_customer_list_filters_read_strict_rfc3339_and_refuse_the_rest_with_a_400() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     run_sql(
@@ -1680,37 +1591,128 @@ async fn the_customer_list_filters_read_their_instants_with_the_permissive_reade
     let canonical_to = total("to=2025-01-01T03:00:00Z".to_string()).await;
     assert!(canonical_from > 0 && canonical_from < everyone);
     assert!(canonical_to > 0 && canonical_to < everyone);
-    // Accepted by the permissive reader: the filter is applied exactly like the canonical one.
+    // Empty is no filter, as it always was (also next to the other bound).
+    for query in ["from=", "to=", "from=&to="] {
+        assert_eq!(total(query.to_string()).await, everyone, "{query}");
+    }
+    assert_eq!(
+        total("from=&to=2025-01-01T03:00:00Z".to_string()).await,
+        canonical_to
+    );
+    assert_eq!(
+        total("from=2025-01-01T03:00:00Z&to=".to_string()).await,
+        canonical_from
+    );
+    // Strict RFC 3339 (an offset or `Z`, a fraction, the `t` / `z` / space spellings the strict
+    // reader has always taken): applied exactly like the canonical value, for both bounds.
     for variant in [
         "2025-01-01T03:00:00%2B00:00",
-        "2025-01-01T03:00:00%2B0000",
         "2025-01-01T03:00:00.000Z",
+        "2025-01-01T03:00:00.0%2B00:00",
         "2025-01-01t03:00:00z",
         "2025-01-01%2003:00:00Z",
-        "2025-01-01T03:00:00%20Z",
-        "%202025-01-01T03:00:00Z",
         "2025-01-01T04:00:00%2B01:00",
         "2025-01-01T02:00:00-01:00",
+        "2025-01-01T08:30:00%2B05:30",
     ] {
         assert_eq!(
             total(format!("from={variant}")).await,
             canonical_from,
             "from={variant}"
         );
+        assert_eq!(
+            total(format!("to={variant}")).await,
+            canonical_to,
+            "to={variant}"
+        );
     }
-    // Rejected by the permissive reader: the filter is silently ignored (all customers).
-    for variant in [
+    // Everything else is a 400. The first group was read by the permissive reader (blanks, an
+    // offset without the colon, a `UTC` suffix, a signed year), the second was dropped silently.
+    let refused = [
+        "2025-01-01T03:00:00%2B0000",
+        "2025-01-01T03:00:00-0000",
+        "2025-01-01T03:00:00%20Z",
+        "%202025-01-01T03:00:00Z",
+        "2025-01-01T03:00:00Z%20",
+        "2025-01-01T03:00:00UTC",
+        "2025-01-01T03:00:00%20UTC",
+        "%2B2025-01-01T03:00:00Z",
         "2025-01-01T03:00:00",
         "2025-01-01",
         "yesterday",
         "2025-01-01T03:00:00%2B02",
         "2025-01-01T25:00:00Z",
         "2025-13-01T03:00:00Z",
+        "%20",
+        "0",
+    ];
+    for (param, other, text) in [("from", "to", FROM_REFUSED), ("to", "from", TO_REFUSED)] {
+        for value in refused {
+            let query = format!("{param}={value}");
+            let (status, body, raw) = customers_answer(&built, &query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {raw}");
+            assert_eq!(body["code"], "0x00080096", "{query}: {raw}");
+            assert_eq!(body["error"], text, "{query}: {raw}");
+            // the answer names the parameter and the accepted format, nothing of the value or the reader
+            assert!(
+                !raw.contains("chrono") && !raw.contains("parse") && !raw.contains("2025"),
+                "{query}: {raw}"
+            );
+        }
+        // a good value of the other bound does not make a bad one acceptable
+        let (status, _, raw) = customers_answer(
+            &built,
+            &format!("{param}=yesterday&{other}=2025-01-01T03:00:00Z"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{param}: {raw}");
+    }
+    // both bounds bad: `from`, the first one read, is the one named
+    let (status, body, raw) = customers_answer(&built, "from=a&to=b").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert_eq!(body["error"], FROM_REFUSED);
+}
+
+/// The same contract on the in-memory store (no database; the handler checks the bounds before it
+/// picks a store): a strict instant filters, an empty one does not, anything else is the 400.
+#[tokio::test]
+async fn the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_in_the_in_memory_store() {
+    use super::http_harness::{TestApp, TestRequest, next_client_ip};
+    use super::oidc_stub::TokenSpec;
+    let app = TestApp::in_memory().await;
+    let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
+    let get = |query: &str| {
+        TestRequest::new("GET", &format!("/api/platform-admin/customers?{query}"))
+            .bearer(&admin)
+            .client_ip(&next_client_ip())
+    };
+    for query in [
+        "",
+        "from=",
+        "to=",
+        "from=2025-01-01T03:00:00Z",
+        "to=2025-01-01T03:00:00.5%2B01:00",
+        "from=2025-01-01t03:00:00z&to=2999-01-01%2003:00:00Z",
     ] {
+        let answer = app.fetch(get(query)).await;
+        assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.text());
+    }
+    for (query, message) in [
+        ("from=yesterday", FROM_REFUSED),
+        ("to=yesterday", TO_REFUSED),
+        ("from=2025-01-01", FROM_REFUSED),
+        ("to=2025-01-01T03:00:00%2B0000", TO_REFUSED),
+        ("from=%202025-01-01T03:00:00Z", FROM_REFUSED),
+        ("from=2025-01-01T03:00:00&to=yesterday", FROM_REFUSED),
+    ] {
+        let answer = app.fetch(get(query)).await;
         assert_eq!(
-            total(format!("from={variant}")).await,
-            everyone,
-            "from={variant}"
+            answer.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            answer.text()
         );
+        assert_eq!(answer.json()["code"], "0x00080096", "{query}");
+        assert_eq!(answer.json()["error"], message, "{query}");
     }
 }

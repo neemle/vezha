@@ -83,6 +83,8 @@ pub(crate) const ERR_DELETE_CUSTOMER_NOT_FOUND: u64 = 0x00080027;
 pub(crate) const ERR_PEER_PLATFORM_ADMIN: u64 = 0x00080042;
 /// 500: the task that carries a platform-admin role change to its end ended abnormally (VEZHA-84).
 pub(crate) const ERR_ROLE_CHANGE_TASK_FAILED: u64 = 0x00080043;
+/// 400: the customer list's `from` or `to` is not an RFC 3339 date-time (strict; empty = no filter; VEZHA-193).
+pub(crate) const ERR_CUSTOMER_LIST_BOUND_INVALID: u64 = 0x00080096;
 
 // ---------------------------------------------------------------------------------------------
 // 0x000B: remote-control sessions (VEZHA-146)

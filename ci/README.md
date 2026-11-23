@@ -8,7 +8,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | Job | What it does | Script |
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain (`setup-rust.sh` first runs the pin guard and the guard meta-check, so this job fails on drift too, VEZHA-243); **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `fmt-gate.sh`, `clippy-gate.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh` (VEZHA-193, the floor check of `backend-tests.sh` against a fake `cargo`), `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `fmt-gate.sh`, `clippy-gate.sh` |
 | `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
 | `unused-deps` | **report only** (VEZHA-244): pinned toolchain, `cargo-machete` 0.10.1 installed `--locked`, then a source-text scan of `rust-backend/` and `agent/`; findings go to the log and the step summary and never fail the workflow (see "Unused dependencies (report only)" below) | `setup-rust.sh`, `unused-deps.sh` |
@@ -203,6 +203,14 @@ after a normal run, a failed run and a SIGTERM. It also checks that `cargo` is c
 (one case waits for the 15 s `--kill-after`). It needs GNU `timeout` and refuses to start without it (on macOS:
 `brew install coreutils`, gnubin first in `PATH`), because a `cargo` that ignores SIGTERM would otherwise hang it.
 
+`scripts/ci/test-backend-tests.sh` (VEZHA-193) is the same for the floor check of `backend-tests.sh`, in `lint-rust` as well
+(about 30 s, no compile, no database). It runs the real script in a throw-away git repository with its own floor file
+(`plain 120`, `db 40`) and a fake `cargo` that prints canned `test result:` lines: a count equal to the floor passes, ONE test above it
+fails ("the floor lags", and the message names the exact line to set), a count below it fails, counts summed over binaries (equal and
+one above), zero tests, no `test result:` line, a failing test, both tiers (a lagging db floor is not excused by the plain tier; a lagging
+plain floor stops the run before the db tier starts), a missing plain line or floor file, and the `agent` line (not this script's
+business), every malformed floor file (a duplicated, non-numeric, zero-padded or 20-digit value fails; CRLF is read), and the slack switch: `FLOOR_SLACK` unset or 0 is strict, with 3 and 25 floor + slack passes and floor + slack + 1 fails, below the floor always fails, a non-number or three digits is refused before cargo runs. It pins that the script's default is `FLOOR_SLACK:-0`.
+
 Locally (Linux, or a Linux container with `protoc`; see "Running the scripts locally" for the container form):
 
 ```sh
@@ -239,8 +247,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee; the train-3 gate measured `plain 1167`, `db 901`, `agent 127` at 9d477b2; the train-4 gate measured `plain 1288` (1286 passed and the 2 failures of VEZHA-144, fixed in the gate fix: 1288), `db 977`, `agent 147` at e62bd37, which are the floors now committed; a higher count never fails and the script
-prints the line to raise the floor to). Each tier runs under GNU `timeout`
+`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee; the train-3 gate measured `plain 1167`, `db 901`, `agent 127` at 9d477b2; the train-4 gate measured `plain 1288` (1286 passed and the 2 failures of VEZHA-144, fixed in the gate fix: 1288), `db 977`, `agent 147` at e62bd37, which are the floors now committed; since VEZHA-193 a count ABOVE the floor fails the backend tiers too: the floor is raised in the commit that adds tests, the allowance is `FLOOR_SLACK` (default 0, strict), and the failure prints the line to set. THE RULE: on main (and the integration / gate branches) the floor equals the exact count; the integrator re-sets the floors in the merge commit after the last merge; any other branch or pull request may lag by at most FLOOR_SLACK (25 per tier, set in `ci.yml`, job `test-backend`), and a tier BELOW its floor fails everywhere. The agent script still only prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT`, 1200 s, and `VEZHA_CI_DB_TIMEOUT`, 2400 s: the database tier passed 1100 tests and took about 22 minutes on a hosted runner, which is why 1200 s timed it out on the run of 1794e329), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
 the workflow also sets `timeout-minutes` on every long step.
@@ -427,7 +434,41 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 | `fmt-agent.txt` | `<diff lines> rustfmt <file>`: the agent is not formatted yet | a file gets more diff lines in `cargo fmt --check`, or a clean file becomes unformatted |
 | `audit-backend.txt`, `audit-agent.txt` | `<RUSTSEC id> <crate>` plus the **reason** as comment lines above it; vulnerabilities, unmaintained, unsound and yanked | an (id, crate) pair is not listed |
 | `banned-crates.txt` | one crate name per line, the reason in the comment lines above it (required) | `Cargo.lock` of the backend or the agent lists the crate (checked by `audit-gate.sh` before `cargo audit`, no network needed) |
-| `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers) and `agent <n>` (the host agent): minimum passed tests | a tier ran fewer tests, none, or printed no `test result:` line |
+| `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers) and `agent <n>` (the host agent): the passed tests of the tier, raised in the commit that adds tests | a backend tier ran fewer tests than the floor, or more than the floor plus `FLOOR_SLACK` (0 on main, 25 on a branch, VEZHA-193), none, or printed no `test result:` line; the agent tier fails only below its floor |
+
+### Policy for `banned-crates.txt` (VEZHA-193)
+
+The list is a decision, not a scan result, so it has its own rules (the file's header says the same in short):
+
+- **Who may add an entry.** Any developer, in the commit that needs it, with a reason (below). It needs no
+  owner approval, because a new entry only makes the gate stricter. The gate fails when a lockfile lists the
+  crate, so the commit that adds the entry must already be free of it (`cargo tree -i <crate>` is empty in
+  `rust-backend/` and in `agent/`) or must remove the dependency in the same commit.
+- **Who may remove an entry.** Only the owner. A removal takes a crate back, which is the decision the list
+  exists to keep; it is not cleanup, and a dependency that "needs it again" is not a reason (that dependency
+  has to go, or the owner decides). The commit that removes a line names the owner's decision in its message
+  and in the tracker item.
+- **The reason is required and has a format.** Comment lines directly above the crate name, no blank line
+  between them (`baseline.py` refuses a name with no comment lines above it, and a blank line drops the
+  block): first the cause (an advisory id, or the decision: unmaintained, licence, a replacement), then what
+  replaced the crate and where (so a reader knows what to use instead), then what must not pull it in again or
+  who decides to take it back. One crate name per line, nothing else on the line, no duplicates. The gate
+  prints the reason lines in its failure message, so write them for the developer whose build just failed.
+- **Do not list the dependencies of a banned crate "to be safe".** `chrono` is banned; its own dependencies
+  (`iana-time-zone`, `android-tzdata`, ...) are not, because they cannot enter a lockfile without a crate
+  that needs them, and the chrono entry already stops chrono's route. Add such a crate only when it has come
+  back by another route. `iana-time-zone` is the case in point: it left both lockfiles with chrono
+  (VEZHA-52; none today). If a later change brings it back without chrono (another crate depending on it, a
+  driver feature), the developer either removes that dependency or adds `iana-time-zone` with a reason line
+  saying who pulled it in and why that is not accepted. A list that bans everything chrono once touched would
+  fail for crates that are fine on their own.
+- **Reason format, an example:**
+
+  ```
+  # <crate>: <RUSTSEC id or the decision> (<why>). Replaced by <what> (<where>).
+  # <what must not pull it in again / who decides to take it back>.
+  <crate>
+  ```
 
 The gates fail closed: a missing baseline file or a duplicated baseline entry is an error with one
 clear line, and `clippy-gate.sh` rejects a report that is empty, not cargo JSON, or has no successful
@@ -476,7 +517,8 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   already accepted crate is invisible, and so is a second yanked version.
 - **Test floors** (`test-floor.txt`, `agent` included) sum every `test result:` line (doc-tests and multiple
   binaries included). An equal count with different tests is not detected, and the "raise
-  the floor" notice does not fail, so the floors lag until someone raises them.
+  the floor" notice did not fail, so the floors lagged; since VEZHA-193 the backend tiers FAIL when the count is
+  more than `FLOOR_SLACK` above the floor: 0 on main, 25 on a branch or pull request (see "Zero-test floor" above).
 - **Agent lint coverage** is Linux without the `enigo` feature and without
   `cfg(windows/macos)` code.
 - **Rust version.** `ci/RUST_VERSION` also pins the lint set: a bump changes the clippy and fmt

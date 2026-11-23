@@ -1,12 +1,13 @@
-# Zero-test floor of scripts/ci/backend-tests.sh (VEZHA-50 QA round): the minimum number of
-# passed tests a tier must report, summed over all test binaries. A tier below its floor fails
-# (tests compiled out, a deleted module, a filter that matched nothing; the VEZHA-54 failure
-# class was a green job that ran none). More tests never fail.
+# Test floor of scripts/ci/backend-tests.sh (VEZHA-50 QA round, VEZHA-193): the number of passed tests a
+# tier must report, summed over all test binaries. A tier BELOW its floor fails (tests compiled out, a
+# deleted module, a filter that matched nothing; the VEZHA-54 failure class was a green job that ran none)
+# and, since VEZHA-193, so does a tier ABOVE it by more than `FLOOR_SLACK` (0 on main, 25 on a branch) in backend-tests.sh: the
+# floor is raised in the same commit that adds tests (the gate prints the exact line to set) and lowered
+# only in the commit that removes tests on purpose. scripts/ci/test-backend-tests.sh is the self-test.
 #   plain: `cargo test --workspace`   db: `cargo test -p vezha-backend -- --ignored`
-# Raise a floor when tests are added (the gate prints the exact line); lower it only in the
-# same commit that removes tests on purpose.
-plain 1288
-db 977
+plain 1624
+db 1240
 # agent (VEZHA-223): the host agent, `cargo test --locked` in agent/ (scripts/ci/agent-tests.sh), the
 # Unix-only tests included (Linux). It is not read by backend-tests.sh, which looks up only plain and db.
+# The agent script still only prints the line to raise the floor to.
 agent 147
