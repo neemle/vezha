@@ -61,7 +61,10 @@ async fn a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_d
         fixture.id("license_id").to_string(),
         fixture.id("spare_license_id").to_string(),
     );
-    // (what the licence's dates are, the SET of the licence, what the resolver finds)
+    // (what the licence's dates are, the SET of the licence, what the resolver finds). Since the
+    // BERSERK fix batch 1 a licence that is NOT in force today (ended, or starts tomorrow) does
+    // not release the previous assignment: the server keeps its Total licence (it used to have
+    // none, the original VEZHA-76 gap).
     let cases: [(&str, &str, Option<Level>); 4] = [
         (
             "its last valid day is today",
@@ -71,12 +74,12 @@ async fn a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_d
         (
             "it ended yesterday",
             "start_date = CURRENT_DATE - 60, end_date = CURRENT_DATE - 1",
-            None,
+            Some(Level::Total),
         ),
         (
             "it starts tomorrow",
             "start_date = CURRENT_DATE + 1, end_date = CURRENT_DATE + 31",
-            None,
+            Some(Level::Total),
         ),
         (
             "it starts today",
@@ -85,6 +88,7 @@ async fn a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_d
         ),
     ];
     for (label, set, expected) in cases {
+        let released = expected == Some(Level::L360);
         sql(
             &built,
             &format!("UPDATE licenses SET {set} WHERE id = '{spare}'"),
@@ -123,8 +127,8 @@ async fn a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_d
                 )
             )
             .await,
-            "0",
-            "{label}: nothing else is left open"
+            if released { "0" } else { "1" },
+            "{label}: the previous assignment is closed only when the new licence is in force today"
         );
         let found = licence_of(&built, server).await;
         assert_eq!(
@@ -132,7 +136,7 @@ async fn a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_d
             expected,
             "{label}: what the resolver finds today"
         );
-        if expected.is_some() {
+        if released {
             let (_, expires) = found.expect("a licence");
             let today = scalar(&built, "SELECT CURRENT_DATE::text").await;
             let end = scalar(
@@ -768,15 +772,16 @@ async fn a_deleted_owners_servers_leave_the_prometheus_scrape_of_a_member() {
 }
 
 /// VEZHA-76 debt "issue_license_to_server STILL activates the new assignment on the licence's
-/// start date (a future start date still leaves a gap: STILL OPEN, untested)". This pins what it
-/// does TODAY, as an owner note and not as a wish: the old assignment is closed today and the new
-/// one begins on the licence's own start day, so a licence issued with a start day in the future
-/// leaves the server unlicensed until then, and one that starts today leaves no gap. If the
-/// owner decides to close the gap, this test changes with the statement.
+/// start date (a future start date still leaves a gap)", settled by the BERSERK fix batch 1
+/// (the TL review of VEZHA-76): the old assignment is closed today only when the issued licence
+/// is in force today (`start <= today <= end`); a licence issued with a start day in the future
+/// (or already over) leaves the PREVIOUS assignment in force and is stored next to it, so the
+/// server keeps its licence today. Before, the old one was closed at once and the server was
+/// unlicensed until the new start day (the original bug, which the first version of this test
+/// pinned as an owner note).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_until_its_start_day()
- {
+async fn issuing_a_licence_that_starts_later_keeps_the_previous_licence_in_force_today() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let server = built
@@ -785,16 +790,30 @@ async fn issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_
         .expect("a database app")
         .id("server_id");
     let route = "/api/platform-admin/servers/{server_id}/issue-license";
-    for (label, start_days, end_days, expected) in [
-        ("starts today", 0, 30, Some(Level::L720)),
-        ("starts in five days", 5, 35, None),
+    let open_rows = "SELECT count(*)::text FROM server_license_assignments \
+                     WHERE server_id = '{server_id}' AND deactivated_at IS NULL";
+    // (label, level, start day offset, end day offset, resolver today, open rows afterwards)
+    for (label, level, start_days, end_days, expected, open) in [
+        // in force today: replaces the fixture's Total, which is closed
+        ("starts today", "Level720", 0, 30, Some(Level::L720), "1"),
+        // starts in five days: the 720 above stays in force, the new row waits next to it
+        (
+            "starts in five days",
+            "Total",
+            5,
+            35,
+            Some(Level::L720),
+            "2",
+        ),
+        // already over: not in force, the 720 stays, the new row is stored
+        ("ended yesterday", "Total", -40, -1, Some(Level::L720), "3"),
     ] {
         let day = |n: i32| format!("SELECT (CURRENT_DATE + {n})::text");
         let (start, end) = (
             scalar(&built, &day(start_days)).await,
             scalar(&built, &day(end_days)).await,
         );
-        let body = format!(r#"{{"level":"Level720","startDate":"{start}","endDate":"{end}"}}"#);
+        let body = format!(r#"{{"level":"{level}","startDate":"{start}","endDate":"{end}"}}"#);
         let issued = call(&built, Some(Who::Admin), "POST", route, Some(&body)).await;
         assert_eq!(
             issued.status,
@@ -806,8 +825,8 @@ async fn issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_
             scalar(
                 &built,
                 &format!(
-                    "SELECT (activates_at = '{start}' AND deactivated_at IS NULL)::text \
-                     FROM server_license_assignments WHERE server_id = '{{server_id}}' \
+                    "SELECT (count(*) = 1)::text FROM server_license_assignments \
+                     WHERE server_id = '{{server_id}}' AND activates_at = '{start}' \
                      AND deactivated_at IS NULL"
                 )
             )
@@ -816,9 +835,14 @@ async fn issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_
             "{label}: the new assignment begins on the licence's start day"
         );
         assert_eq!(
+            scalar(&built, open_rows).await,
+            open,
+            "{label}: the previous assignment is closed only when the issued licence is in force today"
+        );
+        assert_eq!(
             licence_of(&built, server).await.map(|(level, _)| level),
             expected,
-            "{label}: what the resolver finds today"
+            "{label}: what the resolver finds today (never no licence)"
         );
     }
 }
@@ -851,4 +875,156 @@ async fn stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_b
         "no count and no SQL in the answer: {}",
         failed.text()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// BERSERK fix batch 1, VEZHA-76 TL: the previous assignment is released only when the new
+// licence is in force today
+// ---------------------------------------------------------------------------------------------
+
+/// The licence the DEFAULT create route makes (`POST /api/platform-admin/licenses` with no
+/// `startDate`: it starts TOMORROW) is assigned to web, which holds the fixture's Total licence:
+/// the answer is 201, the server keeps its Total licence today (the resolver finds it, the old
+/// row is still open) and the new row waits next to it. Before the fix the old row was closed
+/// and the server had no licence today (the original VEZHA-76 gap, through the real create route).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_from_the_default_create_route_starts_tomorrow_and_the_server_keeps_its_licence_today()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (server, owner, total) = (
+        fixture.id("server_id"),
+        fixture.id("owner_user_id"),
+        fixture.id("license_id").to_string(),
+    );
+    let created = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        "/api/platform-admin/licenses",
+        Some(&format!(
+            r#"{{"customerId":"{owner}","level":"Level360","durationMonths":12}}"#
+        )),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let new_id = created.json()["id"].as_str().expect("an id").to_string();
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT (start_date = CURRENT_DATE + 1)::text FROM licenses WHERE id = '{new_id}'"
+            )
+        )
+        .await,
+        "true",
+        "the default create route starts the licence tomorrow"
+    );
+    assert_eq!(
+        licence_of(&built, server).await.map(|(level, _)| level),
+        Some(Level::Total)
+    );
+    let body = format!(r#"{{"licenseId":"{new_id}"}}"#);
+    let assigned = call(&built, Some(Who::Owner), "POST", ASSIGNMENTS, Some(&body)).await;
+    assert_eq!(assigned.status, StatusCode::CREATED, "{}", assigned.text());
+    // the server still has a licence today: the old Total one
+    assert_eq!(
+        licence_of(&built, server).await.map(|(level, _)| level),
+        Some(Level::Total),
+        "the server keeps its licence today"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT (count(*) = 1)::text FROM server_license_assignments \
+                 WHERE server_id = '{{server_id}}' AND license_id = '{total}' \
+                 AND deactivated_at IS NULL"
+            )
+        )
+        .await,
+        "true",
+        "the previous assignment is still open"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT (count(*) = 1)::text FROM server_license_assignments \
+                 WHERE server_id = '{{server_id}}' AND license_id = '{new_id}' \
+                 AND deactivated_at IS NULL"
+            )
+        )
+        .await,
+        "true",
+        "the new assignment is stored and waits for the licence's start day"
+    );
+}
+
+/// A licence that is paused, cancelled or deleted does not license the server today, so
+/// assigning it keeps the previous assignment (201, nothing closed, the resolver still finds
+/// Total). Each case re-assigns the long Total licence afterwards (in force: it releases every
+/// other open row) and resets the spare licence.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_paused_cancelled_or_deleted_licence_does_not_release_the_previous_assignment() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let server = fixture.id("server_id");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    for (label, set) in [
+        ("paused", "paused_at = NOW(), pause_reason = 'qa'"),
+        ("cancelled", "is_active = FALSE, cancelled_at = NOW()"),
+        ("deleted", "deleted_at = NOW()"),
+    ] {
+        sql(
+            &built,
+            &format!("UPDATE licenses SET {set} WHERE id = '{spare}'"),
+        )
+        .await;
+        let body = format!(r#"{{"licenseId":"{spare}"}}"#);
+        let assigned = call(&built, Some(Who::Owner), "POST", ASSIGNMENTS, Some(&body)).await;
+        assert_eq!(
+            assigned.status,
+            StatusCode::CREATED,
+            "{label}: {}",
+            assigned.text()
+        );
+        assert_eq!(
+            licence_of(&built, server).await.map(|(level, _)| level),
+            Some(Level::Total),
+            "{label}: the server keeps its licence today"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM server_license_assignments \
+                     WHERE server_id = '{{server_id}}' AND license_id = '{total}' \
+                     AND deactivated_at IS NULL"
+                )
+            )
+            .await,
+            "1",
+            "{label}: the previous assignment is still open"
+        );
+        // reset: the spare licence is in force again, the Total one is assigned again
+        sql(
+            &built,
+            &format!(
+                "UPDATE licenses SET paused_at = NULL, pause_reason = NULL, is_active = TRUE, \
+                 cancelled_at = NULL, deleted_at = NULL WHERE id = '{spare}'"
+            ),
+        )
+        .await;
+        let body = format!(r#"{{"licenseId":"{total}"}}"#);
+        let back = call(&built, Some(Who::Owner), "POST", ASSIGNMENTS, Some(&body)).await;
+        assert_eq!(back.status, StatusCode::CREATED, "{label}: {}", back.text());
+    }
 }

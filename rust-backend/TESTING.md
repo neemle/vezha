@@ -4556,6 +4556,29 @@ queued behind a lock in `pg_stat_activity`, polled, bounded by the suite's progr
 the join has not finished and commits (the holder must not be the watching session: a session inside a
 transaction reads one stale `pg_stat_activity` snapshot for the whole transaction). Passed in the full filtered run.
 
+#### BERSERK fix batch 1 (VEZHA-164 TL minors)
+
+(a) The start-up schema block that builds `idx_licenses_one_trial_per_customer` caught `unique_violation OR duplicate_table`, raised
+a WARNING that blamed only a concurrent start-up (a `unique_violation` also comes from a customer that already holds two trial
+rows), and nobody reads a database notice. Now: the warning names the SQLSTATE and both causes, and after the script
+`report_missing_trial_index` (`main.rs`, called by `apply_migration` for the business database and by the business-api start-up)
+reads `pg_indexes` and logs an ERROR (`tracing::error!`, never fails the start-up) when the index is still absent. Test:
+`a_startup_that_could_not_build_the_trial_index_logs_an_error_and_a_full_one_says_nothing` (`grpc_ingress_tests/berserk_s2g2_tests.rs`:
+index present -> not absent, no ERROR; index dropped and two marked trials of one customer -> the schema script still succeeds,
+the helper reports absent and an ERROR line is captured; the duplicates removed and the script run again -> index back, no new
+ERROR). Red check: with the helper's absence branch disabled (`if false && ...`) the test fails at "the index could not be built:
+reported absent". The helper did not exist before, so "old code" is the disabled branch.
+
+(b) The refusal of a trial held by another server is still the unknown-licence answer (404 `0x00080039` `license not found`). A
+distinct answer is NOT cheap: the statement returns no row for both causes, telling them apart needs a second statement (or a
+second branch in the CTE), and the answer is pinned by `a_trial_licence_is_refused_to_a_second_server_over_the_route_while_the_first_holds_it`
+and described in the ticket as "the way an unknown licence is"; a new code or text changes the wire contract. Left, owner note.
+
+Found, not caused by this batch (no join code was touched): `grpc_ingress_tests::a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster_without_error`
+fails on its own in 2 of 3 runs ("round N: licences", 1 against 2): it expects the join of the second cluster to mint a trial for
+the same owner next to the first cluster's join, which the one-trial-per-customer rule (VEZHA-164) now allows only once. Needs the
+test's expectation reconciled with the rule (or `forget_trials` made to cover it); left for the owner of the VEZHA-164 tests.
+
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 
 The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
@@ -10194,6 +10217,45 @@ when the two differ (trivial, in the new test only); the round-1 tests keep thei
 (a run that crosses the database's midnight can still flake them; recorded, not guarded). The one
 uncovered LLVM region of the handler is not on a line the run wrote.
 
+#### BERSERK fix batch 1 (VEZHA-76 TL MAJOR): the previous assignment is released only when the new licence is in force today
+
+The TL review found the gap again through the front door: `create_license` defaults `start_date` to `CURRENT_DATE + 1`, and
+the assign statement closed the server's previous assignment with `CURRENT_DATE` whatever the NEW licence's dates (or state)
+were. Assigning a licence created through the default route left the server with NO licence today (the original bug, the
+resolver ignores a licence whose `start_date` is in the future); the same for a paused, cancelled, deleted or expired licence,
+and for `issue_license_to_server` with a future (or already over) start date.
+
+Decision (orchestrator default, pending the owner's veto): the previous assignment is closed ONLY when the new licence is in
+force today. Otherwise the answer is still 201 (an existing test accepts such a licence), the new assignment is stored
+(`activates_at = CURRENT_DATE`; the licence's own start date gates it in the resolver) and the previous one STAYS in force.
+The predicate is one SQL fragment, `licence_in_force_today!("nl")` (`is_active`, not paused, not cancelled, not deleted,
+`start_date <= CURRENT_DATE <= end_date`: the licence-side conditions of `licence_resolver::in_force`, on the database's date),
+used by `ASSIGN_LICENSE_SQL`'s `released` step; `ISSUE_LICENSE_SQL` checks `$5 <= CURRENT_DATE <= $7` (the licence is created in
+the same statement, so it is neither paused nor cancelled). Swagger unchanged.
+
+KNOWN LIMIT (owner decision owed): the previous assignment is not closed when the new licence later starts. The resolver reads
+`deactivated_at IS NOT NULL` as a flag, not a date, and `deactivated_at` has other readers (`deactivated` in two loaders, the
+pending label, the trial-held check, the `released` steps), so a scheduled release needs a date-aware `deactivated_at` (or an
+`ends_at` column): a migration plus resolver change, not done here. Until then both assignments license the server from the new
+start day and the HIGHER level wins (a lower-level replacement does not lower the server's level until the old one is ended by a
+cancel/delete of its licence or a later assignment of a licence that is in force).
+
+Pins changed deliberately (`berserk_s2g2_tests.rs`): `a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_dates`
+(a licence that ended yesterday or starts tomorrow: the resolver now finds the server's Total licence and one row stays open,
+instead of "no licence"); `issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_until_its_start_day` is
+replaced by `issuing_a_licence_that_starts_later_keeps_the_previous_licence_in_force_today` (starts today / in five days /
+ended yesterday: open rows 1 / 2 / 3, resolver 720 throughout, never none). New: `a_licence_from_the_default_create_route_starts_tomorrow_and_the_server_keeps_its_licence_today`
+(the licence is made through `POST /api/platform-admin/licenses` with no `startDate`, assigned by the owner: 201, the resolver
+still finds Total, the old row open, the new row waiting) and `a_paused_cancelled_or_deleted_licence_does_not_release_the_previous_assignment`.
+Also changed: `the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` steps 4 and 5 (a future, ended, paused,
+cancelled or soft-deleted licence: 201 as before, but one more OPEN row each time instead of exactly the new one).
+
+Red on the old code (throwaway build with the release condition of both statements replaced by `TRUE`): the two new tests,
+`a_licence_assigned_today_...` ("it ended yesterday": 0 open rows against 1), `issuing_a_licence_that_starts_later_keeps_...`
+(1 open row against 2) and `the_one_statement_keeps_...` all red; green on the fix. The first mutation of the two statements was
+made at once, so a test that only catches one of them was not separated (the assign tests and the issue test each name their own
+route, so each fails on its own statement).
+
 ### VEZHA-75 BERSERK: `onlineServers` of the cluster stats is the connected, unpaused agents
 
 **Status of the decision: an ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1, rulebook 0.22). The
@@ -10276,6 +10338,51 @@ count above is the measured one, 9/9 is expected, not claimed.
 ranges): `get_cluster_stats` online block 6/6 lines, 8/8 regions. The `map_err` of the server-list
 statement is now covered by `stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_be_read`
 (measured, not only written). No production change.
+
+#### BERSERK fix batch 1 (VEZHA-75 TL BLOCKER): "online" is read from SHARED state, not from the process's hub
+
+The TL review of the run branch found that the hub definition above counts 0 for every cluster in production: the
+agent hub is per process; in `stack/stack.yml` the agents connect to `MODE: ingress` (traefik `PathPrefix(/vezha.v1.AgentControl)`)
+while `/api/clusters/{id}/stats` is served by `MODE: business-api`, whose hub is empty.
+
+Now: `onlineServers` = the servers of the cluster with `NOT platform_paused` AND `servers.last_seen_at` newer than the
+cluster's own `offline_threshold_seconds` (120 by default), one SQL statement (`ONLINE_SERVERS_SQL`, `get_cluster_stats`).
+No existing threshold constant exists for this (the 30 s `LAST_SEEN_REFRESH_INTERVAL` is the refresh period, not a threshold),
+so the cluster's own setting is reused: it is exactly what the pre-VEZHA-75 `last_seen_at` fallback used, so the setting plays
+a part in the count again. `last_seen_at` is written by the agent hello and by the ingress presence refresh (`LastSeenRefresher`,
+at most every 30 s per live stream, VEZHA-173), in whichever process holds the stream. The metrics database is not read; the
+hub is not read. The in-memory store has no stats route (500 `no database`), so there is no mode in which the hub would be the
+truth and no hub fallback was kept.
+
+Consequences, stated: a server whose stream ended still counts until its `last_seen_at` is older than the threshold (up to
+`offline_threshold_seconds`, default 120 s; before the hub definition the same lag existed); a threshold set below ~30 s can make
+a connected server flap, as before VEZHA-75; a `last_seen_at` in the future counts (the characterization fixture has web-01
+one day ahead). The two stats snapshots `stats_as_viewer` and `stats_counts_servers_online_from_the_metrics_database` read
+**1** now (web-01 fresh, db-01 paused) instead of the hub's 0.
+
+The platform-admin dashboard snapshot (`build_admin_dashboard_snapshot_db`) is NOT unified: it is another route with its own,
+platform-wide metric-sample definition pinned by `dashboard_with_a_metrics_database_counts_online_servers`, and the ticket
+text limits the change to the counters derived from the cluster-stats helper. Unifying (one helper over `servers JOIN clusters`)
+is the follow-up; it owes an owner decision and a flip of that snapshot.
+
+Tests (`http_characterization_clusters_tests.rs`, DB tier; the old hub-based test is replaced):
+`online_servers_is_the_unpaused_servers_seen_within_the_threshold_with_or_without_a_metrics_database` (paused-but-fresh,
+un-paused, paused while seen, 90 s / 110 s against a 100 s threshold, never seen, a fresh server of another cluster; both
+modes compared; the API's hub asserted empty throughout),
+`online_servers_counts_an_agent_connected_to_another_process_and_ignores_the_local_hub` (the agent registered in ANOTHER
+`AgentHub` than the API's with a fresh `last_seen_at`: 1; the column stale after the stream ended: 0; a registration in the
+API's own hub on a stale row: still 0) and `the_other_stats_fields_do_not_depend_on_the_online_servers`.
+`stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_be_read` (berserk_s2g2) still holds: the count statement
+reads `platform_paused`. Swagger unchanged.
+
+Red on the old code (one throwaway build of the committed tests with the pre-fix hub block of `get_cluster_stats` put back, plus the
+mutations named under VEZHA-76 and VEZHA-164 below, then removed): `online_servers_is_the_unpaused_servers_seen_within_the_threshold_...`
+reads `[0, 0, 0, 0, 0, 0, 0, 0, 0]` against `[1, 1, 2, 1, 2, 2, 1, 0, 0]` (the API's hub is empty, exactly the production
+situation), `online_servers_counts_an_agent_connected_to_another_process_...` reads 0 against 1, and
+`the_other_stats_fields_do_not_depend_on_the_online_servers` red. All three green on the fix.
+
+Owing: the dashboard definition (above); no test runs a real ingress and a real business-api as two processes (the two-hub test
+stands for it); the up-to-`offline_threshold_seconds` lag after a disconnect is documented, not pinned by a test.
 
 ### VEZHA-70 BERSERK: cluster invitations are accepted at sign-in, duplicates are refused
 

@@ -198,3 +198,63 @@ async fn the_startup_script_survives_two_marked_trials_of_one_customer_and_the_j
         "the statement's own NOT EXISTS mints no third trial"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_startup_that_could_not_build_the_trial_index_logs_an_error_and_a_full_one_says_nothing()
+{
+    // BERSERK fix batch 1 (VEZHA-164 TL): the schema block downgrades a failure to build the
+    // index to a database WARNING nobody reads. After the script the start-up checks pg_indexes
+    // and logs an ERROR (never fails) when the index is still absent; with the index there, no
+    // error. The failure here is the one the block's `unique_violation` arm names: a customer
+    // that already holds two marked trials.
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let errors = || {
+        logs.text()
+            .lines()
+            .filter(|l| {
+                l.contains("ERROR")
+                    && l.contains("idx_licenses_one_trial_per_customer is ABSENT after")
+            })
+            .count()
+    };
+    let world = World::create().await;
+    let owner = world.id("owner_reject");
+    // the schema built the index: nothing absent, nothing logged
+    let before = errors();
+    assert!(!crate::report_missing_trial_index(&world.db).await);
+    assert_eq!(errors(), before, "the index exists: no error");
+
+    world
+        .exec("DROP INDEX idx_licenses_one_trial_per_customer")
+        .await;
+    for _ in 0..2 {
+        world
+            .exec(&format!(
+                "{NEW_TRIAL} VALUES ('{}', '{owner}', 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, '{owner}', TRUE)",
+                Uuid::new_v4()
+            ))
+            .await;
+    }
+    world.exec(crate::BUSINESS_SCHEMA_SQL).await; // does not fail: the block warns
+    assert!(
+        crate::report_missing_trial_index(&world.db).await,
+        "the index could not be built: reported absent"
+    );
+    assert!(
+        errors() > before,
+        "an ERROR line names the absent index: {}",
+        logs.text()
+    );
+
+    // the duplicates are removed, the next start-up builds the index: no further error
+    world
+        .exec(&format!(
+            "DELETE FROM licenses WHERE customer_id = '{owner}' AND is_trial"
+        ))
+        .await;
+    world.exec(crate::BUSINESS_SCHEMA_SQL).await;
+    let after_first = errors();
+    assert!(!crate::report_missing_trial_index(&world.db).await);
+    assert_eq!(errors(), after_first, "the index is back: no new error");
+}
