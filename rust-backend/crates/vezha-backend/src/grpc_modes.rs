@@ -3641,6 +3641,13 @@ impl GrpcRuntimeState {
         self
     }
 
+    /// TEST-ONLY: the trusted-proxy set this runtime places a hello by (the wiring tests of
+    /// `main.rs` read what the process builder put there).
+    #[cfg(test)]
+    pub(crate) fn trusted_proxies(&self) -> &crate::client_ip::TrustedProxies {
+        &self.trusted_proxies
+    }
+
     /// TEST-ONLY: this runtime with a bound of its own for the database part of an
     /// unauthenticated enrolment call (VEZHA-251).
     #[cfg(test)]

@@ -246,6 +246,8 @@ mod ws_origin_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;
 #[cfg(test)]
+mod trusted_proxies_wiring_tests;
+#[cfg(test)]
 mod ws_session_recheck_tests;
 
 /// The latest agent version the server is aware of. When an agent's reported
@@ -2364,7 +2366,51 @@ fn trusted_proxies_from_lookup(
         trusted_proxy_networks = proxies.len(),
         "agent ingress: the client address of a hello is the TCP peer, or behind a trusted proxy the right-most untrusted X-Forwarded-For entry"
     );
+    // one line each, at start (VEZHA-161 TL review, F3 and F4): an operator who trusts a public
+    // network, or who runs a proxy chain on the default networks, should see it
+    if let Some(line) = proxies.public_networks_warning() {
+        warn!("{line}");
+    }
+    if let Some(line) = proxy_chain_warning_from_lookup(lookup) {
+        warn!("{line}");
+    }
     Ok(Arc::new(proxies))
+}
+
+/// [`client_ip::proxy_chain_warning`] for the environment's `TRUSTED_PROXY_COUNT` and
+/// `TRUSTED_PROXY_CIDRS`. A malformed count is reported by the guards that own it: no line here.
+fn proxy_chain_warning_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let count = client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())
+        .unwrap_or(0);
+    client_ip::proxy_chain_warning(count, lookup(client_ip::TRUSTED_PROXY_CIDRS_KEY).as_deref())
+}
+
+/// The runtime of `MODE=enrollment` (`ingress_guard` is `None`) and of `MODE=ingress`. Only the
+/// ingress places a hello, so only the ingress reads `TRUSTED_PROXY_CIDRS` (VEZHA-161 TL review,
+/// F5): the enrolment service does not use it and does not stop on a malformed value. The one
+/// builder both modes go through, so that a test starts it as the process does.
+#[allow(clippy::too_many_arguments)]
+fn grpc_runtime_from_parts(
+    pool: PgPool,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+    geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    redis_conn: Option<redis::aio::ConnectionManager>,
+    nats_client: Option<async_nats::Client>,
+    enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
+    ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<grpc_modes::GrpcRuntimeState, String> {
+    let mut state =
+        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
+    if let Some(guard) = enrolment_guard {
+        state = state.with_enrolment_guard(guard);
+    }
+    if let Some(guard) = ingress_guard {
+        state = state
+            .with_ingress_guard(guard)
+            .with_trusted_proxies(trusted_proxies_from_lookup(lookup)?);
+    }
+    Ok(state)
 }
 
 async fn build_grpc_runtime_state(
@@ -2379,17 +2425,17 @@ async fn build_grpc_runtime_state(
     let redis_conn = connect_redis().await;
     let nats_settings = load_nats_settings()?;
     let nats_client = connect_nats_at(&nats_settings).await;
-    let mut state =
-        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client)
-            .with_trusted_proxies(
-                trusted_proxies_from_lookup(&env_lookup).map_err(|m| anyhow!(m))?,
-            );
-    if let Some(guard) = enrolment_guard {
-        state = state.with_enrolment_guard(guard);
-    }
-    if let Some(guard) = ingress_guard {
-        state = state.with_ingress_guard(guard);
-    }
+    let state = grpc_runtime_from_parts(
+        pool,
+        agent_hub,
+        geoip_reader,
+        redis_conn,
+        nats_client,
+        enrolment_guard,
+        ingress_guard,
+        &env_lookup,
+    )
+    .map_err(|m| anyhow!(m))?;
     Ok(Arc::new(state))
 }
 
@@ -2416,17 +2462,17 @@ async fn start_embedded_grpc(
         state.client_ip.trusted_proxy_count(),
     ));
     let grpc_state = Arc::new(
-        grpc_modes::GrpcRuntimeState::new(
+        grpc_runtime_from_parts(
             pool,
             agent_hub,
             state.geoip_reader.clone(),
             state.redis_conn.clone(),
             state.nats_client.clone(),
+            None,
+            Some(ingress_guard),
+            &env_lookup,
         )
-        .with_ingress_guard(ingress_guard)
-        .with_trusted_proxies(
-            trusted_proxies_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?,
-        ),
+        .map_err(|message| anyhow!(message))?,
     );
     tokio::spawn(async move {
         if let Err(e) =
