@@ -19971,6 +19971,74 @@ fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiEr
     }))
 }
 
+/// Code of the 503 the remote-session gate answers when it cannot read the server's paused flag
+/// or its licence (VEZHA-146): the gate fails closed, it never opens a session on a guess.
+const ERR_REMOTE_SESSION_GATE_UNAVAILABLE: u64 = 0x000B0011;
+
+/// The gate of the three remote-control sessions (terminal, VNC, docker exec; VEZHA-146, an
+/// orchestrator default pending owner veto, see TESTING.md): the server must not be paused by the
+/// platform (403 `0x000B000F`) and its effective licence must be in force (403 `0x000B0010`: no
+/// active licence is the Free level, which has no remote control). It runs after the role gate
+/// and the input checks and BEFORE the upgrade, so a refused attempt starts nothing, registers
+/// nothing and writes no audit open row. Decided by the same resolver as the agent handshake
+/// (`try_effective_license_level`) and the stored `servers.platform_paused`; a lookup that FAILS
+/// is a 503 (`ERR_REMOTE_SESSION_GATE_UNAVAILABLE`), never an open session. No account is exempt
+/// (a platform admin passes the role gate as before, not this one: the Total gate of the
+/// forensics routes has no exemption either). With no database (dev and tests only) the licence
+/// is not enforced, as in `require_total_license`; the in-memory store's paused flag still is.
+async fn require_remote_session_allowed(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
+    let Some(ref pool) = state.business_db else {
+        let store = state.store.read().await;
+        return match store.servers.get(&server_id) {
+            Some(server) if server.platform_paused => Err(ApiError::forbidden(
+                0x000B000F,
+                "Remote-control sessions are not available on a paused server",
+            )),
+            Some(_) => Ok(()),
+            None => Err(ApiError::not_found(0x00030025, "Server not found")),
+        };
+    };
+    let client_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*client_guard;
+    let unavailable = || {
+        ApiError::service_unavailable(
+            ERR_REMOTE_SESSION_GATE_UNAVAILABLE,
+            "remote-control availability temporarily unavailable",
+        )
+    };
+    let paused = match client
+        .query_opt(
+            "SELECT platform_paused FROM servers WHERE id = $1",
+            &[&server_id],
+        )
+        .await
+    {
+        Ok(Some(row)) => row.get::<_, bool>("platform_paused"),
+        Ok(None) => return Err(ApiError::not_found(0x00030024, "Server not found")),
+        Err(err) => {
+            warn!(%server_id, error = %error_chain(&err), "paused lookup failed; answering 503");
+            return Err(unavailable());
+        }
+    };
+    if paused {
+        return Err(ApiError::forbidden(
+            0x000B000F,
+            "Remote-control sessions are not available on a paused server",
+        ));
+    }
+    match try_effective_license_level(client, server_id).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(ApiError::forbidden(
+            0x000B0010,
+            "An active license is required for remote-control sessions on this server",
+        )),
+        Err(err) => {
+            warn!(%server_id, error = %error_chain(&err), "license lookup failed; answering 503");
+            Err(unavailable())
+        }
+    }
+}
+
 // ───── WebSocket: Terminal ─────
 
 async fn ws_terminal(
@@ -19991,6 +20059,9 @@ async fn ws_terminal(
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
     let server_cluster = verify_server_admin_access(&state, server_id, &auth).await?;
+    // VEZHA-146: a paused or unlicensed server opens no session; before the upgrade, so before
+    // the TerminalOpen row too.
+    require_remote_session_allowed(&state, server_id).await?;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
@@ -20093,6 +20164,9 @@ async fn ws_vnc(
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
     // Remote control requires Admin/Owner per product policy.
     let cluster_id = verify_server_admin_access(&state, server_id, &auth).await?;
+    // VEZHA-146: a paused or unlicensed server opens no session; before the upgrade, so before
+    // the VncOpen row too.
+    require_remote_session_allowed(&state, server_id).await?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
@@ -20206,6 +20280,9 @@ async fn ws_docker_exec(
     // every other refusal of this route is), and no session, no start command and no NATS
     // message exists for it. The id becomes an argument of `docker exec` on the host (VEZHA-196).
     validate_container_id(&container_id)?;
+    // VEZHA-146: a paused or unlicensed server opens no session; after the input check (a bad id
+    // keeps its 400), before the upgrade, so before the DockerExecOpen row too.
+    require_remote_session_allowed(&state, server_id).await?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();

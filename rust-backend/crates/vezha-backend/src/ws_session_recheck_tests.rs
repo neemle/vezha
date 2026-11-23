@@ -1458,9 +1458,15 @@ impl DatabaseWorld {
             "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES \
                ('{cluster}', '{owner}', 'c', 300), ('{other_cluster}', '{other_owner}', 'other', 300); \
              INSERT INTO servers (id, cluster_id, name) VALUES ('{server}', '{cluster}', 's'); \
+             INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
+               VALUES ('{licence}', '{owner}', 'Level360', '2020-01-01', 12, '2099-12-31', '{owner}'); \
+             INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
+               VALUES (gen_random_uuid(), '{server}', '{licence}', '2020-01-01'); \
              INSERT INTO cluster_members (cluster_id, user_id, role) VALUES \
                ('{cluster}', '{admin}', 'Admin'), ('{cluster}', '{manager}', 'Manager'), \
                ('{cluster}', '{viewer}', 'Viewer'), ('{cluster}', '{grant_viewer}', 'Viewer')",
+            // a licence in force: the remote-control sessions need one since VEZHA-146
+            licence = Uuid::new_v4(),
             owner = users["owner"],
             other_owner = users["other_owner"],
             admin = users["admin"],
