@@ -1582,6 +1582,14 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   is pinned by the two added snapshots, which run on the in-process NATS that answers for any server;
   plain: `the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs`
   (every handler calls its own gate, after the role gate and before anything is validated or sent).
+  QA additions (VEZHA-129): plain `the_platform_admin_exemption_is_only_the_request_claim_and_only_on_the_integrity_gate`
+  (the exemption is exactly `if auth.is_admin { return Ok(()) }` in `require_integrity_license`, ahead of the licence
+  read; the shared check and the forensics gate never read the caller); DB
+  `integrity_licence_exemption_needs_a_verified_admin_claim_and_an_account_in_good_standing` (suite 5: on db-01, over
+  the twelve integrity routes, a cluster Owner whose STORED `is_admin` flag is set but whose token has no verified admin
+  claim, or plain roles, is refused with the integrity licence text; a BLOCKED or DELETED platform admin with a valid
+  admin token is refused for the account, `0x00010017` / `0x00010016`, never reaching the licence gate; no agent
+  command, no audit row).
 - **Mail.** `Env::Mail(mode)` configures `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` /
   `SMTP_PASS` / `SMTP_FROM` (the production configuration) for the SMTP stub in
   `Accept`, `RefuseRecipient`, `RefuseMessage`, `RefuseLogin` or `Drop` mode; the

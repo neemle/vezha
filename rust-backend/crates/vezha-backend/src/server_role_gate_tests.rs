@@ -1210,3 +1210,44 @@ fn the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_k
         "one place builds the licence refusal, for both gates"
     );
 }
+
+/// VEZHA-129 QA: the platform-admin exemption lives in ONE place and is exactly the request's
+/// `auth.is_admin` (the verified token claim, as `require_license_of_cluster_owner_db`): the
+/// integrity gate returns early on it and otherwise goes through the shared check with the
+/// integrity text; the forensics gate and the shared check never look at the caller. A change
+/// that widens the exemption (any other test of `auth`, the stored flag, `true`), moves it
+/// after the licence read, or lets the forensics gate or the shared check read `auth`, fails here.
+#[test]
+fn the_platform_admin_exemption_is_only_the_request_claim_and_only_on_the_integrity_gate() {
+    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let source = &full[..full
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("the tests module of main.rs")];
+    let function = |name: &str| -> String {
+        let at = source
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("no async fn {name}"));
+        source[at..].split("\n}\n").next().unwrap().to_string()
+    };
+    let integrity = function("require_integrity_license");
+    let compact: String = integrity.split_whitespace().collect();
+    assert!(
+        compact.contains("{ifauth.is_admin{returnOk(());}require_total_license_or_refuse(state,server_id,INTEGRITY_LICENSE_REFUSAL).await"),
+        "the integrity gate is `if auth.is_admin {{ return Ok(()) }}`, then the shared check with the \
+         integrity text, and nothing else: {integrity}"
+    );
+    assert_eq!(
+        integrity.matches("auth").count(),
+        2,
+        "the exemption reads `auth` once (plus the parameter): {integrity}"
+    );
+    for name in ["require_total_license", "require_total_license_or_refuse"] {
+        let body = function(name);
+        for caller_test in ["auth", "is_admin", "is_platform_admin", "user_id"] {
+            assert!(
+                !body.contains(caller_test),
+                "{name} looks at the caller ({caller_test}): the forensics gate has no exemption"
+            );
+        }
+    }
+}

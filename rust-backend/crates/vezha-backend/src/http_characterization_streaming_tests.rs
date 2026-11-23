@@ -12200,6 +12200,143 @@ async fn integrity_read_routes_refuse_a_viewer_and_send_the_agent_nothing() {
     );
 }
 
+/// VEZHA-129 QA: the integrity licence exemption belongs to the platform admin of THIS request
+/// (`auth.is_admin`, the verified token claim) and to nobody else, and it sits behind the sign-in
+/// and the account standing. On server db-01 (no Total licence) over all twelve integrity routes:
+/// (1) a cluster Owner whose STORED `is_admin` flag is set but whose token carries no verified
+/// admin claim (a token with no `realm_access`, or one with plain roles) is NOT exempt and gets
+/// the integrity licence refusal; (2) a BLOCKED or DELETED platform admin with a valid admin
+/// token is refused for the account, never reaching the licence gate; (3) a refused call sends
+/// the agent nothing and leaves no audit row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_licence_exemption_needs_a_verified_admin_claim_and_an_account_in_good_standing()
+{
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let fixture = built.fixture.as_ref().unwrap();
+    let mut routes: Vec<(&str, String, Option<&str>)> = Vec::new();
+    for route in INTEGRITY_WRITES
+        .iter()
+        .filter(|r| is_integrity_route(r.path))
+    {
+        routes.push((
+            route.method,
+            route.path.replace("{server_id}", "{db_server_id}"),
+            route.body,
+        ));
+    }
+    for route in INTEGRITY_READS
+        .iter()
+        .filter(|r| is_integrity_route(r.path))
+    {
+        routes.push((
+            "GET",
+            route.path.replace("{server_id}", "{db_server_id}"),
+            None,
+        ));
+    }
+    assert_eq!(routes.len(), 12, "the twelve integrity routes");
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha129-qa")
+        .await
+        .expect("connect");
+    let audit_before = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    let send = |token: String, method: &str, path: &str, body: Option<&str>| {
+        let mut request = super::http_harness::TestRequest::new(method, &fixture.resolve(path))
+            .client_ip(&next_client_ip())
+            .bearer(&token);
+        if let Some(body) = body {
+            request = request.json_body(&fixture.resolve(body));
+        }
+        built.app.fetch(request)
+    };
+
+    // (1) the stored flag alone is nothing: the Owner of the cluster, flag set, two kinds of
+    // token that carry no verified admin claim
+    let owner = fixture.id("owner_user_id");
+    client
+        .execute(
+            "UPDATE app_users SET is_admin = TRUE WHERE id = $1",
+            &[&owner],
+        )
+        .await
+        .expect("set the stored flag of the owner");
+    let no_claim = token_spec(Who::Owner, Some(fixture)).no_realm_access();
+    for (method, path, body) in &routes {
+        let token = built.app.stub.mint(&no_claim);
+        let response = send(token, method, path, *body).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000D0032")),
+            "stored flag, no claim: {method} {path}: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.json()["error"],
+            INTEGRITY_LICENSE_TEXT,
+            "{method} {path}"
+        );
+    }
+    let still_stored = scalar(
+        &built,
+        &format!("SELECT is_admin::text FROM app_users WHERE id = '{owner}'"),
+    )
+    .await;
+    assert_eq!(
+        still_stored, "true",
+        "no claim decides nothing, so the stored flag is not written"
+    );
+    // a token with plain roles is a DECISION (not an admin): refused all the same
+    let plain = token_spec(Who::Owner, Some(fixture));
+    for (method, path, body) in &routes {
+        let token = built.app.stub.mint(&plain);
+        let response = send(token, method, path, *body).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000D0032")),
+            "stored flag, plain roles: {method} {path}: {}",
+            response.text()
+        );
+    }
+
+    // (2) a blocked platform admin with a valid admin token: the account answer, not the
+    // licence one, on every route; then the same for a deleted one
+    let admin = fixture.id("platform_admin_user_id");
+    for (set, code) in [
+        ("blocked_at = NOW()", "0x00010017"),
+        ("blocked_at = NULL, deleted_at = NOW()", "0x00010016"),
+    ] {
+        client
+            .execute(
+                &format!("UPDATE app_users SET {set} WHERE id = $1"),
+                &[&admin],
+            )
+            .await
+            .expect("change the standing of the platform admin");
+        for (method, path, body) in &routes {
+            let token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+            let response = send(token, method, path, *body).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{set}: {method} {path}: {}",
+                response.text()
+            );
+        }
+    }
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        audit_before,
+        "a refused call left an audit row"
+    );
+    assert!(
+        sent_since(agent, mark).is_empty(),
+        "a refused call reached the agent: {:?}",
+        sent_since(agent, mark)
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn integrity_read_routes_refuse_a_viewer_before_anything_is_published_to_an_agent_on_another_node()
