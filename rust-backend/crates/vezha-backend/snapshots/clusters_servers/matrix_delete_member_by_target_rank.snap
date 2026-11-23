@@ -1,0 +1,27 @@
+matrix: delete_member_by_target_rank
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+DELETE /api/clusters/{cluster_id}/members/{owner_user_id}
+  platform admin  403 0x0002001E owner cannot be removed | db: unchanged
+  owner           403 0x0002001E owner cannot be removed | db: unchanged
+  Admin           403 0x0002001E owner cannot be removed | db: unchanged
+  Manager         403 0x0002001D cluster membership change denied | db: unchanged
+
+DELETE /api/clusters/{cluster_id}/members/{admin_user_id}
+  platform admin  204 | db: members of cluster A 5->4
+  owner           204 | db: members of cluster A 5->4
+  Admin           204 | db: members of cluster A 5->4
+  Manager         403 0x0002001D cluster membership change denied | db: unchanged
+
+DELETE /api/clusters/{cluster_id}/members/{manager_user_id}
+  platform admin  204 | db: members of cluster A 5->4
+  owner           204 | db: members of cluster A 5->4
+  Admin           204 | db: members of cluster A 5->4
+  Manager         403 0x0002001D cluster membership change denied | db: unchanged
+
+DELETE /api/clusters/{cluster_id}/members/{user_id}
+  platform admin  204 | db: members of cluster A 5->4
+  owner           204 | db: members of cluster A 5->4
+  Admin           204 | db: members of cluster A 5->4
+  Manager         403 0x0002001D cluster membership change denied | db: unchanged

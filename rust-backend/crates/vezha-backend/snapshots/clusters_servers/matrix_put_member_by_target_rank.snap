@@ -1,0 +1,31 @@
+matrix: put_member_by_target_rank
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+PUT /api/clusters/{cluster_id}/members/{owner_user_id}
+> body: {"role":"Manager"}
+  platform admin  403 0x0002002A cannot change owner role | db: unchanged
+  owner           403 0x0002002A cannot change owner role | db: unchanged
+  Admin           403 0x0002002A cannot change owner role | db: unchanged
+  Manager         403 0x00020029 cluster membership change denied | db: unchanged
+
+PUT /api/clusters/{cluster_id}/members/{admin_user_id}
+> body: {"role":"Manager"}
+  platform admin  200 | db: Manager members of cluster A 1->2
+  owner           200 | db: Manager members of cluster A 1->2
+  Admin           200 | db: Manager members of cluster A 1->2
+  Manager         403 0x00020029 cluster membership change denied | db: unchanged
+
+PUT /api/clusters/{cluster_id}/members/{manager_user_id}
+> body: {"role":"Manager"}
+  platform admin  200 | db: unchanged
+  owner           200 | db: unchanged
+  Admin           200 | db: unchanged
+  Manager         403 0x00020029 cluster membership change denied | db: unchanged
+
+PUT /api/clusters/{cluster_id}/members/{user_id}
+> body: {"role":"Manager"}
+  platform admin  200 | db: Manager members of cluster A 1->2
+  owner           200 | db: Manager members of cluster A 1->2
+  Admin           200 | db: Manager members of cluster A 1->2
+  Manager         403 0x00020029 cluster membership change denied | db: unchanged

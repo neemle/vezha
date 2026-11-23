@@ -496,6 +496,25 @@ const DB_ACTORS: &[Actor] = &[
     Actor::As(Who::Deleted),
 ];
 
+/// (VEZHA-78 F8) The callers that can reach the rank check of a member change:
+/// the platform admin, the owner, an Admin member and a Manager (refused by the
+/// role gate before any rank is compared).
+const RANK_ACTORS: &[Actor] = &[
+    Actor::As(Who::Admin),
+    Actor::As(Who::Owner),
+    Actor::As(Who::ClusterAdmin),
+    Actor::As(Who::Manager),
+];
+
+/// (VEZHA-78 F8) The member a rank-versus-target matrix changes, by rank: the
+/// owner, an Admin member, a Manager member and a Viewer member of cluster A.
+const MEMBER_BY_RANK: [&str; 4] = [
+    "/api/clusters/{cluster_id}/members/{owner_user_id}",
+    "/api/clusters/{cluster_id}/members/{admin_user_id}",
+    "/api/clusters/{cluster_id}/members/{manager_user_id}",
+    "/api/clusters/{cluster_id}/members/{user_id}",
+];
+
 const ANONYMOUS_ONLY: &[Actor] = &[Actor::Anonymous];
 const MEMORY_USER_ONLY: &[Actor] = &[Actor::As(Who::User)];
 
@@ -1624,6 +1643,27 @@ fn write_matrix(
     }
 }
 
+/// One member route against the four ranks of target (see [`MEMBER_BY_RANK`]),
+/// every cell on its own database; the probes show what a cell changed.
+fn rank_matrix(name: &'static str, method: &'static str, body: Option<&'static str>) -> Matrix {
+    let mut m = matrix(name, RANK_ACTORS, Db::Own);
+    for path in MEMBER_BY_RANK {
+        m = match body {
+            Some(body) => m.route_with(method, path, body),
+            None => m.route(method, path),
+        };
+        m = if method == "PUT" {
+            m.probe(
+                "Manager members of cluster A",
+                "SELECT count(*) FROM cluster_members WHERE cluster_id = '{cluster_id}' AND role = 'Manager'",
+            )
+        } else {
+            m.probe(P_MEMBERS_A.0, P_MEMBERS_A.1)
+        };
+    }
+    m
+}
+
 fn with_probes(mut m: Matrix, probes: &[(&'static str, &'static str)]) -> Matrix {
     for (label, sql) in probes {
         m = m.probe(label, sql);
@@ -1668,6 +1708,9 @@ fn write_matrices() -> Vec<Matrix> {
             write_matrix("delete_member", "DELETE", MEMBER, None),
             &[P_MEMBERS_A],
         ),
+        // (VEZHA-78 F8) the rank of the caller against the rank of the target
+        rank_matrix("put_member_by_target_rank", "PUT", Some(ROLE_MANAGER)),
+        rank_matrix("delete_member_by_target_rank", "DELETE", None),
         with_probes(
             write_matrix("put_invitation", "PUT", INVITATION, Some(ROLE_MANAGER)),
             &[(
