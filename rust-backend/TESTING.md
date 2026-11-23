@@ -5047,15 +5047,31 @@ actions are gated by it: the two header buttons are hidden when every cluster of
 them, the cluster choice of the two create forms lists only the clusters where the caller may create, and the
 `Add rule` button of a group is hidden for a Viewer of the group's cluster. A role that is unknown (not
 loaded, or `my-role` refused: a legacy grant holder) and a platform admin are NOT hidden: the backend decides.
-**Owner note (not changed):** `process-list.component` (the "Add favorite" action on the process list) does
-not load the caller's role, so a Viewer still sees the action and gets the generic `Failed to add favorite`
-error (the component maps a 403 to `License 720+ required`, which would now be a wrong message for a Viewer).
-Giving the component the role (`my-role` of the server's cluster) is a small change left for the owner or a
-follow-up: this ticket gated only where a role was already known.
+`process-list.component` (the "Add favorite" action on the process list) did not load the caller's role: a
+Viewer still saw the action and got `License 720+ required` for the 403 (a wrong message: the one 403 of that
+route is the role refusal). Fixed in QA: the component loads `my-role` of its cluster (`myRole`,
+`isPlatformAdmin`), `canAddFavorite()` hides "Add favorite" (flat and tree view) for a Viewer (a platform admin,
+an unknown role and a caller with no member role are not hidden: the backend decides), and the 403 now says
+`Adding a favorite needs the Manager role or higher`. Removing a favorite is not gated.
 
-**Not verified.** The in-memory twin of the rule route (`0x00050004`) is proved by the sweep and the
-source scan only, not by a run (the in-memory store has no cluster members to seed over HTTP); the live
-product was not exercised.
+**QA additions (VEZHA-105 QA).** `http_characterization_alerts_tests/vezha105_qa.rs`: (plain, a RUN of the
+in-memory twin) `in_memory_the_rule_create_needs_manager_and_answers_0x00050004`: Viewer, a member with an
+unrecognised role text (`Superuser`), a lower-case `manager` and an outsider get the same 403 bytes
+`0x00050004`, nothing is stored; a Manager, a member Admin, a platform admin and the owner get 201; the 400
+of a malformed filter and the 404 of an unknown cluster come first. (DB) a member whose stored role is not a
+rung of the ladder (`Superuser`, `manager`, `MANAGER`, `Manager ` with a trailing space, the empty text) is
+refused with the outsider's bytes (role text is matched exactly, case-sensitively: that is the ladder of
+every other gate), the same member with `Manager` creates, and a legacy access-grant holder (ranked Owner)
+still creates all three; (DB) the 400 of a body the rule handler rejects before any lookup and the 404 of an
+unknown cluster come before the Viewer's 403, with the same bytes for the Viewer and the outsider.
+A missed test: `alert_rule_reference_tests::database_the_gates_and_the_older_checks_come_before_the_references`
+(a database-tier test outside the filters the dev ran) POSTed a rule with a foreign group as a Viewer and
+expected the 400 `0x00050023`; a Viewer now gets the 403 `0x00050002` first. It now asks as a Manager for
+the 400 and asserts the Viewer's 403 (the gate comes before the references). Frontend: `process-list.component.spec.ts` (7 tests: the role signal, the rendered button in the flat and the
+tree view, the 403 message) and one rendered test of the group's `Add rule` button in
+`alert-rule-list.component.spec.ts`.
+
+**Not verified.** The live product was not exercised. Swagger is unchanged (100751 bytes, sha256 77007a05...).
 
 ### Dashboard session counts (VEZHA-149)
 

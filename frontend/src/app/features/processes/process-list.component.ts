@@ -28,6 +28,8 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { ProcessFavoriteService } from '../../core/api/process-favorite.service';
+import { ClusterService } from '../../core/api/cluster.service';
+import { ALERT_OBJECT_CREATE_ROLES } from '../../core/utils/server-roles';
 import { ProcessFavorite } from '../../core/models/alert-rule.model';
 import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
@@ -87,6 +89,7 @@ interface SparklineHistory {
 export class ProcessListComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly favService = inject(ProcessFavoriteService);
+  private readonly clusterService = inject(ClusterService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
   private readonly zone = inject(NgZone);
@@ -108,6 +111,22 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   readonly searchTerm = signal('');
   readonly viewMode = signal<'flat' | 'tree'>('flat');
   readonly favorites = signal<ProcessFavorite[]>([]);
+  /** The caller's role in this cluster (`my-role`); `undefined` until known, `null` for a caller
+   *  with no member role (a platform admin, a legacy access-grant holder). VEZHA-105. */
+  readonly myRole = signal<string | null | undefined>(undefined);
+  readonly isPlatformAdmin = signal(false);
+
+  /**
+   * Whether to offer "Add favorite" (VEZHA-105): creating a favorite needs the cluster role
+   * Manager or higher, so a Viewer is not offered it. A platform admin passes; a role that is not
+   * known (not loaded yet, `my-role` refused or gave none: a legacy access-grant holder, whom the
+   * backend ranks as Owner) is left to the server. Removing a favorite is not gated here.
+   */
+  readonly canAddFavorite = computed(() => {
+    if (this.isPlatformAdmin()) return true;
+    const role = this.myRole();
+    return role === undefined || role === null || ALERT_OBJECT_CREATE_ROLES.includes(role);
+  });
 
   searchTermValue = '';
   treeViewValue = false;
@@ -277,7 +296,8 @@ export class ProcessListComponent implements OnInit, OnDestroy {
             if (err instanceof HttpErrorResponse && err.status === 409) {
               this.message.warning('Already a favorite');
             } else if (err instanceof HttpErrorResponse && err.status === 403) {
-              this.message.error('License 720+ required');
+              // the one 403 of this route is the role refusal (VEZHA-105), never a licence
+              this.message.error('Adding a favorite needs the Manager role or higher');
             } else {
               this.message.error('Failed to add favorite');
             }
@@ -326,6 +346,16 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   readonly sortByWrite = (a: ProcessEntry, b: ProcessEntry): number =>
     a.writeBytesPerSec - b.writeBytesPerSec;
 
+  private loadMyRole(): void {
+    this.clusterService.getMyRole(this.clusterId()).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (resp) => {
+        this.isPlatformAdmin.set(resp.isPlatformAdmin === true);
+        this.myRole.set(resp.role);
+      },
+      error: () => { /* non-critical: the server decides */ },
+    });
+  }
+
   private loadServer(): void {
     this.loading.set(true);
     this.errorMessage.set('');
@@ -335,6 +365,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
         this.server.set(server);
         this.loading.set(false);
         this.loadFavorites();
+        this.loadMyRole();
         this.connectSSE();
       },
       error: (err: unknown) => {

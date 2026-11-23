@@ -85,6 +85,7 @@ use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
 mod vezha105;
+mod vezha105_qa;
 mod vezha106;
 mod vezha106_qa;
 mod vezha121;

@@ -623,6 +623,35 @@ describe('AlertRuleListComponent', () => {
       fixture.detectChanges();
       expect(fixture.nativeElement.querySelector('.header-actions')).not.toBeNull();
     });
+
+    // QA: the Add rule button of a group, and the cluster choice of the create forms, in the page
+    it('hides Add rule of a group in a cluster where the caller is a Viewer, and shows it to a Manager', () => {
+      const group = {
+        id: 'g1',
+        userId: 'u1',
+        clusterId: 'cluster-1',
+        name: 'Group one',
+        cooldownSeconds: 300,
+        channelsJson: null,
+        createdAt: '2026-01-01T00:00:00Z',
+        rules: [],
+      };
+      const buttons = (): number =>
+        fixture.nativeElement.querySelectorAll('.rule-actions button').length;
+      fixture.detectChanges();
+      component.clusters.set(mockClusters);
+      component.groups.set([group]);
+      component.clusterRoles.set(rolesOf('Manager'));
+      fixture.detectChanges();
+      const withAdd = buttons();
+      expect(withAdd).toBeGreaterThan(0);
+      component.clusterRoles.set(rolesOf('Viewer'));
+      fixture.detectChanges();
+      expect(buttons()).toBe(withAdd - 1);
+      component.isPlatformAdmin.set(true);
+      fixture.detectChanges();
+      expect(buttons()).toBe(withAdd);
+    });
   });
 
   it('should include targetUserId in create DTO when set', () => {
