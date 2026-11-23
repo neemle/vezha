@@ -5045,13 +5045,16 @@ sweep checks the inventory, and the corpus test checks one line per refusal. Fro
 **Frontend.** `alert-rule-list.component` already loads `my-role` per cluster, so the rule and group create
 actions are gated by it: the two header buttons are hidden when every cluster of the caller is read-only for
 them, the cluster choice of the two create forms lists only the clusters where the caller may create, and the
-`Add rule` button of a group is hidden for a Viewer of the group's cluster. A role that is unknown (not
-loaded, or `my-role` refused: a legacy grant holder) and a platform admin are NOT hidden: the backend decides.
+`Add rule` button of a group is hidden for a Viewer of the group's cluster. A platform admin, and a caller whose
+`my-role` ANSWERED with no role or FAILED (a legacy grant holder), are NOT hidden: the backend decides. While
+`my-role` has not answered the actions are hidden too (TL: see "TL review" below; the dev and QA showed them until
+the answer, so a Viewer saw them flash).
 `process-list.component` (the "Add favorite" action on the process list) did not load the caller's role: a
 Viewer still saw the action and got `License 720+ required` for the 403 (a wrong message: the one 403 of that
 route is the role refusal). Fixed in QA: the component loads `my-role` of its cluster (`myRole`,
 `isPlatformAdmin`), `canAddFavorite()` hides "Add favorite" (flat and tree view) for a Viewer (a platform admin,
-an unknown role and a caller with no member role are not hidden: the backend decides), and the 403 now says
+a failed lookup and a caller with no member role are not hidden: the backend decides; before the answer it is
+hidden, TL), and the 403 now says
 `Adding a favorite needs the Manager role or higher`. Removing a favorite is not gated.
 
 **QA additions (VEZHA-105 QA).** `http_characterization_alerts_tests/vezha105_qa.rs`: (plain, a RUN of the
@@ -5070,6 +5073,47 @@ expected the 400 `0x00050023`; a Viewer now gets the 403 `0x00050002` first. It 
 the 400 and asserts the Viewer's 403 (the gate comes before the references). Frontend: `process-list.component.spec.ts` (7 tests: the role signal, the rendered button in the flat and the
 tree view, the 403 message) and one rendered test of the group's `Add rule` button in
 `alert-rule-list.component.spec.ts`.
+
+**TL review (VEZHA-105 TL).** (1) The threshold: Manager is consistent with the neighbouring routes: Manager is the
+floor of incident acknowledgement and of the integrity/forensics reads and of the creation of watches and scans,
+Admin is the floor of the cluster configuration, members, servers and OTPs; a rule, a group and a favourite
+are the same kind of write as the first group (they change what the cluster monitors and who is paged), not
+of the second. A Viewer keeps every read and the edit and delete of what it created earlier (ownership), so a
+downgraded member is not locked out of its own rules; if the owner wants that closed too, it is a gate on
+`update_*` / `delete_*` (VEZHA-121 / VEZHA-125), not a change of this constant. (2) The shared 403: the Viewer and the
+outsider get the same bytes. A Viewer who is told "cluster access denied" learns nothing it did not know (it can
+list the cluster's rules, so it knows it is a member); an outsider learns nothing about membership. The only
+difference between the two is the server log (`caller_role=Viewer` / `none`), which is the intent of VEZHA-226.
+An oracle between "not a member" and "Viewer" would need two different answers, and none exists. (3) The log: the
+outsider of these routes is now logged as a role refusal (it shares the code with the Viewer), only for a cluster
+that exists (an unknown cluster is still the 404 before the gate), through the same keyed limiter as every other
+gate, so the flood bound of VEZHA-226 holds (the flood tests of `role_refusal_log_tests` ran in the plain tier;
+the corpus and sweep tests cover the four new codes). (4) Frontend flicker: the dev and QA showed the create
+actions until `my-role` answered, so a Viewer saw them flash and could click them in that window (the backend
+403 is the safety net, the message was already a role message). The server-detail page of the same product
+already hides its admin controls until the role is known, and shows them to a caller whose `my-role` failed (the
+legacy grant holder). The same rule now applies here: `alert-rule-list.component` keeps `rolesSettled` (the
+clusters whose `my-role` answered, with a role, with none or with an error) and offers the create actions of a
+cluster only for a platform admin, a Manager or higher, or a settled cluster without a member role;
+`process-list.component` treats the not-yet-known role (`undefined`) as hidden and a failed lookup as `null` (left
+to the server). Specs: the alert list offers nothing while `my-role` never answers (a `NEVER` observable), and
+leaves a `role: null` answer and a failed lookup to the server; the process list does not offer Add favorite
+before the answer. Cost: a Manager sees the header buttons a request later (one `my-role` round trip).
+Owner notes: (a) `isPlatformAdmin` in `alert-rule-list` is global (any cluster's `my-role` says so), as the
+backend's `auth.is_admin` is global; (b) the create forms of the alert list list only the clusters where the caller
+may create, so a Viewer-only user with no cluster chosen sees no button at all and no explanation (a tooltip or a
+read-only hint would be a product decision); (c) the frontend tests, the production build (`ng build --configuration production`) ran on `node:24` (the CI
+version): 76 files, 1090 tests; there is no `lint` target in `angular.json`, CI runs none.
+
+**TL runs and mutations (VEZHA-105 TL).** Plain tier 1483 passed (floor 1288); the whole database tier ONCE
+(`--ignored --test-threads 8`, 1119 tests, the 10 000-probe flood test included) ran on the QA backend, which the TL
+did not change; fmt clean; clippy 154 warnings in 24 groups (limit 155 / 24); swagger 100751 bytes, sha256
+77007a05... (unchanged). Planted mutations, each on a throw-away copy: (1) `CLUSTER_OBJECT_CREATE_MIN_ROLE` set to
+`"Viewer"`: `the_ladder_of_the_gate_and_its_three_handlers_are_pinned` and
+`in_memory_the_rule_create_needs_manager_and_answers_0x00050004` fail; (2) the favourite handler's gate loosened to
+"any member": the ladder/scan test fails (plain) and `a_viewer_is_refused_the_three_creates...` and
+`an_unrecognised_member_role_is_refused...` fail (database); (3) frontend: `canCreateIn` returning `true` before
+`my-role` answers: the new "offers nothing until my-role has answered" spec fails.
 
 **Not verified.** The live product was not exercised. Swagger is unchanged (100751 bytes, sha256 77007a05...).
 
