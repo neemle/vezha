@@ -1528,6 +1528,98 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   looser than the agent's `is_safe_uuid` (a watch id of the diff routes is never sent to the
   agent); the display name has no length limit; a percent-encoded spelling of a root (`%2F`) is
   a plain name for the backend and the agent alike (neither decodes), so it is not a root.
+- **The integrity routes have their own licence gate (VEZHA-129).** **ORCHESTRATOR DEFAULT, pending an
+  owner veto** (the owner answered "no preference" to the question, so the orchestrator decided; it is
+  recorded here and reversible). Before: the twelve integrity routes (watch list, create, get, update,
+  delete, baseline reset, snapshot list, run-now, diff start, status, fetch, delete) called
+  `require_total_license`, the gate written for the web forensics routes, so a caller without the Total
+  licence read `Web log forensics requires the Total license` (403 `0x000D0032`) about directory
+  integrity, and a platform admin was refused like anybody else, unlike every other route that has an
+  admin override (`auth.is_admin`, e.g. `require_license_of_cluster_owner_db`). Now: they call
+  `require_integrity_license(&state, server_id, &auth)`: (1) a platform admin is exempt (the licence is
+  not even read, so a licence-lookup outage 503 `0x000D0047` cannot reach a platform admin on these
+  routes either); (2) everybody else is judged by the same check as before
+  (`require_total_license_or_refuse`, the loader and resolver of VEZHA-162, the 503 of VEZHA-214) and
+  refused with `Directory integrity monitoring requires the Total license`; (3) the CODE stays
+  `0x000D0032`: nothing reads the text (the integrity page decides on its own from the server's
+  `effectiveLicenseLevel` and shows its own `integrity.licenseRequired` page; only a 403 that reaches the
+  page anyway, for instance a licence that lapsed after the page loaded, shows the server text through the
+  page's generic error line, now the integrity one), no document pins a different code, and the
+  forensics gate shares the code, so a separate integrity code would only be a second number for the same
+  refusal. Order is
+  unchanged (sign-in, membership, ROLE, then the licence, then the id and body checks, then the send).
+  **UNCHANGED on purpose:** the four forensic routes (`forensic_start` / `_status` / `_fetch` /
+  `_delete`) keep their text AND their refusal of a platform admin; the decision names the integrity
+  routes only. That leaves one visible asymmetry (a platform admin passes the integrity licence gate
+  and not the forensics one), listed as an owner note: extending the exemption to the four forensic
+  handlers is the same one-line change per handler (`require_integrity_license` with a forensics text),
+  and is not done here. The VEZHA-104 / VEZHA-211 audit rows are untouched: an accepted integrity write
+  by a platform admin still writes its row (`IntegritySnapshotRun` etc., actor the admin, under the
+  cluster of the server). Swagger: the 403 descriptions name the code `0x000D0032` only and are
+  unchanged, so the pin is unchanged (100751 B, sha256
+  `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`); they do not say that a platform
+  admin is exempt (nor do they for any other admin override).
+  **How to revert** (back to the shared gate, text and no exemption): in the twelve `integrity_*`
+  handlers of `main.rs` call `require_total_license(&state, server_id)` instead of
+  `require_integrity_license(&state, server_id, &auth)`, re-record the snapshots below, set the integrity
+  rows of the two matrices in `http_characterization_streaming_tests.rs` back to the forensic text and
+  to a refused platform admin (`is_integrity_route` becomes `false` for every route), and delete the
+  plain test `the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs`.
+  To keep the new text but refuse a platform admin: delete the `auth.is_admin` early return of
+  `require_integrity_license` and flip the platform-admin cells back the same way. **Snapshots:** one
+  re-recorded, two added, none else (the platform-admin cell of the FORENSIC routes did not change):
+  `integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs` was RE-RECORDED under
+  the name `integrity_watch_list_on_a_server_without_a_total_licence` (same 403 `0x000D0032`, the new
+  text; reason: the text); ADDED `integrity_watch_list_as_a_platform_admin_skips_the_total_licence`
+  (200, the watch list command 34 relayed on a server without a Total licence) and
+  `integrity_snapshot_run_now_as_a_platform_admin_skips_the_total_licence_and_is_audited` (200,
+  command 33 relayed, `audit_log rows 3 -> 4`); UNCHANGED, same bytes:
+  `forensic_start_on_a_server_without_a_total_licence` and
+  `forensic_start_as_a_platform_admin_still_needs_the_total_licence`. Tests (suite 5, DB): the three
+  matrices `integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing` and the read-route one
+  now check the TEXT per feature and the platform-admin cell per route kind on server db-01 (no Total
+  licence and no agent connected there: the platform admin on the seven integrity writes and the five
+  integrity reads is past the licence gate and meets the 502 `0x000D0011` of a server without an agent,
+  nothing sent, no audit row; on the two forensic writes and two forensic reads it is still the 403
+  `0x000D0032` with the forensics text); the accepted case (200, the command relayed, the audit row)
+  is pinned by the two added snapshots, which run on the in-process NATS that answers for any server;
+  plain: `the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs`
+  (every handler calls its own gate, after the role gate and before anything is validated or sent).
+  QA additions (VEZHA-129): plain `the_platform_admin_exemption_is_only_the_request_claim_and_only_on_the_integrity_gate`
+  (the exemption is exactly `if auth.is_admin { return Ok(()) }` in `require_integrity_license`, ahead of the licence
+  read; the shared check and the forensics gate never read the caller); DB
+  `integrity_licence_exemption_needs_a_verified_admin_claim_and_an_account_in_good_standing` (suite 5: on db-01, over
+  the twelve integrity routes, a cluster Owner whose STORED `is_admin` flag is set but whose token has no verified admin
+  claim, or plain roles, is refused with the integrity licence text; a BLOCKED or DELETED platform admin with a valid
+  admin token is refused for the account, `0x00010017` / `0x00010016`, never reaching the licence gate; no agent
+  command, no audit row).
+  **TL review (VEZHA-129), decisions and OWNER NOTES.** (a) Consistent with the other gates: the only
+  licence-LEVEL gate in the backend is this Total check; the service / container control, prune and
+  terminal routes have role gates only (a platform admin passes them through `verify_server_role`), and
+  the one other licence rule (`require_license_of_cluster_owner_db`, VEZHA-73) exempts a platform admin
+  with the same `auth.is_admin`. So exempting a platform admin from the integrity licence gate matches
+  every other gate that distinguishes one; the exemption reads the verified request claim, as `my-role`
+  does (`isPlatformAdmin` is `auth.is_admin`), never the stored flag (pinned by the QA tests).
+  (b) The four forensic routes were NOT given the exemption: the decision names the integrity routes, the
+  forensics refusal of a platform admin is pinned on purpose (`forensic_start_as_a_platform_admin_still_needs_the_total_licence`),
+  and changing it moves that snapshot, two matrix cells and the web-stats page. OWNER NOTE: the asymmetry
+  (a platform admin passes the integrity licence gate and not the forensics one) is real; closing it is the
+  same early return in `require_total_license` plus the snapshot and the matrix cells flipped, and should
+  be one decision for both features. (c) Frontend, NOT changed (OWNER NOTE): the integrity page
+  (`IntegrityComponent.bootstrap`) and the server page (`ServerDetailComponent.onGatedAction`) judge the
+  licence from `effectiveLicenseLevel === 'Total'` for EVERYONE, and so do the processes, terminal, VNC,
+  services, containers and web-stats entries; a platform admin on a non-Total server therefore still meets
+  the licence-required modal or page, and the backend exemption helps API callers only. The page does know
+  the role (`ClusterService.getMyRole` returns `isPlatformAdmin`, loaded in parallel with the server, so a
+  client-side exemption needs the page to wait for it) but a change confined to the integrity page would
+  leave its entry in the server page and every sibling feature gated differently for the same person; it
+  is a UI policy ("a platform admin sees every feature") for the owner to set across all of them. (d)
+  Swagger, NOT changed (OWNER NOTE): the twelve integrity 403 descriptions say `no Total licence
+  (0x000D0032)` and do not mention the exemption (nor does any other route that has an admin override);
+  the document is pinned byte for byte (100751 B), so a wording change is a deliberate re-pin, not a
+  by-the-way edit. (e) This section's claim that the licence is not read for a platform admin is the
+  intended cost of the exemption: a server whose licence cannot be read still lets a platform admin
+  through on these twelve routes.
 - **Mail.** `Env::Mail(mode)` configures `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` /
   `SMTP_PASS` / `SMTP_FROM` (the production configuration) for the SMTP stub in
   `Accept`, `RefuseRecipient`, `RefuseMessage`, `RefuseLogin` or `Drop` mode; the

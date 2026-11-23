@@ -11339,6 +11339,25 @@ fn integrity_denied(route: &IntegrityWrite) -> Vec<(Who, &'static str)> {
     denied
 }
 
+/// The licence refusal of the integrity routes and the one of the forensic routes (VEZHA-129):
+/// the same code, 0x000D0032, a text for each feature.
+const INTEGRITY_LICENSE_TEXT: &str = "Directory integrity monitoring requires the Total license";
+const FORENSICS_LICENSE_TEXT: &str = "Web log forensics requires the Total license";
+
+/// The routes under `/integrity/` use the integrity licence gate (a platform admin is exempt);
+/// the `web-stats/forensic-report` ones keep the forensics gate.
+fn is_integrity_route(path: &str) -> bool {
+    path.contains("/integrity/")
+}
+
+fn licence_text_of(path: &str) -> &'static str {
+    if is_integrity_route(path) {
+        INTEGRITY_LICENSE_TEXT
+    } else {
+        FORENSICS_LICENSE_TEXT
+    }
+}
+
 const INTEGRITY_ADMIN_TEXT: &str =
     "Admin or Owner role required to change or delete integrity watches or reset the baseline";
 
@@ -11549,29 +11568,69 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
     );
     // Order against the licence check (server db-01 has no Total licence): a
     // Viewer is refused for its ROLE first, and so is a Manager on the three Admin-level
-    // routes; a Manager elsewhere and an Admin or platform admin, who pass the role, still
-    // get the licence refusal they got before.
+    // routes; a Manager elsewhere and a cluster Admin or Owner, who pass the role, get the
+    // licence refusal, with the text of THEIR feature (VEZHA-129: the integrity routes say
+    // `Directory integrity monitoring ...`, the forensic ones keep `Web log forensics ...`). A
+    // platform admin gets the licence refusal on the two forensic routes (not exempt there) and
+    // passes the integrity licence gate on the seven integrity ones (db-01 has no agent, so it
+    // meets the 502 of a server without one; the accepted write with its audit row is pinned by
+    // the snapshots of the alerts suite, and VEZHA-104 / VEZHA-211 rows are unchanged).
     for route in &INTEGRITY_WRITES {
         let path = route.path.replace("{server_id}", "{db_server_id}");
+        let integrity = is_integrity_route(route.path);
         let manager_code = if route.admin_only {
             "0x000B000E"
         } else {
             "0x000D0032"
         };
-        for (who, code) in [
+        let mut refused = vec![
             (Who::Viewer, integrity_role_code(route)),
             (Who::Manager, manager_code),
             (Who::ClusterAdmin, "0x000D0032"),
             (Who::Owner, "0x000D0032"),
-            (Who::Admin, "0x000D0032"),
-            (Who::Outsider, "0x00030022"),
-        ] {
+        ];
+        if !integrity {
+            refused.push((Who::Admin, "0x000D0032"));
+        }
+        refused.push((Who::Outsider, "0x00030022"));
+        for (who, code) in refused {
             let response = call(&built, Some(who), route.method, &path, route.body).await;
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
                 (StatusCode::FORBIDDEN, Some(code)),
                 "{who:?} {path}: {}",
                 response.text()
+            );
+            if code == "0x000D0032" {
+                assert_eq!(
+                    response.json()["error"],
+                    licence_text_of(route.path),
+                    "{who:?} {path}"
+                );
+            }
+        }
+        if integrity {
+            let audit = format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = '{}' \
+                 AND actor_id = '{{platform_admin_user_id}}'",
+                route.action
+            );
+            let rows_before = scalar(&built, &audit).await;
+            let response = call(&built, Some(Who::Admin), route.method, &path, route.body).await;
+            // db-01 has no agent connected: past the licence gate the platform admin meets the
+            // 502 of a server without an agent (0x000D0011), not the 403 0x000D0032; that answer
+            // sends nothing and is not audited
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::BAD_GATEWAY, Some("0x000D0011")),
+                "platform admin {path}: {}",
+                response.text()
+            );
+            assert_eq!(
+                scalar(&built, &audit).await,
+                rows_before,
+                "platform admin {path}: a write that reached no agent leaves no {} row",
+                route.action
             );
         }
         // a server of another cluster: the Viewer is no member there
@@ -12074,21 +12133,44 @@ async fn integrity_read_routes_refuse_a_viewer_and_send_the_agent_nothing() {
         sent_since(agent, mark)
     );
     // Order against the licence check (server db-01 has no Total licence): a Viewer is
-    // refused for its ROLE first; a Manager and a platform admin, who pass the role, still
-    // get the licence refusal they got before.
+    // refused for its ROLE first; a Manager, who passes the role, still gets the licence
+    // refusal, with the text of its feature (VEZHA-129: `Directory integrity monitoring ...` on
+    // the integrity reads, `Web log forensics ...` on the forensic ones). A platform admin gets
+    // the same refusal on the two forensic reads (not exempt there) and passes the integrity
+    // licence gate on the five integrity reads (db-01 has no agent, so it meets the 502 of a
+    // server without one: past the licence, nothing sent).
     for route in &INTEGRITY_READS {
         let path = route.path.replace("{server_id}", "{db_server_id}");
-        for (who, code) in [
-            (Who::Viewer, "0x000B000D"),
-            (Who::Manager, "0x000D0032"),
-            (Who::Admin, "0x000D0032"),
-            (Who::Outsider, "0x00030022"),
-        ] {
+        let integrity = is_integrity_route(route.path);
+        let mut refused = vec![(Who::Viewer, "0x000B000D"), (Who::Manager, "0x000D0032")];
+        if !integrity {
+            refused.push((Who::Admin, "0x000D0032"));
+        }
+        refused.push((Who::Outsider, "0x00030022"));
+        for (who, code) in refused {
             let response = call(&built, Some(who), "GET", &path, None).await;
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
                 (StatusCode::FORBIDDEN, Some(code)),
                 "{who:?} {path}: {}",
+                response.text()
+            );
+            if code == "0x000D0032" {
+                assert_eq!(
+                    response.json()["error"],
+                    licence_text_of(route.path),
+                    "{who:?} {path}"
+                );
+            }
+        }
+        if integrity {
+            // db-01 has no agent connected: past the licence gate the platform admin meets the
+            // 502 of a server without an agent (0x000D0011), not the 403 0x000D0032
+            let response = call(&built, Some(Who::Admin), "GET", &path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::BAD_GATEWAY, Some("0x000D0011")),
+                "platform admin {path}: {}",
                 response.text()
             );
         }
@@ -12111,6 +12193,143 @@ async fn integrity_read_routes_refuse_a_viewer_and_send_the_agent_nothing() {
         let response = call(&built, Some(Who::Viewer), "GET", &unknown, None).await;
         assert_eq!(response.status, StatusCode::NOT_FOUND, "{unknown}");
     }
+    assert!(
+        sent_since(agent, mark).is_empty(),
+        "a refused call reached the agent: {:?}",
+        sent_since(agent, mark)
+    );
+}
+
+/// VEZHA-129 QA: the integrity licence exemption belongs to the platform admin of THIS request
+/// (`auth.is_admin`, the verified token claim) and to nobody else, and it sits behind the sign-in
+/// and the account standing. On server db-01 (no Total licence) over all twelve integrity routes:
+/// (1) a cluster Owner whose STORED `is_admin` flag is set but whose token carries no verified
+/// admin claim (a token with no `realm_access`, or one with plain roles) is NOT exempt and gets
+/// the integrity licence refusal; (2) a BLOCKED or DELETED platform admin with a valid admin
+/// token is refused for the account, never reaching the licence gate; (3) a refused call sends
+/// the agent nothing and leaves no audit row.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_licence_exemption_needs_a_verified_admin_claim_and_an_account_in_good_standing()
+{
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let fixture = built.fixture.as_ref().unwrap();
+    let mut routes: Vec<(&str, String, Option<&str>)> = Vec::new();
+    for route in INTEGRITY_WRITES
+        .iter()
+        .filter(|r| is_integrity_route(r.path))
+    {
+        routes.push((
+            route.method,
+            route.path.replace("{server_id}", "{db_server_id}"),
+            route.body,
+        ));
+    }
+    for route in INTEGRITY_READS
+        .iter()
+        .filter(|r| is_integrity_route(r.path))
+    {
+        routes.push((
+            "GET",
+            route.path.replace("{server_id}", "{db_server_id}"),
+            None,
+        ));
+    }
+    assert_eq!(routes.len(), 12, "the twelve integrity routes");
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha129-qa")
+        .await
+        .expect("connect");
+    let audit_before = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    let send = |token: String, method: &str, path: &str, body: Option<&str>| {
+        let mut request = super::http_harness::TestRequest::new(method, &fixture.resolve(path))
+            .client_ip(&next_client_ip())
+            .bearer(&token);
+        if let Some(body) = body {
+            request = request.json_body(&fixture.resolve(body));
+        }
+        built.app.fetch(request)
+    };
+
+    // (1) the stored flag alone is nothing: the Owner of the cluster, flag set, two kinds of
+    // token that carry no verified admin claim
+    let owner = fixture.id("owner_user_id");
+    client
+        .execute(
+            "UPDATE app_users SET is_admin = TRUE WHERE id = $1",
+            &[&owner],
+        )
+        .await
+        .expect("set the stored flag of the owner");
+    let no_claim = token_spec(Who::Owner, Some(fixture)).no_realm_access();
+    for (method, path, body) in &routes {
+        let token = built.app.stub.mint(&no_claim);
+        let response = send(token, method, path, *body).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000D0032")),
+            "stored flag, no claim: {method} {path}: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.json()["error"],
+            INTEGRITY_LICENSE_TEXT,
+            "{method} {path}"
+        );
+    }
+    let still_stored = scalar(
+        &built,
+        &format!("SELECT is_admin::text FROM app_users WHERE id = '{owner}'"),
+    )
+    .await;
+    assert_eq!(
+        still_stored, "true",
+        "no claim decides nothing, so the stored flag is not written"
+    );
+    // a token with plain roles is a DECISION (not an admin): refused all the same
+    let plain = token_spec(Who::Owner, Some(fixture));
+    for (method, path, body) in &routes {
+        let token = built.app.stub.mint(&plain);
+        let response = send(token, method, path, *body).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000D0032")),
+            "stored flag, plain roles: {method} {path}: {}",
+            response.text()
+        );
+    }
+
+    // (2) a blocked platform admin with a valid admin token: the account answer, not the
+    // licence one, on every route; then the same for a deleted one
+    let admin = fixture.id("platform_admin_user_id");
+    for (set, code) in [
+        ("blocked_at = NOW()", "0x00010017"),
+        ("blocked_at = NULL, deleted_at = NOW()", "0x00010016"),
+    ] {
+        client
+            .execute(
+                &format!("UPDATE app_users SET {set} WHERE id = $1"),
+                &[&admin],
+            )
+            .await
+            .expect("change the standing of the platform admin");
+        for (method, path, body) in &routes {
+            let token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+            let response = send(token, method, path, *body).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{set}: {method} {path}: {}",
+                response.text()
+            );
+        }
+    }
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        audit_before,
+        "a refused call left an audit row"
+    );
     assert!(
         sent_since(agent, mark).is_empty(),
         "a refused call reached the agent: {:?}",
