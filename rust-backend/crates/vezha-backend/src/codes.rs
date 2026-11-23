@@ -51,6 +51,9 @@ pub(crate) const ERR_SERVER_NOT_FOUND: u64 = 0x00030024;
 pub(crate) const ERR_SERVER_NOT_FOUND_IN_STORE: u64 = 0x00030025;
 /// 500: a membership lookup failed under `LookupFailure::Surface` (VEZHA-125).
 pub(crate) const ERR_MEMBERSHIP_LOOKUP_FAILED: u64 = 0x00030026;
+/// 501: service start / stop / restart is not implemented by the agent (VEZHA-198); answered at
+/// once, after the role and input gates, instead of a 30 s wait and a 504.
+pub(crate) const ERR_SERVICE_CONTROL_NOT_IMPLEMENTED: u64 = 0x00030030;
 
 // ---------------------------------------------------------------------------------------------
 // 0x0005 / 0x000F: alert rules, groups and favourites (VEZHA-105)

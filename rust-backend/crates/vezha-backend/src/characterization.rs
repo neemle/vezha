@@ -3251,6 +3251,14 @@ pub(crate) const SIGNED_IN_USER_ROUTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// (VEZHA-198) Routes that have NO possible success today, as `(suite, route key, why)`: still
+/// required to record a role denial, but not a 2xx. Delete the entry when the route can succeed.
+const NO_SUCCESS_ROUTES: &[(&str, &str, &str)] = &[(
+    "streaming",
+    "POST /api/clusters/{cluster_id}/servers/{server_id}/services/{service_name}/{action}",
+    "the agent has no service control (proto commands 1, 10, 11), so a caller who passes the role gate gets the fixed 501 (0x00030030); the 501, the Viewer and outsider denials and the role matrix are recorded",
+)];
+
 /// (VEZHA-78 F5) A recorded refusal that proves a ROLE check: 403 or 404 (the
 /// API answers an outsider 404 on purpose) to a caller who is signed in and in
 /// good standing. A 401 (anonymous, broken credentials) or the 403 of a blocked
@@ -3285,8 +3293,14 @@ pub(crate) fn assert_every_route_has_a_success_and_a_denial(suite: &Suite) {
         .filter(|(name, _, _)| *name == suite.name)
         .map(|(_, key, _)| *key)
         .collect();
-    let problems =
+    let mut problems =
         success_and_denial_problems(&inventory, &outcomes, &listed, &open, suite.in_scope);
+    // VEZHA-198: a route that cannot succeed today is exempt from the success half only
+    problems.retain(|problem| {
+        !NO_SUCCESS_ROUTES.iter().any(|(name, key, _)| {
+            *name == suite.name && problem.starts_with(&format!("{key}: no recorded success"))
+        })
+    });
     assert!(
         problems.is_empty(),
         "routes without a recorded success and role denial snapshot:\n{}",

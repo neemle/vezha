@@ -24,6 +24,14 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
+import {
+  isGrantHolderAnswer,
+  MyRole,
+  roleAllows,
+  SERVER_MANAGER_ROLES,
+  SERVICE_CONTROL_AVAILABLE,
+} from '../../core/utils/server-roles';
 import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
 import { ServiceInfo } from '../../core/models/service.model';
@@ -49,6 +57,7 @@ import { escapeHtml } from '../../core/utils/escape-html';
 })
 export class ServiceListComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
+  private readonly clusterService = inject(ClusterService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
   private readonly zone = inject(NgZone);
@@ -68,6 +77,21 @@ export class ServiceListComponent implements OnInit, OnDestroy {
   readonly services = signal<ServiceInfo[]>([]);
   readonly searchTerm = signal('');
   readonly actionLoading = signal<string | null>(null);
+
+  /** VEZHA-198: the caller's role in the server's cluster; null until known (or if it failed). */
+  private readonly myRole = signal<MyRole | null>(null);
+  /** `my-role` answered 403 after the server loaded: a legacy access-grant holder (Owner rank). */
+  private readonly grantHolder = signal(false);
+  /** The backend's Manager gate (0x000B000A) for start / stop / restart. */
+  readonly canControl = computed(() =>
+    roleAllows(this.myRole(), SERVER_MANAGER_ROLES, this.grantHolder()),
+  );
+  /**
+   * Whether to show the start / stop / restart buttons: only while the agent implements service
+   * control (it does not today, VEZHA-198: `SERVICE_CONTROL_AVAILABLE`) and only to a caller who
+   * may use it. A Viewer sees none either way.
+   */
+  readonly showServiceControl = computed(() => SERVICE_CONTROL_AVAILABLE && this.canControl());
 
   searchTermValue = '';
   private eventSource: EventSource | null = null;
@@ -181,6 +205,7 @@ export class ServiceListComponent implements OnInit, OnDestroy {
         next: (server) => {
           this.server.set(server);
           this.loading.set(false);
+          this.loadMyRole(server.clusterId);
           this.connectSSE();
         },
         error: (err: unknown) => {
@@ -190,6 +215,23 @@ export class ServiceListComponent implements OnInit, OnDestroy {
           } else {
             this.errorMessage.set('Failed to load server.');
           }
+        },
+      });
+  }
+
+  /** VEZHA-198: which actions to offer; no answer offers none (the server decides anyway). */
+  private loadMyRole(clusterId: string): void {
+    this.clusterService
+      .getMyRole(clusterId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (me) => {
+          this.grantHolder.set(false);
+          this.myRole.set(me);
+        },
+        error: (err: unknown) => {
+          this.myRole.set(null);
+          this.grantHolder.set(isGrantHolderAnswer(err));
         },
       });
   }

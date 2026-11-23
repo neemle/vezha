@@ -12539,3 +12539,121 @@ The Swagger pin (100751 B) is unchanged: the routes document no 500 / 502 split.
 * The 702.1 coverage floor of the new helpers `agent_transport_error` / `hub_command_error` is carried by the
   existing tests that reach them, not by a unit test of their own.
 * The DB tier was run only for the suites of the changed routes (see the gates in the report), not the whole tier.
+
+## VEZHA-198 BERSERK (run 2): role gating in the UI, the service-control 501, swagger and spec, the VEZHA-104 route table
+
+Decisions are the orchestrator's defaults, pending the owner's veto; each says how to revert it.
+
+### Decisions
+
+1. **Frontend gating.** The Containers page (VEZHA-217) already showed start / stop / restart and the prune button
+   only when `canControl` (platform admin, cluster role Owner / Admin / Manager, or a legacy grant holder) and already
+   showed the server's text of a 403 on prune (`getApiErrorMessage`; spec `container-list.roles.spec.ts`). Verified,
+   not redone; the prune message now goes through `escapeHtml` like the container-control messages. The Services page
+   had no gating: it now loads `getMyRole`, derives `canControl` the same way (`SERVER_MANAGER_ROLES`) and shows the
+   actions column only when `showServiceControl = SERVICE_CONTROL_AVAILABLE && canControl`. A Viewer sees no control
+   action on either page.
+2. **Service start / stop / restart is hidden in the UI and answers a fixed 501 in the backend.** The agent has no arm
+   for proto commands 1, 10 and 11 (`agent/src/grpc/stream.rs` falls through with no `CommandResult`), so the backend
+   used to wait 30 s and answer 504. `control_service` now answers `501`, code `0x00030030`
+   (`ERR_SERVICE_CONTROL_NOT_IMPLEMENTED` in `codes.rs`), text `service control is not implemented by the agent`, AFTER
+   `require_user` (401), the path/cluster check (404), `verify_server_manager_access` (403 `0x000B000A`), the name
+   charset (400 `0x00030028`), the agent-service refusal (403 `0x0003001F`) and the action check (400 `0x00030020`),
+   and BEFORE anything is sent to the agent or an audit row is written (the VEZHA-142 audit of `ServiceStart` /
+   `ServiceStop` / `ServiceRestart` stays in the code but is unreachable). The switch is one constant,
+   `SERVICE_CONTROL_NOT_IMPLEMENTED` in `main.rs`, and the frontend's `SERVICE_CONTROL_AVAILABLE` in
+   `core/utils/server-roles.ts`. Revert (once the agent implements it): backend constant to `false`, frontend
+   constant to `true`, re-record the snapshots below. The service LIST and the container routes are unchanged.
+3. **Docs.** `swagger.json`: the stale `/api/servers/{server_id}/services` and
+   `/api/servers/{server_id}/services/{service_name}/{action}` entries (a path nothing routes) are now the
+   cluster-scoped paths; the control route documents 403 (`0x000B000A` with the role text, and `0x0003001F`) and 501
+   (`0x00030030`) and says in its summary that it is not implemented. The prune and container-control entries already
+   carried the 403 and the real path (VEZHA-217): verified. The plain test
+   `swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_codes` now also covers the
+   service-control route (403 code and text against the source), the stale service paths and the 501 (code and text
+   against `codes.rs` and `main.rs`). Tracker spec (leasevibe, project Vezha): section 5.2 (UC-011 and UC-012) and
+   section 6 (BR-017) updated with `spec_update`: Manager or higher for container control, image prune and (when
+   implemented) service control; service start / stop / restart is currently not implemented by the agent (501).
+4. **VEZHA-104 routes: verified, nothing to close** (table below).
+
+### Swagger pin, re-recorded consciously
+
+Bytes are LF-normalised (`tr -d '\r' < src/swagger.json | wc -c`).
+
+* before: 100751 bytes, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`
+* after: 101686 bytes, sha256 `397ccd2f1b8f69c2b16d2cd3616427e462e8636028c8cdba6ed24117fdaf79f9`
+
+The pin is `snapshots/health_auth/swagger_spec.snap` (case `swagger_spec`, run alone, 4 threads). The change is exactly
+the two service entries above; nothing else in the file moved.
+
+### Snapshots turned red by the 501
+
+Re-recorded in `snapshots/streaming/` (each diff read: only the status line, the body and the agent-message line
+changed, plus `audit_log rows: 3 -> 3` for the owner case): `control_service_restart_as_owner`,
+`control_service_start_as_cluster_admin`, `control_service_stop_as_platform_admin`,
+`control_service_manager_can_restart_a_service`, `control_service_agent_failure_is_a_200_with_success_false` (now 501;
+the file name keeps its old words), `control_service_without_a_connected_agent_is_a_502` (now 501, the agent is never
+looked for; same stale name) and the `post_control_service` matrix (platform admin, Owner, Admin, Manager: 501). The
+cases decided before the agent is reached stay unchanged (anonymous 401, Viewer, outsider, blocked, unknown server
+404, invalid action 400, the agent's own service 403, the shell-metacharacter 400).
+
+Tests changed because the service route was the example "command to the agent" or asserted the audit row: the 504 /
+502 / 502-at-the-bound / reconnect tests now use the container-restart route (command 14) for the same behaviour;
+`control_routes_need_the_manager_role...`, `control_routes_refuse_a_viewer_before_anything_is_published...`,
+`service_container_and_prune_commands_ride_nats...`, `service_names_that_are_not_a_unit_name...`,
+`a_refusal_writes_no_audit_row...`, `every_byte_value_inside_an_id_and_a_service_name...` now expect the 501 for an
+accepted service call and that the agent (or the NATS relay) is sent nothing; the five audit tests of service control
+(`service_control_leaves_one_metadata_only_audit_row_each`, `..._writes_no_audit_row_for_a_refusal...`,
+`a_failing_audit_write_never_fails_service_control`, `service_control_over_the_nats_relay_writes_its_row_only_for_a_success`,
+`the_audited_service_name_is_the_validated_name_whole...`) now assert the 501 and ZERO rows (their old assertions, one
+row per success with the whole name, come back with the flag; `git log -p` has them). The strict-coverage guard of the
+streaming suite learned one exemption, `NO_SUCCESS_ROUTES` in `characterization.rs`: the service-control route needs
+no recorded 2xx (it keeps the role-denial half).
+
+### VEZHA-104 routes: the role each one needs today
+
+| Route | Handler | Gate | Needs |
+|---|---|---|---|
+| POST `.../web-stats/forensic-report` | `forensic_start` | `verify_server_forensics_write_access` | Manager+ |
+| GET `.../web-stats/forensic-report/{id}` | `forensic_status` | `verify_server_forensics_read_access` | Manager+ |
+| DELETE `.../web-stats/forensic-report/{id}` | `forensic_delete` | `verify_server_forensics_write_access` | Manager+ |
+| GET `.../web-stats/forensic-report/{id}/chunk` | `forensic_fetch` | `verify_server_forensics_read_access` | Manager+ |
+| GET `.../integrity/watches` | `integrity_watch_list` | `verify_server_forensics_read_access` | Manager+ |
+| POST `.../integrity/watches` (create) | `integrity_watch_create` | `verify_server_forensics_write_access` | Manager+ |
+| GET `.../integrity/watches/{id}` | `integrity_watch_get` | `verify_server_forensics_read_access` | Manager+ |
+| PUT `.../integrity/watches/{id}` (update) | `integrity_watch_update` | `verify_server_integrity_admin_access` | Admin+ |
+| DELETE `.../integrity/watches/{id}` | `integrity_watch_delete` | `verify_server_integrity_admin_access` | Admin+ |
+| POST `.../watches/{id}/reset-baseline` | `integrity_reset_baseline` | `verify_server_integrity_admin_access` | Admin+ |
+| GET `.../watches/{id}/snapshots` | `integrity_snapshot_list` | `verify_server_forensics_read_access` | Manager+ |
+| POST `.../watches/{id}/snapshots/run-now` | `integrity_snapshot_run_now` | `verify_server_forensics_write_access` | Manager+ |
+| POST `.../watches/{id}/diff` | `integrity_diff_start` | `verify_server_forensics_write_access` | Manager+ |
+| GET `.../watches/{id}/diff/{report}` | `integrity_diff_status` | `verify_server_forensics_read_access` | Manager+ |
+| DELETE `.../watches/{id}/diff/{report}` | `integrity_diff_delete` | `verify_server_forensics_write_access` | Manager+ |
+| GET `.../watches/{id}/diff/{report}/chunk` | `integrity_diff_fetch` | `verify_server_forensics_read_access` | Manager+ |
+
+Read from the handlers on this tip (the first role gate after `require_user`); VEZHA-211 (Admin for update, delete,
+reset-baseline), VEZHA-216 (the read gate, `0x000B000D`) and VEZHA-104 (the write gate) closed them. No handler was
+changed for this item.
+
+### Owner work
+
+* Implement service start / stop / restart in the agent (`agent/src/grpc/stream.rs` arms for proto commands 1, 10 and
+  11) with a unit-name whitelist (the charset the backend enforces, `validate_service_name`, is the second line, not the
+  first), never the agent's own service; then flip the two constants (decision 2) and re-record the snapshots.
+* Decide whether a Manager should prune images at all (a destructive primitive with no confirmation on the agent), as
+  noted by VEZHA-137.
+* `swagger.json` still lists other stale `/api/servers/{server_id}/...` paths (for example `live-telemetry`); a wider
+  cleanup nobody owns.
+
+### BERSERK DEBT (what was left untested or off-pattern)
+
+* Frontend: no spec was written for the Services page (the `canControl` / `showServiceControl` derivation, the hidden
+  column, the `getMyRole` failure and grant-holder cases); `closed-stream-pages.spec.ts` was only run, not extended.
+  The container spec already covers prune and role gating.
+* Backend: the 501 has no dedicated test beyond the re-recorded snapshots and the swagger test; untested: that no
+  audit row is written on the 501 (asserted by the code order), that no command reaches the agent (not asserted on the
+  fake agent), HEAD / OPTIONS on the route.
+* The VEZHA-104 table is read from the source, not from a new test; the existing role tests of VEZHA-211 / 216 pin the
+  gates.
+* Not run: the whole DB tier (only the streaming characterization suite and `health_auth`, 4 threads) and the frontend
+  e2e.

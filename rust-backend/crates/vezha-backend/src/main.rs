@@ -19868,6 +19868,10 @@ async fn list_services(
     Ok(Json(services))
 }
 
+/// Service start / stop / restart is not implemented by the agent (VEZHA-198): the three routes
+/// answer a fixed 501. Set to `false` when the agent implements it (with a unit-name whitelist).
+const SERVICE_CONTROL_NOT_IMPLEMENTED: bool = true;
+
 async fn control_service(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -19902,6 +19906,19 @@ async fn control_service(
             ));
         }
     };
+    // The agent has no arm for commands 1 / 10 / 11 (agent/src/grpc/stream.rs falls through, no
+    // CommandResult), so a call waited 30 s and answered 504. Answer at once, after the role
+    // and input gates above (a Viewer still gets 403, an anonymous caller 401, a bad name or
+    // action 400) and BEFORE anything is sent to the agent (VEZHA-198). To restore the agent
+    // round trip once the agent implements service control: set the flag to false (the lines
+    // below are the previous behaviour, kept).
+    if SERVICE_CONTROL_NOT_IMPLEMENTED {
+        let _ = (cmd_type, audit_action);
+        return Err(ApiError::not_implemented(
+            codes::ERR_SERVICE_CONTROL_NOT_IMPLEMENTED,
+            "service control is not implemented by the agent",
+        ));
+    }
     let audited_name = audit_service_name(&service_name);
     let params = HashMap::from([("service_name".to_string(), service_name)]);
     let result = execute_agent_command(&state, server_id, cmd_type, params).await?;
@@ -24577,6 +24594,16 @@ impl ApiError {
     fn forbidden(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
+            code,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    /// A 501: the route exists but what it asks for is not implemented (VEZHA-198).
+    fn not_implemented(code: u64, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_IMPLEMENTED,
             code,
             message: message.into(),
             retry_after: None,
