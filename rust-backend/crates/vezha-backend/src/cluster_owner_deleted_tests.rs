@@ -307,6 +307,91 @@ fn reads_membership(code: &str) -> bool {
         || code.contains(".cluster_members")
 }
 
+/// The test-support modules (they INSERT clusters, members and grants as fixtures; no request or
+/// dispatch goes through them). Every other non-test module of `src/` is a production module and
+/// is scanned.
+const TEST_SUPPORT: &[&str] = &["characterization.rs", "cluster_fixture.rs", "oidc_stub.rs"];
+
+/// The production modules of the crate as `(file name relative to src/, source)`: every `.rs`
+/// under `src/` (subdirectories included) except `*_tests.rs`, the `*_tests` and `tests`
+/// directories and [`TEST_SUPPORT`]. Read at run time, so a NEW module is scanned too.
+fn production_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read src")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if path.is_dir() {
+                if name.ends_with("_tests") || name == "tests" {
+                    continue;
+                }
+                walk(&path, base, out);
+            } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if TEST_SUPPORT.contains(&rel.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read source");
+                out.push((rel, text));
+            }
+        }
+    }
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = Vec::new();
+    walk(&base, &base, &mut out);
+    out
+}
+
+/// Whether `code` calls the function or macro `name`: the name at an identifier boundary,
+/// followed by `(` (or, for a macro, by `!` as part of the name itself). A longer name that merely
+/// starts with it (`verify_server_access_with` for `verify_server_access`) does not count.
+fn calls(code: &str, name: &str) -> bool {
+    code.match_indices(name).any(|(at, _)| {
+        let before = code[..at].chars().next_back();
+        let after = code[at + name.len()..].chars().next();
+        let boundary = !before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        boundary && (name.ends_with('!') || after == Some('('))
+    })
+}
+
+/// The names of the functions of the whole production tree that ASK the owner's standing: they
+/// hold one of [`STANDING_TOKENS`], or call one that does (the wrappers). Fixpoint over `all`.
+fn asking_functions(all: &[(String, String)]) -> std::collections::HashSet<String> {
+    let mut asking: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|(_, code)| STANDING_TOKENS.iter().any(|t| code.contains(t)))
+        .map(|(n, _)| n.clone())
+        .collect();
+    loop {
+        let before = asking.len();
+        for (name, code) in all {
+            if !asking.contains(name) && asking.iter().any(|a| calls(code, a)) {
+                asking.insert(name.clone());
+            }
+        }
+        if asking.len() == before {
+            return asking;
+        }
+    }
+}
+
+/// The deciders outside `main.rs`: `(file, function)`. Functions of those files that read
+/// membership, grants or compare `owner_id` in SQL must be here and must ask the standing.
+const OTHER_DECIDERS: &[(&str, &str)] = &[("alert_eval.rs", "target_may_be_notified")];
+
+/// A function of a module other than `main.rs` that decides who belongs to a cluster: it reads
+/// membership or grants, or compares the cluster's `owner_id` in SQL.
+fn reads_cluster_access_outside_main(code: &str) -> bool {
+    reads_membership(code) || code.contains("owner_id = $")
+}
+
 #[test]
 fn cluster_access_is_decided_only_by_the_central_helpers() {
     let all = functions(MAIN_SOURCE);
@@ -344,9 +429,86 @@ fn cluster_access_is_decided_only_by_the_central_helpers() {
     }
 }
 
+/// The same guard for every OTHER production module (VEZHA-81 batch 3: the notification dispatch
+/// in `alert_eval.rs` decided who may be told about a cluster from `owner_id`, `cluster_members`
+/// and the grants with no owner-standing check, and the guard did not look there).
+#[test]
+fn cluster_access_is_decided_only_by_the_central_helpers_in_every_other_module() {
+    let sources = production_sources();
+    assert!(
+        sources.iter().any(|(f, _)| f == "alert_eval.rs")
+            && sources.iter().any(|(f, _)| f == "main.rs"),
+        "the scan sees the production modules: {:?}",
+        sources.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>()
+    );
+    let mut everything: Vec<(String, String)> = Vec::new();
+    for (_, source) in &sources {
+        everything.extend(functions(source));
+    }
+    let asking = asking_functions(&everything);
+    let mut unknown = Vec::new();
+    for (file, source) in sources.iter().filter(|(f, _)| f != "main.rs") {
+        for (name, code) in functions(source) {
+            if !reads_cluster_access_outside_main(&code) {
+                continue;
+            }
+            if OTHER_DECIDERS.contains(&(file.as_str(), name.as_str())) {
+                assert!(
+                    asking.contains(&name),
+                    "`{file}::{name}` decides who belongs to a cluster but does not ask the owner's \
+                     standing (VEZHA-81), directly or through a wrapper"
+                );
+            } else {
+                unknown.push(format!("{file}::{name}"));
+            }
+        }
+    }
+    assert!(
+        unknown.is_empty(),
+        "these functions of modules other than main.rs read cluster membership, grants or the \
+         owner id and are not on OTHER_DECIDERS (a per-module copy of the access decision?): {unknown:?}"
+    );
+    for (file, name) in OTHER_DECIDERS {
+        let source = &sources
+            .iter()
+            .find(|(f, _)| f == file)
+            .unwrap_or_else(|| panic!("{file} is gone"))
+            .1;
+        assert!(
+            functions(source)
+                .iter()
+                .any(|(n, code)| n == name && reads_cluster_access_outside_main(code)),
+            "`{file}::{name}` is on OTHER_DECIDERS but no longer reads cluster access"
+        );
+    }
+    // the wrapper the dispatch uses asks the central function itself, not a copy of the rule
+    let wrapper = everything
+        .iter()
+        .find(|(n, _)| n == "recipient_sees_cluster")
+        .expect("recipient_sees_cluster");
+    assert!(
+        wrapper.1.contains("cluster_hidden_from_caller"),
+        "the dispatch's rule is the central `cluster_hidden_from_caller`"
+    );
+    // and the dispatch applies it to a recipient that is the creator too (no explicit target)
+    let dispatch = everything
+        .iter()
+        .find(|(n, _)| n == "send_notification_requests")
+        .expect("send_notification_requests");
+    assert!(
+        dispatch
+            .1
+            .contains("recipient_sees_cluster(db, to.cluster, to.creator)")
+            && dispatch
+                .1
+                .contains("target_may_be_notified(db, to.cluster, target)"),
+        "the dispatch filters both the explicit target and the creator"
+    );
+}
+
 /// The rule exists once: the Rust form returns `Deleted` and nothing else, the SQL form is a
-/// macro of the same module, and neither `main.rs` nor `grpc_modes.rs` has a `deleted_at` test of
-/// its own on a cluster owner.
+/// macro of the same module, and no production module has a `deleted_at` test of its own on a
+/// cluster owner (`od.deleted_at` is the macro's alias and appears nowhere else).
 #[test]
 fn the_rule_is_defined_once_in_owner_standing() {
     let standing = include_str!("owner_standing.rs");
@@ -358,42 +520,110 @@ fn the_rule_is_defined_once_in_owner_standing() {
         standing.contains("self == OwnerState::Deleted"),
         "the rule is `Deleted` and nothing else"
     );
-    assert_eq!(
-        MAIN_SOURCE.matches("od.deleted_at").count(),
-        0,
-        "the SQL form lives in owner_standing, not in a route"
-    );
+    for (file, source) in production_sources() {
+        if file == "owner_standing.rs" {
+            continue;
+        }
+        assert_eq!(
+            source.matches("od.deleted_at").count(),
+            0,
+            "the SQL form lives in owner_standing, not in `{file}`"
+        );
+    }
 }
 
-/// Every handler of a `/api/clusters/{cluster_id}...` route reaches a helper of the resolver
-/// (directly, or through the named delegate), so no route decides access on its own.
+/// The exact functions (and the macro) through which a handler reaches the owner-standing rule.
+/// Each is checked below to ASK the standing itself, directly or through a wrapper, so a name on
+/// this list cannot be a function that never looks at the owner. Matched as a CALL at an
+/// identifier boundary (`calls`), not as a substring: a comment or a longer name does not count.
+const RESOLVER_NAMES: &[&str] = &[
+    "require_may_modify_cluster_object_db",
+    "caller_sees_full_command_lines",
+    "get_caller_cluster_role_db",
+    "get_caller_cluster_role_mem",
+    "has_cluster_access_db",
+    "has_cluster_access",
+    "get_member_role_db",
+    "has_cluster_membership_with",
+    "verify_server_access",
+    "verify_server_access_with",
+    "verify_server_role",
+    "verify_server_role_with",
+    "verify_server_admin_access",
+    "verify_server_manager_access",
+    "verify_server_container_logs_access",
+    "verify_server_forensics_write_access",
+    "verify_server_forensics_read_access",
+    "verify_server_integrity_admin_access",
+    "require_server_cluster_admin_db",
+    "cluster_visible_to_members_sql!",
+];
+
+/// Routes that are not about one cluster's data (no cluster id in the path): the prefix, and why
+/// it is outside the guard.
+const ROUTES_OUTSIDE_THE_GUARD: &[(&str, &str)] = &[
+    ("/healthz", "no cluster"),
+    ("/api/health", "no cluster"),
+    ("/api/downloads/", "agent binaries"),
+    ("/metrics", "the backend's own metrics"),
+    ("/api/auth/", "sign-in"),
+    ("/api/notifications/", "the caller's own channels"),
+    ("/api/platform-admin/", "platform admin only"),
+    ("/swagger", "documentation"),
+    (
+        "/api/clusters =>",
+        "the collection: create is the caller's own, list is `list_clusters` (a decider, SQL macro)",
+    ),
+    (
+        "/api/alert-rules =>",
+        "OUT, an owner decision (VEZHA-81 debt): the caller's OWN rules across clusters, no membership check at all, so a member's own rules of a deleted owner's cluster still list; filtering would also change the answer for members who left a cluster",
+    ),
+];
+
+/// Every route that names a cluster, a server of one or a cluster's metrics reaches a helper of
+/// the resolver (directly, or through the named delegate), so no route decides access on its own:
+/// the `/api/clusters/{cluster_id}...` families and `/api/prometheus/...`. Any other route of the
+/// inventory must be on [`ROUTES_OUTSIDE_THE_GUARD`] with its reason.
 #[test]
 fn every_cluster_route_handler_reaches_the_central_resolver() {
-    const RESOLVER_TOKENS: [&str; 11] = [
-        "require_may_modify_cluster_object_db",
-        "caller_sees_full_command_lines",
-        "get_caller_cluster_role_db",
-        "get_caller_cluster_role_mem",
-        "has_cluster_access_db",
-        "has_cluster_access(",
-        "get_member_role_db",
-        "has_cluster_membership_with",
-        "verify_server_",
-        "require_server_cluster_admin_db",
-        "cluster_visible_to_members_sql!",
-    ];
     // handlers that reach the resolver through a helper
     const DELEGATES: &[(&str, &str)] = &[
         ("get_cluster", "cluster_visible_to_members_sql!"),
         ("update_cluster", "cluster_hidden_from_caller"),
         ("get_cluster_my_role", "cluster_hidden_from_caller"),
+        (
+            "get_prometheus_user_metrics",
+            "cluster_visible_to_members_sql!",
+        ),
     ];
     let all = functions(MAIN_SOURCE);
+    // every listed name ASKS the standing (a name cannot be listed because it sounds right)
+    let asking = asking_functions(&all);
+    for name in RESOLVER_NAMES {
+        let bare = name.trim_end_matches('!');
+        assert!(
+            asking.contains(bare) || STANDING_TOKENS.contains(name),
+            "`{name}` is on RESOLVER_NAMES but does not ask the owner's standing"
+        );
+    }
     let mut missing = Vec::new();
+    let mut checked = 0;
     for line in ROUTE_INVENTORY.lines() {
-        let Some(rest) = line.strip_prefix("route /api/clusters/{cluster_id}") else {
+        let Some(rest) = line.strip_prefix("route ") else {
             continue;
         };
+        if let Some((_, why)) = ROUTES_OUTSIDE_THE_GUARD
+            .iter()
+            .find(|(prefix, _)| rest.starts_with(prefix))
+        {
+            assert!(!why.is_empty());
+            continue;
+        }
+        if !(rest.starts_with("/api/clusters/{cluster_id}") || rest.starts_with("/api/prometheus/"))
+        {
+            missing.push(format!("{rest} (a route on no list of the guard)"));
+            continue;
+        }
         let Some((_, handlers)) = rest.split_once("=>") else {
             continue;
         };
@@ -405,7 +635,8 @@ fn every_cluster_route_handler_reaches_the_central_resolver() {
                 missing.push(format!("{handler} (not in main.rs)"));
                 continue;
             };
-            let direct = RESOLVER_TOKENS.iter().any(|t| code.contains(t));
+            checked += 1;
+            let direct = RESOLVER_NAMES.iter().any(|t| calls(code, t));
             let delegated = DELEGATES
                 .iter()
                 .any(|(n, t)| *n == handler && code.contains(t));
@@ -415,10 +646,32 @@ fn every_cluster_route_handler_reaches_the_central_resolver() {
             }
         }
     }
+    assert!(checked > 60, "the inventory was read ({checked} handlers)");
     assert!(
         missing.is_empty(),
         "cluster route handlers that do not reach the central resolver: {missing:?}"
     );
+}
+
+#[test]
+fn the_guards_call_matcher_is_exact() {
+    assert!(calls(
+        "x = verify_server_access(&s)",
+        "verify_server_access"
+    ));
+    assert!(!calls(
+        "verify_server_access_with(&s)",
+        "verify_server_access"
+    ));
+    assert!(!calls("my_has_cluster_access(&s)", "has_cluster_access"));
+    assert!(!calls(
+        "// has_cluster_access is mentioned",
+        "has_cluster_access"
+    ));
+    assert!(calls(
+        "concat!(cluster_visible_to_members_sql!(\"$1\"))",
+        "cluster_visible_to_members_sql!"
+    ));
 }
 
 // ---------------------------------------------------------------------------

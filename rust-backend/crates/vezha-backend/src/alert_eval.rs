@@ -2101,14 +2101,34 @@ const RECIPIENT_CHANNELS_SQL: &str = "SELECT id, user_id, type, verified, \
             CASE WHEN user_id = $1 THEN config_json END AS config_json \
      FROM notification_channels WHERE user_id = $1 OR id = ANY($2)";
 
-/// Whether `user` still belongs to `cluster`: its owner, a member, a holder of an access grant
-/// (that table is optional in the schema) or a platform admin; the people `has_cluster_access_db`
-/// lets in.
+/// Whether the cluster is visible to `user` under the owner's standing (VEZHA-81): a cluster
+/// whose owner is DELETED is hidden from everyone but a platform admin, the owner and the
+/// members and grant holders included, exactly as the HTTP routes answer them
+/// (`owner_standing::cluster_hidden_from_caller`, the one rule; nothing is re-implemented here).
+/// An alert or incident notice carries the cluster's data out through a push channel, so it
+/// must not reach a person the API itself would refuse. A user that has no row counts as an
+/// ordinary user (not an admin).
+pub(crate) async fn recipient_sees_cluster(
+    db: &PgClient,
+    cluster: Uuid,
+    user: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let standing = crate::owner_standing::read_user(db, &user).await?;
+    Ok(!crate::owner_standing::cluster_hidden_from_caller(db, cluster, standing.is_admin).await?)
+}
+
+/// Whether `user` still belongs to `cluster` and may be told about it: its owner, a member, a
+/// holder of an access grant (that table is optional in the schema) or a platform admin, the
+/// people `has_cluster_access_db` lets in, and only while the cluster's owner is not deleted
+/// (VEZHA-81: then only a platform admin, [`recipient_sees_cluster`]).
 pub(crate) async fn target_may_be_notified(
     db: &PgClient,
     cluster: Uuid,
     user: Uuid,
 ) -> Result<bool, tokio_postgres::Error> {
+    if !recipient_sees_cluster(db, cluster, user).await? {
+        return Ok(false);
+    }
     let row = db
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2) \
@@ -2145,27 +2165,33 @@ async fn send_notification_requests(
     // VEZHA-108, with this same function; a member removed since, and a rule stored before that
     // check, still need it here): a removed member's channels get nothing, and the creator's do
     // not get it instead.
-    if let Some(target) = to.target {
-        let allowed = match target_may_be_notified(db, to.cluster, target).await {
-            Ok(allowed) => allowed,
-            Err(e) => {
-                warn!(%e, source = %to.source, "failed to check the target's cluster membership");
-                return;
-            }
-        };
-        if !allowed {
-            let skips = DispatchSkips {
-                non_member: true,
-                ..DispatchSkips::default()
-            };
-            DISPATCH_SKIPS.add(&skips, false);
-            warn!(
-                source = %to.source, kind = to.what, recipient = %recipient, cluster = %to.cluster,
-                skipped_total = DISPATCH_SKIPS.total(),
-                "the rule's target is not a member of the cluster, nothing was sent"
-            );
+    // A cluster of a deleted owner (VEZHA-81) is hidden from its members: neither an explicit
+    // target nor the creator (who is told when there is no target; the creator's own membership
+    // is not asked, as before) is notified about it unless a platform admin. Evaluation and the
+    // incident itself are untouched: only the recipient is filtered.
+    let allowed = match to.target {
+        Some(target) => target_may_be_notified(db, to.cluster, target).await,
+        None => recipient_sees_cluster(db, to.cluster, to.creator).await,
+    };
+    let allowed = match allowed {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            warn!(%e, source = %to.source, "failed to check the recipient's cluster membership");
             return;
         }
+    };
+    if !allowed {
+        let skips = DispatchSkips {
+            non_member: true,
+            ..DispatchSkips::default()
+        };
+        DISPATCH_SKIPS.add(&skips, false);
+        warn!(
+            source = %to.source, kind = to.what, recipient = %recipient, cluster = %to.cluster,
+            skipped_total = DISPATCH_SKIPS.total(),
+            "the recipient is not a member of the cluster or its owner is deleted, nothing was sent"
+        );
+        return;
     }
     let selection = parse_channel_selection(to.channels_json);
     let listed: Vec<Uuid> = match &selection {
