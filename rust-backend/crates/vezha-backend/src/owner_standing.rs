@@ -79,6 +79,18 @@ impl OwnerState {
     pub(crate) fn may_run_agents(self) -> bool {
         self == OwnerState::Active
     }
+
+    /// The HTTP side's question about a CLUSTER (VEZHA-81, an orchestrator default pending the
+    /// owner's veto): does the owner's standing take the cluster away from everyone but a
+    /// platform admin? Only `Deleted` does. A blocked or paused owner's cluster stays as it
+    /// was (blocked stays as today), and `Missing` is left to the callers' own checks (the
+    /// foreign key makes it impossible). This is the ONE place the rule lives; the statement
+    /// fragment `cluster_visible_to_members_sql!` is its SQL form and a test pins both to each
+    /// other. Nothing is deleted or moved: clearing `deleted_at` brings the access back with
+    /// the next request.
+    pub(crate) fn hides_cluster_from_members(self) -> bool {
+        self == OwnerState::Deleted
+    }
 }
 
 /// The state of an account and the STORED platform-admin flag read with it (the WebSocket
@@ -127,6 +139,39 @@ pub(crate) async fn read_user(client: &Client, user_id: &Uuid) -> Result<OwnerSt
         state: OwnerState::Missing,
         is_admin: false,
     }))
+}
+
+/// The SQL form of [`OwnerState::hides_cluster_from_members`] for a statement that has the
+/// `clusters` table as `c`: true for a platform admin (`$param` is the caller's admin flag,
+/// the exemption) or when the cluster's owner is not deleted. Add it with `AND`. A missing
+/// owner row is not "deleted" (`NOT EXISTS`), as in the Rust form.
+macro_rules! cluster_visible_to_members_sql {
+    ($param:literal) => {
+        concat!(
+            "(",
+            $param,
+            "::BOOLEAN OR NOT EXISTS (SELECT 1 FROM app_users od \
+             WHERE od.id = c.owner_id AND od.deleted_at IS NOT NULL))"
+        )
+    };
+}
+pub(crate) use cluster_visible_to_members_sql;
+
+/// Whether the cluster `cluster_id` is hidden from a caller because its owner is deleted
+/// ([`OwnerState::hides_cluster_from_members`]). A platform admin (`caller_is_admin`) is never
+/// refused; a cluster that does not exist is not "hidden" (the caller's own checks answer for
+/// it). The one read the membership helpers share.
+pub(crate) async fn cluster_hidden_from_caller(
+    client: &Client,
+    cluster_id: Uuid,
+    caller_is_admin: bool,
+) -> Result<bool, Error> {
+    if caller_is_admin {
+        return Ok(false);
+    }
+    Ok(read_owner_of_cluster(client, cluster_id)
+        .await?
+        .is_some_and(|standing| standing.state.hides_cluster_from_members()))
 }
 
 /// The standing of the owner of the cluster `cluster_id`; `None` when there is no such cluster
