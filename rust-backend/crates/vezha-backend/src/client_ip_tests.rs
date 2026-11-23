@@ -49,6 +49,9 @@ mod tl;
 /// VEZHA-161: the trusted-proxy set (`TRUSTED_PROXY_CIDRS`) and the right-most-untrusted rule.
 mod trusted_proxies;
 
+/// VEZHA-161 TL review: the /0 refusal and the two start-up warnings.
+mod trusted_proxies_review;
+
 const EMPTY_LOGIN: &str = r#"{"email":"","password":""}"#;
 
 fn ip(text: &str) -> IpAddr {

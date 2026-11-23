@@ -20,7 +20,8 @@
 use super::*;
 
 /// The whole refusal text on the wire, pinned as a literal (the constant lives in `grpc_modes`).
-const REFUSED: &str = "[0x000C0019] the client address cannot be checked against the geo blocks right now, try again later";
+const REFUSED: &str =
+    "[0x000C0019] the client address could not be verified right now, try again later";
 
 async fn hello_of(
     world: &World,
@@ -345,6 +346,8 @@ async fn the_refusal_leaks_nothing_of_the_internals() {
     }
     assert!(messages.iter().all(|m| m == REFUSED), "{messages:?}");
     for word in [
+        "geo",
+        "block",
         "geo_blocks",
         "global",
         "relation",

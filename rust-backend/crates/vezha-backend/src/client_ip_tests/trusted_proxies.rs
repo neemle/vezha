@@ -107,9 +107,16 @@ fn a_list_is_networks_and_single_addresses() {
     assert!(!set.trusts(ip("198.51.100.10")));
     // the default ranges are NOT in a list that does not name them
     assert!(!set.trusts(ip("127.0.0.1")));
-    // /0 is everything of its family
-    let all = TrustedProxies::parse("0.0.0.0/0").unwrap();
-    assert!(all.trusts(ip("8.8.8.8")) && !all.trusts(ip("2001:db8::1")));
+    // VEZHA-161 TL review (F3): /0 used to be accepted ("everything of its family"), which made
+    // every peer a proxy and the client-written left-most entry the judge. It is refused now; a
+    // single address is /32 or /128 and stays valid
+    for all in ["0.0.0.0/0", "::/0", "10.0.0.0/0", "10.0.0.1 / 0"] {
+        let error = TrustedProxies::parse(all).expect_err(&format!("{all:?} must not parse"));
+        assert!(error.contains(TRUSTED_PROXY_CIDRS_KEY), "{error}");
+    }
+    assert!(TrustedProxies::parse("10.0.0.0/1").is_ok());
+    assert!(TrustedProxies::parse("198.51.100.9/32").is_ok());
+    assert!(TrustedProxies::parse("2001:db8::1/128").is_ok());
 }
 
 #[test]

@@ -439,15 +439,32 @@ impl Cidr {
         let width: u8 = if network.is_ipv4() { 32 } else { 128 };
         let prefix = match prefix {
             None => width,
-            Some(prefix) => prefix
-                .parse::<u8>()
-                .ok()
-                .filter(|prefix| *prefix <= width)
-                .ok_or_else(|| {
-                    format!("{text:?}: the prefix must be a whole number from 0 to {width}")
-                })?,
+            Some(prefix) => {
+                let prefix = prefix
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|prefix| *prefix <= width)
+                    .ok_or_else(|| {
+                        format!("{text:?}: the prefix must be a whole number from 1 to {width}")
+                    })?;
+                // VEZHA-161 TL review (F3): a /0 trusts every address of its family, so every
+                // peer would be a proxy and the left-most entry (client-controlled) would decide.
+                // A single address is /32 or /128 and stays valid.
+                if prefix == 0 {
+                    return Err(format!(
+                        "{text:?}: a prefix of 0 would trust every address and let any caller choose \
+                         its own address; name the proxies (a single address is /{width})"
+                    ));
+                }
+                prefix
+            }
         };
         Ok(Self { network, prefix })
+    }
+
+    /// Is every address of this network inside `outer`?
+    fn within(&self, outer: &Cidr) -> bool {
+        outer.prefix <= self.prefix && outer.contains(self.network)
     }
 
     fn contains(&self, address: IpAddr) -> bool {
@@ -537,6 +554,34 @@ impl TrustedProxies {
         self.networks.len()
     }
 
+    /// The configured networks that are NOT entirely inside the default private set (loopback,
+    /// RFC 1918, unique-local), as text. An operator who trusts a public proxy has opted into
+    /// believing its `X-Forwarded-For`, and should see that once at start (VEZHA-161 TL review,
+    /// F3).
+    pub(crate) fn networks_outside_the_private_set(&self) -> Vec<String> {
+        let private = Self::default();
+        self.networks
+            .iter()
+            .filter(|network| !private.networks.iter().any(|inner| network.within(inner)))
+            .map(|network| format!("{}/{}", network.network, network.prefix))
+            .collect()
+    }
+
+    /// The line logged once at start when `TRUSTED_PROXY_CIDRS` names networks outside the
+    /// default private set; `None` when there is nothing to say.
+    pub(crate) fn public_networks_warning(&self) -> Option<String> {
+        let outside = self.networks_outside_the_private_set();
+        if outside.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{TRUSTED_PROXY_CIDRS_KEY} trusts networks outside the private ranges ({}): the \
+             X-Forwarded-For written by those addresses is believed when the agent ingress places a \
+             hello for its geo checks. Any caller from them can choose the address it is judged by",
+            outside.join(", ")
+        ))
+    }
+
     /// The client behind a request that arrived from `peer` with `headers`:
     ///
     /// * no peer: no address (`None`);
@@ -568,6 +613,28 @@ impl TrustedProxies {
         }
         Some(leftmost.unwrap_or(peer))
     }
+}
+
+/// The line logged once at start when `TRUSTED_PROXY_COUNT` is more than 1 and
+/// `TRUSTED_PROXY_CIDRS` is unset (VEZHA-161 TL review, F4): the per-peer limits count that many
+/// hops from the right of `X-Forwarded-For`, but the geo check of a hello judges the right-most
+/// entry that is not in the default private set, which is another entry as soon as one of the
+/// proxies of the chain has a public address. `None` when there is nothing to say.
+pub(crate) fn proxy_chain_warning(
+    trusted_proxy_count: usize,
+    cidrs_raw: Option<&str>,
+) -> Option<String> {
+    let unset = cidrs_raw.map(str::trim).is_none_or(str::is_empty);
+    if trusted_proxy_count > 1 && unset {
+        return Some(format!(
+            "TRUSTED_PROXY_COUNT is {trusted_proxy_count} and {TRUSTED_PROXY_CIDRS_KEY} is unset: the \
+             per-peer limits count {trusted_proxy_count} hops from the right of X-Forwarded-For, \
+             but the geo check of a hello judges the right-most entry outside the default private \
+             ranges (loopback, RFC 1918, unique-local). If a proxy of the chain has a public \
+             address, set {TRUSTED_PROXY_CIDRS_KEY} to the proxies' addresses"
+        ));
+    }
+    None
 }
 
 /// The address the layer resolved for this request, as the canonical text stored in the audit

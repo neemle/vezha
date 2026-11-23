@@ -12257,8 +12257,9 @@ orchestrator under the user's standing order and **reversible, pending the owner
    database is needed. With rules, a hello whose check cannot be made is REFUSED: no GeoIP database, no address, an
    address the database has no record for, an IPv6 address against an IPv4-only database (an IPv4-mapped IPv6 address
    is its IPv4 address and is judged), or a block table that cannot be read. The refusal is the gRPC status
-   `Unavailable` with the fixed text `[0x000C0019] the client address cannot be checked against the geo blocks right
-   now, try again later` (no details, the same bytes for every cause; the cause is one word in the server log, rate
+   `Unavailable` with the fixed text `[0x000C0019] the client address could not be verified right now, try again
+   later` (generic on purpose since the TL review, F6: the first text said "geo blocks" and so told an authenticated agent
+   that its owner has geo rules; no details, the same bytes for every cause; the cause is one word in the server log, rate
    limited to one line per 10 s). A BLOCKED agent is a different answer and unchanged: it is admitted with ingest
    `Ignore` and the reason `GeoBlocked` (the "403" of this protocol); `Unavailable` is the "503".
 4. VEZHA-72 / VEZHA-209 (`client_ip.rs`) is reused: `TrustedProxies` lives in that file next to `ClientIpPolicy`.
@@ -12286,9 +12287,8 @@ block rows are created in production. Nothing was verified behind the real Traef
 **How to revert.** Revert the commit of VEZHA-161; `TRUSTED_PROXY_CIDRS` unset means the default, so no environment change
 is needed in either direction. A softer rollback without code: delete the geo block rows (no rule, no database needed).
 
-**Known remaining.** (a) A LIVE stream whose 30 s refresh cannot decide (the block tables became unreadable) keeps its last
-mode like every other failed refresh (`policy refresh failed`, the tick is skipped); only a NEW hello fails closed.
-(b) An unreadable block table is refused whoever the owner is: it cannot be known whether a rule applies, so "no rules"
+**Known remaining.** (a) SUPERSEDED by the TL review below (F1): a live stream whose refresh cannot decide is no longer
+skipped, see "TL review of VEZHA-161 (run 2)". (b) An unreadable block table is refused whoever the owner is: it cannot be known whether a rule applies, so "no rules"
 means "readable and empty". (c) Block codes are still compared as typed (`de` never matches `DE`; pinned row).
 (d) `last_ip` still shows the agent's claim. (e) The per-peer stream limits do not use `TRUSTED_PROXY_CIDRS`.
 
@@ -12488,3 +12488,68 @@ visibly rather than mis-placed), and whether a CDN in front of Traefik must be l
 `a_live_stream_whose_refresh_cannot_decide_keeps_its_mode`, `the_warnings_of_a_refusal_carry_neither_the_header_nor_a_path`.
 
 **Gates.** GATES_PLACEHOLDER
+
+#### TL review of VEZHA-161 (run 2): what was fixed after the first implementation
+
+Each fix is one commit on the review branch with a regression test that was red on the code it fixes (a scratch mutation or
+the old function put back inside the build container, never in the tree).
+
+* **F1 (major): the 30 s refresh and a geo step that cannot decide.** `resolve_server_policy` used to FAIL in its geo step, so
+  the whole tick was skipped: a stream admitted while its owner had no rules stayed unchecked for ever once a rule appeared
+  (every cause that is the same at every tick: no GeoIP database, no usable address, an address the database does not know,
+  IPv6 against an IPv4 database), the tick also skipped the owner gate (a blocked, deleted or paused owner), the licence-days
+  push, the collector push and the policy update, and each stream logged a `warn` every 30 s. Now the geo outcome is separate
+  (`ServerPolicy::geo_undecided`; the hello goes through `resolve_hello_policy`, which fails closed as before) and the rest of
+  the tick runs as always. A PERMANENT cause (`GeoUndecided::is_transient()` is false: no database, no address, not found,
+  IPv6 against IPv4, the last now its own cause `Ipv6AgainstIpv4Database`, found by `reader.metadata.ip_version`) ends the stream
+  with the refusal status of a hello (the agent reconnects and is refused at its hello: one fixed code, no detail). A
+  TRANSIENT cause (the rules table is unreadable, the lookup itself failed) keeps the stream and its LAST geo state for that tick
+  (a stream told `GeoBlocked` stays blocked, an Active one stays Active; the pause, the licence and the collectors still move).
+  The log is one line per 30 s for all streams (`log_gate::IntervalGate`, held-back count), not a warn per stream per tick.
+  Tests (`grpc_ingress_tests/geo_refresh_tests.rs`, database tier): `a_stream_admitted_with_no_rule_ends_at_the_next_refresh_when_a_rule_appears_and_the_check_cannot_be_made`
+  (the four permanent causes, then the reconnect is refused with the same bytes), `the_owner_gate_runs_on_a_tick_whose_geo_step_fails`,
+  `a_transient_cause_keeps_the_stream_and_its_last_geo_state_and_the_rest_of_the_tick_runs` (pause and licence days reach the
+  stream, a blocked stream stays blocked, the stream stays); plain: `only_a_cause_that_may_pass_keeps_a_live_stream`. RED on the
+  old `grpc_modes.rs`: all three database tests.
+* **F3: `TRUSTED_PROXY_CIDRS` refuses a `/0`.** `0.0.0.0/0` and `::/0` (any prefix of 0) made every peer a trusted proxy and
+  the client-written left-most entry the judge. A prefix of 0 now stops the start with an error that names the value; a single
+  address is `/32` or `/128` and stays valid. The unit test that asserted `/0` was accepted now asserts the refusal. One WARN at
+  start names every configured network that is not entirely inside the default private set (an operator opting into public
+  proxies sees it): `TrustedProxies::public_networks_warning`. Tests: `client_ip_tests/trusted_proxies_review.rs`
+  (`a_zero_prefix_is_refused_for_both_families_and_the_error_names_the_value`, `startup_stops_on_a_zero_prefix`,
+  `a_network_outside_the_private_set_is_named_and_a_private_one_is_not`) and `trusted_proxies::a_list_is_networks_and_single_addresses`.
+  RED with the refusal switched off.
+* **F4: `TRUSTED_PROXY_COUNT` above 1 with `TRUSTED_PROXY_CIDRS` unset.** One start-up WARN (no secrets): the per-peer limits count
+  the hops from the right, the geo check judges the right-most entry outside the default private ranges. `client_ip::proxy_chain_warning`,
+  `proxy_chain_warning_from_lookup`; tests `a_proxy_chain_with_the_default_networks_is_named`,
+  `startup_reads_the_count_and_the_list_for_the_chain_warning`. RED with the warning switched off.
+* **F5: the set must reach the ingress, and `MODE=enrollment`.** Both construction sites of the ingress runtime (`MODE=ingress` through
+  `build_grpc_runtime_state`, the embedded ingress through `start_embedded_grpc`) now call ONE builder, `grpc_runtime_from_parts`,
+  which wires the set; `trusted_proxies_wiring_tests.rs` starts that builder as the process does (the environment given by a lookup, a
+  pool of the fake database, so it runs in every `cargo test`) with `TRUSTED_PROXY_CIDRS=none` (a loopback peer with an
+  `X-Forwarded-For` is judged as the peer), a custom value, unset and blank, and pins that nothing else of `main.rs` builds a
+  `GrpcRuntimeState` or calls `.with_trusted_proxies`. DECISION for `MODE=enrollment`: it does NOT read `TRUSTED_PROXY_CIDRS` (it never
+  places a hello), so a malformed value does not stop it (simpler and consistent than an error that names an unused variable); the
+  ingress modes still stop on a malformed value. RED with `.with_trusted_proxies(...)` removed from the builder (all three tests).
+* **F6: the refusal text is generic.** It said "geo blocks", which told an authenticated agent that its owner has geo rules. It is
+  now `[0x000C0019] the client address could not be verified right now, try again later` (same code, same status); the text is pinned
+  in `handshake_geo_matrix.snap`, the two database test files and `ip_resolution_tests`, whose leak lists now include `geo`, `block`
+  and `checked against` (RED on the old text).
+* **F8 (documentation, no code): what this decision leaves to the owner, and what it does not protect.**
+  1. Under the DEFAULT `TRUSTED_PROXY_CIDRS` every peer in a private range is a "proxy" for the header. When the ingress is exposed
+     DIRECTLY on a private network (a host or overlay network whose other machines are not proxies), any peer in that range can write
+     `X-Forwarded-For` and choose the address it is judged by. The default is only right when the ONLY private peers of the ingress are
+     the reverse proxy; otherwise set `TRUSTED_PROXY_CIDRS` to the proxy's address, or `none`.
+  2. Legitimate agents on a private network (an agent on `10.x` reaching the ingress directly, or behind a proxy that does not add
+     its entry) have no public address and are REFUSED as soon as ANY rule exists ("no record for the address"): with rules the check
+     fails closed for them too.
+  3. OWNER WORK (nothing under `stack/` was touched): (a) `GEOIP_DB_PATH` is set on `business-api` and `alert-evaluator` in
+     `stack/stack.yml` but NOT on the `ingress` service, so once ONE geo block or one global `Ingress`/`Total` block exists every hello
+     is refused (no database, fail closed): give the `ingress` service the database (and its volume) BEFORE the first rule is created;
+     (b) pass `TRUSTED_PROXY_CIDRS` through to `ingress` (and `stack.env`) when the proxy is not on a private address;
+     (c) `stack/DEPLOY.md` (the paragraph "The `ingress` gRPC service is not covered by this setting; it reads the forwarded header on
+     its own") is out of date: the ingress places a hello by `TRUSTED_PROXY_CIDRS`, not by reading the header on its own;
+     (d) UNVERIFIED behind the real proxy: whether Traefik (`forwardedHeaders` trusted IPs, gRPC/h2c) really forwards and appends
+     `X-Forwarded-For` to the ingress, and whether the Swarm routing mesh SNATs the client address (then the peer is a mesh address
+     and the header, if any, is all there is); check both on the live stack before geo rules are used in production.
+  (F7 of the review is not part of this fix.)
