@@ -13059,7 +13059,7 @@ the malformed server id as Owner and as platform admin on every converted route 
 caller on EVERY converted route with 6 shapes of bad id (162 calls; TL item 4), anonymous / bad token get the 401 (not the 400) on
 every converted route, an unknown id is not taken for a malformed one, the 29 spellings, odd segments, `%FF` in a String segment of a
 converted route (TL optional item), no recorded snapshot contains parser text (1089 snapshots), the 500 of a mismatch leaks nothing,
-the String routes answer JSON to `not-a-uuid`; the ignored one is F1. `http_characterization_streaming_tests/qa_vezha189.rs` (DB, 2).
+the String routes answer JSON to `not-a-uuid`; the pinned gap is F1. `http_characterization_streaming_tests/qa_vezha189.rs` (DB, 2).
 TL items folded in: (1) the source pin of `path_rejection.rs` now scans every spelling of the axum extractor (`Path<`,
 `axum::extract::Path<`, the `AxumPath` alias) and not `ApiPath`, with a self-test; (3) the 400 branch of the mapper logs
 `rejection.body_text()` at debug level (log only); (4) the inventory-driven test above.
@@ -13075,7 +13075,9 @@ diff in `agent/`, `proto/`, `stack/`).
   e.g. `GET /api/clusters/%FF`). No parser text, no value, but a framework text naming a parameter, and not the JSON envelope; the
   anonymous caller still gets the 401 (the layer). Fix, when wanted: take the String routes through `ApiPath` as well (they call
   `parse_uuid` right after, so "invalid uuid" is exactly their answer); it touches ~80 signatures (or the `Path as AxumPath` alias),
-  so it was left to the owner. Pinned by the ignored test `the_routes_that_parse_the_id_themselves_answer_json_to_invalid_utf8_too`.
+  so it was left to the owner. Pinned by the plain test `the_routes_that_parse_the_id_themselves_still_answer_axums_text_to_invalid_utf8_known_gap`
+  (integration gate of run 2: it was `#[ignore]`d as a "known gap", and the database tier runs every `#[ignore]`d test, so it failed that tier;
+  it now asserts the 95 cells are exactly axum's text, and fails when the gap is closed so that it gets turned into `is_empty()`).
 - N1 (note, VEZHA-94 by design, unchanged): on the tunnel routes a well-formed id with a request that is no handshake is refused
   with the upgrade extractor's fixed text before the credential is looked at, while a malformed id is the 401: an anonymous caller
   can tell the shape of an id, nothing more.
