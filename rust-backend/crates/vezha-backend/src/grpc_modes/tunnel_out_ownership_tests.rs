@@ -482,7 +482,7 @@ async fn what_the_publisher_sends_the_consumer_of_that_session_admits_and_no_oth
 #[test]
 fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
     let main = include_str!("../main.rs").replace("\r\n", "\n");
-    let relay = "socket.send(Message::Binary(msg.payload.to_vec().into()))";
+    let relay = "socket.send(Message::Binary(payload.to_vec().into()))";
     let sites: Vec<usize> = main.match_indices(relay).map(|(at, _)| at).collect();
     assert_eq!(
         sites.len(),
@@ -507,7 +507,7 @@ fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("relay_tunnel_to_nats");
     let check = body.find("route_agent_tunnel_frame(").expect("the check");
-    let publish = body.find("nats.publish(").expect("the publish");
+    let publish = body.find("nats_auth::publish(").expect("the publish");
     assert!(check < publish, "the publisher checks the session first");
-    assert_eq!(body.matches("nats.publish(").count(), 1);
+    assert_eq!(body.matches("nats_auth::publish(").count(), 1);
 }

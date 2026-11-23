@@ -142,6 +142,9 @@ mod log_filter_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
+mod nats_auth;
+#[cfg(test)]
+mod nats_auth_tests;
 #[cfg(test)]
 mod nats_stub;
 mod nonce_cache;
@@ -2350,7 +2353,8 @@ async fn build_grpc_runtime_state(
     let agent_hub = grpc_modes::AgentHub::new();
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
-    let nats_client = connect_nats().await;
+    let nats_settings = load_nats_settings()?;
+    let nats_client = connect_nats_at(&nats_settings).await;
     let mut state =
         grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
     if let Some(guard) = enrolment_guard {
@@ -3195,30 +3199,56 @@ async fn connect_redis_at(addr: String) -> Option<redis::aio::ConnectionManager>
     None
 }
 
-async fn connect_nats() -> Option<async_nats::Client> {
-    let url = env::var("NATS_URL").ok()?;
-    connect_nats_at(url).await
+/// The NATS settings of the process environment, and the process-wide message authentication
+/// installed from them (VEZHA-210). Fails (a startup failure) on an unusable value, and when
+/// `NATS_REQUIRE_SIGNED` is on without a key.
+fn load_nats_settings() -> Result<nats_auth::NatsSettings> {
+    let settings = nats_auth::NatsSettings::from_lookup(&env_lookup).map_err(|e| anyhow!(e))?;
+    nats_auth::install(&settings).map_err(|e| anyhow!(e))?;
+    Ok(settings)
 }
 
-async fn connect_nats_at(url: String) -> Option<async_nats::Client> {
+/// For the workers that start without a `Result` (they log and do not start on `None`).
+async fn connect_nats() -> Option<async_nats::Client> {
+    let settings = match load_nats_settings() {
+        Ok(settings) => settings,
+        Err(e) => {
+            error!(%e, "NATS configuration is unusable");
+            return None;
+        }
+    };
+    connect_nats_at(&settings).await
+}
+
+async fn connect_nats_at(settings: &nats_auth::NatsSettings) -> Option<async_nats::Client> {
+    let url = settings.url.clone()?;
+    // the URL may carry credentials: only the stripped form is ever logged (VEZHA-210)
+    let shown = nats_auth::strip_userinfo(&url);
+    let options = match settings.connect_options().await {
+        Ok(options) => options,
+        Err(e) => {
+            error!(%e, url = %shown, "NATS credentials or TLS settings are unusable; command relay disabled");
+            return None;
+        }
+    };
     // Retry the initial connect a few times — NATS may be slower to
     // come up than this binary during compose/k8s redeploys, and we
     // don't want to silently disable command relay for the whole
     // process lifetime over a transient startup race. async-nats
     // itself auto-reconnects after a successful initial connect.
     for backoff_secs in [1_u64, 2, 5, 10] {
-        match async_nats::connect(&url).await {
+        match options.clone().connect(url.as_str()).await {
             Ok(client) => {
-                info!(%url, "connected to NATS (auto-reconnecting)");
+                info!(url = %shown, "connected to NATS (auto-reconnecting)");
                 return Some(client);
             }
             Err(e) => {
-                warn!(?e, %url, backoff_secs, "NATS connect failed; retrying");
+                warn!(?e, url = %shown, backoff_secs, "NATS connect failed; retrying");
                 tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
             }
         }
     }
-    warn!(%url, "NATS connect exhausted retries; command relay disabled");
+    warn!(url = %shown, "NATS connect exhausted retries; command relay disabled");
     None
 }
 
@@ -4522,6 +4552,8 @@ struct AppConfig {
     metrics_db_url: Option<String>,
     redis_addr: Option<String>,
     nats_url: Option<String>,
+    /// The NATS key, credentials and TLS settings (VEZHA-210); `nats.url` repeats `nats_url`.
+    nats: nats_auth::NatsSettings,
     smtp: Option<SmtpConfig>,
     geoip_path: Option<String>,
     agent_binary_dir: PathBuf,
@@ -4672,6 +4704,8 @@ impl AppConfig {
             metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
             redis_addr: lookup("REDIS_CONNECTION"),
             nats_url: lookup("NATS_URL"),
+            nats: nats_auth::NatsSettings::from_lookup(lookup)
+                .map_err(|message| anyhow!(message))?,
             smtp,
             geoip_path: lookup("GEOIP_DB_PATH"),
             agent_binary_dir: PathBuf::from(AGENT_BINARY_DIR),
@@ -4687,7 +4721,11 @@ async fn build_app_state(
     web_root: PathBuf,
     agent_hub: Arc<grpc_modes::AgentHub>,
 ) -> Result<Arc<AppState>> {
-    build_app_state_from(AppConfig::from_lookup(&env_lookup)?, web_root, agent_hub).await
+    let config = AppConfig::from_lookup(&env_lookup)?;
+    // the process-wide message authentication (VEZHA-210): the production path only, tests build
+    // their state with `build_app_state_from` and never touch it
+    nats_auth::install(&config.nats).map_err(|message| anyhow!(message))?;
+    build_app_state_from(config, web_root, agent_hub).await
 }
 
 async fn build_app_state_from(
@@ -4701,6 +4739,7 @@ async fn build_app_state_from(
         metrics_db_url,
         redis_addr,
         nats_url,
+        nats,
         smtp,
         geoip_path,
         agent_binary_dir,
@@ -4760,7 +4799,13 @@ async fn build_app_state_from(
         None => None,
     };
     let nats_client = match nats_url {
-        Some(url) => connect_nats_at(url).await,
+        Some(url) => {
+            connect_nats_at(&nats_auth::NatsSettings {
+                url: Some(url),
+                ..nats
+            })
+            .await
+        }
         None => None,
     };
     let vezha_metrics = metrics::VezhaMetrics::new(agent_hub.ingest_mode_drops());
@@ -20464,7 +20509,7 @@ async fn upgrade_agent(
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let subject = format!("vezha.cmd.{server_id}");
-        nats.publish(subject, bytes.into())
+        nats_auth::publish(nats, subject, bytes)
             .await
             .map_err(|e| ApiError::internal(0x000D0007, format!("NATS publish: {e}")))?;
     } else {
@@ -20635,24 +20680,35 @@ async fn execute_command_via_nats(
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let subject = format!("vezha.cmd.{server_id}");
-        nats.publish_with_reply(subject, inbox, bytes.into())
+        nats_auth::publish_with_reply(nats, subject, inbox, bytes)
             .await
             .map_err(|e| ApiError::internal(0x000D000B, format!("NATS publish: {e}")))?;
-        let result = tokio::time::timeout(StdDuration::from_secs(30), sub.next()).await;
-        match result {
-            Ok(Some(msg)) => parse_nats_command_reply(&msg.payload),
-            Ok(None) => Err(ApiError {
-                status: StatusCode::BAD_GATEWAY,
-                code: 0x000D0014,
-                message: "Agent not connected".into(),
-                retry_after: None,
-            }),
-            Err(_) => Err(ApiError {
-                status: StatusCode::GATEWAY_TIMEOUT,
-                code: 0x000D0015,
-                message: "Command timed out".into(),
-                retry_after: None,
-            }),
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
+        loop {
+            let result = tokio::time::timeout_at(deadline, sub.next()).await;
+            break match result {
+                Ok(Some(msg)) => {
+                    // VEZHA-210: only a reply that verifies is the agent's answer; a forged or
+                    // unsigned one is dropped (one bounded warn) and the wait goes on, so a
+                    // stranger on the inbox cannot cut the real answer short
+                    match nats_auth::open(msg.subject.as_str(), &msg.payload) {
+                        Some(payload) => parse_nats_command_reply(payload),
+                        None => continue,
+                    }
+                }
+                Ok(None) => Err(ApiError {
+                    status: StatusCode::BAD_GATEWAY,
+                    code: 0x000D0014,
+                    message: "Agent not connected".into(),
+                    retry_after: None,
+                }),
+                Err(_) => Err(ApiError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    code: 0x000D0015,
+                    message: "Command timed out".into(),
+                    retry_after: None,
+                }),
+            };
         }
     }
     .await;
@@ -21264,7 +21320,7 @@ impl AgentStopOnDrop {
         Self::new(move || {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
-                    let _ = nats.publish(subject, Vec::new().into()).await;
+                    let _ = nats_auth::publish(&nats, subject, Vec::new()).await;
                 });
             }
         })
@@ -21518,7 +21574,10 @@ async fn run_terminal_nats_with_audit(
         return;
     };
     let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.start-terminal");
-    if nats.publish(start_subj, Vec::new().into()).await.is_err() {
+    if nats_auth::publish(nats, start_subj, Vec::new())
+        .await
+        .is_err()
+    {
         let _ = sub.unsubscribe().await;
         let _ = socket.close().await;
         return;
@@ -21554,8 +21613,10 @@ async fn run_terminal_nats_with_audit(
                     Some(msg) => {
                         // VEZHA-174: only a frame the agent this session was opened for
                         // sent; a refused one does not count as traffic for the watchdog
+                        // VEZHA-210: a frame that does not verify is dropped (one bounded warn)
+                        let Some(payload) = nats_auth::open(msg.subject.as_str(), &msg.payload) else { continue };
                         match hub.classify_tunnel_out(
-                            msg.subject.as_str(), &session_id, server_id, msg.payload.len(),
+                            msg.subject.as_str(), &session_id, server_id, payload.len(),
                         ) {
                             grpc_modes::TunnelOutVerdict::Refused => continue,
                             // VEZHA-240: the node that held the agent's stream says it ended
@@ -21573,7 +21634,7 @@ async fn run_terminal_nats_with_audit(
                         }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
-                        if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
+                        if socket.send(Message::Binary(payload.to_vec().into())).await.is_err() {
                             break;
                         }
                     }
@@ -21607,7 +21668,7 @@ async fn run_terminal_nats_with_audit(
                         let subj = format!(
                             "vezha.tunnel.{server_id}.to-agent.{session_id}.{suffix}"
                         );
-                        if !nats.publish(subj, data.to_vec().into()).await.is_ok() {
+                        if !nats_auth::publish(nats, subj, data.to_vec()).await.is_ok() {
                             break;
                         }
                     }
@@ -21617,7 +21678,7 @@ async fn run_terminal_nats_with_audit(
                                 let subj = format!(
                                     "vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize"
                                 );
-                                let _ = nats.publish(subj, text.as_bytes().to_vec().into()).await;
+                                let _ = nats_auth::publish(nats, subj, text.as_bytes().to_vec()).await;
                             }
                         }
                     }
@@ -21658,7 +21719,7 @@ async fn run_terminal_nats_with_audit(
             }
         }
     }
-    let _ = nats.publish(stop_subj, Vec::new().into()).await;
+    let _ = nats_auth::publish(nats, stop_subj, Vec::new()).await;
     stop_guard.disarm();
     let _ = sub.unsubscribe().await;
 }
@@ -21981,8 +22042,7 @@ async fn run_tunnel_via_nats(
         return;
     };
     let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{start_kind}");
-    if nats
-        .publish(start_subj, start_payload.to_vec().into())
+    if nats_auth::publish(nats, start_subj, start_payload.to_vec())
         .await
         .is_err()
     {
@@ -22008,7 +22068,7 @@ async fn run_tunnel_via_nats(
         out_subject,
     )
     .await;
-    let _ = nats.publish(stop_subj, Vec::new().into()).await;
+    let _ = nats_auth::publish(nats, stop_subj, Vec::new()).await;
     stop_guard.disarm();
     if let Some(mut s) = final_sub {
         let _ = s.unsubscribe().await;
@@ -22047,8 +22107,10 @@ async fn relay_nats_loop(
                 match msg {
                     Some(msg) => {
                         // VEZHA-174: see run_terminal_nats_with_audit
+                        // VEZHA-210: a frame that does not verify is dropped (one bounded warn)
+                        let Some(payload) = nats_auth::open(msg.subject.as_str(), &msg.payload) else { continue };
                         match hub.classify_tunnel_out(
-                            msg.subject.as_str(), session_id, server_id, msg.payload.len(),
+                            msg.subject.as_str(), session_id, server_id, payload.len(),
                         ) {
                             grpc_modes::TunnelOutVerdict::Refused => continue,
                             // VEZHA-240: see run_terminal_nats_with_audit
@@ -22066,7 +22128,7 @@ async fn relay_nats_loop(
                         }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
-                        if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
+                        if socket.send(Message::Binary(payload.to_vec().into())).await.is_err() {
                             break;
                         }
                     }
@@ -22152,7 +22214,7 @@ async fn handle_ws_to_nats(
                 kind
             };
             let subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{suffix}");
-            nats.publish(subj, data.to_vec().into()).await.is_ok()
+            nats_auth::publish(nats, subj, data.to_vec()).await.is_ok()
         }
         Some(Ok(Message::Text(text))) => {
             handle_ws_text_to_nats(nats, server_id, session_id, kind, &text).await
@@ -22174,12 +22236,12 @@ async fn handle_ws_text_to_nats(
             if r.action == "resize" {
                 let subj =
                     format!("vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize");
-                let _ = nats.publish(subj, text.as_bytes().to_vec().into()).await;
+                let _ = nats_auth::publish(nats, subj, text.as_bytes().to_vec()).await;
             }
         }
     } else {
         let subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{kind}");
-        let _ = nats.publish(subj, text.as_bytes().to_vec().into()).await;
+        let _ = nats_auth::publish(nats, subj, text.as_bytes().to_vec()).await;
     }
     true
 }
