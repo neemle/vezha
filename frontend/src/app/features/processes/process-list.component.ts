@@ -118,14 +118,16 @@ export class ProcessListComponent implements OnInit, OnDestroy {
 
   /**
    * Whether to offer "Add favorite" (VEZHA-105): creating a favorite needs the cluster role
-   * Manager or higher, so a Viewer is not offered it. A platform admin passes; a role that is not
-   * known (not loaded yet, `my-role` refused or gave none: a legacy access-grant holder, whom the
-   * backend ranks as Owner) is left to the server. Removing a favorite is not gated here.
+   * Manager or higher, so a Viewer is not offered it. A platform admin passes; while `my-role`
+   * has not answered the action is not offered (a Viewer never sees it flash); a caller that
+   * `my-role` gave no role or refused (a legacy access-grant holder, whom the backend ranks as
+   * Owner) is left to the server. Removing a favorite is not gated here.
    */
   readonly canAddFavorite = computed(() => {
     if (this.isPlatformAdmin()) return true;
     const role = this.myRole();
-    return role === undefined || role === null || ALERT_OBJECT_CREATE_ROLES.includes(role);
+    if (role === undefined) return false;
+    return role === null || ALERT_OBJECT_CREATE_ROLES.includes(role);
   });
 
   searchTermValue = '';
@@ -352,7 +354,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
         this.isPlatformAdmin.set(resp.isPlatformAdmin === true);
         this.myRole.set(resp.role);
       },
-      error: () => { /* non-critical: the server decides */ },
+      error: () => this.myRole.set(null), // non-critical: the server decides
     });
   }
 

@@ -169,8 +169,8 @@ describe('ProcessListComponent add favourite by role (VEZHA-105)', () => {
     component.server.set({ id: 'server-1', clusterId: 'cluster-1' } as Server);
   });
 
-  it('offers Add favorite while the role is not known, and to Manager, Admin and Owner', () => {
-    expect(component.canAddFavorite()).toBe(true);
+  it('offers Add favorite to Manager, Admin and Owner, and not while the role is not known', () => {
+    expect(component.canAddFavorite()).toBe(false);
     for (const role of ['Manager', 'Admin', 'Owner']) {
       clusterSpy.getMyRole.mockReturnValue(of({ role, isPlatformAdmin: false }));
       loadRole();
@@ -198,6 +198,8 @@ describe('ProcessListComponent add favourite by role (VEZHA-105)', () => {
     clusterSpy.getMyRole.mockReturnValue(of({ role: null, isPlatformAdmin: false }));
     loadRole();
     expect(component.canAddFavorite()).toBe(true);
+    component.myRole.set(undefined);
+    expect(component.canAddFavorite()).toBe(false);
     clusterSpy.getMyRole.mockReturnValue(throwError(() => new HttpErrorResponse({ status: 403 })));
     loadRole();
     expect(component.canAddFavorite()).toBe(true);
