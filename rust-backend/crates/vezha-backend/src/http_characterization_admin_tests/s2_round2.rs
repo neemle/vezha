@@ -192,7 +192,8 @@ const ACTIONS: [(&str, &str, &str, &str); 3] = [
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_and_changes_nothing() {
+async fn a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_and_changes_nothing()
+{
     // VEZHA-80 / VEZHA-88: the request is parked behind the per-target lock (it holds no
     // connection there), the database goes away, the request is let go. Its first database
     // question (the peer-admin check for block and delete, the actionable read for unblock) is
@@ -203,12 +204,11 @@ async fn a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_a
         let (built, endpoint) =
             build_database_app_behind_faults(&SUITE, Env::Plain, &TestDirs::create()).await;
         let fixture = built.fixture.as_ref().unwrap();
-        let customer: Uuid = fixture
-            .id(if what == "unblock" {
-                "blocked_user_id"
-            } else {
-                "outsider_user_id"
-            });
+        let customer: Uuid = fixture.id(if what == "unblock" {
+            "blocked_user_id"
+        } else {
+            "outsider_user_id"
+        });
         let held = lock_customer_action(customer).await;
         let request = call(&built, Some(Who::Admin), method, route, None);
         tokio::pin!(request);
@@ -233,7 +233,11 @@ async fn a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_a
             "{what}: no Keycloak call on a refusal: {:?}",
             kc(&built)
         );
-        assert_eq!(scalar(&built, unchanged).await, "true", "{what}: row as it was");
+        assert_eq!(
+            scalar(&built, unchanged).await,
+            "true",
+            "{what}: row as it was"
+        );
 
         endpoint.restore();
         let retry = call(&built, Some(Who::Admin), method, route, None).await;
@@ -243,13 +247,18 @@ async fn a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_a
             "{what} retry: {}",
             retry.text()
         );
-        assert_eq!(scalar(&built, unchanged).await, "false", "{what}: the retry wrote");
+        assert_eq!(
+            scalar(&built, unchanged).await,
+            "false",
+            "{what}: the retry wrote"
+        );
     }
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_customer_action_whose_database_dies_while_keycloak_is_parked_is_503_with_keycloak_ahead() {
+async fn a_customer_action_whose_database_dies_while_keycloak_is_parked_is_503_with_keycloak_ahead()
+{
     // VEZHA-80, the documented residue: Keycloak answered, then the pool cannot hand out the
     // connection of the write. The answer is the pool's 503 (not a 204, not a 404), the row is
     // NOT written, Keycloak IS ahead of the database, and the retry brings the database along.
@@ -278,7 +287,11 @@ async fn a_customer_action_whose_database_dies_while_keycloak_is_parked_is_503_w
             "{what}: Keycloak was asked before the write: {:?}",
             kc(&built)
         );
-        assert_eq!(scalar(&built, unchanged).await, "true", "{what}: row not written");
+        assert_eq!(
+            scalar(&built, unchanged).await,
+            "true",
+            "{what}: row not written"
+        );
 
         endpoint.restore();
         let retry = call(&built, Some(Who::Admin), method, route, None).await;
@@ -288,7 +301,11 @@ async fn a_customer_action_whose_database_dies_while_keycloak_is_parked_is_503_w
             "{what} retry: {}",
             retry.text()
         );
-        assert_eq!(scalar(&built, unchanged).await, "false", "{what}: the retry wrote");
+        assert_eq!(
+            scalar(&built, unchanged).await,
+            "false",
+            "{what}: the retry wrote"
+        );
     }
 }
 
@@ -300,8 +317,16 @@ async fn a_role_change_that_meets_a_dead_database_after_its_sign_in_is_503_and_c
     // itself (no check) at the user read: both the pool's 503, no Keycloak call, nothing stored.
     assert_clean_environment();
     for (what, target_key, body) in [
-        ("another user", "outsider_user_id", r#"{"isPlatformAdmin":true}"#),
-        ("the caller itself", "platform_admin_user_id", r#"{"isPlatformAdmin":true}"#),
+        (
+            "another user",
+            "outsider_user_id",
+            r#"{"isPlatformAdmin":true}"#,
+        ),
+        (
+            "the caller itself",
+            "platform_admin_user_id",
+            r#"{"isPlatformAdmin":true}"#,
+        ),
     ] {
         let (built, endpoint) =
             build_database_app_behind_faults(&SUITE, Env::Plain, &TestDirs::create()).await;

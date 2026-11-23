@@ -101,11 +101,11 @@ use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::{TestDb, wait_for_a_queued_statement};
 
 mod s2_round2;
+mod s2_vezha146;
 mod s2_vezha80;
 mod s2_vezha84;
 mod s2_vezha88;
 mod s2_vezha91;
-mod s2_vezha146;
 mod vezha82;
 
 const SUITE_NAME: &str = "platform_admin";
