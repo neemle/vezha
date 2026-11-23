@@ -16129,9 +16129,15 @@ mod keyed_child {
         let stranger = NatsAuth::new(vec![9u8; 32]);
         let mut expected_rejections = rejected();
 
-        for (path, start_kind, kind) in [
-            (TERMINAL_PATH, "start-terminal", "terminal"),
-            (VNC, "start-vnc", "vnc"),
+        for (path, start_kind, kind, stop) in [
+            (TERMINAL_PATH, "start-terminal", "terminal", "stop-terminal"),
+            (VNC, "start-vnc", "vnc", "stop-vnc"),
+            (
+                CONTAINER_EXEC,
+                "start-docker-exec",
+                "terminal",
+                "stop-docker-exec",
+            ),
         ] {
             let (mut ws, session, start) = open_nats_tunnel(&built, path, start_kind).await;
             // the start message the browser node published is itself signed
@@ -16180,7 +16186,48 @@ mod keyed_child {
                 expected_rejections,
                 "{kind}: the replay was counted"
             );
+
+            // the other direction: what the browser types is published to the agent SIGNED, as
+            // data, as the text message a terminal takes (resize) or a VNC session sends, and the
+            // stop message of the end of the session
+            let to_agent =
+                |suffix: &str| format!("vezha.tunnel.{server}.to-agent.{session}.{suffix}");
+            let signed_on = |subject: String, expected: Vec<u8>| async move {
+                within(
+                    &format!("{kind}: a signed message on {subject}"),
+                    STEP,
+                    async {
+                        loop {
+                            let found = nats.published_on(&subject).iter().any(|p| {
+                                p.payload.starts_with(nats_auth::ENVELOPE_MAGIC)
+                                    && peer().verify(&subject, &p.payload) == Ok(&expected[..])
+                            });
+                            if found {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    },
+                )
+                .await;
+            };
+            let data_subject = if kind == "terminal" {
+                "terminal-data"
+            } else {
+                "vnc"
+            };
+            ws.send_binary(b"typed").await;
+            signed_on(to_agent(data_subject), b"typed".to_vec()).await;
+            let text = r#"{"action":"resize","cols":90,"rows":20}"#;
+            ws.send_text(text).await;
+            let text_subject = if kind == "terminal" {
+                "terminal-resize"
+            } else {
+                "vnc"
+            };
+            signed_on(to_agent(text_subject), text.as_bytes().to_vec()).await;
             ws.send_close(1000, "bye").await;
+            signed_on(to_agent(stop), Vec::new()).await;
         }
     }
 }

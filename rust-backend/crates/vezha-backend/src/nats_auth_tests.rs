@@ -352,6 +352,60 @@ fn the_debug_output_of_the_settings_shows_no_secret() {
     }
 }
 
+/// BERSERK stage 2, round 2: the replay memory forgets what the window has passed (an entry older
+/// than the window cannot be accepted any more, so keeping it only costs memory), and a new
+/// message that is at or before the low-water mark raised by its own eviction is refused as stale.
+#[test]
+fn the_replay_memory_forgets_old_entries_and_refuses_a_message_older_than_its_own_eviction() {
+    let a = auth();
+    let old = signed(&a, "vezha.cmd.x", b"old", NOW, 1);
+    assert!(a.verify_at("vezha.cmd.x", &old, NOW).is_ok());
+    assert_eq!(a.replay_len(), 1);
+    // past the window the old entry is dropped when the next message is admitted
+    let later = NOW + FRESHNESS_WINDOW_MS + 10;
+    let fresh = signed(&a, "vezha.cmd.x", b"fresh", later, 2);
+    assert!(a.verify_at("vezha.cmd.x", &fresh, later).is_ok());
+    assert_eq!(a.replay_len(), 1, "the old entry was forgotten, not kept");
+    // (and replaying it is stale by the freshness rule, not by memory)
+    assert_eq!(
+        a.verify_at("vezha.cmd.x", &old, later),
+        Err(AuthError::Stale)
+    );
+
+    // a memory of ONE: admitting a message evicts the previous one and raises the mark to its
+    // timestamp; a message dated before that is refused as stale, nothing is remembered for it
+    let tiny = NatsAuth::with_capacity(KEY.to_vec(), 1);
+    let first = signed(&tiny, "s", b"1", NOW, 1);
+    assert!(tiny.verify_at("s", &first, NOW).is_ok());
+    let earlier = signed(&tiny, "s", b"2", NOW - 5, 2);
+    assert_eq!(tiny.verify_at("s", &earlier, NOW), Err(AuthError::Stale));
+    assert_eq!(
+        tiny.replay_len(),
+        0,
+        "the evicted entry is gone and the stale one is not kept"
+    );
+}
+
+/// BERSERK stage 2, round 2: the `Debug` of the settings names the FORM of the credentials of every
+/// kind (and the key as set or not), and never a value.
+#[test]
+fn the_debug_of_each_credential_form_is_the_form_only() {
+    assert_eq!(
+        format!("{:?}", NatsCredentials::None),
+        "NatsCredentials::None"
+    );
+    let creds = settings(&[("NATS_CREDS_FILE", "/run/secrets/nats.creds")]).unwrap();
+    let shown = format!("{creds:?} {:?}", creds.credentials);
+    assert!(shown.contains("creds file"), "{shown}");
+    assert!(shown.contains("CredsFile(<path>)"), "{shown}");
+    assert!(
+        !shown.contains("/run/secrets"),
+        "the path of a creds file is not shown: {shown}"
+    );
+    let none = format!("{:?}", settings(&[]).unwrap());
+    assert!(none.contains("\"none\""), "{none}");
+}
+
 /// BERSERK stage 2, round 2: the lost `compare_exchange` of the warn. Two droppers read the time
 /// of the last warn (`last`) at the same moment and both find the minute over; the first claims
 /// the slot and warns, the second (holding the STALE value) loses the claim: it only counts, it
