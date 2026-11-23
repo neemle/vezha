@@ -191,9 +191,20 @@ const SCENARIOS: &[Scenario] = &[
         database_only: true,
     },
     Scenario {
+        // VEZHA-81 (merged after VEZHA-146 wrote this table): a deleted owner hides the cluster
+        // from its members, the legacy grant holders and the owner itself, so every session on a
+        // server of that cluster ends at the next tick; a platform admin and the people of other
+        // clusters are unchanged
         name: "an Owner is deleted",
         change: Change::Delete(Who::Owner),
-        overrides: &[(Who::Owner, (END, END))],
+        overrides: &[
+            (Who::Owner, (END, END)),
+            (Who::Admin, (END, END)),
+            (Who::Manager, (END, END)),
+            (Who::Viewer, (END, END)),
+            (Who::GrantOnly, (END, END)),
+            (Who::GrantViewer, (END, END)),
+        ],
         database_only: true,
     },
     Scenario {
