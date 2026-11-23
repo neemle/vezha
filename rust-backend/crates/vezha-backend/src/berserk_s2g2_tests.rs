@@ -852,3 +852,140 @@ async fn stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_b
         failed.text()
     );
 }
+
+/// VEZHA-125 batch 3, "the in-memory twins only source-scanned" and "a creator keeps the right
+/// after a demotion": the WHOLE table of the ownership rule through the in-memory HTTP routes
+/// of a rule (`0x00050008` update, `0x0005000C` delete; the in-memory store has no group or
+/// favorite routes, so rules are the only family there): who may update and delete a rule they
+/// did NOT create (Owner, Admin, platform admin yes; Manager, Viewer, outsider no) and one they
+/// DID create (any member, a Viewer demoted from Manager included; a creator who has left the
+/// cluster, no).
+#[tokio::test]
+async fn in_memory_the_ownership_table_of_rule_update_and_delete_is_complete() {
+    use crate::oidc_stub::TokenSpec;
+    assert_clean_environment();
+    let built = crate::characterization::build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let owner = built.app.stub.mint(&TokenSpec::user("owner@vezha.test"));
+    let actor = built.app.stub.mint(&TokenSpec::user("actor@vezha.test"));
+    let admin = built
+        .app
+        .stub
+        .mint(&crate::characterization::token_spec(Who::Admin, None));
+    let created = mem_call(
+        &built,
+        &owner,
+        "POST",
+        "/api/clusters",
+        Some(r#"{"name":"in-memory-table"}"#),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let cluster = created.json()["id"].as_str().expect("an id").to_string();
+    let cluster_id = uuid::Uuid::parse_str(&cluster).expect("a uuid");
+    let provisioned = mem_call(&built, &actor, "GET", "/api/clusters", None).await;
+    assert_eq!(provisioned.status, StatusCode::OK, "{}", provisioned.text());
+    // the platform admin is provisioned by its first request too
+    let seen = mem_call(&built, &admin, "GET", "/api/clusters", None).await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.text());
+    let (actor_id, owner_id, admin_id) = {
+        let store = built.app.state.store.read().await;
+        let find = |email: &str| {
+            store
+                .users
+                .values()
+                .find(|u| u.email == email)
+                .map(|u| u.id)
+                .unwrap_or_else(|| panic!("{email} was provisioned"))
+        };
+        (
+            find("actor@vezha.test"),
+            store.clusters.get(&cluster_id).expect("cluster").owner_id,
+            find("admin@vezha.test"),
+        )
+    };
+    let rule_body = MEM_RULE.replace("{c}", &cluster);
+    // (label, who asks, the actor's role in the cluster, the rule is the asker's own, allowed)
+    let cases: [(&str, &str, Option<&str>, bool, bool); 12] = [
+        ("Admin member, not the creator", "actor", Some("Admin"), false, true),
+        ("Manager member, not the creator", "actor", Some("Manager"), false, false),
+        ("Viewer member, not the creator", "actor", Some("Viewer"), false, false),
+        ("outsider, not the creator", "actor", None, false, false),
+        ("Admin member, the creator", "actor", Some("Admin"), true, true),
+        ("Manager member, the creator", "actor", Some("Manager"), true, true),
+        // VEZHA-125 owner decision: a creator keeps the right after a demotion to Viewer
+        ("Viewer member, the creator (demoted)", "actor", Some("Viewer"), true, true),
+        // a creator who left is a non-member (VEZHA-121)
+        ("creator who left the cluster", "actor", None, true, false),
+        ("the cluster owner, not the creator", "owner", None, false, true),
+        ("a platform admin, not the creator", "admin", None, false, true),
+        ("the cluster owner, the creator", "owner", None, true, true),
+        ("a platform admin, the creator", "admin", None, true, true),
+    ];
+    for (label, who, role, own_rule, allowed) in cases {
+        for (verb, refusal) in [("PUT", "0x00050008"), ("DELETE", "0x0005000C")] {
+            // a fresh rule per cell, made by the owner and handed to the asker when it is theirs
+            let made = mem_call(
+                &built,
+                &owner,
+                "POST",
+                &format!("/api/clusters/{cluster}/alert-rules"),
+                Some(&rule_body),
+            )
+            .await;
+            assert!(made.status.is_success(), "{}", made.text());
+            let id = made.json()["id"].as_str().expect("a rule id").to_string();
+            let rule_uuid = uuid::Uuid::parse_str(&id).expect("a uuid");
+            {
+                let mut store = built.app.state.store.write().await;
+                let members = store.cluster_members.entry(cluster_id).or_default();
+                match role {
+                    Some(role) => {
+                        members.insert(actor_id, role.to_string());
+                    }
+                    None => {
+                        members.remove(&actor_id);
+                    }
+                }
+                let creator = match who {
+                    "actor" => actor_id,
+                    "owner" => owner_id,
+                    _ => admin_id,
+                };
+                // a rule that is NOT the asker's is the owner's, or the actor's when the owner asks
+                let not_asker = if who == "owner" { actor_id } else { owner_id };
+                store
+                    .alert_rules
+                    .get_mut(&rule_uuid)
+                    .expect("the rule")
+                    .user_id = if own_rule { creator } else { not_asker };
+            }
+            let token = match who {
+                "actor" => &actor,
+                "owner" => &owner,
+                _ => &admin,
+            };
+            let path = format!("/api/clusters/{cluster}/alert-rules/{id}");
+            let body = (verb == "PUT").then_some(r#"{"warnThreshold":65}"#);
+            let answer = mem_call(&built, token, verb, &path, body).await;
+            if allowed {
+                assert!(
+                    answer.status.is_success(),
+                    "{label}, {verb}: {} {}",
+                    answer.status,
+                    answer.text()
+                );
+            } else {
+                assert_eq!(
+                    (answer.status, code_of(&answer).as_deref()),
+                    (StatusCode::FORBIDDEN, Some(refusal)),
+                    "{label}, {verb}: {}",
+                    answer.text()
+                );
+                // a refused call changed nothing
+                let store = built.app.state.store.read().await;
+                let rule = store.alert_rules.get(&rule_uuid).expect("still there");
+                assert_eq!(rule.warn_threshold, 70, "{label}, {verb}: untouched");
+            }
+        }
+    }
+}
