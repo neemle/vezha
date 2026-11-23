@@ -2,10 +2,10 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/resta
 > auth: bearer token of a cluster owner
 > database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 
-502 Bad Gateway
+501 Not Implemented
 content-type: application/json
 
 {
-  "code": "0x000D0011",
-  "error": "Agent not connected"
+  "code": "0x00030030",
+  "error": "service control is not implemented by the agent"
 }

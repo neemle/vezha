@@ -1577,31 +1577,32 @@
         }
       }
     },
-    "/api/servers/{server_id}/services": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/services": {
       "get": {
         "summary": "List services on a server",
         "description": "Returns the latest service list from the agent's telemetry. Requires 720+ license.",
         "tags": ["Services"],
-        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
           "200": {"description": "Array of ServiceInfo", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ServiceInfoDto"}}}}}
         }
       }
     },
-    "/api/servers/{server_id}/services/{service_name}/{action}": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/services/{service_name}/{action}": {
       "post": {
-        "summary": "Control a service (start/stop/restart)",
+        "summary": "Control a service (start/stop/restart): NOT IMPLEMENTED by the agent",
+        "description": "Needs the Owner, Admin or Manager role of the server's cluster (a platform admin passes). The agent has no handler for service start, stop or restart, so after the role and input checks the route answers a fixed 501 at once (code 0x00030030, 'service control is not implemented by the agent') instead of waiting 30 seconds for a 504; nothing is sent to the agent and no audit row is written.",
         "tags": ["Services"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "service_name", "in": "path", "required": true, "schema": {"type": "string"}},
           {"name": "action", "in": "path", "required": true, "schema": {"type": "string", "enum": ["start", "stop", "restart"]}}
         ],
         "responses": {
-          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
-          "403": {"description": "Cannot control agent service (self-protection)"},
-          "502": {"description": "Agent not connected"},
-          "504": {"description": "Command timed out"}
+          "200": {"description": "Command result (not produced while the agent has no service control; see 501)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Code 0x000B000A: Manager, Admin or Owner role required to control services and docker on a server. Code 0x0003001F: cannot control agent service (self-protection)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "501": {"description": "Code 0x00030030: service control is not implemented by the agent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },

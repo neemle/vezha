@@ -8223,7 +8223,7 @@ async fn a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504() {
     let (built, _dirs) = agent_app(AgentScript::Silent).await;
     let agent = built.agent.as_ref().unwrap();
     let mark = agent.mark();
-    let request = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None);
+    let request = call(&built, Some(Who::Owner), "POST", CONTAINER_RESTART, None);
     tokio::pin!(request);
     // Real time until the command has reached the agent (authorisation and the
     // database are real I/O); from then on the handler only waits on the hub's
@@ -8231,7 +8231,7 @@ async fn a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504() {
     tokio::select! {
         response = &mut request => panic!("the route answered before the agent got the command: {}", response.status),
         _ = agent.wait_for("the command at the silent agent", mark, STEP, |r| {
-            matches!(r, Received::Command { command_type: 1, .. }).then_some(())
+            matches!(r, Received::Command { command_type: 14, .. }).then_some(())
         }) => {}
     }
     tokio::time::pause();
@@ -8288,7 +8288,7 @@ async fn a_command_to_an_agent_that_cannot_be_reached_is_a_502_not_connected() {
         }
     })
     .await;
-    let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    let response = call(&built, Some(Who::Owner), "POST", CONTAINER_RESTART, None).await;
     assert_eq!(response.status, StatusCode::BAD_GATEWAY);
     assert_eq!(
         super::characterization::code_of(&response).as_deref(),
@@ -8324,7 +8324,7 @@ async fn a_command_to_an_agent_that_stopped_reading_is_a_502_not_connected_at_th
     .await;
     assert!(hub.is_online(server).await);
 
-    let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    let response = call(&built, Some(Who::Owner), "POST", CONTAINER_RESTART, None).await;
     assert_eq!(
         response.status,
         StatusCode::BAD_GATEWAY,
@@ -8344,7 +8344,7 @@ async fn a_command_to_an_agent_that_stopped_reading_is_a_502_not_connected_at_th
         !hub.is_online(server).await,
         "the stuck stream is still registered"
     );
-    let next = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    let next = call(&built, Some(Who::Owner), "POST", CONTAINER_RESTART, None).await;
     assert_eq!(next.status, StatusCode::BAD_GATEWAY);
     assert_eq!(
         super::characterization::code_of(&next).as_deref(),
@@ -8490,9 +8490,9 @@ async fn a_reconnecting_agent_stays_online_when_its_old_stream_ends() {
         ));
     }
     let mark = second.mark();
-    let restarted = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    let restarted = call(&built, Some(Who::Owner), "POST", CONTAINER_RESTART, None).await;
     if restarted.status != StatusCode::OK
-        || restarted.json()["output"] != "agent output for command 1"
+        || restarted.json()["output"] != "agent output for command 14"
     {
         broken.push(format!(
             "restarting a service answered {} {}",
@@ -8504,7 +8504,7 @@ async fn a_reconnecting_agent_stays_online_when_its_old_stream_ends() {
         matches!(
             r,
             Received::Command {
-                command_type: 1,
+                command_type: 14,
                 ..
             }
         )
@@ -10644,6 +10644,18 @@ async fn control_routes_need_the_manager_role_and_a_denied_caller_sends_the_agen
         for who in [Who::Manager, Who::ClusterAdmin, Who::Owner, Who::Admin] {
             let mark = agent.mark();
             let response = call(&built, Some(who), "POST", path, None).await;
+            if path == SERVICE_RESTART {
+                // VEZHA-198: the agent has no service control: a caller who passes the role gate
+                // gets the fixed 501 and the agent is sent nothing
+                assert_eq!(
+                    (response.status, code_of(&response).as_deref()),
+                    (StatusCode::NOT_IMPLEMENTED, Some("0x00030030")),
+                    "{who:?} {path}: {}",
+                    response.text()
+                );
+                assert!(sent_since(agent, mark).is_empty(), "{who:?} {path}");
+                continue;
+            }
             assert_eq!(response.status, StatusCode::OK, "{who:?} {path}");
             assert_eq!(
                 response.json(),
@@ -10743,6 +10755,17 @@ async fn control_routes_refuse_a_viewer_before_anything_is_published_to_an_agent
         }
         let before = relayed();
         let response = call(&built, Some(Who::Manager), "POST", path, None).await;
+        if path == SERVICE_RESTART {
+            // VEZHA-198: answered 501 before anything is published to the other node
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::NOT_IMPLEMENTED, Some("0x00030030")),
+                "{path}: {}",
+                response.text()
+            );
+            assert_eq!(relayed(), before, "{path}: the 501 was relayed");
+            continue;
+        }
         assert_eq!(
             response.status,
             StatusCode::OK,
@@ -13749,13 +13772,9 @@ async fn service_container_and_prune_commands_ride_nats_when_the_agent_is_on_ano
     )
     .await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
+    // VEZHA-198: the service-control route is not in this list: it answers 501 and publishes
+    // nothing (`control_routes_refuse_a_viewer_before_anything_is_published_...`)
     for (method, path, expected_type, expected_params) in [
-        (
-            "POST",
-            SERVICE_RESTART,
-            1,
-            serde_json::json!({"service_name": "nginx.service"}),
-        ),
         (
             "POST",
             CONTAINER_RESTART,
@@ -14021,6 +14040,23 @@ async fn assert_one_command(
     let agent = built.agent.as_ref().expect("a fake agent");
     let mark = agent.mark();
     let response = call(built, Some(who), method, path, None).await;
+    if path.contains("/services/") {
+        // VEZHA-198: the agent has no service control; a valid, allowed call is answered with
+        // the fixed 501 and sends the agent NOTHING (the name and the role were accepted: the
+        // answer is the 501 and not a 400 / 403)
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::NOT_IMPLEMENTED, Some("0x00030030")),
+            "{what}: {who:?} {method} {path}: {}",
+            response.text()
+        );
+        assert!(
+            sent_since(agent, mark).is_empty(),
+            "{what}: {who:?} {method} {path}: the 501 reached the agent: {:?}",
+            sent_since(agent, mark)
+        );
+        return;
+    }
     assert_eq!(
         response.status,
         StatusCode::OK,
@@ -14606,6 +14642,18 @@ async fn every_byte_value_inside_an_id_and_a_service_name_is_judged_over_http() 
             let sent = sent_since(agent, mark);
             if ok {
                 reached += 1;
+                if command == 1 {
+                    // VEZHA-198: an accepted service name is answered with the fixed 501 and the
+                    // agent is sent nothing (the name passed the charset check: not a 400)
+                    assert_eq!(
+                        response.status,
+                        StatusCode::NOT_IMPLEMENTED,
+                        "{byte:#04x} {path}: {}",
+                        response.text()
+                    );
+                    assert!(sent.is_empty(), "{byte:#04x} {path}: {sent:?}");
+                    continue;
+                }
                 assert_eq!(response.status, StatusCode::OK, "{byte:#04x} {path}");
                 let [
                     Received::Command {
@@ -15775,31 +15823,25 @@ async fn service_control_leaves_one_metadata_only_audit_row_each() {
         let path = format!(
             "/api/clusters/{{cluster_id}}/servers/{{server_id}}/services/nginx.service/{action}"
         );
+        // VEZHA-198: service control is not implemented by the agent, so the call is answered 501
+        // at once and NO row is written (an action that never ran is not recorded); the audit
+        // code stays behind `SERVICE_CONTROL_NOT_IMPLEMENTED` and is not reachable. When the flag
+        // is lifted this test goes back to one metadata-only row per call (`git log` of this
+        // test has the previous body).
+        let _ = (n, row);
         let response = call(&built, Some(who), "POST", &path, None).await;
-        assert_eq!(response.status, StatusCode::OK, "{action}");
         assert_eq!(
-            audit_metadata(&built, row).await,
-            vec![serde_json::json!({ "service_name": "nginx.service" })],
-            "{action}"
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::NOT_IMPLEMENTED, Some("0x00030030")),
+            "{action}: {}",
+            response.text()
         );
         assert_eq!(
             scalar(&built, SERVICE_AUDIT_ROWS).await,
-            (n + 1).to_string(),
-            "{action}: exactly one row per call"
+            "0",
+            "{action}: a 501 wrote a row"
         );
     }
-    // the shape of every audit_server_write row: Server resource, the server, its cluster, a
-    // user actor and a client address
-    assert_eq!(
-        scalar(
-            &built,
-            "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Service%' \
-             AND resource_type = 'Server' AND resource_id = '{server_id}' \
-             AND cluster_id = '{cluster_id}' AND actor_type = 'User' AND ip IS NOT NULL"
-        )
-        .await,
-        "3"
-    );
     // what the agent answered (the secret log line of this script) is in no column of any row
     let everything = scalar(&built, ALL_AUDIT_TEXT).await;
     for canary in ["hunter2", "CANARY217", "sk_live", "password"] {
@@ -15851,27 +15893,25 @@ async fn service_control_writes_no_audit_row_for_a_refusal_an_unknown_server_or_
     }
     assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
 
-    // an agent that refused: a 200 with `success: false`, nothing was done
+    // VEZHA-198: an agent that would refuse (`Failing`) and no agent at all are both answered with
+    // the fixed 501 now (the agent is never asked), and neither writes a row
     let (failing, _d2) = agent_app(AgentScript::Failing).await;
     for action in ["start", "stop", "restart"] {
         let path = format!("{base}/nginx.service/{action}");
         let response = call(&failing, Some(Who::Owner), "POST", &path, None).await;
-        assert_eq!(response.status, StatusCode::OK, "{action}");
-        assert_eq!(response.json()["success"], false, "{action}");
+        assert_eq!(response.status, StatusCode::NOT_IMPLEMENTED, "{action}");
     }
     assert_eq!(scalar(&failing, SERVICE_AUDIT_ROWS).await, "0");
-
-    // no agent at all: a 502, nothing was sent
     let dirs = TestDirs::create();
     let offline = build_database_app(&SUITE, Env::AgentOffline, &dirs).await;
     let response = call(&offline, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
-    assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(scalar(&offline, SERVICE_AUDIT_ROWS).await, "0");
 
-    // the same call against the answering agent writes its row
+    // the same call against the answering agent: the 501, and still no row
     let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
-    assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "1");
+    assert_eq!(response.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
 }
 
 /// The failed-audit rule of VEZHA-104 / 106 / 217 for service control: the insert fails, the call
@@ -15886,20 +15926,21 @@ async fn a_failing_audit_write_never_fails_service_control() {
         let path = format!(
             "/api/clusters/{{cluster_id}}/servers/{{server_id}}/services/nginx.service/{action}"
         );
+        // VEZHA-198: the 501 is answered before any audit write, so a broken audit table is
+        // never touched (when the flag is lifted: 200 with `success: true` again)
         let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
         assert_eq!(
             response.status,
-            StatusCode::OK,
-            "{action}: the audit failure failed the call: {}",
+            StatusCode::NOT_IMPLEMENTED,
+            "{action}: {}",
             response.text()
         );
-        assert_eq!(response.json()["success"], true, "{action}");
     }
     repair_audit_table(&built).await;
     assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
     let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
-    assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "1");
+    assert_eq!(response.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
 }
 
 /// A server that does not exist, or that the path names under another cluster, is refused by every
@@ -15964,7 +16005,10 @@ async fn the_audited_remote_actions_write_no_audit_row_for_an_unknown_server() {
 async fn a_remote_action_that_times_out_writes_no_audit_row() {
     let (built, _dirs) = agent_app(AgentScript::Silent).await;
     let agent = built.agent.as_ref().unwrap();
-    for (path, command) in [(SERVICE_RESTART, 1), (CONTAINER_RESTART, 14), (PRUNE, 18)] {
+    // VEZHA-198: service control is not in this list: it is answered 501 at once, not after 30 s
+    let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::NOT_IMPLEMENTED);
+    for (path, command) in [(CONTAINER_RESTART, 14), (PRUNE, 18)] {
         let route = IntegrityWrite {
             method: "POST",
             path,
@@ -16016,21 +16060,38 @@ async fn service_control_over_the_nats_relay_writes_its_row_only_for_a_success()
     ] {
         let dirs = TestDirs::create();
         let built = build_database_app(&SUITE, Env::Nats(reply), &dirs).await;
+        // VEZHA-198: whatever the other node's agent would answer, the route answers the fixed 501
+        // without publishing anything and writes no row
+        let _ = (status, row);
+        let before = built
+            .nats
+            .as_ref()
+            .unwrap()
+            .published_on("vezha.cmd.")
+            .len();
         let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
-        assert_eq!(response.status, status, "{reply:?}: {}", response.text());
         assert_eq!(
-            scalar(&built, SERVICE_AUDIT_ROWS).await,
-            row,
+            response.status,
+            StatusCode::NOT_IMPLEMENTED,
             "{reply:?}: {}",
             response.text()
         );
-        if row == "1" {
-            assert_eq!(
-                audit_metadata(&built, "ServiceRestart").await,
-                vec![serde_json::json!({ "service_name": "nginx.service" })],
-                "{reply:?}"
-            );
-        }
+        assert_eq!(
+            built
+                .nats
+                .as_ref()
+                .unwrap()
+                .published_on("vezha.cmd.")
+                .len(),
+            before,
+            "{reply:?}: the 501 was relayed"
+        );
+        assert_eq!(
+            scalar(&built, SERVICE_AUDIT_ROWS).await,
+            "0",
+            "{reply:?}: {}",
+            response.text()
+        );
     }
 }
 
@@ -16076,21 +16137,21 @@ async fn the_audited_service_name_is_the_validated_name_whole_and_a_refused_name
     for name in &kept {
         let path = format!("{base}/{name}/stop");
         let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        // VEZHA-198: an accepted name is answered with the fixed 501 (the charset check passed:
+        // not a 400), nothing is sent and no row is written; the rows of the whole names
+        // (`audit_service_name`, 256 characters) come back when the flag is lifted
         assert_eq!(
             response.status,
-            StatusCode::OK,
+            StatusCode::NOT_IMPLEMENTED,
             "{name}: {}",
             response.text()
         );
     }
-    let recorded: Vec<String> = audit_metadata(&built, "ServiceStop")
-        .await
-        .iter()
-        .map(|row| row["service_name"].as_str().expect("a name").to_string())
-        .collect();
-    let expected: Vec<String> = kept.iter().map(|name| name.replace("%5C", "\\")).collect();
-    assert_eq!(recorded, expected, "the names of the rows");
-    assert_eq!(recorded[0].len(), 256);
+    assert_eq!(scalar(&built, SERVICE_AUDIT_ROWS).await, "0");
+    assert!(
+        sent_since(built.agent.as_ref().unwrap(), mark).is_empty(),
+        "an accepted name was sent to the agent"
+    );
 }
 
 /// VEZHA-210 (BERSERK stage 2, round 2): the two `vezha.tunnel-out` relay loops of the browser node

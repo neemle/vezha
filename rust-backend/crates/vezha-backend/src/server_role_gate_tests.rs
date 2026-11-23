@@ -997,6 +997,8 @@ fn swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_
         ("docker/containers/{container_id}/logs", "get", logs),
         ("docker/containers/{container_id}/exec", "get", admin),
         ("docker/images/prune", "post", manager),
+        // VEZHA-198: the service-control route (stale `/api/servers/...` path before)
+        ("services/{service_name}/{action}", "post", manager),
         ("terminal", "get", admin),
         ("vnc", "get", admin),
     ];
@@ -1024,9 +1026,27 @@ fn swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_
         "/api/servers/{server_id}/docker/containers/{container_id}/logs",
         "/api/servers/{server_id}/terminal",
         "/api/servers/{server_id}/vnc",
+        "/api/servers/{server_id}/services",
+        "/api/servers/{server_id}/services/{service_name}/{action}",
     ] {
         assert!(spec["paths"].get(stale).is_none(), "{stale} is back");
     }
+    // VEZHA-198: the service-control route documents its fixed 501, with the code and the text
+    // the handler answers (both checked against this source and `codes.rs`)
+    let control = &spec["paths"][format!("{base}/services/{{service_name}}/{{action}}").as_str()]["post"]
+        ["responses"]["501"]["description"];
+    let control = control
+        .as_str()
+        .expect("the service-control route documents a 501");
+    assert!(control.contains("0x00030030"), "{control}");
+    assert!(
+        control.contains("service control is not implemented by the agent"),
+        "{control}"
+    );
+    assert!(
+        include_str!("codes.rs").contains("ERR_SERVICE_CONTROL_NOT_IMPLEMENTED: u64 = 0x00030030")
+    );
+    assert!(source.contains("\"service control is not implemented by the agent\""));
 }
 
 /// VEZHA-129: the twelve integrity handlers call the integrity licence gate (own refusal text, a
