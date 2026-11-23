@@ -595,7 +595,7 @@ async fn mem_call(
     built.app.fetch(request).await
 }
 
-const MEM_RULE: &str = r#"{"clusterId":"{c}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":false}"#;
+pub(crate) const MEM_RULE: &str = r#"{"clusterId":"{c}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":false}"#;
 
 /// VEZHA-125 debt "in-memory twins (0x00050008, 0x0005000C) only source-scanned" and VEZHA-81 debt
 /// "in-memory HTTP path": the in-memory store has no member roles beyond a row per member; the

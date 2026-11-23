@@ -67,6 +67,8 @@ mod auth_first_tests;
 mod auth_tests;
 #[cfg(test)]
 mod berserk_s2g2_tests;
+#[cfg(test)]
+mod berserk_s2g2b_tests;
 mod browser_socket;
 mod ca;
 mod channel_config;

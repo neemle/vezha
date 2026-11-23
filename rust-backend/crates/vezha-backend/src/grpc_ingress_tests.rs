@@ -3455,26 +3455,35 @@ async fn the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors() {
     let client = enrollment.client().await;
     let owner = world.id("owner_ignore");
     world.seed_join_otp("c_ignore", "888888", FUTURE).await;
-    world
-        .exec(&format!(
+    // the holder of the uncommitted trial is a session of its own: the world's session is the one
+    // that watches the lock below (a session inside a transaction would read one stale snapshot
+    // of `pg_stat_activity` for as long as the transaction lasts)
+    let holder = connect_postgres(
+        world.app.db.as_ref().unwrap().url(),
+        "uncommitted-trial-holder",
+    )
+    .await
+    .expect("a holder connection");
+    holder
+        .batch_execute(&format!(
             "BEGIN;
              INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, is_trial)
                VALUES (gen_random_uuid(), '{owner}', 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, '{owner}', TRUE);"
         ))
-        .await;
+        .await
+        .expect("hold an uncommitted trial");
     let cluster = world.id("c_ignore");
     let join = tokio::spawn({
         let client = client.clone();
         async move { client.join_with_otp(join_request(cluster, "888888")).await }
     });
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    if join.is_finished() {
-        panic!(
-            "the join waits for the transaction that holds the trial: {:?}",
-            join.await
-        );
-    }
-    world.exec("COMMIT").await;
+    // deterministic: the join's statement is queued behind the held trial (no fixed sleep)
+    wait_for_the_redeem_to_wait(&world).await;
+    assert!(
+        !join.is_finished(),
+        "the join waits for the transaction that holds the trial"
+    );
+    holder.batch_execute("COMMIT").await.expect("commit");
     let response = join
         .await
         .expect("the join task")
