@@ -17,7 +17,7 @@ use crate::characterization::{
 };
 use crate::http_characterization_clusters_tests::SUITE;
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
-use crate::oidc_stub::TokenSpec;
+use crate::oidc_stub::{TokenMode, TokenSpec};
 
 const NEW_PERSON: &str = "new.person@vezha.test";
 
@@ -36,13 +36,44 @@ async fn sql(built: &Built, statements: &str) {
         .expect("probe statement");
 }
 
-/// `GET /api/clusters` with the token of `spec`: the first request of a new person provisions
-/// the user, every request runs the sign-in sync.
-async fn sign_in(built: &Built, spec: &TokenSpec) -> HttpResponse {
+/// `GET /api/clusters` with the token of `spec`: an ordinary authenticated request. The first one
+/// of a new person PROVISIONS the user (and takes the invitations); for an existing user it runs
+/// the sync WITHOUT the acceptance (the acceptance happens at sign-in, not on every request).
+async fn request_with(built: &Built, spec: &TokenSpec) -> HttpResponse {
     let request = TestRequest::new("GET", "/api/clusters")
         .bearer(&built.app.stub.mint(spec))
         .client_ip(&next_client_ip());
     built.app.fetch(request).await
+}
+
+/// The routes that hand out tokens: each is a sign-in (the sync that takes invitations).
+const SIGN_IN_ROUTES: [&str; 4] = ["login", "oidc-exchange", "refresh", "refresh-cookie"];
+
+/// A SIGN-IN of the person `spec` describes: the identity provider issues the token at its token
+/// endpoint and the backend's `route` hands it out. The answer is the route's own, not a cluster
+/// list.
+async fn sign_in_by(built: &Built, spec: &TokenSpec, route: &str) -> HttpResponse {
+    built
+        .app
+        .stub
+        .set_token_mode(TokenMode::Issue(spec.clone()));
+    let request = match route {
+        "login" => TestRequest::new("POST", "/api/auth/login")
+            .json_body(r#"{"email":"someone@vezha.test","password":"correct horse"}"#),
+        "oidc-exchange" => TestRequest::new("POST", "/api/auth/oidc-exchange")
+            .json_body(r#"{"code":"c","code_verifier":"v","redirect_uri":"http://vezha.test/cb"}"#),
+        "refresh" => TestRequest::new("POST", "/api/auth/refresh")
+            .json_body(r#"{"refreshToken":"the-old-refresh-token"}"#),
+        "refresh-cookie" => TestRequest::new("POST", "/api/auth/refresh-cookie")
+            .cookie("auth_refresh_token", "the-old-refresh-token"),
+        other => panic!("no such sign-in route {other}"),
+    };
+    built.app.fetch(request.client_ip(&next_client_ip())).await
+}
+
+/// The default sign-in of the tests: the refresh route.
+async fn sign_in(built: &Built, spec: &TokenSpec) -> HttpResponse {
+    sign_in_by(built, spec, "refresh").await
 }
 
 async fn invite(built: &Built, email: &str, role: &str) -> HttpResponse {
@@ -99,7 +130,7 @@ async fn a_pending_invitation_becomes_a_membership_at_the_first_verified_sign_in
     assert_eq!(pending(&built, NEW_PERSON).await, "1");
 
     let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
-    let clusters = sign_in(&built, &spec).await;
+    let clusters = request_with(&built, &spec).await;
     assert_eq!(clusters.status, StatusCode::OK, "{}", clusters.text());
     let cluster_a = built.fixture.as_ref().unwrap().resolve("{cluster_id}");
     assert_eq!(
@@ -168,15 +199,19 @@ async fn an_email_the_provider_does_not_assert_as_verified_accepts_nothing() {
             TokenSpec::user(NEW_PERSON).email_verified_raw(serde_json::json!([true])),
         ),
     ];
-    for (what, spec) in &claims {
-        let response = sign_in(&built, spec).await;
+    for (index, (what, spec)) in claims.iter().enumerate() {
+        // the first one provisions the person (a request), the others are sign-ins of the person
+        let response = if index == 0 {
+            request_with(&built, spec).await
+        } else {
+            sign_in(&built, spec).await
+        };
         assert_eq!(
             response.status,
             StatusCode::OK,
             "{what}: {}",
             response.text()
         );
-        assert_eq!(response.json(), serde_json::json!([]), "{what}: no cluster");
         assert_eq!(
             pending(&built, NEW_PERSON).await,
             "1",
@@ -338,7 +373,7 @@ async fn parallel_first_sign_ins_accept_once() {
     )
     .await;
     let spec = TokenSpec::user("racer@vezha.test").email_verified(true);
-    let answers = futures_util::future::join_all((0..8).map(|_| sign_in(&built, &spec))).await;
+    let answers = futures_util::future::join_all((0..8).map(|_| request_with(&built, &spec))).await;
     for answer in &answers {
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
     }
@@ -380,9 +415,23 @@ async fn a_failing_acceptance_never_fails_the_sign_in() {
     )
     .await;
     let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
-    let response = sign_in(&built, &spec).await;
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    let response = request_with(&built, &spec).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     assert_eq!(response.json(), serde_json::json!([]));
+    // the warn names the user id and the SQLSTATE (the check constraint, 23514), never the
+    // e-mail address and never the server's message
+    let logged = log.text();
+    assert!(
+        logged.contains("accepting pending cluster invitations failed"),
+        "{logged}"
+    );
+    assert!(logged.contains("23514"), "the SQLSTATE: {logged}");
+    assert!(logged.contains("user_id="), "the user id: {logged}");
+    assert!(
+        !logged.to_lowercase().contains(NEW_PERSON) && !logged.contains("planted_vezha70"),
+        "no address and no server message in the log: {logged}"
+    );
     assert_eq!(
         pending(&built, NEW_PERSON).await,
         "1",
@@ -509,6 +558,149 @@ async fn the_startup_schema_dedupes_keeping_the_oldest_and_is_idempotent() {
     }
     // the fixture's own pending rows were not touched
     assert_eq!(pending(&built, "pending@vezha.test").await, "1");
+}
+
+/// BERSERK stage 2 (the debt "the acceptance runs on every request"): the acceptance is at
+/// SIGN-IN and at PROVISIONING, not on every request. An ordinary authenticated request of an
+/// existing user takes nothing (and so costs the statement nothing); each of the four routes that
+/// hand out tokens takes the invitation.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_ordinary_request_accepts_nothing_and_every_token_route_accepts() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
+    // the person exists (provisioned by a first request, with nothing to accept yet)
+    assert_eq!(request_with(&built, &spec).await.status, StatusCode::OK);
+    for route in SIGN_IN_ROUTES {
+        sql(
+            &built,
+            "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) \
+             VALUES (gen_random_uuid(), '{cluster_id}', 'new.person@vezha.test', 'Viewer', '{owner_user_id}')",
+        )
+        .await;
+        for _ in 0..3 {
+            let clusters = request_with(&built, &spec).await;
+            assert_eq!(clusters.status, StatusCode::OK, "{route}");
+            assert_eq!(
+                clusters.json(),
+                serde_json::json!([]),
+                "{route}: no cluster"
+            );
+        }
+        assert_eq!(
+            pending(&built, NEW_PERSON).await,
+            "1",
+            "{route}: an ordinary request of an existing user takes nothing"
+        );
+        assert_eq!(
+            member_role(&built, NEW_PERSON, "cluster_id").await,
+            "none",
+            "{route}"
+        );
+
+        let signed_in = sign_in_by(&built, &spec, route).await;
+        assert_eq!(
+            signed_in.status,
+            StatusCode::OK,
+            "{route}: {}",
+            signed_in.text()
+        );
+        assert_eq!(
+            member_role(&built, NEW_PERSON, "cluster_id").await,
+            "Viewer",
+            "{route}: the sign-in takes the invitation"
+        );
+        assert_eq!(pending(&built, NEW_PERSON).await, "0", "{route}");
+        // and the membership is live for the next ordinary request
+        let clusters = request_with(&built, &spec).await;
+        assert_eq!(clusters_of(&clusters).len(), 1, "{route}");
+        // reset for the next route
+        sql(
+            &built,
+            "DELETE FROM cluster_members WHERE user_id = (SELECT id FROM app_users \
+             WHERE email = 'new.person@vezha.test')",
+        )
+        .await;
+    }
+}
+
+/// An unverified sign-in of an existing user accepts nothing on any route, a verified one that
+/// follows does (the invitation waits for a verified sign-in).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_sign_in_without_a_verified_email_leaves_the_invitation_for_a_verified_one() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let unverified = TokenSpec::user(NEW_PERSON);
+    assert_eq!(
+        request_with(&built, &unverified).await.status,
+        StatusCode::OK
+    );
+    invite_row(&built, "Manager").await;
+    for route in SIGN_IN_ROUTES {
+        assert_eq!(
+            sign_in_by(&built, &unverified, route).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(pending(&built, NEW_PERSON).await, "1", "{route}");
+    }
+    let verified = TokenSpec::user(NEW_PERSON).email_verified(true);
+    assert_eq!(sign_in(&built, &verified).await.status, StatusCode::OK);
+    assert_eq!(
+        member_role(&built, NEW_PERSON, "cluster_id").await,
+        "Manager"
+    );
+}
+
+async fn invite_row(built: &Built, role: &str) {
+    sql(
+        built,
+        &format!(
+            "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) \
+             VALUES (gen_random_uuid(), '{{cluster_id}}', 'new.person@vezha.test', '{role}', '{{owner_user_id}}')"
+        ),
+    )
+    .await;
+}
+
+/// The legacy path of the provisioning (`load_legacy_user_by_email`: a user known only to the
+/// retired `users` and `customers` tables, which the schema does not create: the test makes them
+/// in its own database) takes the invitation of the verified e-mail like a brand-new user.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_legacy_user_provisioned_at_a_request_takes_the_invitation() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    sql(
+        &built,
+        "CREATE TABLE customers (id uuid PRIMARY KEY, license_level text NOT NULL, \
+             license_expires_at timestamptz, platform_paused boolean NOT NULL DEFAULT false); \
+         CREATE TABLE users (id uuid PRIMARY KEY, customer_id uuid NOT NULL, email text NOT NULL, \
+             password_hash text NOT NULL, name text NOT NULL, \
+             is_platform_admin boolean NOT NULL DEFAULT false, \
+             created_at timestamptz NOT NULL DEFAULT now()); \
+         INSERT INTO customers (id, license_level) VALUES ('00000000-0000-4000-8000-0000000000c1', 'Total'); \
+         INSERT INTO users (id, customer_id, email, password_hash, name) VALUES \
+             ('00000000-0000-4000-8000-0000000000b1', '00000000-0000-4000-8000-0000000000c1', \
+              'New.Person@vezha.test', 'x', 'Legacy Person')",
+    )
+    .await;
+    invite_row(&built, "Admin").await;
+    let spec = TokenSpec::user(NEW_PERSON).email_verified(true);
+    let response = request_with(&built, &spec).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT id::text FROM app_users WHERE email = 'new.person@vezha.test'"
+        )
+        .await,
+        "00000000-0000-4000-8000-0000000000b1",
+        "provisioned from the legacy row"
+    );
+    assert_eq!(member_role(&built, NEW_PERSON, "cluster_id").await, "Admin");
+    assert_eq!(pending(&built, NEW_PERSON).await, "0");
 }
 
 /// The userinfo claim is read fail closed: only a true assertion is `true`.

@@ -25,6 +25,10 @@ mod qa;
 /// The bound of the NATS publishes of the agent loop (VEZHA-171 QA).
 mod publish_bound;
 
+/// The NATS message authentication at the relay, closed-message and config sites, with a key
+/// (VEZHA-210 BERSERK stage 2).
+mod keyed;
+
 /// The drop of a stuck agent's stream tells the browser nodes of its relayed sessions (VEZHA-200 QA).
 mod stuck_eviction;
 

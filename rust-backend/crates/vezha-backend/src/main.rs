@@ -55,6 +55,8 @@ mod app_config_tests;
 #[cfg(test)]
 mod auth_admin_sync_tests;
 #[cfg(test)]
+mod auth_audience_tests;
+#[cfg(test)]
 mod auth_db_outage_tests;
 mod auth_first;
 #[cfg(test)]
@@ -145,6 +147,8 @@ mod metrics;
 mod nats_auth;
 #[cfg(test)]
 mod nats_auth_tests;
+#[cfg(test)]
+mod nats_keyed_tests;
 #[cfg(test)]
 mod nats_stub;
 mod nonce_cache;
@@ -5591,7 +5595,12 @@ async fn refresh_cookie(
     };
     let auth_resp = refresh_oidc(&state, &payload).await?;
     // Pull user info for the response body.
-    let user = ensure_oidc_user_for_access_token(&state, &auth_resp.access_token).await?;
+    let user = ensure_oidc_user_for_access_token(
+        &state,
+        &auth_resp.access_token,
+        InvitationAcceptance::AtSignIn,
+    )
+    .await?;
     let me = AuthMeResponse {
         id: user.id.to_string(),
         email: user.email.clone(),
@@ -5658,7 +5667,12 @@ async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResp
         ("scope".to_string(), oidc.scope.clone()),
     ];
     let token_response = exchange_oidc_token(oidc, &mut form, "invalid credentials").await?;
-    let user = ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    let user = ensure_oidc_user_for_access_token(
+        state,
+        &token_response.access_token,
+        InvitationAcceptance::AtSignIn,
+    )
+    .await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(oidc_token_to_auth_response(token_response))
 }
@@ -5717,7 +5731,12 @@ async fn oidc_exchange(
         ("redirect_uri".to_string(), payload.redirect_uri.clone()),
     ];
     let token_response = exchange_oidc_token(oidc, &mut form, "code exchange failed").await?;
-    let user = ensure_oidc_user_for_access_token(&state, &token_response.access_token).await?;
+    let user = ensure_oidc_user_for_access_token(
+        &state,
+        &token_response.access_token,
+        InvitationAcceptance::AtSignIn,
+    )
+    .await?;
     reject_if_blocked_or_deleted(&state, &user.id).await?;
 
     let auth_resp = oidc_token_to_auth_response(token_response);
@@ -5749,7 +5768,12 @@ async fn refresh_oidc(
         ),
     ];
     let token_response = exchange_oidc_token(oidc, &mut form, "invalid refresh token").await?;
-    let user = ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    let user = ensure_oidc_user_for_access_token(
+        state,
+        &token_response.access_token,
+        InvitationAcceptance::AtSignIn,
+    )
+    .await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(oidc_token_to_auth_response(token_response))
 }
@@ -6008,9 +6032,23 @@ fn oidc_token_to_auth_response(token_response: OidcTokenResponse) -> AuthRespons
     }
 }
 
+/// When pending cluster invitations (VEZHA-70) are accepted: at sign-in and at provisioning,
+/// never on every authenticated request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InvitationAcceptance {
+    /// The sync of a token exchange (login, code exchange, refresh): a user who already exists
+    /// takes the invitations addressed to the verified e-mail now.
+    AtSignIn,
+    /// The sync of an ordinary authenticated request: an existing user is not asked again (the
+    /// statement is a lookup the request does not need). A user PROVISIONED by this very request
+    /// always takes the invitations, whichever kind of request it is.
+    Skip,
+}
+
 async fn ensure_oidc_user_for_access_token(
     state: &AppState,
     token: &str,
+    acceptance: InvitationAcceptance,
 ) -> Result<User, ApiError> {
     let oidc = &state.oidc;
     let profile = fetch_oidc_profile(oidc, token).await?;
@@ -6018,7 +6056,7 @@ async fn ensure_oidc_user_for_access_token(
     let synced = if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        ensure_oidc_user_db(client, oidc, &profile, token).await?
+        ensure_oidc_user_db(client, oidc, &profile, token, acceptance).await?
     } else {
         ensure_oidc_user_in_memory(state, &profile, token).await?
     };
@@ -6117,6 +6155,7 @@ async fn ensure_oidc_user_db(
     oidc: &OidcConfig,
     profile: &OidcUserInfoResponse,
     token: &str,
+    acceptance: InvitationAcceptance,
 ) -> Result<OidcUserSync, ApiError> {
     if let Some(mut user) = load_user_by_email(client, &profile.email).await? {
         // The token's admin claim is authoritative, but only when it was VERIFIED
@@ -6135,7 +6174,11 @@ async fn ensure_oidc_user_db(
                 .map_err(|e| db_error("sync admin role", e))?;
             user.is_admin = kc_admin;
         }
-        let accepted_invitations = accept_pending_invitations(client, &user, profile).await;
+        let accepted_invitations = if acceptance == InvitationAcceptance::AtSignIn {
+            accept_pending_invitations(client, &user, profile).await
+        } else {
+            Vec::new()
+        };
         return Ok(OidcUserSync {
             user,
             admin_unverified: verdict.decided().is_none(),
@@ -16446,7 +16489,7 @@ async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthConte
 }
 
 async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
-    let user = ensure_oidc_user_for_access_token(state, token).await?;
+    let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
     reject_if_blocked_deleted_or_paused(state, &user.id).await?;
     Ok(AuthContext {
         user_id: user.id,
@@ -16462,7 +16505,7 @@ async fn require_user_allowing_paused(
 ) -> Result<AuthContext, ApiError> {
     let token = extract_bearer_token(headers)
         .ok_or_else(|| ApiError::unauthorized(0x00010023, "missing bearer token"))?;
-    let user = ensure_oidc_user_for_access_token(state, token).await?;
+    let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(AuthContext {
         user_id: user.id,
