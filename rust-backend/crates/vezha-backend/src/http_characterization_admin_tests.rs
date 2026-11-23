@@ -3482,47 +3482,51 @@ async fn blocks_racing_unblocks_leave_the_row_either_blocked_with_a_time_or_clea
     assert!(blocked_at_is_just_now(&built, outsider).await);
 }
 
-/// Plain tier (no database): the SQL text of the two handlers. A block keeps an existing time in
-/// the one statement and only for a customer that is not deleted, and writes before Keycloak is
-/// asked; an unblock clears the column. A regression to an unconditional `SET blocked_at = NOW()`
-/// fails here without a database; the behaviour itself is pinned by the DB tests above.
+/// Plain tier (no database): the SQL text of the block and unblock actions. A block keeps an
+/// existing time in the one statement and only for a customer that is not deleted, and writes
+/// after Keycloak is asked; an unblock clears the column. A regression to an unconditional
+/// `SET blocked_at = NOW()` fails here without a database; the behaviour itself is pinned by the
+/// DB tests above.
+///
+/// Stage 3 refactor r1 (P1): the three handlers share ONE skeleton, `customer_action`, so the
+/// statements are scanned in its body (they were in the bodies of the handlers), where each is
+/// the arm of one `match` and still written after the Keycloak calls.
 #[test]
 fn the_block_handler_keeps_an_existing_blocked_at_in_its_one_statement_and_unblock_clears_it() {
     let main = include_str!("main.rs").replace("\r\n", "\n");
     let from = main
-        .find("async fn admin_block_customer(")
-        .expect("admin_block_customer moved or renamed: point this guard at the new place");
+        .find("async fn customer_action(")
+        .expect("customer_action moved or renamed: point this guard at the new place");
     let rest = &main[from..];
-    let split = rest
-        .find("async fn admin_unblock_customer(")
-        .expect("admin_unblock_customer moved or renamed: point this guard at the new place");
-    let (block, unblock) = rest.split_at(split);
-    let unblock = &unblock[..unblock
-        .find("async fn admin_delete_customer(")
-        .expect("the delete handler follows the unblock handler")];
+    let skeleton = &rest[..rest
+        .find("struct ServerDiskUsage")
+        .expect("ServerDiskUsage no longer follows customer_action")];
 
-    let update = block
+    let update = skeleton
         .find("UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \\\n")
         .expect("the block UPDATE must keep an existing blocked_at (VEZHA-89)");
     assert!(
-        block[update..].contains("WHERE id = $1 AND deleted_at IS NULL \\\n"),
+        skeleton[update..].contains("WHERE id = $1 AND deleted_at IS NULL \\\n"),
         "the block UPDATE must leave a deleted customer alone"
     );
     assert_eq!(
-        block.matches("blocked_at = ").count(),
-        1,
-        "exactly one statement writes blocked_at in the block handler"
+        skeleton.matches("blocked_at = ").count(),
+        2,
+        "exactly two statements write blocked_at (the block and the unblock arm)"
     );
+    let keycloak = skeleton
+        .find("get_keycloak_admin_token")
+        .expect("the Keycloak admin token call");
     assert!(
-        update
-            > block
-                .find("get_keycloak_admin_token")
-                .expect("the Keycloak admin token call"),
+        update > keycloak,
         "the row is written after Keycloak answered (VEZHA-80)"
     );
+    let unblock = skeleton
+        .find("UPDATE app_users SET blocked_at = NULL \\\n")
+        .expect("an unblock must clear the column, so the next block starts a new time");
     assert!(
-        unblock.contains("UPDATE app_users SET blocked_at = NULL \\\n"),
-        "an unblock must clear the column, so the next block starts a new time"
+        unblock > keycloak,
+        "the unblock clears the column after Keycloak answered"
     );
 }
 
@@ -4620,7 +4624,8 @@ async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keyclo
 
 // ---- VEZHA-97: no pool connection is kept across the Keycloak calls ---------
 
-/// Plain tier: in each of the customer block / unblock / delete handlers the connection is taken
+/// Plain tier: in the one skeleton of the customer block / unblock / delete handlers
+/// (`customer_action`) the connection is taken
 /// ONCE, inside a block that has closed before the first Keycloak call, and is not taken again
 /// (nothing after Keycloak needs the database: delete's eviction is the in-memory store). Keeping
 /// the binding alive across the calls again (`let _pool_guard = pool.get().await?;` in the body of
@@ -4628,17 +4633,33 @@ async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keyclo
 #[test]
 fn the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call() {
     let main = include_str!("main.rs").replace("\r\n", "\n");
-    for (handler, next) in [
+    // Stage 3 refactor r1 (P1): the three handlers are one-line entries of `customer_action`, so
+    // the skeleton is scanned once (it was the body of each handler), and each handler is
+    // checked to delegate to it with its own action.
+    for (handler, action) in [
+        ("async fn admin_block_customer(", "CustomerAction::Block"),
         (
-            "async fn admin_block_customer(",
             "async fn admin_unblock_customer(",
+            "CustomerAction::Unblock",
         ),
-        (
-            "async fn admin_unblock_customer(",
-            "async fn admin_delete_customer(",
-        ),
-        ("async fn admin_delete_customer(", "struct ServerDiskUsage"),
+        ("async fn admin_delete_customer(", "CustomerAction::Delete"),
     ] {
+        let from = main
+            .find(handler)
+            .unwrap_or_else(|| panic!("{handler} moved or renamed: point this guard at it"));
+        let rest = &main[from..];
+        let entry = &rest[..rest.find("\n}\n").unwrap()];
+        assert!(
+            entry.contains("customer_action(") && entry.contains(action),
+            "{handler}: must hand over to customer_action with {action}"
+        );
+        assert!(
+            !entry.contains("pool.get()") && !entry.contains("_pool_guard"),
+            "{handler}: takes no connection of its own"
+        );
+    }
+    {
+        let (handler, next) = ("async fn customer_action(", "struct ServerDiskUsage");
         let from = main
             .find(handler)
             .unwrap_or_else(|| panic!("{handler} moved or renamed: point this guard at it"));
