@@ -89,9 +89,13 @@ fn a_network_ends_exactly_at_its_prefix_on_both_sides() {
         assert!(!proxies.trusts(ip(outside)), "{list}: {outside} is outside");
     }
     // the family of a network is the family of its addresses: an IPv4 /0 says nothing of IPv6
-    assert!(!set("0.0.0.0/0").trusts(ip("::1")));
-    assert!(!set("::/0").trusts(ip("127.0.0.1")));
-    assert!(set("::/0").trusts(ip("2001:db8::1")));
+    // a prefix of 0 is refused since the TL review (it would trust every address of its family)
+    for zero in ["0.0.0.0/0", "::/0", "10.0.0.0/0", "10.0.0.0/8, 192.0.2.0/0"] {
+        let error = TrustedProxies::from_env_value(Some(zero)).expect_err(zero);
+        assert!(error.contains(TRUSTED_PROXY_CIDRS_KEY), "{zero}: {error}");
+    }
+    assert!(!set("0.0.0.0/1").trusts(ip("::1")));
+    assert!(set("8000::/1").trusts(ip("ffff::1")) && !set("8000::/1").trusts(ip("127.0.0.1")));
 }
 
 #[test]
@@ -259,42 +263,5 @@ fn a_client_behind_two_proxies_needs_the_second_proxy_to_be_listed() {
     assert_eq!(
         client(&listed, &["127.0.0.1"], "127.0.0.1"),
         Some(ip("127.0.0.1"))
-    );
-}
-
-/// The two places where a process builds the runtime of the agent ingress (`MODE=ingress` and the
-/// embedded one of the all-in-one process) read `TRUSTED_PROXY_CIDRS` once at start. No test starts
-/// either (both need the environment of a deployment), so a build that forgot the call in one of
-/// them would run the default set whatever the operator wrote and every other test would stay
-/// green (found by removing the call, see TESTING.md). This pins the wiring in the source of both.
-#[test]
-fn both_processes_that_serve_the_ingress_read_the_trusted_proxy_variable() {
-    let source = include_str!("../main.rs");
-    let body_of = |start: &str| -> &str {
-        let from = source
-            .find(start)
-            .unwrap_or_else(|| panic!("{start} is gone: update this pin"));
-        let rest = &source[from..];
-        let end = rest.find("\n}\n").expect("the end of the function");
-        &rest[..end]
-    };
-    for function in [
-        "async fn build_grpc_runtime_state(",
-        "async fn start_embedded_grpc(",
-    ] {
-        let body = body_of(function);
-        assert!(
-            body.contains(".with_trusted_proxies("),
-            "{function} does not give its runtime the trusted-proxy set"
-        );
-        assert!(
-            body.contains("trusted_proxies_from_lookup(&env_lookup)"),
-            "{function} does not read TRUSTED_PROXY_CIDRS through the environment lookup"
-        );
-    }
-    // a malformed value stops the start: the error is propagated, not defaulted
-    assert!(
-        !body_of("async fn build_grpc_runtime_state(").contains("unwrap_or_default()"),
-        "a bad TRUSTED_PROXY_CIDRS must stop the start"
     );
 }

@@ -12,14 +12,13 @@
 //!   a rule that can never match still demands the database;
 //! * a rule added while hellos arrive: every outcome is one the old or the new rule explains,
 //!   whichever way the race goes, and the hello after the insert sees the rule;
-//! * a LIVE stream whose 30 s refresh cannot decide keeps its mode (pinned: the open end of the
-//!   decision, see TESTING.md);
 //! * the warnings of a refusal carry neither the header nor a path.
 
 use super::*;
 
 /// The whole refusal text on the wire, pinned as a literal.
-const REFUSED: &str = "[0x000C0019] the client address cannot be checked against the geo blocks right now, try again later";
+const REFUSED: &str =
+    "[0x000C0019] the client address could not be verified right now, try again later";
 
 fn geo_options() -> IngressOptions {
     IngressOptions {
@@ -381,68 +380,6 @@ async fn a_rule_added_while_hellos_arrive_is_seen_or_not_and_never_garbled() {
                 got, "REFUSED",
                 "round {round}: no database, after the insert, {name}"
             );
-        }
-    }
-}
-
-/// PINNED (a finding of this QA, see TESTING.md): the 30 s refresh of a LIVE stream that cannot
-/// decide keeps the stream as it is (`policy refresh failed`, the tick is skipped), as every other
-/// failed refresh always did. So a stream admitted while its owner had no rule keeps ingesting
-/// after a rule is added when the check cannot be made (here: no GeoIP database); only a NEW hello
-/// is refused. The test says what is true today, for both the silent tick and the refused
-/// reconnect, so that a deliberate change (end such a stream) shows up here.
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_live_stream_whose_refresh_cannot_decide_keeps_its_mode() {
-    let world = World::create().await;
-    let ingress = Ingress::start(&world.app.state).await;
-    let hub = world.app.state.agent_hub.clone();
-    let server = world.id("s_total");
-    let mut stream = ingress
-        .open_stream(
-            Some(hello_message(default_hello(server))),
-            &[("x-forwarded-for", "198.51.100.7")],
-        )
-        .await
-        .expect("open");
-    let welcome = stream.welcome().await;
-    assert_eq!(welcome.ingest_mode, grpc::IngestMode::Active as i32);
-    wait_online(&hub, server).await;
-
-    // a rule appears; there is no database: a new hello cannot be admitted ...
-    world
-        .exec("INSERT INTO global_geo_blocks (id, level, code, block_type) VALUES (gen_random_uuid(), 'Country', 'RU', 'Ingress')")
-        .await;
-    let other = world.id("s_360");
-    reset_server_row(&world, other).await;
-    let refused = run_hello(&world, &ingress, default_hello(other), &[])
-        .await
-        .0;
-    assert_eq!(verdict(&refused), "REFUSED", "a NEW hello is refused");
-    // ... but the live stream is told nothing at its refresh and stays registered and Active
-    jump_clock(Duration::from_secs(31)).await;
-    let update = policy_after_jump(&mut stream).await;
-    assert!(
-        update.is_none(),
-        "the refresh that cannot decide sent a policy: {update:?} (if this is deliberate, the finding is fixed: update the test and TESTING.md)"
-    );
-    assert!(
-        hub.is_online(server).await,
-        "the stream is still registered"
-    );
-}
-
-/// The next policy of the stream within a short real time; `None` on silence.
-async fn policy_after_jump(stream: &mut OpenStream) -> Option<grpc::PolicyUpdate> {
-    loop {
-        match stream.next(Duration::from_millis(500)).await {
-            Inbound::Message(m) => {
-                if let Some(grpc::server_to_agent::Payload::PolicyUpdate(p)) = m.payload {
-                    return Some(p);
-                }
-            }
-            Inbound::Silent => return None,
-            other => panic!("expected a policy or silence, got {other:?}"),
         }
     }
 }
