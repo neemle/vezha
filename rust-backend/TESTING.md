@@ -12416,3 +12416,9 @@ in `main.rs`, the three streaming handlers use `ApiPath`) and the self-test of i
 three snapshots fail, now on 1.29.3, showing `content-type: text/plain; charset=utf-8` and `Invalid URL: Cannot parse
 `server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 0` (the parser text is back, and
 the position moved). Restored; nothing planted is in the tree.
+
+**Gates of the item (Linux container, uuid 1.29.3).** fmt clean; clippy 153 warnings in 24 groups (baseline untouched, nothing
+new); plain tier `cargo test --workspace --locked` 1628 passed (floor unchanged); DB tests with the filter `characterization`
+(it includes `http_characterization_streaming_tests` and `http_characterization_tests`; 4 threads) 626 passed;
+`check-toolchain-pin`, `check-ci-guards`, `test-toolchain-pin`, `test-unused-deps` and `test-verify-action-pins` green on Linux;
+the swagger snapshot is not in the diff.
