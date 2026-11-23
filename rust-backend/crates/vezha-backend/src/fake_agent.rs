@@ -291,20 +291,55 @@ impl Ingress {
         limits: crate::grpc_modes::IngressLimits,
         trusted_proxy_count: usize,
     ) -> Ingress {
+        Self::start_on_pool_trusting(state, pool, options, limits, trusted_proxy_count, None).await
+    }
+
+    /// [`Ingress::start_with`] with the trusted-proxy set (`TRUSTED_PROXY_CIDRS`, VEZHA-161) set
+    /// by the test; the default set (loopback + RFC 1918 + ULA) otherwise.
+    pub(crate) async fn start_trusting(
+        state: &AppState,
+        options: IngressOptions,
+        trusted_proxies: crate::client_ip::TrustedProxies,
+    ) -> Ingress {
+        let pool = state
+            .business_db
+            .clone()
+            .expect("the ingress server needs the business database");
+        Self::start_on_pool_trusting(
+            state,
+            pool,
+            options,
+            crate::grpc_modes::IngressLimits::default(),
+            0,
+            Some(trusted_proxies),
+        )
+        .await
+    }
+
+    async fn start_on_pool_trusting(
+        state: &AppState,
+        pool: crate::PgPool,
+        options: IngressOptions,
+        limits: crate::grpc_modes::IngressLimits,
+        trusted_proxy_count: usize,
+        trusted_proxies: Option<crate::client_ip::TrustedProxies>,
+    ) -> Ingress {
         let guard = Arc::new(crate::grpc_modes::IngressGuard::new(
             limits,
             trusted_proxy_count,
         ));
-        let runtime = Arc::new(
-            crate::grpc_modes::GrpcRuntimeState::new(
-                pool,
-                state.agent_hub.clone(),
-                options.geoip,
-                options.redis,
-                options.nats,
-            )
-            .with_ingress_guard(guard.clone()),
-        );
+        let mut runtime = crate::grpc_modes::GrpcRuntimeState::new(
+            pool,
+            state.agent_hub.clone(),
+            options.geoip,
+            options.redis,
+            options.nats,
+        )
+        .with_ingress_guard(guard.clone());
+        if let Some(trusted_proxies) = trusted_proxies {
+            runtime = runtime.with_trusted_proxies(Arc::new(trusted_proxies));
+        }
+        let runtime = Arc::new(runtime);
         let (addr, tx, task) = start_on_free_port("ingress", |addr, stop| {
             let runtime = runtime.clone();
             tokio::spawn(async move {

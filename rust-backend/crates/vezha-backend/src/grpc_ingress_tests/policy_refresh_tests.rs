@@ -119,6 +119,7 @@ async fn the_policy_refresh_period_is_exactly_30_seconds() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported() {
     let world = World::create().await;
+    world.seed_geo_rules().await;
     let reader = Arc::new(build_geoip(&geo_entries()));
     let ingress = Ingress::start_with(
         &world.app.state,
@@ -131,11 +132,15 @@ async fn the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported
     .await;
     let hub = world.app.state.agent_hub.clone();
     let server = world.id("s_total");
-    // the agent says it is in DE (198.51.100.7); the loopback peer is RU, which is blocked globally
-    let mut hello = default_hello(server);
-    hello.agent_public_ip = "198.51.100.7".to_string();
+    // VEZHA-161: the address of the hello is not the agent's own claim any more. The agent is in
+    // DE (198.51.100.7) as far as the trusted proxy (the loopback peer) says, in `x-forwarded-for`;
+    // the loopback peer itself is RU, which is blocked globally
+    let hello = default_hello(server);
     let mut stream = ingress
-        .open_stream(Some(hello_message(hello)), &[])
+        .open_stream(
+            Some(hello_message(hello)),
+            &[("x-forwarded-for", "198.51.100.7")],
+        )
         .await
         .expect("open");
     let welcome = stream.welcome().await;

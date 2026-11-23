@@ -1,60 +1,59 @@
 gRPC AgentControl: geo blocks, over a GeoIP database built by the test (7 IPv4 prefixes,
-`build_geoip`). The country comes from the IP the AGENT reports (`agent_public_ip`), else
-the first `x-forwarded-for` entry, else the gRPC peer. A blocked agent is ADMITTED with
-ingest=Ignore and reason GeoBlocked; it is never rejected.
+`build_geoip`). VEZHA-161: the country comes from the address the INGRESS resolves: the
+gRPC peer, or, when the peer is a trusted proxy (`TRUSTED_PROXY_CIDRS`, default loopback +
+RFC 1918 + ULA, so the test's loopback peer is one), the right-most `x-forwarded-for` entry
+that is not a trusted proxy. The agent's own `agent_public_ip` decides nothing. A blocked
+agent is ADMITTED with ingest=Ignore and reason GeoBlocked; a hello whose check cannot be
+made while rules are configured is REFUSED with the fixed status `Unavailable`
+`[0x000C0019]` (no database, no address, an address the database does not know, IPv6
+against an IPv4 database, unreadable block tables).
 Blocks: global Ingress RU, global Total CN, global Business KP (ignored), global level
 Planet (matches nothing); owner_geo: Country US, Subdivision BY, City Paris;
 owner_geo2: Continent AS, Country de.
 
-no public IP, no header: the PEER (loopback, mapped to RU) decides
+no claim, no header: the PEER (loopback, mapped to RU) decides
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
-public IP in DE, no owner block
+address in DE, no owner block
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-public IP in RU: global block type Ingress
+address in RU: global block type Ingress
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=192.0.2.5 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=192.0.2.5 has_gui=Some(false) last_seen_at=set
 
-public IP in CN: global block type Total
+address in CN: global block type Total
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.1.1 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.1.1 has_gui=Some(false) last_seen_at=set
 
-public IP in KP: global block type Business (not the ingress's)
+address in KP: global block type Business (not the ingress's)
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.1.1 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.1.1 has_gui=Some(false) last_seen_at=set
 
-public IP in FR
+address in FR
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.66.0.9 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.66.0.9 has_gui=Some(false) last_seen_at=set
 
-public IP in no database record at all
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=8.8.8.8 pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=8.8.8.8 has_gui=Some(false) last_seen_at=set
+address in no database record at all (no rule can be judged: refused, fail closed)
+  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later
 
-public IP is IPv6 in an IPv4 database (the lookup fails: not blocked)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=2001:db8::1 pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=2001:db8::1 has_gui=Some(false) last_seen_at=set
+address is IPv6 in an IPv4 database (the lookup fails: refused, fail closed)
+  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later
 
-public IP garbage: ignored, the peer (RU) decides
+claim garbage, no header: ignored, the peer (RU) decides
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
@@ -66,25 +65,25 @@ owner block Country US
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
 
-owner block Subdivision BY (public IP in DE/BY)
+owner block Subdivision BY (address in DE/BY)
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-owner block City `Paris` (public IP in FR)
+owner block City `Paris` (address in FR)
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.66.0.9 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.66.0.9 has_gui=Some(false) last_seen_at=set
 
-owner with blocks, public IP in KP: no owner block, no ingress block
+owner with blocks, address in KP: no owner block, no ingress block
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.1.1 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.1.1 has_gui=Some(false) last_seen_at=set
 
-owner block Continent AS (public IP in KP, AS)
+owner block Continent AS (address in KP, AS)
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.1.1 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
@@ -102,32 +101,26 @@ x-forwarded-for only: DE
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-x-forwarded-for chain, first entry RU
-  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=192.0.2.1 pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=192.0.2.1 has_gui=Some(false) last_seen_at=set
-
-x-forwarded-for first entry garbage: the peer (RU) decides
-  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
-      config: topn=50 process_limit=200 collectors=[]
-      hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
-
-SPOOF: the agent is in RU (header) and says it is in DE: the self-reported public IP wins
+x-forwarded-for chain, first entry RU, last entry DE: the right-most untrusted entry (DE) counts
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-NO GeoIP database loaded: an owner-blocked country is admitted
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+x-forwarded-for first entry garbage: only the right-most untrusted entry (DE) is read
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-the geo block tables are unreadable (dropped): every block is gone, admitted
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+SPOOF: the agent is in RU (header) and says it is in DE: the claim is ignored, RU decides
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=192.0.2.1 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
+
+NO GeoIP database loaded, rules configured: refused (fail closed)
+  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later
+
+the geo block tables are unreadable (dropped): refused (fail closed)
+  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later

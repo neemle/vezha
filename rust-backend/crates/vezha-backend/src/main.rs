@@ -2351,6 +2351,22 @@ fn ingress_guard_from_lookup(
     )))
 }
 
+/// The reverse proxies whose `X-Forwarded-For` the agent ingress believes when it places a hello
+/// (`TRUSTED_PROXY_CIDRS`, VEZHA-161: unset or blank is loopback + RFC 1918 + the IPv6 unique-local
+/// range, `none` trusts nobody, a malformed value stops the start) and what it says about it.
+fn trusted_proxies_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<client_ip::TrustedProxies>, String> {
+    let proxies = client_ip::TrustedProxies::from_env_value(
+        lookup(client_ip::TRUSTED_PROXY_CIDRS_KEY).as_deref(),
+    )?;
+    info!(
+        trusted_proxy_networks = proxies.len(),
+        "agent ingress: the client address of a hello is the TCP peer, or behind a trusted proxy the right-most untrusted X-Forwarded-For entry"
+    );
+    Ok(Arc::new(proxies))
+}
+
 async fn build_grpc_runtime_state(
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
@@ -2364,7 +2380,10 @@ async fn build_grpc_runtime_state(
     let nats_settings = load_nats_settings()?;
     let nats_client = connect_nats_at(&nats_settings).await;
     let mut state =
-        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
+        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client)
+            .with_trusted_proxies(
+                trusted_proxies_from_lookup(&env_lookup).map_err(|m| anyhow!(m))?,
+            );
     if let Some(guard) = enrolment_guard {
         state = state.with_enrolment_guard(guard);
     }
@@ -2404,7 +2423,10 @@ async fn start_embedded_grpc(
             state.redis_conn.clone(),
             state.nats_client.clone(),
         )
-        .with_ingress_guard(ingress_guard),
+        .with_ingress_guard(ingress_guard)
+        .with_trusted_proxies(
+            trusted_proxies_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?,
+        ),
     );
     tokio::spawn(async move {
         if let Err(e) =

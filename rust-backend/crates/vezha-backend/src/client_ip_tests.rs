@@ -43,6 +43,9 @@ mod qa;
 /// production-without-a-count warnings.
 mod tl;
 
+/// VEZHA-161: the trusted-proxy set (`TRUSTED_PROXY_CIDRS`) and the right-most-untrusted rule.
+mod trusted_proxies;
+
 const EMPTY_LOGIN: &str = r#"{"email":"","password":""}"#;
 
 fn ip(text: &str) -> IpAddr {

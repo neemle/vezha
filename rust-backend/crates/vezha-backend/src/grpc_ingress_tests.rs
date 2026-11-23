@@ -66,6 +66,7 @@ use super::socket_harness::{
 mod agent_frames_tests;
 mod berserk_s2g2_tests;
 mod enrolment_audit_tests;
+mod geo_fail_closed_tests;
 mod ingest_mode_tests;
 mod message_limits_tests;
 mod policy_refresh_tests;
@@ -174,7 +175,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "handshake_geo_matrix / handshake_matrix",
-        "SEVERITY MEDIUM. The IP that geo blocks and the effective IP use is asserted by the client: the agent's own `agent_public_ip` wins over the proxy's `x-forwarded-for`, which wins over the real peer; a header is trusted from any caller (nothing strips it) so an agent in a blocked country says it is elsewhere and is admitted. The check also fails OPEN: no GeoIP database loaded, an IPv6 address against an IPv4 database, an address with no record, and a block table that cannot be read (the query error is swallowed) all admit. Block codes are compared as typed (`de` never matches `DE`). Proof: snapshot rows (the spoof, the no-database row and the dropped tables are rows) (VEZHA-161)",
+        "SEVERITY LOW (was MEDIUM; fixed by VEZHA-161: the address that geo blocks use is the gRPC peer, or, from a trusted proxy (`TRUSTED_PROXY_CIDRS`), the right-most untrusted `x-forwarded-for` entry, and the agent's own `agent_public_ip` decides nothing; with rules configured a check that cannot be made (no GeoIP database, no address, an address the database does not know, IPv6 against an IPv4 database, unreadable block tables) refuses the hello with the fixed status `[0x000C0019]`, with no rule it admits and needs no database). What remains: (a) block codes are compared as typed (`de` never matches `DE`); (b) `last_ip` still follows the agent's own report (a display value); (c) a LIVE stream whose 30 s refresh cannot decide (the block tables became unreadable) keeps its last mode like every other failed refresh; (d) the per-peer stream limits and the enrolment failure limit still key on `TRUSTED_PROXY_COUNT`, not on `TRUSTED_PROXY_CIDRS`. Proof: snapshot rows (the flipped rows are listed in TESTING.md section VEZHA-161) (VEZHA-161)",
     ),
     (
         "a_customer_gets_one_free_trial_only_whatever_the_joins_and_the_deletions",
@@ -630,23 +631,9 @@ impl World {
                 ));
             }
         }
-        // geo blocks: an owner's own and the global ones (only the 'Ingress' and
-        // 'Total' types reach the ingress)
-        sql.push_str(&format!(
-            "INSERT INTO geo_blocks (id, customer_id, level, code) VALUES
-               (gen_random_uuid(), '{g1}', 'Country', 'US'),
-               (gen_random_uuid(), '{g1}', 'Subdivision', 'BY'),
-               (gen_random_uuid(), '{g1}', 'City', 'Paris'),
-               (gen_random_uuid(), '{g2}', 'Continent', 'AS'),
-               (gen_random_uuid(), '{g2}', 'Country', 'de');
-             INSERT INTO global_geo_blocks (id, level, code, block_type) VALUES
-               (gen_random_uuid(), 'Country', 'RU', 'Ingress'),
-               (gen_random_uuid(), 'Country', 'CN', 'Total'),
-               (gen_random_uuid(), 'Country', 'KP', 'Business'),
-               (gen_random_uuid(), 'Planet', 'MARS', 'Ingress');",
-            g1 = id_of("owner_geo"),
-            g2 = id_of("owner_geo2"),
-        ));
+        // VEZHA-161: no geo rule is seeded here (`World::seed_geo_rules` adds them). With a rule
+        // configured and no GeoIP database every hello is refused (fail closed), so the matrices
+        // that run on an ingress without a database run in a world without rules.
         db.batch_execute(&sql)
             .await
             .expect("seed the ingress world");
@@ -702,6 +689,28 @@ impl World {
             .await
             .unwrap_or_else(|e| panic!("`{sql}`: {e}"))
             .get(0)
+    }
+
+    /// The geo rules of the geo tests: an owner's own blocks (`owner_geo`, `owner_geo2`) and the
+    /// global ones (only the `Ingress` and `Total` types reach the ingress). Before VEZHA-161
+    /// every world carried them; now a world has none until a test asks (see `World::create`).
+    async fn seed_geo_rules(&self) {
+        self.exec(&format!(
+            "INSERT INTO geo_blocks (id, customer_id, level, code) VALUES
+               (gen_random_uuid(), '{g1}', 'Country', 'US'),
+               (gen_random_uuid(), '{g1}', 'Subdivision', 'BY'),
+               (gen_random_uuid(), '{g1}', 'City', 'Paris'),
+               (gen_random_uuid(), '{g2}', 'Continent', 'AS'),
+               (gen_random_uuid(), '{g2}', 'Country', 'de');
+             INSERT INTO global_geo_blocks (id, level, code, block_type) VALUES
+               (gen_random_uuid(), 'Country', 'RU', 'Ingress'),
+               (gen_random_uuid(), 'Country', 'CN', 'Total'),
+               (gen_random_uuid(), 'Country', 'KP', 'Business'),
+               (gen_random_uuid(), 'Planet', 'MARS', 'Ingress');",
+            g1 = self.id("owner_geo"),
+            g2 = self.id("owner_geo2"),
+        ))
+        .await;
     }
 
     async fn exec(&self, sql: &str) {
@@ -5463,7 +5472,7 @@ async fn handshake_matrix() {
             hello_row(
                 w,
                 &ingress,
-                "x-forwarded-for with a chain: the first entry counts",
+                "x-forwarded-for with a chain: the right-most entry that is not a trusted proxy counts (the 10.x entries are ours)",
                 "s_total",
                 hello_for(w, "s_total"),
                 &[("x-forwarded-for", "198.51.100.7, 10.0.0.1, 10.0.0.2")],
@@ -5474,7 +5483,7 @@ async fn handshake_matrix() {
             hello_row(
                 w,
                 &ingress,
-                "x-forwarded-for first entry garbage: ignored, the peer is used",
+                "x-forwarded-for first entry garbage: only the right-most untrusted entry is read",
                 "s_total",
                 hello_for(w, "s_total"),
                 &[("x-forwarded-for", "garbage, 198.51.100.7")],
@@ -5485,7 +5494,7 @@ async fn handshake_matrix() {
             hello_row(
                 w,
                 &ingress,
-                "the agent's own public IP beats x-forwarded-for",
+                "the agent's own public IP does NOT beat x-forwarded-for (VEZHA-161): the header decides the effective IP, the claim is only stored as last_ip",
                 "s_total",
                 with_ip("s_total", "203.0.113.9"),
                 &[("x-forwarded-for", "198.51.100.7")],
@@ -7588,6 +7597,7 @@ fn geo_entries() -> Vec<(&'static str, GeoRecord)> {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn handshake_geo_matrix() {
     let world = World::create().await;
+    world.seed_geo_rules().await;
     let reader = Arc::new(build_geoip(&geo_entries()));
     // the hand-built database answers like a real one for the three ways the code reads it
     {
@@ -7615,137 +7625,127 @@ async fn handshake_geo_matrix() {
     )
     .await;
     let mut rows: Vec<String> = Vec::new();
+    // VEZHA-161: the address of a hello is the loopback peer (RU in this database), or, from a
+    // trusted proxy (loopback is one by default), the right-most untrusted `x-forwarded-for`
+    // entry. `claim` is the agent's own `agent_public_ip`, which decides NOTHING any more:
+    // the rows that used to be driven by it are driven by the proxy header now (`behind`), and
+    // the rows that pin that the claim is ignored keep sending it.
     let add = |label: &'static str,
                server: &'static str,
-               public_ip: &'static str,
+               claim: &'static str,
                xff: Option<&'static str>| {
         let world = &world;
         let ingress = &ingress;
         async move {
             let mut hello = default_hello(world.id(server));
-            hello.agent_public_ip = public_ip.to_string();
+            hello.agent_public_ip = claim.to_string();
             let metadata: Vec<(&str, &str)> =
                 xff.map(|v| ("x-forwarded-for", v)).into_iter().collect();
             hello_row(world, ingress, label, server, hello, &metadata).await
         }
     };
+    let behind = |label: &'static str, server: &'static str, address: &'static str| {
+        add(label, server, "", Some(address))
+    };
     // the loopback peer is RU in this database, RU is blocked globally ('Ingress')
     rows.push(
         add(
-            "no public IP, no header: the PEER (loopback, mapped to RU) decides",
+            "no claim, no header: the PEER (loopback, mapped to RU) decides",
             "s_total",
             "",
             None,
         )
         .await,
     );
+    rows.push(behind("address in DE, no owner block", "s_total", "198.51.100.7").await);
     rows.push(
-        add(
-            "public IP in DE, no owner block",
-            "s_total",
-            "198.51.100.7",
-            None,
-        )
-        .await,
-    );
-    rows.push(
-        add(
-            "public IP in RU: global block type Ingress",
+        behind(
+            "address in RU: global block type Ingress",
             "s_total",
             "192.0.2.5",
-            None,
         )
         .await,
     );
     rows.push(
-        add(
-            "public IP in CN: global block type Total",
+        behind(
+            "address in CN: global block type Total",
             "s_total",
             "100.64.1.1",
-            None,
         )
         .await,
     );
     rows.push(
-        add(
-            "public IP in KP: global block type Business (not the ingress's)",
+        behind(
+            "address in KP: global block type Business (not the ingress's)",
             "s_total",
             "100.65.1.1",
-            None,
         )
         .await,
     );
-    rows.push(add("public IP in FR", "s_total", "100.66.0.9", None).await);
+    rows.push(behind("address in FR", "s_total", "100.66.0.9").await);
     rows.push(
-        add(
-            "public IP in no database record at all",
+        behind(
+            "address in no database record at all (no rule can be judged: refused, fail closed)",
             "s_total",
             "8.8.8.8",
-            None,
         )
         .await,
     );
     rows.push(
-        add(
-            "public IP is IPv6 in an IPv4 database (the lookup fails: not blocked)",
+        behind(
+            "address is IPv6 in an IPv4 database (the lookup fails: refused, fail closed)",
             "s_total",
             "2001:db8::1",
-            None,
         )
         .await,
     );
     rows.push(
         add(
-            "public IP garbage: ignored, the peer (RU) decides",
+            "claim garbage, no header: ignored, the peer (RU) decides",
             "s_total",
             "999.1.1.1",
             None,
         )
         .await,
     );
-    rows.push(add("owner block Country US", "s_geo", "203.0.113.9", None).await);
+    rows.push(behind("owner block Country US", "s_geo", "203.0.113.9").await);
     rows.push(
-        add(
-            "owner block Subdivision BY (public IP in DE/BY)",
+        behind(
+            "owner block Subdivision BY (address in DE/BY)",
             "s_geo",
             "198.51.100.7",
-            None,
         )
         .await,
     );
     rows.push(
-        add(
-            "owner block City `Paris` (public IP in FR)",
+        behind(
+            "owner block City `Paris` (address in FR)",
             "s_geo",
             "100.66.0.9",
-            None,
         )
         .await,
     );
     rows.push(
-        add(
-            "owner with blocks, public IP in KP: no owner block, no ingress block",
+        behind(
+            "owner with blocks, address in KP: no owner block, no ingress block",
             "s_geo",
             "100.65.1.1",
-            None,
         )
         .await,
     );
     rows.push(
-        add(
-            "owner block Continent AS (public IP in KP, AS)",
+        behind(
+            "owner block Continent AS (address in KP, AS)",
             "s_geo2",
             "100.65.1.1",
-            None,
         )
         .await,
     );
     rows.push(
-        add(
+        behind(
             "owner block Country `de` in lower case (the code is compared as typed)",
             "s_geo2",
             "198.51.100.7",
-            None,
         )
         .await,
     );
@@ -7760,7 +7760,7 @@ async fn handshake_geo_matrix() {
     );
     rows.push(
         add(
-            "x-forwarded-for chain, first entry RU",
+            "x-forwarded-for chain, first entry RU, last entry DE: the right-most untrusted entry (DE) counts",
             "s_total",
             "",
             Some("192.0.2.1, 198.51.100.7"),
@@ -7769,17 +7769,17 @@ async fn handshake_geo_matrix() {
     );
     rows.push(
         add(
-            "x-forwarded-for first entry garbage: the peer (RU) decides",
+            "x-forwarded-for first entry garbage: only the right-most untrusted entry (DE) is read",
             "s_total",
             "",
             Some("garbage, 198.51.100.7"),
         )
         .await,
     );
-    rows.push(add("SPOOF: the agent is in RU (header) and says it is in DE: the self-reported public IP wins", "s_total", "198.51.100.7", Some("192.0.2.1")).await);
+    rows.push(add("SPOOF: the agent is in RU (header) and says it is in DE: the claim is ignored, RU decides", "s_total", "198.51.100.7", Some("192.0.2.1")).await);
     let mut text_rows = rows;
 
-    // no GeoIP database configured at all: the check is skipped
+    // no GeoIP database configured at all, with rules configured: refused (fail closed)
     let no_geo = Ingress::start(&world.app.state).await;
     {
         let mut hello = default_hello(world.id("s_geo"));
@@ -7788,7 +7788,7 @@ async fn handshake_geo_matrix() {
             hello_row(
                 &world,
                 &no_geo,
-                "NO GeoIP database loaded: an owner-blocked country is admitted",
+                "NO GeoIP database loaded, rules configured: refused (fail closed)",
                 "s_geo",
                 hello,
                 &[],
@@ -7796,7 +7796,7 @@ async fn handshake_geo_matrix() {
             .await,
         );
     }
-    // the block tables cannot be read: the query error is swallowed
+    // the block tables cannot be read: refused (fail closed)
     world
         .exec("DROP TABLE geo_blocks; DROP TABLE global_geo_blocks;")
         .await;
@@ -7807,7 +7807,7 @@ async fn handshake_geo_matrix() {
             hello_row(
                 &world,
                 &ingress,
-                "the geo block tables are unreadable (dropped): every block is gone, admitted",
+                "the geo block tables are unreadable (dropped): refused (fail closed)",
                 "s_geo",
                 hello,
                 &[],
@@ -7817,9 +7817,14 @@ async fn handshake_geo_matrix() {
     }
     let text = format!(
         "gRPC AgentControl: geo blocks, over a GeoIP database built by the test (7 IPv4 prefixes,\n\
-         `build_geoip`). The country comes from the IP the AGENT reports (`agent_public_ip`), else\n\
-         the first `x-forwarded-for` entry, else the gRPC peer. A blocked agent is ADMITTED with\n\
-         ingest=Ignore and reason GeoBlocked; it is never rejected.\n\
+         `build_geoip`). VEZHA-161: the country comes from the address the INGRESS resolves: the\n\
+         gRPC peer, or, when the peer is a trusted proxy (`TRUSTED_PROXY_CIDRS`, default loopback +\n\
+         RFC 1918 + ULA, so the test's loopback peer is one), the right-most `x-forwarded-for` entry\n\
+         that is not a trusted proxy. The agent's own `agent_public_ip` decides nothing. A blocked\n\
+         agent is ADMITTED with ingest=Ignore and reason GeoBlocked; a hello whose check cannot be\n\
+         made while rules are configured is REFUSED with the fixed status `Unavailable`\n\
+         `[0x000C0019]` (no database, no address, an address the database does not know, IPv6\n\
+         against an IPv4 database, unreadable block tables).\n\
          Blocks: global Ingress RU, global Total CN, global Business KP (ignored), global level\n\
          Planet (matches nothing); owner_geo: Country US, Subdivision BY, City Paris;\n\
          owner_geo2: Continent AS, Country de.\n\n{}",
