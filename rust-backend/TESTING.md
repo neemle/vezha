@@ -9985,7 +9985,9 @@ changed for this (no test seam).
 **Coverage of the written surface** (llvm-cov source based, the same filter set as VEZHA-70 above, child processes
 included; the surface = lines of `nats_auth.rs` plus the lines `git blame` attributes to `d4cd1f8e` in `main.rs` and
 `grpc_modes.rs`: 462 instrumented lines, 601 regions, 61 functions). Before (`7286d2dd`): lines 299/462 (64.7%), regions
-350/601 (58.2%), functions 42/61. After: lines 390/462 (84.4%), regions 465/601 (77.4%), functions 56/61. The 100% floor of
+350/601 (58.2%), functions 42/61. After: lines 390/462 (84.4%), regions 465/601 (77.4%), functions 56/61 (measured before the handler-wrapper test below
+was added: the two wrapper functions were among the five uncovered, so the final figure is a little higher and was not
+re-measured). The 100% floor of
 rulebook 702.1 is NOT reached; the remainder is listed under "STILL OWING".
 
 **Tests added** (plain tier, all green): `keyed_execute_command_signs_the_request_and_ignores_forged_replies` (the request
@@ -10006,7 +10008,12 @@ options; an unusable creds file disables the relay and the log holds neither the
 `keyed_relayed_frames_and_closed_messages_are_signed` (`relay_tunnel_to_nats`, `publish_closed_batch`),
 `keyed_config_push_is_signed` (`push_collection_config`),
 `keyed_config_subscriber_drops_a_forged_push_and_takes_a_signed_one` (`run_nats_config_sub`: unsigned and wrongly signed
-pushes cache nothing, the signed one is cached).
+pushes cache nothing, the signed one is cached),
+`keyed_handler_wrappers_read_the_installed_key` (`handle_nats_tunnel` and `handle_nats_command`, the production entry points,
+pass the process-wide key: unsigned does nothing, signed is served, the answer is signed for its inbox; planted: the tunnel
+wrapper passing `None` makes it fail at the unsigned message). Gates of the stage (container, toolchain 1.100.0): fmt
+clean, clippy 153 warnings in 24 groups (gate OK, ceiling 155/24), plain tier 1553 passed / 0 failed (floor 1490), the DB
+subset `vezha70 auth_ http_characterization_clusters oidc` 118 passed / 0 failed, swagger pin unchanged.
 
 **Planted failures** (production code mutated in a scratch copy, the named tests red, the mutation not kept): verify skips
 the MAC: `nats_auth_tests::{a_wrong_key_is_refused, an_altered_payload_subject_timestamp_nonce_or_tag_is_refused,
@@ -10023,8 +10030,7 @@ plain payload (no site signs): `keyed_install_signs_and_verifies_process_wide_an
 `keyed_relayed_frames_and_closed_messages_are_signed` fails at the closed message.
 
 **STILL OWING (VEZHA-210):** the two `tunnel-out` relay loops (`run_terminal_nats_with_audit`, `relay_nats_loop`) dropping a
-forged frame (database tier, needs a keyed child of the streaming suite: not written in the time of the stage); the wrappers
-`handle_nats_command` and `handle_nats_tunnel` that pass `global()` to the `_with` handlers; the agent upgrade publish
+forged frame (database tier, needs a keyed child of the streaming suite: not written in the time of the stage); the agent upgrade publish
 (`vezha.cmd.<server>` in the upgrade handler) with a key; the error branches of `execute_command_via_nats` (subscribe,
 flush, publish failure, closed subscription, the 30 s timeout); the concurrent-warn branches of `note_rejection` (a lost
 `compare_exchange`: not deterministic); the `Debug` arm of a creds-file credential in the settings; connect options against

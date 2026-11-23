@@ -33,8 +33,107 @@ fn keyed_config_subscriber_drops_a_forged_push_and_takes_a_signed_one() {
     );
 }
 
+#[test]
+fn keyed_handler_wrappers_read_the_installed_key() {
+    run_child(
+        "grpc_modes::tunnel_closed_tests::keyed::child::handler_wrappers",
+        &[],
+    );
+}
+
 mod child {
     use super::*;
+
+    fn message(subject: &str, reply: Option<&str>, payload: Vec<u8>) -> async_nats::Message {
+        let length = payload.len();
+        async_nats::Message {
+            subject: subject.into(),
+            reply: reply.map(Into::into),
+            payload: payload.into(),
+            headers: None,
+            status: None,
+            description: None,
+            length,
+        }
+    }
+
+    /// `handle_nats_tunnel` and `handle_nats_command` (the production entry points of the two
+    /// listeners) pass the PROCESS-WIDE key to the `_with` handlers: an unsigned message does
+    /// nothing, a signed one is served, and the reply is signed for its reply subject.
+    #[tokio::test]
+    async fn handler_wrappers() {
+        if !is_child() {
+            return;
+        }
+        install_key();
+        let rig = rig().await;
+        let nats = rig.nats.clone().expect("a client");
+        let server = Uuid::new_v4();
+        let (tx, mut commands) = mpsc::channel(16);
+        let _registration = rig.hub.register(server, tx).await;
+
+        // tunnel
+        let subject = format!("vezha.tunnel.{server}.to-agent.sess-1.start-docker-exec");
+        handle_nats_tunnel(
+            &rig.hub,
+            server,
+            message(&subject, None, b"web".to_vec()),
+            &nats,
+        )
+        .await;
+        assert!(
+            commands.try_recv().is_err(),
+            "an unsigned message reached the agent"
+        );
+        handle_nats_tunnel(
+            &rig.hub,
+            server,
+            message(&subject, None, peer().sign(&subject, b"web")),
+            &nats,
+        )
+        .await;
+        assert!(
+            commands.try_recv().is_ok(),
+            "a signed message did not reach the agent"
+        );
+
+        // command: an unsigned request gets no answer at all
+        let other = Uuid::new_v4();
+        let cmd_subject = format!("vezha.cmd.{other}");
+        let request = br#"{"command_type":5,"params":{}}"#.to_vec();
+        handle_nats_command(
+            &rig.hub,
+            other,
+            message(&cmd_subject, Some("_INBOX.unsigned"), request.clone()),
+            &nats,
+        )
+        .await;
+        nats.flush().await.expect("flush");
+        assert!(rig.stub.published_on("_INBOX.unsigned").is_empty());
+        // a signed one is answered (no agent: an error answer), and the answer is signed for the inbox
+        handle_nats_command(
+            &rig.hub,
+            other,
+            message(
+                &cmd_subject,
+                Some("_INBOX.signed"),
+                peer().sign(&cmd_subject, &request),
+            ),
+            &nats,
+        )
+        .await;
+        nats.flush().await.expect("flush");
+        wait_until("the signed answer", || {
+            !rig.stub.published_on("_INBOX.signed").is_empty()
+        })
+        .await;
+        let answer = rig.stub.published_on("_INBOX.signed").remove(0);
+        let plain = peer()
+            .verify("_INBOX.signed", &answer.payload)
+            .expect("the answer is signed for the inbox");
+        let json: serde_json::Value = serde_json::from_slice(plain).expect("json");
+        assert_eq!(json["success"], false, "{json}");
+    }
 
     /// A relayed session's frame and the closed message at the end of the stream go out as
     /// envelopes the browser node can verify.
