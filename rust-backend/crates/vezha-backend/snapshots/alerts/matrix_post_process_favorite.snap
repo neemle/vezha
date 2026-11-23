@@ -9,7 +9,7 @@ POST /api/clusters/{cluster_id}/process-favorites
   owner           201 | db: process favorites 4->5
   Admin           201 | db: process favorites 4->5
   Manager         201 | db: process favorites 4->5
-  Viewer          201 | db: process favorites 4->5
+  Viewer          403 0x000F0005 cluster access denied | db: unchanged
   outsider        403 0x000F0005 cluster access denied | db: unchanged
   blocked         403 0x00010017 account has been blocked | db: unchanged
   deleted         403 0x00010016 account has been deleted | db: unchanged

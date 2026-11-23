@@ -37,6 +37,7 @@ import { Cluster, ClusterMember } from '../../core/models/cluster.model';
 import { NotificationChannel } from '../../core/models/notification.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
 import { escapeHtml } from '../../core/utils/escape-html';
+import { ALERT_OBJECT_CREATE_ROLES } from '../../core/utils/server-roles';
 
 interface MetricOption {
   key: string;
@@ -127,6 +128,33 @@ export class AlertRuleListComponent implements OnInit {
   });
 
   readonly hasAdminClusters = computed(() => this.adminClusters().length > 0);
+
+  /** A platform admin creates everywhere; `my-role` says so on every cluster (VEZHA-105). */
+  readonly isPlatformAdmin = signal(false);
+
+  /**
+   * Whether the caller may CREATE a rule or a group in this cluster: the backend refuses a
+   * Viewer (VEZHA-105), so the create actions are not offered there. A role that is not known
+   * (not loaded yet, or `my-role` refused: a legacy access-grant holder, whom the backend ranks
+   * as Owner) is left to the server.
+   */
+  canCreateIn(clusterId: string): boolean {
+    if (this.isPlatformAdmin()) return true;
+    const role = this.clusterRoles().get(clusterId);
+    return role === undefined || ALERT_OBJECT_CREATE_ROLES.includes(role);
+  }
+
+  /** The clusters of the create forms: those where the caller may create. */
+  readonly creatableClusters = computed(() => {
+    this.clusterRoles();
+    this.isPlatformAdmin();
+    return this.clusters().filter((c) => this.canCreateIn(c.id));
+  });
+
+  /** The two create buttons: offered unless every cluster of the caller is read-only for them. */
+  readonly canCreateAnywhere = computed(
+    () => this.clusters().length === 0 || this.creatableClusters().length > 0,
+  );
 
   isAdminForFormCluster(): boolean {
     const clusterId = this.formState.clusterId;
@@ -715,6 +743,7 @@ export class AlertRuleListComponent implements OnInit {
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe({
           next: (resp) => {
+            if (resp.isPlatformAdmin) this.isPlatformAdmin.set(true);
             if (!resp.role) return;
             const updated = new Map(this.clusterRoles());
             updated.set(cluster.id, resp.role);

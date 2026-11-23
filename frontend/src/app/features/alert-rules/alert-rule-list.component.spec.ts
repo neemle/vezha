@@ -554,6 +554,77 @@ describe('AlertRuleListComponent', () => {
     expect(component.isAdminForFormCluster()).toBe(false);
   });
 
+  // VEZHA-105: a Viewer is read-only; creating a rule or a group needs Manager or higher.
+  describe('creating needs Manager or higher (VEZHA-105)', () => {
+    const rolesOf = (role: string): Map<string, string> => new Map([['cluster-1', role]]);
+
+    it('offers the create actions to Owner, Admin and Manager', () => {
+      component.clusters.set(mockClusters);
+      for (const role of ['Owner', 'Admin', 'Manager']) {
+        component.clusterRoles.set(rolesOf(role));
+        expect(component.canCreateIn('cluster-1')).toBe(true);
+        expect(component.creatableClusters().length).toBe(1);
+        expect(component.canCreateAnywhere()).toBe(true);
+      }
+    });
+
+    it('does not offer them to a Viewer', () => {
+      component.clusters.set(mockClusters);
+      component.clusterRoles.set(rolesOf('Viewer'));
+      expect(component.canCreateIn('cluster-1')).toBe(false);
+      expect(component.creatableClusters()).toEqual([]);
+      expect(component.canCreateAnywhere()).toBe(false);
+    });
+
+    it('offers them to a platform admin whatever the member role', () => {
+      component.clusters.set(mockClusters);
+      component.clusterRoles.set(rolesOf('Viewer'));
+      component.isPlatformAdmin.set(true);
+      expect(component.canCreateIn('cluster-1')).toBe(true);
+      expect(component.canCreateAnywhere()).toBe(true);
+    });
+
+    it('leaves an unknown role to the server (a legacy access-grant holder is ranked Owner)', () => {
+      component.clusters.set(mockClusters);
+      component.clusterRoles.set(new Map());
+      expect(component.canCreateIn('cluster-1')).toBe(true);
+      expect(component.canCreateAnywhere()).toBe(true);
+    });
+
+    it('lists only the clusters where the caller may create', () => {
+      const second: Cluster = { ...mockClusters[0], id: 'cluster-2', name: 'Staging' };
+      component.clusters.set([...mockClusters, second]);
+      component.clusterRoles.set(
+        new Map([
+          ['cluster-1', 'Viewer'],
+          ['cluster-2', 'Manager'],
+        ]),
+      );
+      expect(component.creatableClusters().map((c) => c.id)).toEqual(['cluster-2']);
+      expect(component.canCreateAnywhere()).toBe(true);
+    });
+
+    it('learns the platform-admin flag and the role from my-role on init', () => {
+      clusterServiceSpy['getMyRole'].mockReturnValue(of({ role: 'Viewer', isPlatformAdmin: false }));
+      component.ngOnInit();
+      expect(component.canCreateAnywhere()).toBe(false);
+      clusterServiceSpy['getMyRole'].mockReturnValue(of({ role: 'Viewer', isPlatformAdmin: true }));
+      component.ngOnInit();
+      expect(component.canCreateAnywhere()).toBe(true);
+    });
+
+    it('hides the header buttons of a Viewer in the page', () => {
+      clusterServiceSpy['getMyRole'].mockReturnValue(of({ role: 'Viewer', isPlatformAdmin: false }));
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('.header-actions')).toBeNull();
+    });
+
+    it('shows the header buttons of a Manager in the page', () => {
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('.header-actions')).not.toBeNull();
+    });
+  });
+
   it('should include targetUserId in create DTO when set', () => {
     alertRuleServiceSpy['create'].mockReturnValue(of(mockRules[0]));
     component.formState = {

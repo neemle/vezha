@@ -84,6 +84,7 @@ use super::mail_stub::MailMode;
 use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
+mod vezha105;
 mod vezha106;
 mod vezha106_qa;
 mod vezha121;
@@ -176,8 +177,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW (a product question, not a defect of the fix). The seven READ routes of the integrity and forensic proxies (forensic report status and chunk, watch list and get, snapshot list, diff status and chunk; agent commands 21, 22, 34, 24, 28, 30, 31) need the Manager role or higher (`verify_server_forensics_read_access`, 403 0x000B000D; a Viewer is refused after sign-in and membership and before the licence check, the id and the agent: VEZHA-216, which was a MEDIUM bug: any member, a Viewer included, read the web access-log analysis with client IPs and URL paths, the watch configuration, snapshot metadata and the file-level diffs, paths, sizes and SHA-256 hashes). Manager, not Admin, on purpose: the replies hold no file contents and no credentials (agent/src/integrity.rs, agent/src/metrics/webstats.rs), and a Manager can already create watches and start scans and diffs (VEZHA-104), so it must be able to read back what it started; container logs, which commonly carry credentials, need Admin (VEZHA-141). The matrices show the Viewer with 403 0x000B000D and a Manager, Admin and Owner with 200. Proof: the matrices and the dedicated tests of suite 5 (VEZHA-216)",
     ),
     (
-        "create_alert_rule_as_viewer_is_accepted / create_group_as_viewer_is_accepted / create_favorite_as_viewer_is_accepted / matrix_post_alert_rule / matrix_post_alert_rule_group / matrix_post_process_favorite",
-        "creating alert rules, rule groups and process favorites needs cluster access only: the Viewer role (read-only everywhere else in the product: a Viewer cannot acknowledge an incident) can create all three, and favorites and groups are shared by the whole cluster. Only outsiders, blocked and deleted accounts are refused. Proven by the snapshots (VEZHA-105)",
+        "create_alert_rule_as_viewer_is_denied / create_group_as_viewer_is_denied / create_favorite_as_viewer_is_denied / matrix_post_alert_rule / matrix_post_alert_rule_group / matrix_post_process_favorite",
+        "FIXED by VEZHA-105 (this entry used to pin that creating alert rules, rule groups and process favorites needed cluster access only, so a Viewer, read-only everywhere else, could create all three; the cases were `create_*_as_viewer_is_accepted` and the Viewer cells of the three matrices). ORCHESTRATOR DEFAULT pending the owner's veto (the owner answered 'no preference'): a cluster Viewer is READ-ONLY. The three POSTs need the cluster role Manager or higher (Manager, Admin, Owner) or a platform admin; a Viewer gets the 403 an outsider already got (0x00050002 rule, 0x00050018 group, 0x000F0005 favorite, `cluster access denied`: one answer, the same bytes, nothing about the role), logged once as a role refusal (VEZHA-226), nothing written, no audit row. The one line that reverts it is `CLUSTER_OBJECT_CREATE_MIN_ROLE` in main.rs (TESTING.md). Reads stay open to every member; update and delete are NOT changed (ownership, VEZHA-121 / VEZHA-125). Proven by the three `create_*_as_viewer_is_denied` cases, the Viewer cells of matrix_post_alert_rule / matrix_post_alert_rule_group / matrix_post_process_favorite and `http_characterization_alerts_tests::vezha105`",
     ),
     (
         "create_channel_email_builds_the_config_from_the_address / telegram_link_ok_stores_a_token_for_the_caller",
@@ -956,7 +957,7 @@ fn rule_cases() -> Vec<Case> {
             .json(MINIMAL_RULE_BODY)
             .own_db()
             .probe(P_RULES_A.0, P_RULES_A.1),
-        case("create_alert_rule_as_viewer_is_accepted", "POST", RULES)
+        case("create_alert_rule_as_viewer_is_denied", "POST", RULES)
             .bearer_of(Viewer)
             .json(RULE_BODY)
             .own_db()
@@ -1240,7 +1241,7 @@ fn group_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","name":"defaults"}"#)
             .own_db(),
-        case("create_group_as_viewer_is_accepted", "POST", GROUPS)
+        case("create_group_as_viewer_is_denied", "POST", GROUPS)
             .bearer_of(Viewer)
             .json(GROUP_BODY)
             .own_db()
@@ -1364,7 +1365,7 @@ fn favorite_cases() -> Vec<Case> {
             .json(FAVORITE_BODY)
             .own_db()
             .probes(&[P_FAVORITES, P_AUDIT]),
-        case("create_favorite_as_viewer_is_accepted", "POST", FAVORITES)
+        case("create_favorite_as_viewer_is_denied", "POST", FAVORITES)
             .bearer_of(Viewer)
             .json(FAVORITE_BODY)
             .own_db()
@@ -12847,7 +12848,7 @@ fn world_id(built: &Built, name: &str) -> String {
 async fn a_new_group_answers_no_rules_and_the_same_bytes_as_its_get() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    for creator in [Who::Owner, Who::Manager, Who::Viewer] {
+    for creator in [Who::Owner, Who::Manager, Who::ClusterAdmin] {
         let post = call(&built, Some(creator), "POST", GROUPS, Some(GROUP_BODY)).await;
         assert_eq!(post.status, StatusCode::CREATED, "{}", post.text());
         assert_eq!(
@@ -13278,7 +13279,7 @@ async fn forty_concurrent_creates_of_one_favourite_leave_exactly_one_row() {
         let pattern = format!("race-{round}");
         let racing_body = body("cluster_id", &pattern);
         let answers = futures_util::future::join_all((0..40).map(|n| {
-            let who = if n % 2 == 0 { Who::Owner } else { Who::Viewer };
+            let who = if n % 2 == 0 { Who::Owner } else { Who::Manager };
             call(&built, Some(who), "POST", FAVORITES, Some(&racing_body))
         }))
         .await;
@@ -13319,7 +13320,7 @@ async fn forty_concurrent_creates_of_one_favourite_leave_exactly_one_row() {
 
     // sequential: the same pair is refused whoever asks; what differs in the key is accepted
     let again = body("cluster_id", "race-0");
-    for who in [Who::Owner, Who::Viewer] {
+    for who in [Who::Owner, Who::Manager] {
         let answer = call(&built, Some(who), "POST", FAVORITES, Some(&again)).await;
         assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text());
         assert_eq!(code_of(&answer).as_deref(), Some("0x000F0006"));
@@ -13327,7 +13328,7 @@ async fn forty_concurrent_creates_of_one_favourite_leave_exactly_one_row() {
     let other_pattern = body("cluster_id", "race-other");
     let accepted = call(
         &built,
-        Some(Who::Viewer),
+        Some(Who::Manager),
         "POST",
         FAVORITES,
         Some(&other_pattern),
@@ -13585,7 +13586,7 @@ async fn a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up()
     assert_eq!(created.json()["cmdlinePattern"], pattern.as_str());
     let duplicate = call(
         &built,
-        Some(Who::Viewer),
+        Some(Who::Manager),
         "POST",
         FAVORITES,
         Some(&body(&pattern)),
@@ -13603,7 +13604,7 @@ async fn a_very_long_command_line_is_stored_once_and_never_blocks_the_start_up()
     // a burst of a second long pattern leaves one row
     let racing = body(&long_pattern(0xD1B5_4A32_D192_ED03, 9000));
     let answers = futures_util::future::join_all((0..20).map(|n| {
-        let who = if n % 2 == 0 { Who::Owner } else { Who::Viewer };
+        let who = if n % 2 == 0 { Who::Owner } else { Who::Manager };
         call(&built, Some(who), "POST", FAVORITES, Some(&racing))
     }))
     .await;
@@ -13674,7 +13675,7 @@ async fn the_same_favourite_created_at_once_in_two_clusters_is_kept_once_in_each
         async move {
             match n % 3 {
                 0 => call(built, Some(Who::Owner), "POST", FAVORITES, Some(body)).await,
-                1 => call(built, Some(Who::Viewer), "POST", FAVORITES, Some(body)).await,
+                1 => call(built, Some(Who::Manager), "POST", FAVORITES, Some(body)).await,
                 _ => call(built, Some(Who::Admin), "POST", other_path, Some(body)).await,
             }
         }

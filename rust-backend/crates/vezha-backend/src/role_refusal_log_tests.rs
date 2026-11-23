@@ -512,6 +512,58 @@ fn cluster_probes() -> Vec<Probe> {
             CLUSTER,
             ("Admin", "Manager"),
         ),
+        // creating alert rules, rule groups and process favorites: Manager or higher (VEZHA-105);
+        // an outsider gets the same answer and a line too, with the role `none`
+        probe(
+            (
+                Viewer,
+                "POST",
+                "/api/clusters/{cluster_id}/alert-rules",
+                Some(
+                    r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#,
+                ),
+            ),
+            (403, 0x00050002),
+            CLUSTER,
+            ("Manager", "Viewer"),
+        ),
+        probe(
+            (
+                Outsider,
+                "POST",
+                "/api/clusters/{cluster_id}/alert-rules",
+                Some(
+                    r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#,
+                ),
+            ),
+            (403, 0x00050002),
+            CLUSTER,
+            ("Manager", "none"),
+        ),
+        probe(
+            (
+                Viewer,
+                "POST",
+                "/api/clusters/{cluster_id}/alert-rule-groups",
+                Some(r#"{"clusterId":"{cluster_id}","name":"sentinel-group"}"#),
+            ),
+            (403, 0x00050018),
+            CLUSTER,
+            ("Manager", "Viewer"),
+        ),
+        probe(
+            (
+                Viewer,
+                "POST",
+                "/api/clusters/{cluster_id}/process-favorites",
+                Some(
+                    r#"{"clusterId":"{cluster_id}","cmdlinePattern":"sentinel-pattern","displayName":"sentinel-name"}"#,
+                ),
+            ),
+            (403, 0x000F0005),
+            CLUSTER,
+            ("Manager", "Viewer"),
+        ),
     ]
 }
 
@@ -862,7 +914,7 @@ fn a_full_limiter_forgets_expired_keys_and_never_drops_a_line_for_lack_of_room()
 /// `(code, the function that holds the refusal, group)` of every role refusal built through the
 /// helper: the inventory of TESTING.md ("Role refusals"). The six server gates and their
 /// outsider branch are one site, `verify_server_role_with` (its codes are the gates' own).
-const ROLE_SITES: [(u64, &str, &str); 42] = [
+const ROLE_SITES: [(u64, &str, &str); 46] = [
     // cluster configuration
     (0x00020008, "update_cluster", "cluster-config"),
     (0x0002000A, "update_cluster", "cluster-config"),
@@ -908,6 +960,12 @@ const ROLE_SITES: [(u64, &str, &str); 42] = [
     (0x0003001B, "pause_server", "server-admin"),
     (0x0003001D, "delete_server", "server-admin"),
     (0x0003001E, "delete_server", "server-admin"),
+    // creating an alert rule, a rule group or a process favorite: Manager or higher (VEZHA-105);
+    // an outsider is refused with the same code and a line with the caller role `none`
+    (0x00050002, "create_alert_rule", "alert-create"),
+    (0x00050004, "create_alert_rule", "alert-create"),
+    (0x00050018, "create_alert_rule_group", "alert-create"),
+    (0x000F0005, "create_process_favorite", "alert-create"),
     (0x000D0003, "upgrade_agent", "server-admin"),
     (0x000D0004, "upgrade_agent", "server-admin"),
     (
@@ -938,10 +996,10 @@ pub(crate) fn is_role_code(code: u64) -> bool {
 
 /// Role refusals of the in-memory twins (no business database): the same rule, a different
 /// storage path that the HTTP matrices of the database tier cannot reach.
-const IN_MEMORY_TWINS: [u64; 21] = [
+const IN_MEMORY_TWINS: [u64; 22] = [
     0x0002000A, 0x0002000F, 0x00020018, 0x00020019, 0x00020022, 0x00020024, 0x00020026, 0x0002002F,
     0x00020031, 0x00020032, 0x00070006, 0x0003002B, 0x0003002D, 0x00030017, 0x00030018, 0x0003001A,
-    0x0003001B, 0x0003001D, 0x0003001E, 0x000D0003, 0x000D0004,
+    0x0003001B, 0x0003001D, 0x0003001E, 0x000D0003, 0x000D0004, 0x00050004,
 ];
 
 /// Every other `ApiError::forbidden` code of main.rs, with why it is not a ROLE refusal. A new
@@ -986,18 +1044,14 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x00040014, "membership"),
     (0x00040017, "membership"),
     (0x0004001D, "membership"),
-    (0x00050002, "membership"),
-    (0x00050004, "membership"),
     (0x0005000E, "membership"),
     (0x00050010, "membership"),
     (0x00050012, "membership"),
     (0x00050015, "membership"),
-    (0x00050018, "membership"),
     (0x00070002, "membership: the outsider of the audit route"),
     (0x00070004, "membership: the outsider of the audit route"),
     (0x000A0002, "membership"),
     (0x000F0002, "membership"),
-    (0x000F0005, "membership"),
     // the object belongs to another user (the creator, the cluster owner or a platform admin)
     (0x00050006, "ownership of an alert rule"),
     (0x00050008, "ownership of an alert rule"),

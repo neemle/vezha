@@ -7974,9 +7974,17 @@ async fn create_alert_rule(
         };
         let cluster = cluster_from_row(&cluster_row);
 
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x00050002, "cluster access denied"));
+        // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
+        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
+        if !caller_may_create_cluster_objects(caller_rank) {
+            return Err(refuse_role(
+                &auth,
+                GateResource::Cluster(cluster.id),
+                CLUSTER_OBJECT_CREATE_MIN_ROLE,
+                role_label(caller_rank),
+                0x00050002,
+                "cluster access denied",
+            ));
         }
 
         ensure_legacy_user_row(client, auth.user_id).await?;
@@ -8049,8 +8057,17 @@ async fn create_alert_rule(
         .get(&cluster_id)
         .ok_or_else(|| ApiError::not_found(0x00050003, "cluster not found"))?;
 
-    if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden(0x00050004, "cluster access denied"));
+    // VEZHA-105: the in-memory twin of the gate above
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster.id, &auth);
+    if !caller_may_create_cluster_objects(caller_rank) {
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster.id),
+            CLUSTER_OBJECT_CREATE_MIN_ROLE,
+            role_label(caller_rank),
+            0x00050004,
+            "cluster access denied",
+        ));
     }
 
     let target_user_id = payload
@@ -14097,12 +14114,20 @@ async fn create_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load cluster", e))?;
-    let owner_id = owner_row
-        .map(|r| r.get::<_, Uuid>("owner_id"))
-        .ok_or_else(|| ApiError::not_found(0x00050017, "cluster not found"))?;
-    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
-    if !has_access {
-        return Err(ApiError::forbidden(0x00050018, "cluster access denied"));
+    if owner_row.is_none() {
+        return Err(ApiError::not_found(0x00050017, "cluster not found"));
+    }
+    // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth).await?;
+    if !caller_may_create_cluster_objects(caller_rank) {
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            CLUSTER_OBJECT_CREATE_MIN_ROLE,
+            role_label(caller_rank),
+            0x00050018,
+            "cluster access denied",
+        ));
     }
 
     let id = Uuid::new_v4();
@@ -14421,12 +14446,20 @@ async fn create_process_favorite(
         )
         .await
         .map_err(|e| db_error("failed to load cluster", e))?;
-    let owner_id = owner_row
-        .map(|r| r.get::<_, Uuid>("owner_id"))
-        .ok_or_else(|| ApiError::not_found(0x000F0004, "cluster not found"))?;
-    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
-    if !has_access {
-        return Err(ApiError::forbidden(0x000F0005, "cluster access denied"));
+    if owner_row.is_none() {
+        return Err(ApiError::not_found(0x000F0004, "cluster not found"));
+    }
+    // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth).await?;
+    if !caller_may_create_cluster_objects(caller_rank) {
+        return Err(refuse_role(
+            &auth,
+            GateResource::Cluster(cluster_id),
+            CLUSTER_OBJECT_CREATE_MIN_ROLE,
+            role_label(caller_rank),
+            0x000F0005,
+            "cluster access denied",
+        ));
     }
 
     let existing = client
@@ -16783,6 +16816,25 @@ fn otp_role_denied(
         code,
         format!("{OTP_MINT_MIN_ROLE} role or higher required to {what}"),
     )
+}
+
+/// The lowest cluster role that may CREATE an alert rule, an alert rule group or a process
+/// favorite (`create_alert_rule`, `create_alert_rule_group`, `create_process_favorite`;
+/// VEZHA-105). A cluster Viewer is read-only: it reads rules, groups and favorites and creates
+/// none. ORCHESTRATOR DEFAULT pending the owner's veto (TESTING.md, "Viewer is read-only for
+/// alert rules, groups and favorites"): the owner answered "no preference". Reverting it is a
+/// change of this single line (`"Manager"` -> `"Viewer"`, the lowest rank, which every member
+/// passes; the refusal then never fires for a member, and the tests that expect a Viewer to be
+/// refused flip). Platform admins, cluster owners and access-grant holders always pass (their
+/// rank is Owner, as on every other gate). Update and delete are NOT gated here: ownership
+/// decides them (VEZHA-121, VEZHA-125).
+const CLUSTER_OBJECT_CREATE_MIN_ROLE: &str = "Manager";
+
+/// Whether a caller with this cluster rank (`None`: no role found, which counts as the lowest
+/// and is an outsider) may create a rule, a group or a favorite. The one comparison of the
+/// three routes.
+fn caller_may_create_cluster_objects(caller_rank: Option<u8>) -> bool {
+    caller_rank.unwrap_or(u8::MAX) <= cluster_role_rank(CLUSTER_OBJECT_CREATE_MIN_ROLE)
 }
 
 /// The resource a role gate guards (VEZHA-226): the id is the one the gate already holds
