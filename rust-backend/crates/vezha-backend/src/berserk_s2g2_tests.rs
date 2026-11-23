@@ -1026,6 +1026,9 @@ async fn a_paused_cancelled_or_deleted_licence_does_not_release_the_previous_ass
         let body = format!(r#"{{"licenseId":"{total}"}}"#);
         let back = call(&built, Some(Who::Owner), "POST", ASSIGNMENTS, Some(&body)).await;
         assert_eq!(back.status, StatusCode::CREATED, "{label}: {}", back.text());
+    }
+}
+
 /// VEZHA-125 batch 3, "the in-memory twins only source-scanned" and "a creator keeps the right
 /// after a demotion": the WHOLE table of the ownership rule through the in-memory HTTP routes
 /// of a rule (`0x00050008` update, `0x0005000C` delete; the in-memory store has no group or
