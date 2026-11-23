@@ -314,6 +314,45 @@ fn timestamp_extremes_do_not_panic_and_are_stale() {
     assert_eq!(receiver.replay_len(), 0);
 }
 
+/// The same signed message verified by 8 threads at once: exactly one of them gets it.
+#[test]
+fn a_message_verified_concurrently_is_delivered_exactly_once() {
+    let a = std::sync::Arc::new(auth());
+    let wire = std::sync::Arc::new(a.sign_at("s", b"x", NOW, [42u8; 16]));
+    let ok: usize = (0..8)
+        .map(|_| {
+            let (a, wire) = (a.clone(), wire.clone());
+            std::thread::spawn(move || usize::from(a.verify_at("s", &wire, NOW).is_ok()))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .sum();
+    assert_eq!(ok, 1);
+}
+
+/// The real capacity: 20 000 messages through one receiver all verify, the memory stays at its
+/// bound, and replaying any of them (the first, the middle, the last) is refused.
+#[test]
+fn the_real_capacity_is_bounded_and_no_replay_gets_through() {
+    let a = auth();
+    let mut wires = Vec::new();
+    for i in 0..20_000u32 {
+        let mut n = [0u8; 16];
+        n[..4].copy_from_slice(&i.to_be_bytes());
+        let ts = NOW + u64::from(i);
+        let wire = a.sign_at("s", b"x", ts, n);
+        assert!(a.verify_at("s", &wire, ts).is_ok(), "message {i}");
+        wires.push((ts, wire));
+    }
+    assert_eq!(a.replay_len(), REPLAY_CACHE_CAPACITY);
+    let end = NOW + 19_999;
+    for index in [0usize, 10_000, 19_999] {
+        let (_, wire) = &wires[index];
+        assert!(a.verify_at("s", wire, end).is_err(), "replay of {index}");
+    }
+}
+
 /// One message from a keyed sender whose clock runs 30 s fast (accepted: inside the window) must
 /// not make the receiver refuse honest traffic. The memory used to be purged and evicted in ARRIVAL
 /// order: the fast message sat at the front, and when the memory filled it was evicted and its
