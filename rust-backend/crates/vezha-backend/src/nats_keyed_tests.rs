@@ -102,6 +102,11 @@ fn keyed_execute_command_signs_the_request_and_ignores_forged_replies() {
 }
 
 #[test]
+fn an_unkeyed_process_drops_the_signed_messages_of_a_keyed_peer_with_one_warn() {
+    run_child("nats_keyed_tests::child::unkeyed_receiver", &[]);
+}
+
+#[test]
 fn keyed_install_signs_and_verifies_process_wide_and_the_first_install_wins() {
     run_child("nats_keyed_tests::child::install_with_a_key", &[]);
 }
@@ -167,12 +172,20 @@ mod child {
             request.payload.starts_with(ENVELOPE_MAGIC),
             "the request is an envelope"
         );
+        let inbox = request.reply.clone().expect("a reply inbox");
+        // the reply subject is bound by the MAC: the agent side verifies with the inbox it got
         let plain = peer()
-            .verify(&subject, &request.payload)
+            .verify_reply(&subject, Some(&inbox), &request.payload)
             .expect("a request the agent side can verify");
         let json: serde_json::Value = serde_json::from_slice(plain).expect("json");
         assert_eq!(json["command_type"], 5);
-        let inbox = request.reply.clone().expect("a reply inbox");
+        assert!(
+            peer()
+                .verify_reply(&subject, Some("_INBOX.attacker"), &request.payload)
+                .is_err(),
+            "the same request with another reply subject must not verify"
+        );
+        assert!(peer().verify(&subject, &request.payload).is_err());
 
         let rejected = || nats_auth::global().expect("keyed").rejected();
         // an unsigned reply: dropped, the wait goes on
@@ -216,6 +229,73 @@ mod child {
         );
     }
 
+    /// VEZHA-210 batch 4, the keyed child technique inverted: this process has NO key (nothing is
+    /// installed) and a keyed peer's signed messages arrive. The warn gate of the unkeyed
+    /// receiver is process-wide, so its "once per minute" is only deterministic in a child.
+    #[tokio::test]
+    async fn unkeyed_receiver() {
+        if !is_child() {
+            return;
+        }
+        assert!(nats_auth::global().is_none(), "this child is unkeyed");
+        let (log, _guard) = capture_warnings();
+        let sender = peer();
+        let wire = sender.sign("vezha.tunnel.s.to-agent.t.data", b"SECRET-TYPED-INPUT");
+        for _ in 0..3 {
+            assert_eq!(
+                nats_auth::open("vezha.tunnel.s.to-agent.t.data", &wire),
+                None
+            );
+        }
+        let logged = log.text();
+        assert_eq!(
+            logged.matches("dropped a signed NATS message").count(),
+            1,
+            "one warn for three drops: {logged}"
+        );
+        assert!(logged.contains("suppressed_since_last=0"), "{logged}");
+        assert!(logged.contains("NATS_MESSAGE_KEY"), "{logged}");
+        assert!(!logged.contains("SECRET-TYPED-INPUT"), "{logged}");
+        // plain messages are untouched
+        assert_eq!(nats_auth::open("s", b"plain"), Some(&b"plain"[..]));
+
+        // the reply site of `execute_command_via_nats`: a signed reply (an ingress that has the
+        // key answering a business node that has not) is not taken for the answer
+        let stub = NatsStub::start().await;
+        let nats = async_nats::connect(stub.url()).await.expect("connect");
+        let server_id = Uuid::new_v4();
+        let task = {
+            let nats = nats.clone();
+            tokio::spawn(async move {
+                crate::execute_command_via_nats(&nats, server_id, 5, HashMap::new()).await
+            })
+        };
+        let subject = format!("vezha.cmd.{server_id}");
+        wait_until("the command request", || {
+            !stub.published_on(&subject).is_empty()
+        })
+        .await;
+        let request = stub.published_on(&subject).remove(0);
+        assert!(
+            !request.payload.starts_with(ENVELOPE_MAGIC),
+            "an unkeyed sender publishes the plain command"
+        );
+        let inbox = request.reply.clone().expect("a reply inbox");
+        stub.inject(&inbox, &sender.sign(&inbox, REPLY.as_bytes()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "a signed reply ended the wait of an unkeyed sender"
+        );
+        stub.inject(&inbox, REPLY.as_bytes());
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the plain answer arrives")
+            .expect("the task")
+            .expect("a command result");
+        assert_eq!(result.0.output.as_deref(), Some("the real answer"));
+    }
+
     #[tokio::test]
     async fn install_with_a_key() {
         if !is_child() {
@@ -233,7 +313,7 @@ mod child {
         nats_auth::publish(&nats, "vezha.cmd.a".to_string(), b"payload".to_vec())
             .await
             .expect("publish");
-        // publish_with_reply signs, the reply subject is not part of the message
+        // publish_with_reply signs, and the reply subject is bound by the MAC
         nats_auth::publish_with_reply(
             &nats,
             "vezha.cmd.b".to_string(),
@@ -253,7 +333,7 @@ mod child {
         let second = stub.published_on("vezha.cmd.b").remove(0);
         assert_eq!(second.reply.as_deref(), Some("_INBOX.x"));
         assert_eq!(
-            peer().verify("vezha.cmd.b", &second.payload),
+            peer().verify_reply("vezha.cmd.b", Some("_INBOX.x"), &second.payload),
             Ok(&b"asked"[..])
         );
         // the subject is bound: the same bytes do not verify on another subject
@@ -590,4 +670,62 @@ async fn the_connection_takes_each_credential_form_and_logs_no_secret() {
     );
     assert!(!logged.contains("urlpassword"), "{logged}");
     assert!(!logged.contains("svc:"), "{logged}");
+}
+
+/// VEZHA-210 batch 4: the connect-failure warn names the error KIND, never the error value. The
+/// value (`Debug` and `Display` alike) carries a source the code does not control; this one quotes
+/// a credentialed URL the way an I/O, DNS or parse error could.
+#[test]
+fn a_connect_failure_warn_never_carries_the_error_value_or_the_url_password() {
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    let leaking = async_nats::ConnectError::with_source(
+        async_nats::ConnectErrorKind::Io,
+        std::io::Error::other("cannot reach nats://svc:p4ss-LEAK@nats:4222 (bad auth)"),
+    );
+    // the hazard is real: the error's own Debug and Display hold the secret
+    assert!(format!("{leaking:?}").contains("p4ss-LEAK"));
+    assert!(leaking.to_string().contains("p4ss-LEAK"));
+    crate::warn_nats_connect_failed("nats://nats:4222", 3, &leaking);
+    let logged = log.text();
+    assert!(logged.contains("NATS connect failed; retrying"), "{logged}");
+    assert!(logged.contains("IO error"), "the kind is named: {logged}");
+    assert!(logged.contains("nats://nats:4222"), "{logged}");
+    assert!(
+        !logged.contains("p4ss-LEAK"),
+        "the password leaked: {logged}"
+    );
+    assert!(!logged.contains("svc:"), "{logged}");
+}
+
+/// A real failed connect with a credentialed URL (nothing listens on the port): every retry and the
+/// final line are logged without the password or the user.
+#[tokio::test]
+async fn a_failed_connect_with_a_credentialed_url_logs_no_password() {
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    let settings = NatsSettings {
+        url: Some("nats://svc-user:p4ss-LEAK@127.0.0.1:1".to_string()),
+        credentials: NatsCredentials::UserPassword {
+            user: "u-LEAK".into(),
+            password: "pw-LEAK".into(),
+        },
+        ..NatsSettings::default()
+    };
+    assert!(
+        crate::connect_nats_with_backoff(&settings, &[0, 0])
+            .await
+            .is_none()
+    );
+    let logged = log.text();
+    assert_eq!(
+        logged.matches("NATS connect failed; retrying").count(),
+        2,
+        "{logged}"
+    );
+    assert!(
+        logged.contains("NATS connect exhausted retries"),
+        "{logged}"
+    );
+    for secret in ["p4ss-LEAK", "svc-user", "u-LEAK", "pw-LEAK"] {
+        assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+    }
 }

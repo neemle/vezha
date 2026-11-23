@@ -108,7 +108,7 @@ async fn a_replayed_tunnel_message_is_dropped() {
 /// The reply the handler publishes for one command message, if any.
 async fn command_reply(
     auth: Option<&NatsAuth>,
-    wire: impl Fn(&str) -> Vec<u8>,
+    wire: impl Fn(&str, &str) -> Vec<u8>,
     times: usize,
 ) -> Vec<Vec<u8>> {
     let stub = NatsStub::start().await;
@@ -119,7 +119,7 @@ async fn command_reply(
     let inbox = nats.new_inbox();
     let mut sub = nats.subscribe(inbox.clone()).await.unwrap();
     nats.flush().await.unwrap();
-    let body = wire(&subject);
+    let body = wire(&subject, &inbox);
     for _ in 0..times {
         let msg = message(&subject, Some(&inbox), body.clone());
         handle_nats_command_with(auth, &hub, server, msg, &nats).await;
@@ -145,7 +145,12 @@ const COMMAND: &[u8] = br#"{"command_type":1,"params":{}}"#;
 #[tokio::test]
 async fn a_signed_command_is_answered_with_a_signed_reply() {
     let auth = NatsAuth::new(vec![3u8; 32]);
-    let replies = command_reply(Some(&auth), |subject| auth.sign(subject, COMMAND), 1).await;
+    let replies = command_reply(
+        Some(&auth),
+        |subject, inbox| auth.sign_reply(subject, Some(inbox), COMMAND),
+        1,
+    )
+    .await;
     assert_eq!(replies.len(), 1);
     let reply: serde_json::Value = serde_json::from_slice(&replies[0]).unwrap();
     // no agent is connected: the command fails, and the answer says so
@@ -156,20 +161,30 @@ async fn a_signed_command_is_answered_with_a_signed_reply() {
 async fn an_unsigned_wrongly_signed_or_stale_command_gets_no_answer_and_reaches_no_agent() {
     let auth = NatsAuth::new(vec![3u8; 32]);
     assert!(
-        command_reply(Some(&auth), |_| COMMAND.to_vec(), 1)
+        command_reply(Some(&auth), |_, _| COMMAND.to_vec(), 1)
             .await
             .is_empty()
     );
     let other = NatsAuth::new(vec![4u8; 32]);
     assert!(
-        command_reply(Some(&auth), |subject| other.sign(subject, COMMAND), 1)
-            .await
-            .is_empty()
+        command_reply(
+            Some(&auth),
+            |subject, inbox| other.sign_reply(subject, Some(inbox), COMMAND),
+            1
+        )
+        .await
+        .is_empty()
     );
     assert!(
         command_reply(
             Some(&auth),
-            |subject| auth.sign_at(subject, COMMAND, now_ms() - 61_000, [6u8; 16]),
+            |subject, inbox| auth.sign_at_reply(
+                subject,
+                Some(inbox),
+                COMMAND,
+                now_ms() - 61_000,
+                [6u8; 16]
+            ),
             1
         )
         .await
@@ -180,12 +195,140 @@ async fn an_unsigned_wrongly_signed_or_stale_command_gets_no_answer_and_reaches_
 #[tokio::test]
 async fn a_replayed_command_is_answered_once() {
     let auth = NatsAuth::new(vec![3u8; 32]);
-    let replies = command_reply(Some(&auth), |subject| auth.sign(subject, COMMAND), 3).await;
+    let replies = command_reply(
+        Some(&auth),
+        |subject, inbox| auth.sign_reply(subject, Some(inbox), COMMAND),
+        3,
+    )
+    .await;
     assert_eq!(replies.len(), 1, "{replies:?}");
 }
 
 #[tokio::test]
 async fn with_no_key_a_plain_command_is_answered_plain() {
-    let replies = command_reply(None, |_| COMMAND.to_vec(), 1).await;
+    let replies = command_reply(None, |_, _| COMMAND.to_vec(), 1).await;
     assert_eq!(replies.len(), 1);
+}
+
+/// VEZHA-210 batch 4: the reply subject is covered by the MAC. A signed command re-published with
+/// another reply subject (to send the answer to an inbox the attacker listens on), or signed
+/// without a reply and delivered with one, is refused and never answered.
+#[tokio::test]
+async fn a_command_republished_with_another_reply_subject_is_refused() {
+    let auth = NatsAuth::new(vec![3u8; 32]);
+    assert!(
+        command_reply(
+            Some(&auth),
+            |subject, _| auth.sign_reply(subject, Some("_INBOX.attacker"), COMMAND),
+            1
+        )
+        .await
+        .is_empty(),
+        "a command signed for another reply subject was answered"
+    );
+    assert!(
+        command_reply(Some(&auth), |subject, _| auth.sign(subject, COMMAND), 1)
+            .await
+            .is_empty(),
+        "a command signed without a reply subject was answered on one"
+    );
+    let ok = command_reply(
+        Some(&auth),
+        |subject, inbox| auth.sign_reply(subject, Some(inbox), COMMAND),
+        1,
+    )
+    .await;
+    assert_eq!(ok.len(), 1);
+}
+
+/// The other direction: a command signed WITH a reply subject and delivered without one (the reply
+/// header stripped) does not verify; with its own reply it does.
+#[tokio::test]
+async fn a_command_signed_with_a_reply_subject_is_refused_without_one() {
+    let auth = NatsAuth::new(vec![3u8; 32]);
+    let stub = NatsStub::start().await;
+    let nats = async_nats::connect(stub.url()).await.unwrap();
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let subject = format!("vezha.cmd.{server}");
+    let wire = auth.sign_reply(&subject, Some("_INBOX.x"), COMMAND);
+    handle_nats_command_with(
+        Some(&auth),
+        &hub,
+        server,
+        message(&subject, None, wire.clone()),
+        &nats,
+    )
+    .await;
+    assert_eq!(auth.rejected(), 1, "the stripped reply header was accepted");
+    handle_nats_command_with(
+        Some(&auth),
+        &hub,
+        server,
+        message(&subject, Some("_INBOX.x"), wire),
+        &nats,
+    )
+    .await;
+    assert_eq!(auth.rejected(), 1);
+    nats.flush().await.unwrap();
+    crate::alert_pipeline::wait_until("the answer to the genuine command", || {
+        !stub.published_on("_INBOX.x").is_empty()
+    })
+    .await;
+    assert_eq!(stub.published_on("_INBOX.x").len(), 1);
+}
+
+/// VEZHA-210 batch 4 (mixed deployment): an UNKEYED receiver never delivers the envelope of a
+/// keyed sender as a payload. For a tunnel message the envelope bytes would be written into the
+/// agent's terminal or VNC input; for a command the JSON parse fails silently.
+#[tokio::test]
+async fn an_unkeyed_receiver_drops_a_signed_message_instead_of_delivering_the_envelope() {
+    let sender = NatsAuth::new(vec![3u8; 32]);
+    let stub = NatsStub::start().await;
+    let nats = async_nats::connect(stub.url()).await.unwrap();
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (tx, mut rx) = mpsc::channel(16);
+    let _registration = hub.register(server, tx).await;
+    // terminal input and VNC input: what a keyed sender's envelope would be WRITTEN INTO
+    for kind in ["terminal-data", "terminal-resize", "vnc"] {
+        let subject = format!("vezha.tunnel.{server}.to-agent.sess-1.{kind}");
+        let wire = sender.sign(&subject, b"ls -la\n");
+        handle_nats_tunnel_with(None, &hub, server, message(&subject, None, wire), &nats).await;
+    }
+    let mut reached = Vec::new();
+    while let Ok(Ok(message)) = rx.try_recv() {
+        reached.push(message);
+    }
+    assert!(
+        reached.is_empty(),
+        "an envelope reached the agent as terminal or VNC input: {reached:?}"
+    );
+    // the plain message of an unkeyed peer still works
+    let plain = format!("vezha.tunnel.{server}.to-agent.sess-1.terminal-data");
+    handle_nats_tunnel_with(
+        None,
+        &hub,
+        server,
+        message(&plain, None, b"ls -la\n".to_vec()),
+        &nats,
+    )
+    .await;
+    let Ok(Ok(delivered)) = rx.try_recv() else {
+        panic!("the plain terminal input of an unkeyed peer was not delivered");
+    };
+    match delivered.payload {
+        Some(grpc::server_to_agent::Payload::TerminalData(td)) => {
+            assert_eq!(td.data, b"ls -la\n".to_vec())
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
+
+    // a signed command is not answered (no JSON parse of the envelope either)
+    let inbox = nats.new_inbox();
+    let cmd = format!("vezha.cmd.{server}");
+    let wire = sender.sign_reply(&cmd, Some(&inbox), br#"{"command_type":1,"params":{}}"#);
+    handle_nats_command_with(None, &hub, server, message(&cmd, Some(&inbox), wire), &nats).await;
+    nats.flush().await.unwrap();
+    assert!(stub.published_on(&inbox).is_empty());
 }

@@ -5461,7 +5461,14 @@ pub(crate) async fn handle_nats_command_with(
         #[serde(default)]
         params: HashMap<String, String>,
     }
-    let Some(body) = crate::nats_auth::open_with(auth, msg.subject.as_str(), &msg.payload) else {
+    // the reply subject the command arrived with is part of the MAC: a command re-published with
+    // another inbox (to redirect the answer) does not verify
+    let Some(body) = crate::nats_auth::open_reply_with(
+        auth,
+        msg.subject.as_str(),
+        msg.reply.as_ref().map(|r| r.as_str()),
+        &msg.payload,
+    ) else {
         return;
     };
     let Ok(req) = serde_json::from_slice::<CmdReq>(body) else {

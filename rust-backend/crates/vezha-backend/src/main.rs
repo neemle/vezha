@@ -3209,7 +3209,25 @@ async fn connect_nats() -> Option<async_nats::Client> {
     connect_nats_at(&settings).await
 }
 
+/// The pauses between the initial connect attempts of a NATS client.
+const NATS_CONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 10];
+
+/// Logs a failed connect attempt WITHOUT the error value. The error's `Debug` and `Display` carry
+/// a source (an I/O, DNS or TLS error, and the client's parse errors) whose text this code does
+/// not control and which may one day quote the server URL, userinfo included; only the error
+/// KIND (a fixed description) is logged, with the URL stripped of its userinfo (VEZHA-210).
+fn warn_nats_connect_failed(shown: &str, backoff_secs: u64, e: &async_nats::ConnectError) {
+    warn!(error_kind = %e.kind(), url = %shown, backoff_secs, "NATS connect failed; retrying");
+}
+
 async fn connect_nats_at(settings: &nats_auth::NatsSettings) -> Option<async_nats::Client> {
+    connect_nats_with_backoff(settings, &NATS_CONNECT_BACKOFF_SECS).await
+}
+
+async fn connect_nats_with_backoff(
+    settings: &nats_auth::NatsSettings,
+    backoff: &[u64],
+) -> Option<async_nats::Client> {
     let url = settings.url.clone()?;
     // the URL may carry credentials: only the stripped form is ever logged (VEZHA-210)
     let shown = nats_auth::strip_userinfo(&url);
@@ -3225,14 +3243,14 @@ async fn connect_nats_at(settings: &nats_auth::NatsSettings) -> Option<async_nat
     // don't want to silently disable command relay for the whole
     // process lifetime over a transient startup race. async-nats
     // itself auto-reconnects after a successful initial connect.
-    for backoff_secs in [1_u64, 2, 5, 10] {
+    for &backoff_secs in backoff {
         match options.clone().connect(url.as_str()).await {
             Ok(client) => {
                 info!(url = %shown, "connected to NATS (auto-reconnecting)");
                 return Some(client);
             }
             Err(e) => {
-                warn!(?e, url = %shown, backoff_secs, "NATS connect failed; retrying");
+                warn_nats_connect_failed(&shown, backoff_secs, &e);
                 tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
             }
         }
