@@ -772,16 +772,18 @@ async fn a_deleted_owners_servers_leave_the_prometheus_scrape_of_a_member() {
 }
 
 /// VEZHA-76 debt "issue_license_to_server STILL activates the new assignment on the licence's
-/// start date (a future start date still leaves a gap)", settled by the BERSERK fix batch 1
-/// (the TL review of VEZHA-76): the old assignment is closed today only when the issued licence
-/// is in force today (`start <= today <= end`); a licence issued with a start day in the future
-/// (or already over) leaves the PREVIOUS assignment in force and is stored next to it, so the
-/// server keeps its licence today. Before, the old one was closed at once and the server was
-/// unlicensed until the new start day (the original bug, which the first version of this test
-/// pinned as an owner note).
+/// start date (a future start date still leaves a gap)". BERSERK fix batch 5 (orchestrator
+/// decision, OWNER DECISION to confirm): the ISSUE route keeps the VEZHA-85 owner decision, so
+/// this pins what it does: the old assignments are ALL closed today whatever the new licence's
+/// dates are (in force or pending), and the new one begins on the licence's own start day. A
+/// licence issued with a start day in the future (or already over) leaves the server unlicensed
+/// until then, and one that starts today leaves no gap. The ASSIGN route differs on purpose
+/// (VEZHA-76 keeps the old assignment until the new licence is in force). If the owner wants the
+/// two routes equal, this test and `ISSUE_LICENSE_SQL` change together.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn issuing_a_licence_that_starts_later_keeps_the_previous_licence_in_force_today() {
+async fn issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_until_its_start_day()
+ {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let server = built
@@ -796,17 +798,11 @@ async fn issuing_a_licence_that_starts_later_keeps_the_previous_licence_in_force
     for (label, level, start_days, end_days, expected, open) in [
         // in force today: replaces the fixture's Total, which is closed
         ("starts today", "Level720", 0, 30, Some(Level::L720), "1"),
-        // starts in five days: the 720 above stays in force, the new row waits next to it
-        (
-            "starts in five days",
-            "Total",
-            5,
-            35,
-            Some(Level::L720),
-            "2",
-        ),
-        // already over: not in force, the 720 stays, the new row is stored
-        ("ended yesterday", "Total", -40, -1, Some(Level::L720), "3"),
+        // starts in five days: the 720 above is closed today too (VEZHA-85), the new row waits
+        // alone: no licence until its start day
+        ("starts in five days", "Total", 5, 35, None, "1"),
+        // already over: every assignment is closed again, only the new row is open, no licence
+        ("ended yesterday", "Total", -40, -1, None, "1"),
     ] {
         let day = |n: i32| format!("SELECT (CURRENT_DATE + {n})::text");
         let (start, end) = (
@@ -837,12 +833,12 @@ async fn issuing_a_licence_that_starts_later_keeps_the_previous_licence_in_force
         assert_eq!(
             scalar(&built, open_rows).await,
             open,
-            "{label}: the previous assignment is closed only when the issued licence is in force today"
+            "{label}: every previous assignment is closed today, whatever the new licence's dates"
         );
         assert_eq!(
             licence_of(&built, server).await.map(|(level, _)| level),
             expected,
-            "{label}: what the resolver finds today (never no licence)"
+            "{label}: what the resolver finds today"
         );
     }
 }

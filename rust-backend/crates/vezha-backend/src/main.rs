@@ -15867,12 +15867,13 @@ const DELETE_LICENSE_SQL: &str = "WITH deleted AS ( \
 ///   server still exists: every later step reads FROM it, so a server deleted since the lookup
 ///   gets nothing written. It also returns the server's cluster, the scope of the audit row.
 /// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`,
-///   as `assign_license_to_server` does), so the new one is the only active assignment, BUT ONLY
-///   when the new licence is in force today (`$5 <= CURRENT_DATE <= $7`; the licence is created
-///   here, so it is neither paused nor cancelled): a licence that starts later (or is over)
-///   would leave the server with no licence today, so the previous assignment stays active
-///   (BERSERK fix batch 1, VEZHA-76 TL: same rule as `ASSIGN_LICENSE_SQL`). It does not see the
-///   assignment inserted below: a statement has one snapshot.
+///   as `assign_license_to_server` does), so the new one is the only active assignment. It does
+///   not see the assignment inserted below: a statement has one snapshot. This release is
+///   UNCONDITIONAL (the VEZHA-85 owner decision, kept by BERSERK fix batch 5): with a start date
+///   in the future (or an already ended licence) every non-deactivated assignment, in force and
+///   pending, is replaced today and the server holds no licence until the new one starts. The
+///   assign route (`ASSIGN_LICENSE_SQL`) differs on purpose (VEZHA-76: it keeps the old
+///   assignment until the new licence is in force).
 /// * `new_license` and `new_assignment` insert the licence and its assignment (activating on the
 ///   licence's start date, as before). An error in any step undoes the others: no licence is
 ///   left without its assignment and no assignment is deactivated for a licence that was not
@@ -15891,7 +15892,6 @@ const ISSUE_LICENSE_SQL: &str = concat!(
      ), released AS ( \
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \
        WHERE server_id = (SELECT id FROM locked) AND deactivated_at IS NULL \
-         AND $5::date <= CURRENT_DATE AND $7::date >= CURRENT_DATE \
        RETURNING id \
      ), new_license AS ( \
        INSERT INTO licenses \
