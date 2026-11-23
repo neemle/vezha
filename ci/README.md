@@ -278,13 +278,24 @@ workflow red. The script exits 2 when the tool itself cannot run (not on `PATH`,
 or exit 1 with output it cannot read as a finding), so a broken tool shows as a failed (but
 non-blocking) step instead of a clean "0 findings". `scripts/ci/test-unused-deps.sh`, a step of
 `lint-rust`, proves each of these against a fake `cargo-machete` (findings, none, tool missing,
-crash, killed, odd output, CRLF, odd names).
+crash, killed, odd output, CRLF, odd names, an unwritable step summary).
+
+`continue-on-error` at the job level is the backstop for what the step flags cannot cover (checkout
+or `setup-rust.sh` failing, a runner lost, the job timeout); GitHub documents it as preventing a
+workflow run from failing when the job fails. In the normal case (a finding, a broken tool, a failed
+install) only a step fails and the job itself is green. What the checks list shows for a job that
+fails through the backstop was not observable outside GitHub (VEZHA-244 QA); no branch protection
+should name this job as required either way.
 
 **What it sees.** machete is a text scan, not a compile: a dependency is reported when its crate
-name appears in none of the crate's `*.rs` files. So it sees every `cfg`-gated mention whatever the
-target: `scrap` (macOS only) is used in `agent/src/vnc/capture.rs` under `cfg(target_os = "macos")`
-and is not reported on Linux; `wmi` (Windows) was dropped by VEZHA-52; the other target-specific
-crates (`nix`, `winapi`) are not reported either. And it misses a crate that only generated code uses. It is deliberately run
+name appears in none of the crate's `*.rs` files (a mention in a comment alone does not count: QA
+planted an unused `itoa` named only in a comment and it was reported). So it sees every `cfg`-gated
+mention whatever the target: `scrap` (macOS only) is used in `agent/src/vnc/capture.rs` under
+`cfg(target_os = "macos")` and is not reported on Linux; `wmi` (Windows) was dropped by VEZHA-52; the
+other target-specific crates (`nix`, `winapi`) are not reported either. **The cfg blind spot:** the
+scan does not evaluate `cfg`, so a target-specific dependency (say a `cfg(windows)` one) whose only
+mention sits in code gated for another target (`#[cfg(unix)]`) is not reported (QA planted exactly
+that with `smallvec`). It also reports, falsely, a crate that only generated code uses (the three findings below), and QA proved those by compiling a copy of `mock-agent` without `prost` and without `tonic-prost` (E0433 in the generated `vezha.v1.rs`). It is deliberately run
 without `--with-metadata` (that needs `cargo metadata`, may rewrite `Cargo.lock`, and then reports the
 build-dependencies `protoc-bin-vendored` and `tonic-prost-build` as unused, which they are not).
 

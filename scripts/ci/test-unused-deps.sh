@@ -209,6 +209,29 @@ if run "root without Cargo.toml" 2; then
   expect "root without Cargo.toml" "$tmp/out" "rust-backend/Cargo.toml not found"
 fi
 
+# --- 11b. report-only must survive an unwritable step summary (VEZHA-244 QA): a failed write of the
+#     summary (a directory where the file should be, a full disk) is not a finding and not a tool
+#     failure: findings still exit 0 with the count line, a broken tool still exits exactly 2
+fresh
+printf 'vezha-agent -- ./Cargo.toml:\n\tx-y\n' | found agent 1
+clean rust-backend
+mkdir -p "$tmp/summary-is-a-dir"
+if run "findings, unwritable step summary" 0 GITHUB_STEP_SUMMARY="$tmp/summary-is-a-dir"; then
+  [ "$(last_line)" = "unused-deps: 1 findings (report-only)" ] || { echo "FAIL unwritable summary: last line is: $(last_line)"; failures=$((failures + 1)); }
+fi
+fresh
+clean rust-backend
+echo 101 >"$tmp/fake/agent.rc"
+run "tool crash, unwritable step summary" 2 GITHUB_STEP_SUMMARY="$tmp/summary-is-a-dir" || true
+
+# --- 11c. the summary of a failed scan says so (a green-looking "0 findings" next to a failure would lie)
+fresh
+clean rust-backend
+echo 101 >"$tmp/fake/agent.rc"
+if run "tool crash, summary text" 2 GITHUB_STEP_SUMMARY="$tmp/summary.md"; then
+  expect "tool crash (summary)" "$tmp/summary.md" "could not be scanned"
+fi
+
 # --- 12. the script itself: report-only has no exit 1 anywhere, and no install, no network
 if grep -nE '^[[:space:]]*(exit 1|cargo install|curl|wget)\b' "$root/scripts/ci/unused-deps.sh"; then
   echo "FAIL unused-deps.sh has an exit 1, an install or a download (it is report-only and installs nothing)"
