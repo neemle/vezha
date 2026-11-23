@@ -2606,6 +2606,100 @@ async fn keycloak_delete_user(
     Ok(())
 }
 
+/// The realm role whose presence in a token's `realm_access.roles` makes a platform admin
+/// (see `verify_admin_role`, which reads the same name).
+const PLATFORM_ADMIN_REALM_ROLE: &str = "platform-admin";
+
+/// Grants (`grant = true`) or removes the realm role [`PLATFORM_ADMIN_REALM_ROLE`] of a
+/// Keycloak user (VEZHA-84): the platform-admin role is owned by the identity provider, the
+/// token claim overwrites the stored flag on the user's next request, so a role change has to
+/// be made THERE to last. Two calls: `GET /admin/realms/{realm}/roles/{role}` for the role's
+/// representation (its id), then `POST` (grant) or `DELETE` (remove)
+/// `/admin/realms/{realm}/users/{id}/role-mappings/realm` with that representation. Both are
+/// idempotent in Keycloak (a role already held / not held answers 204 as well).
+///
+/// Unlike block / unblock / delete, a 404 is NOT a success here: a user Keycloak does not
+/// know cannot hold the role, and the caller stores nothing on an `Err`. Response bodies are
+/// kept out of the logs, as in the calls above.
+async fn keycloak_set_platform_admin_role(
+    oidc: &OidcConfig,
+    admin_token: &str,
+    keycloak_user_id: &str,
+    grant: bool,
+) -> Result<(), ApiError> {
+    let role_url = format!(
+        "{}/admin/realms/{}/roles/{}",
+        oidc.admin_base_url, oidc.realm, PLATFORM_ADMIN_REALM_ROLE,
+    );
+    let response = oidc
+        .http_client
+        .get(&role_url)
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to read the platform-admin role in Keycloak");
+            ApiError::internal(0x00010030, "identity provider unavailable")
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let _ = response.text().await;
+        error!(
+            status = %status.as_u16(),
+            "Keycloak platform-admin role lookup failed",
+        );
+        return Err(ApiError::internal(
+            0x00010031,
+            "failed to update user in identity provider",
+        ));
+    }
+    let role: serde_json::Value = response.json().await.map_err(|err| {
+        error!(?err, "failed to parse the Keycloak platform-admin role");
+        ApiError::internal(0x00010032, "identity provider unavailable")
+    })?;
+    let Some(role_id) = role.get("id").and_then(|id| id.as_str()) else {
+        error!("Keycloak platform-admin role has no id");
+        return Err(ApiError::internal(
+            0x00010033,
+            "failed to update user in identity provider",
+        ));
+    };
+
+    let mapping_url = format!(
+        "{}/admin/realms/{}/users/{}/role-mappings/realm",
+        oidc.admin_base_url, oidc.realm, keycloak_user_id,
+    );
+    let payload = serde_json::json!([{ "id": role_id, "name": PLATFORM_ADMIN_REALM_ROLE }]);
+    let request = if grant {
+        oidc.http_client.post(&mapping_url)
+    } else {
+        oidc.http_client.delete(&mapping_url)
+    };
+    let response = request
+        .bearer_auth(admin_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to change the platform-admin role in Keycloak");
+            ApiError::internal(0x00010034, "identity provider unavailable")
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let _ = response.text().await;
+        error!(
+            status = %status.as_u16(),
+            grant,
+            "Keycloak platform-admin role mapping failed",
+        );
+        return Err(ApiError::internal(
+            0x00010035,
+            "failed to update user in identity provider",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs every 5 minutes: for each non-deleted `app_users` row, query the
 /// Keycloak admin API and LOG a warning if the user is missing.
 /// Does NOT auto-tombstone — admins must delete users manually via the UI
@@ -12533,6 +12627,20 @@ async fn update_user_ip_policy(
     Ok(Json(admin_user_to_response(user)))
 }
 
+/// Serialises the role changes of this process (VEZHA-84). The peer-admin check, the identity
+/// provider calls and the store are separate steps; without it a role change that began on a
+/// user who was not yet an admin could remove the role of a peer another admin granted in
+/// between. (Role changes made in Keycloak itself are outside any lock of ours.)
+static ROLE_CHANGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `PUT /api/platform-admin/users/{id}/role` (VEZHA-84, an orchestrator default pending the
+/// owner's veto; TESTING.md "The platform-admin role is driven in Keycloak"). The role is owned
+/// by the identity provider: the platform-admin claim of the user's token overwrites the stored
+/// flag at every request. So the change is made in Keycloak (the realm role
+/// [`PLATFORM_ADMIN_REALM_ROLE`] is granted or removed) and only after that succeeded is the
+/// flag stored; a Keycloak failure answers the identity-provider failure and stores nothing.
+/// The refusals come first and make no Keycloak call: yourself demoted (400), another platform
+/// admin (403, VEZHA-88), an unknown user (404).
 async fn update_user_role(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12545,10 +12653,49 @@ async fn update_user_role(
     if auth.user_id == user_id && !payload.is_platform_admin {
         return Err(ApiError::bad_request(0x0008001D, "cannot demote yourself"));
     }
+    let _serial = ROLE_CHANGE_LOCK.lock().await;
     // VEZHA-88: another platform admin's role is not changed from here, either way.
     if auth.user_id != user_id {
         refuse_if_target_is_platform_admin(&state, user_id).await?;
     }
+
+    // The user must exist before the identity provider is asked anything. The connection is
+    // given back before the Keycloak calls (VEZHA-97).
+    if let Some(ref pool) = state.business_db {
+        let found = {
+            let conn = pool.get().await?;
+            let client: &tokio_postgres::Client = &conn;
+            client
+                .query_opt(
+                    "SELECT 1 FROM app_users WHERE id = $1 AND deleted_at IS NULL",
+                    &[&user_id],
+                )
+                .await
+                .map_err(|e| db_error("failed to read user for role change", e))?
+        };
+        if found.is_none() {
+            return Err(ApiError::not_found(0x0008001E, "user not found"));
+        }
+    } else {
+        let store = state.store.read().await;
+        if !store
+            .users
+            .get(&user_id)
+            .is_some_and(|user| user.deleted_at.is_none())
+        {
+            return Err(ApiError::not_found(0x0008001F, "user not found"));
+        }
+    }
+
+    // The role is changed in Keycloak FIRST; nothing is stored unless that succeeded.
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    keycloak_set_platform_admin_role(
+        &state.oidc,
+        &admin_token,
+        &user_id.to_string(),
+        payload.is_platform_admin,
+    )
+    .await?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;

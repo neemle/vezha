@@ -263,8 +263,8 @@ statement. **The bound, stated plainly:** the stored flag is written only by the
 decision (`ensure_oidc_user_db` / `ensure_oidc_user_in_memory`, VEZHA-213: an `Unknown` verdict writes
 nothing, nor does a token without `realm_access.roles`, see the TL decision below), so a platform admin whose role is withdrawn only in the identity provider, and who makes no further
 request, keeps their sessions until the flag is written; and the identity provider stays the authority of the
-flag (the route has no lasting effect while the user's token still carries the role: their next request
-promotes them again, pinned in `http_characterization_admin_tests.rs`). Proof: `ws_platform_admin_recheck_tests.rs`
+flag (VEZHA-84: the route now changes the role in Keycloak first; a token issued before the change still carries the old role, so that request
+undoes the flag until the token is refreshed, pinned in `http_characterization_admin_tests.rs`). Proof: `ws_platform_admin_recheck_tests.rs`
 (the table on both storage paths, the real watchdog on a paused clock, a blackholed database), and in
 `http_characterization_streaming_tests.rs`: `a_platform_admin_demoted_through_the_route_loses_the_dashboard_and_the_tunnels_of_a_foreign_cluster_at_the_next_tick`,
 `a_platform_admin_whose_next_request_carries_no_admin_role_loses_the_dashboard_and_the_tunnels_at_the_next_tick`,
@@ -682,7 +682,7 @@ How the runner behaves (details in the `characterization.rs` header):
   backend's admin client reaches it through the issuer URL the test
   configuration already gives it (admin-user password grant; the
   service-account grant is not exercised). `case.kc(AdminMode::..)` sets the
-  stub's behaviour (`Ok`, `TokenStatus(n)`, `UsersStatus(n)`, `Unreachable` =
+  stub's behaviour (`Ok`, `TokenStatus(n)`, `UsersStatus(n)`, `RoleMappingStatus(n)` (VEZHA-84: the role lookup works, `POST|DELETE users/{id}/role-mappings/realm` answers n), `Unreachable` =
   the provider vanishes once the caller is authenticated; it assumes the first
   request of a fresh app) and makes the snapshot list the calls ("(none)" when
   a denied request must not reach Keycloak); a matrix built with
@@ -4502,6 +4502,67 @@ role), the `is_admin = FALSE` / `(is_admin = FALSE OR id = $3)` conditions and t
 (rename to `..._is_allowed`, re-record with `VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=another_platform_admin`), delete the two
 new cases, and restore the `PINNED_QUESTIONABLE` text. If the owner wants a narrower rule (for example "never the LAST admin"),
 the single switch is the helper: count `app_users WHERE is_admin` there instead of reading the target's flag.
+
+### The platform-admin role is driven in Keycloak (VEZHA-84)
+
+**Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** The platform-admin role
+is owned by the identity provider: the `platform-admin` realm role in the token's `realm_access.roles` is verified at
+every request and overwrites `app_users.is_admin` (VEZHA-213). Until VEZHA-84 `PUT /api/platform-admin/users/{id}/role`
+stored the flag only, answered 200, and the target's next request undid it (the promoted user stayed 403; VEZHA-46 pinned
+it). The route must not pretend, so it now drives Keycloak.
+
+**Which branch, and why (branch A, "drive Keycloak").** Evidence: the admin client (`get_keycloak_admin_token`,
+`keycloak_set_user_enabled`, `keycloak_delete_user`) had no role-mapping call, but adding it is small (one function,
+`keycloak_set_platform_admin_role`: `GET /admin/realms/{realm}/roles/platform-admin` for the role's id, then `POST`
+(grant) or `DELETE` (remove) `/admin/realms/{realm}/users/{id}/role-mappings/realm`), the user id is the `app_users.id`
+(the Keycloak `sub`, as block / unblock / delete already use it), and it is fully testable against the existing OIDC /
+Keycloak stub (two routes and one `AdminMode` variant added to `oidc_stub.rs`). The role name is the literal that
+`verify_admin_role` already reads (`platform-admin`; it is NOT configurable by an env today, so no new env was added;
+`PLATFORM_ADMIN_REALM_ROLE` is the one constant of the new code).
+
+| What | Answer |
+|---|---|
+| self-demotion | unchanged: 400 `0x0008001D` (first, no Keycloak call) |
+| another platform admin, either way | unchanged (VEZHA-88): 403 `0x00080042`, no Keycloak call, nothing stored |
+| unknown or deleted user | unchanged 404 (`0x0008001E`, in memory `0x0008001F`), checked BEFORE Keycloak is asked anything |
+| grant / remove succeeds in Keycloak | the flag is stored, 200 with the user (as before) |
+| Keycloak fails (token endpoint 500/401 or unreachable: `0x00010001` / `0x00010002`; role lookup, role mapping, unknown user in Keycloak, answer without an id: 500 `0x00010030`..`0x00010035`, text `identity provider unavailable` / `failed to update user in identity provider`) | the existing identity-provider failure answer (500); NOTHING is stored (no database-first state, unlike block / unblock / delete, VEZHA-80) |
+| a Keycloak 404 for the user | a failure here (block / unblock / delete treat it as success because the Vezha side is authoritative there; the role is not Vezha's to hold) |
+| re-promoting yourself | unchanged 200, but now needs Keycloak to answer (the grant is idempotent there) |
+
+Concurrency: role changes in one process are serialised (`ROLE_CHANGE_LOCK`) so the VEZHA-88 check, the Keycloak calls and
+the store are one step against another role change; the UPDATE keeps its own `(is_admin = FALSE OR id = <caller>)`
+condition. The connection is not held across the Keycloak calls (VEZHA-97 style). Response bodies of Keycloak are not
+logged. Both storage paths (database and in memory) drive Keycloak: the in-memory path syncs the flag from the claim too.
+
+**The residue, stated plainly:** the token claim stays the truth. An access token issued BEFORE the change still carries
+the old claim, so the target's requests with it flip the stored flag back (a promoted user stays 403) until the token is
+refreshed (the access token lifetime of the realm). `a_token_issued_before_a_role_change_still_decides_until_it_is_refreshed`
+pins that; `a_role_change_is_made_in_keycloak_and_a_failure_there_stores_nothing` shows a token issued after the change
+keeping the flag. Not covered here: a role change made in Keycloak's own console (it syncs at the user's next request, as
+before), and a failure between the Keycloak call and the store (Keycloak is then ahead; the flag follows at the user's next
+request).
+
+Swagger / proto: unchanged (the document lists no per-route errors for the route; pin 100751 B, sha256
+`77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`).
+
+**Pins flipped deliberately** (VEZHA-46, `http_characterization_admin_tests.rs`, snapshots `platform_admin/`):
+`a_role_change_is_overwritten_by_the_next_request_of_that_user` (the misleading success) is renamed
+`a_token_issued_before_a_role_change_still_decides_until_it_is_refreshed` (same observation, now the stated residue) and
+`a_role_change_is_made_in_keycloak_and_a_failure_there_stores_nothing` is new; the `PINNED_QUESTIONABLE` row "looks like a
+bug" is reworded to the residue; every `update_user_role_*` case now sets `.kc(AdminMode::Ok)` so its snapshot shows the
+Keycloak calls (token, role lookup, role mapping for the success cases; none for the refusals): `update_user_role_promotes_a_user`,
+`..._promotes_a_blocked_user`, `..._re_promoting_yourself_is_accepted` (calls added); `..._demotes_another_platform_admin_is_refused`,
+`..._re_promoting_another_platform_admin_is_refused`, `..._cannot_demote_yourself`, `..._unknown_user`,
+`..._as_cluster_owner_is_denied` (header line and "(none)" calls added, the answers unchanged); new cases
+`update_user_role_removes_the_role_of_a_user` and six `update_user_role_keycloak_*_and_nothing_is_stored` failure cases.
+
+**How to revert** (if the owner vetoes driving Keycloak; the alternative is branch B, a fixed answer "the platform-admin role
+is managed by the identity provider" for every call): drop the existence read, the `ROLE_CHANGE_LOCK` and the two Keycloak
+lines from `update_user_role` (the stores stay as they were), delete `keycloak_set_platform_admin_role` and
+`PLATFORM_ADMIN_REALM_ROLE`, remove the `.kc(...)` of the role cases and the new failure cases, re-record the snapshots, rename
+the dedicated test back and restore the `PINNED_QUESTIONABLE` text. The two stub routes and `AdminMode::RoleMappingStatus` are
+harmless to leave.
 
 ### The hub enforces the ingest mode (VEZHA-160)
 

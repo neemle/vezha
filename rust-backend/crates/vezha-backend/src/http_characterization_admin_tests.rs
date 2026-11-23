@@ -165,8 +165,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success (VEZHA-80; the pool connection held across both Keycloak calls was VEZHA-97: given back before the first call, proved by the parked-call tests below)",
     ),
     (
-        "a_role_change_is_overwritten_by_the_next_request_of_that_user (dedicated test, no snapshot) / update_user_role_promotes_a_user",
-        "PUT users/{id}/role sets app_users.is_admin, but the platform-admin claim of the user's token is authoritative and every authenticated request overwrites the flag from it: the promoted user is still refused (403 0x00080038) and the flag is false again after their next request. The route has no lasting effect on privileges (they live in Keycloak) while the customer list keeps showing the stale flag in between (VEZHA-84)",
+        "a_token_issued_before_a_role_change_still_decides_until_it_is_refreshed (dedicated test, no snapshot) / update_user_role_promotes_a_user",
+        "(VEZHA-84, an orchestrator default pending the owner's veto; TESTING.md 'The platform-admin role is driven in Keycloak') PUT users/{id}/role now grants or removes the realm role in Keycloak and stores the flag only after that succeeded, so the change lasts. What is left: the platform-admin claim of a token is authoritative at every request, and an access token issued BEFORE the change still carries the old claim, so the user's requests with it flip the stored flag back (and a promoted user stays 403) until the user's token is refreshed (the access token lifetime of the realm); the customer list shows the flag of the last request in between",
     ),
     (
         "delete_license_ok_deactivates_its_server_assignment / pause_license_that_is_cancelled_is_a_conflict / cancel_license_ok / list_clusters_as_platform_admin",
@@ -942,44 +942,96 @@ fn user_cases() -> Vec<Case> {
             .json(IP_POLICY_BODY)
             .shared_db(),
         // ---- PUT users/{id}/role -----------------------------------------
+        // (VEZHA-84) the role is changed in Keycloak FIRST: the snapshots show the calls
         case("update_user_role_promotes_a_user", "PUT", USER_ROLE)
             .bearer_of(Admin)
             .json(ROLE_BODY)
+            .kc(AdminMode::Ok)
             .own_db()
             .probes(&[P_ADMINS, P_AUDIT]),
+        case("update_user_role_removes_the_role_of_a_user", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(r#"{"isPlatformAdmin":false}"#)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
         case("update_user_role_demotes_another_platform_admin_is_refused", "PUT", "/api/platform-admin/users/{second_admin_user_id}/role")
             .bearer_of(Admin)
             .json(r#"{"isPlatformAdmin":false}"#)
+            .kc(AdminMode::Ok)
             .own_db()
             .probe(P_ADMINS.0, P_ADMINS.1),
         case("update_user_role_re_promoting_another_platform_admin_is_refused", "PUT", "/api/platform-admin/users/{second_admin_user_id}/role")
             .bearer_of(Admin)
             .json(ROLE_BODY)
+            .kc(AdminMode::Ok)
             .own_db()
             .probe(P_ADMINS.0, P_ADMINS.1),
         case("update_user_role_cannot_demote_yourself", "PUT", "/api/platform-admin/users/{platform_admin_user_id}/role")
             .bearer_of(Admin)
             .json(r#"{"isPlatformAdmin":false}"#)
+            .kc(AdminMode::Ok)
             .own_db()
             .probe(P_ADMINS.0, P_ADMINS.1),
         case("update_user_role_re_promoting_yourself_is_accepted", "PUT", "/api/platform-admin/users/{platform_admin_user_id}/role")
             .bearer_of(Admin)
             .json(ROLE_BODY)
+            .kc(AdminMode::Ok)
             .own_db()
             .probe(P_ADMINS.0, P_ADMINS.1),
         case("update_user_role_promotes_a_blocked_user", "PUT", "/api/platform-admin/users/{blocked_user_id}/role")
             .bearer_of(Admin)
             .json(ROLE_BODY)
+            .kc(AdminMode::Ok)
             .own_db()
             .probe(P_ADMINS.0, P_ADMINS.1),
         case("update_user_role_unknown_user", "PUT", "/api/platform-admin/users/00000000-0000-4000-8000-00000000dead/role")
             .bearer_of(Admin)
             .json(ROLE_BODY)
+            .kc(AdminMode::Ok)
             .shared_db(),
         case("update_user_role_as_cluster_owner_is_denied", "PUT", USER_ROLE)
             .bearer_of(Owner)
             .json(ROLE_BODY)
+            .kc(AdminMode::Ok)
             .shared_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        // (VEZHA-84) every identity-provider failure answers and stores NOTHING (admins 2 -> 2)
+        case("update_user_role_keycloak_token_endpoint_fails_and_nothing_is_stored", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .kc(AdminMode::TokenStatus(500))
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_keycloak_refuses_the_admin_credentials_and_nothing_is_stored", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .kc(AdminMode::TokenStatus(401))
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_keycloak_role_lookup_fails_and_nothing_is_stored", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .kc(AdminMode::UsersStatus(500))
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_keycloak_role_mapping_fails_and_nothing_is_stored", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .kc(AdminMode::RoleMappingStatus(500))
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_keycloak_does_not_know_the_user_and_nothing_is_stored", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .kc(AdminMode::RoleMappingStatus(404))
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_keycloak_is_unreachable_and_nothing_is_stored", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .kc(AdminMode::Unreachable)
+            .own_db()
             .probe(P_ADMINS.0, P_ADMINS.1),
     ]
 }
@@ -2414,7 +2466,13 @@ async fn a_platform_admin_who_is_blocked_or_deleted_is_refused_before_the_role_c
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_role_change_is_overwritten_by_the_next_request_of_that_user() {
+async fn a_token_issued_before_a_role_change_still_decides_until_it_is_refreshed() {
+    // VEZHA-84 (berserk, an orchestrator default pending the owner's veto; TESTING.md "The
+    // platform-admin role is driven in Keycloak"). This was
+    // `a_role_change_is_overwritten_by_the_next_request_of_that_user`: the VEZHA-46 pin that the
+    // role route "succeeds" and the next request undoes it is flipped. The route now drives
+    // Keycloak (see `a_role_change_is_made_in_keycloak_and_a_failure_there_stores_nothing`); what
+    // stays pinned here is the residue: a token issued BEFORE the change carries the old claim.
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let promoted = call(
@@ -2452,7 +2510,168 @@ async fn a_role_change_is_overwritten_by_the_next_request_of_that_user() {
         )
         .await,
         "false",
-        "the promotion did not survive the user's next request"
+        "the old token (no admin claim) rewrote the flag at the user's next request"
+    );
+}
+
+/// The calls the stub Keycloak recorded, as `METHOD path` (the outsider's id shown as
+/// `<outsider>`).
+fn kc_calls(built: &Built) -> Vec<String> {
+    let outsider = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .resolve("{outsider_user_id}");
+    built
+        .app
+        .stub
+        .admin_calls()
+        .iter()
+        .map(|c| format!("{} {}", c.method, c.path.replace(&outsider, "<outsider>")))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_role_change_is_made_in_keycloak_and_a_failure_there_stores_nothing() {
+    // VEZHA-84: the role is owned by the identity provider; the route grants or removes the
+    // realm role FIRST and stores the flag only after that succeeded.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let token_call = "POST /realms/master/protocol/openid-connect/token".to_string();
+    let lookup = "GET /admin/realms/vezha-test/roles/platform-admin".to_string();
+    let mapping = "/admin/realms/vezha-test/users/<outsider>/role-mappings/realm";
+    let flag = || {
+        scalar(
+            &built,
+            "SELECT is_admin::text FROM app_users WHERE id = '{outsider_user_id}'",
+        )
+    };
+    let put = |body: &'static str| {
+        call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            "/api/platform-admin/users/{outsider_user_id}/role",
+            Some(body),
+        )
+    };
+
+    // Keycloak refuses the role mapping: the identity-provider failure, nothing stored
+    built
+        .app
+        .stub
+        .set_admin_mode(AdminMode::RoleMappingStatus(500));
+    built.app.stub.clear_admin_calls();
+    let failed = put(ROLE_BODY).await;
+    assert_eq!(
+        (failed.status, code_of(&failed).as_deref()),
+        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00010035")),
+        "{}",
+        failed.text()
+    );
+    assert_eq!(flag().await, "false", "no database-first state");
+    assert_eq!(
+        kc_calls(&built),
+        vec![
+            token_call.clone(),
+            lookup.clone(),
+            format!("POST {mapping}")
+        ]
+    );
+
+    // Keycloak takes it: the flag is stored, after the calls in this order
+    built.app.stub.set_admin_mode(AdminMode::Ok);
+    built.app.stub.clear_admin_calls();
+    let promoted = put(ROLE_BODY).await;
+    assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.text());
+    assert_eq!(promoted.json()["isPlatformAdmin"], true);
+    assert_eq!(flag().await, "true");
+    assert_eq!(
+        kc_calls(&built),
+        vec![
+            token_call.clone(),
+            lookup.clone(),
+            format!("POST {mapping}")
+        ]
+    );
+    let sent = built.app.stub.admin_calls();
+    assert_eq!(
+        sent[2].body,
+        r#"[{"id":"stub-role-id-platform-admin","name":"platform-admin"}]"#
+    );
+    assert_eq!(
+        sent[2].authorization.as_deref(),
+        Some("Bearer stub-keycloak-admin-token")
+    );
+
+    // A token issued AFTER the change carries the claim: the promotion lasts at the next request
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let fresh = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Outsider, Some(fixture)).admin());
+    let lasting = built
+        .app
+        .fetch(
+            TestRequest::new("GET", USERS)
+                .bearer(&fresh)
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(lasting.status, StatusCode::OK, "{}", lasting.text());
+    assert_eq!(flag().await, "true", "the promotion lasted");
+
+    // The promoted user is now a platform admin like any other: the VEZHA-88 refusal stands in
+    // front of Keycloak (no call), and the role stays
+    built.app.stub.clear_admin_calls();
+    let refused = put(r#"{"isPlatformAdmin":false}"#).await;
+    assert_eq!(
+        (refused.status, code_of(&refused).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00080042")),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(flag().await, "true");
+    assert!(kc_calls(&built).is_empty(), "{:?}", kc_calls(&built));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn removing_the_role_calls_delete_on_the_mapping_before_the_flag_is_cleared() {
+    // VEZHA-84: the removal direction on a user that is not a platform admin: the route's
+    // removal drives `DELETE` of the role mapping, and a failure there answers 500.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let demote = || {
+        call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            "/api/platform-admin/users/{outsider_user_id}/role",
+            Some(r#"{"isPlatformAdmin":false}"#),
+        )
+    };
+    built
+        .app
+        .stub
+        .set_admin_mode(AdminMode::RoleMappingStatus(500));
+    built.app.stub.clear_admin_calls();
+    let failed = demote().await;
+    assert_eq!(
+        (failed.status, code_of(&failed).as_deref()),
+        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00010035")),
+        "{}",
+        failed.text()
+    );
+    built.app.stub.set_admin_mode(AdminMode::Ok);
+    built.app.stub.clear_admin_calls();
+    let done = demote().await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text());
+    assert_eq!(done.json()["isPlatformAdmin"], false);
+    assert_eq!(
+        kc_calls(&built).last().map(String::as_str),
+        Some("DELETE /admin/realms/vezha-test/users/<outsider>/role-mappings/realm")
     );
 }
 

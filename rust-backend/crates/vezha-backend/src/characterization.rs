@@ -1282,6 +1282,9 @@ fn describe_kc(case: &Case) -> Option<String> {
         AdminMode::UsersStatus(status) => format!(
             "keycloak admin API: the admin token endpoint works, user calls answer {status}"
         ),
+        AdminMode::RoleMappingStatus(status) => format!(
+            "keycloak admin API: the admin token endpoint and the role lookup work, role-mapping calls answer {status}"
+        ),
         AdminMode::Unreachable => {
             "keycloak admin API: unreachable after the caller was authenticated (connections are accepted, then closed without a response)"
                 .to_string()
