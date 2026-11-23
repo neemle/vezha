@@ -4631,6 +4631,17 @@ Found, not a bug: a trial whose server was deleted stays attachable to ONE serve
 by the developers), so a customer can rotate one trial licence over servers within its 30 days; it never mints a second
 licence. Verdict: **PASS WITH NOTES** (the notes: the flaky test was a test defect, now fixed; the unbuildable tip).
 
+**Gates of BERSERK QA 2 (all five tickets, tip of `berserk-qa2`).** `cargo fmt --all --check` clean. Clippy gate
+(`scripts/ci/clippy-gate.sh backend`, baselines untouched): 153 warnings in 24 groups (limits 155 / 24), "nothing new relative
+to the baseline". Plain tier `cargo test --workspace --locked`: 1592 passed, 0 failed (floor 1490). New DB tests (13): all
+green run alone (`-- --ignored qa_vezha a_join_races`; the refused-attach test after its own planted failure). DB filters of
+the five tickets (`http_characterization_clusters_tests berserk_s2g2 grpc_ingress_tests cluster_owner_deleted_tests alert_eval
+http_characterization_alerts_tests licence qa_vezha`, 4 threads, 655 tests, 937 s on a shared host): 654 passed, 1 failed:
+`keyed_upgrade_over_nats_is_signed` ("start the child test process: NotFound"): the test re-executes its own test binary
+and this run's binary was replaced by a rebuild of the working tree while it ran (a QA-side artefact, hit by the earlier baseline run of the same filters for the same reason; the test passes alone on the
+final binary: re-run it alone after any rebuild). The DB tests of the new files need the DB filters above plus a Postgres
+(`scripts/ci/start-postgres.sh -c max_connections=100`).
+
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 
 The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
