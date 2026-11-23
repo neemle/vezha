@@ -12,7 +12,7 @@ content-type: application/json
 }
 
 database rows, before -> after the call:
-  deleted users: 1 -> 2
+  deleted users: 1 -> 1
   app_users rows: 10 -> 10
 
 keycloak admin API calls the backend made:

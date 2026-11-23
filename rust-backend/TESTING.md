@@ -4732,6 +4732,67 @@ lines from `update_user_role` (the stores stay as they were), delete `keycloak_s
 the dedicated test back and restore the `PINNED_QUESTIONABLE` text. The two stub routes and `AdminMode::RoleMappingStatus` are
 harmless to leave.
 
+### Customer block / unblock / delete ask Keycloak first (VEZHA-80)
+
+**Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Block, unblock and delete
+of a customer used to UPDATE `app_users` first and call Keycloak after (no transaction, no compensation). When Keycloak failed
+the answer was a 500 and the row was already changed; a retried delete answered 404, so the Keycloak account of a tombstoned
+customer could never be removed through the API (VEZHA-46 pinned it). They now run IDENTITY PROVIDER FIRST, DATABASE SECOND,
+the order VEZHA-84 uses for the role.
+
+| What | Answer |
+|---|---|
+| guards: yourself (400 `0x00080020` / `0x00080025`), another platform admin (403 `0x00080042`, VEZHA-88, block and delete), unknown or deleted customer (404 `0x00080022` / `0x00080024` / `0x00080027`) | unchanged, in front, NO Keycloak call (a plain read decides the 404; the connection is given back before Keycloak, VEZHA-97) |
+| Keycloak succeeds (a Keycloak 404 for the user still counts as success) | the row is written (`blocked_at` / cleared / `deleted_at`), 204, same final rows, same two Keycloak calls (token, then `PUT enabled` / `DELETE`) |
+| Keycloak fails (token endpoint 500/401, user call 500, unreachable: `0x00010001` / `0x00010002`, `0x0001000C` (block / unblock), `0x0001000E` (delete) ...) | the existing identity-provider failure answer (500, same codes), and NOTHING in the database changes: a retry works, and a failed delete can be retried until it completes (no 404 on the retry) |
+| no business database | unchanged: 500 `DB required` before anything else (these three routes have no in-memory path; the in-memory store is only evicted after a delete, which now also happens after the Keycloak call and the row) |
+
+Concurrency: the three handlers take a per-customer in-process lock (`CUSTOMER_ACTION_LOCKS`, `lock_customer_action`, the
+pattern of `ROLE_CHANGE_LOCK` but one lock per customer id, dropped from the map when nobody holds or waits for it) before
+the guards, so two calls on one customer cannot interleave between the Keycloak call and the write: two deletes at once are a
+204 and a 404 that made no Keycloak call. Other customers are not held up.
+
+**The residue, stated plainly:** there is still no transaction across the two systems. If the process dies (or the write
+fails) between the Keycloak call and the UPDATE, Keycloak is AHEAD of the database (the user disabled / enabled / deleted
+there, the row unchanged): the next try of the same operation brings the database along (Keycloak answers success again, or
+404, which counts as success). The lock is per process: two backend replicas can still interleave (unchanged from before, and
+the statements are idempotent). The write keeps its own conditions (`deleted_at IS NULL`, `is_admin = FALSE` for block and
+delete): an admin promotion that lands between the read and the write (outside this lock) gives the 403 / 404 AFTER Keycloak
+was asked. Response bodies of Keycloak are not logged (unchanged).
+
+Swagger / proto: unchanged (pin 100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`).
+
+**Pins flipped deliberately** (`http_characterization_admin_tests.rs`, snapshots `platform_admin/`): the database lines of the
+twelve failure snapshots no longer show the row changed ("blocked users 1 -> 2" etc. are now "1 -> 1"; the Keycloak calls and
+the answers are unchanged). Block: `block_customer_keycloak_token_endpoint_fails_and_the_row_stays_unblocked` (token 500),
+`block_customer_keycloak_refuses_the_admin_credentials` (token 401),
+`block_customer_keycloak_user_call_fails_and_the_row_stays_unblocked` (user call 500), `block_customer_keycloak_is_unreachable`.
+Unblock: `unblock_customer_keycloak_token_endpoint_fails` (500), `unblock_customer_keycloak_refuses_the_admin_credentials` (401),
+`unblock_customer_keycloak_user_call_fails_and_the_row_stays_blocked` (500), `unblock_customer_keycloak_is_unreachable`.
+Delete: `delete_customer_keycloak_token_endpoint_fails_and_the_row_stays_live` (500),
+`delete_customer_keycloak_refuses_the_admin_credentials` (401), `delete_customer_keycloak_user_call_fails_and_the_row_stays_live`
+(500), `delete_customer_keycloak_is_unreachable`. Five of these cases were renamed (their old names said "after the row is
+blocked / tombstoned / unblocked"). The `*_does_not_know_the_user` snapshots (Keycloak 404) are unchanged. The `PINNED_QUESTIONABLE`
+row "looks like a bug" is rewritten to the residue. The VEZHA-97 tests changed with the order: the plain-tier scan now requires
+the handler's one `pool.get()` AFTER the Keycloak call (and the lock before it), and the three parked-call tests assert the row
+is NOT yet written while Keycloak is parked and written after the release. Two older VEZHA-89 tests also pinned the old order and
+flipped: `a_repeated_block_meets_a_failing_keycloak_like_a_first_block_and_keeps_the_first_time` (the first block of the other
+customer is now NOT written when Keycloak fails; it is written after a Keycloak 404) and case (a) of
+`a_block_and_the_writer_it_waits_for_leave_a_coherent_row` (a customer deleted between the read and the write by an outside
+session is now the 404 AFTER the two Keycloak calls, no longer before them; the row is not blocked). `AdminMode` changes in
+`oidc_stub.rs`: `set_admin_mode` to anything but `Unreachable` makes the stub accept connections again (a retry after an
+unreachable provider on the same app). New tests:
+`a_customer_action_that_fails_in_keycloak_changes_nothing_and_its_retry_completes` (3 operations x 4 failure modes, then the
+retry; a delete then answers 404), `a_keycloak_404_still_lets_the_database_follow_for_block_unblock_and_delete`,
+`the_customer_action_guards_make_no_keycloak_call`, `two_deletes_of_one_customer_at_once_call_keycloak_once` (database tier) and
+`the_customer_action_lock_is_per_customer_and_cleans_up` (plain tier).
+
+**How to revert** (if the owner vetoes the order): in `admin_block_customer`, `admin_unblock_customer` and
+`admin_delete_customer` move the UPDATE block back in front of `get_keycloak_admin_token` (and drop `customer_is_actionable`,
+`lock_customer_action`, `CUSTOMER_ACTION_LOCKS`, `CustomerActionGuard`), restore the three-line `PINNED_QUESTIONABLE` text of
+VEZHA-80 and the VEZHA-97 scan / parked-test assertions, re-record the twelve failure snapshots, rename the five cases back and
+delete the five new tests above.
+
 ### The hub enforces the ingest mode (VEZHA-160)
 
 The ingest mode (Active / Ignore, with the reasons licence expired, platform paused, geo blocked) used to be

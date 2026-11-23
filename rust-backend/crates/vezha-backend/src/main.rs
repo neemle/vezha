@@ -12761,14 +12761,82 @@ async fn refuse_if_target_is_platform_admin(
     Ok(())
 }
 
-/// Block a customer: sets `app_users.blocked_at = NOW()` and disables the
-/// user in Keycloak so token exchange is rejected. Idempotent: an already
-/// blocked customer keeps the time of the FIRST block (VEZHA-89). The keeping
-/// is done by the one statement (`COALESCE(blocked_at, NOW())`), not by a read
-/// before it: the row lock the UPDATE takes makes a second block, concurrent or
-/// not, see the value the first one wrote. The answer and the Keycloak calls
-/// are those of a first block; unblock clears the column, so the next block
-/// starts a new time.
+/// One in-process lock per customer the platform-admin block / unblock / delete act on
+/// (VEZHA-80, the pattern of `ROLE_CHANGE_LOCK`): those handlers ask the identity provider
+/// first and write the row after, so two calls on one customer must not interleave between the
+/// two steps. A lock is dropped from the map when its last user lets go.
+static CUSTOMER_ACTION_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+/// Holds the lock of one customer (see `CUSTOMER_ACTION_LOCKS`) until dropped.
+struct CustomerActionGuard {
+    customer_id: Uuid,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for CustomerActionGuard {
+    fn drop(&mut self) {
+        let locks = CUSTOMER_ACTION_LOCKS.get_or_init(Default::default);
+        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        // the map's share, this guard's `lock` and the one inside `held`: nobody else holds or
+        // waits for it, so the entry can go
+        if Arc::strong_count(&self.lock) <= 3 {
+            map.remove(&self.customer_id);
+        }
+        drop(map);
+        self.held = None;
+    }
+}
+
+async fn lock_customer_action(customer_id: Uuid) -> CustomerActionGuard {
+    let lock = {
+        let locks = CUSTOMER_ACTION_LOCKS.get_or_init(Default::default);
+        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(customer_id).or_default().clone()
+    };
+    let held = lock.clone().lock_owned().await;
+    CustomerActionGuard {
+        customer_id,
+        lock,
+        held: Some(held),
+    }
+}
+
+/// Whether the customer is there to act on (not deleted; with `customers_only` also not a
+/// platform admin). A plain read: the write comes after the identity provider answered. The
+/// connection is given back at once, before any Keycloak call (VEZHA-97).
+async fn customer_is_actionable(
+    pool: &PgPool,
+    customer_id: Uuid,
+    customers_only: bool,
+    what: &'static str,
+) -> Result<bool, ApiError> {
+    let conn = pool.get().await?;
+    let client: &tokio_postgres::Client = &conn;
+    let sql = if customers_only {
+        "SELECT 1 FROM app_users WHERE id = $1 AND deleted_at IS NULL AND is_admin = FALSE"
+    } else {
+        "SELECT 1 FROM app_users WHERE id = $1 AND deleted_at IS NULL"
+    };
+    let row = client
+        .query_opt(sql, &[&customer_id])
+        .await
+        .map_err(|e| db_error(what, e))?;
+    Ok(row.is_some())
+}
+
+/// Block a customer (VEZHA-80, an orchestrator default pending the owner's veto; TESTING.md
+/// "Customer block / unblock / delete ask Keycloak first"): the user is disabled in Keycloak
+/// FIRST, so token exchange is rejected, and only after that succeeded is
+/// `app_users.blocked_at` set. A Keycloak failure answers the identity-provider failure and
+/// leaves the row alone, so a retry works. The refusals (yourself 400, another platform admin
+/// 403, an unknown or deleted customer 404) come first and make no Keycloak call. Idempotent: an
+/// already blocked customer keeps the time of the FIRST block (VEZHA-89). The keeping is done by
+/// the one statement (`COALESCE(blocked_at, NOW())`), not by a read before it: the row lock the
+/// UPDATE takes makes a second block, concurrent or not, see the value the first one wrote.
+/// Unblock clears the column, so the next block starts a new time.
 async fn admin_block_customer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12780,14 +12848,24 @@ async fn admin_block_customer(
     if auth.user_id == customer_id {
         return Err(ApiError::bad_request(0x00080020, "cannot block yourself"));
     }
+    let _serial = lock_customer_action(customer_id).await;
     refuse_if_target_is_platform_admin(&state, customer_id).await?;
 
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080021, "DB required"));
     };
-    // The connection is held for the one statement only and given back BEFORE the Keycloak
-    // calls (VEZHA-97): they can take up to 10 s each, and a share of the pool's connection kept
-    // across them keeps a replaced connection open for that long (see `PgConn`).
+    if !customer_is_actionable(pool, customer_id, true, "failed to read customer for block").await?
+    {
+        // absent, or promoted since the check above
+        refuse_if_target_is_platform_admin(&state, customer_id).await?;
+        return Err(ApiError::not_found(0x00080022, "customer not found"));
+    }
+
+    // Keycloak FIRST: a failure here changes nothing in the database.
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), false).await?;
+
+    // The connection is held for the one statement only (VEZHA-97).
     let row = {
         let conn = pool.get().await?;
         let client: &tokio_postgres::Client = &conn;
@@ -12803,19 +12881,17 @@ async fn admin_block_customer(
             .map_err(|e| db_error("failed to block customer", e))?
     };
     if row.is_none() {
-        // No row: absent, or promoted since the check above (the statement skips admins).
+        // The row vanished or was promoted between the read and the write (an admin promotion
+        // is outside this lock; the statement skips admins).
         refuse_if_target_is_platform_admin(&state, customer_id).await?;
         return Err(ApiError::not_found(0x00080022, "customer not found"));
     }
 
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), false).await?;
-
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Unblock a customer: clears `app_users.blocked_at` and re-enables the user
-/// in Keycloak.
+/// Unblock a customer: re-enables the user in Keycloak FIRST and clears
+/// `app_users.blocked_at` only after that succeeded (VEZHA-80, as in `admin_block_customer`).
 async fn admin_unblock_customer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12827,7 +12903,21 @@ async fn admin_unblock_customer(
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080023, "DB required"));
     };
-    // Given back before the Keycloak calls (VEZHA-97), as in `admin_block_customer`.
+    let _serial = lock_customer_action(customer_id).await;
+    if !customer_is_actionable(
+        pool,
+        customer_id,
+        false,
+        "failed to read customer for unblock",
+    )
+    .await?
+    {
+        return Err(ApiError::not_found(0x00080024, "customer not found"));
+    }
+
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), true).await?;
+
     let row = {
         let conn = pool.get().await?;
         let client: &tokio_postgres::Client = &conn;
@@ -12845,16 +12935,15 @@ async fn admin_unblock_customer(
         return Err(ApiError::not_found(0x00080024, "customer not found"));
     }
 
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), true).await?;
-
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Soft-delete a customer. Sets `app_users.deleted_at = NOW()` and deletes
-/// the user in Keycloak. The row is preserved to keep foreign-key-linked
-/// data (clusters, servers, audit logs) intact. `deleted_at IS NOT NULL`
-/// is used everywhere to exclude the user from listings.
+/// Soft-delete a customer: deletes the user in Keycloak FIRST and sets
+/// `app_users.deleted_at = NOW()` only after that succeeded (VEZHA-80, as in
+/// `admin_block_customer`), so a failed delete leaves the row as it was and can be retried
+/// until it completes. The row is preserved to keep foreign-key-linked data (clusters,
+/// servers, audit logs) intact. `deleted_at IS NOT NULL` is used everywhere to exclude the
+/// user from listings.
 async fn admin_delete_customer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12866,13 +12955,28 @@ async fn admin_delete_customer(
     if auth.user_id == customer_id {
         return Err(ApiError::bad_request(0x00080025, "cannot delete yourself"));
     }
+    let _serial = lock_customer_action(customer_id).await;
     refuse_if_target_is_platform_admin(&state, customer_id).await?;
 
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080026, "DB required"));
     };
-    // Given back before the Keycloak calls (VEZHA-97), as in `admin_block_customer`; nothing
-    // after them touches the database (the eviction below is the in-memory store).
+    if !customer_is_actionable(
+        pool,
+        customer_id,
+        true,
+        "failed to read customer for delete",
+    )
+    .await?
+    {
+        // As in `admin_block_customer`.
+        refuse_if_target_is_platform_admin(&state, customer_id).await?;
+        return Err(ApiError::not_found(0x00080027, "customer not found"));
+    }
+
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    keycloak_delete_user(&state.oidc, &admin_token, &customer_id.to_string()).await?;
+
     let row = {
         let conn = pool.get().await?;
         let client: &tokio_postgres::Client = &conn;
@@ -12892,9 +12996,6 @@ async fn admin_delete_customer(
         refuse_if_target_is_platform_admin(&state, customer_id).await?;
         return Err(ApiError::not_found(0x00080027, "customer not found"));
     }
-
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_delete_user(&state.oidc, &admin_token, &customer_id.to_string()).await?;
 
     // Evict from the in-memory store so subsequent reads reflect the tombstone.
     let mut store = state.store.write().await;

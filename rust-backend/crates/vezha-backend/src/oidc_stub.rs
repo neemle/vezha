@@ -786,7 +786,14 @@ impl OidcStub {
 
     /// (VEZHA-46) How the Keycloak admin API behaves from now on.
     pub(crate) fn set_admin_mode(&self, mode: AdminMode) {
-        *self.state.admin_mode.lock().unwrap() = mode;
+        let before = std::mem::replace(&mut *self.state.admin_mode.lock().unwrap(), mode);
+        if before == AdminMode::Unreachable && mode != AdminMode::Unreachable {
+            // (VEZHA-80) a provider that was unreachable and recovers accepts connections again,
+            // so a retry after the failure can be made on the same app
+            self.state
+                .dropping
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// (VEZHA-97) Parks the next Keycloak admin call of `point` (recorded, not answered) until
