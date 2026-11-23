@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::nats_auth::NatsAuth;
-use crate::nats_stub::NatsStub;
+use crate::nats_stub::{NatsStub, message};
 use crate::proto::v1 as grpc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -15,19 +15,6 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
-}
-
-fn message(subject: &str, reply: Option<&str>, payload: Vec<u8>) -> async_nats::Message {
-    let length = payload.len();
-    async_nats::Message {
-        subject: subject.into(),
-        reply: reply.map(Into::into),
-        payload: payload.into(),
-        headers: None,
-        status: None,
-        description: None,
-        length,
-    }
 }
 
 async fn commands_of(

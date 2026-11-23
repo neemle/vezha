@@ -279,6 +279,21 @@ impl NatsStub {
     }
 }
 
+/// A message as the client library hands one to a subscriber (BERSERK stage 3: the one builder
+/// the VEZHA-210 handler tests share, so the handlers can be driven without a subscription).
+pub(crate) fn message(subject: &str, reply: Option<&str>, payload: Vec<u8>) -> async_nats::Message {
+    let length = payload.len();
+    async_nats::Message {
+        subject: subject.into(),
+        reply: reply.map(Into::into),
+        payload: payload.into(),
+        headers: None,
+        status: None,
+        description: None,
+        length,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

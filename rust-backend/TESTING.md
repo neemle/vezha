@@ -10805,3 +10805,157 @@ and the tests of round 1 pin the settings, the options built and the log. Nothin
   are written locally, it does not wait for the server, and a closed client refuses the SUBSCRIBE before it (a scripted
   server that hung up on the flush's ping still left the flush `Ok`), so no test of the real client reaches the arm.
 * unchanged: the unsigned subjects, the worker `connect_nats()`, the key rotation, the owner work; no QA/TL review.
+
+## BERSERK stage 3: architectural drift (§201.1/§201.2) and duplicate detection (§302.4) over the run's diff
+
+Run 1 (VEZHA-91, 88, 125/105, 146, 76, 164, 84, 75, 70, 55, 80, 81, 210), stage 3, worker branch `berserk-s3-a`
+(from `eb5ad102`: stage 1 and stage 2 merged). The surface is the run's own diff, `git diff c053acb8..berserk/run-1`
+(98 files, +13 784 / -666; `main.rs` +1 281 / -280). This section is a REPORT. Findings are not filed here (§302.4 asks for
+tracked consolidation items; this worker does not create tickets, the orchestrator files them from the plan below). The
+fixes that were safe and inside the scope of VEZHA-70 / 55 / 210 and the test-only helpers are listed under "What this
+stage fixed"; the rest is a refactor plan for a later agent, to run once the two stage-2 round-2 agents have merged.
+
+### Method and threshold of the duplicate detection
+
+No clone detector is installed in the container image (no jscpd, no node; `cargo` has no such subcommand there), so the
+detector is a small token-based one written for this stage (Python 3 in the `vezha165-live:1` image, ~80 lines, kept out
+of the repo):
+
+* Input: every tracked `*.rs` file under `rust-backend/crates` (207 files, 1 201 961 tokens). Comments and whitespace are
+  dropped; strings, chars, numbers, identifiers and punctuation are the tokens.
+* A window of N tokens is hashed; equal windows are joined into maximal clones along their diagonal. A hash bucket holds at
+  most 12 positions.
+* Two passes. Type-1 (exact tokens): N = 50, at least 5 source lines: 58 clones. Type-2 (every identifier that is not a
+  keyword becomes `ID`, every literal `LIT`, so renamed copies match): N = 80, at least 8 lines: 70 clones. A looser type-2
+  pass (N = 40, at least 5 lines) gives 2 699 clones and is almost all noise (constant tables, `#[tokio::test]` headers); it
+  was only used to look for specific names.
+* The run filter: a clone is kept only when at least 50 % of the lines of AT LEAST ONE side were added by the run's diff
+  (`git diff -U0 c053acb8..HEAD`). "run 100 % <> run 0 %" means a copy inside the run of PRE-RUN code: that counts as the
+  run's duplicate too (the run could have called the existing one).
+* Behavioural duplicates (§302.4: "behaviour, not textual identity") are found by reading, not by the tool. A grep for the
+  same question asked in several places (`held_back`, `suppressed`, `cluster_hidden_from_caller`, `0x000...` codes,
+  `app_users` statements) found the rest. A second scan (`ApiError::kind(code, text)` over the production part of `main.rs`)
+  looked for code collisions.
+* Known false positives (not findings): type-2 matches of constant tables (`NOT_DECIDERS` in `cluster_owner_deleted_tests.rs`
+  259-297 against the case tables of the five characterization files around lines 90-200), the `handle_nats_command` /
+  `handle_nats_tunnel` pairs (`grpc_modes.rs` 5450-5470 against 5499-5518), the `#[cfg(test)]` getter blocks of `nats_auth.rs`
+  293-323 against `verification_mail_guard.rs` 413-424, and the `mod x;` lists of `main.rs`.
+
+### Duplicate clusters (§302.4)
+
+Production code:
+
+| # | Cluster | Where (file:line) | What is identical | Recommended single owner |
+|---|---|---|---|---|
+| P1 | VEZHA-80 block / unblock / delete: three handlers, one skeleton | `main.rs` 13297-13351 (`admin_block_customer`), 13352-13403 (`admin_unblock_customer`), 13404-13480 (`admin_delete_customer`); clones 13284-13314 against 13395-13425 (147 tokens), 13314-13323 against 13426-13435 | `require_admin`, `parse_uuid`, self-check, `lock_customer_action`, `refuse_if_target_is_platform_admin`, the `business_db` guard, `customer_is_actionable`, the "absent or promoted since" 404, `get_keycloak_admin_token`, one `keycloak_*` call (13323, 13376, 13435), one `UPDATE app_users .. RETURNING id`, the 404 when no row. Differs: the Keycloak verb, the SQL, the three code pairs, the self-refusal text, the in-memory eviction of delete | one `customer_action(state, headers, id, CustomerAction)` with `CustomerAction { Block, Unblock, Delete }` carrying the verb, the SQL, the codes and the self-refusal; the three handlers stay as the routes' thin entry points |
+| P2 | Keycloak admin HTTP exchange written out by hand | `main.rs` 2467 (`get_keycloak_admin_token`), 2639 (`keycloak_set_user_enabled`), 2683-2734 (`keycloak_delete_user`), 2736-2818 (`keycloak_set_platform_admin_role`: two exchanges, 2749-2760 against 2792-2803), 2887-2930 (`keycloak_user_exists`); clones 2686-2704 against 2740-2757 (93 tokens) against 2891-2908 (85 tokens); 10 `"identity provider unavailable"` literals | URL from `admin_base_url` + realm, the `http_client` verb, `bearer_auth`, the `map_err` that logs and answers 500 `identity provider unavailable`, the status check that drains the body and logs the status only | one `keycloak_admin_request(oidc, token, Method, path, body, failure_code)` returning status and body, in a Keycloak adapter module (D1); the four calls become 3-5 lines each |
+| P3 | "is this `app_users` row there / an admin" asked by four statements | `main.rs` 13186-13210 (`target_is_platform_admin`, VEZHA-88), 13099-13112 (`update_user_role`, VEZHA-84/88), 13267-13296 (`customer_is_actionable`, VEZHA-80), pre-run 13587-13596 (clone 67 tokens); `owner_standing.rs` 131 (`read_user`) reads the same row | `SELECT .. FROM app_users WHERE id = $1 AND deleted_at IS NULL`, the pool-then-client preamble, the `db_error` map | `owner_standing.rs` (it already owns "what an `app_users` row says"): `read_user` returns the marks and `is_admin`, and the three call sites ask it |
+| P4 | Two authenticated-request entry points | `main.rs` 16495-16520: `require_user_from_token` against `require_user_allowing_paused` (62 tokens); 5844-5880: `reject_if_blocked_or_deleted` against `reject_if_blocked_deleted_or_paused` | same body, only the `PausedRule` differs (the second was written as a copy for `GET /api/auth/me`) | one `require_user_with(headers, state, PausedRule)`: `require_user` passes `Refuse`, `auth_me` passes `Allow`; one `reject_by_standing(state, id, PausedRule)` |
+| P5 | Account standing classified twice | `main.rs` 5944-5972 (`in_memory_account_standing`, VEZHA-55) against `owner_standing.rs` 48-66 (`OwnerState::classify`, VEZHA-163/91) | deleted before blocked before paused, the same three codes. The literal `0x00010029` is repeated on purpose (5934, 5968: the comment says the role-refusal source scan classifies by the literal) | `OwnerState::classify` decides, the HTTP side only maps the state to the code; the literal-scanning test must then learn the mapping function (test owner: VEZHA-91 QA) |
+| P6 | VEZHA-81 access decision: one question at six sites | `main.rs` 6998 (`update_cluster`), 14056 (`get_cluster_my_role`), 16975 (`has_cluster_access_db`), 17026 (`get_member_role_db`), 17884 (`get_caller_cluster_role_db`), 23736 (`has_cluster_membership_with`); in-memory twin 17495 (`cluster_owner_hidden_in_store`) | each site asks `owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)`, maps the error with its own text (`"failed to check cluster owner standing"` x5) and decides the non-member answer after it | `get_caller_cluster_role_db` is the one decision point (VEZHA-125 already routes its ownership sites through it: `require_may_modify_cluster_object_db` 23614). `has_cluster_access_db`, `get_member_role_db`, `has_cluster_membership_with` become one-line views of its rank; `update_cluster` and `get_cluster_my_role` ask it instead of the hidden-owner function |
+| P7 | "One log line per interval, with the number held back": EIGHT implementations | `main.rs` 966-995 (`WarnThrottle::admit`, VEZHA-251 and `warn_admin_unverified` 6594), 17745-17850 (`RefusalLogging`, VEZHA-105/121/129), `ingress_guard.rs` 227-259 (`LineGate`), `grpc_modes.rs` 401-433 (`RefusalLogGate`), `client_ip.rs` 70/91/239, `nats_auth.rs` 79, 170-176, 328-362 (`note_rejection` / `warn_if_due`, VEZHA-210: the run's addition), `main.rs` 534-537 (`admit_log`) | "log now when the last line is older than the window, else count; the next line carries the count" | one `log_gate` module (a `Mutex<(Option<Instant>, u64)>` gate with an injectable clock: the shape of `WarnThrottle`, which already has the clock seam its tests use) used by all of them. VEZHA-210's version is a lock-free compare-exchange whose lost-claim line is pinned by `nats_auth_tests` (`warn_if_due_for_test`): keep that as the gate's own race test |
+| P8 | Hand-picked `ApiError` codes | 29 run-added literal `0x000...` sites in `main.rs`; only 2 are named constants (`ERR_ACCOUNT_STATUS_UNAVAILABLE` 5788, `ERR_REMOTE_SESSION_GATE_UNAVAILABLE` 20793). Same code spelled at several sites: `0x00010029` 5934/5968, `0x000B000F` 20811/20842, `0x00080022` 13318/13344, `0x00080024` 13372/13392, `0x00080027` 13431/13454, `0x0008001E` 13111/13154, `0x0008001F` 13120/13170, `0x00010016` and `0x00010017` 5924/5927/5961/5964, `0x00030024`/`0x00030025` 20815/20834 against 23664-23679 | there is NO machine-readable code registry in the repo or in the spec ("the next free code of the family" is a convention in comments). The collision scan over the production part of `main.rs` (336 distinct codes, 384 sites) finds three codes carrying two meanings: `0x00010012`, `0x00010013`, `0x00FF000C`; all three were written before the run (blame 2026-04 / 2026-05 / 2026-11-17, before the run base): the run introduced no collision | a `codes.rs` (consts by family, one doc line each) is the registry; constants for the codes the run uses at 2+ sites first. A test asserting every `0x...` literal of an `ApiError::` call appears in `codes.rs` closes it. Caution: the role-refusal corpus tests scan the handler SOURCE for literals (see P5) |
+
+Test code (the same finding at the level of helpers):
+
+| # | Cluster | Where (file:line) | Recommended single owner |
+|---|---|---|---|
+| T1 | probe SQL helper: connect a probe, `batch_execute(fixture.resolve(sql))`, panic with the text; identical except the connection label | `berserk_s2g2_tests.rs` 23 (`sql`), `http_characterization_admin_tests/s2_vezha91.rs` 28 (`sql`; 135 tokens against `auth_db_outage_tests.rs` 134-156), `http_characterization_admin_tests.rs` 7658 (`exec_sql`), `http_characterization_clusters_tests.rs` 3422 (`exec_sql`; used 13 / 18 times by `vezha70.rs` / `vezha77.rs`), `http_characterization_alerts_tests.rs` 2622 (`run_sql`), `platform_admin_constraint_tests.rs` 32 (`run_sql`). Same shape on harness structs: `enrolment_lockout_tests.rs` 636, `grpc_ingress_tests.rs` 706, `owner_gate_tests.rs` 163, `grpc_modes/mint_token_tests.rs` 296 (`exec`), `ws_session_recheck_tests.rs` 1517 (`sql`) | `characterization.rs` (owns `Built`, `Fixture::resolve`, `build_database_app`): `Built::exec_sql(&self, label, sql)`; the six free functions become one-line forwards, then go |
+| T2 | in-memory `Cluster { .. }` / `Server { .. }` literals of 15-25 fields | `cluster_owner_deleted_tests.rs` 114-152 (159 tokens) against `server_role_gate_tests.rs` 209-243, 293-330, 382-426, `ws_platform_admin_recheck_tests.rs` 300-329, `ws_session_recheck_tests.rs` 361-381 | `cluster_fixture.rs` (already the shared fixture module): `in_memory_cluster(owner)` / `in_memory_server(cluster)` builders |
+| T3 | the prelude of the keyed child tests: parent `#[test]` + `mod child` + `install_key` / `is_child` / `peer` | `http_characterization_clusters_tests/keyed_upgrade.rs` 15-35 against `http_characterization_streaming_tests.rs` 16100-16120 (93 tokens), `grpc_modes/tunnel_closed_tests/keyed.rs` 45-60 | `nats_keyed_tests.rs`: one `child_prelude()` that installs the key and returns the peer |
+| T4 | hand-rolled one-shot HTTP servers of VEZHA-84 | `http_characterization_admin_tests/s2_vezha84.rs` (426 lines) against `oidc_stub.rs` (`serve_admin_user` 450, `record_admin_call` 519, `AdminMode`, `park_if_held` 410) | `oidc_stub.rs` owns the Keycloak double; the one-shot listeners become `AdminMode`s (VEZHA-84 test owner) |
+| T5 | token specs and sign-in chains | `auth_tests.rs` 254-270 against 300-318 (99 tokens), `auth_admin_sync_tests.rs` 239-260 against `auth_tests.rs` 254-270, `auth_db_outage_tests.rs` 197-211 against 476-490, `berserk_s2g2_tests.rs` 654-667 against 677-690 (123 tokens), 740-754 against 834-847 | per-file `spec(..)` helpers; a `verified()` on `oidc_stub::TokenSpec` |
+| T6 | test bodies repeating the same assert block | `http_characterization_admin_tests.rs` 2791-2799 against 2812-2820 (102 tokens), 2470-2492 against 2748-2765; `grpc_ingress_tests/berserk_s2g2_tests.rs` 19-29 / 110-121 / 157-168 against `grpc_ingress_tests.rs` 3221-3232 and 3532-3539; `http_characterization_streaming_tests.rs` 16124-16130 against 4722-5218 (nine places) | table-driven cases; one `assert_footprint(..)` per file |
+
+In scope for this worker (VEZHA-70 / 55 / 210: `nats_auth.rs`, `nats_auth_tests.rs`, `nats_keyed_tests.rs`,
+`nats_command_error_tests.rs`, `grpc_modes/nats_auth_handler_tests.rs`, `grpc_modes/tunnel_closed_tests/keyed.rs`,
+`auth_audience_tests.rs`, `oidc_stub.rs`, `http_characterization_clusters_tests/vezha70.rs`, `keyed_upgrade.rs`):
+
+* `message(subject, reply, payload) -> async_nats::Message` written twice (`nats_auth_handler_tests.rs` 20-31, `tunnel_closed_tests/keyed.rs` 47-58): FIXED.
+* `settings(pairs)` / `settings_from(pairs)` written twice (`nats_auth_tests.rs` 189-198, `nats_keyed_tests.rs` 83-96): FIXED.
+* `oidc_stub.rs`: `record_admin_call` (519) existed, but `serve_admin_token` (428) and `serve_admin_user` (460) still wrote the same push inline (clones of 76 and 56 tokens): FIXED.
+* `vezha70.rs` 213-229 against 430-444, 252-268 against 288-304, 387-394 against 440-447 and the `built.fixture.as_ref().unwrap().auth.<who>.token_spec().email_verified(true)` chain (5 times): NOT fixed. Case-level repetition inside one DB suite; plan: `fn verified(built, who) -> TokenSpec` and `sign_in_as(built, who)`, about 25 lines saved.
+* `nats_auth_handler_tests.rs` 50-57 against 102-109 and 158-162 against 193-197 (`a_replayed_tunnel_message_is_dropped` builds the stub, the hub and the registration that `tunnel_commands` builds): NOT fixed; plan: `tunnel_commands` takes a repeat count.
+* `nats_auth.rs` 328-362 is P7 (a ninth throttle would be a plan item, not a fix here, because its race test pins the shape).
+* `auth_audience_tests.rs` 110-114 against 136-140 (53 tokens): the same `TokenSpec` chain twice; below the worth of a helper.
+
+### Architectural drift (§201.1 / §201.2)
+
+What the rulebook and the project ask for. There is no frozen §201.2 artifact for Vezha (no Architecture Decision with a
+module/edge list; the backend is ONE crate, `vezha-backend`). The single-module shorthand ("single module; no cross-module
+edges") does not discharge the registry, because that one crate holds Presentation, Business Logic and Persistence code at
+once; that is a recorded gap, and the check below is therefore manual (§201.1: record the gap, hand-check). The target the
+backlog states is VEZHA-37 (open, hexagonal): "handlers contain no SQL/infra calls", "no file over an agreed size limit".
+`owner_standing.rs` (one statement, one classification, read by HTTP and ingress) and `nats_auth.rs` (no `crate::` import,
+entry points `install` / `global` / `publish` / `open` / `seal`) are the two places the run built the way the target wants.
+
+Method: `grep` for `tokio_postgres::Client`, `.query*` / `.execute`, `http_client`, `keycloak_*`, `async_nats`, `.nats` inside
+the `async fn` bodies of `main.rs` that the run touched (88 functions; 23 of them have run-added infrastructure lines: see
+the table). Size: `main.rs` 23 650 -> 24 651 lines (+1 001, +4.2 %) against VEZHA-37 criterion 1; raw driver clients
+(`tokio_postgres::Client =`) 88 -> 93 sites.
+
+| # | Where (file:line) | Rule | Severity | What | Proposed fix |
+|---|---|---|---|---|---|
+| D1 | `main.rs` 2736-2818 `keycloak_set_platform_admin_role` (VEZHA-84; 79 added lines), called from 13126; the pre-run family 2467-2930 | §201.1 direction; VEZHA-37 "no infra calls in handlers" | medium | two more HTTP exchanges with the identity provider written inline in the root file; the Keycloak client has no module | `keycloak.rs` adapter: `set_user_enabled`, `delete_user`, `user_exists`, `set_platform_admin_role` over one `admin_request` (P2); handlers take it from `AppState` |
+| D2 | `main.rs` 13078-13185 `update_user_role` (58 added lines of SQL and Keycloak) | §201.1 IN-LAYER DATA ACCESS; direction | high | a Presentation function holds a pool connection, two SQL statements, a Keycloak call and an in-process lock; the order (read, Keycloak, write) is a business rule | `platform_admin` use case `change_role(actor, target, role)` over two ports (`AppUsers`, `IdentityProvider`); the handler parses, authenticates, calls, maps |
+| D3 | `main.rs` 13186-13210 `target_is_platform_admin`, 13222-13265 `CUSTOMER_ACTION_LOCKS`, 13267-13296 `customer_is_actionable`, 13297-13480 the three handlers (VEZHA-80/88: one SQL read, one SQL write, one Keycloak call each) | §201.1 IN-LAYER DATA ACCESS | high | same as D2 for block / unblock / delete; the per-customer lock registry is process state living in the root file | the use-case module of D2 (`customer_actions`) owns the lock; P1 and P3 are the way |
+| D4 | `main.rs` 6256-6331 `accept_pending_invitations` + `ACCEPT_PENDING_INVITATIONS_SQL` (VEZHA-70; 62 added lines) | §201.2 placement ("a module that holds a durable-store capability IS Persistence wherever located") | medium | one data-modifying CTE, no handler: a persistence function placed in the authentication code (`ensure_oidc_user_db`), taking `&tokio_postgres::Client` | an `invitations` persistence module; `ensure_oidc_user_db` calls its declared function |
+| D5 | `main.rs` 20806-20860 `require_remote_session_allowed` (VEZHA-146; 53 added lines: two SQL statements per pool branch, the licence resolver, an in-memory branch) | §201.1 IN-LAYER DATA ACCESS | medium | a gate (Validation) that reads the database | a `servers` persistence function `paused_and_licensed(server_id)`; the gate maps the answer to 403 / 503 |
+| D6 | `main.rs` 6788-7100 (`list_clusters`, `get_cluster`, `update_cluster`: VEZHA-81 added 14 / 12 / 15 lines), 9744-9843 (`get_cluster_stats`, VEZHA-75), 13778-13917 (`get_prometheus_user_metrics`), 14976-15117 (groups, VEZHA-125), 15322-15372 (favorites), 15735-15836 (`list_server_license_assignments`, VEZHA-76/164) | §201.1 IN-LAYER DATA ACCESS | low | the run added its rule (5-20 lines each) to handlers that already held SQL; no new mechanism | none of its own: they move with VEZHA-37; `get_caller_cluster_role_db` (P6) and `require_may_modify_cluster_object_db` 23614 are the single decision points to move first |
+| D7 | `main.rs` 3604-3625 and 3687-3706 (VEZHA-70 `cluster_invitations` table, unique index and a DELETE of duplicate rows; VEZHA-164 trial column, index and a `RAISE WARNING` block) | "no direct database mutation outside migrations" | medium | schema and a one-time data fix written as idempotent start-up SQL in the root file. The repo's existing mechanism IS this start-up SQL, so no second mechanism was added, but the DELETE of rows is a data mutation that runs at every start | when the migrations story lands, move both; until then both stay idempotent as they are |
+| D8 | `main.rs` 3210-3262 (`load_nats_settings`, `connect_nats_at`), 4735, 4811, 20559, 20730-20741, 21370, 21624-21769, 22092-22291 (VEZHA-210 call sites) | §201.1 (no hidden back-channel) | low | `nats_auth` is a clean adapter, but its process-global key (`install` once, `global()` read) is a layer-skipping channel: handlers do not take the adapter, they reach for the global. The `_with` variants (`handle_nats_command_with`) are the seam the tests use | pass `Option<Arc<NatsAuth>>` through `AppState` / the hub; keep the `_with` functions as the real ones and delete `global()` |
+| D9 | `owner_standing.rs` 164-215 (`cluster_hidden_from_caller`, `read_owner_of_cluster`, `read_owner_of_server`) read by `main.rs` (6 sites) and `grpc_modes.rs` (6140, 6148) | §201.2 declared-interface registry | info | a Persistence module with two inbound consumers: the right shape, but no Architecture Decision lists it | record `owner_standing` as Persistence with consumers HTTP and ingress when the §201.2 artifact is written |
+
+Checks that passed: acyclicity (`nats_auth` imports only std and crates; `owner_standing` imports `datetime` and the driver; the
+new test modules import `crate::` freely, a test-only edge); the run's additions to `grpc_modes.rs` reference only `crate::nats_auth` (11 sites);
+no secret in logs (the `Debug` of `NatsAuth` and `NatsSettings` redact the key and strip the URL userinfo); VEZHA-125 is
+the model: one pure rule (`caller_may_modify_cluster_object` 23602), one DB wrapper, one in-memory twin (8936, 9060).
+
+### Refactor plan for the rest (not done here: files and tickets owned by the stage-2 round-2 agents)
+
+Order matters; each step keeps the characterization suites green and the swagger pin unchanged; none changes a route, a
+status or a code.
+
+1. P8 (a `codes.rs` registry, constants only). Files: `main.rs` (29 sites), `codes.rs` new, `role_refusal_corpus_tests.rs`
+   (the source scan resolves `codes::NAME` through `codes.rs`). Risk: low, mechanical.
+2. P4 + P5 (auth entry points). Files: `main.rs` 5844-5972 and 16495-16520; tests `auth_tests.rs`, `session_grace_tests.rs`
+   (VEZHA-91/55 owners). Risk: low; one caller (`auth_me`) changes its entry point.
+3. P2 + D1 (`keycloak.rs`). Files: `main.rs` 2467-2930 moves; `oidc_stub.rs` unchanged (the double is the contract). Risk:
+   medium: the log text of every failure arm is asserted by the VEZHA-84 / 88 / 80 tests; keep texts and codes (`0x0001000D`,
+   `0x0001000F`, `0x00010030`-`0x00010035`).
+4. P1 + P3 + D2 + D3 (`platform_admin` use cases). Files: `main.rs` 13064-13480; tests in
+   `http_characterization_admin_tests/s2_vezha80.rs`, `s2_vezha88.rs`, `s2_vezha91.rs`, `s2_vezha146.rs` (the round-2 agents'
+   files: AFTER their merge). Risk: medium-high: the order "refusals, lock, Keycloak, then the write" and the one-statement
+   `COALESCE(blocked_at, NOW())` are pinned by snapshots and concurrency tests.
+5. P6 (VEZHA-81 decision point). Files: `main.rs` 6998, 14056, 16975, 17026, 17884, 23736, 17495; `cluster_owner_deleted_tests.rs`
+   (its `DECIDERS` / `NOT_DECIDERS` source scan names the functions and fails by design when one disappears). Risk: medium.
+6. P7 (`log_gate`). Files: `main.rs` 534, 966, 17745; `ingress_guard.rs`, `grpc_modes.rs`, `client_ip.rs`, `nats_auth.rs`. Risk:
+   low-medium: eight small changes with their own tests; keep `nats_auth`'s lost-claim race test.
+7. D4, D5 (persistence functions) and D8 (pass the adapter, drop the global) after 1-6; D7 with the migrations story.
+8. Test helpers T1-T6 last, per file, after every round-2 agent has merged: T1 first (six copies, nothing depends on it), then
+   T2 (`cluster_fixture`), T3.
+
+### What this stage fixed (and what it did not)
+
+Three duplications inside the scope of VEZHA-70 / 55 / 210, all test-only, behaviour unchanged: the `message` builder moved to
+`nats_stub.rs` (`pub(crate) fn message`, used by `nats_auth_handler_tests.rs` and `tunnel_closed_tests/keyed.rs`, 2 copies
+removed); `nats_auth_tests::settings` is `pub(crate)` and `nats_keyed_tests.rs` imports it (1 copy removed); `serve_admin_token`
+and `serve_admin_user` of `oidc_stub.rs` call `record_admin_call` (2 inline copies removed). Nothing under `main.rs` or in the
+tests of the other tickets was edited.
+
+Gates (container `s3a-dev`, target `/target/s3a/plain` and `/target/s3a/clip`, 4 test threads):
+
+* plain tier `cargo test --workspace --locked`: 1 575 passed, 0 failed, 1 183 ignored (floor 1 490).
+* clippy (`scripts/ci/clippy-gate.sh backend`, baselines not refreshed): 153 warnings in 24 groups (limits 155 / 24), nothing new.
+* DB tests that exercise the touched helpers, alone, against a disposable Postgres (`s3a-pg`): `s2_vezha80`, `s2_vezha88` and
+  the keyed upgrade (`keyed_upgrade`, parent and child): 7 passed; the block / unblock / race tests: 2 passed; the whole
+  `http_characterization_admin_tests::` set (it uses `oidc_stub`'s admin double that this stage touched): 108 passed, 0 failed.
+  The keyed tunnel tests (`tunnel_closed_tests::keyed`, `nats_keyed_tests`) are plain-tier tests and ran in the 1 575.
+* `cargo fmt --all --check`: my files are clean; ONE existing diff remains in `http_characterization_admin_tests.rs` 100-106
+  (`mod s2_vezha146;` is declared after `s2_vezha91`, rustfmt wants it first): a VEZHA-146 file under a stage-2 round-2 agent,
+  not edited here. It is a one-line move for whoever merges that agent.
+* swagger pin: unchanged (no production file edited).
+
+What stage 3 still owes: every item of the plan above (P1-P8, D1-D9, T1-T6 except the three fixed); the `vezha70.rs` and
+`nats_auth_handler_tests.rs` case-level repetition; the fmt line above; a §201.2 Architecture Decision (module identities,
+edge list, declared-interface registry) for the crate, without which the next drift check is manual again.

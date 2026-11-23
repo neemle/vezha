@@ -20,6 +20,7 @@
 //!   startup), and installs nothing.
 
 use crate::nats_auth::{self, ENVELOPE_MAGIC, NatsAuth, NatsCredentials, NatsSettings};
+use crate::nats_auth_tests::settings as settings_from;
 use crate::nats_stub::NatsStub;
 use std::collections::HashMap;
 use std::process::Command;
@@ -78,14 +79,6 @@ pub(crate) fn run_child(test: &str, envs: &[(&str, &str)]) -> String {
         "the keyed child test {test} failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
     );
     stdout
-}
-
-fn settings_from(pairs: &[(&str, &str)]) -> Result<NatsSettings, String> {
-    let map: HashMap<String, String> = pairs
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    NatsSettings::from_lookup(&|name| map.get(name).cloned())
 }
 
 // ---------------------------------------------------------------------------------------------
