@@ -980,6 +980,14 @@ struct JwksCacheInner {
     /// Start of the current window of forced refetches for unknown kids, and how many of
     /// them it has used (VEZHA-55: a flood of unknown kids must not hammer the IdP).
     unknown_kid_window: Option<(Instant, u32)>,
+    /// When the last fetch FAILED and why (VEZHA-55 batch 4: the negative cache). Within
+    /// `JWKS_FAILURE_BACKOFF` of it no fetch is made: a verification that needs one is `Unknown`
+    /// at once. Cleared by the next successful fetch. The keys and `fetched_at` are not touched.
+    last_failure: Option<(Instant, String)>,
+    /// Single flight: whoever holds it is the only one fetching. Held across the network call
+    /// INSTEAD of the cache's write lock, so the readers of a fresh cache are never queued
+    /// behind a slow or blackholed identity provider.
+    flight: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl JwksCacheInner {
@@ -988,9 +996,16 @@ impl JwksCacheInner {
             keys: HashMap::new(),
             fetched_at: None,
             unknown_kid_window: None,
+            last_failure: None,
+            flight: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
+
+/// After a FAILED fetch of the key set the identity provider is not asked again for this long
+/// (VEZHA-55 batch 4): while it is slow or down every authenticated request that reaches
+/// `verify_admin_role` would otherwise retry the fetch (10 s each) one after the other.
+const JWKS_FAILURE_BACKOFF: StdDuration = StdDuration::from_secs(10);
 
 /// The DEFAULT lifetime of the cached key set (VEZHA-55: it was 1 h): a key withdrawn at
 /// the identity provider stops verifying admin tokens after this long. `OIDC_JWKS_TTL_SECONDS`
@@ -6650,43 +6665,85 @@ async fn get_jwks_key(
         }
     }
 
-    // Slow path: refresh under write lock. Other callers waiting on
-    // the same lock pick up our refreshed keys, so the JWKS endpoint
-    // sees at most one fetch per refresh window per process.
-    let mut cache = oidc.jwks_cache.write().await;
-    let now_fresh = jwks_is_fresh(oidc, cache.fetched_at);
-    if !now_fresh || !cache.keys.contains_key(kid) {
-        if now_fresh {
-            // A fresh key set without this kid (a rotation, or a flood of made-up kids):
-            // the refetch is allowed a bounded number of times per window (VEZHA-55).
-            let now = oidc.jwks_clock.now();
-            let (started, used) = match cache.unknown_kid_window {
-                Some((started, used))
-                    if now.saturating_duration_since(started) < JWKS_UNKNOWN_KID_WINDOW =>
-                {
-                    (started, used)
-                }
-                _ => (now, 0),
-            };
-            if used >= JWKS_UNKNOWN_KID_BURST {
-                cache.unknown_kid_window = Some((started, used));
-                return Err(JwksUnavailable(
-                    "unknown key id: the forced refetch budget of this window is used up".into(),
-                ));
-            }
-            cache.unknown_kid_window = Some((started, used + 1));
-        }
-        match refresh_jwks(&oidc.http_client, &oidc.jwks_url).await {
-            Ok(new_keys) => {
-                cache.keys = new_keys;
-                cache.fetched_at = Some(oidc.jwks_clock.now());
-            }
-            // The cache is not touched: a failed fetch neither empties it nor
-            // marks it fresh.
-            Err(err) => return Err(JwksUnavailable(format!("{err:#}"))),
+    // Slow path, single flight (VEZHA-55 batch 4). The write lock of the cache is held only to
+    // DECIDE and to SWAP, never across the network call: the single-flight mutex is what is held
+    // while the identity provider is asked, so a slow or blackholed endpoint blocks the callers
+    // that need a fetch (one fetch at a time, each of them then sees its outcome) and nobody
+    // else. A caller that gets its turn first re-decides: the fetch before it may have refreshed
+    // the keys (it returns them) or failed (the negative cache answers `Unknown` at once, so a
+    // failing endpoint is asked once per `JWKS_FAILURE_BACKOFF`, not once per request).
+    let flight = oidc.jwks_cache.read().await.flight.clone();
+    let _turn = flight.lock().await;
+    {
+        let mut cache = oidc.jwks_cache.write().await;
+        match jwks_plan(oidc, &mut cache, kid) {
+            JwksStep::Done(answer) => return answer,
+            JwksStep::Fetch => {}
         }
     }
-    Ok(cache.keys.get(kid).cloned())
+    let fetched = refresh_jwks(&oidc.http_client, &oidc.jwks_url).await;
+    let mut cache = oidc.jwks_cache.write().await;
+    match fetched {
+        Ok(new_keys) => {
+            cache.keys = new_keys;
+            cache.fetched_at = Some(oidc.jwks_clock.now());
+            cache.last_failure = None;
+            Ok(cache.keys.get(kid).cloned())
+        }
+        // The keys are not touched: a failed fetch neither empties the cache nor marks it
+        // fresh. It is remembered for `JWKS_FAILURE_BACKOFF`.
+        Err(err) => {
+            let cause = format!("{err:#}");
+            cache.last_failure = Some((oidc.jwks_clock.now(), cause.clone()));
+            Err(JwksUnavailable(cause))
+        }
+    }
+}
+
+/// What `get_jwks_key` does next, decided under the cache's write lock.
+enum JwksStep {
+    /// The answer is known without asking the identity provider.
+    Done(Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable>),
+    /// The key set has to be fetched.
+    Fetch,
+}
+
+fn jwks_plan(oidc: &OidcConfig, cache: &mut JwksCacheInner, kid: &str) -> JwksStep {
+    let fresh = jwks_is_fresh(oidc, cache.fetched_at);
+    if fresh && let Some(key) = cache.keys.get(kid) {
+        // refreshed by the fetch that held the flight before this caller
+        return JwksStep::Done(Ok(Some(key.clone())));
+    }
+    // the negative cache: the last fetch failed a moment ago, do not ask again yet
+    let now = oidc.jwks_clock.now();
+    if let Some((failed_at, cause)) = &cache.last_failure
+        && now.saturating_duration_since(*failed_at) < JWKS_FAILURE_BACKOFF
+    {
+        return JwksStep::Done(Err(JwksUnavailable(format!(
+            "{cause} (not asked again for {} s after this failure)",
+            JWKS_FAILURE_BACKOFF.as_secs()
+        ))));
+    }
+    if fresh {
+        // A fresh key set without this kid (a rotation, or a flood of made-up kids): the
+        // refetch is allowed a bounded number of times per window (VEZHA-55).
+        let (started, used) = match cache.unknown_kid_window {
+            Some((started, used))
+                if now.saturating_duration_since(started) < JWKS_UNKNOWN_KID_WINDOW =>
+            {
+                (started, used)
+            }
+            _ => (now, 0),
+        };
+        if used >= JWKS_UNKNOWN_KID_BURST {
+            cache.unknown_kid_window = Some((started, used));
+            return JwksStep::Done(Err(JwksUnavailable(
+                "unknown key id: the forced refetch budget of this window is used up".into(),
+            )));
+        }
+        cache.unknown_kid_window = Some((started, used + 1));
+    }
+    JwksStep::Fetch
 }
 
 /// Fetch and parse Keycloak's JWKS endpoint. Only RSA RS256 keys are

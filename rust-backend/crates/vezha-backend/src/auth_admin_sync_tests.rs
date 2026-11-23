@@ -66,6 +66,9 @@ const UNUSABLE_KEY_SETS: [(&str, &str); 5] = [
 /// state of a backend whose cache (five minutes by default) has just expired).
 async fn expire_jwks_cache(app: &TestApp) {
     app.state.oidc.jwks_cache.write().await.fetched_at = None;
+    // time has passed as well (VEZHA-55 batch 4): a fetch that failed earlier is outside the
+    // negative-cache window, so the next verification asks the endpoint again
+    app.state.oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
 }
 
 fn assert_not_admin_but_authenticated(status: StatusCode, body: &serde_json::Value, what: &str) {
@@ -269,12 +272,23 @@ async fn an_unknown_verdict_does_not_poison_the_jwks_cache() {
     );
     assert_eq!(
         stub.jwks_hits(),
+        1,
+        "the failure is remembered for the backoff window (VEZHA-55 batch 4): not asked again"
+    );
+    oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::Unknown
+    );
+    assert_eq!(
+        stub.jwks_hits(),
         2,
-        "the failure is not cached: asked again"
+        "the window passed: asked again (a failure leaves the cache as it was)"
     );
 
-    // The endpoint recovers: the very next call verifies and warms the cache.
+    // The endpoint recovers: the first call after the window verifies and warms the cache.
     stub.set_jwks_mode(JwksMode::Serve);
+    oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
     assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 3);
     let warmed = oidc.jwks_cache.read().await.fetched_at;
@@ -579,8 +593,15 @@ async fn a_stale_cache_is_not_trusted_when_its_refresh_fails() {
         let cache = oidc.jwks_cache.read().await;
         assert_eq!(cache.fetched_at, Some(stale_since), "{mode:?}: still stale");
         assert!(cache.keys.contains_key(PRIMARY_KID), "{mode:?}: keys kept");
+        drop(cache);
+        // the next call is outside the backoff window: it tries the endpoint again
+        oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
     }
-    assert_eq!(stub.jwks_hits(), 3, "each call tried the endpoint again");
+    assert_eq!(
+        stub.jwks_hits(),
+        3,
+        "each call outside the window tried the endpoint"
+    );
 
     stub.set_jwks_mode(JwksMode::Serve);
     assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
@@ -656,6 +677,8 @@ async fn a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone() 
             assert!(cache.keys.is_empty(), "{label}");
         }
         stub.set_jwks_mode(JwksMode::Serve);
+        // past the negative-cache window of the failed fetch
+        oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
         assert_eq!(
             verify_admin_role(&oidc, &admin).await,
             AdminVerdict::Admin,
@@ -685,6 +708,8 @@ async fn a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone() 
             AdminVerdict::Admin,
             "{label}: the cached key still verifies"
         );
+        // the next kind of unusable answer is asked for outside the negative-cache window
+        oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
     }
 
     // a stale cache is not trusted either when the refresh yields nothing usable
@@ -702,10 +727,10 @@ async fn a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone() 
 
 /// Many requests meeting a dead key-set endpoint at once (a cold cache, every
 /// authenticated request ends in the verifier): each is `Unknown`, none is `Admin`, and
-/// the refresh is serialised behind the cache's write lock, so the endpoint sees one fetch
-/// per request in turn (no negative cache, no back-off: a failure is not cached). The
-/// first answer that works warms the cache for everybody queued behind it: ONE fetch for
-/// all of them. Only the first of them logs.
+/// (VEZHA-55 batch 4: the negative cache) the endpoint sees ONE fetch for all of them, not one
+/// per request in turn: the first failure is remembered for `JWKS_FAILURE_BACKOFF` and the
+/// callers queued behind it are answered from it. After the window the first answer that works
+/// warms the cache for everybody queued behind it: ONE fetch for all of them.
 #[tokio::test]
 async fn concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_is_one_fetch() {
     const CALLERS: usize = 16;
@@ -719,10 +744,15 @@ async fn concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_
         verdicts.iter().all(|v| *v == AdminVerdict::Unknown),
         "{verdicts:?}"
     );
-    assert_eq!(stub.jwks_hits(), CALLERS, "one fetch per caller, in turn");
+    assert_eq!(
+        stub.jwks_hits(),
+        1,
+        "one fetch for all the callers (negative cache)"
+    );
     assert!(oidc.jwks_cache.read().await.fetched_at.is_none());
 
     stub.set_jwks_mode(JwksMode::Serve);
+    oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
     let verdicts = join_all((0..CALLERS).map(|_| verify_admin_role(&oidc, &admin))).await;
     assert!(
         verdicts.iter().all(|v| *v == AdminVerdict::Admin),
@@ -730,9 +760,113 @@ async fn concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_
     );
     assert_eq!(
         stub.jwks_hits(),
-        CALLERS + 1,
+        2,
         "the callers queued behind the first fetch use its keys"
     );
+}
+
+/// VEZHA-55 batch 4, the negative cache with the injectable clock: a failing endpoint is asked
+/// ONCE per `JWKS_FAILURE_BACKOFF`, not once per request; within the window the verdict is
+/// `Unknown` at once even when the endpoint has recovered; the first request after the window asks
+/// again and recovers; a failure after the recovery opens a new window; a success forgets it.
+#[tokio::test]
+async fn a_failing_jwks_endpoint_is_asked_once_per_backoff_window_and_recovery_follows_it() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+
+    stub.set_jwks_mode(JwksMode::Status(500));
+    for _ in 0..25 {
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Unknown
+        );
+    }
+    assert_eq!(stub.jwks_hits(), 1, "25 requests, one fetch");
+
+    // the endpoint recovers, but the window has not passed: still no call
+    stub.set_jwks_mode(JwksMode::Serve);
+    oidc.jwks_clock
+        .advance(JWKS_FAILURE_BACKOFF - StdDuration::from_secs(1));
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::Unknown
+    );
+    assert_eq!(stub.jwks_hits(), 1, "inside the window: no fetch");
+
+    // past the window: asked again, and the answer repairs it
+    oidc.jwks_clock.advance(StdDuration::from_secs(2));
+    assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 2);
+    assert!(oidc.jwks_cache.read().await.last_failure.is_none());
+
+    // a second outage: a stale cache whose refresh fails opens a new window of its own
+    oidc.jwks_cache.write().await.fetched_at = None;
+    stub.set_jwks_mode(JwksMode::Status(500));
+    for _ in 0..5 {
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Unknown
+        );
+    }
+    assert_eq!(stub.jwks_hits(), 3, "one more fetch for the new window");
+    oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::Unknown
+    );
+    assert_eq!(stub.jwks_hits(), 4, "after the window it is asked again");
+}
+
+/// VEZHA-55 batch 4: the write lock of the cache is NOT held across the fetch. While the key
+/// set is being fetched (the stub parks the request: a slow or blackholed identity provider) a
+/// request whose key is in the fresh cache is answered at once; before, it queued behind the write
+/// guard for the whole fetch (up to the client's 10 s). The parked request finishes when released.
+#[tokio::test]
+async fn a_slow_jwks_fetch_does_not_block_requests_the_fresh_cache_can_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let (admin, rotated) = stub.admin_and_rogue_tokens("a@vezha.test");
+    assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 1);
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(AtomicUsize::new(0));
+    {
+        let (release, entered) = (release.clone(), entered.clone());
+        stub.on_jwks_request(move || {
+            let (release, entered) = (release.clone(), entered.clone());
+            async move {
+                entered.fetch_add(1, AtomicOrdering::SeqCst);
+                release.notified().await;
+            }
+        });
+    }
+    // a kid the fresh cache lacks forces a fetch, which the stub now parks
+    let parked = {
+        let oidc = oidc.clone();
+        tokio::spawn(async move { verify_admin_role(&oidc, &rotated).await })
+    };
+    let deadline = Instant::now() + StdDuration::from_secs(5);
+    while entered.load(AtomicOrdering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the fetch never started");
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    // meanwhile the cached key still verifies, without waiting for the fetch
+    let verdict = tokio::time::timeout(StdDuration::from_secs(2), verify_admin_role(&oidc, &admin))
+        .await
+        .expect("a request the fresh cache answers was queued behind the slow fetch");
+    assert_eq!(verdict, AdminVerdict::Admin);
+    assert!(!parked.is_finished(), "the fetch is still parked");
+    release.notify_one();
+    let verdict = tokio::time::timeout(StdDuration::from_secs(5), parked)
+        .await
+        .expect("the parked request finishes when released")
+        .expect("the task");
+    assert_eq!(verdict, AdminVerdict::NotAdmin);
+    stub.clear_jwks_hook();
 }
 
 /// The platform-admin dashboard socket (`stream_admin_dashboard`, the most privileged
@@ -1188,7 +1322,9 @@ async fn db_a_key_set_without_a_usable_key_never_demotes_a_stored_admin() {
         );
     }
     app.stub.set_jwks_mode(JwksMode::Serve);
-    // no cache expiry: the failures above left the cache cold, not "fresh and empty"
+    // no cache expiry: the failures above left the cache cold, not "fresh and empty" (only the
+    // negative-cache window of the last failure has to pass, VEZHA-55 batch 4)
+    app.state.oidc.jwks_clock.advance(JWKS_FAILURE_BACKOFF);
     assert_eq!(
         app.request("GET", ADMIN_ROUTE, Some(&admin_token)).await.0,
         StatusCode::OK

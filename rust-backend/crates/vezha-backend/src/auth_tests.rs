@@ -323,6 +323,11 @@ async fn failed_forced_refetches_spend_the_unknown_kid_budget_and_keep_the_cache
             "a failed fetch changes nothing"
         );
         assert!(cache.keys.contains_key(PRIMARY_KID), "the keys are kept");
+        drop(cache);
+        // VEZHA-55 batch 4: a failed fetch is also remembered by the negative cache (the next
+        // call would be answered from it, without spending the budget). This test is about the
+        // budget, so the memory of the failure is forgotten: each call reaches the budget.
+        oidc.jwks_cache.write().await.last_failure = None;
     }
     assert_eq!(
         stub.jwks_hits(),
