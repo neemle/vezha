@@ -12358,11 +12358,12 @@ red and the original was restored):
 
 #### VEZHA-161 QA (independent)
 
-Branch `qa2-161` (the developer's `run2-dev161` tip c85d8c78 plus the QA commits). **Verdict: PASS WITH NOTES**: no
+Branch `qa2-161` (the developer's `run2-dev161` tip c85d8c78, the QA commits, and the merge of the TL branch `run2-fix161`
+f37a2f42; rows 1-31 of the mutants table ran against c85d8c78, rows 32 and on against the merged code). **Verdict: PASS WITH NOTES**: no
 defect in the code of the change was found and nothing in production code was changed; four mutants survived the
-developer's tests (three behaviours and one wiring) and now have tests; one open end of the decision (a live stream whose
-refresh cannot decide) and one deployment fact (the `ingress` service of `stack.yml` has no `GEOIP_DB_PATH`) are findings
-for the owner, below.
+developer's tests (three behaviours and one wiring) and now have tests; the one open end of the decision found here (a live
+stream whose refresh cannot decide) is closed by the TL fix F1 on the merged tip; one deployment fact (the `ingress` service of
+`stack.yml` has no `GEOIP_DB_PATH`, so with any geo rule every agent is refused) stays open for the owner, below.
 
 **Mutants** (applied to a scratch copy of the source inside the build container, never to the tree; every mutant is a
 run-time switch `QA_MUT=<name>` of ONE test binary, so one build ran them all; selection: `client_ip_tests`,
@@ -12457,13 +12458,14 @@ visibly rather than mis-placed), and whether a CDN in front of Traefik must be l
    variable). Before VEZHA-161 the ingress with no reader silently did not geo-check; now, the first geo block row (owner or
    global `Ingress`/`Total`) makes the ingress refuse EVERY hello with the fixed status until the variable is added to
    that service. The developer's owner work lists `GEOIP_DB_PATH` in general; this names the service.
-2. LOW to MEDIUM, decision, NOT fixed: a LIVE stream whose 30 s refresh cannot decide keeps ingesting. The developer's
-   "known remaining (a)" names unreadable block tables; the open end is wider: any refresh that cannot decide (no GeoIP
-   database, address with no record) skips the tick, so a stream admitted while its owner had no rule keeps its Active
-   mode after a rule is added, until the agent reconnects (its NEW hello is then refused). Pinned by
-   `a_live_stream_whose_refresh_cannot_decide_keeps_its_mode`: the day it is changed (end the stream, or tell it Ignore),
-   that test is the one to update.
-3. LOW, tests: four mutants survived (rows 11, 12, 19, 31); each has a test now. The harness (`fake_agent::OpenStream`) now
+2. LOW to MEDIUM, decision, FIXED by the TL branch `run2-fix161` (F1), merged here: on c85d8c78 a LIVE stream whose 30 s
+   refresh could not decide (no GeoIP database, address with no record, ...) skipped the tick and kept ingesting after a
+   rule was added (this QA pinned it with a test). The merged code ends such a stream with the fixed refusal for the causes
+   that are the same at every tick, keeps the last geo state for the transient ones, and keeps the rest of the tick. The
+   pinned test was removed; the TL tests (`geo_refresh_tests.rs`) cover it, and the QA mutants on that path (rows 32-39) are
+   all red.
+3. LOW, tests: four mutants survived (rows 11, 12, 19, 31); each has a test now (row 31's source pin was superseded by the TL's
+   `trusted_proxies_wiring_tests.rs` and removed). The harness (`fake_agent::OpenStream`) now
    APPENDS repeated metadata keys instead of replacing them, so a test can send two header lines on the wire (nothing
    else passed one key twice).
 4. NOTE: `Cidr::parse` rejects an IPv4-mapped NETWORK (`::ffff:10.0.0.0/104`): it stops the start with a message naming the
@@ -12475,19 +12477,44 @@ visibly rather than mis-placed), and whether a CDN in front of Traefik must be l
    the ingress directly can write its own `x-forwarded-for`. The ingress has no published port in `stack.yml`; this is the
    same trust as the HTTP count rule ("reachable only through the proxy").
 
-**Tests added** (16). Plain tier, `client_ip_tests/qa_vezha161.rs` (9): `none_is_read_in_any_case_and_only_when_it_is_the_whole_value`,
+**Tests added** (14 after the merge). Plain tier, `client_ip_tests/qa_vezha161.rs` (8): `none_is_read_in_any_case_and_only_when_it_is_the_whole_value`,
 `a_network_ends_exactly_at_its_prefix_on_both_sides`, `the_unique_local_range_is_fc00_slash_7_both_halves`,
 `the_host_bits_of_a_network_are_ignored_and_spaces_around_the_slash_are_allowed`, `an_ipv4_mapped_peer_or_proxy_is_its_ipv4_address`,
 `several_header_lines_are_one_list_and_the_last_line_is_the_right_end`,
-`what_a_trusted_proxy_can_write_that_is_not_an_address_is_not_guessed`, `a_client_behind_two_proxies_needs_the_second_proxy_to_be_listed`,
-`both_processes_that_serve_the_ingress_read_the_trusted_proxy_variable`. Database tier, `grpc_ingress_tests/qa_vezha161.rs` (7):
+`what_a_trusted_proxy_can_write_that_is_not_an_address_is_not_guessed`, `a_client_behind_two_proxies_needs_the_second_proxy_to_be_listed`. Database tier, `grpc_ingress_tests/qa_vezha161.rs` (6):
 `the_header_as_the_wire_carries_it`, `the_global_block_table_unreadable_on_its_own_refuses`,
 `the_owner_block_table_unreadable_on_its_own_refuses_even_with_no_global_rule`,
 `country_codes_are_compared_as_typed_and_an_unmatchable_rule_still_demands_the_database`,
 `a_rule_added_while_hellos_arrive_is_seen_or_not_and_never_garbled` (every assertion holds for both outcomes),
-`a_live_stream_whose_refresh_cannot_decide_keeps_its_mode`, `the_warnings_of_a_refusal_carry_neither_the_header_nor_a_path`.
+`the_warnings_of_a_refusal_carry_neither_the_header_nor_a_path`.
 
-**Gates.** GATES_PLACEHOLDER
+**Mutants on the merged code (rows 32-47)**, same method, a second scratch copy and build; selection adds
+`geo_refresh_tests` and `trusted_proxies*` (the TL tests). The `both_sites_...` source pin of the TL is red in every run of this
+copy because the scratch switches edit `main.rs`; it is left out of the judgement.
+
+| # | mutant | result (first red test) |
+|---|---|---|
+| 32 | a permanent cause (no database, no address, not found, IPv6 vs IPv4) does not end the live stream | red (`a_stream_admitted_with_no_rule_ends_at_the_next_refresh...`) |
+| 33 | every cause is permanent (a transient one ends the stream too) | red (`a_transient_cause_keeps_the_stream...`, `only_a_cause_that_may_pass_keeps_a_live_stream`) |
+| 34 | a stream told GeoBlocked is forgotten when the tables become unreadable | red (`a_transient_cause_keeps_the_stream...`) |
+| 35 | the ending status is another one than the hello's refusal | red (`a_stream_admitted_with_no_rule_ends...`) |
+| 36 | the IPv6-against-IPv4-database guard removed (the lookup fails and is transient) | red (same) |
+| 37 | IPv6-against-IPv4 is transient | red (`only_a_cause_that_may_pass_keeps_a_live_stream`) |
+| 38 | address-not-found is transient | red (`only_a_cause_that_may_pass_keeps_a_live_stream`, `a_stream_admitted_with_no_rule_ends...`) |
+| 39 | no-database is transient | red (same two) |
+| 40 | no-address is transient | red (same two) |
+| 41 | the hello admits when the check cannot be made | red (12 tests, `with_rules_a_check_that_cannot_be_made_refuses...` among them) |
+| 42 | a prefix of 0 is accepted (F3) | red (`a_zero_prefix_is_refused_for_both_families...`, `startup_stops_on_a_zero_prefix`, and the QA `a_network_ends_exactly_at_its_prefix_on_both_sides`) |
+| 43 | no start-up warning for networks outside the private set (F3) | red (`a_network_outside_the_private_set_is_named...`) |
+| 44 | the chain warning needs count > 2 instead of > 1 (F4) | red (`a_proxy_chain_with_the_default_networks_is_named`) |
+| 45 | `MODE=enrollment` reads `TRUSTED_PROXY_CIDRS` (F5) | red (`a_malformed_value_stops_the_ingress_runtime_and_is_not_read_by_the_enrolment_one`) |
+| 46 | carried over, still applicable: hello written before the policy, `none` case, `none` prefix, global table alone, blocked answered as refusal, refresh with no address, refresh with the peer | all red (the QA tests for `none` and the global table; the developer's and TL tests for the rest) |
+| 47 | a bad `TRUSTED_PROXY_CIDRS` falls back to the default | run last; its test is the unchanged `startup_reads_the_variable_through_the_lookup` (red in the run on c85d8c78, row 16) |
+
+**Gates (merged tip).** `cargo fmt --check` clean; clippy gate `151 in 23 (lint, file) groups` (baseline untouched; limit 155 / 24);
+plain tier `cargo test --workspace --locked` 1642 passed, 0 failed (floor 1490); DB tier, 4 threads, each alone: `client_ip` 5/0,
+`geo` 17/0, `grpc_ingress_tests` 227/0, `grpc_modes::` 21/0, `enrol` 48/0, `qa_vezha161` 6/0 (the six new DB tests).
+No whole DB tier was run.
 
 #### TL review of VEZHA-161 (run 2): what was fixed after the first implementation
 
