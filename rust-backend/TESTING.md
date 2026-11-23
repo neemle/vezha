@@ -12364,7 +12364,15 @@ chrono's `str::parse`: blanks around the fields, `+0200` without a colon, a `UTC
 | strict RFC 3339 (`2025-01-01T03:00:00Z`, `.000Z`, `+01:00`, the `t` / `z` / space spellings the strict reader always took) | filter | filter (unchanged) |
 | lax-only forms (`+0000`, a leading or trailing blank, a blank before `Z`, a `UTC` suffix, a signed year) | filter | **400** |
 | unparseable (`yesterday`, `2025-01-01`, no offset, hour 25, month 13, a lone blank) | no filter, 200 | **400** |
+| an offset with an UNENCODED `+` (`from=2025-01-01T03:00:00+02:00`: the query string decodes `+` as a blank, so the value arrives as `...:00 02:00`) | no filter, 200 (silently dropped, the offset never applied) | **400**: a client must percent-encode `+` as `%2B` (OWNER NOTE; the answer carries no hint, the fixed text stays; the admin UI sends `...Z`, no `+`, and Angular would not encode it either) |
+| the Unicode minus (U+2212) as the sign of an offset (`...T03:00:00−01:00`) | no filter or the instant (the shared reader, chrono-compatible, reads it) | **400** (added by the independent QA: Postgres and RFC 3339 refuse it; refused in `parse_customer_list_bound`, the shared reader keeps chrono parity for the other routes) |
 
+* "Strict" means the existing `datetime::parse_rfc3339`, which is chrono-compatible and wider than RFC 3339 / Postgres in
+  a few places, all of them accepted by this route on purpose or by the shared reader's parity: a lowercase `t` / `z`, a
+  space instead of `T`, a leap second (`:60`, the next second, as Postgres reads it), more than 9 fraction digits (read and
+  dropped, as Postgres rounds them), `-00:00`, a year `0000` (Postgres refuses that literal; here it is an instant, no 500), and
+  offsets up to `+-23:59` (Postgres refuses anything beyond `+-15:59` as text; the handler sends an instant, not the text,
+  so the answer is a 200). Refused: the Unicode minus (see the table), a fraction with no digit (`.Z`), `+24:00`, `+00:60`.
 * The 400 is `ApiError::bad_request(codes::ERR_CUSTOMER_LIST_BOUND_INVALID = 0x00080096, ...)` with one of two fixed
   texts, `invalid from: expected an RFC 3339 date-time` or `invalid to: expected an RFC 3339 date-time`: it names the
   parameter and the accepted format, never the value and never the reader (the test also checks that the answer holds
@@ -12459,3 +12467,106 @@ those asserts are gone with it, and the `catch_unwind` around the day constructo
 Each part is its own commit: revert B (delete the file and its `mod` line, floor `db 1236`), A (see "Revert" above; snapshot rows
 back), C (the NOTICE instead of the failure, and the floors, which the next test commit would then have to raise again by
 hand), D (README text only).
+
+### VEZHA-193 QA (independent)
+
+Branch `qa2-193` (from `run2-dev193` eae4b632). Mutations were made in a scratch copy of the tree inside the build container
+(run-time switches read from `VEZHA_MUT` in one test binary, so one build serves every mutant); the tree holds none.
+
+**A: mutants of the customer list bounds** (red = which tests failed; "QA" = `qa_vezha193.rs`, "dev" = the developer's tests):
+
+| # | Mutant | Result |
+|---|--------|--------|
+| 1 | only `from` validated (a bad `to` is dropped) | red: dev in-memory test, QA |
+| 2 | the `to` text says `from` | red: dev in-memory test, QA |
+| 3 | an empty value is a 400 | red: dev in-memory test, QA |
+| 4 | a blank-only value is no filter | red: QA only (the dev's blank cases are in the database test, not run for this mutant) |
+| 5 | a date without a time is read as midnight | red: dev in-memory test |
+| 6 | `+0200` (no colon) accepted | red: dev in-memory test, QA |
+| 7 | the lax planted failure (a bad bound dropped, 200) | red: dev in-memory test, QA |
+| 8 | blanks around the value trimmed | red: dev in-memory test, QA |
+| 9 | the Unicode minus accepted (the QA guard removed) | red: QA only (new row) |
+| 10 | another error code | red: dev in-memory test, QA |
+| 11 | a zero-digit fraction (`.Z`) accepted | red: dev golden table, QA |
+| 12 | a fraction of 10+ digits refused | red: dev golden table, QA |
+| 13 | a leap second (`:60`) refused | red: dev `leap_seconds_have_a_recorded_behaviour`, QA |
+| 14 / 15 | year 0000 / 9999 refused | red: dev golden table, QA |
+| 16 | `+24:00` accepted | red: dev golden table, QA |
+| 17 / 18 / 19 | lowercase `t` / lowercase `z` / the space separator refused | red: dev golden table, dev in-memory test, QA |
+| 20 | an offset minute of 60..99 accepted | red: dev golden table, QA |
+| 21 | a colon-less offset accepted by the reader | red: dev golden table, dev in-memory test, QA |
+| 22 | the bounds are checked BEFORE authentication | red: QA only (`..._after_authentication_and_authorisation`) |
+| 23 | the in-memory store never validates | red: dev in-memory test, QA (plain and database comparison) |
+| 24 | the database store never validates | red: dev database test, QA database test |
+| 25 | `to` is read first (both bad: the other text) | red: dev in-memory test, QA |
+| 26 / 27 / 28 | the in-memory filter is `>` for `>=`, `<` for `<=`, or ignores `to` | red: QA only (the dev's in-memory test checks only the status 200) |
+| 29 / 30 | the database count SQL is `>` for `>=`, `<` for `<=` | **STAYED GREEN** against the dev's tests and against the first version of the QA test (no row sat on a bound); red after the QA test put rows exactly on the bounds |
+
+Survivors and their tests: 26-30 (the bounds are applied inclusively, in both stores) had no test: added
+`qa193_the_in_memory_store_applies_the_bounds_inclusively_in_every_strict_spelling` and the database test below (the
+dev's database test counts rows through the same code for the canonical and the variant spellings, so a wrong bound kept
+all its assertions true). 4, 9 and 22 are covered by the QA tests only.
+
+**Added tests** (`http_characterization_admin_tests/qa_vezha193.rs`; plain +4, database +1):
+the in-memory store applies both bounds inclusively for 15 spellings of one instant (offsets up to +-23:59, fractions of 1, 3, 9,
+10 and 14 digits, `t` / `z` / space, a leap second) and for years 0000 / 9999, an inverted window is an empty 200;
+about 50 refused values for both parameters (zero-digit fraction, `+24:00`, a one-digit offset, an unencoded `+`, NUL, tab, newline,
+BOM, a fullwidth colon and digits, the Unicode minus, an epoch number, `null`, 4000 characters, invalid UTF-8) answer the one fixed JSON
+400 and never echo the value; which bound is named when both are bad; a bad bound after the 401 / 403; and the database test: the same values
+answer identically from the database store and the in-memory store, and for 24 accepted values the API's `total` equals
+Postgres' own `count(*) ... created_at >= / <= value::timestamptz` (rows sit on the hour or half a second after it).
+
+**Frontend / callers.** `grep` of `frontend/src`: the only caller of the customer list is `admin-customers.component.ts`, which sends
+`Date.toISOString()` (`...Z`, strict RFC 3339); no caller sends an offset. An unencoded `+02:00` in a hand-written URL arrives as a
+blank and is now a 400 (it was a silent drop before): see the table of A above.
+
+**B: the oracle tests.** The three tests alone: 12-25 s per run (the three in parallel, 4 threads), green under the default,
+`TZ=Pacific/Kiritimati PGTZ=Pacific/Kiritimati`, `TZ=America/Adak PGTZ=Etc/GMT+12`, and against a Postgres started with
+`-c timezone=Pacific/Kiritimati` (+14): no dependence on the host clock, zone or the server's setting (each batch sets its own zone;
+fixed seeds). Mutants: add_months day clamp one short (101), no February clamp in leap years (102), a multiple of 12 months off by
+one (103), truncating instead of floor division for negative years (104): the `add_months` oracle red (the dev's golden tests red
+too); offset sign flipped (105) and offset minutes at the wrong weight (106): the offset-string and the 14-zone round-trip oracle
+red; a fraction printed in the wrong group (107): the round-trip oracle red; one fraction digit mis-scaled (108): the offset/fraction
+oracle red. Registered in the floor: `cargo test -p vezha-backend --locked -- --ignored --list | grep -c ': test'` = 1239 on
+eae4b632 (= its `db 1239`), 1240 on this branch (= `db 1240`).
+Finding Q7 fixed: the offset read-back range ended at the last microsecond of year 9999 in UTC, which prints a five-digit year when the
+session zone is +14; it now stops 15 hours short (no run was red before: the seeded draws never land there).
+
+**C: the floor gate.** `scripts/ci/test-backend-tests.sh` green (about 3 s). Two rounds of mutants of `backend-tests.sh` against the
+self-test (12, then 20): `>` for `>=`, `<` for `<=`, the slack not added, a default slack of 1, the slack ignored, the slack relaxing the
+floor from below, summing replaced by the last binary, the NOTICE instead of the failure, the two zero checks off, the tier match by regex,
+a duplicate accepted, a bad value accepted, no digit limit, leading zeros accepted, CRLF not stripped, the `FLOOR_SLACK` validation
+weakened. The first round left two survivors (the tier match by regex and the dropped numeric check): self-test cases added. In the second
+all are red except `$((10#...))` removed (no observable difference on this bash: kept, harmless). Attacks on `check_floor` / `floor_of`
+(the real functions): floor equal / +1 / -1 (pass / fail / fail, as designed); a duplicated tier line (**fail-open before**: the numeric
+comparison errored out and read as false for the below-floor test; now fails closed with one message); a 20-digit floor (**passed
+before** with 120 tests: same cause; now refused); `0120` (octal in the arithmetic: a misleading "floor lags"), `08` (an arithmetic
+error); `plain abc`, `120abc`, `120.0`, `-5`, `+120`, `plain=120`, an empty file, a missing line, a commented-out line: all fail closed
+with the same message; CRLF (**failed closed before**, now read), no final newline, a tab, indentation, a trailing comment: read;
+`plain2 999` before the plain line: ignored. Cargo output with doc-test / extra binary `test result:` lines is summed (a self-test case);
+a result line with no number counts as nothing (fails when it is all there is; adds nothing otherwise). New in the script (the
+orchestrator's decision F1): the slack is `FLOOR_SLACK` (default 0; CI passes 0 on `main` and on `integration*` / `gate*` branches, 25
+elsewhere; three digits or a non-number is refused before cargo runs; below the floor always fails). The real gate over the real tree:
+`bash scripts/ci/backend-tests.sh plain` = 1624 passed and, with the floor still at 1620, `FAIL ... the floor lags` (exit 1); green at 1624.
+
+**D: banned-crates policy.** `baseline.py check-banned` against the README rules, run on trial files: the README example format
+passes; a blank line between the reason and the name is refused ("no reason"); an inline comment on the name line is refused ("expected one
+crate name"); a duplicate is refused; an entry present in a lockfile fails with the reason lines printed; CRLF reads. Neither lockfile
+lists `iana-time-zone`, `android-tzdata` or `chrono` (matches the README). Notes: the name match is exact and case-sensitive (an entry
+`Chrono` would never match: cargo names are lower case, so write them so); the file's own header repeats "remove only with the owner's
+decision" but not "anyone may add with a reason" (the README states both).
+
+**Findings.**
+
+| # | Sev | Scenario | Result |
+|---|-----|----------|--------|
+| Q1 | low | `floor_of` with a duplicated or 20-digit tier line | the below-floor comparison errored out and read as false: the gate passed with a floor it could not read. Fixed in the script, a self-test case each |
+| Q2 | low | the database count SQL with `>` / `<` instead of `>=` / `<=` | no test noticed (the dev's tests compare the API with itself). Fixed: rows on the bounds, Postgres as the oracle |
+| Q3 | low | the in-memory store's filter | only its status was tested; the applied-bound tests added |
+| Q4 | low | the Unicode minus in an offset | the shared chrono-compatible reader took it, Postgres refuses it. Refused in `parse_customer_list_bound` (the shared reader is golden-tested against chrono and used by other routes, so it is left alone); table row and tests |
+| Q5 | note | an unencoded `+` in an offset arrives as a blank | 400 (it was a silent drop): an owner note, clients must send `%2B` |
+| Q6 | note | the strict reader is wider than RFC 3339 / Postgres: `t` / `z`, a space, `:60`, 10+ fraction digits, `-00:00`, year 0000, offsets up to +-23:59 (Postgres refuses beyond +-15:59 as text) | documented in the A section; the handler sends an instant, so all of them answer 200 |
+| Q7 | low | oracle read-back range | capped 15 hours short of year 10000 |
+| N1 | note | a bound with sub-microsecond digits | the database store truncates to microseconds (and Postgres rounds a literal), the in-memory store compares nanoseconds: a row exactly on a sub-microsecond bound can differ between the stores. Pre-existing, not changed |
+
+**Verdict: PASS WITH NOTES.** Fixed here: Q1, Q2 / Q3 (tests), Q4, Q7; the notes are documentation (Q5, Q6, N1).
