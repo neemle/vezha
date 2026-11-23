@@ -70,7 +70,11 @@ fn many_threads_on_one_key_log_exactly_the_burst_and_count_the_rest_exactly() {
     // nothing is lost: the limiter holds (logged, suppressed) = (burst, the rest), exactly
     let limiter = ROLE_REFUSAL_LIMITER.get().expect("used above");
     let state = limiter.lock().unwrap();
-    let (_, logged, suppressed) = *state.seen.get(&(user, cluster, code)).expect("the key");
+    let (logged, suppressed) = state
+        .seen
+        .get(&(user, cluster, code))
+        .expect("the key")
+        .counts();
     assert_eq!(logged, ROLE_REFUSAL_LOG_BURST);
     assert_eq!(
         logged as usize + suppressed as usize,
@@ -167,12 +171,13 @@ async fn ten_thousand_probes_of_one_route_log_a_bounded_number_of_lines() {
         })
         .sum();
     let limiter = ROLE_REFUSAL_LIMITER.get().unwrap().lock().unwrap();
-    let (_, logged_now, suppressed_now) = *limiter
+    let (logged_now, suppressed_now) = limiter
         .seen
         .get(&(user, cluster, 0x0002003E))
-        .expect("the key");
+        .expect("the key")
+        .counts();
     assert_eq!(
-        lines.len() as u64 + reported + u64::from(suppressed_now),
+        lines.len() as u64 + reported + suppressed_now,
         10_000,
         "lines {} + reported {reported} + pending {suppressed_now} (window logged {logged_now})",
         lines.len()

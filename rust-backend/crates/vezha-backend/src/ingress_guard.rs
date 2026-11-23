@@ -62,6 +62,7 @@ use tracing::warn;
 
 use crate::client_ip::{ClientIpPolicy, IndistinctPeer};
 use crate::fixed_status::fixed;
+use crate::log_gate::IntervalGate;
 
 /// How long a stream may take to deliver its first message (the `AgentHello`): 10 s. A real agent
 /// sends it as the first frame of the call; 10 s is far above a slow link (the agent's own
@@ -223,41 +224,6 @@ struct PeerStreams {
     unauthenticated: usize,
 }
 
-/// A "is a line due now" gate: one line per interval per kind, with the number held back.
-struct LineGate {
-    interval: Duration,
-    last: Mutex<Option<Instant>>,
-    held_back: AtomicU64,
-}
-
-impl LineGate {
-    fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            last: Mutex::new(None),
-            held_back: AtomicU64::new(0),
-        }
-    }
-
-    /// `Some(lines held back since the last one)` when a line may be written now.
-    fn due(&self, now: Instant) -> Option<u64> {
-        let mut last = match self.last.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match *last {
-            Some(at) if now.saturating_duration_since(at) < self.interval => {
-                self.held_back.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            _ => {
-                *last = Some(now);
-                Some(self.held_back.swap(0, Ordering::Relaxed))
-            }
-        }
-    }
-}
-
 /// The protection of one running ingress: its numbers, the table of open streams per peer and
 /// the client-address decision.
 pub(crate) struct IngressGuard {
@@ -270,9 +236,9 @@ pub(crate) struct IngressGuard {
     refused_unauthenticated: AtomicU64,
     refused_streams: AtomicU64,
     rejects_closed_by_linger: AtomicU64,
-    timeout_log: LineGate,
-    refusal_log: LineGate,
-    indistinct_log: LineGate,
+    timeout_log: IntervalGate,
+    refusal_log: IntervalGate,
+    indistinct_log: IntervalGate,
 }
 
 impl IngressGuard {
@@ -287,9 +253,9 @@ impl IngressGuard {
             refused_unauthenticated: AtomicU64::new(0),
             refused_streams: AtomicU64::new(0),
             rejects_closed_by_linger: AtomicU64::new(0),
-            timeout_log: LineGate::new(LOG_INTERVAL),
-            refusal_log: LineGate::new(LOG_INTERVAL),
-            indistinct_log: LineGate::new(INDISTINCT_WARN_INTERVAL),
+            timeout_log: IntervalGate::new(LOG_INTERVAL),
+            refusal_log: IntervalGate::new(LOG_INTERVAL),
+            indistinct_log: IntervalGate::new(INDISTINCT_WARN_INTERVAL),
         }
     }
 

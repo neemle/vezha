@@ -384,7 +384,7 @@ async fn an_unknown_verdict_logs_one_warning_without_the_token() {
 /// and counted, the next window's line says how many were held back.
 #[test]
 fn the_warning_throttle_lets_one_line_through_per_window_and_counts_the_rest() {
-    let throttle = WarnThrottle::new();
+    let throttle = LogGate::new();
     let window = StdDuration::from_secs(60);
     let t0 = Instant::now();
     let at = |secs: u64| t0 + StdDuration::from_secs(secs);

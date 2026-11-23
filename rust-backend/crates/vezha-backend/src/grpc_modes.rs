@@ -400,17 +400,14 @@ const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
 /// gate held back since the previous one.
 struct RefusalLogGate {
     origin: std::time::Instant,
-    /// Milliseconds since `origin` of the last line let through; `u64::MAX` before the first.
-    last_ms: AtomicU64,
-    suppressed: AtomicU64,
+    gate: crate::log_gate::AtomicGate,
 }
 
 impl Default for RefusalLogGate {
     fn default() -> Self {
         RefusalLogGate {
             origin: std::time::Instant::now(),
-            last_ms: AtomicU64::new(u64::MAX),
-            suppressed: AtomicU64::new(0),
+            gate: crate::log_gate::AtomicGate::new(),
         }
     }
 }
@@ -418,19 +415,9 @@ impl Default for RefusalLogGate {
 impl RefusalLogGate {
     /// `Some(lines held back since the last line)` when a line may be written now, else `None`.
     fn permit(&self, now: std::time::Instant) -> Option<u64> {
-        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64;
-        let last = self.last_ms.load(Ordering::Relaxed);
-        let due = last == u64::MAX || now_ms >= last.saturating_add(REFUSAL_LOG_INTERVAL_MS);
-        if due
-            && self
-                .last_ms
-                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            return Some(self.suppressed.swap(0, Ordering::Relaxed));
-        }
-        self.suppressed.fetch_add(1, Ordering::Relaxed);
-        None
+        // the gate reads 0 as "no line yet" and the first instant after `origin` is 0 ms: add 1
+        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64 + 1;
+        self.gate.admit(now_ms, REFUSAL_LOG_INTERVAL_MS)
     }
 }
 
@@ -4667,7 +4654,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
 
 /// Bounds the refusal warning of [`check_tunnel_frame_size`]: one line per window for the whole
 /// process (VEZHA-148 TL).
-static TUNNEL_FRAME_REFUSED_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+static TUNNEL_FRAME_REFUSED_WARN: crate::log_gate::LogGate = crate::log_gate::LogGate::new();
 const TUNNEL_FRAME_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 /// Refuses a tunnel frame the agent could not read ([`TUNNEL_FRAME_MAX_BYTES`]). Nothing is
@@ -4676,7 +4663,7 @@ fn check_tunnel_frame_size(len: usize) -> Result<(), String> {
     if len > TUNNEL_FRAME_MAX_BYTES {
         // The NATS path and the resize-shaped frames of the WebSocket path ignore the error and
         // keep the session open, so a sender could make this one line per frame: one line per
-        // window for the whole process, counting what it held back (the `WarnThrottle` of
+        // window for the whole process, counting what it held back (the `LogGate` of
         // VEZHA-213, as in `owner_gate`).
         if let Some(held_back) = TUNNEL_FRAME_REFUSED_WARN
             .admit(std::time::Instant::now(), TUNNEL_FRAME_REFUSED_WARN_WINDOW)
@@ -6112,7 +6099,7 @@ fn owner_gate(
         Some(standing) if standing.state.may_run_agents() => true,
         Some(standing) => {
             // An owner who is out has every agent retrying every few seconds (and a human's
-            // joins): one line per window, counting what it held back (the `WarnThrottle` of
+            // joins): one line per window, counting what it held back (the `LogGate` of
             // VEZHA-213), not one line per refusal.
             if let Some(held_back) =
                 OWNER_REFUSED_WARN.admit(std::time::Instant::now(), OWNER_REFUSED_WARN_WINDOW)
@@ -6131,7 +6118,7 @@ fn owner_gate(
 }
 
 /// Bounds the refusal warning of [`owner_gate`]: one line per window for the whole process.
-static OWNER_REFUSED_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+static OWNER_REFUSED_WARN: crate::log_gate::LogGate = crate::log_gate::LogGate::new();
 const OWNER_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 /// [`owner_gate`] for a cluster (join). A failing lookup is the database failure of every other
@@ -6689,11 +6676,11 @@ pub(crate) async fn verify_hello_identity(
 /// without knowing anything (a stranger needs no id, no secret, no certificate), and it is a line
 /// this ticket added: the refusals of a real server keep one line each, as before, because the
 /// operator reads from them which agent has the wrong secret or clock. So the line of an unknown
-/// id is bounded like the other warnings an outsider can provoke (the [`crate::WarnThrottle`] of
+/// id is bounded like the other warnings an outsider can provoke (the [`crate::log_gate::LogGate`] of
 /// VEZHA-213, as in [`owner_gate`]): one line per window for the whole process, counting what it
 /// held back.
 fn log_identity_refusal(
-    unknown_server_throttle: &crate::WarnThrottle,
+    unknown_server_throttle: &crate::log_gate::LogGate,
     now: std::time::Instant,
     window: StdDuration,
     server_id: Uuid,
@@ -6722,7 +6709,7 @@ fn log_identity_refusal(
 
 /// Bounds the log line of a hello for an id that is not a server: one per window, for the whole
 /// process.
-static UNKNOWN_SERVER_HELLO_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+static UNKNOWN_SERVER_HELLO_WARN: crate::log_gate::LogGate = crate::log_gate::LogGate::new();
 #[cfg(not(test))]
 const UNKNOWN_SERVER_HELLO_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 /// No window in a test process: the tests of the suites share one process and one log, and the

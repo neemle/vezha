@@ -630,12 +630,7 @@ async fn a_flood_of_refusals_writes_a_bounded_number_of_log_lines() {
             .route_agent_tunnel_frame(&s, rig.a.id, rig.a.generation, "terminal", 6)
             .await;
     }
-    let held_back = rig
-        .hub
-        .tunnel_relay
-        .log_foreign
-        .suppressed
-        .load(Ordering::Relaxed);
+    let held_back = rig.hub.tunnel_relay.log_foreign.gate.held_back();
     assert!(
         held_back >= 20_000 - 20,
         "a line was written per frame: only {held_back} of 20000 were held back"

@@ -41,8 +41,8 @@
 //! probably missing.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -50,6 +50,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use tracing::warn;
+
+use crate::log_gate::IntervalGate;
 
 /// Most proxy hops the setting accepts; also how many entries of `X-Forwarded-For` are ever
 /// looked at (counted from the right).
@@ -68,34 +70,6 @@ const FORWARDED_FOR: &str = "x-forwarded-for";
 
 /// At most one warning per this long about a header that is ignored.
 const IGNORED_HEADER_WARN_INTERVAL: Duration = Duration::from_secs(600);
-
-/// "Is a warning due now?" for one kind of warning: true at most once per `interval` (and for
-/// the first one at once).
-struct WarnGate {
-    last: Mutex<Option<Instant>>,
-}
-
-impl WarnGate {
-    fn new() -> Self {
-        Self {
-            last: Mutex::new(None),
-        }
-    }
-
-    fn due(&self, now: Instant) -> bool {
-        let mut last = match self.last.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match *last {
-            Some(at) if now.saturating_duration_since(at) < IGNORED_HEADER_WARN_INTERVAL => false,
-            _ => {
-                *last = Some(now);
-                true
-            }
-        }
-    }
-}
 
 /// Why a caller cannot be told apart from the others (see [`ClientIpPolicy::limit_key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,9 +97,9 @@ impl IndistinctPeer {
 /// memory of the last warnings (the setting looks missing; a request has no peer).
 pub(crate) struct ClientIpPolicy {
     trusted_proxy_count: usize,
-    ignored_header_gate: WarnGate,
-    no_peer_gate: WarnGate,
-    indistinct_peer_gate: WarnGate,
+    ignored_header_gate: IntervalGate,
+    no_peer_gate: IntervalGate,
+    indistinct_peer_gate: IntervalGate,
     warnings_logged: AtomicUsize,
     no_peer_warnings_logged: AtomicUsize,
     indistinct_peer_warnings_logged: AtomicUsize,
@@ -135,9 +109,9 @@ impl ClientIpPolicy {
     pub(crate) fn new(trusted_proxy_count: usize) -> Self {
         Self {
             trusted_proxy_count,
-            ignored_header_gate: WarnGate::new(),
-            no_peer_gate: WarnGate::new(),
-            indistinct_peer_gate: WarnGate::new(),
+            ignored_header_gate: IntervalGate::new(IGNORED_HEADER_WARN_INTERVAL),
+            no_peer_gate: IntervalGate::new(IGNORED_HEADER_WARN_INTERVAL),
+            indistinct_peer_gate: IntervalGate::new(IGNORED_HEADER_WARN_INTERVAL),
             warnings_logged: AtomicUsize::new(0),
             no_peer_warnings_logged: AtomicUsize::new(0),
             indistinct_peer_warnings_logged: AtomicUsize::new(0),
@@ -171,7 +145,7 @@ impl ClientIpPolicy {
             Ok(key) => Some(key),
             Err(IndistinctPeer::NoAddress) => None,
             Err(reason) => {
-                if self.indistinct_peer_gate.due(now) {
+                if self.indistinct_peer_gate.due(now).is_some() {
                     let occurrence = self
                         .indistinct_peer_warnings_logged
                         .fetch_add(1, Ordering::Relaxed)
@@ -238,13 +212,13 @@ impl ClientIpPolicy {
     /// Is a warning due now that a forwarded header was seen while no proxy is trusted?
     /// True at most once per [`IGNORED_HEADER_WARN_INTERVAL`] (and for the first one at once).
     pub(crate) fn warning_due(&self, now: Instant) -> bool {
-        self.ignored_header_gate.due(now)
+        self.ignored_header_gate.due(now).is_some()
     }
 
     /// Is a warning due now that a request reached the layer with no peer address?
     /// Same interval, its own memory.
     pub(crate) fn no_peer_warning_due(&self, now: Instant) -> bool {
-        self.no_peer_gate.due(now)
+        self.no_peer_gate.due(now).is_some()
     }
 
     /// Logs (rate limited) that a request had no peer address. A served connection always has

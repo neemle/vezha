@@ -20,6 +20,7 @@ use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
+use log_gate::{LogGate, Window};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -145,6 +146,9 @@ mod live_session_count_tests;
 mod log_filter;
 #[cfg(test)]
 mod log_filter_tests;
+mod log_gate;
+#[cfg(test)]
+mod log_gate_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
@@ -360,11 +364,11 @@ struct PoolHealth {
     unauthenticated_backoff: ReconnectBackoff,
     /// One `ERROR` line of the pool per hold-off window, with the count of the failures it
     /// stands for (VEZHA-251): the line of a reconnect that failed.
-    reconnect_log: WarnThrottle,
+    reconnect_log: LogGate,
     /// The same for the line a CALLER logs when the pool could not hand it a connection
     /// (`PgPool::admit_unavailable_log`): without it every call that is turned away during the
     /// hold-off would add a line of its own.
-    unavailable_log: WarnThrottle,
+    unavailable_log: LogGate,
 }
 
 impl PoolHealth {
@@ -397,8 +401,8 @@ impl PoolHealth {
             stalled: std::sync::atomic::AtomicU64::new(0),
             reconnecting: tokio::sync::Mutex::new(()),
             connect_failures: std::sync::atomic::AtomicU64::new(0),
-            reconnect_log: WarnThrottle::new(),
-            unavailable_log: WarnThrottle::new(),
+            reconnect_log: LogGate::new(),
+            unavailable_log: LogGate::new(),
             backoff,
         })
     }
@@ -534,7 +538,7 @@ impl ReconnectBackoff {
 
     /// Lets `gate` pass one log line per window of this hold-off, by this hold-off's clock:
     /// `Some(held_back)` = log now, `held_back` lines were swallowed since the last one.
-    fn admit_log(&self, gate: &WarnThrottle) -> Option<u64> {
+    fn admit_log(&self, gate: &LogGate) -> Option<u64> {
         gate.admit((self.clock)(), self.window)
     }
 }
@@ -954,7 +958,7 @@ struct OidcConfig {
     /// Bounds the warning `verify_admin_role` logs when it cannot verify a token
     /// (VEZHA-213): while the JWKS endpoint is down EVERY authenticated request
     /// ends there, so an unbounded warning would be one line per request.
-    admin_unverified_warn: Arc<WarnThrottle>,
+    admin_unverified_warn: Arc<LogGate>,
     /// `OIDC_AUDIENCE` (VEZHA-55): when not empty, `verify_admin_role` elevates only a token
     /// whose `aud` contains one of these or whose `azp` is one of these. Empty: not checked.
     audiences: Vec<String>,
@@ -962,37 +966,6 @@ struct OidcConfig {
     jwks_ttl: StdDuration,
     /// The clock the key set's age is read from (a test moves it).
     jwks_clock: Arc<JwksClock>,
-}
-
-/// At most one log line per window, counting what it swallowed (VEZHA-213).
-struct WarnThrottle {
-    /// When the last line was let through, and how many were held back since.
-    state: std::sync::Mutex<(Option<Instant>, u64)>,
-}
-
-impl WarnThrottle {
-    const fn new() -> Self {
-        Self {
-            state: std::sync::Mutex::new((None, 0)),
-        }
-    }
-
-    /// `Some(held_back)` when the caller should log now (`held_back` lines were
-    /// swallowed since the previous one), `None` when this one is swallowed.
-    fn admit(&self, now: Instant, window: StdDuration) -> Option<u64> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match state.0 {
-            Some(last) if now.saturating_duration_since(last) < window => {
-                state.1 += 1;
-                None
-            }
-            _ => {
-                let held_back = state.1;
-                *state = (Some(now), 0);
-                Some(held_back)
-            }
-        }
-    }
 }
 
 /// One "could not verify the admin role" warning per this long (VEZHA-213).
@@ -3040,7 +3013,7 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         realm,
         service_client_id,
         service_client_secret,
-        admin_unverified_warn: Arc::new(WarnThrottle::new()),
+        admin_unverified_warn: Arc::new(LogGate::new()),
         audiences,
         jwks_ttl,
         jwks_clock: Arc::new(JwksClock::default()),
@@ -17765,8 +17738,8 @@ struct RefusalLogLimiter {
     burst: u32,
     window: StdDuration,
     max_keys: usize,
-    /// key -> (start of the window, lines logged in it, refusals suppressed in it)
-    seen: HashMap<(Uuid, Uuid, u64), (Instant, u32, u32)>,
+    /// key -> its window (when it started, lines logged in it, refusals suppressed in it)
+    seen: HashMap<(Uuid, Uuid, u64), Window>,
 }
 
 impl RefusalLogLimiter {
@@ -17782,26 +17755,25 @@ impl RefusalLogLimiter {
     fn admit(&mut self, key: (Uuid, Uuid, u64), now: Instant) -> RefusalLogging {
         if self.seen.len() >= self.max_keys && !self.seen.contains_key(&key) {
             let window = self.window;
-            self.seen
-                .retain(|_, (start, ..)| now.saturating_duration_since(*start) < window);
+            self.seen.retain(|_, entry| {
+                entry
+                    .started()
+                    .is_some_and(|start| now.saturating_duration_since(start) < window)
+            });
             if self.seen.len() >= self.max_keys {
                 return RefusalLogging::Log { suppressed: 0 };
             }
         }
-        let entry = self.seen.entry(key).or_insert((now, 0, 0));
-        let mut carried = 0;
-        if now.saturating_duration_since(entry.0) >= self.window {
-            carried = entry.2;
-            *entry = (now, 0, 0);
-        }
-        if entry.1 < self.burst {
-            entry.1 += 1;
-            RefusalLogging::Log {
-                suppressed: carried,
-            }
-        } else {
-            entry.2 += 1;
-            RefusalLogging::Suppress
+        match self
+            .seen
+            .entry(key)
+            .or_default()
+            .admit(now, self.window, self.burst)
+        {
+            Some(carried) => RefusalLogging::Log {
+                suppressed: u32::try_from(carried).unwrap_or(u32::MAX),
+            },
+            None => RefusalLogging::Suppress,
         }
     }
 }

@@ -688,12 +688,12 @@ fn the_branches_of_the_identity_check_take_about_the_same_time() {
 /// The line of a hello for an id that is not a server is bounded (one per window, counting what
 /// it held back), because a stranger can repeat it without knowing anything; the refusals of a
 /// real server keep one line each (an operator reads from them which agent has the wrong secret or
-/// clock). VEZHA-176 TL review, with the `WarnThrottle` of VEZHA-213.
+/// clock). VEZHA-176 TL review, with the `LogGate` of VEZHA-213.
 #[test]
 fn the_log_line_of_an_unknown_id_is_throttled_and_the_lines_of_real_servers_are_not() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let window = std::time::Duration::from_secs(60);
-    let throttle = crate::WarnThrottle::new();
+    let throttle = crate::log_gate::LogGate::new();
     let begun = std::time::Instant::now();
     let strangers = [
         Uuid::new_v4(),
@@ -761,7 +761,7 @@ fn the_log_line_of_an_unknown_id_is_throttled_and_the_lines_of_real_servers_are_
 fn the_never_seen_no_secret_refusal_has_its_own_logged_cause_and_is_throttled() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let window = std::time::Duration::from_secs(60);
-    let throttle = crate::WarnThrottle::new();
+    let throttle = crate::log_gate::LogGate::new();
     let begun = std::time::Instant::now();
     let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
     for id in [first, second] {
