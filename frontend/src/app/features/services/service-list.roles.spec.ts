@@ -192,13 +192,19 @@ describe('ServiceListComponent role gating (VEZHA-198)', { timeout: CASE_TIMEOUT
   it('a failed my-role after a good one withdraws the grant it had given (no stale Owner)', async () => {
     await openAs(grant403());
     expect(fixture.componentInstance.canControl()).toBe(true);
-    // the page asks again (the server reloads): a 500 is not a grant holder
-    clusterService.getMyRole.mockReturnValue(throwError(() => new HttpErrorResponse({ status: 500 })));
-    (fixture.componentInstance as unknown as { loadMyRole(id: string): void }).loadMyRole('c1');
-    expect(fixture.componentInstance.canControl()).toBe(false);
-    // and a good answer after a grant-holder one replaces it by the role it names
+    const again = () =>
+      (fixture.componentInstance as unknown as { loadMyRole(id: string): void }).loadMyRole('c1');
+    // the page asks again (the server reloads): a good answer after a grant-holder one replaces
+    // it by the role it names (a Viewer must not keep the Owner rank of the grant)
     clusterService.getMyRole.mockReturnValue(of({ role: 'Viewer', isPlatformAdmin: false }));
-    (fixture.componentInstance as unknown as { loadMyRole(id: string): void }).loadMyRole('c1');
+    again();
+    expect(fixture.componentInstance.canControl()).toBe(false);
+    // and a 500 is not a grant holder either
+    clusterService.getMyRole.mockReturnValue(grant403());
+    again();
+    expect(fixture.componentInstance.canControl()).toBe(true);
+    clusterService.getMyRole.mockReturnValue(throwError(() => new HttpErrorResponse({ status: 500 })));
+    again();
     expect(fixture.componentInstance.canControl()).toBe(false);
   });
 
