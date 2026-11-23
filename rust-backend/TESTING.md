@@ -10959,3 +10959,64 @@ Gates (container `s3a-dev`, target `/target/s3a/plain` and `/target/s3a/clip`, 4
 What stage 3 still owes: every item of the plan above (P1-P8, D1-D9, T1-T6 except the three fixed); the `vezha70.rs` and
 `nats_auth_handler_tests.rs` case-level repetition; the fmt line above; a §201.2 Architecture Decision (module identities,
 edge list, declared-interface registry) for the crate, without which the next drift check is manual again.
+
+### Stage 3 refactor r2 (P5, P6, P8; branch `berserk-s3-r2`)
+
+Worker r2 of the stage-3 refactor, from `c2421d57`, three commits, one per plan cluster. Behaviour, HTTP answers, codes, texts,
+log lines, the route set and `swagger.json` are unchanged; no test was loosened (two source scans learnt the new spelling, see P8).
+
+* **P5 (account standing classified twice).** `in_memory_account_standing` no longer has its own deleted / blocked / paused chain:
+  it builds the state with `OwnerState::classify` (the database side's rule) and both sides map the state to the answer through
+  ONE function, `account_row_for` (deleted `0x00010016`, blocked `0x00010017`, paused non-admin under `PausedRule::Refuse`
+  `0x00010029`, else `AccountRow::Stored`). The `0x00010029` literal now exists at one `ApiError::forbidden` site instead of two
+  (the role-refusal scan classifies by it and still reads it there; since P8 it reads the constant). Lines in `main.rs`: the two
+  duplicated chains became one mapping function plus a short call in the twin (net +4 lines, one decision instead of two).
+* **P6 (VEZHA-81 hidden-owner question).** The plan asked to make `get_caller_cluster_role_db` the one decision point and turn
+  `has_cluster_access_db`, `get_member_role_db`, `has_cluster_membership_with`, `update_cluster` and `get_cluster_my_role` into views
+  of its rank. That is NOT behaviour-preserving, so it was not done: `get_member_role_db` answers a role STRING (`Admin` for the
+  owner) and gives a grant-only holder no role, while the rank gives a grant holder Owner; `update_cluster` admits only an `Admin`
+  member (a grant holder is refused, the rank would admit); `get_caller_cluster_role_db` answers `None` for a missing cluster even to
+  a platform admin where `has_cluster_access_db` answers `true`; and `berserk_s2g2b_tests` pins a different 500 text per site
+  (`failed to check cluster membership`, `failed to load member role`, `failed to get member role`, `failed to check cluster access`).
+  What was unified: the four sites that asked `owner_standing::cluster_hidden_from_caller` and mapped its error with the same text
+  (`update_cluster`, `get_cluster_my_role`, `has_cluster_access_db`, `get_member_role_db`) call one helper,
+  `cluster_hidden_from_caller_db` (next to `get_caller_cluster_role_db`), which owns the `"failed to check cluster owner standing"`
+  mapping: four multi-line blocks became four one-line calls plus the helper (net +4 lines, the error mapping is written once).
+  `has_cluster_membership_with` keeps its direct call on purpose (its failure policy is `LookupFailure::Deny` / `Surface` on a
+  `tokio_postgres::Error`, not a 500), and the `cluster_owner_deleted_tests` source guard (`DECIDERS`, `DELEGATES`) stays green
+  unchanged because the helper's name contains `cluster_hidden_from_caller`. Left, with the reason: routing the rest through the rank
+  needs either a behaviour change (the grant-holder and missing-cluster differences above) or a second return shape; that is a
+  decision for the owner, not a refactor.
+* **P8 (run-added `ApiError` literals).** New `src/codes.rs`: named constants (one doc line each, by family) for the codes the run
+  added; 24 are used at the 29 sites that were literals in `main.rs`, and the three existing run constants
+  (`ERR_ACCOUNT_STATUS_UNAVAILABLE`, `ERR_REMOTE_SESSION_GATE_UNAVAILABLE`, `ERR_MEMBERSHIP_LOOKUP_FAILED`) moved there and are
+  re-imported in `main.rs` (`crate::ERR_...` keeps working for the tests). No value or message changed; no code written before the
+  run was touched. Two source scans read the old spelling and were adapted, not weakened: `role_refusal_log_tests::first_hex`
+  resolves `codes::NAME` through `codes::code_of` (the 403 classification, `ROLE_SITES` and `NOT_A_ROLE_GATE` still decide by the
+  numeric value), and `http_characterization_alerts_tests/vezha125.rs` accepts the constant spelling of `0x00050006`, `0x0005001B`,
+  `0x0005001E`, `0x000F0009` (`codes::name_of`; white space ignored because rustfmt wraps the call).
+  Not converted: `0x000D0014` / `0x000D0015` (an `ApiError { .. }` struct literal and a `match` with pre-run codes next to them), and
+  `auth_first.rs`, which spells `0x00010023` once more (outside `main.rs`; it could import `codes::ERR_MISSING_BEARER_TOKEN`). The
+  proposed test that every `0x...` of an `ApiError::` call is in `codes.rs` was NOT added (the pre-run codes are still literals).
+
+Gates (container `s3r2-dev`, target `/target/s3r2`, disposable Postgres `s3r2-pg`, 4 test threads; the gates ran once on the final
+tip of the three commits, not after each commit, because a cold build of the workspace takes about 10 minutes on the shared host):
+
+* `cargo fmt --all --check`: clean in the container (the one-line `mod s2_vezha146;` order diff recorded above is not in this
+  branch's files and was not touched here).
+* plain tier `cargo test --workspace --locked --no-fail-fast`: 1 579 passed, 0 failed, 1 195 ignored (floor 1 490). The first run
+  after P8 had ONE failure, `vezha125::every_update_and_delete_route_decides_through_the_one_helper` (it greps the handler text
+  for `ApiError::forbidden(0x00050006,`); fixed in the test as described under P8, nothing else was red.
+* DB tests that touch the region, alone, `--ignored`: filters `cluster_owner_deleted_tests`, `http_characterization_clusters_tests`,
+  `http_characterization_alerts_tests`, `http_characterization_streaming_tests`, `role_refusal_qa_tests`, `berserk_s2g2` (the last
+  also covers `berserk_s2g2b_tests`, which pins the per-site 500 texts of the VEZHA-81 sites): 503 passed, 0 failed.
+* clippy (`scripts/ci/clippy-gate.sh backend`, baselines not refreshed): 153 warnings in 24 groups (limits 155 / 24), nothing new.
+  The first run flagged one new `collapsible_if` in `role_refusal_log_tests::first_hex` (my edit); restructured, then clean. The
+  `role_refusal` tests were re-run after that change: 8 passed (the 9 ignored are the DB ones, which ran above before the change
+  and do not use `first_hex`).
+* swagger pin: unchanged (it is a plain-tier test and passed; no route, handler signature or response type changed).
+
+Lines: `main.rs` 24 653 -> 24 749 (+96: the new mapping and helper functions and their doc comments, the `use codes::` lines, and
+rustfmt wrapping of the longer call lines); the duplicated decisions are gone (one account mapping, one hidden-owner error mapping,
+27 named codes in the 108-line `codes.rs`). The numbers are not a line-count win: P5, P6 and P8 trade duplicated decisions and bare
+numbers for shared functions and names.
