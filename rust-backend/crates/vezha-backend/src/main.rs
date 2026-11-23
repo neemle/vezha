@@ -1241,6 +1241,25 @@ struct OidcUserInfoResponse {
     email: String,
     #[serde(default)]
     name: String,
+    /// The identity provider's `email_verified` assertion (VEZHA-70). Absent, `false`, `null`
+    /// or anything that is not a true assertion reads as `false` (fail closed): only a verified
+    /// e-mail may accept a pending cluster invitation.
+    #[serde(default, deserialize_with = "deserialize_email_verified")]
+    email_verified: bool,
+}
+
+/// `true` only for the JSON boolean `true` or the string `"true"` (some providers send the
+/// claim as a string); every other value, including a missing or malformed one, is `false`.
+fn deserialize_email_verified<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Bool(flag) => flag,
+        serde_json::Value::String(text) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    })
 }
 
 #[derive(Deserialize)]
@@ -3443,6 +3462,28 @@ CREATE TABLE IF NOT EXISTS cluster_invitations (
     invited_by_user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- VEZHA-70: a second PENDING invitation for the same (cluster, e-mail in any case) is refused
+-- (409 0x00020016, the route turns the 23505 into it) and the acceptance at sign-in looks the
+-- e-mail up. The ONE data fix of this change, kept inside this idempotent schema SQL: rows that
+-- repeat a (cluster, lower(email)) keep the OLDEST (created_at, then id) and the rest are deleted,
+-- then the unique index is created. Both run in one block: when the index cannot be created
+-- (a concurrent start-up creating it at the same moment) the whole block rolls back, a WARNING is
+-- raised and the start-up goes on; it NEVER fails the start-up. A second run deletes nothing.
+CREATE INDEX IF NOT EXISTS idx_cluster_invitations_email ON cluster_invitations (lower(email));
+DO $vezha70$
+BEGIN
+    DELETE FROM cluster_invitations d USING cluster_invitations k
+    WHERE d.cluster_id = k.cluster_id
+      AND lower(d.email) = lower(k.email)
+      AND d.id <> k.id
+      AND (k.created_at, k.id) < (d.created_at, d.id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_invitations_cluster_email
+        ON cluster_invitations (cluster_id, lower(email));
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'VEZHA-70: idx_cluster_invitations_cluster_email was NOT created and no invitation was removed (SQLSTATE %); duplicate pending invitations stay possible until the next start-up', SQLSTATE;
+END
+$vezha70$;
 
 CREATE TABLE IF NOT EXISTS alert_rule_groups (
     id UUID PRIMARY KEY,
@@ -5790,6 +5831,7 @@ async fn ensure_oidc_user_for_access_token(
     let OidcUserSync {
         user: stored,
         admin_unverified,
+        accepted_invitations,
     } = synced;
 
     // The mirror in the store holds the STORED flag: when the admin role could not be
@@ -5797,6 +5839,13 @@ async fn ensure_oidc_user_for_access_token(
     let mut store = state.store.write().await;
     store.users_by_email.insert(stored.email.clone(), stored.id);
     store.users.insert(stored.id, stored.clone());
+    for (cluster_id, role) in accepted_invitations {
+        store
+            .cluster_members
+            .entry(cluster_id)
+            .or_default()
+            .insert(stored.id, role);
+    }
     drop(store);
 
     // What THIS request may do: an unverified admin claim grants no elevation, whatever
@@ -5817,6 +5866,9 @@ struct OidcUserSync {
     /// `verify_admin_role` gave no decision (`AdminVerdict::Unknown` or `NoClaim`): the request is not
     /// elevated and the stored flag was not written.
     admin_unverified: bool,
+    /// The memberships a pending invitation just became at this sign-in (VEZHA-70):
+    /// `(cluster_id, role)`, to mirror into the store. Empty almost always.
+    accepted_invitations: Vec<(Uuid, String)>,
 }
 
 async fn fetch_oidc_profile(
@@ -5889,9 +5941,11 @@ async fn ensure_oidc_user_db(
                 .map_err(|e| db_error("sync admin role", e))?;
             user.is_admin = kc_admin;
         }
+        let accepted_invitations = accept_pending_invitations(client, &user, profile).await;
         return Ok(OidcUserSync {
             user,
             admin_unverified: verdict.decided().is_none(),
+            accepted_invitations,
         });
     }
 
@@ -5950,11 +6004,89 @@ async fn ensure_oidc_user_db(
     let user = load_user_by_email(client, &profile.email)
         .await?
         .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
+    let accepted_invitations = accept_pending_invitations(client, &user, profile).await;
     Ok(OidcUserSync {
         user,
         admin_unverified,
+        accepted_invitations,
     })
 }
+
+/// VEZHA-70: turns every PENDING invitation addressed to the signed-in user's VERIFIED e-mail
+/// into a cluster membership with the invited role, and consumes the invitation, in ONE
+/// statement (a data-modifying CTE, so all or nothing, and safe against a parallel sign-in:
+/// the `(cluster_id, user_id)` key makes a second accept an update of the same row).
+///
+/// * Only when the identity provider asserted `email_verified = true` for this token (a
+///   missing or false claim does nothing: the invitation stays pending) and the account is
+///   neither blocked nor deleted (checked here and again inside the statement).
+/// * An existing membership of the same cluster keeps the HIGHER role (never downgrades);
+///   an invitation whose role is not a grantable one (`Viewer`, `Manager`, `Admin`) is left
+///   alone, so no invitation can ever make an Owner.
+/// * It never fails the sign-in: any database error is logged at warn with the user id and the
+///   SQLSTATE only (never the e-mail, never the server's message) and the answer is empty;
+///   the invitation stays pending and the next request tries again.
+async fn accept_pending_invitations(
+    client: &tokio_postgres::Client,
+    user: &User,
+    profile: &OidcUserInfoResponse,
+) -> Vec<(Uuid, String)> {
+    if !profile.email_verified || user.blocked_at.is_some() || user.deleted_at.is_some() {
+        return Vec::new();
+    }
+    match client
+        .query(ACCEPT_PENDING_INVITATIONS_SQL, &[&user.id, &profile.email])
+        .await
+    {
+        Ok(rows) => rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<_, Uuid>("cluster_id"),
+                    row.get::<_, String>("role"),
+                )
+            })
+            .collect(),
+        Err(err) => {
+            warn!(
+                user_id = %user.id,
+                sqlstate = err.code().map(|code| code.code()).unwrap_or("none"),
+                "accepting pending cluster invitations failed; the sign-in goes on"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The acceptance statement (VEZHA-70). `$1` the user id, `$2` the verified, lower-cased
+/// e-mail of the token. Rank: lower is higher (Owner 1, Admin 2, Manager 3, Viewer 4).
+const ACCEPT_PENDING_INVITATIONS_SQL: &str = "\
+WITH me AS ( \
+    SELECT id FROM app_users \
+    WHERE id = $1 AND blocked_at IS NULL AND deleted_at IS NULL \
+), pending AS ( \
+    SELECT DISTINCT ON (i.cluster_id) i.cluster_id, i.role \
+    FROM cluster_invitations i CROSS JOIN me \
+    WHERE lower(i.email) = lower($2) AND i.role IN ('Admin', 'Manager', 'Viewer') \
+    ORDER BY i.cluster_id, \
+             CASE i.role WHEN 'Admin' THEN 2 WHEN 'Manager' THEN 3 ELSE 4 END, \
+             i.created_at, i.id \
+), granted AS ( \
+    INSERT INTO cluster_members (cluster_id, user_id, role) \
+    SELECT p.cluster_id, me.id, p.role FROM pending p CROSS JOIN me \
+    ON CONFLICT (cluster_id, user_id) DO UPDATE SET role = CASE \
+        WHEN (CASE EXCLUDED.role WHEN 'Owner' THEN 1 WHEN 'Admin' THEN 2 \
+                                 WHEN 'Manager' THEN 3 WHEN 'Viewer' THEN 4 ELSE 9 END) \
+           < (CASE cluster_members.role WHEN 'Owner' THEN 1 WHEN 'Admin' THEN 2 \
+                                        WHEN 'Manager' THEN 3 WHEN 'Viewer' THEN 4 ELSE 9 END) \
+        THEN EXCLUDED.role ELSE cluster_members.role END \
+    RETURNING cluster_id, role \
+), consumed AS ( \
+    DELETE FROM cluster_invitations c USING me \
+    WHERE lower(c.email) = lower($2) AND c.role IN ('Admin', 'Manager', 'Viewer') \
+    RETURNING c.id \
+) \
+SELECT cluster_id, role FROM granted";
 
 async fn load_legacy_user_by_email(
     client: &tokio_postgres::Client,
@@ -5999,6 +6131,7 @@ async fn ensure_oidc_user_in_memory(
             return Ok(OidcUserSync {
                 user: user.clone(),
                 admin_unverified,
+                accepted_invitations: Vec::new(),
             });
         }
     }
@@ -6023,6 +6156,7 @@ async fn ensure_oidc_user_in_memory(
     Ok(OidcUserSync {
         user,
         admin_unverified,
+        accepted_invitations: Vec::new(),
     })
 }
 
@@ -23929,6 +24063,7 @@ mod tests {
             sub: "subject".to_string(),
             email: "user@example.com".to_string(),
             name: "Jane OIDC".to_string(),
+            email_verified: false,
         };
 
         assert_eq!(oidc_display_name(&profile), "Jane OIDC");
@@ -23940,6 +24075,7 @@ mod tests {
             sub: "subject".to_string(),
             email: "user@example.com".to_string(),
             name: String::new(),
+            email_verified: false,
         };
 
         assert_eq!(oidc_display_name(&profile), "user@example.com");

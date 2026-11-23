@@ -3,14 +3,15 @@ POST /api/clusters/{cluster_id}/members
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 > body: {"email":"pending@vezha.test","role":"Viewer"}
 
-200 OK
+409 Conflict
 content-type: application/json
 
 {
-  "invited": true
+  "code": "0x00020016",
+  "error": "invitation already pending for this email"
 }
 
 database rows, before -> after the call:
   members of cluster A: 5 -> 5
-  invitations of cluster A: 1 -> 2
+  invitations of cluster A: 1 -> 1
   audit rows of cluster A: 2 -> 2
