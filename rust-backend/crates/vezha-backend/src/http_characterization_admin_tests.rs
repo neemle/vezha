@@ -161,8 +161,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a bug --------------------------------------------------
     (
-        "delete_customer_keycloak_*_fails_after_the_row_is_tombstoned / block_customer_keycloak_*_fails_after_the_row_is_blocked / unblock_customer_keycloak_*",
-        "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success (VEZHA-80; the pool connection held across both Keycloak calls was VEZHA-97: given back before the first call, proved by the parked-call tests below)",
+        "delete_customer_keycloak_*_fails_and_the_row_stays_live / block_customer_keycloak_*_fails_and_the_row_stays_unblocked / unblock_customer_keycloak_*",
+        "(VEZHA-80, an orchestrator default pending the owner's veto; TESTING.md 'Customer block / unblock / delete ask Keycloak first') block, unblock and delete now call Keycloak FIRST and write app_users only after it answered success: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is the same 500 and the row is UNCHANGED, so a retry works and a failed delete can be retried until it completes. What is left: no transaction spans the two systems, so if the process dies between the Keycloak call and the write, Keycloak is ahead of the database and the retry brings the database along (a Keycloak 404 counts as success); the Keycloak call is made before the row is known to still be there at the write (a promotion to admin in that window is the 403 / 404 after the call). A Keycloak 404 is treated as success (the pool connection is not held across the Keycloak calls, VEZHA-97: proved by the parked-call tests below)",
     ),
     (
         "a_token_issued_before_a_role_change_still_decides_until_it_is_refreshed (dedicated test, no snapshot) / update_user_role_promotes_a_user",
@@ -1526,7 +1526,7 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::Ok)
             .own_db()
             .probes(CUSTOMER_PROBES),
-        case("block_customer_keycloak_token_endpoint_fails_after_the_row_is_blocked", "POST", CUSTOMER_BLOCK)
+        case("block_customer_keycloak_token_endpoint_fails_and_the_row_stays_unblocked", "POST", CUSTOMER_BLOCK)
             .bearer_of(Admin)
             .kc(AdminMode::TokenStatus(500))
             .own_db()
@@ -1536,7 +1536,7 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::TokenStatus(401))
             .own_db()
             .probes(CUSTOMER_PROBES),
-        case("block_customer_keycloak_user_call_fails_after_the_row_is_blocked", "POST", CUSTOMER_BLOCK)
+        case("block_customer_keycloak_user_call_fails_and_the_row_stays_unblocked", "POST", CUSTOMER_BLOCK)
             .bearer_of(Admin)
             .kc(AdminMode::UsersStatus(500))
             .own_db()
@@ -1576,7 +1576,7 @@ fn customer_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
             .own_db(),
-        case("unblock_customer_keycloak_user_call_fails_after_the_row_is_unblocked", "POST", CUSTOMER_UNBLOCK)
+        case("unblock_customer_keycloak_user_call_fails_and_the_row_stays_blocked", "POST", CUSTOMER_UNBLOCK)
             .bearer_of(Admin)
             .kc(AdminMode::UsersStatus(500))
             .own_db()
@@ -1656,7 +1656,7 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::Ok)
             .own_db()
             .probes(&[P_DELETED, P_USERS]),
-        case("delete_customer_keycloak_token_endpoint_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)
+        case("delete_customer_keycloak_token_endpoint_fails_and_the_row_stays_live", "DELETE", CUSTOMER)
             .bearer_of(Admin)
             .kc(AdminMode::TokenStatus(500))
             .own_db()
@@ -1666,7 +1666,7 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::TokenStatus(401))
             .own_db()
             .probes(&[P_DELETED, P_USERS]),
-        case("delete_customer_keycloak_user_call_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)
+        case("delete_customer_keycloak_user_call_fails_and_the_row_stays_live", "DELETE", CUSTOMER)
             .bearer_of(Admin)
             .kc(AdminMode::UsersStatus(500))
             .own_db()
@@ -3228,7 +3228,7 @@ async fn answer_held_at_the_row_lock(
 
 /// A second block that meets a failing Keycloak answers exactly what a first block answers in the
 /// same situation (status, content type, body), makes the same calls, and still leaves the first
-/// time in the row (the row is written before Keycloak is asked, as for a first block).
+/// time in the row (VEZHA-80: a failing Keycloak writes nothing, for a first block either).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_repeated_block_meets_a_failing_keycloak_like_a_first_block_and_keeps_the_first_time() {
@@ -3272,10 +3272,24 @@ async fn a_repeated_block_meets_a_failing_keycloak_like_a_first_block_and_keeps_
             blocked_at_is_first_block(&built, blocked).await,
             "{mode:?}: the first time survived the failed repeat"
         );
-        assert!(
-            blocked_at_is_just_now(&built, outsider).await,
-            "{mode:?}: the first block of the other customer was written before Keycloak failed"
-        );
+        // VEZHA-80: Keycloak first. A Keycloak 404 counts as success (the row follows); every
+        // failure writes nothing.
+        if mode == AdminMode::UsersStatus(404) {
+            assert!(
+                blocked_at_is_just_now(&built, outsider).await,
+                "{mode:?}: the first block of the other customer is written after Keycloak's 404"
+            );
+        } else {
+            assert_eq!(
+                scalar(
+                    &built,
+                    "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{outsider_user_id}'"
+                )
+                .await,
+                "true",
+                "{mode:?}: the first block of the other customer was NOT written, Keycloak failed"
+            );
+        }
     }
 }
 
@@ -3348,7 +3362,14 @@ async fn a_block_and_the_writer_it_waits_for_leave_a_coherent_row() {
         "(a) {}",
         answer.text()
     );
-    assert!(keycloak_calls(&built).is_empty(), "(a) no Keycloak call");
+    // VEZHA-80: the identity provider is asked BEFORE the row is written, so a customer deleted
+    // between the read and the write (here by an outside session; the handlers' own deletes
+    // are serialised by the per-customer lock) is the 404 AFTER the Keycloak calls
+    assert_eq!(
+        keycloak_calls(&built),
+        vec!["POST token".to_string(), "PUT <user>".to_string()],
+        "(a) Keycloak was asked first"
+    );
     assert_eq!(
         scalar(
             &built,
@@ -3488,10 +3509,10 @@ fn the_block_handler_keeps_an_existing_blocked_at_in_its_one_statement_and_unblo
     );
     assert!(
         update
-            < block
+            > block
                 .find("get_keycloak_admin_token")
                 .expect("the Keycloak admin token call"),
-        "the row is written before Keycloak is asked"
+        "the row is written after Keycloak answered (VEZHA-80)"
     );
     assert!(
         unblock.contains("UPDATE app_users SET blocked_at = NULL \\\n"),
@@ -4475,36 +4496,49 @@ fn the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call
             !body.contains("_pool_guard"),
             "{handler}: a binding that lives to the end of the handler"
         );
+        // VEZHA-80: the read before Keycloak is `customer_is_actionable` (its own connection,
+        // given back on return); the handler takes ONE connection itself, for the UPDATE that
+        // comes AFTER both Keycloak calls, inside a block that has closed by the end.
         assert_eq!(
             body.matches("pool.get()").count(),
             1,
-            "{handler}: one connection, for the one UPDATE, and none after Keycloak"
+            "{handler}: one connection, for the one UPDATE, taken after Keycloak"
         );
         let keycloak = body
             .find("get_keycloak_admin_token(")
             .unwrap_or_else(|| panic!("{handler}: the Keycloak admin token call"));
         let taken = body.find("pool.get()").unwrap();
-        assert!(taken < keycloak, "{handler}: the row is written first");
-        let depth: i32 = body[taken..keycloak]
-            .chars()
-            .map(|c| match c {
-                '{' => 1,
-                '}' => -1,
-                _ => 0,
-            })
-            .sum();
         assert!(
-            depth < 0,
-            "{handler}: the scope that holds the connection is still open at the first Keycloak call"
+            keycloak < taken,
+            "{handler}: Keycloak is asked first, the row is written after"
+        );
+        assert!(
+            body[taken..].contains("};"),
+            "{handler}: the connection is taken inside a block that closes before the answer"
+        );
+        assert!(
+            body.find("lock_customer_action(")
+                .is_some_and(|lock| lock < keycloak),
+            "{handler}: the per-customer lock is taken before Keycloak is asked"
         );
     }
+    let helper_from = main
+        .find("async fn customer_is_actionable(")
+        .expect("customer_is_actionable moved or renamed");
+    let helper = &main[helper_from..];
+    let helper = &helper[..helper.find("\n}\n").unwrap()];
+    assert_eq!(
+        helper.matches("pool.get()").count(),
+        1,
+        "the read before Keycloak takes one connection and returns it with the answer"
+    );
 }
 
 /// Runs `method route` as the platform admin with the stub's Keycloak call of `point` PARKED
 /// (arrived, recorded, unanswered), and proves, while it is parked:
 ///
-/// * the handler's UPDATE is done and the Keycloak calls are those of the handler so far (the
-///   order of effects: database, then Keycloak);
+/// * the handler's UPDATE is NOT yet done (VEZHA-80: Keycloak first) and the Keycloak calls are those of the handler so far (the
+///   order of effects: Keycloak, then database);
 /// * another request that needs the database (the customer list) is served promptly;
 /// * the handler keeps no share of the pool's connection: when the pool replaces its connection
 ///   meanwhile, the old one is released at once (a handler that kept its `PgConn` would keep it
@@ -4537,8 +4571,8 @@ async fn keycloak_call_parked_pins_no_connection(
         );
         assert_eq!(
             scalar(&built, effect_sql).await,
-            "true",
-            "{label}: the row was written before Keycloak was asked"
+            "false",
+            "{label}: the row is written only after Keycloak answered (VEZHA-80)"
         );
 
         let listed = tokio::time::timeout(
@@ -4635,6 +4669,300 @@ async fn a_delete_parked_in_keycloak_holds_no_connection_and_the_database_stays_
         )
         .await;
     }
+}
+
+// ---- VEZHA-80: the identity provider first, the database second -----------------------------
+
+/// For block, unblock and delete and every failure mode of the stub's Keycloak admin API (token
+/// endpoint 500 / 401, user call 500, provider unreachable): the answer is the identity-provider
+/// failure (500), the row is UNCHANGED, and after the stub recovers the SAME request completes
+/// (204, the row changed, the calls are the two of a first try). A delete is retried until it
+/// completes and then answers 404 as before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_customer_action_that_fails_in_keycloak_changes_nothing_and_its_retry_completes() {
+    assert_clean_environment();
+    let actions: [(&str, &str, &str, &str); 3] = [
+        (
+            "POST",
+            CUSTOMER_BLOCK,
+            "SELECT (blocked_at IS NOT NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+            "PUT <user>",
+        ),
+        (
+            "POST",
+            CUSTOMER_UNBLOCK,
+            "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{blocked_user_id}'",
+            "PUT <user>",
+        ),
+        (
+            "DELETE",
+            CUSTOMER,
+            "SELECT (deleted_at IS NOT NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+            "DELETE <user>",
+        ),
+    ];
+    let modes = [
+        AdminMode::TokenStatus(500),
+        AdminMode::TokenStatus(401),
+        AdminMode::UsersStatus(500),
+        AdminMode::Unreachable,
+    ];
+    for (method, route, effect_sql, user_call) in actions {
+        for mode in modes {
+            let label = format!("{method} {route} with Keycloak {mode:?}");
+            // a fresh app per try: `Unreachable` assumes an empty JWKS cache
+            let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+            built.app.stub.set_admin_mode(mode);
+            built.app.stub.clear_admin_calls();
+            let failed = call(&built, Some(Who::Admin), method, route, None).await;
+            assert_eq!(
+                failed.status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{label}: {}",
+                failed.text()
+            );
+            assert!(code_of(&failed).is_some(), "{label}: {}", failed.text());
+            assert_eq!(
+                scalar(&built, effect_sql).await,
+                "false",
+                "{label}: nothing is stored after a Keycloak failure"
+            );
+
+            built.app.stub.set_admin_mode(AdminMode::Ok);
+            built.app.stub.clear_admin_calls();
+            let retried = call(&built, Some(Who::Admin), method, route, None).await;
+            assert_eq!(
+                retried.status,
+                StatusCode::NO_CONTENT,
+                "{label}, retried: {}",
+                retried.text()
+            );
+            assert_eq!(
+                scalar(&built, effect_sql).await,
+                "true",
+                "{label}: the retry completes the operation"
+            );
+            assert_eq!(
+                keycloak_calls(&built),
+                vec!["POST token".to_string(), user_call.to_string()],
+                "{label}: the calls of the retry"
+            );
+            if method == "DELETE" {
+                let again = call(&built, Some(Who::Admin), method, route, None).await;
+                assert_eq!(
+                    again.status,
+                    StatusCode::NOT_FOUND,
+                    "{label}: {}",
+                    again.text()
+                );
+            }
+        }
+    }
+}
+
+/// Keycloak answers 404 for the user (it never knew it, or it is already gone): still a success
+/// for the three operations, and the row follows (the retry of a delete whose first try died
+/// between the two steps ends here).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_keycloak_404_still_lets_the_database_follow_for_block_unblock_and_delete() {
+    assert_clean_environment();
+    for (method, route, effect_sql) in [
+        (
+            "POST",
+            CUSTOMER_BLOCK,
+            "SELECT (blocked_at IS NOT NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+        ),
+        (
+            "POST",
+            CUSTOMER_UNBLOCK,
+            "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{blocked_user_id}'",
+        ),
+        (
+            "DELETE",
+            CUSTOMER,
+            "SELECT (deleted_at IS NOT NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+        ),
+    ] {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        built.app.stub.set_admin_mode(AdminMode::UsersStatus(404));
+        let answer = call(&built, Some(Who::Admin), method, route, None).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::NO_CONTENT,
+            "{method} {route}: {}",
+            answer.text()
+        );
+        assert_eq!(scalar(&built, effect_sql).await, "true", "{method} {route}");
+    }
+}
+
+/// The guards stay in front and make no Keycloak call: yourself (400), another platform admin
+/// (403), an unknown customer (404), a deleted one (404), for block / delete; unknown and deleted
+/// for unblock. Nothing is stored.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_customer_action_guards_make_no_keycloak_call() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    built.app.stub.set_admin_mode(AdminMode::Ok);
+    built.app.stub.clear_admin_calls();
+    let unknown = "00000000-0000-4000-8000-00000000dead";
+    for (method, route, status) in [
+        (
+            "POST",
+            "/api/platform-admin/customers/{platform_admin_user_id}/block".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "DELETE",
+            "/api/platform-admin/customers/{platform_admin_user_id}".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/api/platform-admin/customers/{second_admin_user_id}/block".to_string(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "DELETE",
+            "/api/platform-admin/customers/{second_admin_user_id}".to_string(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            format!("/api/platform-admin/customers/{unknown}/block"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "POST",
+            format!("/api/platform-admin/customers/{unknown}/unblock"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "DELETE",
+            format!("/api/platform-admin/customers/{unknown}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "POST",
+            "/api/platform-admin/customers/{deleted_user_id}/block".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "POST",
+            "/api/platform-admin/customers/{deleted_user_id}/unblock".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "DELETE",
+            "/api/platform-admin/customers/{deleted_user_id}".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let answer = call(&built, Some(Who::Admin), method, &route, None).await;
+        assert_eq!(answer.status, status, "{method} {route}: {}", answer.text());
+    }
+    assert_eq!(
+        keycloak_calls(&built),
+        Vec::<String>::new(),
+        "a refused action asks the identity provider nothing"
+    );
+}
+
+/// Two deletes of one customer at once: the per-customer lock makes the second one see the
+/// tombstone of the first, so it is the 404 and makes NO Keycloak call (without the lock both
+/// would call Keycloak); the first one is the 204. The same with a failing Keycloak: both
+/// answer 500 (one after the other) and the row is untouched.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_deletes_of_one_customer_at_once_call_keycloak_once() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    built.app.stub.set_admin_mode(AdminMode::Ok);
+    built.app.stub.clear_admin_calls();
+    let answers = futures_util::future::join_all(
+        (0..2).map(|_| call(&built, Some(Who::Admin), "DELETE", CUSTOMER, None)),
+    )
+    .await;
+    let mut statuses: Vec<u16> = answers.iter().map(|a| a.status.as_u16()).collect();
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        vec![204, 404],
+        "{:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        keycloak_calls(&built),
+        vec!["POST token".to_string(), "DELETE <user>".to_string()],
+        "one token and one delete: the loser never reached Keycloak"
+    );
+
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    built.app.stub.set_admin_mode(AdminMode::UsersStatus(500));
+    let answers = futures_util::future::join_all(
+        (0..2).map(|_| call(&built, Some(Who::Admin), "DELETE", CUSTOMER, None)),
+    )
+    .await;
+    for answer in &answers {
+        assert_eq!(
+            answer.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            answer.text()
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (deleted_at IS NULL)::text FROM app_users WHERE id = '{outsider_user_id}'"
+        )
+        .await,
+        "true"
+    );
+}
+
+/// Plain tier: the per-customer lock excludes a second holder of the SAME customer, lets another
+/// customer through, and leaves no entry behind once the holders are gone.
+#[tokio::test]
+async fn the_customer_action_lock_is_per_customer_and_cleans_up() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let held = super::lock_customer_action(a).await;
+    // another customer is not held up
+    let other = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::lock_customer_action(b),
+    )
+    .await
+    .expect("a lock of another customer is free");
+    // the same customer is
+    let waiting = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        super::lock_customer_action(a),
+    )
+    .await;
+    assert!(waiting.is_err(), "the same customer's lock is held");
+    drop(held);
+    let again = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::lock_customer_action(a),
+    )
+    .await
+    .expect("free after the holder let go");
+    drop(again);
+    drop(other);
+    let map = super::CUSTOMER_ACTION_LOCKS
+        .get()
+        .expect("initialised")
+        .lock()
+        .unwrap();
+    assert!(
+        !map.contains_key(&a) && !map.contains_key(&b),
+        "no entry is left behind"
+    );
 }
 
 /// `stream_admin_dashboard` is owned by the streaming suite (VEZHA-48): it is a
