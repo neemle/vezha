@@ -313,3 +313,39 @@ fn timestamp_extremes_do_not_panic_and_are_stale() {
     assert_eq!(receiver.verify_at("s", &far, NOW), Err(AuthError::Stale));
     assert_eq!(receiver.replay_len(), 0);
 }
+
+/// One message from a keyed sender whose clock runs 30 s fast (accepted: inside the window) must
+/// not make the receiver refuse honest traffic. The memory used to be purged and evicted in ARRIVAL
+/// order: the fast message sat at the front, and when the memory filled it was evicted and its
+/// FUTURE timestamp became the low-water mark, so every honest message after it was `Stale` (101 of
+/// 200 here, with a capacity of 100). Expiry and eviction now take the smallest timestamp.
+#[test]
+fn a_message_dated_ahead_of_the_clock_does_not_make_honest_traffic_stale() {
+    let a = NatsAuth::with_capacity(KEY.to_vec(), 100);
+    let fast = a.sign_at("s", b"x", NOW + 30_000, [255u8; 16]);
+    assert!(a.verify_at("s", &fast, NOW).is_ok());
+    let mut honest = Vec::new();
+    for i in 0..200u32 {
+        let mut n = [0u8; 16];
+        n[..4].copy_from_slice(&i.to_be_bytes());
+        let ts = NOW + 1 + u64::from(i);
+        let wire = a.sign_at("s", b"y", ts, n);
+        assert!(
+            a.verify_at("s", &wire, ts).is_ok(),
+            "honest message {i} refused after a fast-clock message"
+        );
+        honest.push((ts, wire));
+    }
+    // the bound still holds and no replay is accepted: the fast message and the recent honest ones are
+    // replays, the old evicted ones are stale
+    let (last_ts, last) = honest.last().unwrap();
+    assert_eq!(a.verify_at("s", last, *last_ts), Err(AuthError::Replayed));
+    assert_eq!(
+        a.verify_at("s", &fast, *last_ts),
+        Err(AuthError::Replayed),
+        "the fast message is still remembered"
+    );
+    let (_, first) = &honest[0];
+    assert_eq!(a.verify_at("s", first, *last_ts), Err(AuthError::Stale));
+    assert!(a.replay_len() <= 100, "bounded: {}", a.replay_len());
+}
