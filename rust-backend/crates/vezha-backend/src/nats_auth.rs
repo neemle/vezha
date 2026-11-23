@@ -19,6 +19,21 @@
 //! (another agent, another session, the reply path instead of the command path). The 60 byte
 //! overhead is the only size change.
 //!
+//! The REPLY subject of a command (the NATS reply header: where the ingress sends the answer) is
+//! bound too, without changing the layout above: a message published WITH a reply subject is
+//! MACed under a second domain tag and carries `len(reply) u32 BE | reply` after the subject:
+//!
+//! ```text
+//! mac = HMAC-SHA256(key, "vezha-nats-v1r\0" | len(subject) | subject | len(reply) u32 BE | reply
+//!                        | timestamp | nonce | payload)
+//! ```
+//!
+//! A receiver verifies with the reply subject the message arrived with (none when there was
+//! none), so a signed command re-published with another reply subject, with one added or with
+//! the reply removed does not verify: an attacker cannot redirect the answer (the terminal or
+//! container output of a command) to an inbox it listens on. Messages without a reply keep the
+//! original MAC input byte for byte.
+//!
 //! # Verification ([`NatsAuth::verify_at`])
 //!
 //! In this order, the first failure drops the message:
@@ -36,14 +51,27 @@
 //! (it can no longer be told from a replay). So the bound never opens a replay hole; under an
 //! overload the price is a refused old message, never an accepted replayed one.
 //!
-//! The sender's timestamp is strictly increasing per process (`max(now, last + 1)`).
+//! The sender's timestamp is `max(now, last timestamp of this process)`: NON-DECREASING, never
+//! ahead of the wall clock. It used to be strictly increasing (`max(now, last + 1)`), which capped
+//! a process at 1000 signed messages a second: above that the timestamps ran ahead of the wall
+//! clock and after about a minute every receiver refused everything as stale. Uniqueness is the
+//! nonce's job (16 random bytes), not the timestamp's: two messages of the same millisecond
+//! verify and are remembered as two entries. The low-water mark above only refuses a message
+//! dated at or before an EVICTED entry, which with equal timestamps can include a new message of
+//! the same millisecond (a full memory cannot tell it from the evicted one, so it refuses: the
+//! price is a refusal, never an accepted replay).
 //!
 //! # Unset key
 //!
-//! With no `NATS_MESSAGE_KEY` nothing changes on the wire and ONE startup warn says so
-//! ([`install`]). `NATS_REQUIRE_SIGNED=true` without a key fails the startup. With a key the
-//! receivers FAIL CLOSED: an unsigned message is dropped (one rate-limited warn, never the
+//! With no `NATS_MESSAGE_KEY` nothing changes on the wire for plain messages and ONE startup warn
+//! says so ([`install`]). `NATS_REQUIRE_SIGNED=true` without a key fails the startup. With a key
+//! the receivers FAIL CLOSED: an unsigned message is dropped (one rate-limited warn, never the
 //! payload or the key).
+//!
+//! An UNKEYED receiver drops every message that starts with the envelope magic `VZN1`
+//! ([`open_reply_with`]): a keyed peer is talking to it (a mixed deployment), and handing the 60
+//! byte envelope on as the payload would write it into an agent's terminal or VNC input and fail
+//! to parse as JSON anywhere else. One warn per minute, with the number held back.
 //!
 //! The module also holds [`NatsSettings`]: the key and the connection options (user and password,
 //! token, credentials file, TLS) read through the application config, and the URL stripped of its
@@ -83,6 +111,7 @@ const WARN_INTERVAL_MS: u64 = 60_000;
 const SUBJECT_LOG_MAX: usize = 80;
 
 const MAC_DOMAIN: &[u8] = b"vezha-nats-v1\0";
+const MAC_DOMAIN_REPLY: &[u8] = b"vezha-nats-v1r\0";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -204,12 +233,29 @@ impl NatsAuth {
         }
     }
 
-    fn mac(&self, subject: &str, ts: u64, nonce: &[u8; NONCE_LEN], payload: &[u8]) -> HmacSha256 {
+    fn mac(
+        &self,
+        subject: &str,
+        reply: Option<&str>,
+        ts: u64,
+        nonce: &[u8; NONCE_LEN],
+        payload: &[u8],
+    ) -> HmacSha256 {
         // HMAC takes a key of any length
         let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC accepts any key length");
-        mac.update(MAC_DOMAIN);
+        // a second domain tag for a message with a reply subject: the two MAC inputs can never
+        // be confused, and a message without a reply keeps its original input
+        mac.update(if reply.is_some() {
+            MAC_DOMAIN_REPLY
+        } else {
+            MAC_DOMAIN
+        });
         mac.update(&(subject.len() as u32).to_be_bytes());
         mac.update(subject.as_bytes());
+        if let Some(reply) = reply {
+            mac.update(&(reply.len() as u32).to_be_bytes());
+            mac.update(reply.as_bytes());
+        }
         mac.update(&ts.to_be_bytes());
         mac.update(nonce);
         mac.update(payload);
@@ -217,29 +263,26 @@ impl NatsAuth {
     }
 
     /// Wraps `payload` for `subject`.
+    #[cfg(test)]
     pub(crate) fn sign(&self, subject: &str, payload: &[u8]) -> Vec<u8> {
+        self.sign_reply(subject, None, payload)
+    }
+
+    /// Wraps `payload` for `subject` published with the reply subject `reply` (bound by the MAC).
+    pub(crate) fn sign_reply(&self, subject: &str, reply: Option<&str>, payload: &[u8]) -> Vec<u8> {
         let mut nonce = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce);
-        self.sign_at(subject, payload, self.next_ts(now_ms()), nonce)
+        self.sign_at_reply(subject, reply, payload, self.next_ts(now_ms()), nonce)
     }
 
-    /// Strictly increasing timestamp per process.
-    fn next_ts(&self, now: u64) -> u64 {
-        let mut prev = self.last_ts.load(Ordering::Relaxed);
-        loop {
-            let next = now.max(prev.saturating_add(1));
-            match self.last_ts.compare_exchange_weak(
-                prev,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => prev = actual,
-            }
-        }
+    /// The timestamp of the next message: the wall clock, never below an earlier timestamp of
+    /// this process (non-decreasing). NOT forced to increase: the nonce makes a message unique,
+    /// and a forced increase ran the timestamps ahead of the clock above 1000 messages a second.
+    pub(crate) fn next_ts(&self, now: u64) -> u64 {
+        self.last_ts.fetch_max(now, Ordering::Relaxed).max(now)
     }
 
+    #[cfg(test)]
     pub(crate) fn sign_at(
         &self,
         subject: &str,
@@ -247,8 +290,19 @@ impl NatsAuth {
         ts: u64,
         nonce: [u8; NONCE_LEN],
     ) -> Vec<u8> {
+        self.sign_at_reply(subject, None, payload, ts, nonce)
+    }
+
+    pub(crate) fn sign_at_reply(
+        &self,
+        subject: &str,
+        reply: Option<&str>,
+        payload: &[u8],
+        ts: u64,
+        nonce: [u8; NONCE_LEN],
+    ) -> Vec<u8> {
         let tag = self
-            .mac(subject, ts, &nonce, payload)
+            .mac(subject, reply, ts, &nonce, payload)
             .finalize()
             .into_bytes();
         let mut out = Vec::with_capacity(ENVELOPE_OVERHEAD + payload.len());
@@ -261,13 +315,35 @@ impl NatsAuth {
     }
 
     /// Verifies `bytes` received on `subject`; the payload it carries, or why it is dropped.
+    #[cfg(test)]
     pub(crate) fn verify<'a>(&self, subject: &str, bytes: &'a [u8]) -> Result<&'a [u8], AuthError> {
-        self.verify_at(subject, bytes, now_ms())
+        self.verify_reply(subject, None, bytes)
     }
 
+    /// [`Self::verify`] for a message that arrived with the reply subject `reply` (none: without).
+    pub(crate) fn verify_reply<'a>(
+        &self,
+        subject: &str,
+        reply: Option<&str>,
+        bytes: &'a [u8],
+    ) -> Result<&'a [u8], AuthError> {
+        self.verify_at_reply(subject, reply, bytes, now_ms())
+    }
+
+    #[cfg(test)]
     pub(crate) fn verify_at<'a>(
         &self,
         subject: &str,
+        bytes: &'a [u8],
+        now: u64,
+    ) -> Result<&'a [u8], AuthError> {
+        self.verify_at_reply(subject, None, bytes, now)
+    }
+
+    pub(crate) fn verify_at_reply<'a>(
+        &self,
+        subject: &str,
+        reply: Option<&str>,
         bytes: &'a [u8],
         now: u64,
     ) -> Result<&'a [u8], AuthError> {
@@ -280,7 +356,7 @@ impl NatsAuth {
         let tag = &bytes[4 + TS_LEN + NONCE_LEN..ENVELOPE_OVERHEAD];
         let payload = &bytes[ENVELOPE_OVERHEAD..];
         // constant time (subtle under the hood)
-        self.mac(subject, ts, &nonce, payload)
+        self.mac(subject, reply, ts, &nonce, payload)
             .verify_slice(tag)
             .map_err(|_| AuthError::BadSignature)?;
         if ts.abs_diff(now) > FRESHNESS_WINDOW_MS {
@@ -389,21 +465,58 @@ pub(crate) fn global() -> Option<&'static NatsAuth> {
 
 /// What goes on the wire for `payload` on `subject`: the envelope when signing is on.
 pub(crate) fn seal_with(auth: Option<&NatsAuth>, subject: &str, payload: Vec<u8>) -> Bytes {
+    seal_reply_with(auth, subject, None, payload)
+}
+
+/// [`seal_with`] for a message published with the reply subject `reply` (bound by the MAC).
+pub(crate) fn seal_reply_with(
+    auth: Option<&NatsAuth>,
+    subject: &str,
+    reply: Option<&str>,
+    payload: Vec<u8>,
+) -> Bytes {
     match auth {
-        Some(auth) => auth.sign(subject, &payload).into(),
+        Some(auth) => auth.sign_reply(subject, reply, &payload).into(),
         None => payload.into(),
     }
 }
 
 /// The payload of a message received on `subject`, or `None` (dropped, one bounded warn) when
-/// signing is on and the message does not verify. With signing off: the bytes as they are.
+/// signing is on and the message does not verify. With signing off: the bytes as they are, except
+/// that a message starting with the envelope magic is dropped (see [`open_reply_with`]).
 pub(crate) fn open_with<'a>(
     auth: Option<&NatsAuth>,
     subject: &str,
     bytes: &'a [u8],
 ) -> Option<&'a [u8]> {
-    let Some(auth) = auth else { return Some(bytes) };
-    match auth.verify(subject, bytes) {
+    open_reply_with(auth, subject, None, bytes)
+}
+
+/// Warn gate of the unkeyed receiver (a keyed peer's envelope arrived).
+static UNKEYED_GATE: AtomicGate = AtomicGate::new();
+
+/// [`open_with`] for a message that arrived with the reply subject `reply`.
+///
+/// With signing OFF the bytes are the payload, EXCEPT a message that starts with the envelope
+/// magic `VZN1`: that is a signed message of a keyed peer (a mixed deployment), and delivering its
+/// 60 byte envelope as the payload would put it into the input of an agent's terminal or VNC
+/// session (and a JSON command would fail to parse and vanish silently). It is dropped with one
+/// bounded warn. A plain payload that really starts with those four bytes is dropped too: the
+/// payloads of the signed subjects are JSON or terminal data, and failing closed is the point.
+pub(crate) fn open_reply_with<'a>(
+    auth: Option<&NatsAuth>,
+    subject: &str,
+    reply: Option<&str>,
+    bytes: &'a [u8],
+) -> Option<&'a [u8]> {
+    let Some(auth) = auth else {
+        if bytes.starts_with(ENVELOPE_MAGIC) {
+            warn_unkeyed_if_due(&UNKEYED_GATE, now_ms(), subject);
+            return None;
+        }
+        return Some(bytes);
+    };
+    match auth.verify_reply(subject, reply, bytes) {
         Ok(payload) => Some(payload),
         Err(why) => {
             auth.note_rejection(subject, why);
@@ -415,6 +528,20 @@ pub(crate) fn open_with<'a>(
 /// [`open_with`] on the process-wide authentication.
 pub(crate) fn open<'a>(subject: &str, bytes: &'a [u8]) -> Option<&'a [u8]> {
     open_with(global(), subject, bytes)
+}
+
+/// The one bounded warn of an unkeyed receiver that was sent a signed message.
+fn warn_unkeyed_if_due(gate: &AtomicGate, now: u64, subject: &str) {
+    let Some(suppressed) = gate.admit(now, WARN_INTERVAL_MS) else {
+        return;
+    };
+    let subject: String = subject.chars().take(SUBJECT_LOG_MAX).collect();
+    warn!(
+        subject = ?subject,
+        suppressed_since_last = suppressed,
+        "dropped a signed NATS message: this node has no NATS_MESSAGE_KEY but a peer signs its \
+         messages (set the same key on every backend; at most one such warn a minute)"
+    );
 }
 
 /// `nats.publish` of a payload, signed when signing is on.
@@ -434,7 +561,7 @@ pub(crate) async fn publish_with_reply(
     reply: String,
     payload: Vec<u8>,
 ) -> Result<(), async_nats::client::PublishError> {
-    let body = seal_with(global(), &subject, payload);
+    let body = seal_reply_with(global(), &subject, Some(&reply), payload);
     nats.publish_with_reply(subject, reply, body).await
 }
 

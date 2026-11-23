@@ -960,6 +960,8 @@ struct OidcConfig {
     /// (VEZHA-213): while the JWKS endpoint is down EVERY authenticated request
     /// ends there, so an unbounded warning would be one line per request.
     admin_unverified_warn: Arc<LogGate>,
+    /// Bounds the warning of a failed acceptance of pending invitations (VEZHA-70 batch 4).
+    acceptance_failed_warn: Arc<LogGate>,
     /// `OIDC_AUDIENCE` (VEZHA-55): when not empty, `verify_admin_role` elevates only a token
     /// whose `aud` contains one of these or whose `azp` is one of these. Empty: not checked.
     audiences: Vec<String>,
@@ -972,6 +974,9 @@ struct OidcConfig {
 /// One "could not verify the admin role" warning per this long (VEZHA-213).
 const ADMIN_UNVERIFIED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
+/// One "accepting pending cluster invitations failed" warning per this long (VEZHA-70 batch 4).
+const ACCEPTANCE_FAILED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+
 struct JwksCacheInner {
     /// kid -> decoding key. Empty until first refresh.
     keys: HashMap<String, jsonwebtoken::DecodingKey>,
@@ -980,6 +985,14 @@ struct JwksCacheInner {
     /// Start of the current window of forced refetches for unknown kids, and how many of
     /// them it has used (VEZHA-55: a flood of unknown kids must not hammer the IdP).
     unknown_kid_window: Option<(Instant, u32)>,
+    /// When the last fetch FAILED and why (VEZHA-55 batch 4: the negative cache). Within
+    /// `JWKS_FAILURE_BACKOFF` of it no fetch is made: a verification that needs one is `Unknown`
+    /// at once. Cleared by the next successful fetch. The keys and `fetched_at` are not touched.
+    last_failure: Option<(Instant, String)>,
+    /// Single flight: whoever holds it is the only one fetching. Held across the network call
+    /// INSTEAD of the cache's write lock, so the readers of a fresh cache are never queued
+    /// behind a slow or blackholed identity provider.
+    flight: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl JwksCacheInner {
@@ -988,9 +1001,16 @@ impl JwksCacheInner {
             keys: HashMap::new(),
             fetched_at: None,
             unknown_kid_window: None,
+            last_failure: None,
+            flight: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
+
+/// After a FAILED fetch of the key set the identity provider is not asked again for this long
+/// (VEZHA-55 batch 4): while it is slow or down every authenticated request that reaches
+/// `verify_admin_role` would otherwise retry the fetch (10 s each) one after the other.
+const JWKS_FAILURE_BACKOFF: StdDuration = StdDuration::from_secs(10);
 
 /// The DEFAULT lifetime of the cached key set (VEZHA-55: it was 1 h): a key withdrawn at
 /// the identity provider stops verifying admin tokens after this long. `OIDC_JWKS_TTL_SECONDS`
@@ -3020,6 +3040,7 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         service_client_id,
         service_client_secret,
         admin_unverified_warn: Arc::new(LogGate::new()),
+        acceptance_failed_warn: Arc::new(LogGate::new()),
         audiences,
         jwks_ttl,
         jwks_clock: Arc::new(JwksClock::default()),
@@ -3246,7 +3267,25 @@ async fn connect_nats() -> Option<async_nats::Client> {
     connect_nats_at(&settings).await
 }
 
+/// The pauses between the initial connect attempts of a NATS client.
+const NATS_CONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 10];
+
+/// Logs a failed connect attempt WITHOUT the error value. The error's `Debug` and `Display` carry
+/// a source (an I/O, DNS or TLS error, and the client's parse errors) whose text this code does
+/// not control and which may one day quote the server URL, userinfo included; only the error
+/// KIND (a fixed description) is logged, with the URL stripped of its userinfo (VEZHA-210).
+fn warn_nats_connect_failed(shown: &str, backoff_secs: u64, e: &async_nats::ConnectError) {
+    warn!(error_kind = %e.kind(), url = %shown, backoff_secs, "NATS connect failed; retrying");
+}
+
 async fn connect_nats_at(settings: &nats_auth::NatsSettings) -> Option<async_nats::Client> {
+    connect_nats_with_backoff(settings, &NATS_CONNECT_BACKOFF_SECS).await
+}
+
+async fn connect_nats_with_backoff(
+    settings: &nats_auth::NatsSettings,
+    backoff: &[u64],
+) -> Option<async_nats::Client> {
     let url = settings.url.clone()?;
     // the URL may carry credentials: only the stripped form is ever logged (VEZHA-210)
     let shown = nats_auth::strip_userinfo(&url);
@@ -3262,14 +3301,14 @@ async fn connect_nats_at(settings: &nats_auth::NatsSettings) -> Option<async_nat
     // don't want to silently disable command relay for the whole
     // process lifetime over a transient startup race. async-nats
     // itself auto-reconnects after a successful initial connect.
-    for backoff_secs in [1_u64, 2, 5, 10] {
+    for &backoff_secs in backoff {
         match options.clone().connect(url.as_str()).await {
             Ok(client) => {
                 info!(url = %shown, "connected to NATS (auto-reconnecting)");
                 return Some(client);
             }
             Err(e) => {
-                warn!(?e, url = %shown, backoff_secs, "NATS connect failed; retrying");
+                warn_nats_connect_failed(&shown, backoff_secs, &e);
                 tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
             }
         }
@@ -3629,13 +3668,24 @@ CREATE TABLE IF NOT EXISTS cluster_invitations (
 CREATE INDEX IF NOT EXISTS idx_cluster_invitations_email ON cluster_invitations (lower(email));
 DO $vezha70$
 BEGIN
-    DELETE FROM cluster_invitations d USING cluster_invitations k
-    WHERE d.cluster_id = k.cluster_id
-      AND lower(d.email) = lower(k.email)
-      AND d.id <> k.id
-      AND (k.created_at, k.id) < (d.created_at, d.id);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_invitations_cluster_email
-        ON cluster_invitations (cluster_id, lower(email));
+    -- Batch 4: only while the index does not exist yet. In steady state (every start after the
+    -- first) nothing below runs, so two replicas starting together take no lock on the table here
+    -- (the SHARE lock of CREATE INDEX against the ROW EXCLUSIVE lock of the DELETE of the other
+    -- replica could deadlock, the handler below swallowed it and logged a misleading line).
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname = current_schema()
+          AND tablename = 'cluster_invitations'
+          AND indexname = 'idx_cluster_invitations_cluster_email'
+    ) THEN
+        DELETE FROM cluster_invitations d USING cluster_invitations k
+        WHERE d.cluster_id = k.cluster_id
+          AND lower(d.email) = lower(k.email)
+          AND d.id <> k.id
+          AND (k.created_at, k.id) < (d.created_at, d.id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_invitations_cluster_email
+            ON cluster_invitations (cluster_id, lower(email));
+    END IF;
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING 'VEZHA-70: idx_cluster_invitations_cluster_email was NOT created and no invitation was removed (SQLSTATE %); duplicate pending invitations stay possible until the next start-up', SQLSTATE;
 END
@@ -5592,7 +5642,7 @@ async fn refresh(
     Json(payload): Json<RefreshRequest>,
 ) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
     enforce_auth_rate_limit(&headers, "refresh")?;
-    let response = refresh_oidc(&state, &payload).await?;
+    let (response, _user) = refresh_oidc(&state, &payload).await?;
     Ok((set_auth_cookies(&response), Json(response)))
 }
 
@@ -5616,14 +5666,11 @@ async fn refresh_cookie(
     let payload = RefreshRequest {
         refresh_token: refresh_token.to_string(),
     };
-    let auth_resp = refresh_oidc(&state, &payload).await?;
-    // Pull user info for the response body.
-    let user = ensure_oidc_user_for_access_token(
-        &state,
-        &auth_resp.access_token,
-        InvitationAcceptance::AtSignIn,
-    )
-    .await?;
+    // `refresh_oidc` already synced the user for this very access token (and accepted the pending
+    // invitations at this sign-in): its user is the body of the answer. A second sync of the same
+    // token would repeat the userinfo call, the JWKS verification and the acceptance statements
+    // of every silent refresh (VEZHA-70 batch 4).
+    let (auth_resp, user) = refresh_oidc(&state, &payload).await?;
     let me = AuthMeResponse {
         id: user.id.to_string(),
         email: user.email.clone(),
@@ -5774,10 +5821,12 @@ async fn oidc_exchange(
     Ok((cookies, Json(OidcExchangeResponse { user: me })))
 }
 
+/// The refreshed tokens and the user they belong to (synced once, invitations accepted at this
+/// sign-in).
 async fn refresh_oidc(
     state: &AppState,
     payload: &RefreshRequest,
-) -> Result<AuthResponse, ApiError> {
+) -> Result<(AuthResponse, User), ApiError> {
     if payload.refresh_token.trim().is_empty() {
         return Err(ApiError::unauthorized(0x00010015, "invalid refresh token"));
     }
@@ -5798,7 +5847,7 @@ async fn refresh_oidc(
     )
     .await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
-    Ok(oidc_token_to_auth_response(token_response))
+    Ok((oidc_token_to_auth_response(token_response), user))
 }
 
 /// `ERR_ACCOUNT_STATUS_UNAVAILABLE` (`codes.rs`) is the code of the refusal
@@ -6217,7 +6266,7 @@ async fn ensure_oidc_user_db(
             user.is_admin = kc_admin;
         }
         let accepted_invitations = if acceptance == InvitationAcceptance::AtSignIn {
-            accept_pending_invitations(client, &user, profile).await
+            accept_pending_invitations(client, oidc, &user, profile).await
         } else {
             Vec::new()
         };
@@ -6283,7 +6332,7 @@ async fn ensure_oidc_user_db(
     let user = load_user_by_email(client, &profile.email)
         .await?
         .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
-    let accepted_invitations = accept_pending_invitations(client, &user, profile).await;
+    let accepted_invitations = accept_pending_invitations(client, oidc, &user, profile).await;
     Ok(OidcUserSync {
         user,
         admin_unverified,
@@ -6307,6 +6356,7 @@ async fn ensure_oidc_user_db(
 ///   the invitation stays pending and the next request tries again.
 async fn accept_pending_invitations(
     client: &tokio_postgres::Client,
+    oidc: &OidcConfig,
     user: &User,
     profile: &OidcUserInfoResponse,
 ) -> Vec<(Uuid, String)> {
@@ -6327,11 +6377,21 @@ async fn accept_pending_invitations(
             })
             .collect(),
         Err(err) => {
-            warn!(
-                user_id = %user.id,
-                sqlstate = err.code().map(|code| code.code()).unwrap_or("none"),
-                "accepting pending cluster invitations failed; the sign-in goes on"
-            );
+            // One line per window (VEZHA-70 batch 4): while the statement fails (a table
+            // problem, an outage) EVERY sign-in and every first request of a user fails it, so
+            // an unbounded warn would be one line per sign-in. The text is unchanged; the line
+            // carries how many were held back since the last.
+            if let Some(held_back) = oidc
+                .acceptance_failed_warn
+                .admit(Instant::now(), ACCEPTANCE_FAILED_WARN_WINDOW)
+            {
+                warn!(
+                    user_id = %user.id,
+                    sqlstate = err.code().map(|code| code.code()).unwrap_or("none"),
+                    similar_warnings_held_back = held_back,
+                    "accepting pending cluster invitations failed; the sign-in goes on"
+                );
+            }
             Vec::new()
         }
     }
@@ -6670,43 +6730,85 @@ async fn get_jwks_key(
         }
     }
 
-    // Slow path: refresh under write lock. Other callers waiting on
-    // the same lock pick up our refreshed keys, so the JWKS endpoint
-    // sees at most one fetch per refresh window per process.
-    let mut cache = oidc.jwks_cache.write().await;
-    let now_fresh = jwks_is_fresh(oidc, cache.fetched_at);
-    if !now_fresh || !cache.keys.contains_key(kid) {
-        if now_fresh {
-            // A fresh key set without this kid (a rotation, or a flood of made-up kids):
-            // the refetch is allowed a bounded number of times per window (VEZHA-55).
-            let now = oidc.jwks_clock.now();
-            let (started, used) = match cache.unknown_kid_window {
-                Some((started, used))
-                    if now.saturating_duration_since(started) < JWKS_UNKNOWN_KID_WINDOW =>
-                {
-                    (started, used)
-                }
-                _ => (now, 0),
-            };
-            if used >= JWKS_UNKNOWN_KID_BURST {
-                cache.unknown_kid_window = Some((started, used));
-                return Err(JwksUnavailable(
-                    "unknown key id: the forced refetch budget of this window is used up".into(),
-                ));
-            }
-            cache.unknown_kid_window = Some((started, used + 1));
-        }
-        match refresh_jwks(&oidc.http_client, &oidc.jwks_url).await {
-            Ok(new_keys) => {
-                cache.keys = new_keys;
-                cache.fetched_at = Some(oidc.jwks_clock.now());
-            }
-            // The cache is not touched: a failed fetch neither empties it nor
-            // marks it fresh.
-            Err(err) => return Err(JwksUnavailable(format!("{err:#}"))),
+    // Slow path, single flight (VEZHA-55 batch 4). The write lock of the cache is held only to
+    // DECIDE and to SWAP, never across the network call: the single-flight mutex is what is held
+    // while the identity provider is asked, so a slow or blackholed endpoint blocks the callers
+    // that need a fetch (one fetch at a time, each of them then sees its outcome) and nobody
+    // else. A caller that gets its turn first re-decides: the fetch before it may have refreshed
+    // the keys (it returns them) or failed (the negative cache answers `Unknown` at once, so a
+    // failing endpoint is asked once per `JWKS_FAILURE_BACKOFF`, not once per request).
+    let flight = oidc.jwks_cache.read().await.flight.clone();
+    let _turn = flight.lock().await;
+    {
+        let mut cache = oidc.jwks_cache.write().await;
+        match jwks_plan(oidc, &mut cache, kid) {
+            JwksStep::Done(answer) => return answer,
+            JwksStep::Fetch => {}
         }
     }
-    Ok(cache.keys.get(kid).cloned())
+    let fetched = refresh_jwks(&oidc.http_client, &oidc.jwks_url).await;
+    let mut cache = oidc.jwks_cache.write().await;
+    match fetched {
+        Ok(new_keys) => {
+            cache.keys = new_keys;
+            cache.fetched_at = Some(oidc.jwks_clock.now());
+            cache.last_failure = None;
+            Ok(cache.keys.get(kid).cloned())
+        }
+        // The keys are not touched: a failed fetch neither empties the cache nor marks it
+        // fresh. It is remembered for `JWKS_FAILURE_BACKOFF`.
+        Err(err) => {
+            let cause = format!("{err:#}");
+            cache.last_failure = Some((oidc.jwks_clock.now(), cause.clone()));
+            Err(JwksUnavailable(cause))
+        }
+    }
+}
+
+/// What `get_jwks_key` does next, decided under the cache's write lock.
+enum JwksStep {
+    /// The answer is known without asking the identity provider.
+    Done(Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable>),
+    /// The key set has to be fetched.
+    Fetch,
+}
+
+fn jwks_plan(oidc: &OidcConfig, cache: &mut JwksCacheInner, kid: &str) -> JwksStep {
+    let fresh = jwks_is_fresh(oidc, cache.fetched_at);
+    if fresh && let Some(key) = cache.keys.get(kid) {
+        // refreshed by the fetch that held the flight before this caller
+        return JwksStep::Done(Ok(Some(key.clone())));
+    }
+    // the negative cache: the last fetch failed a moment ago, do not ask again yet
+    let now = oidc.jwks_clock.now();
+    if let Some((failed_at, cause)) = &cache.last_failure
+        && now.saturating_duration_since(*failed_at) < JWKS_FAILURE_BACKOFF
+    {
+        return JwksStep::Done(Err(JwksUnavailable(format!(
+            "{cause} (not asked again for {} s after this failure)",
+            JWKS_FAILURE_BACKOFF.as_secs()
+        ))));
+    }
+    if fresh {
+        // A fresh key set without this kid (a rotation, or a flood of made-up kids): the
+        // refetch is allowed a bounded number of times per window (VEZHA-55).
+        let (started, used) = match cache.unknown_kid_window {
+            Some((started, used))
+                if now.saturating_duration_since(started) < JWKS_UNKNOWN_KID_WINDOW =>
+            {
+                (started, used)
+            }
+            _ => (now, 0),
+        };
+        if used >= JWKS_UNKNOWN_KID_BURST {
+            cache.unknown_kid_window = Some((started, used));
+            return JwksStep::Done(Err(JwksUnavailable(
+                "unknown key id: the forced refetch budget of this window is used up".into(),
+            )));
+        }
+        cache.unknown_kid_window = Some((started, used + 1));
+    }
+    JwksStep::Fetch
 }
 
 /// Fetch and parse Keycloak's JWKS endpoint. Only RSA RS256 keys are

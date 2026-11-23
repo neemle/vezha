@@ -156,15 +156,176 @@ fn forged_messages_do_not_touch_the_replay_memory() {
     assert_eq!(a.verify_at("s", &good, NOW), Err(AuthError::Replayed));
 }
 
+fn ts_of(wire: &[u8]) -> u64 {
+    u64::from_be_bytes(wire[4..12].try_into().unwrap())
+}
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// VEZHA-210 batch 4: the sender's timestamp follows the wall clock and never goes below an
+/// earlier one of the process, but is NOT forced to increase (the nonce makes a message unique).
 #[test]
-fn timestamps_of_one_process_strictly_increase() {
+fn timestamps_of_one_process_never_decrease_and_are_not_forced_to_increase() {
     let a = auth();
+    assert_eq!(a.next_ts(100), 100);
+    assert_eq!(
+        a.next_ts(100),
+        100,
+        "the same millisecond: the same timestamp"
+    );
+    assert_eq!(a.next_ts(90), 100, "a clock step back never lowers it");
+    assert_eq!(a.next_ts(120), 120);
     let w1 = a.sign("s", b"x");
     let w2 = a.sign("s", b"x");
-    let ts = |w: &[u8]| u64::from_be_bytes(w[4..12].try_into().unwrap());
-    assert!(ts(&w2) > ts(&w1));
+    assert!(ts_of(&w2) >= ts_of(&w1));
     // nonces differ
     assert_ne!(w1[12..28], w2[12..28]);
+}
+
+/// VEZHA-210 batch 4: a process that signs a burst far above 1000 messages a second must not run its
+/// timestamps ahead of the wall clock (a strictly increasing timestamp did: 5000 messages in a few
+/// milliseconds were dated seconds ahead and, sustained, every receiver refused them as stale).
+/// All of them verify, equal timestamps included, and none is seen as a replay of another.
+#[test]
+fn a_burst_of_5000_messages_stays_on_the_wall_clock_and_all_verify() {
+    let signer = auth();
+    let receiver = auth();
+    let before = wall_clock_ms();
+    let wires: Vec<Vec<u8>> = (0..5000)
+        .map(|_| signer.sign("vezha.cmd.x", b"p"))
+        .collect();
+    let after = wall_clock_ms();
+    let last = ts_of(wires.last().unwrap());
+    assert!(
+        last <= after + 5,
+        "the last timestamp {last} is {} ms ahead of the wall clock {after}",
+        last - after
+    );
+    assert!(ts_of(&wires[0]) >= before.saturating_sub(5));
+    assert!(wires.windows(2).all(|w| ts_of(&w[0]) <= ts_of(&w[1])));
+    // a burst this fast shares millisecond timestamps: the case a strict increase hid
+    let distinct: std::collections::HashSet<u64> = wires.iter().map(|w| ts_of(w)).collect();
+    assert!(
+        distinct.len() < wires.len(),
+        "{} distinct of 5000",
+        distinct.len()
+    );
+    for (i, wire) in wires.iter().enumerate() {
+        assert!(
+            receiver.verify("vezha.cmd.x", wire).is_ok(),
+            "message {i} of the burst was refused"
+        );
+    }
+    assert_eq!(receiver.replay_len(), 5000);
+    // and every one of them is now a replay
+    assert_eq!(
+        receiver.verify("vezha.cmd.x", &wires[17]),
+        Err(AuthError::Replayed)
+    );
+}
+
+/// Equal timestamps with different nonces are different messages; with a full memory the low-water
+/// mark refuses what it cannot tell from an evicted entry (a refusal, never an accepted replay).
+#[test]
+fn equal_timestamps_with_different_nonces_work_and_a_full_memory_never_accepts_a_replay() {
+    let a = auth();
+    let wires: Vec<Vec<u8>> = (1..=4u8).map(|n| signed(&a, "s", b"x", NOW, n)).collect();
+    for wire in &wires {
+        assert!(a.verify_at("s", wire, NOW).is_ok());
+    }
+    for wire in &wires {
+        assert_eq!(a.verify_at("s", wire, NOW), Err(AuthError::Replayed));
+    }
+    let tiny = NatsAuth::with_capacity(KEY.to_vec(), 2);
+    let wires: Vec<Vec<u8>> = (1..=3u8)
+        .map(|n| signed(&tiny, "s", b"x", NOW, n))
+        .collect();
+    assert!(tiny.verify_at("s", &wires[0], NOW).is_ok());
+    assert!(tiny.verify_at("s", &wires[1], NOW).is_ok());
+    // the third evicts the first and cannot be told from it: refused
+    assert_eq!(tiny.verify_at("s", &wires[2], NOW), Err(AuthError::Stale));
+    // the evicted first is NOT accepted again
+    assert_eq!(tiny.verify_at("s", &wires[0], NOW), Err(AuthError::Stale));
+    assert_eq!(tiny.verify_at("s", &wires[1], NOW), Err(AuthError::Stale));
+    // a message dated after the mark goes through
+    let later = signed(&tiny, "s", b"x", NOW + 1, 9);
+    assert!(tiny.verify_at("s", &later, NOW + 1).is_ok());
+}
+
+/// VEZHA-210 batch 4: the reply subject is part of the MAC of a message that has one.
+#[test]
+fn the_reply_subject_is_covered_by_the_mac() {
+    let a = auth();
+    let wire = a.sign_at_reply("vezha.cmd.x", Some("_INBOX.a"), b"cmd", NOW, nonce(1));
+    assert_eq!(wire.len(), ENVELOPE_OVERHEAD + 3, "the layout is unchanged");
+    // another reply subject, none, are refused
+    let b = auth();
+    assert_eq!(
+        b.verify_at_reply("vezha.cmd.x", Some("_INBOX.evil"), &wire, NOW),
+        Err(AuthError::BadSignature)
+    );
+    assert_eq!(
+        b.verify_at("vezha.cmd.x", &wire, NOW),
+        Err(AuthError::BadSignature)
+    );
+    // a message signed without a reply is refused when one is added
+    let plain = a.sign_at("vezha.cmd.x", b"cmd", NOW, nonce(2));
+    assert_eq!(
+        b.verify_at_reply("vezha.cmd.x", Some("_INBOX.a"), &plain, NOW),
+        Err(AuthError::BadSignature)
+    );
+    // the plain form is the original one (a peer without the reply binding still verifies it)
+    assert_eq!(b.verify_at("vezha.cmd.x", &plain, NOW), Ok(&b"cmd"[..]));
+    // the matching reply subject verifies; the boundary between subject and reply is length
+    // prefixed, so moving a character between them does not
+    assert_eq!(
+        b.verify_at_reply("vezha.cmd.x", Some("_INBOX.a"), &wire, NOW),
+        Ok(&b"cmd"[..])
+    );
+    let shifted = a.sign_at_reply("ab", Some("c"), b"p", NOW, nonce(3));
+    assert_eq!(
+        b.verify_at_reply("a", Some("bc"), &shifted, NOW),
+        Err(AuthError::BadSignature)
+    );
+    assert_eq!(
+        b.verify_at_reply("abc", None, &shifted, NOW),
+        Err(AuthError::BadSignature)
+    );
+}
+
+/// VEZHA-210 batch 4 (mixed deployment): with NO key, a message that starts with the envelope magic
+/// is a signed message of a keyed peer and is dropped, never handed on as the payload. A plain
+/// message passes as before (even one that is shorter than the magic or starts with part of it).
+#[test]
+fn an_unkeyed_receiver_drops_a_message_with_the_envelope_magic() {
+    let signer = auth();
+    let wire = signer.sign("vezha.tunnel.s.to-agent.t.data", b"ls\n");
+    assert!(wire.starts_with(ENVELOPE_MAGIC));
+    assert_eq!(
+        open_with(None, "vezha.tunnel.s.to-agent.t.data", &wire),
+        None
+    );
+    // even a truncated envelope or the bare magic
+    assert_eq!(open_with(None, "s", b"VZN1"), None);
+    assert_eq!(open_with(None, "s", &wire[..20]), None);
+    // plain payloads pass untouched
+    for plain in [
+        &b"ls -la\n"[..],
+        b"",
+        b"VZN",
+        b"vzn1",
+        b"xVZN1",
+        br#"{"a":1}"#,
+    ] {
+        assert_eq!(open_with(None, "s", plain), Some(plain), "{plain:?}");
+    }
+    // a keyed receiver is unaffected: it verifies
+    assert!(open_with(Some(&auth()), "vezha.tunnel.s.to-agent.t.data", &wire).is_some());
 }
 
 #[test]
@@ -473,12 +634,15 @@ fn a_dropper_that_loses_the_claim_of_the_warn_only_counts() {
     assert_eq!(a.warn_suppressed(), 0);
 }
 
-/// BERSERK stage 2, round 2: timestamps are strictly increasing PER PROCESS even when many threads
-/// sign at once (the retry of the `compare_exchange` loop): no two envelopes share a timestamp, so
-/// the (timestamp, nonce) replay memory and its low-water mark never see a tie.
+/// VEZHA-210 batch 4 (was: "never share a timestamp", which a strictly increasing timestamp
+/// forced and which capped a process at 1000 messages a second): many threads signing at once
+/// each see their OWN timestamps never go backwards, no timestamp runs ahead of the wall clock,
+/// timestamps ARE shared (the nonce, not the timestamp, makes a message unique), and every nonce
+/// is distinct, so every envelope verifies and none is taken for a replay.
 #[test]
-fn concurrent_signers_never_share_a_timestamp() {
+fn concurrent_signers_stay_on_the_wall_clock_with_unique_nonces() {
     let a = std::sync::Arc::new(auth());
+    let before = wall_clock_ms();
     let threads: Vec<_> = (0..8)
         .map(|_| {
             let a = a.clone();
@@ -486,9 +650,12 @@ fn concurrent_signers_never_share_a_timestamp() {
                 (0..4000)
                     .map(|_| {
                         let wire = a.sign("vezha.cmd.x", b"p");
-                        u64::from_be_bytes(wire[4..12].try_into().unwrap())
+                        (
+                            u64::from_be_bytes(wire[4..12].try_into().unwrap()),
+                            <[u8; 16]>::try_from(&wire[12..28]).unwrap(),
+                        )
                     })
-                    .collect::<Vec<u64>>()
+                    .collect::<Vec<(u64, [u8; 16])>>()
             })
         })
         .collect();
@@ -496,15 +663,21 @@ fn concurrent_signers_never_share_a_timestamp() {
     for t in threads {
         let own = t.join().expect("a signer thread");
         assert!(
-            own.windows(2).all(|w| w[0] < w[1]),
-            "one thread saw its own timestamps go backwards or repeat"
+            own.windows(2).all(|w| w[0].0 <= w[1].0),
+            "one thread saw its own timestamps go backwards"
         );
         all.extend(own);
     }
+    let after = wall_clock_ms();
+    assert!(
+        all.iter().all(|(ts, _)| *ts >= before && *ts <= after + 5),
+        "a timestamp is off the wall clock"
+    );
     let count = all.len();
-    all.sort_unstable();
-    all.dedup();
-    assert_eq!(all.len(), count, "two envelopes shared a timestamp");
+    let timestamps: std::collections::HashSet<u64> = all.iter().map(|(ts, _)| *ts).collect();
+    assert!(timestamps.len() < count, "no timestamp was shared at all");
+    let nonces: std::collections::HashSet<[u8; 16]> = all.iter().map(|(_, n)| *n).collect();
+    assert_eq!(nonces.len(), count, "two envelopes shared a nonce");
 }
 
 #[tokio::test]

@@ -337,10 +337,18 @@ async fn parallel_first_sign_ins_accept_once() {
     )
     .await;
     let spec = TokenSpec::verified("racer@vezha.test");
+    // batch 4: the acceptance must not FAIL under the race (an unique violation of the second
+    // statement would be swallowed as a warn and leave the sign-in "fine"): no warn is logged
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
     let answers = futures_util::future::join_all((0..8).map(|_| request_with(&built, &spec))).await;
     for answer in &answers {
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
     }
+    let logged = log.text();
+    assert!(
+        !logged.contains("accepting pending cluster invitations failed"),
+        "the parallel acceptance failed (ON CONFLICT missing?): {logged}"
+    );
     assert_eq!(
         scalar(
             &built,
@@ -359,6 +367,91 @@ async fn parallel_first_sign_ins_accept_once() {
     assert_eq!(
         member_role(&built, "racer@vezha.test", "other_cluster_id").await,
         "Admin"
+    );
+
+    // the REAL race of the acceptance statement: the user exists now, so only SIGN-INS accept (an
+    // ordinary request does not). Eight sign-ins at once all read the same pending rows and insert
+    // the same memberships; without the ON CONFLICT of the statement one of them fails with a
+    // unique violation (swallowed as the warn the assertion below looks for).
+    exec_sql(
+        &built,
+        "DELETE FROM cluster_members WHERE user_id = (SELECT id FROM app_users WHERE email = 'racer@vezha.test') AND cluster_id <> '{cluster_id}'",
+    )
+    .await;
+    exec_sql(
+        &built,
+        "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) VALUES \
+         (gen_random_uuid(), '{empty_cluster_id}', 'racer@vezha.test', 'Viewer', '{owner_user_id}'), \
+         (gen_random_uuid(), '{other_cluster_id}', 'racer@vezha.test', 'Admin', '{other_owner_user_id}')",
+    )
+    .await;
+    let answers = futures_util::future::join_all((0..8).map(|_| sign_in(&built, &spec))).await;
+    for answer in &answers {
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    }
+    let logged = log.text();
+    assert!(
+        !logged.contains("accepting pending cluster invitations failed"),
+        "parallel sign-ins failed the acceptance (ON CONFLICT missing?): {logged}"
+    );
+    assert_eq!(pending(&built, "racer@vezha.test").await, "0");
+    assert_eq!(
+        member_role(&built, "racer@vezha.test", "other_cluster_id").await,
+        "Admin"
+    );
+
+    // the same race made DETERMINISTIC (the parallel sign-ins above rarely overlap inside the
+    // statement): another acceptance has inserted the membership but not committed yet when this
+    // sign-in's statement reaches the same row. The statement waits for the other transaction and,
+    // once it commits, meets the existing row: ON CONFLICT merges, without it the statement fails
+    // with a unique violation and the invitation stays pending.
+    exec_sql(
+        &built,
+        "DELETE FROM cluster_members WHERE user_id = (SELECT id FROM app_users WHERE email = 'racer@vezha.test') AND cluster_id = '{empty_cluster_id}'",
+    )
+    .await;
+    exec_sql(
+        &built,
+        "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) VALUES \
+         (gen_random_uuid(), '{empty_cluster_id}', 'racer@vezha.test', 'Viewer', '{owner_user_id}')",
+    )
+    .await;
+    let probe = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha70-race",
+    )
+    .await
+    .expect("connect the probe");
+    probe.batch_execute("BEGIN").await.expect("begin");
+    probe
+        .batch_execute(
+            built
+                .fixture
+                .as_ref()
+                .expect("a fixture")
+                .resolve(
+                    "INSERT INTO cluster_members (cluster_id, user_id, role) \
+                     SELECT '{empty_cluster_id}', id, 'Viewer' FROM app_users WHERE email = 'racer@vezha.test'",
+                )
+                .as_str(),
+        )
+        .await
+        .expect("the other acceptance's uncommitted membership");
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        probe.batch_execute("COMMIT").await.expect("commit");
+    };
+    let (answer, ()) = tokio::join!(sign_in(&built, &spec), commit);
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    let logged = log.text();
+    assert!(
+        !logged.contains("accepting pending cluster invitations failed"),
+        "the acceptance collided with a concurrent one and failed (ON CONFLICT missing?): {logged}"
+    );
+    assert_eq!(pending(&built, "racer@vezha.test").await, "0", "consumed");
+    assert_eq!(
+        member_role(&built, "racer@vezha.test", "empty_cluster_id").await,
+        "Viewer"
     );
 }
 
@@ -401,6 +494,19 @@ async fn a_failing_acceptance_never_fails_the_sign_in() {
         "1",
         "all or nothing: still pending"
     );
+    // batch 4: the warn is bounded: a second failing sign-in (the user exists now) inside the
+    // window is held back, the first line stays the only one
+    let again = sign_in(&built, &spec).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    let logged = log.text();
+    assert_eq!(
+        logged
+            .matches("accepting pending cluster invitations failed")
+            .count(),
+        1,
+        "one warn per window, the rest is counted: {logged}"
+    );
+    assert_eq!(pending(&built, NEW_PERSON).await, "1", "still pending");
     // the failure goes away: the next request accepts
     exec_sql(
         &built,
@@ -790,4 +896,128 @@ fn the_email_verified_claim_is_true_only_for_a_true_assertion() {
         assert!(!read(&with(rejected)), "{rejected}");
     }
     assert!(!read(r#"{"sub":"s","email":"a@b.test"}"#), "absent");
+}
+
+/// VEZHA-70 batch 4: a silent refresh syncs the user ONCE. `refresh-cookie` used to run the sync
+/// twice for the same access token (once inside `refresh_oidc`, once for the response body): two
+/// userinfo calls, two verifications, two acceptance statements per refresh. The invitation is
+/// still accepted at the refresh (the user the answer is built from is the one `refresh_oidc`
+/// synced).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_silent_refresh_syncs_the_user_once_and_still_accepts_the_invitation() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let spec = TokenSpec::verified(NEW_PERSON);
+    // the person exists (provisioned by a first request), then is invited
+    assert_eq!(request_with(&built, &spec).await.status, StatusCode::OK);
+    assert_eq!(
+        invite(&built, NEW_PERSON, "Viewer").await.status,
+        StatusCode::OK
+    );
+    for route in ["refresh-cookie", "refresh"] {
+        let before = built.app.stub.userinfo_hits();
+        let answer = sign_in_by(&built, &spec, route).await;
+        assert_eq!(answer.status, StatusCode::OK, "{route}: {}", answer.text());
+        assert_eq!(
+            built.app.stub.userinfo_hits() - before,
+            1,
+            "{route}: one userinfo call per refresh"
+        );
+        if route == "refresh-cookie" {
+            assert_eq!(answer.json()["user"]["email"], NEW_PERSON);
+            assert_eq!(
+                member_role(&built, NEW_PERSON, "cluster_id").await,
+                "Viewer",
+                "the invitation is accepted at the refresh"
+            );
+        }
+    }
+}
+
+/// VEZHA-70 batch 4 (review: "an Owner invitation is accepted and skipped forever"): the invite
+/// route refuses the role Owner (400, `invalid cluster role`) for an unknown address as it does for
+/// a known one, stores nothing, and does not block a later invitation of the same address.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_owner_invitation_is_refused_and_does_not_block_a_later_invitation() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let refused = invite(&built, NEW_PERSON, "Owner").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(pending(&built, NEW_PERSON).await, "0", "nothing was stored");
+    assert_eq!(
+        invite(&built, NEW_PERSON, "Viewer").await.status,
+        StatusCode::OK,
+        "the address is not blocked (no 409)"
+    );
+    assert_eq!(pending(&built, NEW_PERSON).await, "1");
+}
+
+/// VEZHA-70 batch 4: in steady state (the unique index exists) the start-up block does NOTHING:
+/// it neither deletes nor creates, so it takes no lock on the table (two replicas starting
+/// together could deadlock on the DELETE against the other's CREATE INDEX, and the handler logged
+/// a misleading "was NOT created" line). Pinned with a statement-level trigger that raises on any
+/// DELETE of the table (it fires even when no row matches): the old block ran its DELETE every
+/// start, hit the trigger and warned; the guarded block never reaches the DELETE.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_startup_block_is_silent_and_touches_nothing_once_the_index_exists() {
+    use futures_util::StreamExt;
+    use tokio_postgres::AsyncMessage;
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let url =
+        crate::normalize_pg_connection_string(built.app.db.as_ref().expect("a database").url())
+            .expect("the database url");
+    let (client, mut connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect the probe");
+    let (notices, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut messages = futures_util::stream::poll_fn(move |cx| connection.poll_message(cx));
+        while let Some(Ok(message)) = messages.next().await {
+            if let AsyncMessage::Notice(notice) = message {
+                let _ = notices.send(notice.message().to_string());
+            }
+        }
+    });
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM pg_indexes WHERE indexname = 'idx_cluster_invitations_cluster_email'"
+        )
+        .await,
+        "1",
+        "the index exists after the first start-up"
+    );
+    exec_sql(
+        &built,
+        "CREATE FUNCTION vezha70_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'the test refuses this delete'; END $f$; \
+         CREATE TRIGGER vezha70_refuse BEFORE DELETE ON cluster_invitations FOR EACH STATEMENT EXECUTE FUNCTION vezha70_refuse_delete()",
+    )
+    .await;
+    for run in 1..=2 {
+        client
+            .batch_execute(crate::BUSINESS_SCHEMA_SQL)
+            .await
+            .unwrap_or_else(|err| panic!("run {run}: the schema SQL must not fail: {err}"));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut warnings = Vec::new();
+    while let Ok(message) = seen.try_recv() {
+        if message.contains("VEZHA-70") {
+            warnings.push(message);
+        }
+    }
+    assert!(
+        warnings.is_empty(),
+        "a start-up with the index in place must say nothing: {warnings:?}"
+    );
 }

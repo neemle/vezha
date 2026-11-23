@@ -105,7 +105,7 @@ mod child {
             message(
                 &cmd_subject,
                 Some("_INBOX.signed"),
-                peer().sign(&cmd_subject, &request),
+                peer().sign_reply(&cmd_subject, Some("_INBOX.signed"), &request),
             ),
             &nats,
         )

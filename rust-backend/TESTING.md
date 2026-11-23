@@ -10864,6 +10864,59 @@ lines are reported as uncovered although the behaviour they carry is asserted by
 stay at 0 in this crate, for example by measuring the same `warn!` in a unit test of this binary with the profile data of
 one process only); the dedupe stays one-way (reverting the code leaves both indexes); no QA/TL review.
 
+#### VEZHA-70 BERSERK fix batch 4 (the TL review of the run branch `4554f0e3`)
+
+Database tier (the suite `vezha70.rs`); each regression test was run RED against the defect (production mutated in a scratch
+copy, restored, nothing mutated is committed).
+
+* **A silent refresh synced the user twice (minor).** `refresh_cookie` called `refresh_oidc` (which already runs
+  `ensure_oidc_user_for_access_token(.., AtSignIn)` for the new access token) and then ran the same sync again with the same
+  token for the response body: two userinfo calls, two JWKS verifications, two acceptance statements per refresh. `refresh_oidc`
+  now returns the user it synced (`(AuthResponse, User)`); `refresh_cookie` builds its answer from it and `refresh` ignores it.
+  The invitation is still accepted at the refresh. Test: `a_silent_refresh_syncs_the_user_once_and_still_accepts_the_invitation`
+  (userinfo calls counted on the stub: exactly 1 per refresh on both routes; the invitation of an existing user is accepted
+  by `refresh-cookie`). RED with the second sync restored: "refresh-cookie: one userinfo call per refresh, left: 2".
+  `an_ordinary_request_accepts_nothing_and_every_token_route_accepts` still pins that all four token routes accept.
+* **The acceptance-failure warn was unthrottled (minor).** While the statement fails (a table problem, an outage) every
+  sign-in fails it and logged. It is now behind a `LogGate` (`OidcConfig::acceptance_failed_warn`, one line per 60 s
+  window, `ACCEPTANCE_FAILED_WARN_WINDOW`); the text is unchanged and the line carries `similar_warnings_held_back`. Test:
+  `a_failing_acceptance_never_fails_the_sign_in` was extended: a second failing sign-in inside the window logs nothing more
+  (exactly one line). RED with the gate always admitting: two lines.
+* **The start-up schema block could deadlock between two replicas (minor).** The `DO` block of
+  `idx_cluster_invitations_cluster_email` ran its `DELETE` (ROW EXCLUSIVE) and `CREATE UNIQUE INDEX IF NOT EXISTS` (SHARE) at
+  EVERY start; two replicas starting together could deadlock on the table, the `EXCEPTION` handler swallowed it and logged the
+  misleading "was NOT created" line in steady state. The dedupe and the create now run only `IF NOT EXISTS (SELECT 1 FROM
+  pg_indexes WHERE schemaname = current_schema() AND tablename = 'cluster_invitations' AND indexname = '...')`: in steady state
+  the block does nothing and takes no lock. (The very first start of two replicas on an old database can still race on the
+  create; the handler still swallows it, as designed, and the next start finishes the job. No advisory lock was added: it
+  would be held for the whole schema batch.) Test: `the_startup_block_is_silent_and_touches_nothing_once_the_index_exists`
+  (a statement-level `BEFORE DELETE` trigger that raises, which fires even when no row matches: the old block ran its DELETE
+  at every start, hit it and warned; the guarded block never reaches the DELETE; two runs, no VEZHA-70 notice). RED without the
+  guard: the "was NOT created" warning, twice. The existing start-up tests of `vezha70.rs` (dedupe on an old database,
+  idempotence, the warning arm) pass unchanged.
+* **Owner invitations (minor): no change needed.** The review said `add_cluster_member` stores an invitation with the role
+  Owner, which acceptance skips forever and which blocks re-inviting the address (409 by the unique index). The route
+  already refuses it: `is_valid_cluster_role` accepts Viewer, Manager and Admin only, so `POST .../members` with `"role":
+  "Owner"` is a 400 `invalid cluster role` before any lookup, and the invitation update route (`PUT .../invitations/{id}`)
+  checks the same function. An Owner row can only come from a direct SQL insert (the existing test of the acceptance inserts
+  one that way). The spec (section 5.4, UC-023) says "create invitation or direct membership" and does not mention an Owner
+  invitation: no contradiction. Added `an_owner_invitation_is_refused_and_does_not_block_a_later_invitation` (400, nothing
+  stored, the same address can then be invited as Viewer: no 409); RED with `is_valid_cluster_role` accepting Owner.
+* **`parallel_first_sign_ins_accept_once` strengthened.** It now captures the warnings and asserts that no "accepting pending
+  cluster invitations failed" was logged, and it gained two races on a user that EXISTS (only sign-ins accept; an ordinary
+  request of an existing user does not, and the first part of the test, eight requests of a NEW user, accepts only once, in
+  the provisioning request, so it never raced the statement): eight parallel sign-ins, and a DETERMINISTIC collision (a probe
+  connection holds an uncommitted membership for the same `(cluster, user)` while a sign-in's statement runs, then commits).
+  RED with the `ON CONFLICT` clause removed from `ACCEPT_PENDING_INVITATIONS_SQL`: the deterministic part fails with SQLSTATE
+  23505 in the warn. (Before the strengthening the test stayed GREEN without the clause; the eight parallel sign-ins alone
+  also stay green without it, the statement is too short to overlap reliably, which is why the collision is forced.)
+* **Owner note: the guard is only as strong as the identity provider's `email_verified`.** Invitations are accepted for the
+  e-mail the token's `email_verified = true` vouches for. That is the IdP's word: the Keycloak realm must VERIFY e-mails
+  (verify-email required on registration and on e-mail change) and must NOT trust unverified e-mails of a brokered identity
+  provider (set "Trust Email" OFF on every identity provider; with it ON a federated login asserts `email_verified` for an
+  address nobody checked, and whoever controls that upstream account takes the pending invitations of that address). A realm
+  that lets users set an unverified e-mail address and marks it verified defeats the guard; the backend cannot tell.
+
 ### VEZHA-55 BERSERK: auth hardening (fail-closed standing, audience, JWKS lifetime, userinfo trust)
 
 **Status of the four decisions: ORCHESTRATOR DEFAULTS, pending the owner's veto** (BERSERK run 1, rulebook 0.22; the
@@ -10974,6 +11027,42 @@ default (an hour before VEZHA-55).
 **STILL OWING (VEZHA-55, after round 2):** the DB-tier test of fail-closed standing with a dead pool (VEZHA-96 covers it);
 the wording of the unknown-kid refusal ("JWKS unavailable" in the admin-unverified warn); the burst constant (8 per 60 s) is
 an owner decision; no QA/TL review.
+
+#### VEZHA-55 BERSERK fix batch 4 (the TL review of the run branch `4554f0e3`)
+
+* **`get_jwks_key` held the write lock across the fetch and had no negative cache (major, availability).** The slow path
+  took the cache's tokio `RwLock` WRITE guard and kept it across `refresh_jwks` (the client's 10 s timeout). While the
+  JWKS endpoint was slow or blackholed every authenticated request that reached `verify_admin_role` (all of them: it runs
+  for the admin claim) queued behind that guard, readers of a perfectly fresh cache included, and each of them then retried
+  the fetch in turn: N requests, N x 10 s. Now (a) a FAILED fetch is remembered (`JwksCacheInner::last_failure`: the time
+  on the injectable `JwksClock` and the cause) for `JWKS_FAILURE_BACKOFF` = 10 s (a named constant): inside the window a
+  verification that needs a fetch is `Unknown` at once with the original cause plus a note, the IdP is not called; the
+  next success clears it; the keys and `fetched_at` are never touched by a failure (as before). (b) The network call is
+  made WITHOUT the cache lock: a single-flight `tokio::sync::Mutex` (`JwksCacheInner::flight`) serialises the callers that
+  need a fetch, the write lock is held only to decide (`jwks_plan`: fresh hit, negative cache, the unknown-kid budget of
+  the same batch, else fetch) and to swap the outcome in. A caller that gets its turn re-decides, so the callers queued
+  behind a fetch use its keys when it worked and are answered from the negative cache when it failed. The readers of a fresh
+  cache never wait for a fetch. The order of the checks matters: fresh hit, then negative cache, then the unknown-kid
+  budget (a failure answered from the negative cache does not spend the budget). Tests (plain tier, the stub and the clock):
+  `a_failing_jwks_endpoint_is_asked_once_per_backoff_window_and_recovery_follows_it` (25 requests against a 500: ONE fetch;
+  recovered endpoint but inside the window: still `Unknown`, no call; past the window: asked, `Admin`, failure memory
+  cleared; a second outage opens a new window), `concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_is_one_fetch`
+  (rewritten: 16 callers during an outage = ONE fetch, was 16; after the window ONE fetch for all), and
+  `a_slow_jwks_fetch_does_not_block_requests_the_fresh_cache_can_answer` (the stub parks the key-set request through
+  `on_jwks_request`; a request whose key is cached is answered within the timeout while the fetch is parked; the parked one
+  finishes when released). RED: without remembering the failure the first two (and `an_unknown_verdict_does_not_poison_the_jwks_cache`)
+  fail on the fetch counts; with the write guard held across the fetch the third fails (the cached request times out).
+  Existing tests that fail an endpoint and then expect it to be asked again were adapted: they move the clock past
+  `JWKS_FAILURE_BACKOFF` (`expire_jwks_cache` does it too: "time has passed"), and
+  `failed_forced_refetches_spend_the_unknown_kid_budget_and_keep_the_cache` forgets the failure memory between calls (it is
+  about the budget). Behaviour owners should know: while the IdP is down a stored admin whose token needs a fetch is
+  unverified for up to 10 s longer after it comes back (never demoted: `Unknown` writes nothing).
+* **Owner note: `OIDC_AUDIENCE` matches `aud` OR `azp`; what to put in it.** Keycloak access tokens normally carry the
+  client id of the client they were issued TO in `azp`, and `aud` holds the audiences a mapper adds (by default the realm
+  roles' clients such as `account`). `OIDC_AUDIENCE` must therefore be THIS backend's own client id (the value of
+  `OIDC_CLIENT_ID`), optionally with other clients that may legitimately act as it. A value such as `account` would DEFEAT
+  the check: `account` is in the `aud` of every realm user's token by default, so every token of every client of the
+  realm would pass. Also: with the variable unset the audience is not checked at all (one startup warn says so).
 
 ### VEZHA-210 BERSERK: NATS command and tunnel messages are signed, the NATS connection takes credentials and TLS
 
@@ -11216,6 +11305,106 @@ and the tests of round 1 pin the settings, the options built and the log. Nothin
   are written locally, it does not wait for the server, and a closed client refuses the SUBSCRIBE before it (a scripted
   server that hung up on the flush's ping still left the flush `Ok`), so no test of the real client reaches the arm.
 * unchanged: the unsigned subjects, the worker `connect_nats()`, the key rotation, the owner work; no QA/TL review.
+
+#### VEZHA-210 BERSERK fix batch 4 (the TL review of the run branch `4554f0e3`)
+
+Five findings, fixed in this order. Each fix has a regression test that was run RED against the defect (the production
+code mutated in a scratch copy inside the container, the mutation restored; nothing mutated is committed).
+
+1. **The sender timestamp capped a process at 1000 signed messages a second (major).** `NatsAuth::next_ts` forced strictly
+   increasing timestamps (`max(now, last + 1)`): above 1000 messages a second the timestamps ran ahead of the wall clock
+   by the surplus, and after about a minute every receiver refused everything as `stale` (60 s window). Now `next_ts` is
+   `max(now, last timestamp of this process)` (`AtomicU64::fetch_max`): non-decreasing, never ahead of the clock, and
+   NOT forced to increase. The nonce (16 random bytes) is what makes a message unique, so two messages of one millisecond
+   verify and are two entries of the replay memory. The replay memory was re-read for this: it never needed distinct
+   timestamps. Its low-water mark refuses a message dated AT OR BEFORE an evicted entry; with equal timestamps that can
+   include a NEW message of the same millisecond when the memory is full (16 384 entries within one millisecond is not a
+   real traffic; with capacity 2 a test shows the effect). The price of the bound stays a refusal, never an accepted
+   replay: an evicted message and a new one of the same millisecond cannot be told apart. Tests (`nats_auth_tests`):
+   `a_burst_of_5000_messages_stays_on_the_wall_clock_and_all_verify` (5000 messages signed in a burst: the last timestamp
+   is not ahead of the wall clock read after the burst, timestamps ARE shared, all 5000 verify on a receiver and are then
+   replays), `timestamps_of_one_process_never_decrease_and_are_not_forced_to_increase` (`next_ts` 100, 100, 90, 120),
+   `equal_timestamps_with_different_nonces_work_and_a_full_memory_never_accepts_a_replay`. The concurrent-signers test was
+   ADAPTED consciously: `concurrent_signers_never_share_a_timestamp` asserted the very property that caused the defect (no
+   two timestamps equal); it is now `concurrent_signers_stay_on_the_wall_clock_with_unique_nonces` (8 threads x 4000: each
+   thread's own timestamps never go backwards, none is off the wall clock, SOME are shared, every nonce is distinct).
+   RED on the old `next_ts` (strict compare-exchange loop restored): the burst test (the last timestamp seconds ahead),
+   the timestamps test and the concurrent test.
+2. **A keyed sender talking to an UNKEYED receiver (mixed deployment) delivered the envelope as the payload (major).**
+   `open_with(None, ..)` returned the bytes unchanged, so the 60 byte `VZN1` envelope was handed on: for `terminal-data`,
+   `terminal-resize` and `vnc` frames it was WRITTEN INTO the agent's PTY or VNC input, a JSON command failed to parse and
+   vanished silently. An unkeyed receiver now drops any message that starts with the magic `VZN1` (`open_reply_with`, with
+   ONE warn per 60 s through the `AtomicGate` of `log_gate`: subject cut at 80 characters, the number held back, never the
+   payload). Receive sites checked, all go through `open_with` / `open` / `open_reply_with`: `handle_nats_command_with`,
+   `handle_nats_tunnel_with` (both entry points `handle_nats_command` / `handle_nats_tunnel` pass the process-wide key),
+   `run_nats_config_sub`, the reply loop of `execute_command_via_nats`, the two `tunnel-out` loops of `main.rs`
+   (`run_terminal_nats_with_audit`, `relay_nats_loop`). The only other `subscribe` calls are the unsigned subjects (telemetry,
+   rules-changed, notification request: item 5). A plain payload that really starts with `VZN1` is dropped too (accepted:
+   the payloads of the signed subjects are JSON or terminal data). Tests: `nats_auth_tests::
+   an_unkeyed_receiver_drops_a_message_with_the_envelope_magic` (also the bare magic and a truncated envelope; plain
+   payloads such as `VZN`, `vzn1`, `xVZN1`, empty pass), `nats_auth_handler_tests::
+   an_unkeyed_receiver_drops_a_signed_message_instead_of_delivering_the_envelope` (the handler with no key and a keyed
+   sender's `terminal-data`, `terminal-resize` and `vnc` frames: nothing reaches the agent; a plain terminal frame still
+   does; a signed command is not answered), and, the keyed child technique INVERTED, `nats_keyed_tests::
+   an_unkeyed_process_drops_the_signed_messages_of_a_keyed_peer_with_one_warn` (child `unkeyed_receiver`: a process that
+   installs NO key: `open` drops three envelopes with exactly one warn (the gate is process-wide, so "once per minute" is only
+   deterministic in a child), no payload in the log; `execute_command_via_nats` unkeyed ignores a signed reply on its inbox
+   and takes the plain one). RED with the magic check removed from `open_reply_with`: all three. (The first version of the
+   handler test used `start-docker-exec`: it stayed green on the old code because the container id validation (VEZHA-196)
+   rejects an envelope; it now uses the frames that really are written into a PTY.)
+3. **The reply subject was not covered by the MAC (minor).** A command arrives with a NATS reply subject (the inbox the
+   answer goes to); a message captured on the wire could be re-published with another reply subject and the (terminal,
+   container, prune) answer would go there. The envelope LAYOUT is unchanged (`"VZN1" | ts | nonce | mac | payload`, 60
+   bytes of overhead). What changed is the MAC INPUT, only for a message that carries a reply subject: it is MACed under a
+   second domain tag `"vezha-nats-v1r\0"` and includes `len(reply) u32 BE | reply` after the subject; a message without a
+   reply keeps its original input byte for byte (so tunnel and `tunnel-out` messages and the inbox reply are the same on
+   the wire as before). The sender: `publish_with_reply` (`seal_reply_with`); the receiver: `handle_nats_command_with`
+   verifies with the reply subject the message arrived with (`open_reply_with`). A command signed for one reply subject and
+   delivered with another, signed without one and delivered with one, or signed with one and delivered without (the header
+   stripped) does not verify. Documented in the module doc of `nats_auth.rs`. Compatibility: a node of the run branch
+   before this change and one after it do NOT agree on a command with a reply subject (the MAC input differs): upgrade the
+   business API and the ingress together (mixed versions are already unsupported with a key, see "Mixed deployments"; with no
+   key nothing changes). Tests: `nats_auth_tests::the_reply_subject_is_covered_by_the_mac` (another reply, none, an added
+   one, the length-prefixed boundary between subject and reply, the layout size), `nats_auth_handler_tests::
+   a_command_republished_with_another_reply_subject_is_refused`, `a_command_signed_with_a_reply_subject_is_refused_without_one`,
+   and the keyed child of `execute_command_via_nats` (the request verifies only with its own inbox). The existing handler
+   tests now sign their commands for the inbox (`sign_reply`). RED with the reply left out of the MAC: the unit test, both
+   handler tests and `keyed_execute_command_...`.
+4. **`connect_nats_at` logged the error value (minor).** `warn!(?e, url = %shown, ..)` printed the `Debug` of the
+   `async_nats::ConnectError`, whose source (I/O, DNS, TLS, the client's own URL parse error) is text this code does not
+   control and may one day quote the URL with its userinfo. Now `warn_nats_connect_failed` logs only the error KIND (a fixed
+   description such as "IO error", "authorization violation", "TLS error") with the stripped URL. The retry schedule became
+   a parameter (`connect_nats_with_backoff`; `connect_nats_at` passes `NATS_CONNECT_BACKOFF_SECS` = 1, 2, 5, 10) so a test can
+   run a failing connect without waiting. Tests (`nats_keyed_tests`): `a_connect_failure_warn_never_carries_the_error_value_
+   or_the_url_password` (a synthetic `ConnectError` whose source quotes `nats://svc:p4ss-LEAK@nats:4222`: the test first
+   asserts that the error's own `Debug` and `Display` DO hold the secret, then that the warn holds neither it nor the user),
+   `a_failed_connect_with_a_credentialed_url_logs_no_password` (a REAL failed connect to a closed port with a credentialed
+   URL and credentials: two retry warns and the final line, no secret anywhere). The real client's current errors do not
+   quote the URL (checked in the 0.53 source), so the second test is green on the old code too: the first one is the
+   regression test, RED with `?e` restored. A server that REQUIRES credentials or TLS is still not available here: the
+   connect options against one remain untested and nothing was faked.
+5. **Owner decisions (stated plainly): which NATS subjects are NOT covered by `NATS_REQUIRE_SIGNED`.** Signing covers the
+   command, config and tunnel subjects only (the table at the top of this section). These stay UNSIGNED and unverified:
+   `vezha.telemetry.accepted` (a forged sample), the incident subjects `vezha.incident.*`, `vezha.notification.request`
+   and the rules-changed subject. The worker modes (`alert_eval`, `notify`) call `connect_nats()`, which installs the
+   process-wide key and the connection settings, but they neither sign nor verify anything. In particular
+   **`vezha.notification.request` reaches the mail and Telegram delivery with a `user_id` and a `config_json`**: any NATS
+   client that can publish there can make the notification worker send a message to a destination it chooses, with or
+   without `NATS_MESSAGE_KEY` set. `NATS_REQUIRE_SIGNED=true` therefore does NOT protect these subjects, and nothing in this
+   batch changes that (signing was NOT extended to them: not in scope). The control for them is the NATS server's per-subject
+   permissions (only the business-API and ingress users may publish `vezha.telemetry.accepted`, only the alert evaluator
+   `vezha.incident.*` and `vezha.notification.request`, only the business API the rules-changed subject; the notification
+   worker may only subscribe), which are the OWNER WORK listed above (point 2). Until they are in place a client of the
+   NATS port can forge telemetry and trigger notifications.
+
+**Gates of fix batch 4** (VEZHA-210, 55 and 70 together; container `vezha165-live:1`, toolchain 1.100.0, branch
+`berserk-fix4` from `4554f0e3`): `cargo fmt --all --check` clean (`fmt-gate.sh backend`); clippy 153 warnings in 24 groups
+(`clippy-gate.sh backend`: ceiling 155 / 24, nothing new against the baseline; baselines NOT refreshed); plain tier
+`cargo test --workspace --locked` 1599 passed / 0 failed (floor 1490; 1586 before the batch); the database tier of the
+touched suites alone (filters `nats_ grpc_modes:: vezha70 auth_ jwks http_characterization_clusters_tests oidc`, 4 threads,
+`--include-ignored`) 530 passed / 0 failed; swagger, proto, `Cargo.lock`, `stack/`, `ci/baselines/` not touched (swagger pin
+100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`, held by the plain-tier pin test). The whole
+database tier was not run (a gate agent does it).
 
 ## BERSERK stage 3: architectural drift (§201.1/§201.2) and duplicate detection (§302.4) over the run's diff
 
