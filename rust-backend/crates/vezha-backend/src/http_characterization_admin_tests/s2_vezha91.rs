@@ -164,6 +164,52 @@ async fn the_database_standing_follows_the_decision_table_of_the_paused_rule() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_standing_that_cannot_be_read_refuses_with_the_fixed_503_under_either_rule() {
+    // VEZHA-91: the paused flag is part of the one statement that reads the standing. When that
+    // statement fails (here: the column is gone from this test's own database) the answer is the
+    // uniform 503 `0x00010028`, for either rule and either wrapper, never a pass.
+    assert_clean_environment();
+    crate::enrolment_otp_tests::capture_warnings();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let state = &built.app.state;
+    let user = built.fixture.as_ref().unwrap().id("outsider_user_id");
+    sql(
+        &built,
+        "ALTER TABLE app_users RENAME COLUMN platform_paused TO platform_paused_unreadable",
+    )
+    .await;
+    for rule in [PausedRule::Allow, PausedRule::Refuse] {
+        let err = read_account_standing(state, &user, rule)
+            .await
+            .expect_err("a failed read is no verdict");
+        assert_eq!(
+            (err.status, err.code, err.message.as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                0x0001_0028,
+                "account status temporarily unavailable"
+            ),
+            "{rule:?}"
+        );
+    }
+    assert_eq!(
+        reject_if_blocked_deleted_or_paused(state, &user)
+            .await
+            .err()
+            .map(|e| e.code),
+        Some(0x0001_0028)
+    );
+    assert_eq!(
+        reject_if_blocked_or_deleted(state, &user)
+            .await
+            .err()
+            .map(|e| e.code),
+        Some(0x0001_0028)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_identity_read_refuses_a_deleted_user_and_deleted_wins_over_paused() {
     // VEZHA-91: `/api/auth/me` lets a PAUSED user in and nobody else (a deleted user was untested)
     assert_clean_environment();

@@ -152,6 +152,27 @@ async fn in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_
         "{}",
         block.text()
     );
+    // (VEZHA-80) unblock and delete answer their own "DB required" in this mode, after the guards
+    for (method, path, code) in [
+        (
+            "POST",
+            format!("/api/platform-admin/customers/{plain}/unblock"),
+            "0x00080023",
+        ),
+        (
+            "DELETE",
+            format!("/api/platform-admin/customers/{plain}"),
+            "0x00080026",
+        ),
+    ] {
+        let response = memory_call(&app, &root, method, &path, None).await;
+        assert_eq!(
+            answer(&response),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some(code.into())),
+            "{method} {path}: {}",
+            response.text()
+        );
+    }
     // the self-actions keep their answers
     for (method, path, body, code) in [
         (

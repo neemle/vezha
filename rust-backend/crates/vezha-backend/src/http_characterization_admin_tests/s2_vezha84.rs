@@ -23,9 +23,12 @@ use crate::{OidcConfig, get_keycloak_admin_token, keycloak_set_platform_admin_ro
 /// One request the one-shot server saw: `(METHOD path, authorization, body)`.
 type Seen = (String, Option<String>, String);
 
+/// The scripted answers of `one_shot`: (status, body), or `None` for no answer.
+type Script = Vec<Option<(u16, &'static str)>>;
+
 /// A server that answers the scripted responses in order, one connection each (`None`: the
 /// connection is accepted and closed without an answer), then stops listening.
-async fn one_shot(script: Vec<Option<(u16, &'static str)>>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+async fn one_shot(script: Script) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen: Arc<Mutex<Vec<Seen>>> = Default::default();
@@ -103,13 +106,15 @@ async fn config_for(base: &str) -> OidcConfig {
 
 #[tokio::test]
 async fn every_failure_of_the_role_calls_has_its_own_code_and_text() {
+    // (the failures are logged: with the capture on, the log arguments are evaluated too)
+    crate::enrolment_otp_tests::capture_warnings();
     // VEZHA-84: 0x00010030..35, by what failed: the lookup's transport (30), its status (31), its
     // body (32 not JSON, 33 no id), the mapping's transport (34) and status (35). Always a 500;
     // the text names the identity provider, never the cause.
     let unavailable = "identity provider unavailable";
     let failed = "failed to update user in identity provider";
     let role = r#"{"id":"role-1","name":"platform-admin"}"#;
-    let cases: Vec<(&str, Vec<Option<(u16, &'static str)>>, u64, &str)> = vec![
+    let cases: Vec<(&str, Script, u64, &str)> = vec![
         ("lookup: no answer", vec![None], 0x0001_0030, unavailable),
         ("lookup: 404", vec![Some((404, "{}"))], 0x0001_0031, failed),
         (
@@ -169,6 +174,19 @@ async fn every_failure_of_the_role_calls_has_its_own_code_and_text() {
             );
         }
     }
+    // the failures are logged by what failed, and a response body (here "boom") is never in the log
+    let log = crate::enrolment_otp_tests::capture_warnings().text();
+    for line in [
+        "failed to read the platform-admin role in Keycloak",
+        "Keycloak platform-admin role lookup failed",
+        "failed to parse the Keycloak platform-admin role",
+        "Keycloak platform-admin role has no id",
+        "failed to change the platform-admin role in Keycloak",
+        "Keycloak platform-admin role mapping failed",
+    ] {
+        assert!(log.contains(line), "{line} is not in the log");
+    }
+    assert!(!log.contains("boom"), "a response body reached the log");
 }
 
 #[tokio::test]

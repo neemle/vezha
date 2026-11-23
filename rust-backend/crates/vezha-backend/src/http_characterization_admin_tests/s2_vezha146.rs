@@ -164,6 +164,7 @@ async fn a_gate_that_cannot_read_the_flag_or_the_licence_answers_503_and_never_p
     // lookup each fail (a missing column / table); both answer the fixed 503, for a server that
     // would otherwise pass, and the text names no cause.
     assert_clean_environment();
+    crate::enrolment_otp_tests::capture_warnings();
     let unavailable = |_: ()| {
         Err((
             StatusCode::SERVICE_UNAVAILABLE,

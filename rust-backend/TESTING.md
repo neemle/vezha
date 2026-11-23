@@ -4631,6 +4631,65 @@ constant, the `NOT_A_ROLE_GATE` line, and flip the three database tests back (th
 If the owner wants a different meaning (for example a pause that only stops ingest), the single switch is the
 `PausedRule` each caller passes; the agent side's `OwnerState::may_run_agents` is independent.
 
+#### BERSERK stage 2 (VEZHA-91): coverage, owed tests, planted failures
+
+Stage 2 of berserk run 1, group 1 (a dev agent; tests only, **no production change**; findings in the agent's report,
+no tickets). The tests of stage 2 for VEZHA-91, 88, 84, 146 and 80 live in
+`http_characterization_admin_tests/s2_vezha{91,88,84,146,80}.rs` and `http_characterization_streaming_tests/berserk_s2_g1.rs`.
+
+**How coverage was measured (rulebook 702.1).** `cargo-llvm-cov 0.9.2` (source-based, `llvm-tools-preview`, rustc
+1.100.0) in the container; the "before" run is the whole plain tier of `vezha-backend` (1530 tests) plus 431 DB tests
+filtered to the suites that touch these surfaces (`http_characterization_admin_tests`, `..._streaming_tests`,
+`ws_session_recheck_tests`, `ws_platform_admin_recheck_tests`, `terminal_audit_tests`, `server_role_gate_tests`,
+`auth_tests`, `auth_db_outage_tests`, `platform_admin_`, `owner_gate_tests`, `role_refusal`, `live_session_count_tests`,
+`ws_origin_tests`, `auth_admin_sync`, `auth_first`); the "after" run adds the new tests. Each ticket's written surface is
+the set of whole functions named in its section (every copy, closure and async body), taken from the JSON export: `lines`
+are the instrumented lines of those functions, `regions` the code regions (stable rustc has no branch coverage: every
+`if` / `match` arm / `?` / `&&` operand is a region, so regions stand in for branches), `functions` the source functions
+(copies merged; a region or function counts as covered when any instantiation ran). The helper script is not committed.
+
+**VEZHA-91 surface**: `read_account_standing`, `in_memory_account_standing`, `reject_if_blocked_deleted_or_paused`,
+`reject_if_blocked_or_deleted`, `require_user_allowing_paused`, `require_user_from_token`, `auth_me`.
+**Before and after are the same**: lines 100/106, regions 121/131, functions 17/18. The stage-1 tests (the in-memory
+decision table of `auth_db_outage_tests`, the three tests of the admin suite) already ran every line that can be reached;
+what the debt asked for was ASSERTIONS the measurement cannot see (the table on the database path, the watchdog, the
+sockets, the sign-in family), which the planted failures below prove. The 6 uncovered lines are the defensive 404 of `auth_me` (the
+store lacks a user that has just been authenticated: a race only) and the arguments of the two `warn!` calls of the
+503 paths of `read_account_standing`.
+
+Tests added (`s2_vezha91.rs`, `berserk_s2_g1.rs`; all DB tier):
+
+| Test | What it pins |
+|---|---|
+| `the_database_standing_follows_the_decision_table_of_the_paused_rule` | the table of `auth_db_outage_tests` on the database path: 9 standings (active, blocked, deleted, both, paused, paused admin, blocked+paused, deleted+paused, blocked admin) x both rules and both wrappers, the fixed text of the paused refusal, a missing row is no verdict |
+| `a_standing_that_cannot_be_read_refuses_with_the_fixed_503_under_either_rule` | the standing statement failing (column renamed in the test's own database): 503 `0x00010028` under both rules and both wrappers |
+| `the_identity_read_refuses_a_deleted_user_and_deleted_wins_over_paused` | `GET /api/auth/me` of a deleted user (and deleted+paused) is `0x00010016`; a paused-only user reads its identity |
+| `the_watchdog_ends_the_session_of_a_user_paused_mid_session_and_keeps_an_admin` | `session_tick`: a paused owner's tunnel and stream end, an unpause keeps them, a paused platform admin keeps its dashboard and tunnel |
+| `the_sign_in_family_lets_a_paused_user_in_and_the_next_request_is_refused` | login, code exchange, refresh and refresh-cookie answer 200 with cookies for a paused user; the next ordinary request is `0x00010029`, `/api/auth/me` is 200 |
+| `a_paused_user_is_refused_on_every_authenticated_route_but_the_identity_read` | every route of the router inventory as the paused owner: each route that answers 401 anonymously and looks at the bearer answers `0x00010029` (or the extractor's 400/415/422 for a malformed body), `/api/auth/me` is the one 200; at least 60 routes are asserted |
+| `a_paused_user_is_refused_before_every_socket_upgrade_and_an_admin_with_the_flag_is_not` (streaming) | dashboard, terminal, VNC and docker-exec handshakes and the SSE stream answer `0x00010029` for a paused owner; a paused platform admin still opens its dashboard; the unpaused owner's terminal opens again |
+
+Planted failures (the production line changed on purpose, a test went red, the line restored): `GET /api/auth/me`
+through `require_user` (paused refused there too) -> `the_identity_read_refuses_a_deleted_user...`,
+`the_sign_in_family_lets_a_paused_user_in...`, `a_paused_user_is_refused_on_every_authenticated_route...`; the watchdog
+asking `PausedRule::Allow` -> `the_watchdog_ends_the_session_of_a_user_paused_mid_session...`; the in-memory paused arm
+disabled -> `auth_db_outage_tests::in_memory_standing_comes_from_the_store...` and `::in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router`
+(stage-1 tests; the in-memory path is pinned there). The two planted failures the debt comment named, run together in one
+build with the VNC-gate removal of VEZHA-146 and the reorder of VEZHA-80: the paused arm of the database standing never
+fires (`if false && ...`) and `require_user_from_token` reverted to the sign-in rule -> red:
+`the_database_standing_follows_the_decision_table...`, `the_watchdog_ends_the_session...`,
+`the_sign_in_family_lets_a_paused_user_in...`, `a_paused_user_is_refused_on_every_authenticated_route...` and
+`berserk_s2_g1::a_paused_user_is_refused_before_every_socket_upgrade...` (the red tests are those of the two mutations
+together; they were not run one at a time). The admin exemption (`!standing.is_admin`) was NOT mutated on its own: it is
+asserted by the `paused admin` row of the table and by `a_platform_admin_with_the_pause_flag_is_not_refused` (stage 1),
+without a run proving that the table row alone goes red.
+
+**Still owes**: the arguments of the two `warn!` calls (lines 5872-5874 and 5888-5889 of `main.rs`: their closures run,
+only the argument expressions are reported uncovered, also with a global capture subscriber installed; not explained) and
+the defensive 404 named above, so 100% of lines and regions of the surface is NOT reached; the frontend cannot show the paused state (`AuthMeResponse` has no `platformPaused`: follow-up inside this
+ticket's settlement); `require_user_allowing_paused` still duplicates the body of `require_user_from_token` (drift, not
+unified); no QA/TL review; TESTING.md headline counts are not updated.
+
 ### A platform admin cannot block, delete or re-role another platform admin (VEZHA-88)
 
 **Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Until VEZHA-88 the
@@ -4671,6 +4730,31 @@ role), the `is_admin = FALSE` / `(is_admin = FALSE OR id = $3)` conditions and t
 (rename to `..._is_allowed`, re-record with `VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=another_platform_admin`), delete the two
 new cases, and restore the `PINNED_QUESTIONABLE` text. If the owner wants a narrower rule (for example "never the LAST admin"),
 the single switch is the helper: count `app_users WHERE is_admin` there instead of reading the target's flag.
+
+#### BERSERK stage 2 (VEZHA-88): coverage, owed tests, planted failures
+
+Stage 2 of berserk run 1, group 1 (tests only; no production change). Surface: `target_is_platform_admin`,
+`refuse_if_target_is_platform_admin` and the guard lines inside the three handlers (the `refuse_if_target...` calls,
+the `AND is_admin = FALSE` clauses and the `0x00080042` answers). **Before**: lines 38/40, regions 55/69, functions
+6/7. **After**: lines 40/40, regions 66/69, functions 7/7.
+
+Tests added (`http_characterization_admin_tests/s2_vezha88.rs`):
+
+| Test | Tier | What it pins |
+|---|---|---|
+| `in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_reaches_keycloak` | plain | the in-memory path: role (both directions), block and delete of a peer admin are 403 `0x00080042` with the fixed text and no Keycloak call; a non-admin target keeps its `DB required` answers (block, unblock, delete); the self-actions keep their 400s |
+| `the_peer_admin_check_reads_the_row_and_the_mirror_and_fails_closed` | DB | the stored flag and its in-memory mirror each decide "admin"; a deleted user is nobody's peer; an unknown one is not an admin; a failed read of the role (column renamed in the test's own database) is an ERROR, never "not an admin" |
+| `a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays` | DB | the race branch for block, delete and role (also VEZHA-80 / VEZHA-84): a promotion that lands while the Keycloak call is parked is caught by the `AND is_admin = FALSE` clause, the handler asks the guard again and answers 403, the row is not blocked / deleted / re-roled |
+| `a_refused_admin_carries_on_and_a_stale_admin_flag_decides_until_the_next_sync` | DB | a refused block / delete leaves the peer untouched and signed in; the documented residue: an IdP-only admin not yet synced into `app_users.is_admin` CAN still be blocked (204), one whose claim synced the flag is refused |
+
+Planted failures: the in-memory mirror check disabled -> `in_memory_a_peer_admin_is_refused...`; the read error treated
+as "not an admin" (`.unwrap_or(None)`) -> `the_peer_admin_check_reads_the_row_and_the_mirror_and_fails_closed`; the
+`AND is_admin = FALSE` removed from the block UPDATE -> `a_promotion_between_the_check_and_the_write_is_refused...`.
+
+**Still owes**: no source pin for the `AND is_admin = FALSE` lines (the race test is the behavioural proof for block,
+delete and role); 3 uncovered regions (`pool.get().await?` error arms); "last admin" is still not handled (the switch is
+named above); the unused `_by_token` argument of the streaming tests is drift; the code `0x00080042` collision check
+against parallel branches belongs to the merge; frontend not checked.
 
 ### The cluster of a deleted customer is refused to its members (VEZHA-81)
 
@@ -4791,6 +4875,36 @@ lines from `update_user_role` (the stores stay as they were), delete `keycloak_s
 the dedicated test back and restore the `PINNED_QUESTIONABLE` text. The two stub routes and `AdminMode::RoleMappingStatus` are
 harmless to leave.
 
+#### BERSERK stage 2 (VEZHA-84): coverage, owed tests, planted failures
+
+Stage 2 of berserk run 1, group 1 (tests only; no production change). Surface: `keycloak_set_platform_admin_role`
+and `update_user_role` (whole functions). **Before**: lines 121/144, regions 121/166, functions 7/13. **After**:
+lines 137/144, regions 143/166, functions 10/13.
+
+Tests added (`http_characterization_admin_tests/s2_vezha84.rs`; all plain tier, no database needed). The role calls are
+driven against a one-shot local HTTP server (`one_shot`), because the identity-provider stub cannot answer a malformed
+body or drop a connection at a chosen call:
+
+| Test | What it pins |
+|---|---|
+| `every_failure_of_the_role_calls_has_its_own_code_and_text` | `0x00010030..35` by what failed (lookup transport / status / not JSON / no id, mapping transport / status), grant and removal, always 500 with the fixed texts; the log names what failed and never a response body |
+| `the_role_is_granted_with_a_post_and_removed_with_a_delete_of_the_looked_up_mapping` | the two calls, both with the admin bearer, the second a POST (grant) or DELETE (remove) of `[{id, name}]` with the id of the lookup |
+| `the_admin_token_uses_the_service_account_grant_when_one_is_configured` | the debt "service-account grant untested": client-credentials to the realm's token endpoint, the password grant to the master realm without service credentials |
+| `in_memory_the_role_is_changed_in_keycloak_first_and_a_failure_stores_nothing` | the in-memory success (promote, demote), a Keycloak failure stores nothing, an unknown user is 404 `0x0008001F` before any Keycloak call |
+| `role_changes_are_serialised_one_after_the_other` | `ROLE_CHANGE_LOCK`: with the first change parked in its token call, a second change on another user makes no Keycloak call; after the release both complete |
+
+Planted failures: a grant that is always a POST -> `the_role_is_granted_with_a_post...`,
+`in_memory_the_role_is_changed...`; the Keycloak result ignored (`.await.ok()`) ->
+`in_memory_the_role_is_changed_in_keycloak_first...`; the lock removed -> `role_changes_are_serialised...`; a changed
+code (`0x00010032` -> `0x00010033`) -> `every_failure_of_the_role_calls...`.
+
+**Still owes**: 23 uncovered regions: the `pool.get().await?` and `db_error` arms of the database path, and the arguments
+of `error!` calls in the role calls (reported uncovered although the log lines are emitted: the test reads them from
+the capture; the reason is not explained); the second in-memory 404 `0x0008001F` (the user disappears between the check
+and the store, a race); a role change made in Keycloak's console and the multi-process lock stay untested by design;
+`verify_admin_role` still has its own `platform-admin` literal (unify at settlement); frontend/docs outside this file
+still unchecked.
+
 ### Customer block / unblock / delete ask Keycloak first (VEZHA-80)
 
 **Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Block, unblock and delete
@@ -4851,6 +4965,36 @@ retry; a delete then answers 404), `a_keycloak_404_still_lets_the_database_follo
 `lock_customer_action`, `CUSTOMER_ACTION_LOCKS`, `CustomerActionGuard`), restore the three-line `PINNED_QUESTIONABLE` text of
 VEZHA-80 and the VEZHA-97 scan / parked-test assertions, re-record the twelve failure snapshots, rename the five cases back and
 delete the five new tests above.
+
+#### BERSERK stage 2 (VEZHA-80): coverage, owed tests, planted failures
+
+Stage 2 of berserk run 1, group 1 (tests only; no production change). Surface: `lock_customer_action`,
+`CustomerActionGuard::drop`, `customer_is_actionable`, `admin_block_customer`, `admin_unblock_customer`,
+`admin_delete_customer` (whole functions; the peer-admin lines inside them are also counted under VEZHA-88).
+**Before**: lines 153/161, regions 183/220, functions 11/17. **After**: lines 157/161, regions 200/220, functions 14/17.
+
+Tests added (`http_characterization_admin_tests/s2_vezha80.rs`; the promotion-between-read-and-write race of block and
+delete is `s2_vezha88::a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays`):
+
+| Test | Tier | What it pins |
+|---|---|---|
+| `a_block_and_an_unblock_of_one_customer_run_one_after_the_other` | DB | the per-target lock: with the block parked in its Keycloak token call the unblock of the same customer makes no Keycloak call and does not finish; after the release the Keycloak order is disable, enable and the row ends unblocked |
+| `a_database_write_that_fails_after_keycloak_answered_changes_nothing_and_the_retry_completes` | DB | block, unblock and delete with the WRITE refused by a constraint in the test's own database: a 5xx, Keycloak was asked first, the row is as it was, the retry (constraint dropped) answers 204 and writes |
+| `the_lock_entry_of_a_customer_stays_while_another_caller_waits_and_goes_when_nobody_does` | plain | the `Arc::strong_count <= 3` clean-up: with a waiter queued the map entry stays (a third caller meets the same lock and waits), after the last user it goes |
+
+Planted failures: the guard drop always removes the entry (`if true`) -> `the_lock_entry_of_a_customer_stays...`; the
+block takes no lock -> `a_block_and_an_unblock_of_one_customer_run_one_after_the_other`.
+
+The reorder (the block writes the row BEFORE it asks Keycloak), run in a later build together with mutations of VEZHA-91
+and VEZHA-146, turned red the stage-1 `a_customer_action_that_fails_in_keycloak_changes_nothing_and_its_retry_completes`,
+`a_database_write_that_fails_after_keycloak_answered_changes_nothing_and_the_retry_completes` (its "Keycloak was asked
+first" assertion) and `a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays`; only the BLOCK handler
+was reordered (unblock and delete are not covered by a reorder run).
+
+**Still owes**: regions still uncovered are the `pool.get().await?` error arms and the read failure of `customer_is_actionable`
+(`failed to read customer for ...`, needs a fault on a READ; a renamed column would break the admin's own sign-in; the
+`DB required` arms of block, unblock and delete are pinned by the in-memory test of VEZHA-88); multi-replica case (the
+lock is per process) untested by design; TL to confirm the `strong_count <= 3` clean-up (now pinned by the test above, not reviewed).
 
 ### The hub enforces the ingest mode (VEZHA-160)
 
@@ -9552,6 +9696,36 @@ of it), and remove this section.
 Still open (not done by this ticket): a session that is already open when the server is paused or
 its licence lapses is NOT ended (the watchdog re-checks the role gate only); an ingest mode of
 `Ignore` on its own does not refuse; service / container control and prune are not gated.
+
+#### BERSERK stage 2 (VEZHA-146): coverage, owed tests, planted failures
+
+Stage 2 of berserk run 1, group 1 (a dev agent, tests only; no production change). **Measurement** (the method is
+described once, under VEZHA-91 below): the surface is `require_remote_session_allowed` (all copies, closures and async
+bodies). **Before** (the stage-1 tests: the DB suites named under VEZHA-91, 431 DB tests, plus the plain tier 1530):
+lines 24/43, regions 21/45, functions 2/3. **After**: lines 43/43, regions 40/45, functions 3/3.
+
+Tests added (`http_characterization_admin_tests/s2_vezha146.rs`, `http_characterization_streaming_tests/berserk_s2_g1.rs`):
+
+| Test | Tier | What it pins |
+|---|---|---|
+| `in_memory_a_paused_server_is_refused_an_unpaused_one_passes_and_an_unknown_one_is_404` | plain | the in-memory paused branch, the 404 `0x00030025` |
+| `the_unavailable_code_is_the_documented_one` | plain | `ERR_REMOTE_SESSION_GATE_UNAVAILABLE` is `0x000B0011` |
+| `the_gate_decides_paused_first_then_licence_and_an_unknown_server_is_404` | DB | the gate called directly: paused+unlicensed answers paused, unpaused+unlicensed `0x000B0010`, licensed passes, licensed+paused paused, an ended licence is no licence, an unknown server 404 `0x00030024` |
+| `a_gate_that_cannot_read_the_flag_or_the_licence_answers_503_and_never_passes` | DB | fault injection in the test's own database (a renamed table / column): both lookups answer the fixed 503 for a server that would pass |
+| `the_three_tunnels_open_on_a_licensed_unpaused_server_and_a_platform_admin_is_gated_too` | DB | VNC and docker exec success (the stage-1 test pins the terminal only); once web-01 is paused Owner, cluster Admin and platform admin are refused `0x000B000F` on all three routes |
+| `a_bad_container_id_keeps_its_400_on_a_paused_unlicensed_server_and_a_wrong_cluster_its_404` | DB | call-site ordering: a bad container id answers its 400 before the gate; a Viewer gets the role refusal, not the gate's text |
+
+Planted failures (the production line was changed on purpose, the test went red, the line was restored):
+paused arm of the in-memory gate disabled -> `in_memory_a_paused_server_is_refused...`; paused refusal of the database
+gate disabled (`if false && paused`) -> `the_gate_decides_paused_first...`, `the_three_tunnels_open...`, `a_bad_container_id...`;
+a failed licence lookup answers `Ok` instead of the 503 -> `a_gate_that_cannot_read...`; docker exec asks the gate before
+`validate_container_id` -> `a_bad_container_id_keeps_its_400...`.
+
+**Still owes**: the 5 uncovered regions are the `pool.get().await?` error arm of the gate and the arguments of the two
+`warn!` calls of the 503 paths (reported uncovered even with a captured log; not explained); no test that an open session
+is ended when the server is paused later (BEHAVIOUR OPEN, see above); swagger text, frontend codes and the platform-admin
+exemption question are the owner's. (The gate call removed from the VNC route, run in a later build together with the
+mutations of VEZHA-91 and VEZHA-80, turned `the_three_tunnels_open_on_a_licensed_unpaused_server_and_a_platform_admin_is_gated_too` red.)
 
 ### Licence assignment: no gap day (VEZHA-76)
 
