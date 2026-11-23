@@ -16,11 +16,12 @@
 //!   6 or 9 digits (never trimmed: `.100`, not `.1`); a year outside 0..=9999
 //!   carries a sign (`+10353-05-01`, `-0001-01-01`);
 //! * `parse_rfc3339` is the strict reader (chrono's `parse_from_rfc3339`) and
-//!   `parse_rfc3339_lax` the permissive one (chrono's `str::parse`, which also
-//!   takes `+0200`, blanks around the fields, a `UTC` suffix and a signed
-//!   year); different handlers use different ones, and the parsers below are
-//!   transcriptions of chrono's scanners, checked against it on a few hundred
-//!   thousand generated inputs when the crate was replaced;
+//!   the only RFC 3339 reader: the customer list filters used a permissive
+//!   one (chrono's `str::parse`, which also took `+0200`, blanks around the
+//!   fields, a `UTC` suffix and a signed year) until VEZHA-193 removed it and
+//!   made them strict; the parsers below are transcriptions of chrono's
+//!   scanners, checked against it on a few hundred thousand generated inputs
+//!   when the crate was replaced;
 //! * `add_months` clamps the day to the end of the target month and answers
 //!   `None` when the result is out of range (it panicked until VEZHA-130: the
 //!   licence endpoint cast a negative `durationMonths` to `u32`; it now
@@ -422,8 +423,8 @@ fn nanosecond(s: &str) -> Scanned<'_, u32> {
 }
 
 /// `scan::timezone_offset` with `Z`/`z`, the `−` (U+2212) sign and mandatory
-/// minutes allowed, as both RFC 3339 readers use it.
-fn timezone_offset(s: &str, consume_colon: fn(&str) -> Option<&str>) -> Scanned<'_, i32> {
+/// minutes allowed, and a colon required between the hours and the minutes (the strict reader).
+fn timezone_offset(s: &str) -> Scanned<'_, i32> {
     if let Some(&(b'Z' | b'z')) = s.as_bytes().first() {
         return Some((&s[1..], 0));
     }
@@ -438,7 +439,7 @@ fn timezone_offset(s: &str, consume_colon: fn(&str) -> Option<&str>) -> Scanned<
         return None;
     }
     let hours = i32::from((bytes[0] - b'0') * 10 + (bytes[1] - b'0'));
-    let rest = consume_colon(&rest[2..])?;
+    let rest = rest[2..].strip_prefix(':')?;
     let bytes = rest.as_bytes();
     if bytes.len() < 2 || !(b'0'..=b'5').contains(&bytes[0]) || !bytes[1].is_ascii_digit() {
         return None;
@@ -446,16 +447,6 @@ fn timezone_offset(s: &str, consume_colon: fn(&str) -> Option<&str>) -> Scanned<
     let minutes = i32::from((bytes[0] - b'0') * 10 + (bytes[1] - b'0'));
     let seconds = hours * 3600 + minutes * 60;
     Some((&rest[2..], if negative { -seconds } else { seconds }))
-}
-
-/// The strict reader needs a colon between the hours and the minutes of an offset.
-fn colon_required(s: &str) -> Option<&str> {
-    s.strip_prefix(':')
-}
-
-/// The permissive reader takes any run of colons and blanks (also none).
-fn colon_or_space(s: &str) -> Option<&str> {
-    Some(s.trim_start_matches(|c: char| c == ':' || c.is_whitespace()))
 }
 
 /// The calendar and clock fields of a parsed value, put together the way
@@ -553,58 +544,8 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<Timestamp> {
     } else {
         (&s[19..], 0)
     };
-    let (rest, offset_seconds) = timezone_offset(rest, colon_required)?;
+    let (rest, offset_seconds) = timezone_offset(rest)?;
     if !rest.is_empty() {
-        return None;
-    }
-    Fields {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        nanos,
-        offset_seconds,
-    }
-    .timestamp()
-}
-
-/// The permissive reader (chrono's `str::parse::<DateTime<Utc>>`), used by the
-/// customer list filters.
-pub(crate) fn parse_rfc3339_lax(s: &str) -> Option<Timestamp> {
-    let (s, year) = year_field(s)?;
-    let s = s.trim_start().strip_prefix('-')?;
-    let (s, month) = field(s, 2)?;
-    let s = s.trim_start().strip_prefix('-')?;
-    let (s, day) = field(s, 2)?;
-    let month = in_range(month, 1, 12)?;
-    let day = in_range(day, 1, 31)?;
-    let s = match s.as_bytes().first() {
-        Some(b't' | b'T' | b' ') => &s[1..],
-        _ => return None,
-    };
-    let (s, hour) = field(s, 2)?;
-    let s = s.trim_start().strip_prefix(':')?;
-    let (s, minute) = field(s, 2)?;
-    let s = s.trim_start().strip_prefix(':')?;
-    let (s, second) = field(s, 2)?;
-    let (hour, minute, second) = (
-        in_range(hour, 0, 23)?,
-        in_range(minute, 0, 59)?,
-        in_range(second, 0, 60)?,
-    );
-    let (s, nanos) = match s.strip_prefix('.') {
-        Some(rest) => nanosecond(rest)?,
-        None => (s, 0),
-    };
-    let s = s.trim_start();
-    let (s, offset_seconds) = if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"UTC") {
-        (&s[3..], 0)
-    } else {
-        timezone_offset(s, colon_or_space)?
-    };
-    if !s.trim_start().is_empty() {
         return None;
     }
     Fields {

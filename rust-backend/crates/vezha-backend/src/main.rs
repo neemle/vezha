@@ -12265,19 +12265,46 @@ async fn list_admin_customers(
     Query(query): Query<CustomerListQuery>,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
+    // Checked before the store is touched, so both stores answer a bad bound alike (VEZHA-193).
+    let from = parse_customer_list_bound(query.from.as_deref(), CUSTOMER_LIST_FROM_INVALID)?;
+    let to = parse_customer_list_bound(query.to.as_deref(), CUSTOMER_LIST_TO_INVALID)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        return list_admin_customers_db(client, &query).await;
+        return list_admin_customers_db(client, &query, from, to).await;
     }
 
-    list_admin_customers_mem(&state, &query).await
+    list_admin_customers_mem(&state, &query, from, to).await
+}
+
+/// The fixed texts of the 400 for an unreadable `from` / `to` of the customer list: they name the
+/// parameter and the format that is accepted, never the reader or the value.
+const CUSTOMER_LIST_FROM_INVALID: &str = "invalid from: expected an RFC 3339 date-time";
+const CUSTOMER_LIST_TO_INVALID: &str = "invalid to: expected an RFC 3339 date-time";
+
+/// One bound of the customer list (`from` / `to`, VEZHA-193): absent or empty = no filter, strict
+/// RFC 3339 (`datetime::parse_rfc3339`: a date-time with an offset or `Z`, a fraction allowed) = the
+/// instant, anything else (also a blank, a date without a time, an offset without a colon) = 400
+/// `codes::ERR_CUSTOMER_LIST_BOUND_INVALID` with `invalid_text`. Until VEZHA-193 such a value was
+/// read by a permissive reader and, when even that failed, silently dropped.
+fn parse_customer_list_bound(
+    value: Option<&str>,
+    invalid_text: &'static str,
+) -> Result<Option<Timestamp>, ApiError> {
+    match value {
+        Some(s) if !s.is_empty() => datetime::parse_rfc3339(s).map(Some).ok_or_else(|| {
+            ApiError::bad_request(codes::ERR_CUSTOMER_LIST_BOUND_INVALID, invalid_text)
+        }),
+        _ => Ok(None),
+    }
 }
 
 async fn list_admin_customers_db(
     client: &tokio_postgres::Client,
     query: &CustomerListQuery,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let window = pagination::page_window_u32(
         query.page,
@@ -12293,8 +12320,6 @@ async fn list_admin_customers_db(
         .filter(|s| !s.is_empty())
         .map(escape_like);
     let search = search.as_deref();
-    let from: Option<Timestamp> = query.from.as_deref().and_then(datetime::parse_rfc3339_lax);
-    let to: Option<Timestamp> = query.to.as_deref().and_then(datetime::parse_rfc3339_lax);
 
     let col = query
         .sort_field
@@ -12412,6 +12437,8 @@ async fn list_admin_customers_db(
 async fn list_admin_customers_mem(
     state: &AppState,
     query: &CustomerListQuery,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let window = pagination::page_window_u32(
         query.page,
@@ -12425,8 +12452,6 @@ async fn list_admin_customers_mem(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase());
-    let from: Option<Timestamp> = query.from.as_deref().and_then(datetime::parse_rfc3339_lax);
-    let to: Option<Timestamp> = query.to.as_deref().and_then(datetime::parse_rfc3339_lax);
 
     let include_deleted = query.include_deleted;
     let store = state.store.read().await;

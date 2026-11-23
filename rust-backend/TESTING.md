@@ -9606,10 +9606,10 @@ change (no route and no documented answer changed: 100751 bytes, sha256 77007a05
 2. The layer decides "extractor refusal" by shape (refusal status + `text/plain`). A new handler that
    turns a rejection into its OWN JSON error BEFORE it authenticates would not be caught by the layer; the
    inventory test, which sends malformed input to every authenticated route, is what catches it.
-3. The customer list (`GET /api/platform-admin/customers`) still silently ignores an unparsable `from` /
-   `to` (VEZHA-193 owns that), an unknown `sortField` / `sortOrder` (falls back to creation time /
+3. The customer list (`GET /api/platform-admin/customers`) still silently ignored an unparsable `from` /
+   `to` (VEZHA-193 owned that and made it a 400, see "VEZHA-193" at the end of this file), still ignores an unknown `sortField` / `sortOrder` (falls back to creation time /
    descending) and clamps `pageSize` (to 200) without saying so; `page=abc` / `page=-1` are the extractor's
-   400. All of it is pinned by `list_customers_invalid_dates_are_ignored`,
+   400. All of it was pinned by `list_customers_invalid_dates_are_ignored` (now `list_customers_invalid_dates_are_refused`),
    `list_customers_unknown_sort_field_falls_back_to_creation_time`,
    `list_customers_page_size_is_clamped_to_200` and left as it is: a 400 for each would be a visible
    contract change owned by the list's ticket, not by this one.
@@ -12346,3 +12346,85 @@ says "69: fixed in VEZHA-145" and points here). The swagger pin (100751 B, sha25
     code of the unified `otps` table (no foreign key can reach it: `otp_type` is polymorphic). No other `otp_type` has
     a server or cluster subject in the code today (`email_verify` belongs to a notification channel); a new type with
     such a subject must be added to `DELETE_SERVER_SQL` / `DELETE_CLUSTER_SQL`.
+
+## VEZHA-193: date-time follow-ups after the chrono removal
+
+Four parts, one commit each (D, C, A, B). The decisions are the orchestrator's defaults of the ticket, reversible, with
+the owner's veto open.
+
+### A. Customer list `from` / `to`: strict RFC 3339 and a 400 (OWNER-VISIBLE API CHANGE)
+
+`GET /api/platform-admin/customers?from=&to=` read its bounds with `datetime::parse_rfc3339_lax` (bug-compatible with
+chrono's `str::parse`: blanks around the fields, `+0200` without a colon, a `UTC` suffix, a signed year, `:60`) and
+**silently dropped** a value even that refused (a 200 with every customer). Decisions:
+
+| Input | Before | Now |
+|-------|--------|-----|
+| absent, or empty (`from=`) | no filter | no filter (unchanged) |
+| strict RFC 3339 (`2025-01-01T03:00:00Z`, `.000Z`, `+01:00`, the `t` / `z` / space spellings the strict reader always took) | filter | filter (unchanged) |
+| lax-only forms (`+0000`, a leading or trailing blank, a blank before `Z`, a `UTC` suffix, a signed year) | filter | **400** |
+| unparseable (`yesterday`, `2025-01-01`, no offset, hour 25, month 13, a lone blank) | no filter, 200 | **400** |
+
+* The 400 is `ApiError::bad_request(codes::ERR_CUSTOMER_LIST_BOUND_INVALID = 0x00080096, ...)` with one of two fixed
+  texts, `invalid from: expected an RFC 3339 date-time` or `invalid to: expected an RFC 3339 date-time`: it names the
+  parameter and the accepted format, never the value and never the reader (the test also checks that the answer holds
+  neither `chrono`, `parse` nor the year of the request). With both bounds bad, `from` is the one named.
+* The bounds are checked in the handler **before** the store is picked, so the database store and the in-memory store
+  answer alike (`parse_customer_list_bound` in `main.rs`; `list_admin_customers_db` / `_mem` now take the parsed
+  `Option<Timestamp>`s).
+* The strict reader is the existing `datetime::parse_rfc3339`. `parse_rfc3339_lax` is deleted with its golden table
+  `PARSE_RFC3339_LAX` (97 lines), its table test, its two rows of `LEAP_SECONDS`, its assertion in the leap-second test and
+  `colon_or_space` (the offset scanner lost its colon-callback argument: one caller left). The strict golden table gained
+  six rows for forms the permissive reader took (`UTC`, `-0330`, a blank in the date, `yesterday`, one blank).
+* The frontend sends `Date.toISOString()` (`2025-01-01T03:00:00.000Z`, `admin-customers.component.ts`), which is strict
+  RFC 3339: the admin UI is not affected. A script that sent `+0200`-style offsets, blanks or a bare date to this route
+  now gets the 400 and has to send RFC 3339. **Revert**: restore `parse_rfc3339_lax` from the parent of this commit
+  (`git show <parent>:rust-backend/crates/vezha-backend/src/datetime.rs`), call it in `parse_customer_list_bound` instead
+  of `parse_rfc3339` and make it return `Ok(None)` on failure (the planted failure below is exactly that), and put the
+  snapshot rows back.
+* Swagger: the route is not in `swagger.json`, so there is no per-route error to update; the pin
+  (100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`) is unchanged and its case stays green.
+
+**Snapshot rows.** Flipped deliberately (the one row that pinned the old behaviour):
+`platform_admin/list_customers_invalid_dates_are_ignored.snap` (`from=yesterday&to=tomorrow`: 200, two customers) was
+replaced by `list_customers_invalid_dates_are_refused.snap` (400, `0x00080096`, `invalid from: ...`): a rename, because the
+old name states the old behaviour. Added: `list_customers_an_offset_without_a_colon_is_refused.snap` (`to=...%2B0000`, a lax
+form), `list_customers_a_date_without_a_time_is_refused.snap` (`from=2025-01-01`), `list_customers_empty_dates_are_no_filter.snap`
+(`from=&to=`: 200, unchanged behaviour, now pinned). Every other `list_customers_*` snapshot (including
+`list_customers_created_window`, strict values) is byte-identical. The characterization table is one test, so the plain and
+database counts do not change from these rows. Owner note 3 of VEZHA-94 above named `list_customers_invalid_dates_are_ignored`
+and "VEZHA-193 owns that": this is that.
+
+**Tests.** `the_customer_list_filters_read_strict_rfc3339_and_refuse_the_rest_with_a_400` (database tier; replaces
+`the_customer_list_filters_read_their_instants_with_the_permissive_reader`): 8 strict spellings give the canonical total for
+both bounds, empty is no filter (also next to the other bound), 16 refused values for each of `from` and `to` answer the
+fixed 400, a good bound does not excuse a bad one. `the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_in_the_in_memory_store`
+(plain tier, new): the same contract without a database. Plain tier: -1 (the permissive golden test) +1 (this one), so the
+count is unchanged by A; database tier: -1 +1, unchanged.
+
+**Planted failure (A).** The lax reader restored (the original `datetime.rs` back, `parse_customer_list_bound` calling
+`parse_rfc3339_lax` and dropping what it refuses): both new tests red (`from=yesterday` answered 200 with every customer in
+the in-memory test; `from=...%2B0000` answered 200 in the database test). Reverted; the tree holds no mutation.
+
+### C. A floor that lags fails the gate
+
+`backend-tests.sh` `check_floor` printed a NOTICE when a tier passed more tests than its floor; commits c5db2d1 and c23f1eb
+added tests and left the floors at 1288 / 977 while the real counts were 1620 / 1236 (measured at the start of this ticket:
+`cargo test --workspace --locked`, and the ignored tier with 4 threads). Now it **fails** when the count is more than
+`floor_slack` (one named constant at the top of the script, 0) above the floor; the message names the exact line to set.
+`ci/baselines/test-floor.txt` was raised to the real counts in that commit (the one explicit exception to "nothing under
+`ci/baselines`"). `scripts/ci/test-backend-tests.sh` is the self-test (a fake `cargo`, about 30 s, wired into `lint-rust`
+after the agent gate's self-test): above / equal / below the floor for both tiers, sums over binaries, zero tests, no result
+line, a failing test, `all` mode (a lagging db floor is not excused, a lagging plain floor stops before the db tier), the
+floor file's own failure modes, and `floor_slack` pinned to 0 in the real script with the boundary (`+3` passes, `+4` fails)
+proven on a copy with 3. **Planted failure (C):** the old floor `plain 1288` put back, the real
+`bash scripts/ci/backend-tests.sh plain` over the real tests: `FAIL: plain tier passed 1620 tests, more than 0 above the
+committed floor of 1288 ... the floor lags`, exit 1. Restored. The agent gate (`agent-tests.sh`) still only prints the
+line to raise (its own floor line is untouched).
+
+### D. Policy of `ci/baselines/banned-crates.txt`
+
+Written in `ci/README.md` ("Policy for `banned-crates.txt`"): any developer adds an entry with a reason (comment lines
+above it, as `baseline.py` already requires); only the owner removes one; the reason format; and the `iana-time-zone` case
+(chrono's dependency is not banned in advance, and is added with a reason line only if it comes back without chrono). The
+file under `ci/baselines` is not edited.

@@ -1455,7 +1455,18 @@ fn customer_cases() -> Vec<Case> {
         case("list_customers_created_window", "GET", "/api/platform-admin/customers?from=2025-01-01T03:00:00Z&to=2025-01-01T05:00:00Z&sortField=email&sortOrder=asc")
             .bearer_of(Admin)
             .shared_db(),
-        case("list_customers_invalid_dates_are_ignored", "GET", "/api/platform-admin/customers?from=yesterday&to=tomorrow&pageSize=2")
+        // VEZHA-193: an unreadable from/to is a 400 (it used to be dropped silently: this case was
+        // `list_customers_invalid_dates_are_ignored`, a 200 with every customer); empty is no filter
+        case("list_customers_invalid_dates_are_refused", "GET", "/api/platform-admin/customers?from=yesterday&to=tomorrow&pageSize=2")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_an_offset_without_a_colon_is_refused", "GET", "/api/platform-admin/customers?to=2025-01-01T03:00:00%2B0000&pageSize=2")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_a_date_without_a_time_is_refused", "GET", "/api/platform-admin/customers?from=2025-01-01&pageSize=2")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_empty_dates_are_no_filter", "GET", "/api/platform-admin/customers?from=&to=&pageSize=2")
             .bearer_of(Admin)
             .shared_db(),
         case("list_customers_invalid_page_is_rejected_by_the_extractor", "GET", "/api/platform-admin/customers?page=-1")
