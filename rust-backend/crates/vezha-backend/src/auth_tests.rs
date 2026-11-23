@@ -300,6 +300,80 @@ async fn unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later() {
     assert_eq!(stub.jwks_hits(), 2 + burst);
 }
 
+/// BERSERK stage 2, round 2 (VEZHA-55): the forced refetch of an unknown kid spends the window's
+/// budget WHETHER OR NOT the IdP answers. With the IdP down (500) a flood of made-up kids is still
+/// bounded: each of the first `JWKS_UNKNOWN_KID_BURST` calls tries the endpoint and fails (`Unknown`,
+/// the cached keys and their time untouched), the next ones are refused with the budget's own cause
+/// and NO call to the IdP, and the budget is not given back when the IdP recovers inside the window.
+#[tokio::test]
+async fn failed_forced_refetches_spend_the_unknown_kid_budget_and_keep_the_cache() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let valid = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    let rogue = stub.mint(
+        &TokenSpec::user("a@vezha.test")
+            .admin()
+            .rogue_key_with_its_own_kid(),
+    );
+    assert_eq!(verify_admin_role(&oidc, &valid).await, AdminVerdict::Admin);
+    let cached_at = oidc.jwks_cache.read().await.fetched_at;
+    assert!(cached_at.is_some());
+
+    stub.set_jwks_mode(JwksMode::Status(500));
+    let burst = crate::JWKS_UNKNOWN_KID_BURST as usize;
+    for n in 1..=burst {
+        assert_eq!(
+            verify_admin_role(&oidc, &rogue).await,
+            AdminVerdict::Unknown,
+            "refetch {n}: the IdP is down, no verdict against the user"
+        );
+        let cache = oidc.jwks_cache.read().await;
+        assert_eq!(
+            cache.fetched_at, cached_at,
+            "a failed fetch changes nothing"
+        );
+        assert!(cache.keys.contains_key(PRIMARY_KID), "the keys are kept");
+    }
+    assert_eq!(
+        stub.jwks_hits(),
+        1 + burst,
+        "each failed refetch tried the IdP"
+    );
+
+    // the budget is used up: refused with ITS cause, the IdP is not called
+    let Err(refused) = crate::get_jwks_key(&oidc, ROGUE_KID).await else {
+        panic!("the budget is used up: no key");
+    };
+    assert!(
+        refused.0.contains("forced refetch budget"),
+        "the cause names the budget: {}",
+        refused.0
+    );
+    assert_eq!(stub.jwks_hits(), 1 + burst, "the IdP was not called");
+
+    // the IdP recovers inside the window: the failed attempts do not come back
+    stub.set_jwks_mode(JwksMode::Serve);
+    assert_eq!(
+        verify_admin_role(&oidc, &rogue).await,
+        AdminVerdict::Unknown,
+        "still inside the window"
+    );
+    assert_eq!(stub.jwks_hits(), 1 + burst);
+    assert_eq!(
+        verify_admin_role(&oidc, &valid).await,
+        AdminVerdict::Admin,
+        "a cached key still verifies"
+    );
+    // the next window: the endpoint is asked again and, publishing no such key, decides
+    oidc.jwks_clock
+        .advance(crate::JWKS_UNKNOWN_KID_WINDOW + StdDuration::from_secs(1));
+    assert_eq!(
+        verify_admin_role(&oidc, &rogue).await,
+        AdminVerdict::NotAdmin
+    );
+    assert_eq!(stub.jwks_hits(), 2 + burst);
+}
+
 // ---------------------------------------------------------------------------
 // OIDC_AUDIENCE (VEZHA-55): aud / azp
 // ---------------------------------------------------------------------------

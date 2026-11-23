@@ -299,6 +299,24 @@ impl NatsAuth {
         self.rejected.load(Ordering::Relaxed)
     }
 
+    /// Messages dropped without a warn since the last warn.
+    #[cfg(test)]
+    pub(crate) fn warn_suppressed(&self) -> u64 {
+        self.warn_suppressed.load(Ordering::Relaxed)
+    }
+
+    /// [`NatsAuth::warn_if_due`] for a test (a deterministic interleaving of two droppers).
+    #[cfg(test)]
+    pub(crate) fn warn_if_due_for_test(&self, last: u64, now: u64, subject: &str, why: AuthError) {
+        self.warn_if_due(last, now, subject, why);
+    }
+
+    /// Time of the last warn, ms since the epoch (0: none yet).
+    #[cfg(test)]
+    pub(crate) fn warn_last_ms(&self) -> u64 {
+        self.warn_last_ms.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(crate) fn replay_len(&self) -> usize {
         self.replay
@@ -313,6 +331,14 @@ impl NatsAuth {
         self.rejected.fetch_add(1, Ordering::Relaxed);
         let now = now_ms();
         let last = self.warn_last_ms.load(Ordering::Relaxed);
+        self.warn_if_due(last, now, subject, why);
+    }
+
+    /// The warn decision, given the time of the last warn as the caller READ it (`last`) and the
+    /// time now. A caller whose `last` was replaced by a concurrent warn before it could claim the
+    /// slot loses the claim and only counts (the lost `compare_exchange`); split out so a test can
+    /// hand it the stale value a racing thread would have held.
+    fn warn_if_due(&self, last: u64, now: u64, subject: &str, why: AuthError) {
         if last != 0 && now.saturating_sub(last) < WARN_INTERVAL_MS {
             self.warn_suppressed.fetch_add(1, Ordering::Relaxed);
             return;

@@ -4,7 +4,7 @@
 //! JWKS, and `ensure_oidc_user_db` writes the answer into `app_users.is_admin`. It used
 //! to answer a plain bool, with `false` for "the token says this user is not an admin"
 //! AND for "the JWKS could not be fetched or parsed": a stored admin whose request met
-//! a cold JWKS cache (the hourly expiry, a key rotation) during a key-set outage was
+//! a cold JWKS cache (the cache lifetime running out, 5 minutes by default since VEZHA-55 and an hour before it; or a key rotation) during a key-set outage was
 //! DEMOTED in the database while the userinfo endpoint kept answering (found live by the
 //! VEZHA-96 QA: the flag flipped t -> f with a healthy database; it healed on the next
 //! request that reached the JWKS). The answer is now an `AdminVerdict`: `Unknown` denies
@@ -63,7 +63,7 @@ const UNUSABLE_KEY_SETS: [(&str, &str); 5] = [
 ];
 
 /// Forgets the JWKS the app has cached, so the next verification fetches again (the
-/// state of a backend whose hourly cache has just expired).
+/// state of a backend whose cache (five minutes by default) has just expired).
 async fn expire_jwks_cache(app: &TestApp) {
     app.state.oidc.jwks_cache.write().await.fetched_at = None;
 }
@@ -558,7 +558,7 @@ fn bearer_header(token: &str) -> Vec<(String, String)> {
     vec![("authorization".to_string(), format!("Bearer {token}"))]
 }
 
-/// A key set that has been cached for longer than `JWKS_CACHE_TTL` (the hourly expiry
+/// A key set that has been cached for longer than `JWKS_CACHE_TTL` (the expiry of the cache lifetime, 5 minutes by default
 /// with the keys STILL in the cache, as in production) is not trusted when its refresh
 /// fails: the verdict is `Unknown` (not `Admin` from the stale keys, not `NotAdmin`), the
 /// stale keys stay where they were, and the first answer from the endpoint repairs it.

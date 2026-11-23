@@ -26,28 +26,13 @@ use axum::http::StatusCode;
 
 use super::{
     ASSIGN_SPARE, ASSIGNMENTS, HISTORICAL, LICENSE_LOG, METRICS_RANGE, PAUSE, PAUSE_ON,
-    RECONNECT_OTP, RENAME_SERVER, SERVER, SERVERS, SUITE, denial_of,
+    RECONNECT_OTP, RENAME_SERVER, SERVER, SERVERS, SUITE, denial_of, exec_sql,
 };
 use crate::characterization::{
     Built, Env, TestDirs, Who, assert_clean_environment, build_database_app, call, code_of, scalar,
 };
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
 use crate::oidc_stub::{SeedUser, TokenSpec};
-
-/// Runs statements (templates: `{name}` ids resolved) on a probe connection.
-async fn sql(built: &Built, statements: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "vezha77-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(fixture.resolve(statements).as_str())
-        .await
-        .expect("probe statement");
-}
 
 /// The token of `other-owner` (owner of cluster B), who is not one of the fixture's `Who`s.
 fn other_owner(built: &Built) -> TokenSpec {
@@ -146,7 +131,7 @@ async fn an_expired_licence_gives_no_level_to_any_viewer_and_the_other_licence_o
 
     assert_level_for_everyone(&built, "server_id", "Total", "held").await;
 
-    sql(
+    exec_sql(
         &built,
         "UPDATE licenses SET end_date = CURRENT_DATE - 1 WHERE id = '{license_id}'",
     )
@@ -154,7 +139,7 @@ async fn an_expired_licence_gives_no_level_to_any_viewer_and_the_other_licence_o
     assert_level_for_everyone(&built, "server_id", "none", "Total expired yesterday").await;
 
     // the second licence of the server (Level360, valid) is the level while the Total is expired
-    sql(
+    exec_sql(
         &built,
         "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
          VALUES (gen_random_uuid(), '{server_id}', '{spare_license_id}', '2020-01-01')",
@@ -163,7 +148,7 @@ async fn an_expired_licence_gives_no_level_to_any_viewer_and_the_other_licence_o
     assert_level_for_everyone(&built, "server_id", "360", "Total expired, 360 valid").await;
 
     // the Total valid again: the highest level of the licences in force wins
-    sql(
+    exec_sql(
         &built,
         "UPDATE licenses SET end_date = '2099-12-31' WHERE id = '{license_id}'",
     )
@@ -171,7 +156,7 @@ async fn an_expired_licence_gives_no_level_to_any_viewer_and_the_other_licence_o
     assert_level_for_everyone(&built, "server_id", "Total", "Total and 360 valid").await;
 
     // the 360 expires, the Total is untouched
-    sql(
+    exec_sql(
         &built,
         "UPDATE licenses SET end_date = CURRENT_DATE - 1 WHERE id = '{spare_license_id}'",
     )
@@ -179,7 +164,7 @@ async fn an_expired_licence_gives_no_level_to_any_viewer_and_the_other_licence_o
     assert_level_for_everyone(&built, "server_id", "Total", "360 expired").await;
 
     // both expired: nothing licenses the server, and the other server of A is untouched all along
-    sql(
+    exec_sql(
         &built,
         "UPDATE licenses SET end_date = CURRENT_DATE - 1 WHERE id = '{license_id}'",
     )
@@ -198,7 +183,7 @@ async fn one_licence_on_servers_of_two_clusters_is_the_level_of_both_and_each_as
     // or pausing the one licence takes both; deactivating one ASSIGNMENT takes that server only.
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    sql(
+    exec_sql(
         &built,
         "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) VALUES \
          (gen_random_uuid(), '{db_server_id}', '{spare_license_id}', '2020-01-01'), \
@@ -280,7 +265,7 @@ async fn one_licence_on_servers_of_two_clusters_is_the_level_of_both_and_each_as
     );
 
     // one assignment deactivated: that server only
-    sql(
+    exec_sql(
         &built,
         "UPDATE server_license_assignments SET deactivated_at = now() \
          WHERE server_id = '{other_server_id}'",
@@ -291,7 +276,7 @@ async fn one_licence_on_servers_of_two_clusters_is_the_level_of_both_and_each_as
         ("360".to_string(), "none".to_string(), "none".to_string()),
         "b-01's assignment deactivated"
     );
-    sql(
+    exec_sql(
         &built,
         "UPDATE server_license_assignments SET deactivated_at = NULL \
          WHERE server_id = '{other_server_id}'",
@@ -312,14 +297,14 @@ async fn one_licence_on_servers_of_two_clusters_is_the_level_of_both_and_each_as
             "UPDATE licenses SET end_date = '2099-12-31' WHERE id = '{spare_license_id}'",
         ),
     ] {
-        sql(&built, break_it).await;
+        exec_sql(&built, break_it).await;
         assert_eq!(
             views(&built, &b_owner).await,
             both("none"),
             "the licence {state}"
         );
         assert_level_for_everyone(&built, "db_server_id", "none", state).await;
-        sql(&built, mend_it).await;
+        exec_sql(&built, mend_it).await;
         assert_eq!(
             views(&built, &b_owner).await,
             both("360"),
@@ -360,7 +345,7 @@ async fn a_licence_of_another_customer_attached_by_sql_is_honoured_by_every_read
     assert_level_for_everyone(&built, "db_server_id", "none", "refused by the route").await;
 
     // the same row, by SQL: Level720 of `other-owner` on a server of the owner of A
-    sql(
+    exec_sql(
         &built,
         "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
          VALUES (gen_random_uuid(), '{db_server_id}', '{foreign_license_id}', '2020-01-01')",
@@ -371,14 +356,14 @@ async fn a_licence_of_another_customer_attached_by_sql_is_honoured_by_every_read
     // it competes like any other licence: the highest level in force wins, so on the server that
     // holds A's own Total the foreign Level720 changes nothing, and when the Total is gone the
     // foreign one is the level
-    sql(
+    exec_sql(
         &built,
         "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
          VALUES (gen_random_uuid(), '{server_id}', '{foreign_license_id}', '2020-01-01')",
     )
     .await;
     assert_level_for_everyone(&built, "server_id", "Total", "own Total and a foreign 720").await;
-    sql(
+    exec_sql(
         &built,
         "UPDATE server_license_assignments SET deactivated_at = now() WHERE id = '{assignment_id}'",
     )
@@ -417,7 +402,7 @@ async fn a_licence_of_another_customer_attached_by_sql_is_honoured_by_every_read
     assert_eq!(row["activeLicenseLevel"], "Level720", "{row}");
 
     // a licence that was never switched on, deleted or paused is no licence, whoever owns it
-    sql(
+    exec_sql(
         &built,
         "UPDATE licenses SET is_active = FALSE WHERE id = '{foreign_license_id}'",
     )
@@ -510,7 +495,7 @@ async fn world() -> (Built, String) {
     .await
     .expect("connect the probe");
     a_only.insert(&client).await;
-    sql(
+    exec_sql(
         &built,
         &format!(
             "INSERT INTO cluster_members (cluster_id, user_id, role) \
@@ -1115,7 +1100,7 @@ async fn a_member_of_two_clusters_is_changed_in_the_path_cluster_only_and_a_gran
     .expect("connect the probe");
     shared.insert(&client).await;
     let shared = shared.id.to_string();
-    sql(
+    exec_sql(
         &built,
         &format!(
             "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES \
@@ -1220,7 +1205,7 @@ async fn a_member_of_two_clusters_is_changed_in_the_path_cluster_only_and_a_gran
     assert_eq!(role_in(&built, "{empty_cluster_id}", &a_only).await, "none");
 
     // a grant on B makes the outsider an owner-equivalent of B and of nothing else
-    sql(
+    exec_sql(
         &built,
         "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
          INSERT INTO cluster_access_grants (cluster_id, user_id) \

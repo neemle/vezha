@@ -73,7 +73,7 @@ async fn wait_until_closed(pool: &PgPool) {
 // ---------------------------------------------------------------------------
 
 /// An in-memory `User` with the given standing (the shape `ensure_oidc_user_in_memory` stores).
-fn memory_user(blocked: bool, deleted: bool, paused: bool, admin: bool) -> User {
+pub(crate) fn memory_user(blocked: bool, deleted: bool, paused: bool, admin: bool) -> User {
     User {
         id: Uuid::new_v4(),
         email: format!("{}@vezha.test", Uuid::new_v4()),

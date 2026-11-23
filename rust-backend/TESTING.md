@@ -10202,6 +10202,51 @@ in-memory path has no invitations (nothing to test); the argument lines of the f
 (see above, unexplained); `exec_vezha71/sql` helper drift between `vezha70.rs` and `vezha77.rs` is untouched; the
 dedupe stays one-way (reverting the code leaves both indexes); the 100% floor is not reached; no QA/TL review.
 
+**VEZHA-70 BERSERK stage 2, round 2 (the owed items of the list above).**
+
+*Coverage* (same method and surface as the stage-2 note above): written surface lines 42/46 (91.3%), regions 33/38 (86.8%),
+functions 6/7; with the move (`5bf5859a`) lines 74/78 (94.9%), regions 72/81 (88.9%), functions 6/7. Before round 2 the
+same figures: UNCHANGED. The start-up `DO` block is SQL, which a Rust line count does not see, and the four lines left are
+the `warn!` argument lines below (6291, 6293) plus two struct-literal lines (24590, 24602: `email_verified: false,` inside the
+unit tests of `main.rs`, whose tests are outside the filter set of this measurement: counting them would need their
+names in the filter, not a new test); the 100% floor is NOT reached on this surface, and the reason on the production
+lines is the unexplained report behaviour, not a missing test.
+
+*Tests added.* `vezha70::a_startup_that_cannot_make_the_unique_index_warns_and_never_fails` (database tier): the WARNING
+arm of the start-up `DO` block. A concurrent start-up cannot be made deterministic, so the test makes the block fail for
+another reason that takes the same arm: a trigger on `cluster_invitations` refuses the delete of a duplicate. The schema
+SQL then runs on a probe connection whose NOTICE messages are read from the wire: ONE `WARNING` naming
+`idx_cluster_invitations_cluster_email was NOT created and no invitation was removed (SQLSTATE P0001)`, the batch does
+not fail, both duplicates are still there and no index exists (the block rolled back); with the trigger gone the next
+start-up dedupes, creates the index and says nothing. Helper drift: `exec_vezha71` of `http_characterization_clusters_tests.rs`
+is now `exec_sql`, the ONE helper of that suite; the two copies named `sql` in `vezha70.rs` and `vezha77.rs` are gone (their
+probe connection names `vezha70-probe` / `vezha77-probe` / `vezha71-qa-probe` are now `clusters-probe`). All 20 tests of
+`vezha70` and `vezha77` pass on the database tier.
+
+*Planted failure.* The `EXCEPTION WHEN OTHERS` of the block changed to `WHEN unique_violation` (the handler never matches):
+`a_startup_that_cannot_make_the_unique_index_warns_and_never_fails` is red (the start-up SQL fails).
+
+*The uncovered `warn!` argument lines: investigated, NOT explained.* The facts. (1) The lines are the arguments of a
+`warn!` (`sqlstate = err.code()...`, its message). (2) The tests that assert that output ran and PASS in the same
+measured run (`a_failing_acceptance_never_fails_the_sign_in` for this one; for `note_rejection` the two tests named in
+VEZHA-210 below), so the arguments were evaluated. (3) The llvm-cov JSON lists their regions as ordinary code regions of
+the enclosing function with count 0, while the line of the macro name before them has the count of the calls
+(`warn_if_due`: 13 at the `warn!` token, 0 at each argument, 39 at the closing brace); no closure function record holds
+them. (4) It is NOT a general property of `tracing`: a probe crate (`tracing` 0.1.44 and `tracing-subscriber` 0.3.23, the
+locked versions, the same `set_default` capture, `warn!(reason = why.len(), count = n + 1, "...")`, measured with the same
+`cargo llvm-cov`) shows every argument region with count 1 when the output is asserted. So the cause is something that
+differs between the probe and this crate and was not found in the time of the stage (ruled out: the tests not running,
+the closure theory, `cfg(coverage)` (the crate has no use of it); left: the merge of the profile data of the child
+processes, the toolchain's handling of the expansion inside a large function, the probe being a library crate and
+this a binary crate). The consequence for the floor: these
+lines are reported as uncovered although the behaviour they carry is asserted by a test that goes red when it is removed
+(the `warn!` removed: `the_startup_warns_once_that_the_audience_is_not_checked_and_only_then`,
+`the_rejection_warn_is_one_line_and_carries_neither_payload_nor_key` fail); no assertion was added to move a counter.
+
+**STILL OWING (VEZHA-70, after round 2):** the report behaviour above (find why the argument regions of an executed `warn!`
+stay at 0 in this crate, for example by measuring the same `warn!` in a unit test of this binary with the profile data of
+one process only); the dedupe stays one-way (reverting the code leaves both indexes); no QA/TL review.
+
 ### VEZHA-55 BERSERK: auth hardening (fail-closed standing, audience, JWKS lifetime, userinfo trust)
 
 **Status of the four decisions: ORCHESTRATOR DEFAULTS, pending the owner's veto** (BERSERK run 1, rulebook 0.22; the
@@ -10284,6 +10329,34 @@ startup warn removed: `the_startup_warns_once_that_the_audience_is_not_checked_a
 dead pool (the VEZHA-96 tests cover it); an unknown-kid refusal with a failed refetch inside the window; the wording of the
 unknown-kid refusal; the stale "hourly expiry" header of `auth_admin_sync_tests.rs`; the burst constant (8 per 60 s); no
 QA/TL review.
+
+**VEZHA-55 BERSERK stage 2, round 2 (the owed items of the list above).**
+
+*Coverage* (same surface, same method; measured on the tree of the round): lines 119/122 (97.5%), regions 140/143
+(97.9%), functions 18/18, UNCHANGED from round 1: the three lines still reported are the message lines of the two `warn!`
+macros (`OIDC_AUDIENCE is not set`, the in-memory standing refusal) and the third region of the same kind, the artefact-like
+case investigated under VEZHA-70 round 2 (the log-capture tests that assert them pass).
+
+*Tests added.* `session_grace_tests::in_memory_a_user_the_store_does_not_hold_has_no_authority_at_the_watchdog`: the
+watchdog in the in-memory mode for a user the store does not hold. The round-1 owing note said "503, kept until the
+unanswered-tick limit": that is the REQUEST path. The watchdog's read says `AccountRow::Missing` for such a user (the
+comment on `ask_the_session_gates`: no row, no platform authority), so a platform-admin session ends at the first tick
+(answered, not an outage), a server session captured with the admin flag is asked as a non-admin and ends too, with the
+flag reported as withdrawn, the real `session_watchdog` ends it at its first tick, and a stored administrator is kept.
+`auth_tests::failed_forced_refetches_spend_the_unknown_kid_budget_and_keep_the_cache`: with the IdP down (500), each of the
+first `JWKS_UNKNOWN_KID_BURST` unknown-kid calls tries the endpoint and fails (`Unknown`, the cached keys and their time
+untouched), the next ones are refused with the budget's own cause (`get_jwks_key`) and make NO call, the budget is not
+given back when the IdP recovers inside the window, a cached key still verifies, and the next window asks again. The
+stale "hourly expiry" comments of `auth_admin_sync_tests.rs` (module header and two doc comments) now say 5 minutes by
+default (an hour before VEZHA-55).
+
+*Planted failures* (scratch copy, mutation not kept): the watchdog's `Missing => false` made `true`:
+`in_memory_a_user_the_store_does_not_hold_has_no_authority_at_the_watchdog` red; the unknown-kid budget not spent
+(`used + 1` made `used`): `failed_forced_refetches_spend_the_unknown_kid_budget_and_keep_the_cache` red.
+
+**STILL OWING (VEZHA-55, after round 2):** the DB-tier test of fail-closed standing with a dead pool (VEZHA-96 covers it);
+the wording of the unknown-kid refusal ("JWKS unavailable" in the admin-unverified warn); the burst constant (8 per 60 s) is
+an owner decision; no QA/TL review.
 
 ### VEZHA-210 BERSERK: NATS command and tunnel messages are signed, the NATS connection takes credentials and TLS
 
@@ -10446,3 +10519,83 @@ flush, publish failure, closed subscription, the 30 s timeout); the concurrent-w
 a server that requires credentials or TLS (the stub models neither) and `NATS_TLS_CA_FILE` with a real certificate; the
 macro argument lines of the startup `info!`; the unsigned subjects, the worker `connect_nats()` and the key rotation
 (owner work, unchanged); no QA/TL review.
+
+**VEZHA-210 BERSERK stage 2, round 2 (the owed items of the list above).**
+
+*Coverage* (same method and surface definition as round 1: llvm-cov source based over the filter set, the child
+processes included; the surface = every line of `nats_auth.rs` plus the lines `git blame` attributes to `d4cd1f8e` in
+`main.rs` and `grpc_modes.rs`; the surface grew from 462 to 474 instrumented lines because round 2 added the
+`warn_if_due` split and three test-only accessors to `nats_auth.rs`). Before round 2 (the figures of round 1):
+lines 390/462 (84.4%), regions 465/601 (77.4%), functions 56/61. After round 2: lines 455/474 (96.0%), regions 575/619 (92.9%), functions 62/65 (the 184 tests of the
+filter set pass; the three functions left are the success closures of `load_nats_settings` and `build_app_state` and the
+unreachable hex closure, all named below).
+The 100% floor of rulebook 702.1 is NOT reached; each line that is left is named below with its reason.
+
+*Tests added.*
+* `http_characterization_streaming_tests::keyed_tunnel_out_loops_drop_forged_frames` (database tier; the parent starts a keyed
+  child, see "How a keyed test works"): the two `vezha.tunnel-out` relay loops of the browser node
+  (`run_terminal_nats_with_audit` for the terminal, `relay_nats_loop` for VNC and docker exec) with a key. An unsigned frame,
+  a frame signed with another key and a frame the right key signed for ANOTHER subject never reach the browser (counted as
+  refused); the genuine frame is the first the browser gets, its replay is dropped, the frame after it flows; the start
+  message published by the browser node is an envelope; what the browser types (binary data, a resize text, the close)
+  is published to the agent signed (the data, resize and stop subjects verified with the peer key) for the terminal, VNC
+  and docker exec.
+* `http_characterization_clusters_tests::keyed_upgrade::keyed_upgrade_over_nats_is_signed` (database tier, keyed child): the
+  agent upgrade handed to an agent on another node (`vezha.cmd.<server>`, command 19) is an envelope the ingress side
+  verifies, bound to its subject and key, with no reply inbox. A harness variant `Env::NatsAgentBinary` (the agent binary
+  installed, the NATS stub that answers nothing) carries it; no other test changed.
+* `nats_command_error_tests` (plain tier): the failure branches of `execute_command_via_nats` with their codes: a closed
+  client fails the subscribe (500 `0x000D0009`), a request larger than the server's `max_payload` fails the publish (500
+  `0x000D000B`, nothing published), a connection the server drops while the reply is awaited ends the reply stream (502
+  `0x000D0014`, "Agent not connected"), and an agent that never answers is the 504 `0x000D0015` after the 30 s, on tokio's
+  paused clock (the clock is paused after the client connects, the 30 s are virtual and the test asserts them). The
+  connection-level cases use a tiny scripted NATS server of the file that serves ONE connection, with a client that
+  makes one reconnect attempt.
+* `nats_auth_tests::a_dropper_that_loses_the_claim_of_the_warn_only_counts`: the lost `compare_exchange` of the rejection warn,
+  made deterministic by a production split (below): a dropper holding the stale time of the last warn does not warn, does
+  not move the clock and is counted as suppressed; the next warn after the minute reports the count.
+  `concurrent_signers_never_share_a_timestamp`: 8 threads sign 4000 messages each, no two timestamps are equal and each
+  thread's own are strictly increasing (the retry arm of `next_ts`; the retry itself is probabilistic, the assertion is not).
+  `the_replay_memory_forgets_old_entries_and_refuses_a_message_older_than_its_own_eviction` and
+  `the_debug_of_each_credential_form_is_the_form_only` (the entries older than the window forgotten, the stale refusal after an
+  eviction, the `Debug` arms of the settings).
+
+*Production change (the only one of round 2, no behaviour change, no swagger or proto change).* `NatsAuth::note_rejection` was
+split in two: it reads the time of the last warn and calls `warn_if_due(last, now, ...)`, which holds the decision and the
+`compare_exchange`; three `#[cfg(test)]` accessors (`warn_suppressed`, `warn_last_ms`, `warn_if_due_for_test`) were added.
+It is what makes the lost claim testable without a race. To revert: inline `warn_if_due` again.
+
+*Planted failures* (production mutated in a scratch copy, the named tests red, nothing kept): `relay` of the terminal loop
+reading the frame without `nats_auth::open`: `keyed_tunnel_out_loops_drop_forged_frames` red (the forged frames are never
+refused: "timed out waiting for terminal: the forged frames to be refused"); the upgrade publish made a plain
+`nats.publish`: `keyed_upgrade_over_nats_is_signed` red ("the upgrade command is an envelope, not a bare JSON object"); the
+compare_exchange of the warn made unable to fail (`.is_err() && false`): `a_dropper_that_loses_the_claim_of_the_warn_only_counts`
+red; the retry arm of `next_ts` returning the stale value: `concurrent_signers_never_share_a_timestamp` red; the timeout
+code of `execute_command_via_nats` changed: `an_agent_that_never_answers_is_a_504_after_30_seconds` red. The second loop
+(`relay_nats_loop`) was not planted separately: the same test drives it (VNC and docker exec), and its `open` was not
+mutated alone.
+
+*Looked for and not available.* A real `nats-server` was not available on this machine (no `nats` image in the local Docker
+image list, none in `vezha165-live:1`; no image was pulled), so the connect options against a server that REQUIRES
+credentials or TLS, and `NATS_TLS_CA_FILE` with a real certificate, remain untested; the stub accepts any credentials
+and the tests of round 1 pin the settings, the options built and the log. Nothing was faked.
+
+*What is left, line by line:*
+* `main.rs` 2362-2363: the start-up of a service mode (`load_nats_settings()?` then `connect_nats_at`): the mode runner of the
+  process, not reached by a test. 3213-3214, 3220, 3226, 4733-4734: the success path of `load_nats_settings`, `connect_nats`
+  and `build_app_state` after `install` with a key from the PROCESS environment: only their refusal is tested (the keyed
+  child `startup_requires_a_key`); a child with `NATS_MESSAGE_KEY` and `NATS_URL` in its environment would cover them
+  (owed: the URL of a stub is only known inside the child).
+* `main.rs` 3252, 3257: the retry warn and the "exhausted retries" warn of `connect_nats_at` need a server that refuses
+  the connection repeatedly with the retry schedule of the code (seconds): owed.
+* `main.rs` 21368: the `AgentStopOnDrop::nats` publish spawned from the guard's drop (a spawned task; the stop of a session
+  that ends normally is the disarmed path); owed.
+* `nats_auth.rs` 357-360 and 384-386 (and the call-site lines of the same kind in `main.rs`/VEZHA-55/VEZHA-70): arguments of
+  `warn!`s whose output IS asserted by passing tests: the unexplained report artefact, see VEZHA-70 round 2.
+  `nats_auth.rs` 149: the `else` of `if let Some(..) = self.order.pop_front()` can never run (the branch is entered only
+  when the memory holds at least `capacity >= 1` entries): unreachable by construction. The closure at 536
+  (`hex::decode` error after the guard that checked even length and hex digits) cannot run either.
+* the flush failure arm (`0x000D000A`) of `execute_command_via_nats` stays untested: `Client::flush` completes when the bytes
+  are written locally, it does not wait for the server, and a closed client refuses the SUBSCRIBE before it (a scripted
+  server that hung up on the flush's ping still left the flush `Ok`), so no test of the real client reaches the arm.
+* unchanged: the unsigned subjects, the worker `connect_nats()`, the key rotation, the owner work; no QA/TL review.

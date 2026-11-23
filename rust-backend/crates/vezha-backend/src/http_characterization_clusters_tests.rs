@@ -79,6 +79,7 @@ use super::cluster_fixture;
 use super::http_harness::{TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
 
+mod keyed_upgrade;
 mod vezha70;
 mod vezha77;
 
@@ -3416,13 +3417,13 @@ async fn the_cached_server_row_keeps_last_ip_has_gui_and_last_seen_after_a_put_o
     assert!(cached.platform_paused);
 }
 
-/// VEZHA-71 QA: runs one statement (no result wanted) against the test database, `{name}` ids
+/// Runs statements (no result wanted; VEZHA-70, 71 and 77 all use it) against the test database, `{name}` ids
 /// resolved.
-async fn exec_vezha71(built: &Built, sql: &str) {
+async fn exec_sql(built: &Built, sql: &str) {
     let fixture = built.fixture.as_ref().expect("a database app");
     let client = crate::connect_postgres(
         built.app.db.as_ref().expect("a database").url(),
-        "vezha71-qa-probe",
+        "clusters-probe",
     )
     .await
     .expect("connect the probe");
@@ -3514,7 +3515,7 @@ async fn the_put_and_pause_answers_follow_the_get_whatever_the_state_of_the_lice
             "UPDATE licenses SET level = 'Total' WHERE id = '{license_id}'",
         ),
     ] {
-        exec_vezha71(&built, break_it).await;
+        exec_sql(&built, break_it).await;
         let answer = assert_writes_equal_get_vezha71(&built, state).await;
         if state == "legacy spelling Level720" {
             assert_eq!(answer["effectiveLicenseLevel"], "720", "{state}");
@@ -3527,13 +3528,13 @@ async fn the_put_and_pause_answers_follow_the_get_whatever_the_state_of_the_lice
         // the other two fields do not depend on the licence
         assert_eq!(answer["lastIp"], "203.0.113.10", "{state}");
         assert_eq!(answer["hasGui"], false, "{state}");
-        exec_vezha71(&built, mend_it).await;
+        exec_sql(&built, mend_it).await;
     }
     let mended = assert_writes_equal_get_vezha71(&built, "mended").await;
     assert_eq!(mended["effectiveLicenseLevel"], "Total");
 
     // the resolver FAILS (its table is not there): display semantics, null, and no error
-    exec_vezha71(
+    exec_sql(
         &built,
         "ALTER TABLE server_license_assignments RENAME TO sla_vezha71_gone",
     )
@@ -7114,7 +7115,7 @@ async fn online_servers_is_the_connected_unpaused_agents_with_or_without_a_metri
         seen.push(online_servers_vezha75(&built).await);
 
         // db-01 is un-paused: it counts now (2)
-        exec_vezha71(
+        exec_sql(
             &built,
             "UPDATE servers SET platform_paused = FALSE WHERE id = '{db_server_id}'",
         )
@@ -7122,7 +7123,7 @@ async fn online_servers_is_the_connected_unpaused_agents_with_or_without_a_metri
         seen.push(online_servers_vezha75(&built).await);
 
         // web-01 is paused while connected: it stops counting (1)
-        exec_vezha71(
+        exec_sql(
             &built,
             "UPDATE servers SET platform_paused = TRUE WHERE id = '{server_id}'",
         )
@@ -7130,7 +7131,7 @@ async fn online_servers_is_the_connected_unpaused_agents_with_or_without_a_metri
         seen.push(online_servers_vezha75(&built).await);
 
         // and un-paused again (2), then the agents disconnect (1, 0)
-        exec_vezha71(
+        exec_sql(
             &built,
             "UPDATE servers SET platform_paused = FALSE WHERE id = '{server_id}'",
         )
