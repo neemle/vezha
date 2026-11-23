@@ -14,7 +14,8 @@
 #
 # A tier is only green when it really ran tests (the VEZHA-54 failure class was a "green"
 # job that ran none): the `test result:` lines must exist and the summed `passed` count must
-# reach the floor in ci/baselines/test-floor.txt. Higher counts never fail.
+# reach the floor in ci/baselines/test-floor.txt. A count ABOVE the floor fails too (VEZHA-193: the
+# floor is raised in the commit that adds tests; `floor_slack` below is the allowed difference, 0).
 #
 # Every tier is bounded by `timeout` (VEZHA_CI_PLAIN_TIMEOUT, default 1200 s; VEZHA_CI_DB_TIMEOUT,
 # default 2400 s: the db tier passed 1100 tests and ran ~22 min on a hosted runner), so a Postgres that accepts connections and never answers cannot hang the
@@ -35,6 +36,10 @@ case "$mode" in plain | db | all) ;; *) echo "usage: $0 [plain|db|all]" >&2; exi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 floor_file="$root/ci/baselines/test-floor.txt"
+# VEZHA-193: how many passed tests a tier may have ABOVE its floor before the gate fails. 0: a floor is the
+# real count, and a commit that adds tests raises it in the same commit (a lagging floor was a NOTICE nobody
+# read: commits c5db2d1 / c23f1eb added tests and left the floor behind). The only slack there is, in one place.
+floor_slack=0
 
 # --- guards -------------------------------------------------------------------------
 # VEZHA_UPDATE_SNAPSHOTS / VEZHA_UPDATE_SNAPSHOT: update mode (the second is the route
@@ -85,7 +90,8 @@ floor_of() {
   awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$floor_file"
 }
 
-# check_floor TIER LOG: fail unless the tier really ran at least the floor of tests.
+# check_floor TIER LOG: fail unless the tier really ran the floor of tests (not fewer, and not more than
+# floor_slack more).
 check_floor() {
   local tier=$1 log=$2 floor results passed
   if ! floor=$(floor_of "$tier"); then
@@ -109,8 +115,11 @@ check_floor() {
     echo "  lower '${tier} ${floor}' in ci/baselines/test-floor.txt in the same commit." >&2
     return 1
   fi
-  if [ "$passed" -gt "$floor" ]; then
-    echo "backend-tests: NOTICE: ${tier} tier passed ${passed} tests, above the floor of ${floor}; raise it: set '${tier} ${passed}' in ci/baselines/test-floor.txt."
+  if [ "$passed" -gt $((floor + floor_slack)) ]; then
+    echo "backend-tests: FAIL: ${tier} tier passed ${passed} tests, more than ${floor_slack} above the committed floor of ${floor} (ci/baselines/test-floor.txt): the floor lags." >&2
+    echo "  Tests were added without raising the floor, so a later loss of those tests would pass unnoticed. Set '${tier} ${passed}' in" >&2
+    echo "  ci/baselines/test-floor.txt, in the same commit that adds the tests (allowed slack: floor_slack=${floor_slack} in scripts/ci/backend-tests.sh)." >&2
+    return 1
   fi
   echo "backend-tests: ${tier}: ${passed} passed (floor ${floor}) in ${results} test binaries."
 }

@@ -120,6 +120,13 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-agent-tests.sh
 
+      # VEZHA-193: the floor check of the backend test gate (scripts/ci/backend-tests.sh, job test-backend)
+      # against a fake cargo: count equal to the floor passes, above it (a floor that lags) and below it fail.
+      # No compile.
+      - name: Backend test gate floor self-test (fake cargo)
+        timeout-minutes: 3
+        run: bash scripts/ci/test-backend-tests.sh
+
       # VEZHA-244: the report-only unused-dependency script (job unused-deps) against a fake
       # cargo-machete: findings never fail it, a missing or crashing tool does (exit 2). No compile.
       - name: Unused-deps report self-test (fake cargo-machete)
