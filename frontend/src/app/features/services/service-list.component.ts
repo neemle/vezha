@@ -30,7 +30,7 @@ import {
   MyRole,
   roleAllows,
   SERVER_MANAGER_ROLES,
-  SERVICE_CONTROL_AVAILABLE,
+  SERVICE_CONTROL_AVAILABLE_TOKEN,
 } from '../../core/utils/server-roles';
 import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
@@ -91,7 +91,8 @@ export class ServiceListComponent implements OnInit, OnDestroy {
    * control (it does not today, VEZHA-198: `SERVICE_CONTROL_AVAILABLE`) and only to a caller who
    * may use it. A Viewer sees none either way.
    */
-  readonly showServiceControl = computed(() => SERVICE_CONTROL_AVAILABLE && this.canControl());
+  private readonly controlAvailable = inject(SERVICE_CONTROL_AVAILABLE_TOKEN);
+  readonly showServiceControl = computed(() => this.controlAvailable && this.canControl());
 
   searchTermValue = '';
   private eventSource: EventSource | null = null;

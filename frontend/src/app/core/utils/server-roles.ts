@@ -1,3 +1,4 @@
+import { InjectionToken } from '@angular/core';
 import { HttpErrorResponse } from '@angular/common/http';
 
 /**
@@ -26,6 +27,17 @@ export const SERVER_MANAGER_ROLES: readonly string[] = ['Owner', 'Admin', 'Manag
  * show to `SERVER_MANAGER_ROLES` only (the backend's 0x000B000A gate).
  */
 export const SERVICE_CONTROL_AVAILABLE = false;
+
+/**
+ * `SERVICE_CONTROL_AVAILABLE` as the Services page reads it. The default IS the constant; the
+ * token exists so a test can provide `true` (the Angular unit-test builder does not support
+ * `vi.mock` of a relative module, and a module `const` cannot be flipped otherwise), which keeps
+ * the day-the-agent-implements-it behaviour (buttons for Manager and above, never a Viewer) proven.
+ */
+export const SERVICE_CONTROL_AVAILABLE_TOKEN = new InjectionToken<boolean>(
+  'SERVICE_CONTROL_AVAILABLE',
+  { providedIn: 'root', factory: () => SERVICE_CONTROL_AVAILABLE },
+);
 
 /** Cluster roles that may CREATE an alert rule, an alert rule group or a process favorite
  *  (VEZHA-105): Manager or higher. Mirrors `CLUSTER_OBJECT_CREATE_MIN_ROLE = "Manager"` in the
