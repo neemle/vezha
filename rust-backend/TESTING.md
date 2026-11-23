@@ -12235,3 +12235,114 @@ until the new licence is in force (VEZHA-76). The two routes now differ ON PURPO
   (release at once): drop the `licence_in_force_today!` term from `ASSIGN_LICENSE_SQL` and flip the VEZHA-76 assign tests back,
   which re-opens the original no-licence gap for the default create route. A third option, a release dated to the start day,
   needs `licence_resolver::in_force` to read `deactivated_at` as a date (no migration) and is not done here.
+
+## VEZHA-65: the likely defects of the VEZHA-45 cluster/server suite: verdict on the tip, no production change
+
+VEZHA-65 is the umbrella the VEZHA-45 suite filed (defects 66..76). The refined decision of this pass listed five
+fixes (alias clear, licence assignment, delete atomicity and `otps`, PUT / pause response, the path cluster of every
+server route). STEP 0 on the tip (`458f2ee8`, the live state of the code, the real router against Postgres) found ALL
+FIVE already delivered by the tickets that took the individual defects, so this pass changes NO production code, adds
+no route, no schema, no swagger text and flips no snapshot. What it adds is the proof that each point holds on the
+tip (the tests below, all green), one planted failure per point, this record and the owner notes. The ticket text is
+the one of the VEZHA-45 review; like the VEZHA-77 text it is stale (see "Cross-cluster matrix" above).
+
+### Per point: where it was fixed, which test holds it, the planted failure
+
+Planted failures: a scratch copy of the tree, ONE mutation per build (never in the tree, never the real binary), the
+tests of the table run with `--ignored` against the disposable Postgres, `--test-threads=4`, each mutation on its own
+(17 tests of the table per run; every test not named red stayed green).
+
+| # | Point of the decision | Delivered by | Tests that hold it on the tip | Planted failure (one mutation) and the red tests |
+| --- | --- | --- | --- | --- |
+| 5 | `{cluster_id}` of every server route is checked against the server's cluster: 404 with the text and code of an unknown server (read, update, pause, delete, licence assignments, history, upgrade, terminal / vnc / exec, services, docker, logs, prune, forensic, integrity) | VEZHA-145 (`path_cluster_owns_server` in the 12 REST handlers, `require_server_in_path_cluster` in 26 more, one comparison `path_cluster_owns`, shared with VEZHA-121) | `every_server_route_through_the_path_of_another_cluster_is_refused_like_an_unknown_server` (streaming suite: 35 method and route pairs; a member of both clusters, a member of B only, a platform admin, a non-UUID path; nothing changed, minted, audited or sent to the agent), `read_routes_keep_their_answers_on_the_right_path_and_refuse_every_other`, `the_path_cluster_is_compared_as_a_uuid_and_other_spellings_are_refused`, VEZHA-77 `the_ticket_text_is_stale_every_server_route_through_the_wrong_path_is_an_unknown_server_for_everyone` (ten routes, owner / Admin / Viewer / platform admin, both directions, the right path still 200); the three tunnels have their own tests in the streaming suite | `path_cluster_owns` made true whatever the path: 6 red: the VEZHA-77 matrix (`403 0x00030007` where `404 0x00030005` is pinned), the streaming matrix, the read-route test, the spelling test, `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row` (its wrong-path delete answers 204) and the alias matrix (its wrong-path PUT answers 200) |
+| 1 | `{"alias":""}` answers 200 and stores NULL (the 3-placeholder / 4-parameter 500) | VEZHA-169 (`b6492559`), regression matrix VEZHA-66 | `an_empty_alias_clears_the_alias_and_the_other_fields_of_the_same_call_still_apply`, `the_alias_of_a_server_put_follows_one_rule_for_every_value_and_every_role_that_may_write`; snapshot `update_server_empty_alias_clears_it` (200, `alias: null`) | the alias bound as a 4th parameter to the three-placeholder statement again: the empty-alias test gets `500 0x00FF0002` for 200; 4 red (that test, the alias matrix and the two PUT-equals-GET tests that send an alias) |
+| 2 | an unknown / foreign licence id on `POST license-assignments` changes nothing and answers 404 `0x00080039`, never 500 | VEZHA-67 (one statement `ASSIGN_LICENSE_SQL`), VEZHA-73 (the check before it, foreign licences), VEZHA-164 (trial holder clause), VEZHA-76 (in-force rule): `ASSIGN_LICENSE_SQL` is NOT touched here | `an_unknown_licence_is_answered_exactly_like_a_foreign_one_and_changes_nothing`, `a_denied_licence_leaves_the_current_assignment_of_the_server_untouched`, `a_platform_admin_with_an_unknown_licence_is_not_found_and_changes_nothing`, `a_licence_of_the_cluster_owner_replaces_the_active_assignment` | the `released` step of the statement made to close the current assignment for an id that does not exist either: the platform-admin test goes red (the open assignment is closed today: active 1 -> 0). Owner and Admin tests stay green, as they must: their id is refused by the VEZHA-73 check BEFORE the statement, so the statement's own guard is held by the platform-admin test alone |
+| 3 | server delete and cluster delete are all-or-nothing and take their `otps` rows (`server_reconnect`, `cluster_join`) with them | VEZHA-68 | `a_server_delete_removes_its_reconnect_code_and_leaves_every_other_row`, `a_cluster_delete_removes_its_join_code_and_leaves_every_other_row`, `a_failing_step_of_a_server_or_cluster_delete_leaves_nothing_deleted` (a `BEFORE DELETE` trigger raising an exception planted in turn on `incident_events`, `incidents`, `otps`, `servers`, `server_license_assignments` for the server and `otps`, `clusters`, `cluster_members` for the cluster; the whole database compared table by table before and after); snapshots `delete_server_as_owner_cascades_to_its_dependents`, `delete_cluster_as_owner_cascades_to_its_dependents` (`otps` 1 -> 0) | (a) the `cluster_join` delete taken out of `DELETE_CLUSTER_SQL`: the cluster test and the forced-failure test red; (b) the server's `otps` delete moved out of the one statement into a statement of its own just before it: ONLY the forced-failure test goes red (a trigger on `incident_events` fails the second statement and the code is already gone), which is the atomicity point |
+| 4 | server PUT and pause answer with `lastIp`, `hasGui`, `effectiveLicenseLevel` like the GET | VEZHA-71 (`server_response_db`, the GET's mapper) | `the_put_and_pause_answers_carry_the_server_exactly_as_the_get_does`, `the_put_and_pause_answers_follow_the_get_whatever_the_state_of_the_licence`, `the_put_and_pause_answers_carry_the_web_discovery_flags_of_the_latest_sample_like_the_get`, `the_cached_server_row_keeps_last_ip_has_gui_and_last_seen_after_a_put_or_a_pause`; snapshots `update_server_as_owner`, `pause_server_as_owner` | both handlers answer `server_to_response` (the in-memory mapper) again: 3 red (`effectiveLicenseLevel` is `null` where `Total` is expected) |
+| 6 | the invitation flow (never accepted, no unique index, duplicates stored) | VEZHA-70 (not redone) | the VEZHA-70 suites (`vezha70.rs`, `vezha70_qa.rs`, `add_member_duplicate_invitation_is_a_conflict`) | none here (owned by VEZHA-70 and its QA) |
+| 7 | the unreachable codes `0x00020014`, `0x0002002B`, `0x00020043` | left as decided | no case can reach them (owner note 11) | none |
+
+### The IDOR verdict (point 5, tested first)
+
+NOT vulnerable on the tip. The defect of the ticket (a server of cluster B answered through cluster A's id for
+someone who may reach A, the URL scoping neither an authorisation nor an audit entry) was real when the VEZHA-45
+snapshots were taken and was fixed by VEZHA-145 (its record above). On the tip, a server of B through A's path
+(and A's through B's) answers 404 with the code and text of an unknown server of the route, for the owner, an Admin,
+a Viewer, a member of both clusters, a member of B only and a platform admin, on every route of the family: the REST
+routes (read, update, pause, delete, upgrade, reconnect OTP, licence assignments get and post, licence log, metrics
+range, historical metrics and its stream, live telemetry), the agent routes (services and their actions, docker
+containers, their actions, logs, image prune, web-stats forensic report, integrity watches, snapshots and diffs) and
+the three WebSocket tunnels (terminal, vnc, docker exec). Authorisation otherwise stays on the server's own cluster (a
+non-member through the RIGHT path gets `403 0x00030007`) and the right path still serves the server. The planted
+failure above (the comparison always true) brings the old behaviour back (a wrong-path DELETE answers 204): six
+tests go red. There is no per-route copy: the one comparison is `path_cluster_owns`, the one helper of the decision.
+
+### What differs from the decision text
+
+* "ONE transaction" (points 2 and 3): delivered as ONE SQL statement (a `WITH ... DELETE` for the two deletes, the
+  data-modifying CTEs of `ASSIGN_LICENSE_SQL` for the assignment) by VEZHA-67 and VEZHA-68. A single statement is
+  atomic by itself, needs no `BEGIN` on the pool's shared connection (see the doc comments of `DELETE_SERVER_SQL` and
+  `DELETE_CLUSTER_SQL`) and is held by the forced-failure test above, whose planted failure (b) shows it. A BEGIN /
+  COMMIT around several statements was NOT introduced. The only step outside the statement is the best-effort delete
+  of the legacy `.NET` `enrollment_otps` row (VEZHA-68 TL), run only when that table exists.
+* The access-rule items the decision lists as "not in this pass" were in part decided by later tickets: the owner notes
+  below give the CURRENT behaviour, not the one of the VEZHA-45 snapshots.
+
+### Snapshot rows
+
+Flipped by this pass: NONE (no production change). Rows flipped earlier by the tickets above, for the record:
+`update_server_empty_alias_clears_it` (500 -> 200, VEZHA-169); `update_server_as_owner`, `pause_server_as_owner` and three
+other PUT cases (additive `lastIp`, `hasGui`, `effectiveLicenseLevel`, VEZHA-71);
+`delete_server_as_owner_cascades_to_its_dependents`, `delete_cluster_as_owner_cascades_to_its_dependents` (`otps` 1 -> 0,
+VEZHA-68); `get_server_through_another_clusters_path_is_refused_like_an_unknown_server`,
+`delete_server_through_another_clusters_path_is_refused_like_an_unknown_server` (VEZHA-145); the licence cases (VEZHA-67,
+73) and the stats cases (VEZHA-75). `PINNED_QUESTIONABLE` rows annotated here: none were needed (every fixed row already
+says "FIXED by ..."; the invitation rows went with VEZHA-70); only the tracker comment above the table changed (it now
+says "69: fixed in VEZHA-145" and points here). The swagger pin (100751 B, sha256
+`77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`, LF-normalised) is unchanged: no response shape changed.
+
+### Owner notes (NOT in this pass; the current behaviour, pinned by the `PINNED_QUESTIONABLE` rows named)
+
+1. Read rights: a Viewer / Manager reads a server but not its metric ranges, historical metrics, licence assignments or
+   licence log (cluster Admin, `require_server_cluster_admin_db`). Pinned: `matrix_get_servers` / `matrix_get_server`
+   vs the four others. Open product question.
+2. OTP minting: join and reconnect codes need Admin or Owner since VEZHA-197 (`OTP_MINT_MIN_ROLE`; the ticket text,
+   "Viewer and Manager can mint", is stale); whether Manager should keep it is the owner's call. Pinned:
+   `matrix_post_generate_otp`, `matrix_post_reconnect_otp`, `generate_join_otp_as_viewer_is_denied`,
+   `generate_reconnect_otp_as_viewer_is_denied`.
+3. Audit log: read needs Owner or Admin since VEZHA-138 (the ticket text says every member); the membership and
+   server writes of the suite still write NO audit row (only incident acknowledgement, the licence attach of VEZHA-194
+   and a few others do). Pinned: `matrix_get_audit`, `audit_as_viewer_is_denied`, `audit_as_manager_is_denied`.
+4. Platform admin: can open any cluster but `GET /api/clusters` lists only the clusters it owns or belongs to; cannot
+   delete a cluster (owner only, 403 `0x0002000C`), so an abandoned cluster with servers cannot be removed through the
+   API. Pinned: `matrix_get_clusters`, `list_clusters_as_platform_admin_sees_only_its_own`, `matrix_delete_cluster`,
+   `delete_cluster_as_platform_admin_is_denied`.
+5. `update_cluster` ignores access-grant holders while the membership routes give them Owner rank (two definitions
+   of "can manage the cluster"). Pinned: `matrix_put_cluster`.
+6. Unknown cluster id: 403 on `GET /api/clusters/{id}`, 404 on PUT, DELETE, my-role and the sub-routes; the
+   membership write routes answer 404 to an outsider where the reads answer 403. Pinned:
+   `get_cluster_unknown_id_is_forbidden_not_404`, `update_cluster_unknown_is_not_found`, `delete_cluster_unknown_is_not_found`,
+   `my_role_unknown_cluster`.
+7. Upgrade URL from the Host header: ALREADY FIXED (the download URL is built from the configured public base URL, a
+   forged Host / X-Forwarded-Host / X-Forwarded-Proto never reaches the command), pinned by
+   `forged_host_headers_never_reach_the_download_url_the_agent_is_sent` and
+   `without_a_public_base_url_the_upgrade_is_refused_and_the_agent_is_sent_nothing`; the ticket text is stale here.
+8. Validation and shape: empty cluster names and negative `offlineThresholdSeconds` are accepted on create and
+   update; a body the extractor refuses (for a caller with a credential) answers the framework's text/plain 4xx, not
+   the `{code,error}` envelope; the member list shows blocked and deleted accounts as members, with the USER's
+   creation time as `createdAt`; the audit field `actorId` carries the actor's e-mail. Pinned:
+   `create_cluster_empty_name_and_negative_threshold_are_accepted`, `create_cluster_bad_body_is_rejected_before_authentication`,
+   `list_members_as_viewer`, `audit_as_cluster_admin`.
+9. Rank rules: an Admin may change the role of another Admin (even demote) but not remove one; only Admins can remove
+   themselves (a Viewer cannot leave a cluster). Pinned: `update_member_role_admin_demotes_another_admin`,
+   `remove_member_equal_rank_is_denied`, `remove_member_a_viewer_cannot_leave`, `remove_member_an_admin_can_remove_itself`.
+10. Without a business database (a dev fallback) several routes skip authorisation (pinned by
+    `matrix_memory_plain_user_every_route`); any signed-in user can create a cluster without limit or licence check
+    (`matrix_post_cluster`).
+11. Dead branches: `0x00020014`, `0x0002002B`, `0x00020043` ("cannot grant / assign a role higher than own") can never
+    fire (callers are Owner-rank or Admin, and Owner is not a grantable role); left as decided. `0x00020016` is
+    reachable since VEZHA-70.
+12. `otps` cleanup scope: a server delete removes its `server_reconnect` code and a cluster delete its `cluster_join`
+    code of the unified `otps` table (no foreign key can reach it: `otp_type` is polymorphic). No other `otp_type` has
+    a server or cluster subject in the code today (`email_verify` belongs to a notification channel); a new type with
+    such a subject must be added to `DELETE_SERVER_SQL` / `DELETE_CLUSTER_SQL`.

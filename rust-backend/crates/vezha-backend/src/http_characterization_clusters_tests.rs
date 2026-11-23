@@ -142,9 +142,10 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// Pinned behaviour that looks wrong. Snapshots record it as is; changing it is
 /// a deliberate decision. Each entry names the snapshots that show it.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
-    // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
+    // Tracker: umbrella VEZHA-65 (closed out in TESTING.md, "VEZHA-65": nothing of its scope was left
+    // open on the tip, no row of this table flips with it); defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
     // left deactivated on failure: fixed, one statement), 68 (otps rows left behind: fixed, one statement each), 69 ({cluster_id}
-    // ignored in the path), 70 (invitations: fixed in VEZHA-70, see TESTING.md), 71 (dropped response fields: fixed in VEZHA-71),
+    // ignored in the path: fixed in VEZHA-145), 70 (invitations: fixed in VEZHA-70, see TESTING.md), 71 (dropped response fields: fixed in VEZHA-71),
     // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade
     // sidecar path / 500 / debug text: fixed in VEZHA-74, `upgrade_agent_binary_not_installed`
     // is now a 503 `0x000D0017` and `upgrade_agent_unsupported_os` has plain text; the pin is
