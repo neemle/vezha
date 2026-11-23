@@ -15,26 +15,11 @@ use crate::characterization::{
     Built, Env, TestDirs, Who, assert_clean_environment, build_database_app, call, code_of, scalar,
     token_spec,
 };
-use crate::http_characterization_clusters_tests::SUITE;
+use crate::http_characterization_clusters_tests::{SUITE, exec_sql};
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
 use crate::oidc_stub::{TokenMode, TokenSpec};
 
 const NEW_PERSON: &str = "new.person@vezha.test";
-
-/// Runs statements (templates: `{name}` ids resolved) on a probe connection.
-async fn sql(built: &Built, statements: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "vezha70-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(fixture.resolve(statements).as_str())
-        .await
-        .expect("probe statement");
-}
 
 /// `GET /api/clusters` with the token of `spec`: an ordinary authenticated request. The first one
 /// of a new person PROVISIONS the user (and takes the invitations); for an existing user it runs
@@ -241,7 +226,7 @@ async fn an_existing_membership_keeps_the_higher_role_and_the_email_matches_in_a
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     // the fixture: manager is a Manager of C, viewer a Viewer of A and C, the outsider no member.
     // Pending rows are inserted with an UPPER-CASE address, as an older row could be.
-    sql(
+    exec_sql(
         &built,
         "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) \
          SELECT gen_random_uuid(), '{empty_cluster_id}', upper(email), 'Viewer', '{owner_user_id}' \
@@ -328,7 +313,7 @@ async fn a_blocked_or_deleted_user_never_accepts() {
         (Who::Blocked, "blocked_user_id"),
         (Who::Deleted, "deleted_user_id"),
     ] {
-        sql(
+        exec_sql(
             &built,
             &format!(
                 "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) \
@@ -364,7 +349,7 @@ async fn a_blocked_or_deleted_user_never_accepts() {
 async fn parallel_first_sign_ins_accept_once() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    sql(
+    exec_sql(
         &built,
         "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) VALUES \
          (gen_random_uuid(), '{cluster_id}', 'Racer@Vezha.Test', 'Manager', '{owner_user_id}'), \
@@ -409,7 +394,7 @@ async fn a_failing_acceptance_never_fails_the_sign_in() {
     );
     // the planted failure: a table that refuses the membership the statement inserts (the
     // existing rows are not checked: NOT VALID)
-    sql(
+    exec_sql(
         &built,
         "ALTER TABLE cluster_members ADD CONSTRAINT planted_vezha70 CHECK (role <> 'Viewer') NOT VALID",
     )
@@ -438,7 +423,7 @@ async fn a_failing_acceptance_never_fails_the_sign_in() {
         "all or nothing: still pending"
     );
     // the failure goes away: the next request accepts
-    sql(
+    exec_sql(
         &built,
         "ALTER TABLE cluster_members DROP CONSTRAINT planted_vezha70",
     )
@@ -560,6 +545,102 @@ async fn the_startup_schema_dedupes_keeping_the_oldest_and_is_idempotent() {
     assert_eq!(pending(&built, "pending@vezha.test").await, "1");
 }
 
+/// BERSERK stage 2, round 2: the WARNING arm of the start-up block. When the block cannot do its
+/// job (here a trigger makes the delete of a duplicate fail; in production it is a concurrent
+/// start-up creating the same index) the whole block rolls back, ONE warning names the SQLSTATE,
+/// the start-up SQL does NOT fail, no invitation is removed and no index is made; the next start-up
+/// (the trigger gone) dedupes, creates the index and says nothing. The notices are read from the
+/// wire, so the test sees the warning the operator would see in the server log.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_startup_that_cannot_make_the_unique_index_warns_and_never_fails() {
+    use futures_util::StreamExt;
+    use tokio_postgres::AsyncMessage;
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let url =
+        crate::normalize_pg_connection_string(built.app.db.as_ref().expect("a database").url())
+            .expect("the database url");
+    let (client, mut connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect the probe");
+    let (notices, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut messages = futures_util::stream::poll_fn(move |cx| connection.poll_message(cx));
+        while let Some(Ok(message)) = messages.next().await {
+            if let AsyncMessage::Notice(notice) = message {
+                let _ = notices.send((notice.severity().to_string(), notice.message().to_string()));
+            }
+        }
+    });
+    let warnings = |seen: &mut tokio::sync::mpsc::UnboundedReceiver<(String, String)>| {
+        let mut found = Vec::new();
+        while let Ok((severity, message)) = seen.try_recv() {
+            if message.contains("VEZHA-70") {
+                found.push((severity, message));
+            }
+        }
+        found
+    };
+    exec_sql(&built, "DROP INDEX idx_cluster_invitations_cluster_email").await;
+    exec_sql(
+        &built,
+        "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id, created_at) VALUES \
+         ('00000000-0000-4000-8000-0000000000b1', '{cluster_id}', 'twice@vezha.test', 'Viewer', '{owner_user_id}', NOW() - interval '2 days'), \
+         ('00000000-0000-4000-8000-0000000000b2', '{cluster_id}', 'Twice@Vezha.Test', 'Admin', '{owner_user_id}', NOW() - interval '1 day'); \
+         CREATE FUNCTION vezha70_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'the test refuses this delete'; END $f$; \
+         CREATE TRIGGER vezha70_refuse BEFORE DELETE ON cluster_invitations FOR EACH ROW EXECUTE FUNCTION vezha70_refuse_delete()",
+    )
+    .await;
+    let index = || {
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM pg_indexes WHERE indexname = 'idx_cluster_invitations_cluster_email'",
+        )
+    };
+    let twice = || {
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM cluster_invitations WHERE lower(email) = 'twice@vezha.test'",
+        )
+    };
+
+    client
+        .batch_execute(crate::BUSINESS_SCHEMA_SQL)
+        .await
+        .expect("the start-up SQL must not fail when the block cannot do its job");
+    // let the connection task deliver the notices
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let first = warnings(&mut seen);
+    assert_eq!(first.len(), 1, "exactly one VEZHA-70 warning: {first:?}");
+    assert_eq!(first[0].0, "WARNING");
+    assert!(
+        first[0]
+            .1
+            .contains("idx_cluster_invitations_cluster_email was NOT created and no invitation was removed (SQLSTATE P0001)"),
+        "{}",
+        first[0].1
+    );
+    assert_eq!(
+        twice().await,
+        "2",
+        "the block rolled back: nothing was removed"
+    );
+    assert_eq!(index().await, "0", "the block rolled back: no index");
+
+    // the next start-up, the cause gone: it dedupes, creates the index and says nothing
+    exec_sql(&built, "DROP TRIGGER vezha70_refuse ON cluster_invitations").await;
+    client
+        .batch_execute(crate::BUSINESS_SCHEMA_SQL)
+        .await
+        .expect("the next start-up");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(warnings(&mut seen).is_empty(), "no warning when it works");
+    assert_eq!(twice().await, "1", "the duplicate is gone");
+    assert_eq!(index().await, "1", "the index exists");
+}
+
 /// BERSERK stage 2 (the debt "the acceptance runs on every request"): the acceptance is at
 /// SIGN-IN and at PROVISIONING, not on every request. An ordinary authenticated request of an
 /// existing user takes nothing (and so costs the statement nothing); each of the four routes that
@@ -573,7 +654,7 @@ async fn an_ordinary_request_accepts_nothing_and_every_token_route_accepts() {
     // the person exists (provisioned by a first request, with nothing to accept yet)
     assert_eq!(request_with(&built, &spec).await.status, StatusCode::OK);
     for route in SIGN_IN_ROUTES {
-        sql(
+        exec_sql(
             &built,
             "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) \
              VALUES (gen_random_uuid(), '{cluster_id}', 'new.person@vezha.test', 'Viewer', '{owner_user_id}')",
@@ -616,7 +697,7 @@ async fn an_ordinary_request_accepts_nothing_and_every_token_route_accepts() {
         let clusters = request_with(&built, &spec).await;
         assert_eq!(clusters_of(&clusters).len(), 1, "{route}");
         // reset for the next route
-        sql(
+        exec_sql(
             &built,
             "DELETE FROM cluster_members WHERE user_id = (SELECT id FROM app_users \
              WHERE email = 'new.person@vezha.test')",
@@ -654,7 +735,7 @@ async fn a_sign_in_without_a_verified_email_leaves_the_invitation_for_a_verified
 }
 
 async fn invite_row(built: &Built, role: &str) {
-    sql(
+    exec_sql(
         built,
         &format!(
             "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) \
@@ -672,7 +753,7 @@ async fn invite_row(built: &Built, role: &str) {
 async fn a_legacy_user_provisioned_at_a_request_takes_the_invitation() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    sql(
+    exec_sql(
         &built,
         "CREATE TABLE customers (id uuid PRIMARY KEY, license_level text NOT NULL, \
              license_expires_at timestamptz, platform_paused boolean NOT NULL DEFAULT false); \

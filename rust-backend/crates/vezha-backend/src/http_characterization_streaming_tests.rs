@@ -16088,3 +16088,99 @@ async fn the_audited_service_name_is_the_validated_name_whole_and_a_refused_name
     assert_eq!(recorded, expected, "the names of the rows");
     assert_eq!(recorded[0].len(), 256);
 }
+
+/// VEZHA-210 (BERSERK stage 2, round 2): the two `vezha.tunnel-out` relay loops of the browser node
+/// (`run_terminal_nats_with_audit` for the terminal, `relay_nats_loop` for VNC and docker exec) drop
+/// a frame that does not verify, so a stranger who can publish on the NATS cannot type into a
+/// browser's terminal. The authentication is process-wide, so the real test is a CHILD process that
+/// installs the key (see `nats_keyed_tests`); this parent runs it. It needs the same database as
+/// every test of this suite, which the child inherits through the environment.
+#[test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+fn keyed_tunnel_out_loops_drop_forged_frames() {
+    crate::nats_keyed_tests::run_child(
+        "http_characterization_streaming_tests::keyed_child::tunnel_out_loops",
+        &[],
+    );
+}
+
+mod keyed_child {
+    use super::*;
+    use crate::nats_auth::{self, NatsAuth};
+    use crate::nats_keyed_tests::{install_key, is_child, peer};
+
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn tunnel_out_loops() {
+        if !is_child() {
+            return;
+        }
+        install_key();
+        let dirs = TestDirs::create();
+        let built = build_database_app(
+            &SUITE,
+            Env::Nats(crate::characterization::AgentReply::Json),
+            &dirs,
+        )
+        .await;
+        let nats = built.nats.as_ref().unwrap();
+        let server = built.fixture.as_ref().unwrap().id("server_id");
+        let rejected = || nats_auth::global().expect("keyed").rejected();
+        let stranger = NatsAuth::new(vec![9u8; 32]);
+        let mut expected_rejections = rejected();
+
+        for (path, start_kind, kind) in [
+            (TERMINAL_PATH, "start-terminal", "terminal"),
+            (VNC, "start-vnc", "vnc"),
+        ] {
+            let (mut ws, session, start) = open_nats_tunnel(&built, path, start_kind).await;
+            // the start message the browser node published is itself signed
+            assert!(
+                start.payload.starts_with(nats_auth::ENVELOPE_MAGIC),
+                "{kind}: the start message is an envelope"
+            );
+            let subject = format!("vezha.tunnel-out.{session}.{kind}.{server}");
+            // an unsigned frame, a frame signed with another key and a frame the right key signed
+            // for ANOTHER subject: none of them reaches the browser
+            nats.inject(&subject, b"FORGED unsigned");
+            nats.inject(&subject, &stranger.sign(&subject, b"FORGED other key"));
+            nats.inject(
+                &subject,
+                &peer().sign("vezha.tunnel-out.someone-else.terminal", b"FORGED subject"),
+            );
+            expected_rejections += 3;
+            within(
+                &format!("{kind}: the forged frames to be refused"),
+                STEP,
+                async {
+                    while rejected() < expected_rejections {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                },
+            )
+            .await;
+            // the genuine frame is the first the browser sees, and a replay of it is dropped
+            let genuine = peer().sign(&subject, b"genuine frame");
+            nats.inject(&subject, &genuine);
+            nats.inject(&subject, &genuine);
+            nats.inject(&subject, &peer().sign(&subject, b"second genuine frame"));
+            assert_eq!(
+                expect_binary(&mut ws, "the first frame the browser gets").await,
+                b"genuine frame".to_vec(),
+                "{kind}: a forged frame reached the browser"
+            );
+            assert_eq!(
+                expect_binary(&mut ws, "the frame after the replay").await,
+                b"second genuine frame".to_vec(),
+                "{kind}: the replay of a frame reached the browser"
+            );
+            expected_rejections += 1;
+            assert_eq!(
+                rejected(),
+                expected_rejections,
+                "{kind}: the replay was counted"
+            );
+            ws.send_close(1000, "bye").await;
+        }
+    }
+}

@@ -1,0 +1,197 @@
+//! VEZHA-210 (BERSERK stage 2, round 2): the failure branches of `execute_command_via_nats`, the
+//! relay of a command to an agent on another node: the subscribe and the publish can fail,
+//! the reply stream can close, and the wait ends after 30 s. Each answers with its own code
+//! (`0x000D0009`, `0x000D000B`, `0x000D0014`, `0x000D0015`) and never a success. The flush
+//! (`0x000D000A`) cannot be made to fail on its own with the real client: `Client::flush` completes
+//! when the bytes are written locally (it does not wait for a server answer), and a closed client
+//! already refuses the SUBSCRIBE before it; the scripted server below showed it (a server that hangs
+//! up on the flush's ping still left the flush Ok). That arm stays untested, see TESTING.md.
+//!
+//! The NATS stub of the other tests models no failure, so the connection-level ones run against a
+//! tiny scripted server of this file ([`scripted_nats`]): it speaks just enough of the protocol for
+//! the real client to connect, then closes the socket at a chosen moment. The client is made with
+//! `max_reconnects(1)` and a server that serves ONE connection so a closed socket ends the client (the way a node that lost its NATS for
+//! good would see it) instead of being healed behind the test's back. The publish failure (a request
+//! larger than the server's `max_payload`) and the timeout use the ordinary stub; the 30 s of the
+//! timeout run on tokio's paused clock (the client is connected before the clock stops).
+
+use crate::nats_stub::NatsStub;
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+/// When the scripted server closes its end.
+#[derive(Clone, Copy, Default)]
+struct Script {
+    /// Close right after answering this many pings (the handshake's ping is the first).
+    close_after_pongs: Option<usize>,
+    /// Close when a publish arrives.
+    close_on_publish: bool,
+}
+
+/// A scripted NATS server on a loopback port; returns its URL.
+async fn scripted_nats(script: Script) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            // only ONE connection is served: the listener goes away with this scope, so a
+            // reconnect is refused and the client (a bounded number of attempts) gives up
+            drop(listener);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let info = format!(
+                    "INFO {{\"server_id\":\"SCRIPT\",\"version\":\"2.10.20\",\"proto\":1,\
+                     \"host\":\"127.0.0.1\",\"port\":{port},\"headers\":true,\
+                     \"max_payload\":1048576}}\r\n"
+                );
+                if write.write_all(info.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                let mut pings = 0usize;
+                loop {
+                    line.clear();
+                    if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let op = line.to_ascii_uppercase();
+                    if op.starts_with("PING") {
+                        pings += 1;
+                        if write.write_all(b"PONG\r\n").await.is_err() {
+                            return;
+                        }
+                        if script.close_after_pongs == Some(pings) {
+                            return;
+                        }
+                    } else if (op.starts_with("PUB") || op.starts_with("HPUB"))
+                        && script.close_on_publish
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    format!("nats://127.0.0.1:{port}")
+}
+
+/// A client that does not reconnect: when the server closes its socket the client is finished.
+async fn client_without_reconnect(url: &str) -> async_nats::Client {
+    async_nats::ConnectOptions::new()
+        .max_reconnects(1)
+        .reconnect_delay_callback(|_| Duration::from_millis(10))
+        .connect(url)
+        .await
+        .expect("connect to the scripted server")
+}
+
+type Outcome = Result<axum::Json<crate::CommandResultDto>, crate::ApiError>;
+
+async fn command(nats: &async_nats::Client, params: HashMap<String, String>) -> Outcome {
+    crate::execute_command_via_nats(nats, Uuid::new_v4(), 5, params).await
+}
+
+fn failure(result: Outcome) -> crate::ApiError {
+    match result {
+        Ok(_) => panic!("the command must fail"),
+        Err(error) => error,
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_subscribe_fails_with_0x000d0009() {
+    let url = scripted_nats(Script {
+        close_after_pongs: Some(1),
+        ..Script::default()
+    })
+    .await;
+    let nats = client_without_reconnect(&url).await;
+    // wait until the client has noticed that the connection is gone for good: a subscribe is refused
+    let mut gone = false;
+    for _ in 0..200 {
+        if nats.subscribe("probe".to_string()).await.is_err() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(gone, "the client never closed");
+    let error = failure(command(&nats, HashMap::new()).await);
+    assert_eq!(error.code, 0x000D0009, "{}", error.message);
+    assert_eq!(error.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        error.message.starts_with("NATS subscribe"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn a_request_larger_than_the_servers_limit_fails_with_0x000d000b() {
+    let stub = NatsStub::start().await;
+    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    // the stub announces a max_payload of 1 MiB: a parameter of 1.1 MiB cannot be published
+    let params = HashMap::from([("blob".to_string(), "x".repeat(1_100_000))]);
+    let error = failure(command(&nats, params).await);
+    assert_eq!(error.code, 0x000D000B, "{}", error.message);
+    assert_eq!(error.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        error.message.starts_with("NATS publish"),
+        "{}",
+        error.message
+    );
+    assert!(
+        stub.published_on("vezha.cmd.").is_empty(),
+        "nothing was published"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_stream_that_closes_while_waiting_is_a_502_agent_not_connected() {
+    // handshake and flush are answered; the publish of the request makes the server hang up, and
+    // the client (no reconnect) closes the subscription of the inbox
+    let url = scripted_nats(Script {
+        close_on_publish: true,
+        ..Script::default()
+    })
+    .await;
+    let nats = client_without_reconnect(&url).await;
+    let error = failure(
+        tokio::time::timeout(Duration::from_secs(10), command(&nats, HashMap::new()))
+            .await
+            .expect("the answer is prompt"),
+    );
+    assert_eq!(error.code, 0x000D0014, "{}", error.message);
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(error.message, "Agent not connected");
+}
+
+#[tokio::test]
+async fn an_agent_that_never_answers_is_a_504_after_30_seconds() {
+    let stub = NatsStub::start().await;
+    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    // from here on the clock only moves when everything is idle: the 30 s are virtual
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let error = failure(command(&nats, HashMap::new()).await);
+    assert_eq!(error.code, 0x000D0015, "{}", error.message);
+    assert_eq!(error.status, axum::http::StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(error.message, "Command timed out");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(30) && waited < Duration::from_secs(40),
+        "the wait is the 30 s of the code: {waited:?}"
+    );
+    assert_eq!(
+        stub.published_on("vezha.cmd.").len(),
+        1,
+        "the request was published before the wait"
+    );
+}

@@ -148,6 +148,8 @@ mod nats_auth;
 #[cfg(test)]
 mod nats_auth_tests;
 #[cfg(test)]
+mod nats_command_error_tests;
+#[cfg(test)]
 mod nats_keyed_tests;
 #[cfg(test)]
 mod nats_stub;

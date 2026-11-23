@@ -352,6 +352,107 @@ fn the_debug_output_of_the_settings_shows_no_secret() {
     }
 }
 
+/// BERSERK stage 2, round 2: the lost `compare_exchange` of the warn. Two droppers read the time
+/// of the last warn (`last`) at the same moment and both find the minute over; the first claims
+/// the slot and warns, the second (holding the STALE value) loses the claim: it only counts, it
+/// does not warn and it does not move the time of the last warn. The interleaving is made
+/// deterministic by handing the second one the value it read before the first one wrote.
+#[test]
+fn a_dropper_that_loses_the_claim_of_the_warn_only_counts() {
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    let a = auth();
+    let stale_last = 0; // both read "no warn yet"
+    let first_at = 1_000_000;
+    a.warn_if_due_for_test(stale_last, first_at, "vezha.cmd.first", AuthError::Unsigned);
+    assert_eq!(
+        a.warn_last_ms(),
+        first_at,
+        "the first dropper claimed the slot"
+    );
+    let after_first = log.text();
+    assert_eq!(
+        after_first.matches("failed authentication").count(),
+        1,
+        "{after_first}"
+    );
+    assert_eq!(a.warn_suppressed(), 0);
+
+    // the second dropper read `last` = 0 BEFORE the first wrote; its claim finds another value
+    a.warn_if_due_for_test(
+        stale_last,
+        first_at + 5,
+        "vezha.cmd.second",
+        AuthError::Stale,
+    );
+    assert_eq!(a.warn_suppressed(), 1, "the loser is counted as suppressed");
+    assert_eq!(
+        a.warn_last_ms(),
+        first_at,
+        "the loser did not move the clock"
+    );
+    let after_second = log.text();
+    assert_eq!(
+        after_second.matches("failed authentication").count(),
+        1,
+        "the loser did not warn: {after_second}"
+    );
+    assert!(!after_second.contains("vezha.cmd.second"), "{after_second}");
+
+    // a dropper that read the fresh value inside the minute is suppressed the ordinary way
+    a.warn_if_due_for_test(
+        first_at,
+        first_at + 10,
+        "vezha.cmd.third",
+        AuthError::Replayed,
+    );
+    assert_eq!(a.warn_suppressed(), 2);
+    // and after the minute the next warn carries (and resets) the count
+    a.warn_if_due_for_test(
+        first_at,
+        first_at + 60_000,
+        "vezha.cmd.fourth",
+        AuthError::Replayed,
+    );
+    let end = log.text();
+    assert_eq!(end.matches("failed authentication").count(), 2, "{end}");
+    assert!(end.contains("suppressed_since_last=2"), "{end}");
+    assert_eq!(a.warn_suppressed(), 0);
+}
+
+/// BERSERK stage 2, round 2: timestamps are strictly increasing PER PROCESS even when many threads
+/// sign at once (the retry of the `compare_exchange` loop): no two envelopes share a timestamp, so
+/// the (timestamp, nonce) replay memory and its low-water mark never see a tie.
+#[test]
+fn concurrent_signers_never_share_a_timestamp() {
+    let a = std::sync::Arc::new(auth());
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                (0..4000)
+                    .map(|_| {
+                        let wire = a.sign("vezha.cmd.x", b"p");
+                        u64::from_be_bytes(wire[4..12].try_into().unwrap())
+                    })
+                    .collect::<Vec<u64>>()
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    for t in threads {
+        let own = t.join().expect("a signer thread");
+        assert!(
+            own.windows(2).all(|w| w[0] < w[1]),
+            "one thread saw its own timestamps go backwards or repeat"
+        );
+        all.extend(own);
+    }
+    let count = all.len();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), count, "two envelopes shared a timestamp");
+}
+
 #[tokio::test]
 async fn an_unreadable_credentials_file_is_a_clear_error_without_secrets() {
     let s = settings(&[("NATS_CREDS_FILE", "/nonexistent/vezha/nats.creds")]).unwrap();
