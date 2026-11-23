@@ -12,7 +12,6 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use axum::http::StatusCode;
-use axum::routing::get;
 use std::collections::HashMap as Map;
 use std::path::PathBuf;
 
