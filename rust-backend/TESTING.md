@@ -4791,8 +4791,9 @@ on the database path the three call sites are redundant**: for block and delete 
 and answers 403 BEFORE Keycloak, and for the role route the `UPDATE ... is_admin = FALSE OR id = caller` clause does the
 same after Keycloak; so the behaviour the DB tests can see is the same with or without the first call, and only the
 in-memory path (which has no such read) proves the call. Kept, not removed (defence in depth, one place that explains
-the rule); an owner can drop them. `clause-delete` (the `AND is_admin = FALSE` of the delete UPDATE removed) is in the
-last paragraph of this section if it finished before the deadline.
+the rule); an owner can drop them. The `AND is_admin = FALSE` of the DELETE statement removed on its own -> RED:
+`a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays` (the round-1 planted failure covered the block
+statement; the role statement's clause was not mutated in round 2).
 
 ### The cluster of a deleted customer is refused to its members (VEZHA-81)
 
@@ -5053,9 +5054,9 @@ was reordered (unblock and delete are not covered by a reorder run).
 lock is per process) untested by design; TL to confirm the `strong_count <= 3` clean-up (now pinned by the test above, not reviewed).
 
 **Round 2 (VEZHA-80, berserk stage 2, a dev agent, tests only, no production change).** Re-measured: before lines
-157/161, regions 200/220, functions 14/17; **after lines 158/161, regions 209/220, functions 15/17** (the poisoned-map
-test below was added after the measurement and is not in these numbers; it covers the two `unwrap_or_else(into_inner)`
-closures). New tests (`s2_round2.rs`): DB tier `a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_and_changes_nothing`
+157/161, regions 200/220, functions 14/17; **after lines 158/161, regions 209/220, functions 15/17**.
+(The two `unwrap_or_else(into_inner)` poison-recovery closures of the lock map (lines `13235`, `13249` of the measured file) stay uncovered ON PURPOSE: a test that poisons the process-wide map was written, passed, went red under its planted failure, and was REMOVED because it broke `the_lock_entry_of_a_customer_stays...` and `the_customer_action_lock_is_per_customer_and_cleans_up`, which read the same static with `.lock().unwrap()`; poisoning a shared static cannot be isolated from the parallel tests.)
+New tests (`s2_round2.rs`): DB tier `a_customer_action_that_meets_a_dead_database_after_its_sign_in_is_503_and_changes_nothing`
 (the request is parked behind the per-target lock, which holds no connection; the `FaultyPostgres::forwarding` endpoint is
 cut and the pool seen closed; on release the handler's first database question is the pool's 503 `0x00090001`: no Keycloak
 call, the row as it was, and the same request completes once the database is back), `a_customer_action_whose_database_dies_while_keycloak_is_parked_is_503_with_keycloak_ahead`
@@ -5063,14 +5064,16 @@ call, the row as it was, and the same request completes once the database is bac
 the user call WAS made, the row is NOT written, the retry brings the database along: the residue stated above, now
 tested), plain `a_pool_that_cannot_connect_is_the_pools_503...` and `a_statement_that_fails_is_a_fixed_error...` (the
 read arms of `customer_is_actionable`, both SQL shapes: the fixed 500 `0x00FF0002` with the call's own text, the
-database's text in the log only), plain `a_poisoned_lock_map_still_hands_out_and_cleans_the_customer_locks` (the lock map
-poisoned by a panic on another thread is recovered by `lock_customer_action` and by the guard's drop). The read failure
+database's text in the log only). The read failure
 needed no change of the admin's sign-in: the fault is on the pool (a dead or an erroring connection), never a column
 rename of `app_users`. **Planted failures, each run ON ITS OWN in a scratch copy, the tree never mutated:** the unblock
 writes the row BEFORE it asks Keycloak (`unblock-reorder`) -> `a_customer_action_that_fails_in_keycloak_changes_nothing_and_its_retry_completes`
 and `s2_vezha80::a_database_write_that_fails_after_keycloak_answered...` red; the delete reordered the same way
 (`delete-reorder`) -> those two and `s2_vezha88::a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays`
-red. **Still uncovered (3 lines, 11 regions): the two `?` after `customer_is_actionable` in block and delete (a failure of
+red. The peer-admin check made fail-OPEN on a dead pool (`let Ok(conn) = pool.get().await else { return Ok(false) }`
+in `target_is_platform_admin`) -> `a_pool_that_cannot_connect_is_the_pools_503_for_every_lookup_the_run_wrote` red (run on
+its own; the other round-2 tests were not mutated one by one: the pool-arm DB tests and the role-write test are pinned
+by their own assertions only, no mutation run for them). **Still uncovered (3 lines, 11 regions): the two `?` after `customer_is_actionable` in block and delete (a failure of
 that SECOND read, after the peer-admin read of the same row just answered: no deterministic fault separates the two
 statements without breaking the first; only unblock, which has no peer read before it, is reached), the lines
 `return Err(not_found(0x00080024 / 0x00080027 ...))` after the write that matched no row (a user deleted between the read

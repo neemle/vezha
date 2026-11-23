@@ -30,9 +30,9 @@ use crate::db_fault_harness::FaultyPostgres;
 use crate::http_harness::TestApp;
 use crate::oidc_stub::AdminHoldPoint;
 use crate::{
-    AuthContext, CUSTOMER_ACTION_LOCKS, ERR_REMOTE_SESSION_GATE_UNAVAILABLE, PgPool,
-    ROLE_CHANGE_LOCK, SessionRecheck, SessionVerdict, customer_is_actionable, lock_customer_action,
-    require_remote_session_allowed, session_tick, target_is_platform_admin,
+    AuthContext, ERR_REMOTE_SESSION_GATE_UNAVAILABLE, PgPool, ROLE_CHANGE_LOCK, SessionRecheck,
+    SessionVerdict, customer_is_actionable, lock_customer_action, require_remote_session_allowed,
+    session_tick, target_is_platform_admin,
 };
 
 /// The pool's own code when it cannot hand out a connection.
@@ -423,38 +423,6 @@ async fn a_role_write_that_fails_after_keycloak_answered_is_a_fixed_500_and_the_
     let retry = call(&built, Some(Who::Admin), "PUT", route, body).await;
     assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
     assert_eq!(scalar(&built, probe).await, "true", "the retry promoted");
-}
-
-#[tokio::test]
-async fn a_poisoned_lock_map_still_hands_out_and_cleans_the_customer_locks() {
-    // VEZHA-80: the map of per-customer locks is a std mutex; a panic while it is held poisons it
-    // for the rest of the process. `lock_customer_action` and the guard's drop recover the map
-    // (`unwrap_or_else(into_inner)`), so one panic does not turn every later block, unblock and
-    // delete into a panic of its own. (Poisoning the static is safe for the other tests: every
-    // user of it recovers the same way.)
-    let poisoner = std::thread::spawn(|| {
-        let locks = CUSTOMER_ACTION_LOCKS.get_or_init(Default::default);
-        let _held = locks.lock().unwrap();
-        panic!("poison the customer lock map on purpose");
-    });
-    assert!(poisoner.join().is_err());
-    assert!(
-        CUSTOMER_ACTION_LOCKS.get().unwrap().is_poisoned(),
-        "premise: the map is poisoned"
-    );
-    let registered = |customer| {
-        CUSTOMER_ACTION_LOCKS
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&customer)
-    };
-    let customer = Uuid::new_v4();
-    let guard = lock_customer_action(customer).await;
-    assert!(registered(customer), "the lock is in the poisoned map");
-    drop(guard);
-    assert!(!registered(customer), "and is removed again on drop");
 }
 
 #[tokio::test]
