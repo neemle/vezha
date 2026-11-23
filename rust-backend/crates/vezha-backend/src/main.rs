@@ -8163,12 +8163,14 @@ async fn update_alert_rule(
             ApiError::not_found(0x00050005, "alert rule not found")
         })?;
 
-        if existing_rule.user_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden(0x00050006, "alert rule update denied"));
-        }
-        require_cluster_access_db(client, existing_rule.cluster_id, &auth, || {
-            ApiError::forbidden(0x00050006, "alert rule update denied")
-        })
+        // VEZHA-125: the one ownership rule of rules, groups and favorites
+        require_may_modify_cluster_object_db(
+            client,
+            existing_rule.cluster_id,
+            existing_rule.user_id,
+            &auth,
+            || ApiError::forbidden(0x00050006, "alert rule update denied"),
+        )
         .await?;
         // After the access check, on the request merged with the stored flags; nothing is
         // written before it passes (VEZHA-107).
@@ -8312,14 +8314,11 @@ async fn update_alert_rule(
         ApiError::not_found(0x00050007, "alert rule not found")
     })?;
 
-    if rule.user_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
-    }
-    if !store
-        .clusters
-        .get(&rule.cluster_id)
-        .is_some_and(|cluster| has_cluster_access(store, cluster, &auth))
-    {
+    // VEZHA-125: the in-memory twin of the ownership rule above
+    if !caller_may_modify_cluster_object(
+        get_caller_cluster_role_mem(store, rule.cluster_id, &auth),
+        rule.user_id == auth.user_id,
+    ) {
         return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
     // Same checks as the database path, before the first field is applied (VEZHA-107).
@@ -8406,10 +8405,8 @@ async fn delete_alert_rule(
             ApiError::not_found(0x00050009, "alert rule not found")
         })?;
 
-        if owner_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden(0x0005000A, "alert rule delete denied"));
-        }
-        require_cluster_access_db(client, rule_cluster, &auth, || {
+        // VEZHA-125: the one ownership rule of rules, groups and favorites
+        require_may_modify_cluster_object_db(client, rule_cluster, owner_id, &auth, || {
             ApiError::forbidden(0x0005000A, "alert rule delete denied")
         })
         .await?;
@@ -8441,14 +8438,11 @@ async fn delete_alert_rule(
         ApiError::not_found(0x0005000B, "alert rule not found")
     })?;
 
-    if owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
-    }
-    if !store
-        .clusters
-        .get(&rule_cluster)
-        .is_some_and(|cluster| has_cluster_access(&store, cluster, &auth))
-    {
+    // VEZHA-125: the in-memory twin of the ownership rule above
+    if !caller_may_modify_cluster_object(
+        get_caller_cluster_role_mem(&store, rule_cluster, &auth),
+        owner_id == auth.user_id,
+    ) {
         return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
     }
 
@@ -14193,8 +14187,7 @@ async fn update_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
-             JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
+            "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
             &[&group_id],
         )
         .await
@@ -14202,20 +14195,22 @@ async fn update_alert_rule_group(
         .ok_or_else(|| ApiError::not_found(0x0005001A, "group not found"))?;
 
     let group_user_id: Uuid = meta.get("user_id");
-    let owner_id: Uuid = meta.get("owner_id");
     // VEZHA-121: a group of another cluster is an unknown id of this one
     require_object_in_path_cluster(&path_cluster, meta.get::<_, Uuid>("cluster_id"), || {
         ApiError::not_found(0x0005001A, "group not found")
     })?;
-    if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x0005001B, "group update denied"));
-    }
-    // VEZHA-121: the creator of a group who has left its cluster no longer updates it (VEZHA-118
-    // let them, and answered `rules: []` so that they could not read the nested rules; a caller
-    // without access is now refused, with the gate GET uses, before anything is written).
-    if !has_cluster_access_db(client, meta.get::<_, Uuid>("cluster_id"), owner_id, &auth).await? {
-        return Err(ApiError::forbidden(0x0005001B, "group update denied"));
-    }
+    // VEZHA-125: the one ownership rule of rules, groups and favorites. VEZHA-121: the creator
+    // of a group who has left its cluster no longer updates it (VEZHA-118 let them, and
+    // answered `rules: []` so that they could not read the nested rules); a caller without
+    // access is refused before anything is written.
+    require_may_modify_cluster_object_db(
+        client,
+        meta.get::<_, Uuid>("cluster_id"),
+        group_user_id,
+        &auth,
+        || ApiError::forbidden(0x0005001B, "group update denied"),
+    )
+    .await?;
 
     // `name` and `cooldownSeconds` are NOT NULL, so a `null` there keeps (as absent does);
     // `channelsJson` is nullable: absent keeps, `null` or a blank text clears (VEZHA-119).
@@ -14275,8 +14270,7 @@ async fn delete_alert_rule_group(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT g.user_id, g.cluster_id, c.owner_id FROM alert_rule_groups g \
-             JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
+            "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
             &[&group_id],
         )
         .await
@@ -14284,18 +14278,16 @@ async fn delete_alert_rule_group(
         .ok_or_else(|| ApiError::not_found(0x0005001D, "group not found"))?;
 
     let group_user_id: Uuid = meta.get("user_id");
-    let owner_id: Uuid = meta.get("owner_id");
     let group_cluster: Uuid = meta.get("cluster_id");
     // VEZHA-121: a group of another cluster is an unknown id of this one
     require_object_in_path_cluster(&path_cluster, group_cluster, || {
         ApiError::not_found(0x0005001D, "group not found")
     })?;
-    if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
-    }
-    if !has_cluster_access_db(client, group_cluster, owner_id, &auth).await? {
-        return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
-    }
+    // VEZHA-125: the one ownership rule of rules, groups and favorites
+    require_may_modify_cluster_object_db(client, group_cluster, group_user_id, &auth, || {
+        ApiError::forbidden(0x0005001E, "group delete denied")
+    })
+    .await?;
 
     let detached = client
         .execute(
@@ -14540,9 +14532,8 @@ async fn delete_process_favorite(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
-            "SELECT pf.user_id, pf.cluster_id, c.owner_id \
+            "SELECT pf.user_id, pf.cluster_id \
              FROM process_favorites pf \
-             JOIN clusters c ON c.id = pf.cluster_id \
              WHERE pf.id = $1",
             &[&favorite_id],
         )
@@ -14551,18 +14542,16 @@ async fn delete_process_favorite(
         .ok_or_else(|| ApiError::not_found(0x000F0008, "favorite not found"))?;
 
     let fav_user_id: Uuid = meta.get("user_id");
-    let owner_id: Uuid = meta.get("owner_id");
     let fav_cluster: Uuid = meta.get("cluster_id");
     // VEZHA-121: a favourite of another cluster is an unknown id of this one
     require_object_in_path_cluster(&path_cluster, fav_cluster, || {
         ApiError::not_found(0x000F0008, "favorite not found")
     })?;
-    if fav_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
-    }
-    if !has_cluster_access_db(client, fav_cluster, owner_id, &auth).await? {
-        return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
-    }
+    // VEZHA-125: the one ownership rule of rules, groups and favorites
+    require_may_modify_cluster_object_db(client, fav_cluster, fav_user_id, &auth, || {
+        ApiError::forbidden(0x000F0009, "favorite delete denied")
+    })
+    .await?;
 
     // VEZHA-106: the delete and its audit row are one statement
     client
@@ -22580,31 +22569,44 @@ fn require_object_in_path_cluster(
     }
 }
 
-/// VEZHA-121: the write routes that gate on the object's creator (rule, group, favourite) also
-/// need the caller to have access to the cluster the object is bound to (the path cluster, once
-/// `require_object_in_path_cluster` passed): a creator who has left the cluster no longer acts in
-/// it. The platform admin and the cluster owner pass as in `has_cluster_access_db`; `denied` is
-/// the route's own 403. The rule routes load no cluster row, so they use this; the group and
-/// favourite routes already join the cluster's owner and call `has_cluster_access_db` directly.
-async fn require_cluster_access_db(
+/// The lowest cluster role that may UPDATE or DELETE an alert rule, an alert rule group or a
+/// process favorite THAT ANOTHER USER CREATED (VEZHA-125). ORCHESTRATOR DEFAULT pending the
+/// owner's veto (TESTING.md, "Ownership of alert rules, groups and favorites"): the item's
+/// creator, a cluster Admin, the cluster Owner (a grant holder ranks as Owner on every gate)
+/// and a platform admin may modify it; a Manager or Viewer who is not the creator may not.
+/// `"Owner"` drops the Admin (creator, Owner, platform admin: the old group and favorite
+/// model); the old per-resource rules come back only by reverting the VEZHA-125 commit
+/// (TESTING.md).
+const CLUSTER_OBJECT_MODIFY_ANY_MIN_ROLE: &str = "Admin";
+
+/// The ONE ownership rule of the update and delete routes of rules, groups and favorites
+/// (VEZHA-125), from the caller's cluster rank (`None`: no access to the cluster; an outsider,
+/// and a creator who has left the cluster, are refused: VEZHA-121). Fails closed: an unknown
+/// role text ranks `u8::MAX`, which is neither an Admin nor, unless the creator, entitled.
+fn caller_may_modify_cluster_object(caller_rank: Option<u8>, is_creator: bool) -> bool {
+    match caller_rank {
+        None => false,
+        Some(_) if is_creator => true,
+        Some(rank) => rank <= cluster_role_rank(CLUSTER_OBJECT_MODIFY_ANY_MIN_ROLE),
+    }
+}
+
+/// [`caller_may_modify_cluster_object`] for the database path: `creator_id` is the stored
+/// creator of the item, `cluster_id` the cluster it is bound to (the path cluster, once
+/// `require_object_in_path_cluster` passed); `denied` is the route's own 403 (the ownership
+/// codes are not role refusals: the role-refusal inventory lists them as such).
+async fn require_may_modify_cluster_object_db(
     client: &tokio_postgres::Client,
     cluster_id: Uuid,
+    creator_id: Uuid,
     auth: &AuthContext,
     denied: impl FnOnce() -> ApiError,
 ) -> Result<(), ApiError> {
-    let owner_id = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster owner", err))?
-        .map(|row| row.get::<_, Uuid>("owner_id"));
-    match owner_id {
-        Some(owner_id) if has_cluster_access_db(client, cluster_id, owner_id, auth).await? => {
-            Ok(())
-        }
-        _ => Err(denied()),
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, auth).await?;
+    if caller_may_modify_cluster_object(caller_rank, creator_id == auth.user_id) {
+        Ok(())
+    } else {
+        Err(denied())
     }
 }
 

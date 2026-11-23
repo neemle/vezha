@@ -6,7 +6,7 @@ DELETE /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
   anonymous       401 0x00010023 missing bearer token | db: unchanged
   platform admin  204 | db: alert rule groups 3->2, rules attached to a group 3->1
   owner           204 | db: alert rule groups 3->2, rules attached to a group 3->1
-  Admin           403 0x0005001E group delete denied | db: unchanged
+  Admin           204 | db: alert rule groups 3->2, rules attached to a group 3->1
   Manager         204 | db: alert rule groups 3->2, rules attached to a group 3->1
   Viewer          403 0x0005001E group delete denied | db: unchanged
   outsider        403 0x0005001E group delete denied | db: unchanged

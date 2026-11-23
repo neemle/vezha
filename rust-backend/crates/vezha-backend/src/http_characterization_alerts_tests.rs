@@ -88,6 +88,7 @@ mod vezha105;
 mod vezha106;
 mod vezha106_qa;
 mod vezha121;
+mod vezha125;
 mod vezha136;
 
 const SUITE_NAME: &str = "alerts";
@@ -244,8 +245,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "VEZHA-124 fixed three of the four defects the first snapshots pinned: a Manager acknowledges only the non-global incidents the list shows them (an incident no rule of theirs opened answers as an unknown id, 404 `0x00040018`; the role gates still answer first), acknowledging an already acknowledged incident answers the same 200 with the FIRST acknowledger and writes no audit row and no event (audit rows 1 -> 1, acknowledged incidents 1 -> 1), and the acknowledgement is recorded as an incident event of the kind `Acknowledged` (events 0 -> 1). The fourth is an OWNER DECISION kept as it was: an ended incident (`ended_at` set, the evaluator's only mark) can still be acknowledged, because the web UI offers the button on it and has no error branch for a refusal. Proven by the snapshots, the lifecycle test and the dedicated tests of VEZHA-124",
     ),
     (
-        "update_group_by_the_cluster_admin_is_denied / delete_group_by_the_cluster_admin_is_denied / update_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_favorite_of_a_member_by_a_manager_is_denied / delete_favorite_of_a_member_by_the_cluster_owner / update_group_by_the_cluster_owner_is_accepted",
-        "ownership is applied differently per object: a cluster Admin cannot edit or delete anyone else's group, rule or favorite; the cluster OWNER can edit or delete anyone's group and favorite but not anyone's rule; a platform admin can do all three. The Admin role that can acknowledge any incident has less power over groups than a Viewer has over their own. Proven by the snapshots (VEZHA-125)",
+        "update_group_by_the_cluster_admin_is_accepted / delete_group_by_the_cluster_admin_is_accepted / update_alert_rule_of_another_user_by_the_cluster_admin_is_accepted / delete_alert_rule_of_another_user_by_the_cluster_admin_is_accepted / delete_favorite_of_a_member_by_a_manager_is_denied / delete_favorite_of_a_member_by_the_cluster_owner / update_group_by_the_cluster_owner_is_accepted",
+        "FIXED by VEZHA-125 (the four `..._is_denied` Admin cases were re-recorded under new names, 403 -> 200 / 204; the Admin cells of matrix_put_alert_rule, matrix_delete_alert_rule, matrix_put_alert_rule_group, matrix_delete_alert_rule_group and matrix_delete_process_favorite and the owner cell of the rule routes on a member's rule changed too): ownership was applied differently per object (a cluster Admin could not edit or delete anyone else's group, rule or favorite; the cluster OWNER could edit or delete anyone's group and favorite but not anyone's rule). ORCHESTRATOR DEFAULT pending the owner's veto: ONE rule for rules, groups and favorites (`caller_may_modify_cluster_object`, one helper for the five update/delete routes; a favorite has no update route): the item's CREATOR, a cluster Admin, the cluster Owner and a platform admin may update and delete it; another Manager or Viewer is refused with the route's own 403, a non-member as before. The one constant that tunes it is `CLUSTER_OBJECT_MODIFY_ANY_MIN_ROLE` in main.rs (the value `Owner` drops the Admin; the old per-resource rules come back only by reverting the VEZHA-125 commit; TESTING.md). Proven by the snapshots, the matrices and the `..._by_a_manager_is_denied` / `..._by_a_viewer_who_is_not_its_creator_is_denied` / `..._by_the_cluster_owner_is_accepted` cases",
     ),
     (
         "delete_channel_by_a_platform_admin_is_accepted / update_display_name_of_another_users_channel_is_not_found / update_display_name_by_a_platform_admin_is_not_found / delete_channel_of_another_user_is_not_found / send_otp_for_another_users_channel_is_not_found / send_otp_by_a_platform_admin_is_not_found / verify_otp_for_another_users_channel_is_not_found",
@@ -1085,8 +1086,17 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .json(UPDATE_RULE_BODY)
             .own_db(),
-        case("update_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin", "PUT", RULE)
+        case("update_alert_rule_of_another_user_by_the_cluster_admin_is_accepted", "PUT", RULE)
             .bearer_of(ClusterAdmin)
+            .json(UPDATE_RULE_BODY)
+            .own_db(),
+        case("update_alert_rule_of_a_member_by_the_cluster_owner_is_accepted", "PUT",
+            "/api/clusters/{cluster_id}/alert-rules/{manager_rule_id}")
+            .bearer_of(Owner)
+            .json(UPDATE_RULE_BODY)
+            .own_db(),
+        case("update_alert_rule_of_another_user_by_a_manager_is_denied", "PUT", RULE)
+            .bearer_of(Manager)
             .json(UPDATE_RULE_BODY)
             .own_db(),
         case("update_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule", "PUT",
@@ -1152,8 +1162,17 @@ fn rule_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .own_db()
             .probe(P_RULES.0, P_RULES.1),
-        case("delete_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin", "DELETE", RULE)
+        case("delete_alert_rule_of_another_user_by_the_cluster_admin_is_accepted", "DELETE", RULE)
             .bearer_of(ClusterAdmin)
+            .own_db()
+            .probe(P_RULES.0, P_RULES.1),
+        case("delete_alert_rule_of_a_member_by_the_cluster_owner_is_accepted", "DELETE",
+            "/api/clusters/{cluster_id}/alert-rules/{manager_rule_id}")
+            .bearer_of(Owner)
+            .own_db()
+            .probe(P_RULES.0, P_RULES.1),
+        case("delete_alert_rule_of_another_user_by_a_manager_is_denied", "DELETE", RULE)
+            .bearer_of(Manager)
             .own_db()
             .probe(P_RULES.0, P_RULES.1),
         case("delete_alert_rule_through_another_clusters_path_is_refused_like_an_unknown_rule", "DELETE",
@@ -1292,10 +1311,22 @@ fn group_cases() -> Vec<Case> {
         .bearer_of(Owner)
         .json(UPDATE_GROUP_BODY)
         .own_db(),
-        case("update_group_by_the_cluster_admin_is_denied", "PUT", GROUP)
-            .bearer_of(ClusterAdmin)
-            .json(UPDATE_GROUP_BODY)
-            .own_db(),
+        case(
+            "update_group_by_the_cluster_admin_is_accepted",
+            "PUT",
+            GROUP,
+        )
+        .bearer_of(ClusterAdmin)
+        .json(UPDATE_GROUP_BODY)
+        .own_db(),
+        case(
+            "update_group_by_a_viewer_who_is_not_its_creator_is_denied",
+            "PUT",
+            GROUP,
+        )
+        .bearer_of(Viewer)
+        .json(UPDATE_GROUP_BODY)
+        .own_db(),
         case("update_group_by_a_platform_admin_is_accepted", "PUT", GROUP)
             .bearer_of(Admin)
             .json(UPDATE_GROUP_BODY)
@@ -1330,11 +1361,19 @@ fn group_cases() -> Vec<Case> {
         .own_db()
         .probe(P_GROUPS.0, P_GROUPS.1),
         case(
-            "delete_group_by_the_cluster_admin_is_denied",
+            "delete_group_by_the_cluster_admin_is_accepted",
             "DELETE",
             GROUP,
         )
         .bearer_of(ClusterAdmin)
+        .own_db()
+        .probes(&[P_GROUPS, P_GROUPED_RULES]),
+        case(
+            "delete_group_by_a_viewer_who_is_not_its_creator_is_denied",
+            "DELETE",
+            GROUP,
+        )
+        .bearer_of(Viewer)
         .own_db()
         .probes(&[P_GROUPS, P_GROUPED_RULES]),
         case(
@@ -1405,6 +1444,10 @@ fn favorite_cases() -> Vec<Case> {
             .probe(P_FAVORITES.0, P_FAVORITES.1),
         case("delete_favorite_of_a_member_by_the_cluster_owner", "DELETE", FAVORITE)
             .bearer_of(Owner)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("delete_favorite_of_a_member_by_the_cluster_admin_is_accepted", "DELETE", FAVORITE)
+            .bearer_of(ClusterAdmin)
             .own_db()
             .probe(P_FAVORITES.0, P_FAVORITES.1),
         case("delete_favorite_of_a_member_by_a_manager_is_denied", "DELETE", FAVORITE)
@@ -13036,7 +13079,7 @@ async fn rules_made_through_the_api_show_in_the_put_answer_and_a_refused_write_c
     // refused writes answer what they always did: no group, so no rules
     let denied = call(
         &built,
-        Some(Who::ClusterAdmin),
+        Some(Who::Viewer),
         "PUT",
         &path,
         Some(r#"{"name":"no"}"#),

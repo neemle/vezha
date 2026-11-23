@@ -5057,6 +5057,73 @@ follow-up: this ticket gated only where a role was already known.
 source scan only, not by a run (the in-memory store has no cluster members to seed over HTTP); the live
 product was not exercised.
 
+### Ownership of alert rules, groups and favorites (VEZHA-125)
+
+**Decision: an ORCHESTRATOR DEFAULT, pending the product owner's veto** (BERSERK run, rulebook 0.22; the
+question was raised by the VEZHA-47 matrices and had no owner answer). ONE ownership model for the update
+and delete routes of alert rules, rule groups and process favorites: the item's **CREATOR**, a cluster
+**Admin**, the cluster **Owner** (an access-grant holder ranks as Owner on every gate, `get_caller_cluster_role_db`)
+and a **platform admin** may update and delete it. Every other member (another Manager, a Viewer) is refused
+with the family's own existing 403 (`0x00050006` / `0x00050008` rule update, `0x0005000A` / `0x0005000C` rule
+delete, `0x0005001B` group update, `0x0005001E` group delete, `0x000F0009` favorite delete; the `...08` / `...0C`
+are the in-memory twins), a non-member exactly as before (the same 403; a creator who has LEFT the cluster is
+a non-member and is refused too, VEZHA-121). Not found, other-cluster path and the rest of each route are
+unchanged. Creation is unchanged (VEZHA-105: Manager or higher). A favorite has no update route, so the
+model governs five handlers.
+
+**What it replaced (the reconcile).** Rule: creator or platform admin only (the cluster Admin and even the
+cluster Owner were refused for someone else's rule). Group and favorite: creator, cluster Owner
+(`clusters.owner_id`) or platform admin (the cluster Admin refused). The Admin, who can acknowledge any
+incident, had less power over groups than a Viewer has over their own.
+
+**The helper.** One pure comparison, `caller_may_modify_cluster_object(caller_rank, is_creator)`, over the
+constant `CLUSTER_OBJECT_MODIFY_ANY_MIN_ROLE = "Admin"`, fed by the caller's cluster rank
+(`get_caller_cluster_role_db`, `get_caller_cluster_role_mem` for the in-memory rule routes); the five handlers
+call `require_may_modify_cluster_object_db` (the database ones) or the comparison (the in-memory ones) with the
+route's own 403 and no hand-written ownership expression remains (`vezha125::every_update_and_delete_route_decides_through_the_one_helper`
+scans for them). It fails closed: no role found, or an unknown role text, is refused unless the caller is the
+creator (and a creator without a role row is refused: no access). The replaced `require_cluster_access_db` was
+removed (no caller left). The group and favorite metadata selects no longer join `clusters` (the owner id
+was their only use of it). The ownership 403 is NOT logged as a role refusal (the codes stay in `NOT_A_ROLE_GATE`
+as "ownership", as before): the inventory is unchanged.
+
+**How to revert** (if the owner vetoes): `git revert` the VEZHA-125 commit(s): that restores the per-resource
+rules above together with the old snapshot cells. Softer: set `CLUSTER_OBJECT_MODIFY_ANY_MIN_ROLE` to `"Owner"`
+(the model without the Admin: creator, Owner, platform admin; the five Admin cells below and the four
+`..._by_the_cluster_admin_is_accepted` cases flip back to denied).
+
+**Snapshots re-recorded: ONLY these cells (each: before -> after, reason).**
+
+| Snapshot | Cell | Before | After | Reason |
+| --- | --- | --- | --- | --- |
+| `matrix_put_alert_rule` | Admin | `403 0x00050006` | `200` | cluster Admin updates another user's rule |
+| `matrix_delete_alert_rule` | Admin | `403 0x0005000A`, db unchanged | `204`, alert rules 5->4 | the same, delete |
+| `matrix_put_alert_rule_group` | Admin | `403 0x0005001B` | `200`, groups renamed 0->1 | the same, group |
+| `matrix_delete_alert_rule_group` | Admin | `403 0x0005001E` | `204` | the same |
+| `matrix_delete_process_favorite` | Admin | `403 0x000F0009` | `204`, favorites 4->3 | the same |
+| `matrix_put_alert_rule_with_a_malformed_filter` | Admin | `403 0x00050006` | `400 0x0005001F` | the Admin now passes the ownership check, so the body validation (VEZHA-107) is what answers |
+| `update_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin` -> `update_alert_rule_of_another_user_by_the_cluster_admin_is_accepted` | the case | 403 | 200 | renamed because the answer flipped |
+| `delete_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin` -> `delete_alert_rule_of_another_user_by_the_cluster_admin_is_accepted` | the case | 403 | 204 | the same |
+| `update_group_by_the_cluster_admin_is_denied` -> `update_group_by_the_cluster_admin_is_accepted` | the case | 403 | 200 | the same |
+| `delete_group_by_the_cluster_admin_is_denied` -> `delete_group_by_the_cluster_admin_is_accepted` | the case | 403 | 204 | the same |
+
+New cases (new snapshots, nothing re-recorded): `update_alert_rule_of_a_member_by_the_cluster_owner_is_accepted`,
+`delete_alert_rule_of_a_member_by_the_cluster_owner_is_accepted` (the Owner on a rule they did not create: 403
+before), `update_alert_rule_of_another_user_by_a_manager_is_denied`, `delete_alert_rule_of_another_user_by_a_manager_is_denied`,
+`update_group_by_a_viewer_who_is_not_its_creator_is_denied`, `delete_group_by_a_viewer_who_is_not_its_creator_is_denied`,
+`delete_favorite_of_a_member_by_the_cluster_admin_is_accepted`. The `PINNED_QUESTIONABLE` entry of the five
+old cases is now a FIXED entry. Every other matrix cell and snapshot is byte for byte unchanged (the Owner of the
+rule routes is the fixture's creator of the matrix rule, so its cell did not move).
+
+**Tests.** `src/http_characterization_alerts_tests/vezha125.rs` (plain tier: the truth table of the rule, the
+scan that the five handlers use the one helper) plus the snapshots above (database tier).
+
+**Owed (BERSERK settlement).** A database test of the grant holder (Owner-equivalent) and of the creator who is
+also a Viewer deleting a Manager's item; a test that the refused routes write no audit row; the frontend does
+not hide the edit and delete buttons of other users' rules, groups and favorites from a Manager or Viewer
+(the backend now answers 403; the buttons were not changed); the Swagger text of the five routes does not
+state the model (pin unchanged: 100751 bytes).
+
 ### Dashboard session counts (VEZHA-149)
 
 `activeTerminalSessions` and `activeVncSessions` of the platform-admin dashboard WebSocket (the payload,
