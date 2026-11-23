@@ -45,7 +45,11 @@ async fn runtime(
 ) -> Result<crate::grpc_modes::GrpcRuntimeState, String> {
     let fake = FaultyPostgres::never_answering_a_query().await;
     let pool = PgPool::new(fake.url(), "vezha161-wiring").await.unwrap();
-    let lookup = move |key: &str| (key == "TRUSTED_PROXY_CIDRS").then(|| cidrs.map(str::to_string)).flatten();
+    let lookup = move |key: &str| {
+        (key == "TRUSTED_PROXY_CIDRS")
+            .then(|| cidrs.map(str::to_string))
+            .flatten()
+    };
     crate::grpc_runtime_from_parts(
         pool,
         AgentHub::new(),
@@ -117,7 +121,10 @@ async fn a_malformed_value_stops_the_ingress_runtime_and_is_not_read_by_the_enro
             .await
             .unwrap_or_else(|e| panic!("the enrolment service must start on {bad:?}: {e}"));
         // and it carries the default set, which nothing in the enrolment service reads
-        assert_eq!(*enrolment.trusted_proxies(), crate::client_ip::TrustedProxies::default());
+        assert_eq!(
+            *enrolment.trusted_proxies(),
+            crate::client_ip::TrustedProxies::default()
+        );
     }
 }
 

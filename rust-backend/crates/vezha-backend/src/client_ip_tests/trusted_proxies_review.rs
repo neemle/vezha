@@ -61,7 +61,8 @@ fn a_network_outside_the_private_set_is_named_and_a_private_one_is_not() {
     }
     assert_eq!(TrustedProxies::default().public_networks_warning(), None);
 
-    let set = TrustedProxies::parse("10.0.0.0/8, 203.0.113.0/24, 2001:db8::/32, 192.168.1.1").unwrap();
+    let set =
+        TrustedProxies::parse("10.0.0.0/8, 203.0.113.0/24, 2001:db8::/32, 192.168.1.1").unwrap();
     assert_eq!(
         set.networks_outside_the_private_set(),
         ["203.0.113.0/24", "2001:db8::/32"]

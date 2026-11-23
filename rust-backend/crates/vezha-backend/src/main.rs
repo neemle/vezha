@@ -226,6 +226,8 @@ mod telemetry_redaction_tests;
 #[cfg(test)]
 mod terminal_audit_tests;
 #[cfg(test)]
+mod trusted_proxies_wiring_tests;
+#[cfg(test)]
 mod tunnel_relay_tests;
 #[cfg(test)]
 mod upstream_text_guard_tests;
@@ -245,8 +247,6 @@ mod wire_compat_tests;
 mod ws_origin_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;
-#[cfg(test)]
-mod trusted_proxies_wiring_tests;
 #[cfg(test)]
 mod ws_session_recheck_tests;
 
@@ -2380,8 +2380,8 @@ fn trusted_proxies_from_lookup(
 /// [`client_ip::proxy_chain_warning`] for the environment's `TRUSTED_PROXY_COUNT` and
 /// `TRUSTED_PROXY_CIDRS`. A malformed count is reported by the guards that own it: no line here.
 fn proxy_chain_warning_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let count = client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())
-        .unwrap_or(0);
+    let count =
+        client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref()).unwrap_or(0);
     client_ip::proxy_chain_warning(count, lookup(client_ip::TRUSTED_PROXY_CIDRS_KEY).as_deref())
 }
 

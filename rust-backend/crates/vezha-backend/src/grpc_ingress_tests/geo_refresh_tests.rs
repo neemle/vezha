@@ -18,7 +18,8 @@
 use super::*;
 
 /// The whole refusal text on the wire, pinned as a literal (the constant lives in `grpc_modes`).
-const REFUSED: &str = "[0x000C0019] the client address could not be verified right now, try again later";
+const REFUSED: &str =
+    "[0x000C0019] the client address could not be verified right now, try again later";
 
 async fn ingress_with_geo(world: &World) -> Ingress {
     Ingress::start_with(
@@ -64,8 +65,16 @@ async fn a_stream_admitted_with_no_rule_ends_at_the_next_refresh_when_a_rule_app
     for (label, ingress, xff) in [
         ("no GeoIP database", &no_database, Some("198.51.100.7")),
         ("no usable address", &with_database, Some("not-an-address")),
-        ("an address the database has no record for", &with_database, Some("8.8.8.8")),
-        ("IPv6 against an IPv4 database", &with_database, Some("2001:db8::1")),
+        (
+            "an address the database has no record for",
+            &with_database,
+            Some("8.8.8.8"),
+        ),
+        (
+            "IPv6 against an IPv4 database",
+            &with_database,
+            Some("2001:db8::1"),
+        ),
     ] {
         world.exec("DELETE FROM global_geo_blocks").await;
         let metadata: Vec<(&str, &str)> = xff.map(|v| ("x-forwarded-for", v)).into_iter().collect();
