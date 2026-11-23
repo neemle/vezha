@@ -4542,6 +4542,20 @@ part of this ticket was never line coverage but the planted failures and the mis
   duration of the new column and index are unmeasured; the audit-from-the-server-alone clause is
   not mutated; branch coverage proper needs a nightly `-Cinstrument-coverage` branch mode.
 
+**Round 2.** Re-measured (surface = the lines the run ADDED, per `git diff c053acb8`): 4/4 lines of
+`redeem_join_otp`'s trial log, 4/8 regions; `redeem_join_otp_sql` adds no instrumented line (SQL text). The four
+uncovered regions are the FIELD-VALUE arguments of the two `info!` calls (`server_id = %join.server_id`,
+`%license_id`, the message): `tracing` evaluates them only when a subscriber enables INFO, and the test
+process installs a WARN-only global subscriber. They are llvm-cov artefacts of the macro, not branches of the
+trial rule: both calls ARE executed (the lines count as covered). A thread-local INFO capture to execute them
+was tried and DROPPED: it passed alone and read an empty buffer in the full run (the callsite cache of the
+process-wide subscriber), i.e. a flaky test, which is worse than a named gap.
+The 800 ms sleep of `the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors` is gone: the uncommitted
+trial is held by a session of its own, the test waits with `wait_for_the_redeem_to_wait` (the join's statement
+queued behind a lock in `pg_stat_activity`, polled, bounded by the suite's progress rule) and only then asserts
+the join has not finished and commits (the holder must not be the watching session: a session inside a
+transaction reads one stale `pg_stat_activity` snapshot for the whole transaction). Passed in the full filtered run.
+
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 
 The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
@@ -4972,6 +4986,60 @@ seven uncalled ones are those closures.
   `get_cluster_my_role` / `update_cluster` inline owner and member reads remain next to
   `get_caller_cluster_role_db` (drift); mutants for the invitation accept path and for
   `alert_eval::target_may_be_notified` (by design untouched) were not made.
+
+**Round 2.** Re-measured (surface = the lines the run ADDED, per `git diff c053acb8`, in `owner_standing.rs`
+and the 14 functions of `main.rs` the ticket touched): 81/81 lines, 121/121 regions: the nine
+`map_err` closures are covered. The 100% line floor of this ticket is reached.
+
+* Fault tests (`berserk_s2g2b_tests::a_failing_read_of_the_owners_standing_or_the_membership_is_a_500_on_every_gate`,
+  DB tier, 12 cases, each a fault on ONE statement in the test's own database and taken out again):
+  the owner's standing is read through a generated column that raises (a division by zero) for the
+  owner's row only (`app_users.platform_paused` replaced; the sign-in reads the caller's row, so only the
+  statements that join the cluster's owner fail), the membership through a renamed `cluster_members` column,
+  the grants through a renamed `cluster_access_grants` column. Cases: `update_cluster` (standing,
+  Admin membership), `my-role` (standing, member role), `has_cluster_access_db` (standing, membership, grants;
+  `GET servers`), `get_member_role_db` (standing, member role; `GET incidents`),
+  `get_caller_cluster_role_db` (cluster and owner, member role, grants; `GET invitations`). Each answers
+  500 carrying the statement's own fixed text (asserted per case: it proves WHICH statement failed), no SQL or
+  column name, no row written; with the fault out the same request works. Planted `81_failopen` (a failed read of
+  the owner's standing read as "not hidden") -> that test red.
+* Second tests for the single points: `a_deleted_owners_cluster_answers_my_role_and_the_cluster_update_of_members_like_an_outsider`
+  (Viewer, Manager, Admin member: `my-role` and `PUT cluster` equal the outsider's bytes, nothing renamed, the
+  platform admin keeps both, restore works at once): planted `81_my_role` -> red (3 tests red with the round-1
+  admin HTTP test), `81_update` -> red (2), `81_admin_exempt` -> red (2). The in-memory arm: the new
+  `in_memory_a_deleted_owners_cluster_refuses_its_members_the_reads_and_the_writes` (cluster read, server list and a
+  rule create of a Manager, a platform admin kept, restore): planted `81_mem` -> 3 tests red (it, the round-1
+  in-memory HTTP test and the helper test), so `81_mem` is no longer a single point.
+* The routes the helper tests did not wire: `http_characterization_streaming_tests::berserk_s2g2b::a_deleted_owners_cluster_refuses_new_sockets_and_streams_of_its_members_like_an_outsiders`
+  (the served router: a NEW terminal, VNC and docker-exec socket of a cluster Admin, the live-telemetry
+  stream of a Viewer, Manager, Admin and the history stream of an Admin read as the outsider's refusal, the
+  platform admin is let in, restore opens them again). Planted `81_central` (the central role read lets a deleted
+  owner's cluster through) -> that test and `ws_session_recheck_tests::db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree`
+  among 4 red in all; `81_membership` (`has_cluster_membership_with`) -> 5 red in all (that test, the 2 helper DB
+  tests of `cluster_owner_deleted_tests` and the 2 `ws_session_recheck_tests` case tables).
+  The OTP mint and the rule / group / favorite writes were ALREADY in the round-1 write-route test (12 routes,
+  member refused like an outsider, nothing written): the "per-route matrix" owed is that test; the grant
+  holder's mint is the new `a_grant_holder_mints_a_join_code_as_an_owner_until_the_grant_or_the_owner_goes`.
+* DECISION, `GET /api/alert-rules` (a deleted owner's cluster rules still listed): NOT in scope, recorded as an
+  OWNER NOTE. The ticket's rule is "refused as if they had no membership ... on every CLUSTER-SCOPED route
+  family"; `GET /api/alert-rules` is the caller's own rules across clusters (`WHERE user_id = caller`), not a
+  cluster-scoped route, and it does not look at membership at all today: a member who was REMOVED from a
+  cluster still lists the rules they made there, so "as if they had no membership" gives the same list. Hiding
+  only the deleted-owner case would make this route the one place where the two kinds of non-member differ, and
+  the platform-admin exemption would need its own SQL. The cluster-scoped list (`GET /api/clusters/{id}/alert-rules`)
+  is gated and refused (tested). Owner question: should the user-scoped list also drop rules of clusters the caller
+  can no longer see (removed members and deleted owners alike)?
+* The slow probe test `role_refusal_qa_tests::ten_thousand_probes_of_one_route_log_a_bounded_number_of_lines`,
+  quiet-host figure TAKEN at the end of round 2 (plain build, `--include-ignored`, one test): load average
+  5.6 / 10.3 / 12.0 at the start and 3.9 at the end on 24 cores (the nearest to quiet this stage saw; it was
+  16 to 27 during the builds): PASSES in 64.1 s, `10 000 probes in 61.28s: 20 lines, 9793 reported
+  suppressed, 187 pending, 1 keys in the table` (20 + 9793 + 187 = 10 000, the bound holds), about 6 ms per
+  request, against round 1's 69.5 s at load 9 to 11. The test sits just
+  above the runner's "running for over 60 seconds" line, so that warning will still be printed for it (the cause
+  of the remaining time was not analysed further).
+* STILL OWES: nothing line-wise. Mutants for the invitation accept path and `alert_eval::target_may_be_notified`
+  (by design untouched); a fault test per statement of the in-memory twin does not exist (no statements);
+  the `get_cluster_my_role` / `update_cluster` inline reads still duplicate `get_caller_cluster_role_db` (drift).
 
 ### The platform-admin role is driven in Keycloak (VEZHA-84)
 
@@ -6012,6 +6080,24 @@ three uncalled "functions" are the same closures.
   the ownership model; the in-memory twins are tested through rules only (no group or favorite
   routes exist in memory); the audit side of an ALLOWED delete is not asserted per family; the
   full alerts DB suite in compare mode on this tree was run only as the filtered cases above.
+
+**Round 2.** Re-measured (surface = lines the run ADDED, per `git diff c053acb8`, in the five handlers
+and the helper): 37/37 lines, 118/119 regions. The three closure lines are covered by
+`http_characterization_alerts_tests::berserk_s2g2::a_failing_load_of_a_group_or_a_favorite_is_a_500_and_nothing_is_written_or_allowed`
+(the creator column the statement reads is renamed in the test's own database: PUT group, DELETE group,
+DELETE favorite answer 500 with the statement's fixed text, write nothing, and work again with the column
+back) and the `?` after the central role read by
+`a_failing_read_of_the_owners_standing_is_a_500_for_the_ownership_rule_of_every_family` (a generated column
+that raises for the OWNER's row only: rule PUT and DELETE, group DELETE, favorite DELETE; a PUT of a group
+was added to it after the measurement, so the one region left, the `?` of
+`require_may_modify_cluster_object_db` for that instance, is expected covered and is NOT claimed).
+Single points: `125_grant` is now caught by a second test,
+`berserk_s2g2b_tests::a_grant_holder_mints_a_join_code_as_an_owner_until_the_grant_or_the_owner_goes`
+(a join-code mint needs the Admin rank: red under the mutant together with the round-1 test and the new
+fault test); the in-memory arm `125_mem` (the in-memory ownership rule of update and delete skipped) is
+caught by TWO tests (`in_memory_the_rule_routes_and_my_role_...` and the new
+`in_memory_a_deleted_owners_cluster_refuses_its_members_the_reads_and_the_writes`, which now also
+asserts a non-member's 403 `0x00050008` / `0x0005000C` for a rule a Manager made). No production change.
 
 ### Dashboard session counts (VEZHA-149)
 
@@ -10095,6 +10181,19 @@ regions, branches not measured):
   the cross-replica race (two sessions can leave two open assignments) is unchanged; one LLVM
   region of the handler is uncovered and was not analysed.
 
+**Round 2.** The written Rust surface of VEZHA-76 is ZERO lines (the change is one token of the
+`ASSIGN_LICENSE_SQL` constant: `git diff c053acb8` adds no instrumented line to the handler), so the
+measure is the planted failures. Round 1 left `76_closetomorrow` (the replaced assignment closed with
+`CURRENT_DATE + 1`) caught by ONE test; now a second, independent test catches it:
+`berserk_s2g2b_tests::the_replaced_assignment_is_closed_on_the_day_the_new_one_starts` (the replaced row
+of each of two reassignments is closed with the database's today, nothing is closed in the future).
+Planted again in a throwaway build (`S2G2_MUT=76_closetomorrow`): that test AND
+`the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` go red. The midnight
+rollover: the new test reads the database's date before and after its calls and returns without comparing
+when the two differ (trivial, in the new test only); the round-1 tests keep their separate reads
+(a run that crosses the database's midnight can still flake them; recorded, not guarded). The one
+uncovered LLVM region of the handler is not on a line the run wrote.
+
 ### VEZHA-75 BERSERK: `onlineServers` of the cluster stats is the connected, unpaused agents
 
 **Status of the decision: an ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1, rulebook 0.22). The
@@ -10170,6 +10269,13 @@ count above is the measured one, 9/9 is expected, not claimed.
 * STILL OWES: stats with the metrics database down; the platform-admin dashboard snapshot's own
   `onlineServers` (decision); the swagger text of the field; the metrics and streaming suites
   outside the filters were not re-run.
+
+**Round 2 (BERSERK run 1, stage 2, finishing the coverage floor).** Re-measured with the final tests
+(cargo-llvm-cov method of VEZHA-164; surface = the lines the run ADDED to `main.rs` per
+`git diff c053acb8`, intersected with the ticket's functions, so the denominators differ from round 1's
+ranges): `get_cluster_stats` online block 6/6 lines, 8/8 regions. The `map_err` of the server-list
+statement is now covered by `stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_be_read`
+(measured, not only written). No production change.
 
 ### VEZHA-70 BERSERK: cluster invitations are accepted at sign-in, duplicates are refused
 

@@ -253,3 +253,156 @@ async fn the_update_routes_follow_the_same_rule_for_a_rule_and_a_group_of_a_mana
         }
     }
 }
+
+/// VEZHA-125 round 2, the `map_err` closures of the statements that load a group (PUT and DELETE)
+/// or a favorite (DELETE) before the ownership rule is applied: the column the statement reads
+/// (`user_id`, the creator) is renamed in the test's own database, and the route answers 500 with
+/// the statement's fixed text (no SQL, no column), writes nothing and does not read the failed
+/// load as "not found" or as permission. With the column back, the same call works.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_load_of_a_group_or_a_favorite_is_a_500_and_nothing_is_written_or_allowed() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // (family, method, body, the text of the statement)
+    let cases: [(&Family, &str, Option<&str>, &str); 3] = [
+        (
+            &FAMILIES[1],
+            "PUT",
+            Some(super::UPDATE_GROUP_BODY),
+            "failed to load group",
+        ),
+        (&FAMILIES[1], "DELETE", None, "failed to load group"),
+        (&FAMILIES[2], "DELETE", None, "failed to load favorite"),
+    ];
+    for (family, method, body, message) in cases {
+        let id = create_as(&built, Who::Manager, family).await;
+        let path = format!("{}{id}", family.item_path);
+        let snapshot = format!(
+            "SELECT md5(t::text) FROM {} t WHERE id = '{id}'",
+            family.table
+        );
+        let before = scalar(&built, &snapshot).await;
+        let audit = scalar(&built, AUDIT_ROWS).await;
+        run_sql(
+            &built,
+            &format!(
+                "ALTER TABLE {} RENAME COLUMN user_id TO user_gone",
+                family.table
+            ),
+        )
+        .await;
+        // the creator and an Admin alike: a read that failed grants nothing and refuses nothing
+        let mut answers = Vec::new();
+        for who in [Who::Manager, Who::ClusterAdmin] {
+            answers.push((who, call(&built, Some(who), method, &path, body).await));
+        }
+        run_sql(
+            &built,
+            &format!(
+                "ALTER TABLE {} RENAME COLUMN user_gone TO user_id",
+                family.table
+            ),
+        )
+        .await;
+        for (who, failed) in answers {
+            assert_eq!(
+                failed.status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{who:?} {method} {}: {}",
+                family.label,
+                failed.text()
+            );
+            assert!(
+                failed.text().contains(message),
+                "{who:?} {method} {}: {}",
+                family.label,
+                failed.text()
+            );
+            assert!(
+                !failed.text().contains("user_gone") && !failed.text().contains("SELECT"),
+                "no SQL in the answer: {}",
+                failed.text()
+            );
+        }
+        assert_eq!(rows_of(&built, family, &id).await, "1", "{}", family.label);
+        assert_eq!(scalar(&built, &snapshot).await, before, "{}", family.label);
+        assert_eq!(scalar(&built, AUDIT_ROWS).await, audit, "{}", family.label);
+        // the column is back: the same call works for its creator
+        let works = call(&built, Some(Who::Manager), method, &path, body).await;
+        assert!(
+            works.status.is_success(),
+            "{method} {}: {} {}",
+            family.label,
+            works.status,
+            works.text()
+        );
+    }
+}
+
+/// VEZHA-125 round 2: the ownership rule reads the caller's rank through the central role read
+/// (`require_may_modify_cluster_object_db`), which reads the cluster's owner. When that read fails
+/// (the owner's row cannot be read: a generated column that raises for the owner's row only, the
+/// callers' own rows stay readable) the routes answer 500 with that statement's fixed text, never
+/// "denied" and never "allowed", and the item is untouched.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_read_of_the_owners_standing_is_a_500_for_the_ownership_rule_of_every_family() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for (family, method, body) in [
+        (&FAMILIES[0], "PUT", Some(super::UPDATE_RULE_BODY)),
+        (&FAMILIES[0], "DELETE", None),
+        (&FAMILIES[1], "PUT", Some(super::UPDATE_GROUP_BODY)),
+        (&FAMILIES[1], "DELETE", None),
+        (&FAMILIES[2], "DELETE", None),
+    ] {
+        let id = create_as(&built, Who::Manager, family).await;
+        let path = format!("{}{id}", family.item_path);
+        let snapshot = format!(
+            "SELECT md5(t::text) FROM {} t WHERE id = '{id}'",
+            family.table
+        );
+        let before = scalar(&built, &snapshot).await;
+        run_sql(
+            &built,
+            "ALTER TABLE app_users DROP COLUMN platform_paused; \
+             ALTER TABLE app_users ADD COLUMN platform_paused BOOLEAN GENERATED ALWAYS AS ( \
+               CASE WHEN id = '{owner_user_id}'::uuid THEN (1 / (length(id::text) - 36)) = 0 \
+               ELSE FALSE END)",
+        )
+        .await;
+        let failed = call(&built, Some(Who::Manager), method, &path, body).await;
+        run_sql(
+            &built,
+            "ALTER TABLE app_users DROP COLUMN platform_paused; \
+             ALTER TABLE app_users ADD COLUMN platform_paused BOOLEAN NOT NULL DEFAULT FALSE",
+        )
+        .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method} {}: {}",
+            family.label,
+            failed.text()
+        );
+        assert!(
+            failed
+                .text()
+                .contains("failed to load cluster for role check"),
+            "{method} {}: {}",
+            family.label,
+            failed.text()
+        );
+        assert_eq!(rows_of(&built, family, &id).await, "1", "{}", family.label);
+        assert_eq!(scalar(&built, &snapshot).await, before, "{}", family.label);
+        let works = call(&built, Some(Who::Manager), method, &path, body).await;
+        assert!(
+            works.status.is_success(),
+            "{method} {}: {} {}",
+            family.label,
+            works.status,
+            works.text()
+        );
+    }
+}
