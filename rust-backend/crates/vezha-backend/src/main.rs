@@ -6554,7 +6554,7 @@ async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
             let Some(roles) = data.claims.realm_access.and_then(|ra| ra.roles) else {
                 return AdminVerdict::NoClaim;
             };
-            if roles.iter().any(|r| r == "platform-admin") {
+            if roles.iter().any(|r| r == PLATFORM_ADMIN_REALM_ROLE) {
                 AdminVerdict::Admin
             } else {
                 AdminVerdict::NotAdmin
@@ -13089,10 +13089,39 @@ async fn update_user_role(
     if auth.user_id == user_id && !payload.is_platform_admin {
         return Err(ApiError::bad_request(0x0008001D, "cannot demote yourself"));
     }
+    // VEZHA-84: from here the change is a task of its own. The Keycloak call and the store are
+    // two steps with the identity provider ahead after the first; a client that disconnects in
+    // between drops THIS future, and a handler that ran inline would never store the flag the
+    // identity provider already holds. The task runs to its end whatever happens to the request.
+    let state = Arc::clone(&state);
+    let admin_id = auth.user_id;
+    let make_admin = payload.is_platform_admin;
+    tokio::spawn(async move { change_user_role(&state, admin_id, user_id, make_admin).await })
+        .await
+        .map_err(|e| {
+            error!("the role change task ended abnormally: {e}");
+            ApiError::internal(
+                codes::ERR_ROLE_CHANGE_TASK_FAILED,
+                "failed to update user role",
+            )
+        })?
+}
+
+/// The locked part of [`update_user_role`] (VEZHA-84, VEZHA-88): the peer-admin guard, the read
+/// of the user, Keycloak FIRST, then the store. It runs as a spawned task, so it completes even
+/// when the request that started it is dropped. LOCK ORDER (VEZHA-88): `ROLE_CHANGE_LOCK` is the
+/// innermost lock; block and delete of a customer take the per-customer lock first and this one
+/// second (see `customer_action`), the role change takes this one only: no cycle.
+async fn change_user_role(
+    state: &AppState,
+    admin_id: Uuid,
+    user_id: Uuid,
+    make_admin: bool,
+) -> Result<Json<AdminUserResponse>, ApiError> {
     let _serial = ROLE_CHANGE_LOCK.lock().await;
     // VEZHA-88: another platform admin's role is not changed from here, either way.
-    if auth.user_id != user_id {
-        refuse_if_target_is_platform_admin(&state, user_id).await?;
+    if admin_id != user_id {
+        refuse_if_target_is_platform_admin(state, user_id).await?;
     }
 
     // The user must exist before the identity provider is asked anything. The connection is
@@ -13106,7 +13135,10 @@ async fn update_user_role(
                 .map_err(|e| db_error("failed to read user for role change", e))?
         };
         if !found.is_live() {
-            return Err(ApiError::not_found(codes::ERR_ROLE_CHANGE_USER_NOT_FOUND, "user not found"));
+            return Err(ApiError::not_found(
+                codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
+                "user not found",
+            ));
         }
     } else {
         let store = state.store.read().await;
@@ -13124,13 +13156,8 @@ async fn update_user_role(
 
     // The role is changed in Keycloak FIRST; nothing is stored unless that succeeded.
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_platform_admin_role(
-        &state.oidc,
-        &admin_token,
-        &user_id.to_string(),
-        payload.is_platform_admin,
-    )
-    .await?;
+    keycloak_set_platform_admin_role(&state.oidc, &admin_token, &user_id.to_string(), make_admin)
+        .await?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -13146,12 +13173,12 @@ async fn update_user_role(
                            created_at, license_level, \
                            license_expires_at, platform_paused, \
                            ip_mismatch_policy, blocked_at, deleted_at",
-                &[&user_id, &payload.is_platform_admin, &auth.user_id],
+                &[&user_id, &make_admin, &admin_id],
             )
             .await
             .map_err(|e| db_error("failed to update user role", e))?;
         let Some(row) = row else {
-            refuse_if_target_is_platform_admin(&state, user_id).await?;
+            refuse_if_target_is_platform_admin(state, user_id).await?;
             return Err(ApiError::not_found(
                 codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
                 "user not found",
@@ -13178,7 +13205,7 @@ async fn update_user_role(
             )
         })?;
 
-    user.is_admin = payload.is_platform_admin;
+    user.is_admin = make_admin;
     Ok(Json(admin_user_to_response(user)))
 }
 
@@ -13422,6 +13449,19 @@ async fn customer_action(
         Some(require_pool()?)
     };
     let _serial = lock_customer_action(customer_id).await;
+    // VEZHA-88 (race): block and delete are refused for a platform admin, and Keycloak is asked
+    // before the row is written. A promotion through the role API (which holds ROLE_CHANGE_LOCK
+    // across its own Keycloak call and its write) must not land between the guard and the end of
+    // this action, or Keycloak would disable / delete an account the database already treats as
+    // an admin and nothing could compensate. So these two actions hold the role lock for the
+    // whole of it. LOCK ORDER: the per-customer lock first, ROLE_CHANGE_LOCK second; the role
+    // change takes the second only, so there is no cycle. Unblock needs neither the guard nor
+    // the lock.
+    let _role_serial = if guards_admins {
+        Some(ROLE_CHANGE_LOCK.lock().await)
+    } else {
+        None
+    };
     if guards_admins {
         refuse_if_target_is_platform_admin(state, customer_id).await?;
     }
@@ -13455,7 +13495,8 @@ async fn customer_action(
         }
     }
 
-    // The statement skips admins for block and delete (an admin promotion is outside the lock).
+    // The statement skips admins for block and delete: the one promotion outside the role lock is
+    // the token sync of the target's own request (the stored flag follows its admin claim).
     let sql = match action {
         CustomerAction::Block => {
             "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
@@ -16517,8 +16558,11 @@ async fn stream_historical_metrics(
     // body, polled beside the stream by `take_until` (not spawned: it goes with the body when the
     // client leaves) and never per chunk, so a healthy long history is no slower. It uses the
     // gate this route used at its start: the Admin gate `require_server_cluster_admin_db`, whose decision
-    // `SessionRecheck::RemoteControl` (`verify_server_admin_access_with`) repeats for every kind
+    // `SessionRecheck::AdminHistory` (`verify_server_admin_access_with`) repeats for every kind
     // of caller (pinned by `db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree`).
+    // It is NOT `RemoteControl`: that one also asks the paused / licence gate of the tunnels'
+    // upgrade (VEZHA-146), which this route never asked, so a history of a server without a
+    // licence would be cut at the first tick.
     // When a tick decides the access is gone the stream simply ENDS, as the live stream does: the
     // chunk query in flight is dropped with it and no `done` event is sent, so a client can tell
     // a cut history from a finished one. A tick that cannot get an answer keeps the stream. The
@@ -16528,7 +16572,7 @@ async fn stream_historical_metrics(
     let watchdog = session_watchdog(
         state.clone(),
         user_id,
-        SessionRecheck::RemoteControl {
+        SessionRecheck::AdminHistory {
             server_id: server_uuid,
             auth,
         },
@@ -16571,8 +16615,9 @@ async fn require_user_allowing_paused(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<AuthContext, ApiError> {
-    let token = extract_bearer_token(headers)
-        .ok_or_else(|| ApiError::unauthorized(0x00010023, "missing bearer token"))?;
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError::unauthorized(codes::ERR_MISSING_BEARER_TOKEN, "missing bearer token")
+    })?;
     require_user_with(state, token, PausedRule::Allow).await
 }
 
@@ -22625,7 +22670,10 @@ fn require_allowed_ws_origin(state: &AppState, headers: &HeaderMap) -> Result<()
 /// server's cluster) is re-read each tick.
 ///
 /// Cost of one tick per open session, all primary-key or two-column lookups: 1 (status), plus
-/// the gate. Platform admin: 1 (the server's cluster) = 2 queries. Cluster Owner: 1 + 1 +
+/// the gate. A remote-control tunnel (terminal, VNC, docker exec) pays the licence gate of its
+/// upgrade on top (VEZHA-146, `require_remote_session_allowed`: the paused flag and the
+/// effective licence, two more statements on one connection; counts below are without it).
+/// Platform admin: 1 (the server's cluster) = 2 queries. Cluster Owner: 1 + 1 +
 /// 1 (owner) + 1 (role: owner) = 4. Admin member: 1 + 1 + 2 (owner, member-or-grant) + 2
 /// (owner, member) = 6. Grant holder: 1 + 1 + 2 + 3 = 7. SSE (membership only): 1 + 1 + the
 /// membership part (platform admin 2, Owner 3, member 4). An SSE stream that shows full process
@@ -22640,8 +22688,12 @@ enum SessionRecheck {
     /// The platform-admin dashboard socket: its only gate is the platform-admin flag, so it
     /// ends as soon as the STORED flag of the user is not true any more (VEZHA-219).
     PlatformAdmin,
-    /// The terminal, VNC and docker exec tunnels: the Admin gate of their upgrade.
+    /// The terminal, VNC and docker exec tunnels: the Admin gate of their upgrade AND the gate
+    /// of the server (paused flag, licence; VEZHA-146, `require_remote_session_allowed`).
     RemoteControl { server_id: Uuid, auth: AuthContext },
+    /// The historical-metrics stream: the Admin gate of its start and nothing else (that route
+    /// never asked the server's paused / licence gate, so its tick does not either).
+    AdminHistory { server_id: Uuid, auth: AuthContext },
     /// The live-telemetry stream: the membership gate of its upgrade. The role never ends the
     /// stream: a demotion that leaves the user a member does not close it. It does matter for
     /// the full process command lines (VEZHA-215): while `full_command_lines` is `Some(flag)`
@@ -22685,7 +22737,9 @@ impl SessionRecheck {
     /// command lines keeps the cluster's own Admin authority, which the tick re-reads.
     fn holds_admin_authority(&self, admin_withdrawn: bool) -> bool {
         match self {
-            SessionRecheck::PlatformAdmin | SessionRecheck::RemoteControl { .. } => true,
+            SessionRecheck::PlatformAdmin
+            | SessionRecheck::RemoteControl { .. }
+            | SessionRecheck::AdminHistory { .. } => true,
             SessionRecheck::ServerAccess {
                 auth,
                 full_command_lines,
@@ -22874,9 +22928,9 @@ async fn ask_the_session_gates(
     // what the stored flag says about the platform authority the session was captured with
     let admin_withdrawn = match recheck {
         SessionRecheck::PlatformAdmin => None,
-        SessionRecheck::RemoteControl { auth, .. } | SessionRecheck::ServerAccess { auth, .. } => {
-            Some(auth.is_admin && !stored_admin)
-        }
+        SessionRecheck::RemoteControl { auth, .. }
+        | SessionRecheck::AdminHistory { auth, .. }
+        | SessionRecheck::ServerAccess { auth, .. } => Some(auth.is_admin && !stored_admin),
     };
     let (server_id, gate) = match recheck {
         SessionRecheck::PlatformAdmin => {
@@ -22889,13 +22943,31 @@ async fn ask_the_session_gates(
             );
             return TickOutcome::answered(SessionVerdict::End);
         }
-        SessionRecheck::RemoteControl { server_id, auth } => {
+        SessionRecheck::RemoteControl { server_id, auth }
+        | SessionRecheck::AdminHistory { server_id, auth } => {
             let auth = current_authority(user_id, auth, stored_admin);
-            (
+            let gate = match verify_server_admin_access_with(
+                state,
                 *server_id,
-                verify_server_admin_access_with(state, *server_id, &auth, LookupFailure::Surface)
-                    .await,
+                &auth,
+                LookupFailure::Surface,
             )
+            .await
+            {
+                // BERSERK fix batch 2 (VEZHA-146): the second gate of the tunnels' upgrade is
+                // asked again too, by the very function the upgrade calls: a server paused, or
+                // whose licence lapsed, after the session opened ends it at this tick. Its
+                // refusals are 403 (end); a lookup that fails is a 503 and, like every
+                // failed lookup of a tick, keeps the session (unanswered). The history stream
+                // (`AdminHistory`) never had this gate and does not get it.
+                Ok(cluster_id) if matches!(recheck, SessionRecheck::RemoteControl { .. }) => {
+                    require_remote_session_allowed(state, *server_id)
+                        .await
+                        .map(|()| cluster_id)
+                }
+                other => other,
+            };
+            (*server_id, gate)
         }
         SessionRecheck::ServerAccess {
             server_id,

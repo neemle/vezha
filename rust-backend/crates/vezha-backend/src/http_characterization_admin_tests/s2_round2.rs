@@ -32,7 +32,7 @@ use crate::oidc_stub::AdminHoldPoint;
 use crate::{
     AuthContext, ERR_REMOTE_SESSION_GATE_UNAVAILABLE, PgPool, ROLE_CHANGE_LOCK, SessionRecheck,
     SessionVerdict, customer_is_actionable, lock_customer_action, require_remote_session_allowed,
-    session_tick, target_is_platform_admin,
+    session_tick, session_tick_outcome_within, target_is_platform_admin,
 };
 
 /// The pool's own code when it cannot hand out a connection.
@@ -427,15 +427,13 @@ async fn a_role_write_that_fails_after_keycloak_answered_is_a_fixed_500_and_the_
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_open_tunnel_is_not_ended_when_its_server_is_paused_later_the_documented_gap() {
-    // VEZHA-146, debt "an OPEN session ends when its server is paused later": production does NOT
-    // do that. The gate (`require_remote_session_allowed`) runs once, before the upgrade; the
-    // watchdog's `session_tick` re-asks the caller's role gate and the caller's standing only
-    // (TESTING.md, VEZHA-146, "Still open"). This pins what is true TODAY, tick by tick on the
-    // same tunnel: a server paused (and then also unlicensed) after the open does not end it,
-    // while the same server refuses a NEW open (the gate) and a paused CALLER does end it.
-    // The day the recheck learns the server's flag, the `Keep` below is the line to flip to
-    // `End` (and this test's name to say so).
+async fn an_open_tunnel_ends_at_the_next_tick_when_its_server_is_paused_or_loses_its_licence() {
+    // VEZHA-146, debt "an OPEN session ends when its server is paused later". BERSERK fix batch
+    // 2: it does. The watchdog's `session_tick` asks the caller's role gate, the caller's
+    // standing AND the gate of the upgrade (`require_remote_session_allowed`, the same function),
+    // so a server paused, or whose licence lapsed, after the open ends the tunnel at the next
+    // tick (it was pinned as a documented gap before: the `Keep` below was the gap). A lookup
+    // that FAILS keeps the session and is not an answer (the unanswered-tick limit decides).
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let state = &built.app.state;
@@ -466,8 +464,33 @@ async fn an_open_tunnel_is_not_ended_when_its_server_is_paused_later_the_documen
     assert_eq!(refused.code, 0x000B_000F);
     assert_eq!(
         session_tick(state, owner, &tunnel).await,
+        SessionVerdict::End,
+        "the tunnel that was open before the pause ends at the next tick"
+    );
+    // the historical-metrics stream never had the server gate (its route does not ask it at the
+    // start): the same server, paused, does not cut it
+    let history = SessionRecheck::AdminHistory {
+        server_id: server,
+        auth: AuthContext {
+            user_id: owner,
+            is_admin: false,
+        },
+    };
+    assert_eq!(
+        session_tick(state, owner, &history).await,
         SessionVerdict::Keep,
-        "GAP: the tunnel that was open before the pause is not ended by the recheck"
+        "a history stream is not ended by the server's pause (it never asked that gate)"
+    );
+    // the server is running again: the same tunnel is kept (the End above was the pause's)
+    sql(
+        &built,
+        "UPDATE servers SET platform_paused = FALSE WHERE id = '{server_id}'",
+    )
+    .await;
+    assert_eq!(
+        session_tick(state, owner, &tunnel).await,
+        SessionVerdict::Keep,
+        "an unpaused, licensed server keeps its tunnel"
     );
     sql(
         &built,
@@ -477,9 +500,39 @@ async fn an_open_tunnel_is_not_ended_when_its_server_is_paused_later_the_documen
     .await;
     assert_eq!(
         session_tick(state, owner, &tunnel).await,
-        SessionVerdict::Keep,
-        "GAP: nor by a licence that lapsed"
+        SessionVerdict::End,
+        "a licence that lapsed ends it too"
     );
+    sql(
+        &built,
+        "UPDATE server_license_assignments SET deactivated_at = NULL \
+         WHERE server_id = '{server_id}'",
+    )
+    .await;
+    assert_eq!(
+        session_tick(state, owner, &tunnel).await,
+        SessionVerdict::Keep,
+        "premise restored"
+    );
+    // a lookup that fails is not an answer: the tick keeps the session and says it was unanswered
+    sql(
+        &built,
+        "ALTER TABLE server_license_assignments RENAME TO s2_unreadable_assignments",
+    )
+    .await;
+    let outcome =
+        session_tick_outcome_within(state, owner, &tunnel, std::time::Duration::from_secs(10))
+            .await;
+    assert_eq!(outcome.verdict, SessionVerdict::Keep);
+    assert!(
+        !outcome.answered,
+        "a failed licence lookup is an unanswered tick, never an End"
+    );
+    sql(
+        &built,
+        "ALTER TABLE s2_unreadable_assignments RENAME TO server_license_assignments",
+    )
+    .await;
     // what DOES end it is the caller's standing (VEZHA-91): the control of the premise
     sql(
         &built,

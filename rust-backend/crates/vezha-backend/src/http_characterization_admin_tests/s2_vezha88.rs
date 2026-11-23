@@ -341,6 +341,9 @@ async fn a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stay
     // that lands between them (here: while the Keycloak call is parked) is caught by the
     // `AND is_admin = FALSE` of each UPDATE, which matches no row; the handler asks the guard
     // again and answers 403, not 404 and not success; the row is not blocked / deleted / re-roled.
+    // The promotion here is a direct write (the one outside `ROLE_CHANGE_LOCK`: the token sync
+    // of the target's own request). A promotion through the ROLE API is held back by the lock
+    // instead, and Keycloak is never asked: `a_promotion_through_the_role_api_holds_block_...`.
     assert_clean_environment();
     for (what, method, route, body, point, unchanged) in [
         (
@@ -386,6 +389,183 @@ async fn a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stay
                 ("true", "true"),
                 "{what}"
             ),
+        }
+    }
+}
+
+/// The Keycloak calls that disable (`PUT`) or delete (`DELETE`) the user `id`.
+fn kc_user_calls(built: &Built, id: Uuid) -> Vec<String> {
+    let suffix = format!("/users/{id}");
+    built
+        .app
+        .stub
+        .admin_calls()
+        .iter()
+        .filter(|c| (c.method == "PUT" || c.method == "DELETE") && c.path.ends_with(&suffix))
+        .map(|c| format!("{} {}", c.method, c.path))
+        .collect()
+}
+
+const OUTSIDER_ROLE: &str = "/api/platform-admin/users/{outsider_user_id}/role";
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_promotion_through_the_role_api_holds_block_and_delete_back_and_keycloak_is_never_ahead()
+{
+    // BERSERK fix batch 2 (VEZHA-88 / VEZHA-80): block and delete ask Keycloak first and write the
+    // row after, and the row write skips an admin. A promotion made through the role API while
+    // the block / delete was parked in its Keycloak call used to land in between: Keycloak
+    // disabled / deleted the user, the UPDATE matched no row, the answer was 403 and nobody
+    // compensated. Block and delete now hold `ROLE_CHANGE_LOCK` for the whole of their action.
+    // Order 1: the promotion is in flight first: the block / delete makes NO Keycloak call, then
+    // is refused 403 with the promotion in place. Order 2: the block / delete is in flight
+    // first: the promotion waits, makes no Keycloak call, and follows it. In both orders
+    // Keycloak and the database end in the same state.
+    assert_clean_environment();
+    for (what, method, route, unchanged) in [
+        (
+            "block",
+            "POST",
+            "/api/platform-admin/customers/{outsider_user_id}/block",
+            "SELECT (blocked_at IS NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+        ),
+        (
+            "delete",
+            "DELETE",
+            "/api/platform-admin/customers/{outsider_user_id}",
+            "SELECT (deleted_at IS NULL)::text FROM app_users WHERE id = '{outsider_user_id}'",
+        ),
+    ] {
+        // order 1: the promotion first, parked in its Keycloak token call
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+        let hold = built.app.stub.hold_admin_call(AdminHoldPoint::Token);
+        let promote = call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            OUTSIDER_ROLE,
+            Some(r#"{"isPlatformAdmin":true}"#),
+        );
+        let act = async {
+            hold.reached().await;
+            let second = call(&built, Some(Who::Admin), method, route, None);
+            tokio::pin!(second);
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut second).await;
+            assert!(
+                early.is_err(),
+                "{what}: ran while the promotion was in flight"
+            );
+            assert_eq!(
+                kc(&built).len(),
+                1,
+                "{what}: only the parked token call of the promotion: {:?}",
+                kc(&built)
+            );
+            hold.release();
+            second.await
+        };
+        let (promoted, acted) = tokio::join!(promote, act);
+        assert_eq!(
+            promoted.status,
+            StatusCode::OK,
+            "{what}: {}",
+            promoted.text()
+        );
+        assert_eq!(
+            (acted.status, code_of(&acted).as_deref()),
+            REFUSED,
+            "{what}: {}",
+            acted.text()
+        );
+        assert!(
+            kc_user_calls(&built, outsider).is_empty(),
+            "{what}: Keycloak must not be asked to disable / delete a user the promotion made an admin: {:?}",
+            kc(&built)
+        );
+        assert_eq!(scalar(&built, unchanged).await, "true", "{what}");
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT is_admin::text FROM app_users WHERE id = '{outsider_user_id}'"
+            )
+            .await,
+            "true",
+            "{what}: the promotion stands"
+        );
+
+        // order 2: the block / delete first, parked in its Keycloak user call
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+        let hold = built.app.stub.hold_admin_call(AdminHoldPoint::User);
+        let first = call(&built, Some(Who::Admin), method, route, None);
+        let promote = async {
+            hold.reached().await;
+            let second = call(
+                &built,
+                Some(Who::Admin),
+                "PUT",
+                OUTSIDER_ROLE,
+                Some(r#"{"isPlatformAdmin":true}"#),
+            );
+            tokio::pin!(second);
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut second).await;
+            assert!(
+                early.is_err(),
+                "{what}: the promotion ran while the action was in flight"
+            );
+            assert_eq!(
+                kc(&built).len(),
+                2,
+                "{what}: only the token and the parked user call of the action: {:?}",
+                kc(&built)
+            );
+            hold.release();
+            second.await
+        };
+        let (acted, promoted) = tokio::join!(first, promote);
+        assert_eq!(
+            acted.status,
+            StatusCode::NO_CONTENT,
+            "{what}: {}",
+            acted.text()
+        );
+        // the user is blocked / deleted in the database as it is in Keycloak; the promotion
+        // that follows is its own, whole action (a blocked user may be promoted: VEZHA-84; a
+        // deleted one is not found, with no Keycloak call)
+        let calls = kc(&built);
+        assert_eq!(
+            kc_user_calls(&built, outsider).len(),
+            1,
+            "{what}: {calls:?}"
+        );
+        assert_eq!(scalar(&built, unchanged).await, "false", "{what}");
+        if what == "block" {
+            assert_eq!(
+                promoted.status,
+                StatusCode::OK,
+                "{what}: {}",
+                promoted.text()
+            );
+            let user_call = calls.iter().position(|c| c.starts_with("PUT ")).unwrap();
+            let mapping = calls
+                .iter()
+                .position(|c| c.contains("role-mappings"))
+                .unwrap();
+            assert!(user_call < mapping, "{what}: {calls:?}");
+        } else {
+            assert_eq!(
+                promoted.status,
+                StatusCode::NOT_FOUND,
+                "{what}: {}",
+                promoted.text()
+            );
+            assert!(
+                !calls.iter().any(|c| c.contains("role-mappings")),
+                "{what}: a deleted user is not given a role: {calls:?}"
+            );
         }
     }
 }
