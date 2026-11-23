@@ -98,7 +98,7 @@ use super::cluster_fixture;
 use super::connect_postgres;
 use super::http_harness::{TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
-use super::pg_test_harness::TestDb;
+use super::pg_test_harness::{TestDb, wait_for_a_queued_statement};
 
 mod vezha82;
 
@@ -2752,24 +2752,8 @@ async fn a_block_held_at_the_row_lock_keeps_the_time_a_competing_block_committed
 
     let block = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None);
     let rival_commits = async {
-        // wait (bounded) until the handler's UPDATE is queued behind the lock
-        let mut waiting = false;
-        for _ in 0..200 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE app_users SET blocked_at%'",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n == 1 {
-                waiting = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        // wait (bounded, generously) until the handler's UPDATE is queued behind the lock
+        let waited = wait_for_a_queued_statement(&watcher, "UPDATE app_users SET blocked_at").await;
         // always release the lock, so that a failed wait cannot hang the block
         rival
             .batch_execute(&format!(
@@ -2778,8 +2762,9 @@ async fn a_block_held_at_the_row_lock_keeps_the_time_a_competing_block_committed
             .await
             .unwrap();
         assert!(
-            waiting,
-            "the block's UPDATE never queued behind the row lock"
+            waited.is_ok(),
+            "the block's UPDATE never queued behind the row lock, {}",
+            waited.unwrap_err()
         );
     };
     let (answer, ()) = tokio::join!(block, rival_commits);
@@ -2902,30 +2887,15 @@ async fn answer_held_at_the_row_lock(
         .unwrap();
     let request = call(built, Some(Who::Admin), "POST", route, None);
     let rival_commits = async {
-        let mut waiting = false;
-        for _ in 0..200 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND query LIKE $1",
-                    &[&format!("{waiting_statement}%")],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n == 1 {
-                waiting = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        let waited = wait_for_a_queued_statement(&watcher, waiting_statement).await;
         rival
             .batch_execute(&format!("{rival_sql}; COMMIT;"))
             .await
             .unwrap();
         assert!(
-            waiting,
-            "the handler's UPDATE never queued behind the row lock"
+            waited.is_ok(),
+            "the handler's UPDATE never queued behind the row lock, {}",
+            waited.unwrap_err()
         );
     };
     let (answer, ()) = tokio::join!(request, rival_commits);
@@ -5168,24 +5138,9 @@ async fn a_cancel_held_at_the_row_lock_keeps_the_cancellation_a_competing_cancel
         Some(&latecomer),
     );
     let rival_commits = async {
-        // wait (bounded) until the handler's UPDATE is queued behind the lock
-        let mut waiting = false;
-        for _ in 0..200 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE licenses SET cancelled_at%'",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n == 1 {
-                waiting = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        // wait (bounded, generously) until the handler's UPDATE is queued behind the lock
+        let waited =
+            wait_for_a_queued_statement(&watcher, "UPDATE licenses SET cancelled_at").await;
         // always release the lock, so that a failed wait cannot hang the cancel
         rival
             .batch_execute(&format!(
@@ -5196,8 +5151,9 @@ async fn a_cancel_held_at_the_row_lock_keeps_the_cancellation_a_competing_cancel
             .await
             .unwrap();
         assert!(
-            waiting,
-            "the cancel's UPDATE never queued behind the row lock"
+            waited.is_ok(),
+            "the cancel's UPDATE never queued behind the row lock, {}",
+            waited.unwrap_err()
         );
     };
     let (answer, ()) = tokio::join!(cancel, rival_commits);
@@ -5405,23 +5361,8 @@ async fn a_cancel_held_at_the_row_lock_while_the_licence_is_deleted_answers_404_
         Some(&latecomer),
     );
     let rival_deletes = async {
-        let mut waiting = false;
-        for _ in 0..200 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE licenses SET cancelled_at%'",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n == 1 {
-                waiting = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        let waited =
+            wait_for_a_queued_statement(&watcher, "UPDATE licenses SET cancelled_at").await;
         // always release the lock, so that a failed wait cannot hang the cancel
         rival
             .batch_execute(&format!(
@@ -5430,8 +5371,9 @@ async fn a_cancel_held_at_the_row_lock_while_the_licence_is_deleted_answers_404_
             .await
             .unwrap();
         assert!(
-            waiting,
-            "the cancel's UPDATE never queued behind the row lock"
+            waited.is_ok(),
+            "the cancel's UPDATE never queued behind the row lock, {}",
+            waited.unwrap_err()
         );
     };
     let (answer, ()) = tokio::join!(cancel, rival_deletes);
@@ -6211,26 +6153,11 @@ async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assig
         let probe = connect_postgres(&url, "vezha85-session-probe")
             .await
             .unwrap();
-        let mut waiting = 0_i64;
-        for _ in 0..200 {
-            waiting = probe
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                       AND query LIKE 'WITH locked AS%'",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if waiting == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            waiting, 1,
-            "the route's statement must be waiting for the row the first session holds"
+        let waited = wait_for_a_queued_statement(&probe, "WITH locked AS").await;
+        assert!(
+            waited.is_ok(),
+            "the route's statement must be waiting for the row the first session holds, {}",
+            waited.unwrap_err()
         );
         first.batch_execute("COMMIT").await.unwrap();
     };
@@ -6517,30 +6444,15 @@ async fn put_held_at_the_row_lock(
         .unwrap();
     let request = call(built, Some(Who::Admin), "PUT", route, Some(body));
     let rival_commits = async {
-        let mut waiting = false;
-        for _ in 0..200 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND query LIKE $1",
-                    &[&format!("{waiting_statement}%")],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n == 1 {
-                waiting = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        let waited = wait_for_a_queued_statement(&watcher, waiting_statement).await;
         rival
             .batch_execute(&format!("{rival_sql}; COMMIT;"))
             .await
             .unwrap();
         assert!(
-            waiting,
-            "the handler's UPDATE never queued behind the row lock"
+            waited.is_ok(),
+            "the handler's UPDATE never queued behind the row lock, {}",
+            waited.unwrap_err()
         );
     };
     let (answer, ()) = tokio::join!(request, rival_commits);
@@ -7802,24 +7714,8 @@ async fn a_pause_held_at_the_row_lock_while_the_licence_is_cancelled_answers_409
         Some(PAUSE_LICENSE_BODY),
     );
     let rival_commits = async {
-        let mut waiting = false;
-        for _ in 0..200 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' \
-                       AND query LIKE 'UPDATE licenses SET paused_at = NOW()%'",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n == 1 {
-                waiting = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        let waited =
+            wait_for_a_queued_statement(&watcher, "UPDATE licenses SET paused_at = NOW()").await;
         // always release the lock, so that a failed wait cannot hang the pause
         rival
             .batch_execute(&format!(
@@ -7829,8 +7725,9 @@ async fn a_pause_held_at_the_row_lock_while_the_licence_is_cancelled_answers_409
             .await
             .unwrap();
         assert!(
-            waiting,
-            "the pause's UPDATE never queued behind the row lock"
+            waited.is_ok(),
+            "the pause's UPDATE never queued behind the row lock, {}",
+            waited.unwrap_err()
         );
     };
     let (answer, ()) = tokio::join!(pause, rival_commits);

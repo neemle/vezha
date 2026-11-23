@@ -59,6 +59,62 @@ const DB_TIER_HEADROOM_CONNECTIONS: i64 = 40;
 pub(crate) const REQUIRED_MAX_CONNECTIONS: i64 =
     DB_TIER_PEAK_CONNECTIONS + DB_TIER_HEADROOM_CONNECTIONS;
 
+/// The longest a test waits for a statement of the code under test to queue behind a lock another
+/// session of the test holds (`wait_for_a_queued_statement`). A bound against a hang, not a timing
+/// expectation: on a loaded hosted runner (the whole database tier at `--test-threads 8`) the
+/// request, the handler and its connection can need far more than the ten seconds that 200 polls of
+/// 50 ms gave (a CI flake of VEZHA-87), and a test that passes waits only as long as the statement
+/// needs.
+pub(crate) const QUEUED_STATEMENT_DEADLINE: StdDuration = StdDuration::from_secs(90);
+
+/// Waits until a statement whose text starts with `prefix` is queued behind a lock in the database
+/// of `watcher` (a session of the test's own database, so a test of another database that runs the
+/// same statement at the same time is not counted), polling every 25 ms until `deadline`.
+/// `Err` says how long it waited and what the server showed, as the count of statements with that
+/// prefix whatever they waited for: 0 means the handler never got to its statement (slow, or the
+/// prefix does not match), above 0 means it ran and waited for something else (or had finished).
+/// The caller releases the lock before it looks at the result, so a failed wait cannot hang the
+/// handler.
+pub(crate) async fn wait_for_a_queued_statement_within(
+    watcher: &tokio_postgres::Client,
+    prefix: &str,
+    deadline: StdDuration,
+) -> std::result::Result<(), String> {
+    let pattern = format!("{prefix}%");
+    let started = std::time::Instant::now();
+    loop {
+        let row = watcher
+            .query_one(
+                "SELECT count(*) FILTER (WHERE wait_event_type = 'Lock'), count(*) \
+                 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid() AND query LIKE $1",
+                &[&pattern],
+            )
+            .await
+            .map_err(|error| format!("reading pg_stat_activity: {error}"))?;
+        let (queued, with_prefix): (i64, i64) = (row.get(0), row.get(1));
+        if queued >= 1 {
+            return Ok(());
+        }
+        let waited = started.elapsed();
+        if waited >= deadline {
+            return Err(format!(
+                "after {waited:?}: {with_prefix} statement(s) starting with `{prefix}` in this \
+                 database, none waiting for a lock"
+            ));
+        }
+        tokio::time::sleep(StdDuration::from_millis(25)).await;
+    }
+}
+
+/// `wait_for_a_queued_statement_within` with `QUEUED_STATEMENT_DEADLINE`.
+pub(crate) async fn wait_for_a_queued_statement(
+    watcher: &tokio_postgres::Client,
+    prefix: &str,
+) -> std::result::Result<(), String> {
+    wait_for_a_queued_statement_within(watcher, prefix, QUEUED_STATEMENT_DEADLINE).await
+}
+
 /// Key of the session-level advisory lock that serialises template creation
 /// and clone creation across tests and across test processes. ("VEZHA042")
 const HARNESS_LOCK_KEY: i64 = 0x5645_5a48_4130_3432;

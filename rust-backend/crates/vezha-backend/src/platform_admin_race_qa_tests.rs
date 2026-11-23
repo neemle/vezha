@@ -19,6 +19,7 @@ use super::characterization::{
 };
 use super::connect_postgres;
 use super::http_characterization_admin_tests::SUITE;
+use super::pg_test_harness::wait_for_a_queued_statement;
 
 const VANISHING: &str = "00000000-0000-4000-8000-0000000092aa";
 
@@ -50,24 +51,7 @@ async fn answer_when_the_user_vanishes_at_the_insert(
 
     let request = call(built, Some(Who::Admin), "POST", path, Some(body));
     let rival_deletes = async {
-        let mut waiting = false;
-        for _ in 0..400 {
-            let n: i64 = watcher
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' AND datname = current_database() \
-                     AND query LIKE $1",
-                    &[&format!("{queued_statement}%")],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if n == 1 {
-                waiting = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        let waited = wait_for_a_queued_statement(&watcher, queued_statement).await;
         // always release the lock, so that a failed wait cannot hang the request
         rival
             .batch_execute(&format!(
@@ -76,8 +60,9 @@ async fn answer_when_the_user_vanishes_at_the_insert(
             .await
             .unwrap();
         assert!(
-            waiting,
-            "the statement `{queued_statement}...` never queued behind the row lock"
+            waited.is_ok(),
+            "the statement `{queued_statement}...` never queued behind the row lock, {}",
+            waited.unwrap_err()
         );
     };
     let (answer, ()) = tokio::join!(request, rival_deletes);

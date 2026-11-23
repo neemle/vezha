@@ -8658,3 +8658,5 @@ are compared with committed baselines (`ci/README.md` explains how to refresh th
 `Dockerfile.tests` (musl, plain tier only) is no longer built by `ci.yml`; its final stage now
 depends on the test stage, so building it runs the tests (VEZHA-54), and `release.yml` and the
 docker-compose `test` profile still use it.
+
+VEZHA-87 FIX (test only): the wait of the lock-held tests for the handler's statement to queue in `pg_stat_activity` (`put_held_at_the_row_lock` and the other helpers of that shape in `http_characterization_admin_tests.rs` and `platform_admin_race_qa_tests.rs`) is `pg_test_harness::wait_for_a_queued_statement`: it polls every 25 ms up to 90 s (`QUEUED_STATEMENT_DEADLINE`) instead of 200 fixed polls (about 10 s, too short for a loaded hosted runner), counts only the test's own database (another test running the same statement no longer hides the waiter), and on failure says how long it waited and how many statements with that prefix it saw. The rival always releases the lock before the assert.
