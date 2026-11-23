@@ -68,7 +68,8 @@ use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{TokenMode, TokenSpec};
 use super::pg_test_harness::TestDb;
 use super::snapshot::{BodyView, SnapCase, render, verify_snapshot};
-use super::*;
+use crate::connect_postgres;
+use axum::http::StatusCode;
 
 const SUITE_NAME: &str = "health_auth";
 

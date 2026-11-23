@@ -5,8 +5,16 @@
 //! `VEZHA_TEST_DATABASE_URL` points at a disposable Postgres server; it
 //! uses that URL only to find the server, never as `AppState` input.
 
-use super::*;
+use crate::{
+    AGENT_BINARY_FILENAMES, AppConfig, ERR_UPGRADE_BASE_URL_UNSET, build_app_state_from,
+    build_oidc_config_from, compute_agent_binary_checksums_in, grpc_modes, pg_test_harness,
+    upgrade_download_base,
+};
+use anyhow::{Result, anyhow};
+use axum::http::StatusCode;
+use axum::routing::get;
 use std::collections::HashMap as Map;
+use std::path::PathBuf;
 
 fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
     let map: Map<&str, &str> = pairs.iter().copied().collect();

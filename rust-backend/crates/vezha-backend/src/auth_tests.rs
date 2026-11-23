@@ -16,7 +16,9 @@
 
 use super::oidc_stub::*;
 use super::pg_test_harness::TestDb;
-use super::*;
+use crate::{AdminVerdict, build_oidc_config_from, connect_postgres, verify_admin_role};
+use axum::http::StatusCode;
+use uuid::Uuid;
 
 /// A platform-admin-only route (`require_admin`).
 const ADMIN_ROUTE: &str = "/api/platform-admin/users";
