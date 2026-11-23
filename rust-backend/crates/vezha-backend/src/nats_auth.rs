@@ -757,8 +757,11 @@ pub(crate) fn strip_userinfo(url: &str) -> String {
                 Some(i) => (&part[..i + 3], &part[i + 3..]),
                 None => ("", part),
             };
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            match rest[..authority_end].rfind('@') {
+            // The user info ends at the LAST '@' of the part, wherever the '/', '?' or '#' that a
+            // careless password holds (base64 passwords contain '/' and '+') would have ended
+            // the authority: cutting at the authority left such a password in the log (BERSERK
+            // QA). A NATS URL has no path or query, so nothing real is lost.
+            match rest.rfind('@') {
                 Some(at) => format!("{scheme}{}", &rest[at + 1..]),
                 None => part.to_string(),
             }
