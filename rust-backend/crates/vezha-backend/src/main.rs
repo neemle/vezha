@@ -13283,6 +13283,66 @@ async fn customer_is_actionable(
     Ok(standing.is_live() && !(customers_only && standing.is_admin))
 }
 
+/// What a platform admin does to a customer (VEZHA-80): one skeleton, [`customer_action`], and
+/// three thin routes. What differs between the actions is here (the fixed answers, whether
+/// another platform admin and yourself are refused) or at its one use inside the skeleton (the
+/// Keycloak call and the one UPDATE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomerAction {
+    Block,
+    Unblock,
+    Delete,
+}
+
+/// The fixed answers of one [`CustomerAction`]. The codes are the family `0x0008002x`, one trio
+/// per action (the pairs are pinned by the HTTP tests).
+struct CustomerActionTexts {
+    /// 400 when the admin acts on themselves; `None` for unblock (nothing to refuse).
+    self_refusal: Option<(u64, &'static str)>,
+    /// 500 when there is no business database.
+    db_required_code: u64,
+    /// 404 `customer not found`, at both places that answer it.
+    not_found_code: u64,
+    /// The fixed 500 text of the read before Keycloak and of the UPDATE after it.
+    read_failed: &'static str,
+    write_failed: &'static str,
+}
+
+impl CustomerAction {
+    fn texts(self) -> CustomerActionTexts {
+        match self {
+            CustomerAction::Block => CustomerActionTexts {
+                self_refusal: Some((0x00080020, "cannot block yourself")),
+                db_required_code: 0x00080021,
+                not_found_code: 0x00080022,
+                read_failed: "failed to read customer for block",
+                write_failed: "failed to block customer",
+            },
+            CustomerAction::Unblock => CustomerActionTexts {
+                self_refusal: None,
+                db_required_code: 0x00080023,
+                not_found_code: 0x00080024,
+                read_failed: "failed to read customer for unblock",
+                write_failed: "failed to unblock customer",
+            },
+            CustomerAction::Delete => CustomerActionTexts {
+                self_refusal: Some((0x00080025, "cannot delete yourself")),
+                db_required_code: 0x00080026,
+                not_found_code: 0x00080027,
+                read_failed: "failed to read customer for delete",
+                write_failed: "failed to delete customer",
+            },
+        }
+    }
+
+    /// Block and delete act on customers only: another platform admin is refused (403
+    /// `0x00080042`, VEZHA-88), the read and the UPDATE skip admins. Unblock acts on any user
+    /// that is not deleted and asks neither.
+    fn guards_admins(self) -> bool {
+        self != CustomerAction::Unblock
+    }
+}
+
 /// Block a customer (VEZHA-80, an orchestrator default pending the owner's veto; TESTING.md
 /// "Customer block / unblock / delete ask Keycloak first"): the user is disabled in Keycloak
 /// FIRST, so token exchange is rejected, and only after that succeeded is
@@ -13298,52 +13358,7 @@ async fn admin_block_customer(
     headers: HeaderMap,
     AxumPath(customer_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let auth = require_admin(&headers, &state).await?;
-    let customer_id = parse_uuid(&customer_id)?;
-
-    if auth.user_id == customer_id {
-        return Err(ApiError::bad_request(0x00080020, "cannot block yourself"));
-    }
-    let _serial = lock_customer_action(customer_id).await;
-    refuse_if_target_is_platform_admin(&state, customer_id).await?;
-
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x00080021, "DB required"));
-    };
-    if !customer_is_actionable(pool, customer_id, true, "failed to read customer for block").await?
-    {
-        // absent, or promoted since the check above
-        refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080022, "customer not found"));
-    }
-
-    // Keycloak FIRST: a failure here changes nothing in the database.
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), false).await?;
-
-    // The connection is held for the one statement only (VEZHA-97).
-    let row = {
-        let conn = pool.get().await?;
-        let client: &tokio_postgres::Client = &conn;
-        client
-            .query_opt(
-                "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                   AND is_admin = FALSE \
-                 RETURNING id",
-                &[&customer_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to block customer", e))?
-    };
-    if row.is_none() {
-        // The row vanished or was promoted between the read and the write (an admin promotion
-        // is outside this lock; the statement skips admins).
-        refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080022, "customer not found"));
-    }
-
-    Ok(StatusCode::NO_CONTENT)
+    customer_action(&state, &headers, &customer_id, CustomerAction::Block).await
 }
 
 /// Unblock a customer: re-enables the user in Keycloak FIRST and clears
@@ -13353,45 +13368,7 @@ async fn admin_unblock_customer(
     headers: HeaderMap,
     AxumPath(customer_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let _ = require_admin(&headers, &state).await?;
-    let customer_id = parse_uuid(&customer_id)?;
-
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x00080023, "DB required"));
-    };
-    let _serial = lock_customer_action(customer_id).await;
-    if !customer_is_actionable(
-        pool,
-        customer_id,
-        false,
-        "failed to read customer for unblock",
-    )
-    .await?
-    {
-        return Err(ApiError::not_found(0x00080024, "customer not found"));
-    }
-
-    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), true).await?;
-
-    let row = {
-        let conn = pool.get().await?;
-        let client: &tokio_postgres::Client = &conn;
-        client
-            .query_opt(
-                "UPDATE app_users SET blocked_at = NULL \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                 RETURNING id",
-                &[&customer_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to unblock customer", e))?
-    };
-    if row.is_none() {
-        return Err(ApiError::not_found(0x00080024, "customer not found"));
-    }
-
-    Ok(StatusCode::NO_CONTENT)
+    customer_action(&state, &headers, &customer_id, CustomerAction::Unblock).await
 }
 
 /// Soft-delete a customer: deletes the user in Keycloak FIRST and sets
@@ -13405,60 +13382,124 @@ async fn admin_delete_customer(
     headers: HeaderMap,
     AxumPath(customer_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let auth = require_admin(&headers, &state).await?;
-    let customer_id = parse_uuid(&customer_id)?;
+    customer_action(&state, &headers, &customer_id, CustomerAction::Delete).await
+}
 
-    if auth.user_id == customer_id {
-        return Err(ApiError::bad_request(0x00080025, "cannot delete yourself"));
+/// The skeleton of block, unblock and delete (VEZHA-80): admin, id, the refusals, the
+/// per-customer lock, the read, Keycloak FIRST, then the one UPDATE; the order is pinned by the
+/// plain-tier source scans and the DB tests.
+async fn customer_action(
+    state: &AppState,
+    headers: &HeaderMap,
+    customer_id: &str,
+    action: CustomerAction,
+) -> Result<StatusCode, ApiError> {
+    let texts = action.texts();
+    let guards_admins = action.guards_admins();
+    let auth = require_admin(headers, state).await?;
+    let customer_id = parse_uuid(customer_id)?;
+
+    match texts.self_refusal {
+        Some((code, text)) if auth.user_id == customer_id => {
+            return Err(ApiError::bad_request(code, text));
+        }
+        _ => {}
     }
-    let _serial = lock_customer_action(customer_id).await;
-    refuse_if_target_is_platform_admin(&state, customer_id).await?;
-
-    let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal(0x00080026, "DB required"));
+    let require_pool = || {
+        state
+            .business_db
+            .as_ref()
+            .ok_or_else(|| ApiError::internal(texts.db_required_code, "DB required"))
     };
-    if !customer_is_actionable(
-        pool,
-        customer_id,
-        true,
-        "failed to read customer for delete",
-    )
-    .await?
-    {
-        // As in `admin_block_customer`.
-        refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080027, "customer not found"));
+    // Unblock asks for the database before the lock; block and delete after it and after the
+    // peer-admin refusal (the order of their answers when there is none).
+    let early_pool = if guards_admins {
+        None
+    } else {
+        Some(require_pool()?)
+    };
+    let _serial = lock_customer_action(customer_id).await;
+    if guards_admins {
+        refuse_if_target_is_platform_admin(state, customer_id).await?;
+    }
+    let pool = match early_pool {
+        Some(pool) => pool,
+        None => require_pool()?,
+    };
+    if !customer_is_actionable(pool, customer_id, guards_admins, texts.read_failed).await? {
+        // absent, or (block, delete) promoted since the check above
+        if guards_admins {
+            refuse_if_target_is_platform_admin(state, customer_id).await?;
+        }
+        return Err(ApiError::not_found(
+            texts.not_found_code,
+            "customer not found",
+        ));
     }
 
+    // Keycloak FIRST: a failure here changes nothing in the database.
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_delete_user(&state.oidc, &admin_token, &customer_id.to_string()).await?;
+    let keycloak_id = customer_id.to_string();
+    match action {
+        CustomerAction::Block => {
+            keycloak_set_user_enabled(&state.oidc, &admin_token, &keycloak_id, false).await?
+        }
+        CustomerAction::Unblock => {
+            keycloak_set_user_enabled(&state.oidc, &admin_token, &keycloak_id, true).await?
+        }
+        CustomerAction::Delete => {
+            keycloak_delete_user(&state.oidc, &admin_token, &keycloak_id).await?
+        }
+    }
 
+    // The statement skips admins for block and delete (an admin promotion is outside the lock).
+    let sql = match action {
+        CustomerAction::Block => {
+            "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                   AND is_admin = FALSE \
+                 RETURNING id"
+        }
+        CustomerAction::Unblock => {
+            "UPDATE app_users SET blocked_at = NULL \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING id"
+        }
+        CustomerAction::Delete => {
+            "UPDATE app_users SET deleted_at = NOW() \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                   AND is_admin = FALSE \
+                 RETURNING id"
+        }
+    };
+    // The connection is held for the one statement only (VEZHA-97).
     let row = {
         let conn = pool.get().await?;
         let client: &tokio_postgres::Client = &conn;
         client
-            .query_opt(
-                "UPDATE app_users SET deleted_at = NOW() \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                   AND is_admin = FALSE \
-                 RETURNING id",
-                &[&customer_id],
-            )
+            .query_opt(sql, &[&customer_id])
             .await
-            .map_err(|e| db_error("failed to delete customer", e))?
+            .map_err(|e| db_error(texts.write_failed, e))?
     };
     if row.is_none() {
-        // As in `admin_block_customer`: the statement skips admins.
-        refuse_if_target_is_platform_admin(&state, customer_id).await?;
-        return Err(ApiError::not_found(0x00080027, "customer not found"));
+        // The row vanished or was promoted between the read and the write.
+        if guards_admins {
+            refuse_if_target_is_platform_admin(state, customer_id).await?;
+        }
+        return Err(ApiError::not_found(
+            texts.not_found_code,
+            "customer not found",
+        ));
     }
 
-    // Evict from the in-memory store so subsequent reads reflect the tombstone.
-    let mut store = state.store.write().await;
-    if let Some(user) = store.users.remove(&customer_id) {
-        store.users_by_email.remove(&user.email);
+    if action == CustomerAction::Delete {
+        // Evict from the in-memory store so subsequent reads reflect the tombstone.
+        let mut store = state.store.write().await;
+        if let Some(user) = store.users.remove(&customer_id) {
+            store.users_by_email.remove(&user.email);
+        }
+        drop(store);
     }
-    drop(store);
 
     Ok(StatusCode::NO_CONTENT)
 }
