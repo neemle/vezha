@@ -12355,3 +12355,136 @@ red and the original was restored):
 | 3 | unreadable tables => no rules | the refusal tests and `handshake_geo_matrix` |
 | 3 | rules are not needed (the `rules.is_empty()` early return removed) | `with_no_rule_nothing_is_refused_and_no_database_is_needed` |
 | 3 | the refusal text names the cause (`(no GeoIP database)` added) | `the_refusal_is_one_fixed_text_that_names_no_cause`, `the_refusal_leaks_nothing_of_the_internals`, all the refusal tests, `handshake_geo_matrix` (6 red) |
+
+#### VEZHA-161 QA (independent)
+
+Branch `qa2-161` (the developer's `run2-dev161` tip c85d8c78 plus the QA commits). **Verdict: PASS WITH NOTES**: no
+defect in the code of the change was found and nothing in production code was changed; four mutants survived the
+developer's tests (three behaviours and one wiring) and now have tests; one open end of the decision (a live stream whose
+refresh cannot decide) and one deployment fact (the `ingress` service of `stack.yml` has no `GEOIP_DB_PATH`) are findings
+for the owner, below.
+
+**Mutants** (applied to a scratch copy of the source inside the build container, never to the tree; every mutant is a
+run-time switch `QA_MUT=<name>` of ONE test binary, so one build ran them all; selection: `client_ip_tests`,
+`geo_fail_closed_tests`, `ip_resolution_tests`, `handshake_*matrix`, `policy_refresh_tests`, `trusted_proxies_from_lookup`,
+`qa_vezha161`, ignored tests included; the baseline is 76 green). "Developer's tests" = the suite before this QA.
+
+| # | mutant | developer's tests | after this QA (first red test) |
+|---|---|---|---|
+| 1 | CIDR match one bit loose (`shift + 1`) | red | red (`a_network_ends_exactly_at_its_prefix_on_both_sides`) |
+| 2 | CIDR match one bit tight (`shift - 1`) | red | red (same) |
+| 3 | unique-local range `fd00::/8` instead of `fc00::/7` | red | red (`the_unique_local_range_is_fc00_slash_7_both_halves`) |
+| 4 | a trusted peer or entry in IPv4-mapped form not canonicalised | red | red (`an_ipv4_mapped_peer_or_proxy_is_its_ipv4_address`) |
+| 5 | an entry with a port (`a.b.c.d:p`, `[v6]:p`) not read | red | red |
+| 6 | a bracketed IPv6 entry not read | red | red (`what_a_trusted_proxy_can_write...`) |
+| 7 | entries not trimmed (`198.51.100.7, 10.0.0.1`) | red | red |
+| 8 | only the last `x-forwarded-for` LINE read | red (VEZHA-209 tests) | red (`several_header_lines_are_one_list...`, `the_header_as_the_wire_carries_it`: the developer's own test never sent two lines on the wire, the harness inserted instead of appending) |
+| 9 | the 32-entry bound one too many | red | red |
+| 10 | the 32-entry bound one too few | red | red |
+| 11 | `none` read only in lower case | **STAYED GREEN** | red (`none_is_read_in_any_case_and_only_when_it_is_the_whole_value`) |
+| 12 | `none,10.0.0.0/8` (anything that starts with `none`) means "trust nobody" | **STAYED GREEN** | red (same) |
+| 13 | an empty item in the list is skipped | red | red |
+| 14 | only trusted entries: the right-most instead of the left-most | red | red |
+| 15 | an entry that is not an address is skipped instead of ending the walk | red | red |
+| 16 | a bad `TRUSTED_PROXY_CIDRS` falls back to the default instead of stopping the start | red | red (`startup_reads_the_variable_through_the_lookup`) |
+| 17 | the refusal for "no database" has another gRPC code | red | red |
+| 18 | the refusal for "address not found" has one extra byte of text | red | red |
+| 19 | the GLOBAL block table unreadable on its own admits | **STAYED GREEN** (the developer's test dropped the owner table first, so the global one was never the only cause) | red (`the_global_block_table_unreadable_on_its_own_refuses`) |
+| 20 | the OWNER block table unreadable on its own admits | red (one test) | red (two) |
+| 21 | the rules of ALL owners count for this owner | red | red |
+| 22 | a global block of any type counts (the ingress enforces `Ingress` and `Total` only) | red | red |
+| 23 | only `Ingress` global blocks count (`Total` dropped) | red | red |
+| 24 | a blocked hello is answered with the refusal instead of the Ignore/GeoBlocked admission | red | red |
+| 25 | the hello is written to the server row before the policy decision | red | red |
+| 26 | the 30 s refresh looks up no address | red | red |
+| 27 | the 30 s refresh looks up the TCP peer instead of the hello's address | red | red |
+| 28 | the rules are combined with "all" instead of "any" | red | red |
+| 29 | block codes upper-cased before the comparison (`de` would block `DE`) | red (the pinned row) | red |
+| 30 | the configured trusted set is ignored by `GrpcRuntimeState` (the default is used) | red | red |
+| 31 | `.with_trusted_proxies(...)` removed from `build_grpc_runtime_state` (`MODE=ingress` ignores the variable) | **STAYED GREEN** (no test starts either process: both need the environment of a deployment) | red (`both_processes_that_serve_the_ingress_read_the_trusted_proxy_variable`, a source pin of both functions; this mutant is a source edit, not a switch) |
+
+Not mutated, and why: `.to_canonical()` in `decide_geo` (an equivalent mutant: every address is already canonical when
+`client_address` returns it); the `decode()` failure arm of the GeoIP lookup (`LookupFailed` for a corrupt record: it needs a
+corrupt database file, the test builder writes valid ones only).
+
+**Edge cases driven through the real ingress and the test-built database**
+(`grpc_ingress_tests/qa_vezha161.rs`, `the_header_as_the_wire_carries_it` and the tests next to it):
+
+| case | result |
+|---|---|
+| two `x-forwarded-for` lines, the last one written by the proxy (DE client) | admitted as DE |
+| two lines, the last one is the client's (RU) with a DE line before it | blocked as RU: what is to the left of an untrusted entry is never read |
+| a client line, then a proxy line that holds the DE client | admitted as DE |
+| spaces around the entry; a bracketed IPv4-mapped entry with a port | admitted as DE |
+| a bracketed IPv6 entry with a port, a unique-local entry | refused (no record in an IPv4 database / in any) |
+| a client behind two proxies of ours (one line, or one line per proxy) | the client is found |
+| a client behind a second proxy that is NOT in the set (a public CDN edge) | the EDGE is the client and its country is judged; listing the edge (`127.0.0.1, 203.0.113.0/24`) finds the client |
+| a peer that is trusted and sends no header | the peer is the client (RU, blocked) |
+| a header made only of trusted addresses | the left-most entry; with no record, refused |
+| an entry equal to the peer; the peer repeated to the right of a DE client | blocked as the peer; admitted as DE |
+| the client is the 32nd entry from the right; the 33rd | admitted; refused (nothing guessed) |
+| an empty header value from a trusted peer | refused (not an address) |
+| the loopback peer when the list does not name it | the peer is the client, its header is not read |
+| the owner table alone unreadable; the global table alone unreadable | refused whoever the owner is (the second one was not tested before) |
+| an owner with rules "for another cluster only" | no such thing: the tables are per owner (`geo_blocks.customer_id`) and global, there is no cluster column, no `enabled` or expiry column, so "rules present but disabled or expired" does not exist; a rule exists or it does not |
+| `de` against `DE`, a lower-case level (`country`), an unknown level (`Planet`) | compared as typed: `de` does NOT block DE, `DE` does; this is the behaviour before VEZHA-161 (`matches_geo` is untouched by the commit); a rule that can never match still counts as a rule, so with only such a rule and no database the hello is refused |
+| IPv6 address with the IPv4-only database | refused; the reverse (an IPv4 address against an IPv6 database) was not driven: the test builder writes IPv4 trees only |
+| rules inserted while 7 hellos arrive (database present: Active or Ignore/GeoBlocked only; no database: Active or the refusal only; after the insert returned: all Ignore / all refused) | holds for both outcomes of the race, 3 rounds (`VEZHA166_QA_ROUNDS`) |
+| every path that places a hello | only `agent_stream`: `resolve_admission` (hello) and `run_policy_loop` (refresh) call `resolve_server_policy` -> `check_geo_blocks`; enrolment (`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`) makes no geo check, before or after this change |
+
+**Leak checks.** The refusal is the same status and bytes for every cause (the developer's test plus the new
+tests: all go through one `verdict` that compares code, text and empty details). The warning of a refusal names one word of
+cause and is rate limited; the process-wide WARN capture shows no header text, no `x-forwarded` name, no `.mmdb` path and
+no caller address in any geo line (`the_warnings_of_a_refusal_carry_neither_the_header_nor_a_path`; the line is gated to one
+per 10 s, so another test may hold the slot, and the assertion is then about the lines that exist). The only log lines
+that carry an address are the existing INFO `geo lookup result` and `client_ip` of the policy line: the RESOLVED address,
+never the header. The GeoIP path is logged at start by `load_geoip_reader_from` exactly as before.
+
+**Agent in the field (agent crate and stack).** The agent always sends `agent_public_ip = ""` (`agent/src/grpc/stream.rs`,
+since TASK-040-D), so nothing about a deployed agent changes: the field was never the source of its address in production.
+Behind Traefik the ingress peer is Traefik's address on the overlay (`traefik-net`, Docker overlay subnets are 10.x or
+172.16/12 or 192.168/16), which the default set trusts, and Traefik appends the address it saw to `x-forwarded-for` (an
+incoming header from an untrusted client is replaced by Traefik's entrypoint unless `forwardedHeaders.trustedIPs` says
+otherwise), so the default `TRUSTED_PROXY_CIDRS` reads the client from the header with no setting. Not verifiable from this
+repository: whether Traefik itself sees the real client address (a Swarm routing-mesh source NAT makes every client one
+private address: then every header entry is ours, the left-most private address has no record, and every agent is refused
+visibly rather than mis-placed), and whether a CDN in front of Traefik must be listed.
+
+**Findings.**
+
+1. MEDIUM, deployment, NOT fixed (`stack/` is owner work): the `ingress` service of `stack/stack.yml` has no `GEOIP_DB_PATH`
+   (`business-api` and `alert-evaluator` have it; the image ships `/app/geoip/*.mmdb`, and `load_geoip_reader` reads only that
+   variable). Before VEZHA-161 the ingress with no reader silently did not geo-check; now, the first geo block row (owner or
+   global `Ingress`/`Total`) makes the ingress refuse EVERY hello with the fixed status until the variable is added to
+   that service. The developer's owner work lists `GEOIP_DB_PATH` in general; this names the service.
+2. LOW to MEDIUM, decision, NOT fixed: a LIVE stream whose 30 s refresh cannot decide keeps ingesting. The developer's
+   "known remaining (a)" names unreadable block tables; the open end is wider: any refresh that cannot decide (no GeoIP
+   database, address with no record) skips the tick, so a stream admitted while its owner had no rule keeps its Active
+   mode after a rule is added, until the agent reconnects (its NEW hello is then refused). Pinned by
+   `a_live_stream_whose_refresh_cannot_decide_keeps_its_mode`: the day it is changed (end the stream, or tell it Ignore),
+   that test is the one to update.
+3. LOW, tests: four mutants survived (rows 11, 12, 19, 31); each has a test now. The harness (`fake_agent::OpenStream`) now
+   APPENDS repeated metadata keys instead of replacing them, so a test can send two header lines on the wire (nothing
+   else passed one key twice).
+4. NOTE: `Cidr::parse` rejects an IPv4-mapped NETWORK (`::ffff:10.0.0.0/104`): it stops the start with a message naming the
+   variable; a single mapped address works. Pinned in `an_ipv4_mapped_peer_or_proxy_is_its_ipv4_address`.
+5. NOTE: with ANY enforced rule, an agent that reaches the ingress from a private address with no header (a VPN or on-premise
+   network, no proxy) has no record in the GeoIP database and is refused; before it was admitted. That is the
+   fail-closed decision, but it applies to every owner as soon as one global rule exists.
+6. NOTE: every private-address peer is trusted by default: another container on `traefik-net` or `internal` that connects to
+   the ingress directly can write its own `x-forwarded-for`. The ingress has no published port in `stack.yml`; this is the
+   same trust as the HTTP count rule ("reachable only through the proxy").
+
+**Tests added** (16). Plain tier, `client_ip_tests/qa_vezha161.rs` (9): `none_is_read_in_any_case_and_only_when_it_is_the_whole_value`,
+`a_network_ends_exactly_at_its_prefix_on_both_sides`, `the_unique_local_range_is_fc00_slash_7_both_halves`,
+`the_host_bits_of_a_network_are_ignored_and_spaces_around_the_slash_are_allowed`, `an_ipv4_mapped_peer_or_proxy_is_its_ipv4_address`,
+`several_header_lines_are_one_list_and_the_last_line_is_the_right_end`,
+`what_a_trusted_proxy_can_write_that_is_not_an_address_is_not_guessed`, `a_client_behind_two_proxies_needs_the_second_proxy_to_be_listed`,
+`both_processes_that_serve_the_ingress_read_the_trusted_proxy_variable`. Database tier, `grpc_ingress_tests/qa_vezha161.rs` (7):
+`the_header_as_the_wire_carries_it`, `the_global_block_table_unreadable_on_its_own_refuses`,
+`the_owner_block_table_unreadable_on_its_own_refuses_even_with_no_global_rule`,
+`country_codes_are_compared_as_typed_and_an_unmatchable_rule_still_demands_the_database`,
+`a_rule_added_while_hellos_arrive_is_seen_or_not_and_never_garbled` (every assertion holds for both outcomes),
+`a_live_stream_whose_refresh_cannot_decide_keeps_its_mode`, `the_warnings_of_a_refusal_carry_neither_the_header_nor_a_path`.
+
+**Gates.** GATES_PLACEHOLDER
