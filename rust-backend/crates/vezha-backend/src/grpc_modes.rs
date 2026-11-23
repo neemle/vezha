@@ -708,7 +708,10 @@ async fn publish_closed_batch(
     let outcome = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND, async {
         for session_id in sessions.iter().take(NATS_SESSIONS_PER_SERVER_MAX) {
             let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
-            if nats.publish(subject, Vec::new().into()).await.is_err() {
+            if crate::nats_auth::publish(nats, subject, Vec::new())
+                .await
+                .is_err()
+            {
                 return false;
             }
             published.fetch_add(1, Ordering::Relaxed);
@@ -1330,12 +1333,12 @@ impl AgentHub {
                     "process_entry_limit": proc_limit,
                 });
                 let subject = format!("vezha.config.{server_id}");
-                let _ = nats
-                    .publish(
-                        subject,
-                        serde_json::to_vec(&payload).unwrap_or_default().into(),
-                    )
-                    .await;
+                let _ = crate::nats_auth::publish(
+                    nats,
+                    subject,
+                    serde_json::to_vec(&payload).unwrap_or_default(),
+                )
+                .await;
             }
         }
     }
@@ -5282,7 +5285,9 @@ async fn relay_tunnel_to_nats(
     // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop; the frame is dropped
     if hub
         .publish_to_nats_bounded("tunnel frame", async {
-            nats.publish(subject, data.to_vec().into()).await.is_ok()
+            crate::nats_auth::publish(nats, subject, data.to_vec())
+                .await
+                .is_ok()
         })
         .await
     {
@@ -5392,8 +5397,12 @@ async fn run_nats_config_sub(
             _ = cancel.cancelled() => break,
             msg = sub.next() => {
                 let Some(msg) = msg else { break };
+                // VEZHA-210: a push that does not verify is dropped (one bounded warn)
+                let Some(body) = crate::nats_auth::open(msg.subject.as_str(), &msg.payload) else {
+                    continue;
+                };
                 // Parse the JSON payload: { "active_collectors": [10, 11, 12, 1, ...] }
-                if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&msg.payload) {
+                if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) {
                     let active: Vec<i32> = payload
                         .get("active_collectors")
                         .and_then(|v| v.as_array())
@@ -5446,13 +5455,29 @@ async fn handle_nats_command(
     msg: async_nats::Message,
     nats: &async_nats::Client,
 ) {
+    handle_nats_command_with(crate::nats_auth::global(), hub, server_id, msg, nats).await;
+}
+
+/// [`handle_nats_command`] with the message authentication given (VEZHA-210): with a key, a
+/// message that is not signed for this subject, fresh and not seen before never reaches the agent
+/// (dropped, one bounded warn); the reply is signed for the reply subject.
+pub(crate) async fn handle_nats_command_with(
+    auth: Option<&crate::nats_auth::NatsAuth>,
+    hub: &AgentHub,
+    server_id: Uuid,
+    msg: async_nats::Message,
+    nats: &async_nats::Client,
+) {
     #[derive(serde::Deserialize)]
     struct CmdReq {
         command_type: i32,
         #[serde(default)]
         params: HashMap<String, String>,
     }
-    let Ok(req) = serde_json::from_slice::<CmdReq>(&msg.payload) else {
+    let Some(body) = crate::nats_auth::open_with(auth, msg.subject.as_str(), &msg.payload) else {
+        return;
+    };
+    let Ok(req) = serde_json::from_slice::<CmdReq>(body) else {
         return;
     };
     let result = hub
@@ -5468,7 +5493,8 @@ async fn handle_nats_command(
     };
     let bytes = serde_json::to_vec(&reply_json).unwrap_or_default();
     if let Some(reply_to) = msg.reply {
-        let _ = nats.publish(reply_to, bytes.into()).await;
+        let body = crate::nats_auth::seal_with(auth, reply_to.as_str(), bytes);
+        let _ = nats.publish(reply_to, body).await;
     }
 }
 
@@ -5476,8 +5502,23 @@ async fn handle_nats_tunnel(
     hub: &AgentHub,
     server_id: Uuid,
     msg: async_nats::Message,
+    nats: &async_nats::Client,
+) {
+    handle_nats_tunnel_with(crate::nats_auth::global(), hub, server_id, msg, nats).await;
+}
+
+/// [`handle_nats_tunnel`] with the message authentication given (VEZHA-210): a tunnel message
+/// that does not verify opens, feeds or closes nothing.
+pub(crate) async fn handle_nats_tunnel_with(
+    auth: Option<&crate::nats_auth::NatsAuth>,
+    hub: &AgentHub,
+    server_id: Uuid,
+    msg: async_nats::Message,
     _nats: &async_nats::Client,
 ) {
+    let Some(body) = crate::nats_auth::open_with(auth, msg.subject.as_str(), &msg.payload) else {
+        return;
+    };
     // Subject: vezha.tunnel.{server_id}.to-agent.{session_id}.{kind}
     let parts: Vec<&str> = msg.subject.as_str().split('.').collect();
     if parts.len() < 6 {
@@ -5488,7 +5529,7 @@ async fn handle_nats_tunnel(
     }
     let session_id = parts[4];
     let kind = parts[5];
-    dispatch_tunnel_action(hub, server_id, session_id, kind, msg.payload.to_vec()).await;
+    dispatch_tunnel_action(hub, server_id, session_id, kind, body.to_vec()).await;
 }
 
 async fn dispatch_tunnel_action(
@@ -7160,6 +7201,9 @@ mod enrolment_retry_tests;
 
 #[cfg(test)]
 mod pool_cooldown_tests;
+
+#[cfg(test)]
+mod nats_auth_handler_tests;
 
 #[cfg(test)]
 mod tunnel_consumer_tests;

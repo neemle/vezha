@@ -9670,3 +9670,97 @@ audience, 200 for a right one, `/api/auth/me` for both); a log-capture test of t
 until the unanswered-tick limit); a planted failure for each new test; the unknown-kid refusal says "JWKS unavailable" in
 the (throttled) admin-unverified warn, wording not refined; comments elsewhere that still say "hourly" (the `OidcConfig`
 cache field, the module header of `auth_admin_sync_tests.rs`).
+
+### VEZHA-210 BERSERK: NATS command and tunnel messages are signed, the NATS connection takes credentials and TLS
+
+**Status: ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1, rulebook 0.22). The ticket asked for NATS
+authentication, per-subject permissions, TLS and optional message signing. The NATS server configuration and `stack/`
+are owner-only, so this run does the CODE half: signed messages (the application's own trust boundary, which holds
+whatever the server does) and the client side of credentials and TLS. The server half is OWNER WORK, listed below.
+
+**What changed (code: `nats_auth.rs` and the publish and handle sites).** Every message on the command and tunnel subjects
+travels in an envelope, and the receivers verify it:
+
+| Direction | Subjects | Signed by | Verified by |
+|---|---|---|---|
+| business API to ingress | `vezha.cmd.<server>`, `vezha.tunnel.<server>.to-agent.<session>.<kind>` (start, stop, data, resize), `vezha.config.<server>` | `execute_command_via_nats`, the agent upgrade publish, the terminal / VNC / docker-exec relays of `main.rs`, `push_collection_config` | `handle_nats_command`, `handle_nats_tunnel` (so `dispatch_tunnel_action`), `run_nats_config_sub` |
+| ingress to business API | the reply on the command inbox, `vezha.tunnel-out.<session>.<kind>.<server>` (stream data and the `closed` / `ended` events) | `handle_nats_command`, `relay_tunnel_to_nats`, `publish_closed_batch` | `execute_command_via_nats`, the two `tunnel-out` loops of `main.rs` |
+
+Envelope: `"VZN1" | timestamp u64 BE (ms) | nonce 16 random bytes | mac 32 | payload` (60 bytes of overhead),
+`mac = HMAC-SHA256(NATS_MESSAGE_KEY, "vezha-nats-v1\0" | len(subject) u32 BE | subject | timestamp | nonce | payload)`.
+The subject is inside the MAC, so a message cannot be moved to another agent, session or direction.
+
+Verification, in this order, the first failure drops the message (ONE warn per 60 s with the count of those suppressed,
+naming the reason and a cut subject, never the payload or the key): a complete envelope with the magic (`unsigned`); the
+MAC verifies, constant time (`Mac::verify_slice`) (`bad signature`: wrong key, altered payload, subject, timestamp or
+nonce); the timestamp is within 60 s of the receiver's clock, either side (`stale`); the nonce was not seen (`replayed`).
+Only a message whose MAC VERIFIED reaches the replay memory, so forged traffic evicts nothing. The memory holds at most
+16 384 nonces; when it is full the oldest is evicted AND its timestamp becomes a low-water mark: a message dated at or
+before it is refused as stale. A full memory therefore never accepts a replay, at the price of refusing an old message
+under overload. Sender timestamps are strictly increasing per process. A forged or unsigned reply on a command inbox does
+not end the wait: the sender goes on waiting (up to the same 30 s) for the real answer.
+
+Not changed: the 30 s command timeout, the NATS publish bounds, the tunnel frame limits (the envelope adds 60 bytes to
+a message: a frame within 60 bytes of the NATS server's `max_payload` (1 MiB by default) would now exceed it, so the owner
+checks the server's limit), the VEZHA-174 session ownership checks, the VEZHA-200/249 generation checks and `closed`
+events (they run AFTER verification, on the payload). `vezha.telemetry.accepted` and the alert and notification subjects are
+not command or tunnel subjects and stay unsigned (owing, below). The swagger and the proto are unchanged (pin 100751 B,
+sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`). No crate was added (`hmac`, `sha2`, `rand`,
+`base64` and `hex` were direct dependencies already; `Cargo.lock` is unchanged).
+
+**New environment variables** (read through `AppConfig` / `NatsSettings::from_lookup`; none is added to `stack/`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NATS_MESSAGE_KEY` | unset | the shared secret of the signed messages, at least 32 bytes after decoding, hex (preferred when all characters are hex digits) or base64 (standard or URL-safe, padded or not). The SAME value on every backend (business API, ingress, ...). Unset: behaviour unchanged and ONE startup warn says NATS messages are not authenticated. Set: the receivers fail closed (an unsigned message is dropped). A short or undecodable key fails the startup (the error never repeats the value) |
+| `NATS_REQUIRE_SIGNED` | false | `true` or `1` makes a missing `NATS_MESSAGE_KEY` a startup failure ("NATS_REQUIRE_SIGNED is on but NATS_MESSAGE_KEY is not set"); an unrecognised value is an error (a typo must not switch it off) |
+| `NATS_USER` and `NATS_PASSWORD` | unset | user and password for the NATS server (both or neither) |
+| `NATS_TOKEN` | unset | a token |
+| `NATS_CREDS_FILE` | unset | a `.creds` file (JWT and nkey) |
+| `NATS_TLS_CA_FILE` | unset | an extra root certificate (PEM) the server certificate is checked against |
+| `NATS_TLS_REQUIRED` | false | `true` requires TLS; a `tls://` scheme in `NATS_URL` requires it too |
+
+At most one of user and password, token, creds file (more than one is a startup error). Credentials never appear in a log
+line, in an error or in a `Debug` of the settings; the logged `NATS_URL` has its user info stripped (this closes the
+"NATS_URL with credentials would be logged" owner note), also in the connect failure and retry lines.
+
+**Mixed deployments.** All backends must agree: a node with the key drops the plain messages of a node without it, and a
+node without the key does not understand the signed ones. Roll out in two steps: deploy with the key unset (nothing
+changes), then set the key on all nodes together.
+
+**OWNER WORK (NOT done here: `stack/`, the NATS server configuration and DEPLOY.md are owner-only):**
+1. NATS server authentication: a user (or NKey or creds) per service: business API, ingress, alert evaluator, notifications.
+2. Per-subject permissions on the server: only the business-API user may PUBLISH `vezha.cmd.>`, `vezha.config.>` and
+   `vezha.tunnel.>` and SUBSCRIBE `vezha.tunnel-out.>`; only the ingress user may SUBSCRIBE `vezha.cmd.>`, `vezha.config.>`,
+   `vezha.tunnel.>` and PUBLISH `vezha.tunnel-out.>` and `_INBOX.>`; the alert evaluator and the notification users only
+   their own subjects (`vezha.telemetry.accepted`, `vezha.incident.*`, `vezha.notification.*`, the rules-changed subject).
+3. TLS on the NATS port (server certificate, a CA the backends trust through `NATS_TLS_CA_FILE`), then `tls://` URLs.
+4. `stack.yml`, `stack.env` and `DEPLOY.md`: generate `NATS_MESSAGE_KEY` (for example 32 random bytes in hex) as a secret
+   shared by the backends, the per-service NATS credentials, the TLS files and the matching environment; check that the
+   server's `max_payload` leaves room for the 60 byte envelope.
+5. Decide whether `NATS_REQUIRE_SIGNED=true` is set in production once the key is rolled out (recommended).
+
+**How to revert.** Unset `NATS_MESSAGE_KEY` everywhere: nothing is signed or checked, the wire is the pre-VEZHA-210 one,
+and one startup warn says so. To remove the code: delete `nats_auth.rs`, its two test files and the module lines, and put
+back the direct `nats.publish(...)` calls and the unverified payload reads at the sites (grep `nats_auth::`).
+
+**Tests** (`nats_auth_tests.rs`, `grpc_modes/nats_auth_handler_tests.rs`): sign and verify round trip (an empty payload
+too), unsigned and truncated, wrong key, every byte of the envelope and the payload altered, altered subject, stale and
+future timestamps with the inclusive window edges, replay, the bounded replay memory and the low-water mark, forged traffic
+not touching the memory, monotonic timestamps, settings (hex, base64, short and invalid key, require-signed, credentials
+exclusivity, TLS by scheme or flag, user info stripping, `Debug` without secrets, an unreadable creds file); with the NATS
+stub: a signed tunnel message and a signed command reach the hub and the reply is signed for the inbox; unsigned, wrongly
+signed, moved to another subject, stale and replayed messages do not; with no key a plain message works as before.
+
+**Owing** (berserk, settled by the orchestrator): a planted failure for each new test (none planted: for example a verify
+that skips the MAC, the freshness check or the replay memory, a handler that skips `open_with`, a publish site that skips the
+seal); a test through the real publish sites (`execute_command_via_nats` with a key against the stub responder, the two
+`tunnel-out` loops dropping a forged frame, `push_collection_config`, `relay_tunnel_to_nats`, `publish_closed_batch`): the key
+is process-wide there and no test calls `nats_auth::install`, so the `_with` handlers are what is covered; a test of the
+connect options against a server that requires credentials or TLS (the stub models neither) and of `NATS_TLS_CA_FILE` with a
+real certificate; log-capture tests of the single startup warn and of the bounded rejection warn (one per 60 s, no payload);
+`AppConfig` tests for the new field; the unsigned `vezha.telemetry.accepted`, `vezha.incident.*`,
+`vezha.notification.request` and rules-changed subjects (a forged telemetry sample is still possible; the server's
+per-subject permissions are the fix); `connect_nats()` of the alert and notification workers installs the same process-wide
+authentication, but those two workers neither sign nor verify anything; `NatsSettings.url` repeats `AppConfig.nats_url` (a
+duplicate); a key rotation story (one key, no key id).
