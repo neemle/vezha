@@ -8152,6 +8152,136 @@ present token (the invalid-token matrix, the expired token, the three QA tests);
 the gate table and the inventory cross-check fail: that route has no extractor, so no matrix request can tell, which is
 correct).
 
+### Characterization runner hardening (VEZHA-78)
+
+Test-only carry-over of the VEZHA-45 TL review (F2..F13), reconciled item by item against the tree of
+`1df60c21` (the ticket is from 2026-11-16; most of the suites it plans for exist since). No production,
+route, snapshot, proto or swagger change (swagger pin 100751 B, sha256 `77007a05...ccd8cb383`, unchanged);
+no test renamed or removed; no floor raised (plain 1288, DB tier 977).
+
+| Item | Status |
+|------|--------|
+| F2 DB tier in CI | ALREADY DONE (VEZHA-50 / VEZHA-54): `.github/workflows/ci.yml` job `test-backend` starts the disposable Postgres and runs `scripts/ci/backend-tests.sh` (plain tier `cargo test --workspace`, then `cargo test -p vezha-backend -- --ignored --test-threads 8` with `VEZHA_TEST_DATABASE_URL`, a floor per tier, the snapshot drift check); `ci/README.md` documents it. |
+| F3 split `characterization.rs` into a directory | DEFERRED, see below. |
+| F4 a write never shares a database | DONE: `run_suite` enforces it for every suite. |
+| F5 success + denial guard | DONE: needs a 403/404 from a signed-in caller in good standing. |
+| F6 unit tests of the runner, `PINNED_QUESTIONABLE` guard | DONE (two stale pinned names found and fixed in suite 4). |
+| F8 rank-versus-target matrix | DONE in part, part ALREADY DONE (see below). |
+| F9 probe SQL catalogue, stand-in DDL drift test | drift test DONE; the catalogue DEFERRED. |
+| F10 concurrent Own-database cells | MEASURED only (numbers below); nothing changed, as the ticket says. |
+| F13 explicit imports instead of `use super::*` | DONE for the five files (the two `mod tests` globs and one `oidc_stub::*` glob kept, see below). |
+
+**F4.** The rule was suite 3's alone (the platform-admin suite; the ticket text says suite 2) (`database_cases()` flipped every non-GET `Db::Shared` case to `Db::Own`).
+Now `characterization::promote_writes_to_own_databases` does it for every suite inside `run_suite`: 51 cases
+of suites 1, 4 and 5 (`db_login_*`, `db_refresh_*`, `db_oidc_exchange_*`, the integrity / forensic cases of
+suite 4 and the service, container and image-prune control cases of suite 5) were non-GET cases on the shared
+database; they now get their own. A case snapshot does not name its database, so nothing was re-recorded, and
+the DB tier of all five suites passes. A MATRIX is different: its snapshot header says `every cell reads one
+shared fixture database; the routes do not change it`, so moving a write matrix to `Db::Own` re-records the
+file, which this ticket does not do. Twelve matrices still have a write route on the shared database
+(suite 4: `post_forensic_report`, `delete_forensic_report`, `post_integrity_watch`, `put_integrity_watch`,
+`delete_integrity_watch`, `post_integrity_reset_baseline`, `post_integrity_run_now`, `post_integrity_diff`,
+`delete_integrity_diff`; suite 5: `post_control_service`, `post_control_container`, `post_prune_images`). They
+are listed in `SHARED_WRITE_MATRICES` with the reason; `run_suite` refuses a write matrix that is not on the
+list, and the plain test `every_shared_write_matrix_is_listed_and_every_listed_one_is_real` fails for an entry
+that is stale, so the list can only shrink. **Owner note:** an allowed call of those matrices (the owner's cell)
+writes an audit row into the database the other cells share; the answers recorded today do not depend on it,
+but a regression that let a denied cell through would leak into the cells after it. The follow-up is
+`write_matrix` + a re-recorded header for each of the twelve.
+
+**F5.** Before, any 401 or 403 satisfied the denial half of `assert_every_route_has_a_success_and_a_denial`, so
+the 401 of the anonymous sweep or the 403 of a blocked account was enough for a route whose ROLE check was never
+recorded. Now the denial must be a 403 or 404 recorded for a signed-in caller in good standing (a case with a
+valid token whose actor is not `Blocked` / `Deleted`, or a matrix row of an actor other than `anonymous`,
+`blocked`, `deleted`; a bad, expired, wrong-scheme or CSRF-mismatched credential is not a signed-in caller).
+Six routes fail the new rule because they have no role to deny: any signed-in user may call them (`GET` and
+`POST /api/clusters` in suite 2; `GET /api/alert-rules`, `GET` and `POST /api/notifications/channels` and
+`POST /api/notifications/telegram/link` in suite 4). They are listed in `SIGNED_IN_USER_ROUTES` with a reason;
+they still need their success, and an entry goes stale (and fails the guard) when one of them gains a recorded
+role denial, so the list can only shrink. The database-tier guard
+(`assert_every_route_has_a_database_tier_denial`) is unchanged: it still accepts a 401 / 403 of any signed-in
+token, a blocked or deleted account included. **Owner note:** tightening it the same way is the natural next step.
+
+**F6.** `characterization::tests` now has plain tests for the runner's own logic, none of which needs a database
+or reads a snapshot: the panic path (`check` turns a panicking case into `case `x` panicked: <message>`, for a
+`String`, a `&str` and a non-text payload), `collect_failures` (every lane, sorted) and `finish` (one failure with
+the count and every message), `plan_lanes` (shared-database work of one environment in order on one app, the rest
+alone), `case_outcomes` / `matrix_outcomes` (now `..._from_text`, so a test can feed them a snapshot), `route_header`,
+the caller classes of F5 and the pure decision of the guard. `run_suite` itself only calls the extracted functions
+(`plan_lanes`, `collect_failures`). New guard `assert_pinned_names_exist` (test
+`every_pinned_name_of_every_suite_exists`): every name in the first element of a `PINNED_QUESTIONABLE` entry must be
+a case, matrix, snapshot, test function or macro-generated test of this crate (`a / b`, `a vs b`, `*` patterns and
+`module::path::name` are read; parenthesised remarks and prose are not looked up). It found two stale names, fixed
+in `http_characterization_alerts_tests.rs`: `alert_eval::tests::rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time`
+is now `rules_are_cached_per_cluster_and_a_write_that_was_not_announced_waits_for_the_ttl`, and
+`notify::tests::one_peer_that_never_answers_stalls_every_later_notification` is now
+`one_peer_that_never_answers_does_not_stall_the_notifications_behind_it`. **Owner note:** the second pinned entry
+describes a problem VEZHA-134 fixed (the text now starts with FIXED, the old description is kept); the same is
+probably true of other entries whose proof test was renamed with its fix and whose text nobody re-read.
+
+**F8.** The rank checks of a member change were already covered by dedicated cases (VEZHA-45 / VEZHA-65:
+`remove_member_equal_rank_is_denied`, `remove_member_the_owner_cannot_be_removed`,
+`remove_member_a_viewer_cannot_leave`, `remove_member_an_admin_can_remove_itself`,
+`remove_member_as_platform_admin_removes_an_admin`, `update_member_role_admin_demotes_another_admin`,
+`update_member_role_of_the_owner_is_denied`) and the role gate by `matrix_put_member` / `matrix_delete_member`
+(callers against ONE target, a Viewer). What was missing is the other dimension in one place; two new matrices
+(`matrix_put_member_by_target_rank`, `matrix_delete_member_by_target_rank`, suite 2, database tier, an own database per cell) run
+the platform admin, the owner, an Admin and a Manager against the owner, an Admin, a Manager and a Viewer of cluster A, with
+the member count (DELETE) or the Manager count (PUT) as the probe. Two new snapshot files, no existing one changed. Read the Admin x Admin cell as an Admin acting on ITSELF (the fixture has one Admin member; an Admin against another Admin of equal rank is `remove_member_equal_rank_is_denied`).
+
+**F9.** The probe SQL catalogue is DEFERRED: about 280 `probe(...)` call sites in seven files, each with its own
+`{name}` placeholders, would be one very large mechanical change with no behaviour to prove it against except
+the 1,100 snapshots; it is not needed by suites 4-6. The drift test is done:
+`the_metrics_stand_in_tables_have_the_columns_of_the_real_schema` reads every stand-in `CREATE TABLE metric_samples` of
+`alert_pipeline.rs`, `cluster_fixture.rs`, `vacuum_route_tests.rs` and `http_characterization_admin_tests.rs` (two) from the
+source and compares the column definitions with `METRICS_SCHEMA_SQL`, and the 1-minute stand-in's columns with the select
+list of the continuous aggregate; it fails when fewer than five raw copies and one 1-minute copy are found, so renaming the
+statement cannot turn it into a no-op.
+
+**F10 (measured, nothing changed).** The Own-database cells of the matrices are run one after the other inside a matrix
+(`render_matrix`), matrices and own-database cases run `CONCURRENCY` (6) at a time. Own-database matrix cells in the
+snapshots: suite 2 144, suite 3 176 (`platform_admin`), suite 4 153, suite 5 27 (500 cells; suite 1 has no
+Own matrix). Measured: the recording run of the two F8 matrices (32 Own cells, `VEZHA_CASE` filter, one process, a
+warm template) took 19.7 s, so one Own cell costs about 0.6 s (an app build and a database clone, the HTTP call
+itself is milliseconds); the five `database_cases_match_their_snapshots` tests together, in one process, took 150 s
+on this host. Running the cells of ONE matrix concurrently would therefore save at
+most the sequential cell time of the longest matrix (9 to 16 cells, 5 to 10 s), not the tier: the tier is bound by the
+number of matrices and cases, which `CONCURRENCY` already overlaps six at a time. No change made; a concurrent
+variant would need every cell to be independent of the matrix's stub state (`configure_idp` is per app, so an Own
+cell is), which holds today, and its output would have to be re-ordered by actor: worth doing only if the DB tier
+becomes the bottleneck of the gate (it is about 20 min of a train gate today, bound by the biggest suites).
+
+**F13.** `use super::*;` is gone from `oidc_stub.rs`, `pg_test_harness.rs`, `http_characterization_tests.rs`,
+`auth_tests.rs` and `app_config_tests.rs`; each now names what it uses (`crate::...` for the items of `main.rs`, so the
+hexagonal refactor of VEZHA-37 has an explicit list per file to repoint). Kept on purpose: the `use super::*;` of the two
+`mod tests` inside `oidc_stub.rs` and `pg_test_harness.rs` (they import their own file's items, not the crate root), and
+`use super::oidc_stub::*;` of `auth_tests.rs` (a glob of the stub, not of the crate root).
+
+**F3 (DEFERRED).** `characterization.rs` is still one file (now about 4,500 lines with the new tests). Snapshot file
+names come from case names (`snapshots/<suite>/<case>.snap`), not from module paths, so a split is safe for the snapshots;
+what is not mechanical is the rest: the file has about ten sections that share private items (`Built`, `Stubs`, `TestDirs`,
+`SharedApps`, `Work`, the renderers), every one of which would need a visibility change and an import, and the two
+`characterization::the_environment_...` tests and the `characterization::tests::...` module must stay at their paths because
+TESTING.md and the floors name them. That is a refactor with its own review, not the git mv + re-export the ticket allows,
+and it is not needed by suites 4-6 (all of which exist). Proposal for the owner: do it in the VEZHA-37 hexagonal branch,
+where the imports are rewritten anyway; the sections to cut along are `dsl` (Suite .. Matrix), `app` (TestDirs .. Built,
+build_*), `exec` (render_*, deliver, Work, run_suite), `matrix`, `guards` (assert_*), `inventory`.
+
+**Verification (branch `vezha78-dev` on the integration tip `1df60c21`).** Plain tier 1480 passed, 0 failed (1455 at the
+tip: 25 new plain tests; floor 1288). Whole DB tier `--ignored --test-threads 8`: 1114 passed, 0 failed, 0 leaked
+databases, 621 s (floor 977; the two F8 matrices run inside the existing `database_cases_match_their_snapshots`, so the
+DB count is unchanged). `cargo fmt --check` clean; clippy gate: 154 warnings in 24 groups (budget 155 / 24, baseline
+not refreshed). Planted failures, each run on a throw-away copy of the source and each failing exactly the guard
+named: F5 a route with only an anonymous 401 (the `GET /api/clusters` entry of `SIGNED_IN_USER_ROUTES` removed:
+`every_route_has_a_recorded_success_and_denial` of suite 2 fails; the OLD rule restored: `only_a_signed_in_caller_in_good_standing_gets_a_role_denial`
+and `the_guard_wants_a_success_and_a_role_denial_per_route` fail); F4 an unlisted write matrix on the shared database (an entry of
+`SHARED_WRITE_MATRICES` removed), a stale entry added, and the case promotion disabled (each fails
+`every_shared_write_matrix_is_listed_and_every_listed_one_is_real` or `a_write_case_on_a_shared_database_moves_to_its_own_and_a_read_does_not`);
+F6 a pinned name renamed (`every_pinned_name_of_every_suite_exists`), `collect_failures` without the sort and a lenient
+`route_header` (`failures_of_every_lane_are_collected_and_sorted`, `a_route_header_is_an_upper_case_method_and_an_absolute_path`);
+F9 a stand-in `metric_samples` without `labels_json` (`the_metrics_stand_in_tables_have_the_columns_of_the_real_schema`).
+Not verified: the new guards were not run against a Windows host (the runs are Linux, in the pinned toolchain image).
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
