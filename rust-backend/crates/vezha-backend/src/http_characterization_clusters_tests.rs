@@ -146,7 +146,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // gone), 75 (stats and metrics without a metrics DB), 76 (licence date gap).
     (
         "stats_as_viewer / stats_counts_servers_online_from_the_metrics_database",
-        "onlineServers is 1 without a metrics database (last_seen_at) and 2 with one (metric samples); a paused, ingest-ignored server counts as online; with a business DB but no metrics DB the metrics routes answer 200 empty (VEZHA-75)",
+        "FIXED by VEZHA-75 (orchestrator default pending owner veto, rust-backend/TESTING.md): onlineServers was 1 without a metrics database (last_seen_at) and 2 with one (metric samples), and a paused server counted as online. Now it is ONE definition independent of the metrics database: the servers of the cluster whose agent stream is registered in the hub right now and that are not paused; both snapshots read 0 (no agent is connected in the matrix) and the test `online_servers_is_the_connected_unpaused_agents_with_or_without_a_metrics_database` pins connected / paused / disconnected in both modes. STILL PINNED, owner note: with a business DB but no metrics DB the metrics routes (metrics-range, historical-metrics) answer 200 empty. The snapshot name `stats_counts_servers_online_from_the_metrics_database` is historical",
     ),
     // ---- looks like a bug ---------------------------------------------------
     (
@@ -4515,7 +4515,10 @@ async fn a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow()
         let held = held.unwrap_or_else(|| {
             panic!("{label}: the resolver finds no licence in force (a gap day), judged on {judged_on:?}")
         });
-        assert_eq!(held.level, level, "{label}: the effective level is the new one");
+        assert_eq!(
+            held.level, level,
+            "{label}: the effective level is the new one"
+        );
         assert_eq!(
             crate::datetime::day_to_string(held.expires_on),
             "2099-12-31",
@@ -4568,7 +4571,11 @@ async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_forc
             .licence
             .map(|l| l.level)
     };
-    assert_eq!(level_of_db_server().await, None, "no assignment: no licence");
+    assert_eq!(
+        level_of_db_server().await,
+        None,
+        "no assignment: no licence"
+    );
     let path = "/api/clusters/{cluster_id}/servers/{db_server_id}/license-assignments";
     let body = format!(r#"{{"licenseId":"{total}"}}"#);
     for round in 1..=2 {
@@ -4609,7 +4616,10 @@ async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_forc
     )
     .await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.text());
-    assert_eq!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, rows_before);
+    assert_eq!(
+        scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+        rows_before
+    );
 }
 
 /// VEZHA-67 QA: the malformed and the unknown ids, before the statement, change nothing. A
@@ -7106,4 +7116,117 @@ async fn two_deletes_of_one_server_or_one_cluster_at_once_never_end_in_a_500() {
         .await,
         "0"
     );
+}
+
+/// VEZHA-75: `onlineServers` of the stats route, read as a Viewer.
+async fn online_servers_vezha75(built: &Built) -> i64 {
+    let answer = call(built, Some(Who::Viewer), "GET", STATS, None).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    answer.json()["onlineServers"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("onlineServers is a number: {}", answer.text()))
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn online_servers_is_the_connected_unpaused_agents_with_or_without_a_metrics_database() {
+    // VEZHA-75 (orchestrator default, see rust-backend/TESTING.md): `onlineServers` is the number
+    // of servers of the cluster whose agent stream is registered in the hub right now and that
+    // are not paused, whether or not a metrics database exists. Cluster A has web-01 (not paused)
+    // and db-01 (paused, ingest ignored); the Metrics environment holds recent samples for BOTH
+    // (the old, metric-based count said 2) and every row has a `last_seen_at` in the fixture (the
+    // old fallback said 1): with no agent connected both must say 0 now.
+    assert_clean_environment();
+    let mut answers: Vec<(&str, Vec<i64>)> = Vec::new();
+    for (label, env) in [
+        ("no metrics database", Env::Plain),
+        ("metrics database", Env::Metrics),
+    ] {
+        let built = build_database_app(&SUITE, env, &TestDirs::create()).await;
+        let fixture = built.fixture.as_ref().expect("a database app");
+        let web = fixture.id("server_id");
+        let db_server = fixture.id("db_server_id");
+        let foreign = fixture.id("other_server_id");
+        let hub = built.app.state.agent_hub.clone();
+        let mut seen = Vec::new();
+
+        // nothing connected: 0, whatever the samples and last_seen_at say
+        seen.push(online_servers_vezha75(&built).await);
+
+        // web-01 connects: 1
+        let (tx_web, _rx_web) = tokio::sync::mpsc::channel(4);
+        let web_generation = hub.register(web, tx_web).await.generation;
+        seen.push(online_servers_vezha75(&built).await);
+
+        // db-01 is paused in the fixture: connecting it does not count
+        let (tx_db, _rx_db) = tokio::sync::mpsc::channel(4);
+        let db_generation = hub.register(db_server, tx_db).await.generation;
+        seen.push(online_servers_vezha75(&built).await);
+
+        // a connected server of ANOTHER cluster does not count here
+        let (tx_foreign, _rx_foreign) = tokio::sync::mpsc::channel(4);
+        let foreign_generation = hub.register(foreign, tx_foreign).await.generation;
+        seen.push(online_servers_vezha75(&built).await);
+
+        // db-01 is un-paused: it counts now (2)
+        exec_vezha71(
+            &built,
+            "UPDATE servers SET platform_paused = FALSE WHERE id = '{db_server_id}'",
+        )
+        .await;
+        seen.push(online_servers_vezha75(&built).await);
+
+        // web-01 is paused while connected: it stops counting (1)
+        exec_vezha71(
+            &built,
+            "UPDATE servers SET platform_paused = TRUE WHERE id = '{server_id}'",
+        )
+        .await;
+        seen.push(online_servers_vezha75(&built).await);
+
+        // and un-paused again (2), then the agents disconnect (1, 0)
+        exec_vezha71(
+            &built,
+            "UPDATE servers SET platform_paused = FALSE WHERE id = '{server_id}'",
+        )
+        .await;
+        seen.push(online_servers_vezha75(&built).await);
+        assert!(hub.deregister_if_current(web, web_generation).await);
+        seen.push(online_servers_vezha75(&built).await);
+        assert!(hub.deregister_if_current(db_server, db_generation).await);
+        assert!(hub.deregister_if_current(foreign, foreign_generation).await);
+        seen.push(online_servers_vezha75(&built).await);
+
+        assert_eq!(seen, vec![0, 1, 1, 1, 2, 1, 2, 1, 0], "{label}");
+        answers.push((label, seen));
+    }
+    // the same hub states give the same answers in both modes
+    assert_eq!(answers[0].1, answers[1].1, "{answers:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_other_stats_fields_do_not_depend_on_the_connected_agents() {
+    // VEZHA-75: only onlineServers changed; the other counters keep counting rows.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = call(&built, Some(Who::Viewer), "GET", STATS, None)
+        .await
+        .json();
+    let web = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id("server_id");
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    built.app.state.agent_hub.register(web, tx).await;
+    let after = call(&built, Some(Who::Viewer), "GET", STATS, None)
+        .await
+        .json();
+    assert_eq!(before["onlineServers"], 0, "{before}");
+    assert_eq!(after["onlineServers"], 1, "{after}");
+    for key in ["totalServers", "activeIncidents", "unacknowledgedIncidents"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    assert_eq!(after["totalServers"], 2, "{after}");
 }

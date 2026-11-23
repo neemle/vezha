@@ -9279,3 +9279,52 @@ begins), the new assignment would keep `CURRENT_DATE + 1` and the release would 
 **Owing** (berserk, settled by the orchestrator): a test for the midnight rollover itself (the database tests read the
 date and would fail only if it moved during the call, like their siblings); a planted failure of the new tests; the same
 fix for the server-issue route with a future start date.
+
+### VEZHA-75 BERSERK: `onlineServers` of the cluster stats is the connected, unpaused agents
+
+**Status of the decision: an ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1, rulebook 0.22). The
+owner never confirmed what "online" means for the cluster stats.
+
+What the default does. `GET /api/clusters/{id}/stats` (`get_cluster_stats`, main.rs) counts in `onlineServers` the
+servers of the cluster whose agent stream is registered in the hub right now (`AgentHub::is_online`, the notion the
+`agent connected` checks of the service and container routes use) AND whose `servers.platform_paused` is false. A
+paused server never counts, connected or not. The answer does not look at the metrics database or at `last_seen_at`
+and does not depend on whether a metrics database exists: the same hub state gives the same answer in both modes.
+`totalServers`, `activeIncidents` and `unacknowledgedIncidents` are unchanged. The in-memory store has no stats route
+(`no database`, 500 `0x0004001B`), so there is no third path.
+
+Before this change: with a metrics database the count was the distinct servers with a metric sample newer than the
+cluster's `offline_threshold_seconds` (db-01, paused and ingest-ignored, counted: 2); without one, or when that query
+failed, it was the servers whose `last_seen_at` was newer than the threshold (1). The two answers differed for the same
+cluster, and a paused server counted. `offline_threshold_seconds` no longer plays a part in this count (it stays a stored cluster
+setting; this change does not touch other readers of it).
+
+Pins flipped on purpose: the snapshots `stats_as_viewer` (1 -> 0) and
+`stats_counts_servers_online_from_the_metrics_database` (2 -> 0) in `snapshots/clusters_servers/`: no agent is
+connected in the characterization matrix, so both read 0; the `PINNED_QUESTIONABLE` entry of VEZHA-75 in
+`http_characterization_clusters_tests.rs` now says FIXED and keeps only the metrics-routes owner note. New tests there:
+`online_servers_is_the_connected_unpaused_agents_with_or_without_a_metrics_database` (nothing connected, connected,
+paused-and-connected, connected in another cluster, un-paused, paused while connected, disconnected; run in both modes
+and compared) and `the_other_stats_fields_do_not_depend_on_the_connected_agents`. Swagger is NOT changed (pin 100751
+bytes, sha256 `77007a05...b383`): the document only says `integer` for the field.
+
+Owner note, NOT changed: with a business database but no metrics database the metrics routes (`metrics-range`,
+`historical-metrics`) keep answering 200 with an empty body instead of a clear error. That answer is pinned and left as
+it is until the owner decides; the metrics routes with a metrics database are untouched.
+
+Not changed on purpose: the platform-admin dashboard snapshot (`build_admin_dashboard_snapshot_db`, the `dashboard`
+stream) has its own `onlineServers`: distinct servers with a metric sample in the last 120 s from the metrics database,
+and a constant 0 without one and in memory. It is another route and another count (platform wide, not per cluster) and
+still has the metrics-database dependence this ticket removed from the cluster stats; the streaming snapshot
+`dashboard_with_a_metrics_database_counts_online_servers` pins it. Whether it should adopt the same definition is
+open.
+
+How to REVERT if the owner vetoes: restore the block that `git show <VEZHA-75 commit>` replaced in `get_cluster_stats`
+(the metric-sample count with the `last_seen_at` fallback), set the two snapshots back to 2 and 1, restore the
+`PINNED_QUESTIONABLE` entry, delete the two tests and this section (`git revert` of the VEZHA-75 commit does all of it).
+If the owner wants a different definition (for example "a stream registered OR a sample within the threshold"), only the
+loop in `get_cluster_stats` and the expected series of the first test change.
+
+**Owing** (berserk, settled by the orchestrator): a planted failure of the new tests (the old code fails the first one
+at the first reading, 0 expected against 1 or 2, but it was not run); a test of the metrics database being unreachable
+(the answer no longer reads it, so none is needed, but none proves it); the platform-admin dashboard decision above.
