@@ -4515,7 +4515,10 @@ async fn a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow()
         let held = held.unwrap_or_else(|| {
             panic!("{label}: the resolver finds no licence in force (a gap day), judged on {judged_on:?}")
         });
-        assert_eq!(held.level, level, "{label}: the effective level is the new one");
+        assert_eq!(
+            held.level, level,
+            "{label}: the effective level is the new one"
+        );
         assert_eq!(
             crate::datetime::day_to_string(held.expires_on),
             "2099-12-31",
@@ -4568,7 +4571,11 @@ async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_forc
             .licence
             .map(|l| l.level)
     };
-    assert_eq!(level_of_db_server().await, None, "no assignment: no licence");
+    assert_eq!(
+        level_of_db_server().await,
+        None,
+        "no assignment: no licence"
+    );
     let path = "/api/clusters/{cluster_id}/servers/{db_server_id}/license-assignments";
     let body = format!(r#"{{"licenseId":"{total}"}}"#);
     for round in 1..=2 {
@@ -4609,7 +4616,10 @@ async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_forc
     )
     .await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.text());
-    assert_eq!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, rows_before);
+    assert_eq!(
+        scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await,
+        rows_before
+    );
 }
 
 /// VEZHA-67 QA: the malformed and the unknown ids, before the statement, change nothing. A
