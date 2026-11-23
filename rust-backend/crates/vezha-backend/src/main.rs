@@ -960,6 +960,8 @@ struct OidcConfig {
     /// (VEZHA-213): while the JWKS endpoint is down EVERY authenticated request
     /// ends there, so an unbounded warning would be one line per request.
     admin_unverified_warn: Arc<LogGate>,
+    /// Bounds the warning of a failed acceptance of pending invitations (VEZHA-70 batch 4).
+    acceptance_failed_warn: Arc<LogGate>,
     /// `OIDC_AUDIENCE` (VEZHA-55): when not empty, `verify_admin_role` elevates only a token
     /// whose `aud` contains one of these or whose `azp` is one of these. Empty: not checked.
     audiences: Vec<String>,
@@ -971,6 +973,9 @@ struct OidcConfig {
 
 /// One "could not verify the admin role" warning per this long (VEZHA-213).
 const ADMIN_UNVERIFIED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+
+/// One "accepting pending cluster invitations failed" warning per this long (VEZHA-70 batch 4).
+const ACCEPTANCE_FAILED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 struct JwksCacheInner {
     /// kid -> decoding key. Empty until first refresh.
@@ -3035,6 +3040,7 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         service_client_id,
         service_client_secret,
         admin_unverified_warn: Arc::new(LogGate::new()),
+        acceptance_failed_warn: Arc::new(LogGate::new()),
         audiences,
         jwks_ttl,
         jwks_clock: Arc::new(JwksClock::default()),
@@ -3625,13 +3631,24 @@ CREATE TABLE IF NOT EXISTS cluster_invitations (
 CREATE INDEX IF NOT EXISTS idx_cluster_invitations_email ON cluster_invitations (lower(email));
 DO $vezha70$
 BEGIN
-    DELETE FROM cluster_invitations d USING cluster_invitations k
-    WHERE d.cluster_id = k.cluster_id
-      AND lower(d.email) = lower(k.email)
-      AND d.id <> k.id
-      AND (k.created_at, k.id) < (d.created_at, d.id);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_invitations_cluster_email
-        ON cluster_invitations (cluster_id, lower(email));
+    -- Batch 4: only while the index does not exist yet. In steady state (every start after the
+    -- first) nothing below runs, so two replicas starting together take no lock on the table here
+    -- (the SHARE lock of CREATE INDEX against the ROW EXCLUSIVE lock of the DELETE of the other
+    -- replica could deadlock, the handler below swallowed it and logged a misleading line).
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname = current_schema()
+          AND tablename = 'cluster_invitations'
+          AND indexname = 'idx_cluster_invitations_cluster_email'
+    ) THEN
+        DELETE FROM cluster_invitations d USING cluster_invitations k
+        WHERE d.cluster_id = k.cluster_id
+          AND lower(d.email) = lower(k.email)
+          AND d.id <> k.id
+          AND (k.created_at, k.id) < (d.created_at, d.id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cluster_invitations_cluster_email
+            ON cluster_invitations (cluster_id, lower(email));
+    END IF;
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING 'VEZHA-70: idx_cluster_invitations_cluster_email was NOT created and no invitation was removed (SQLSTATE %); duplicate pending invitations stay possible until the next start-up', SQLSTATE;
 END
@@ -5587,7 +5604,7 @@ async fn refresh(
     Json(payload): Json<RefreshRequest>,
 ) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
     enforce_auth_rate_limit(&headers, "refresh")?;
-    let response = refresh_oidc(&state, &payload).await?;
+    let (response, _user) = refresh_oidc(&state, &payload).await?;
     Ok((set_auth_cookies(&response), Json(response)))
 }
 
@@ -5611,14 +5628,11 @@ async fn refresh_cookie(
     let payload = RefreshRequest {
         refresh_token: refresh_token.to_string(),
     };
-    let auth_resp = refresh_oidc(&state, &payload).await?;
-    // Pull user info for the response body.
-    let user = ensure_oidc_user_for_access_token(
-        &state,
-        &auth_resp.access_token,
-        InvitationAcceptance::AtSignIn,
-    )
-    .await?;
+    // `refresh_oidc` already synced the user for this very access token (and accepted the pending
+    // invitations at this sign-in): its user is the body of the answer. A second sync of the same
+    // token would repeat the userinfo call, the JWKS verification and the acceptance statements
+    // of every silent refresh (VEZHA-70 batch 4).
+    let (auth_resp, user) = refresh_oidc(&state, &payload).await?;
     let me = AuthMeResponse {
         id: user.id.to_string(),
         email: user.email.clone(),
@@ -5769,10 +5783,12 @@ async fn oidc_exchange(
     Ok((cookies, Json(OidcExchangeResponse { user: me })))
 }
 
+/// The refreshed tokens and the user they belong to (synced once, invitations accepted at this
+/// sign-in).
 async fn refresh_oidc(
     state: &AppState,
     payload: &RefreshRequest,
-) -> Result<AuthResponse, ApiError> {
+) -> Result<(AuthResponse, User), ApiError> {
     if payload.refresh_token.trim().is_empty() {
         return Err(ApiError::unauthorized(0x00010015, "invalid refresh token"));
     }
@@ -5793,7 +5809,7 @@ async fn refresh_oidc(
     )
     .await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
-    Ok(oidc_token_to_auth_response(token_response))
+    Ok((oidc_token_to_auth_response(token_response), user))
 }
 
 /// `ERR_ACCOUNT_STATUS_UNAVAILABLE` (`codes.rs`) is the code of the refusal
@@ -6212,7 +6228,7 @@ async fn ensure_oidc_user_db(
             user.is_admin = kc_admin;
         }
         let accepted_invitations = if acceptance == InvitationAcceptance::AtSignIn {
-            accept_pending_invitations(client, &user, profile).await
+            accept_pending_invitations(client, oidc, &user, profile).await
         } else {
             Vec::new()
         };
@@ -6278,7 +6294,7 @@ async fn ensure_oidc_user_db(
     let user = load_user_by_email(client, &profile.email)
         .await?
         .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
-    let accepted_invitations = accept_pending_invitations(client, &user, profile).await;
+    let accepted_invitations = accept_pending_invitations(client, oidc, &user, profile).await;
     Ok(OidcUserSync {
         user,
         admin_unverified,
@@ -6302,6 +6318,7 @@ async fn ensure_oidc_user_db(
 ///   the invitation stays pending and the next request tries again.
 async fn accept_pending_invitations(
     client: &tokio_postgres::Client,
+    oidc: &OidcConfig,
     user: &User,
     profile: &OidcUserInfoResponse,
 ) -> Vec<(Uuid, String)> {
@@ -6322,11 +6339,21 @@ async fn accept_pending_invitations(
             })
             .collect(),
         Err(err) => {
-            warn!(
-                user_id = %user.id,
-                sqlstate = err.code().map(|code| code.code()).unwrap_or("none"),
-                "accepting pending cluster invitations failed; the sign-in goes on"
-            );
+            // One line per window (VEZHA-70 batch 4): while the statement fails (a table
+            // problem, an outage) EVERY sign-in and every first request of a user fails it, so
+            // an unbounded warn would be one line per sign-in. The text is unchanged; the line
+            // carries how many were held back since the last.
+            if let Some(held_back) = oidc
+                .acceptance_failed_warn
+                .admit(Instant::now(), ACCEPTANCE_FAILED_WARN_WINDOW)
+            {
+                warn!(
+                    user_id = %user.id,
+                    sqlstate = err.code().map(|code| code.code()).unwrap_or("none"),
+                    similar_warnings_held_back = held_back,
+                    "accepting pending cluster invitations failed; the sign-in goes on"
+                );
+            }
             Vec::new()
         }
     }
