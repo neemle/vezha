@@ -250,10 +250,14 @@ export class ContainerListComponent implements OnInit, OnDestroy {
             },
             error: (err: unknown) => {
               this.pruneLoading.set(false);
+              // The server's own text (the 403 of the Manager gate, 0x000B000A), not a blanket
+              // failure; shown as text (VEZHA-198).
               this.message.error(
-                err instanceof HttpErrorResponse
-                  ? getApiErrorMessage(err.error, 'Prune failed')
-                  : 'Prune failed',
+                escapeHtml(
+                  err instanceof HttpErrorResponse
+                    ? getApiErrorMessage(err.error, 'Prune failed')
+                    : 'Prune failed',
+                ),
               );
             },
           });

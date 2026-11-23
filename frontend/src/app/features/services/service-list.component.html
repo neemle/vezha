@@ -53,7 +53,9 @@
           <th nzColumnKey="status" [nzSortFn]="sortByStatus">{{ 'services.status' | translate }}</th>
           <th nzColumnKey="enabled" [nzSortFn]="sortByEnabled">{{ 'services.enabled' | translate }}</th>
           <th>{{ 'services.description' | translate }}</th>
-          <th nzWidth="200px">{{ 'services.actions' | translate }}</th>
+          @if (showServiceControl()) {
+            <th nzWidth="200px">{{ 'services.actions' | translate }}</th>
+          }
         </tr>
       </thead>
       <tbody>
@@ -76,6 +78,7 @@
               </nz-tag>
             </td>
             <td>{{ svc.description }}</td>
+            @if (showServiceControl()) {
             <td>
               <div class="action-buttons">
                 @if (svc.status !== 'running') {
@@ -101,6 +104,7 @@
                 </button>
               </div>
             </td>
+            }
           </tr>
         }
       </tbody>

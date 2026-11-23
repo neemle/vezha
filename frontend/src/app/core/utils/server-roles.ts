@@ -17,6 +17,16 @@ import { HttpErrorResponse } from '@angular/common/http';
 export const SERVER_ADMIN_ROLES: readonly string[] = ['Owner', 'Admin'];
 export const SERVER_MANAGER_ROLES: readonly string[] = ['Owner', 'Admin', 'Manager'];
 
+/**
+ * VEZHA-198: whether the agent can start, stop or restart a service. It cannot today: the agent
+ * has no arm for proto commands 1 / 10 / 11, and the backend answers a fixed 501 ("service
+ * control is not implemented by the agent", code 0x00030030) on the three service-control
+ * routes. While this is `false` the Services page offers no start / stop / restart button (the
+ * list stays). Set it to `true` when the agent implements service control; the buttons then
+ * show to `SERVER_MANAGER_ROLES` only (the backend's 0x000B000A gate).
+ */
+export const SERVICE_CONTROL_AVAILABLE = false;
+
 /** Cluster roles that may CREATE an alert rule, an alert rule group or a process favorite
  *  (VEZHA-105): Manager or higher. Mirrors `CLUSTER_OBJECT_CREATE_MIN_ROLE = "Manager"` in the
  *  backend (POST alert-rules, alert-rule-groups, process-favorites answer 403 to a Viewer);
