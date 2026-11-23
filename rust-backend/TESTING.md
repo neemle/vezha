@@ -3573,7 +3573,8 @@ contains a certificate, a key, the test identity secret or a port.
   sample, not protobuf, over 4 MiB, a second hello), geo blocks (21 rows over a
   MaxMind database BUILT BY THE TEST from the format specification: continent,
   country, subdivision, city levels, the global `Ingress` / `Total` / `Business`
-  block types, no database, an unreadable block table), the ~30 s policy refresh on
+  block types, no database, an unreadable block table; VEZHA-161 flipped seven of the 21 rows and re-drove the rest, see
+  section "VEZHA-161" at the end), the ~30 s policy refresh on
   the paused clock (pinned only between 26 s and 35 s; its geo recheck is NOT
   exercised: that ingress has no GeoIP reader, TL review of VEZHA-49). The mTLS question is answered by `transport_security`: the
   ingress is plain h2c, no client certificate is requested or checked, and no
@@ -12235,3 +12236,122 @@ until the new licence is in force (VEZHA-76). The two routes now differ ON PURPO
   (release at once): drop the `licence_in_force_today!` term from `ASSIGN_LICENSE_SQL` and flip the VEZHA-76 assign tests back,
   which re-opens the original no-licence gap for the default create route. A third option, a release dated to the start day,
   needs `licence_resolver::in_force` to read `deactivated_at` as a date (no migration) and is not done here.
+
+### VEZHA-161: geo and IP checks use the address the ingress resolves, never the agent's claim, and fail closed
+
+Found by VEZHA-49 (the 21 rows of `handshake_geo_matrix`). This is the decision the ticket records, taken by the
+orchestrator under the user's standing order and **reversible, pending the owner's veto**.
+
+**Decision.**
+
+1. `agent_public_ip` (the field of the hello the agent fills in) is NEVER used for an access decision. It is still
+   stored: `servers.last_ip` follows a valid claim (a display value; the Welcome's `effective_ip` is not that).
+2. The address a hello comes from is the TCP peer, or, when the peer is inside the trusted-proxy set, the right-most
+   `x-forwarded-for` entry that is not inside it (`TrustedProxies::client_address` in `client_ip.rs`; the entries are
+   parsed by the same `parse_address` and walked by the same right-to-left iterator as the VEZHA-209 count rule, there
+   is no second parser). A peer outside the set is the client and its header is ignored. With no entry the peer is the
+   client; with only trusted entries the left-most one is. An entry that is not an address (or more than 32 entries of
+   ours) gives NO address, it is not guessed.
+3. The check fails CLOSED. "Rules" = any owner block (`geo_blocks`) or any global block the ingress enforces
+   (`global_geo_blocks`, type `Ingress` or `Total`). With none, nothing is blocked and neither the address nor a GeoIP
+   database is needed. With rules, a hello whose check cannot be made is REFUSED: no GeoIP database, no address, an
+   address the database has no record for, an IPv6 address against an IPv4-only database (an IPv4-mapped IPv6 address
+   is its IPv4 address and is judged), or a block table that cannot be read. The refusal is the gRPC status
+   `Unavailable` with the fixed text `[0x000C0019] the client address cannot be checked against the geo blocks right
+   now, try again later` (no details, the same bytes for every cause; the cause is one word in the server log, rate
+   limited to one line per 10 s). A BLOCKED agent is a different answer and unchanged: it is admitted with ingest
+   `Ignore` and the reason `GeoBlocked` (the "403" of this protocol); `Unavailable` is the "503".
+4. VEZHA-72 / VEZHA-209 (`client_ip.rs`) is reused: `TrustedProxies` lives in that file next to `ClientIpPolicy`.
+
+**What changed in the code.** `client_ip.rs` (`TrustedProxies`, `forwarded_entries_from_right`, `entry_address`; the
+count rule now goes through the same iterator), `grpc_modes.rs` (`agent_stream` resolves `client_ip`;
+`effective_ip_for_geo` and `extract_forwarded_ip` are gone; `check_geo_blocks` / `decide_geo` / `load_geo_rules`;
+`GEO_UNDECIDED_TEXT`; `GrpcRuntimeState::with_trusted_proxies`; the policy is now resolved BEFORE the hello is written
+to the server row, so a refused hello leaves no `last_ip`, version or `last_seen_at` behind), `main.rs`
+(`trusted_proxies_from_lookup`, read once at start for `MODE=ingress` and for the embedded ingress). No proto change, no
+schema change, nothing under `stack/`. The swagger pin (100751 bytes, sha256 `77007a05...ccd8cb383`, LF-normalised) is
+unchanged: the document lists no per-route gRPC errors.
+
+**Environment variable (owner work, not in `stack/`).** `TRUSTED_PROXY_CIDRS`: a comma separated list of addresses and
+networks (`10.0.0.0/8, 192.0.2.7, fd00::/8`). Unset or blank = loopback + RFC 1918 + IPv6 unique-local
+(`127.0.0.0/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7`), which is what Traefik inside the stack
+presents; `none` trusts nobody (the TCP peer is always the client); anything else that does not parse stops the start.
+It is independent of `TRUSTED_PROXY_COUNT`, which still keys the per-peer stream limits (VEZHA-170), the enrolment failure
+limit (VEZHA-230) and the HTTP client address. OWNER WORK: add `TRUSTED_PROXY_CIDRS` to the `ingress` service of
+`stack/stack.yml` (and `stack.env`, `DEPLOY.md`) when the proxy is not on a private address; make sure Traefik really
+forwards `X-Forwarded-For` to the gRPC ingress; and know that with ANY enforced rule and no GeoIP database
+(`GEOIP_DB_PATH`) every agent is now refused, which is the intended fail-closed behaviour but must be known before geo
+block rows are created in production. Nothing was verified behind the real Traefik (outside this repo).
+
+**How to revert.** Revert the commit of VEZHA-161; `TRUSTED_PROXY_CIDRS` unset means the default, so no environment change
+is needed in either direction. A softer rollback without code: delete the geo block rows (no rule, no database needed).
+
+**Known remaining.** (a) A LIVE stream whose 30 s refresh cannot decide (the block tables became unreadable) keeps its last
+mode like every other failed refresh (`policy refresh failed`, the tick is skipped); only a NEW hello fails closed.
+(b) An unreadable block table is refused whoever the owner is: it cannot be known whether a rule applies, so "no rules"
+means "readable and empty". (c) Block codes are still compared as typed (`de` never matches `DE`; pinned row).
+(d) `last_ip` still shows the agent's claim. (e) The per-peer stream limits do not use `TRUSTED_PROXY_CIDRS`.
+
+**Flipped VEZHA-49 snapshot rows (`handshake_geo_matrix`, 21 rows).** The seed no longer carries geo rules in every world
+(`World::seed_geo_rules` adds them: with rules and no database every hello is refused now, so the matrices that run an
+ingress without a database run in a world with no rules; nothing in those matrices changed except the rows named below).
+The geo rows were then re-driven: the address that used to come from the claim now comes from the trusted proxy's
+`x-forwarded-for` (the loopback peer is trusted by default).
+
+| # | row (new label) | before | after | why |
+|---|---|---|---|---|
+| 7 | address in no database record (8.8.8.8) | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | rules configured, address unknown: fail closed |
+| 8 | address is IPv6 in an IPv4 database | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | rules configured, the lookup fails: fail closed |
+| 17 | x-forwarded-for chain `192.0.2.1, 198.51.100.7` | ADMITTED Ignore GeoBlocked (first entry RU) | ADMITTED Active (DE) | the right-most untrusted entry counts; what the client wrote to its left is never read |
+| 18 | x-forwarded-for `garbage, 198.51.100.7` | ADMITTED Ignore GeoBlocked (peer RU decided) | ADMITTED Active (DE) | only the right-most untrusted entry is read |
+| 19 | SPOOF: header RU, claim DE | ADMITTED Active (the claim won) | ADMITTED Ignore GeoBlocked (RU) | the claim decides nothing |
+| 20 | no GeoIP database, rules configured | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | fail closed |
+| 21 | block tables dropped | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | fail closed |
+
+The other 14 rows keep their decision and their effects: row 1 (the peer decides), rows 2-6 and 10-15 (global types, and the
+country, subdivision, city, continent levels and the lower-case code; they were driven by the claim and are now driven by
+the proxy header, only the label changed from "public IP in X" to "address in X"), row 9 (claim garbage, no header: the peer
+decides) and row 16 (header only). Outside that file the same decision flips: `handshake_matrix` rows "pinned ..., the agent
+reports ..." (five rows) and "agent_public_ip is an IPv6 address", and `handshake_identity_matrix` "PUBLIC IP changed after
+signing", now tell the PEER as `effective_ip` (the claim is stored as `last_ip` only); `handshake_matrix` "x-forwarded-for first
+entry garbage" (peer -> 198.51.100.7) and "the agent's own public IP beats x-forwarded-for" (now it does NOT:
+`effective_ip` is the header's address); the chain row changed its label only. Unit tests of `grpc_modes.rs` that pinned the
+old precedence (`agent_public_ip_wins_when_present`, `forwarded_ip_wins_over_peer_when_agent_ip_empty`,
+`geo_uses_the_same_precedence`, `extract_forwarded_ip_*`) are replaced by `grpc_modes/ip_resolution_tests.rs`; the VEZHA-183
+refresh test `the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported` supplies the DE address through
+`x-forwarded-for` instead of the claim. The pinned entry of `PINNED_QUESTIONABLE` for VEZHA-161 is rewritten (SEVERITY LOW,
+what remains). `db_outage_tests` and `enrolment_retry_tests` find the end of the production source by the line
+`mod ip_resolution_tests;` (it used to be an inline module).
+
+**Tests (one per acceptance point).** Plain tier: `client_ip_tests/trusted_proxies.rs` (the default and listed sets, `none`,
+malformed lists, untrusted peer, several entries, several header lines, ports and brackets, IPv4-mapped, bytes outside
+ASCII, junk, the 32-entry bound, no peer), `grpc_modes/ip_resolution_tests.rs` (the claim is only what `last_ip` shows, a
+source pin that nothing that decides reads `agent_public_ip`, the refusal is one fixed text). Database tier,
+`grpc_ingress_tests/geo_fail_closed_tests.rs`, over the real ingress and the test-built GeoIP database:
+`claim_cannot_change_the_decision` (point 1: a blocked-country peer claiming an allowed address is still blocked, an
+allowed address claiming a blocked one is still allowed);
+`the_address_is_the_peer_or_behind_a_trusted_proxy_the_right_most_untrusted_entry` (point 2: a trusted loopback peer, an
+untrusted peer through `Ingress::start_trusting`, `none`, several entries, ports, mapped IPv4, an unreadable right-most
+entry); `with_rules_a_check_that_cannot_be_made_refuses_with_one_fixed_status` (point 3: unknown address, private
+address, IPv6, no database, no address, dropped tables; blocked is admitted and is not the refusal; a refused hello writes
+nothing); `the_refusal_leaks_nothing_of_the_internals` (the same bytes for every cause, no word of the tables, the database,
+the rules, the address or the country, no details); `with_no_rule_nothing_is_refused_and_no_database_is_needed` (point 3,
+second half: the same conditions admit with no rule; a `Business`-type global block is no rule; another owner's rule is not
+this owner's; removing the rule admits again). The ingress under test for `trusted_proxies` is `Ingress::start_trusting`
+(`fake_agent.rs`).
+
+**Planted failures** (applied to the scratch copy of the source inside the build container, never to the tree; each one was
+red and the original was restored):
+
+| point | mutation | red |
+|---|---|---|
+| 1 | `resolve_server_policy` gets `agent_public_ip.parse().ok().or(client_ip)` | `claim_cannot_change_the_decision`, `nothing_that_decides_reads_agent_public_ip` |
+| 2 | `if !self.trusts(peer)` -> `if false` (a header from any peer is read) | `an_untrusted_peer_is_the_client_and_its_header_is_ignored`, `unset_and_blank_are_the_default_and_none_trusts_nobody`, the DB address test |
+| 2 | entries read left to right (`rsplit` -> `split`) | four unit tests and the DB address test |
+| 3 | no GeoIP database => `Ok(false)` | the three DB tests of the refusal |
+| 3 | address not found => a default record | the refusal tests and `handshake_geo_matrix` |
+| 3 | IPv6 => `Ok(false)` | the refusal tests and `handshake_geo_matrix` |
+| 3 | no address => a fixed address | the address test and the refusal tests |
+| 3 | unreadable tables => no rules | the refusal tests and `handshake_geo_matrix` |
+| 3 | rules are not needed (the `rules.is_empty()` early return removed) | `with_no_rule_nothing_is_refused_and_no_database_is_needed` |
+| 3 | the refusal text names the cause (`(no GeoIP database)` added) | `the_refusal_is_one_fixed_text_that_names_no_cause`, `the_refusal_leaks_nothing_of_the_internals`, all the refusal tests, `handshake_geo_matrix` (6 red) |

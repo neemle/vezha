@@ -39,6 +39,14 @@
 //! throttle bucket for all of them and the proxy in every audit row. That is why a header
 //! that arrives while the count is 0 is logged (rate limited): it means the setting is
 //! probably missing.
+//!
+//! A second rule lives here for the one place where the address decides ACCESS (VEZHA-161: the
+//! geo blocks of the agent ingress): [`TrustedProxies`]. It is a set of networks
+//! (`TRUSTED_PROXY_CIDRS`, default loopback + RFC 1918 + IPv6 unique-local) and not a hop count:
+//! the address is the TCP peer, or, when the peer is inside the set, the right-most
+//! `X-Forwarded-For` entry that is not inside it. It shares the parsing of the entries
+//! ([`parse_address`], the bounded right-to-left walk) with the count rule above and, like it,
+//! never reads anything the client says of itself (`agent_public_ip` is not an input).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
