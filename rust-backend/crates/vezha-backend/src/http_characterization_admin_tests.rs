@@ -174,8 +174,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     // ---- data and history left behind ---------------------------------------
     (
-        "delete_customer_that_owns_clusters_leaves_them_behind / a_deleted_customers_clusters_stay_usable_for_their_members",
-        "deleting a customer is a tombstone (deleted_at) that cascades nowhere: the owner's clusters, servers, licences, assignments, members and OTPs all stay (clusters 3 -> 3, servers 3 -> 3) and the cluster keeps working for its members under an owner who can no longer sign in; there is no transfer and no check that the customer owns anything (VEZHA-81)",
+        "delete_customer_that_owns_clusters_leaves_them_behind / a_deleted_customers_clusters_are_refused_to_their_members_and_kept_for_a_platform_admin",
+        "deleting a customer is a tombstone (deleted_at) that cascades nowhere: the owner's clusters, servers, licences, assignments, members and OTPs all stay (clusters 3 -> 3, servers 3 -> 3) and there is no transfer and no check that the customer owns anything (VEZHA-81, owner note: NO cascade, NO transfer). FLIPPED DELIBERATELY by VEZHA-81 (an orchestrator default pending the owner's veto, TESTING.md 'VEZHA-81'): the old pin 'the cluster keeps working for its members under an owner who can no longer sign in' is gone, the members (Admin, Manager, Viewer, grant holders) of a deleted owner's cluster are refused as non-members by the central membership resolution while a platform admin keeps full access and clearing deleted_at restores the access at once; the snapshot rows themselves (clusters 3 -> 3, servers 3 -> 3) are unchanged, the access change writes nothing",
     ),
     (
         "block_customer_ok / delete_customer_ok / create_license_ok / issue_license_ok / block_server_ok / update_user_role_promotes_a_user",
@@ -3522,9 +3522,85 @@ fn the_block_handler_keeps_an_existing_blocked_at_in_its_one_statement_and_unblo
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_deleted_customers_clusters_stay_usable_for_their_members() {
+async fn a_deleted_customers_clusters_are_refused_to_their_members_and_kept_for_a_platform_admin() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // VEZHA-81 (an orchestrator default pending the owner's veto): the cluster-scoped route
+    // families a member uses, asked by the three member roles and by the outsider
+    const FAMILIES: [(&str, &str, Option<&str>); 14] = [
+        ("GET", "/api/clusters/{cluster_id}", None),
+        ("GET", "/api/clusters/{cluster_id}/my-role", None),
+        ("GET", "/api/clusters/{cluster_id}/members", None),
+        ("GET", "/api/clusters/{cluster_id}/invitations", None),
+        ("GET", "/api/clusters/{cluster_id}/servers", None),
+        (
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}",
+            None,
+        ),
+        (
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments",
+            None,
+        ),
+        ("GET", "/api/clusters/{cluster_id}/alert-rules", None),
+        ("GET", "/api/clusters/{cluster_id}/alert-rule-groups", None),
+        ("GET", "/api/clusters/{cluster_id}/process-favorites", None),
+        ("GET", "/api/clusters/{cluster_id}/incidents", None),
+        ("GET", "/api/clusters/{cluster_id}/stats", None),
+        ("GET", "/api/clusters/{cluster_id}/audit", None),
+        (
+            "PUT",
+            "/api/clusters/{cluster_id}",
+            Some(r#"{"name":"fixture-cluster"}"#),
+        ),
+    ];
+    let members = [Who::ClusterAdmin, Who::Manager, Who::Viewer];
+    let counts = "SELECT (SELECT count(*) FROM clusters)::text || '/' || \
+         (SELECT count(*) FROM servers) || '/' || (SELECT count(*) FROM cluster_members) || '/' || \
+         (SELECT count(*) FROM licenses) || '/' || (SELECT count(*) FROM app_users)";
+    let rows_before = scalar(&built, counts).await;
+    // answers a member gets while the owner is active, for the comparison after the delete
+    let mut before = Vec::new();
+    for who in members {
+        for (method, path, body) in FAMILIES {
+            before.push(call(&built, Some(who), method, path, body).await);
+        }
+    }
+    assert!(
+        before
+            .iter()
+            .filter(|response| response.status == StatusCode::OK)
+            .count()
+            > members.len() * 4,
+        "before the delete the members use the cluster"
+    );
+    let list_before = call(&built, Some(Who::Viewer), "GET", "/api/clusters", None).await;
+    assert!(
+        list_before.text().contains("fixture-cluster"),
+        "{}",
+        list_before.text()
+    );
+    // a BLOCKED owner changes nothing for the members (blocked stays as today)
+    exec_sql(
+        &built,
+        "UPDATE app_users SET blocked_at = NOW() WHERE id = '{owner_user_id}'",
+    )
+    .await;
+    let blocked = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        "/api/clusters/{cluster_id}",
+        None,
+    )
+    .await;
+    assert_eq!(blocked.status, StatusCode::OK, "{}", blocked.text());
+    exec_sql(
+        &built,
+        "UPDATE app_users SET blocked_at = NULL WHERE id = '{owner_user_id}'",
+    )
+    .await;
     let deleted = call(
         &built,
         Some(Who::Admin),
@@ -3541,7 +3617,80 @@ async fn a_deleted_customers_clusters_stay_usable_for_their_members() {
         (owner.status, code_of(&owner).as_deref()),
         (StatusCode::FORBIDDEN, Some("0x00010016"))
     );
-    // ... but its cluster, owned by a tombstoned account, still works for a member
+    // ... and its cluster, owned by a tombstoned account, is refused to every member exactly as
+    // to an outsider (status, body and content type: nothing says why), on every family
+    let (mut index, mut changed) = (0, 0);
+    for who in members {
+        for (method, path, body) in FAMILIES {
+            let stranger = call(&built, Some(Who::Outsider), method, path, body).await;
+            let member = call(&built, Some(who), method, path, body).await;
+            assert_eq!(
+                (member.status, member.text(), member.header("content-type")),
+                (
+                    stranger.status,
+                    stranger.text(),
+                    stranger.header("content-type")
+                ),
+                "{who:?} {method} {path} after the delete must read as the outsider's answer"
+            );
+            assert_ne!(
+                member.status,
+                StatusCode::OK,
+                "{who:?} {method} {path} after the delete"
+            );
+            if before[index].status == StatusCode::OK {
+                changed += 1;
+            }
+            index += 1;
+        }
+    }
+    assert!(
+        changed > members.len() * 4,
+        "the delete changed the answer of the routes that worked before ({changed})"
+    );
+    let list_after = call(&built, Some(Who::Viewer), "GET", "/api/clusters", None).await;
+    assert_eq!(list_after.status, StatusCode::OK);
+    assert!(
+        !list_after.text().contains("fixture-cluster"),
+        "the cluster is gone from the member's list: {}",
+        list_after.text()
+    );
+    // a platform admin keeps normal answers (inspection, licence work)
+    for (method, path, body) in FAMILIES {
+        let admin = call(&built, Some(Who::Admin), method, path, body).await;
+        assert_eq!(
+            admin.status,
+            StatusCode::OK,
+            "platform admin {method} {path}: {}",
+            admin.text()
+        );
+    }
+    // nothing was deleted, changed or moved by the access change (the delete wrote one mark)
+    assert_eq!(
+        scalar(&built, counts).await,
+        rows_before,
+        "clusters / servers / members / licences / users: the same rows"
+    );
+    // restoring the customer (clearing the mark) restores the access with the next request
+    exec_sql(
+        &built,
+        "UPDATE app_users SET deleted_at = NULL WHERE id = '{owner_user_id}'",
+    )
+    .await;
+    for who in members {
+        let restored = call(&built, Some(who), "GET", "/api/clusters/{cluster_id}", None).await;
+        assert_eq!(
+            restored.status,
+            StatusCode::OK,
+            "{who:?}: {}",
+            restored.text()
+        );
+    }
+    exec_sql(
+        &built,
+        "UPDATE app_users SET deleted_at = NOW() WHERE id = '{owner_user_id}'",
+    )
+    .await;
     let member = call(
         &built,
         Some(Who::Viewer),
@@ -3550,8 +3699,7 @@ async fn a_deleted_customers_clusters_stay_usable_for_their_members() {
         None,
     )
     .await;
-    assert_eq!(member.status, StatusCode::OK, "{}", member.text());
-    assert_eq!(member.json().as_array().map(Vec::len), Some(2));
+    assert_eq!(member.status, StatusCode::FORBIDDEN, "{}", member.text());
     // and the platform admin's customer list no longer shows the owner
     let list = call(
         &built,

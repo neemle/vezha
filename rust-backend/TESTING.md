@@ -4672,6 +4672,64 @@ role), the `is_admin = FALSE` / `(is_admin = FALSE OR id = $3)` conditions and t
 new cases, and restore the `PINNED_QUESTIONABLE` text. If the owner wants a narrower rule (for example "never the LAST admin"),
 the single switch is the helper: count `app_users WHERE is_admin` there instead of reading the target's flag.
 
+### The cluster of a deleted customer is refused to its members (VEZHA-81)
+
+**Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** `DELETE
+/api/platform-admin/customers/{id}` is a tombstone (`app_users.deleted_at`): the owner's clusters, servers, licences,
+assignments, members and OTPs all stay (VEZHA-46 pinned clusters 3 -> 3, servers 3 -> 3) and, until VEZHA-81, the
+members of such a cluster kept using it under an owner who could no longer sign in. The meaning chosen: deleting a
+customer BLOCKS ACCESS to what it owned; it does not cascade.
+
+| What | Answer |
+|---|---|
+| a member (Admin, Manager, Viewer), a legacy grant holder, or the (deleted) owner itself, of a cluster whose OWNER is deleted | as if they had no membership: the route's own non-member answer (same status, code, text and content type as an outsider's; nothing says why), on every cluster-scoped route family (clusters, servers, alerts, members, invitations, incidents, audit, streams, process favorites) and on the `/api/prometheus` list |
+| a platform admin | unchanged: full access (inspection, licence work) |
+| a BLOCKED or platform-paused owner | unchanged (blocked stays as today; only `Deleted` hides a cluster) |
+| agents and servers of such a cluster | already refused by `owner_standing` since VEZHA-163 (join, reconnect, hello, the 30 s refresh of a live stream): verified by reading `grpc_modes.rs`, no change there |
+| rows | nothing is deleted, changed or transferred: the access change writes nothing (the delete snapshot rows stay clusters 3 -> 3, servers 3 -> 3) |
+| restore | clearing `deleted_at` restores the access with the very next request (no cache of ours; the reads are per request) |
+
+Where (ONE rule, central): `OwnerState::hides_cluster_from_members` in `owner_standing.rs` (true for `Deleted` only); its
+three forms are the readers the membership helpers share: `owner_standing::cluster_hidden_from_caller(client, cluster, is_admin)`
+(database), `cluster_owner_hidden_in_store` (in-memory store, `main.rs`) and the SQL macro
+`owner_standing::cluster_visible_to_members_sql!("$n")` (statements that have `clusters` as `c`; `$n` is the caller's
+admin flag, the exemption). `get_caller_cluster_role_db` reads the owner's standing in the SAME statement as the owner id
+(one query, as before) and returns `None` for everybody but a platform admin; `get_caller_cluster_role_mem`,
+`has_cluster_access_db`, `has_cluster_access`, `get_member_role_db`, `has_cluster_membership_with` (every `verify_server_*`
+gate and the WebSocket watchdog), `list_clusters`, `get_cluster`, `update_cluster` (the Admin-member branch),
+`get_cluster_my_role` and the prometheus list ask it too. A failed standing read is an error under `Surface` and "no
+access" under `Deny` (fail closed). No route has a copy of the condition.
+
+**Pins flipped deliberately:** VEZHA-46 `a_deleted_customers_clusters_stay_usable_for_their_members` (a Viewer got 200 and 2
+servers from the deleted owner's cluster) became `a_deleted_customers_clusters_are_refused_to_their_members_and_kept_for_a_platform_admin`
+(every member role gets the outsider's answer on 14 route families, the cluster is gone from the member's `GET clusters`,
+the platform admin still gets 200 on all of them, the rows are counted before and after, a restore brings the members
+back, a blocked owner changes nothing); the `PINNED_QUESTIONABLE` row of `delete_customer_that_owns_clusters_leaves_them_behind`
+is reworded. No snapshot row moved (the delete case shows rows, which do not change). Swagger unchanged: pin 100751 B,
+sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`. The VEZHA-45 snapshots use a live owner, so none
+of them shows the old behaviour.
+
+**Proof:** `cluster_owner_deleted_tests.rs` (plain: the rule, the in-memory path through five owner states, and the SOURCE GUARD
+`cluster_access_is_decided_only_by_the_central_helpers`: every function of `main.rs` that reads membership is on a list, the
+deciders must ask the owner's standing, and `every_cluster_route_handler_reaches_the_central_resolver` walks the route
+inventory; database: every helper for Admin / Manager / Viewer / grant holder / platform admin / outsider / the owner across
+active, blocked, deleted, restored, deleted again, with and without the grants table, rows counted, and the SQL form against the Rust form).
+A planted mutation (`if owner_hides_cluster && false`) fails the database helper test and the HTTP test.
+
+**Owner notes (NOT done here):** NO cascade and NO ownership transfer: a deleted customer's clusters, servers and licences
+stay as rows, reachable only by a platform admin; whether a delete should instead cascade, transfer the cluster to a
+member, or refuse while the customer owns a cluster is the owner's decision (VEZHA-81 asked for it). Notifications and
+alert evaluation of such a cluster are untouched (`alert_eval::target_may_be_notified` is the recipient rule, not a
+caller's access); an invitation to such a cluster can still be accepted (the member row is added and then refused like
+any other); there is no restore route (the platform admin's customer routes cannot clear `deleted_at`): a restore is a
+schema-level change by an operator.
+
+**How to revert** (if the owner vetoes): make `OwnerState::hides_cluster_from_members` return `false` (every helper
+follows: the macro, the Rust reads and the in-memory path all ask the one rule) and flip the two tests
+(`a_deleted_customers_clusters_are_refused_...` back to the old pin, `cluster_owner_deleted_tests.rs` deleted); to remove
+the code as well, delete the owner-standing reads from the helpers named above and the SQL macro uses, and restore the
+old `PINNED_QUESTIONABLE` text. No data or schema migration is involved either way.
+
 ### The platform-admin role is driven in Keycloak (VEZHA-84)
 
 **Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** The platform-admin role

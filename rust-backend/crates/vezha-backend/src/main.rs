@@ -80,6 +80,8 @@ mod client_ip_tests;
 #[cfg(test)]
 mod cluster_fixture;
 #[cfg(test)]
+mod cluster_owner_deleted_tests;
+#[cfg(test)]
 mod connection_string_tests;
 mod datetime;
 #[cfg(test)]
@@ -6709,7 +6711,8 @@ async fn list_clusters(
         let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = match client
             .query(
-                "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                concat!(
+                    "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
                         c.metric_window_config_json, c.selected_charts_json, c.created_at \
                  FROM clusters c \
                  LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
@@ -6717,22 +6720,29 @@ async fn list_clusters(
                  WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL \
                     OR cag.user_id IS NOT NULL) \
                     AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
-                 ORDER BY c.created_at ASC",
-                &[&auth.user_id, &search_term],
+                    AND ",
+                    owner_standing::cluster_visible_to_members_sql!("$3"),
+                    " ORDER BY c.created_at ASC"
+                ),
+                &[&auth.user_id, &search_term, &auth.is_admin],
             )
             .await
         {
             Ok(rows) => rows,
             Err(err) if is_undefined_table(&err) => client
                 .query(
-                    "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                    concat!(
+                        "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
                             c.metric_window_config_json, c.selected_charts_json, c.created_at \
                      FROM clusters c \
                      LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
                      WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL) \
                      AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
-                     ORDER BY c.created_at ASC",
-                    &[&auth.user_id, &search_term],
+                     AND ",
+                        owner_standing::cluster_visible_to_members_sql!("$3"),
+                        " ORDER BY c.created_at ASC"
+                    ),
+                    &[&auth.user_id, &search_term, &auth.is_admin],
                 )
                 .await
                 .map_err(|fallback_err| db_error("failed to list clusters", fallback_err))?,
@@ -6776,13 +6786,17 @@ async fn get_cluster(
         let client: &tokio_postgres::Client = &*_pool_guard;
         let row = match client
             .query_opt(
-                "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                concat!(
+                    "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
                         c.metric_window_config_json, c.selected_charts_json, c.created_at \
                  FROM clusters c \
                  LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $2 \
                  LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $2 \
                  WHERE c.id = $1 AND \
-                     ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL OR cag.user_id IS NOT NULL)",
+                     ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL OR cag.user_id IS NOT NULL) \
+                     AND ",
+                    owner_standing::cluster_visible_to_members_sql!("$3")
+                ),
                 &[&cluster_id, &auth.user_id, &auth.is_admin],
             )
             .await
@@ -6790,11 +6804,15 @@ async fn get_cluster(
             Ok(row) => row,
             Err(err) if is_undefined_table(&err) => client
                 .query_opt(
-                    "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                    concat!(
+                        "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
                             c.metric_window_config_json, c.selected_charts_json, c.created_at \
                      FROM clusters c \
                      LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $2 \
-                     WHERE c.id = $1 AND ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL)",
+                     WHERE c.id = $1 AND ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL) \
+                     AND ",
+                        owner_standing::cluster_visible_to_members_sql!("$3")
+                    ),
                     &[&cluster_id, &auth.user_id, &auth.is_admin],
                 )
                 .await
@@ -6882,15 +6900,21 @@ async fn update_cluster(
             .ok_or_else(|| ApiError::not_found(0x00020007, "cluster not found"))?;
 
         if owner_id != auth.user_id && !auth.is_admin {
-            // Check if user is a cluster-level Admin member
-            let is_cluster_admin = client
-                .query_opt(
-                    "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 AND role = 'Admin'",
-                    &[&cluster_id, &auth.user_id],
-                )
-                .await
-                .map_err(|e| db_error("failed to check cluster membership", e))?
-                .is_some();
+            // Check if user is a cluster-level Admin member (VEZHA-81: not of a deleted
+            // owner's cluster: the answer below is the non-member's)
+            let owner_hides_cluster =
+                owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
+                    .await
+                    .map_err(|e| db_error("failed to check cluster owner standing", e))?;
+            let is_cluster_admin = !owner_hides_cluster
+                && client
+                    .query_opt(
+                        "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 AND role = 'Admin'",
+                        &[&cluster_id, &auth.user_id],
+                    )
+                    .await
+                    .map_err(|e| db_error("failed to check cluster membership", e))?
+                    .is_some();
             if !is_cluster_admin {
                 return Err(refuse_role(
                     &auth,
@@ -13682,11 +13706,14 @@ async fn get_prometheus_user_metrics(
         // 1) Collect all server IDs the user can access (business DB)
         let server_rows = biz_client
             .query(
-                "SELECT DISTINCT s.id, s.name, s.alias, c.name AS cluster_name \
+                concat!(
+                    "SELECT DISTINCT s.id, s.name, s.alias, c.name AS cluster_name \
                  FROM servers s \
                  JOIN clusters c ON c.id = s.cluster_id \
                  LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
-                 WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL)",
+                 WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL) AND ",
+                    owner_standing::cluster_visible_to_members_sql!("$2")
+                ),
                 &[&target_user_id, &auth.is_admin],
             )
             .await
@@ -13934,6 +13961,13 @@ async fn get_cluster_my_role(
             .map(|r| r.get::<_, Uuid>("owner_id"))
             .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
 
+        // VEZHA-81: a deleted owner's cluster answers as to a non-member
+        if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
+            .await
+            .map_err(|e| db_error("failed to check cluster owner standing", e))?
+        {
+            return Err(ApiError::forbidden(0x00020036, "cluster access denied"));
+        }
         if owner_id == auth.user_id {
             return Ok(Json(ClusterMyRoleResponse {
                 role: Some("Owner".to_string()),
@@ -13963,6 +13997,9 @@ async fn get_cluster_my_role(
         .clusters
         .get(&cluster_id)
         .ok_or_else(|| ApiError::not_found(0x00020037, "cluster not found"))?;
+    if cluster_owner_hidden_in_store(&store, cluster, &auth) {
+        return Err(ApiError::forbidden(0x00020038, "cluster access denied"));
+    }
     if cluster.owner_id == auth.user_id {
         return Ok(Json(ClusterMyRoleResponse {
             role: Some("Owner".to_string()),
@@ -16839,7 +16876,18 @@ async fn has_cluster_access_db(
     owner_id: Uuid,
     auth: &AuthContext,
 ) -> Result<bool, ApiError> {
-    if auth.is_admin || owner_id == auth.user_id {
+    if auth.is_admin {
+        return Ok(true);
+    }
+    // VEZHA-81: a deleted owner's cluster is the non-member answer for everybody but a
+    // platform admin (the one read `get_caller_cluster_role_db` also stands on).
+    if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
+        .await
+        .map_err(|err| db_error("failed to check cluster owner standing", err))?
+    {
+        return Ok(false);
+    }
+    if owner_id == auth.user_id {
         return Ok(true);
     }
 
@@ -16879,7 +16927,18 @@ async fn get_member_role_db(
     owner_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Option<String>, ApiError> {
-    if auth.is_admin || owner_id == auth.user_id {
+    if auth.is_admin {
+        return Ok(Some("Admin".to_string()));
+    }
+    // VEZHA-81: as in `has_cluster_access_db`, a deleted owner's cluster has no role for anybody
+    // but a platform admin.
+    if owner_standing::cluster_hidden_from_caller(client, cluster_id, auth.is_admin)
+        .await
+        .map_err(|err| db_error("failed to check cluster owner standing", err))?
+    {
+        return Ok(None);
+    }
+    if owner_id == auth.user_id {
         return Ok(Some("Admin".to_string()));
     }
     let row = client
@@ -17338,7 +17397,26 @@ fn parse_rfc3339_to_max_age(s: &str) -> Option<i64> {
     if secs <= 0 { None } else { Some(secs) }
 }
 
+/// VEZHA-81, in-memory store: the same question as [`owner_standing::cluster_hidden_from_caller`]
+/// (a platform admin is never refused; an owner the store does not hold is not "deleted"), the
+/// classification being the shared [`owner_standing::OwnerState`] one.
+fn cluster_owner_hidden_in_store(store: &Store, cluster: &Cluster, auth: &AuthContext) -> bool {
+    !auth.is_admin
+        && store.users.get(&cluster.owner_id).is_some_and(|owner| {
+            owner_standing::OwnerState::classify(
+                true,
+                owner.deleted_at,
+                owner.blocked_at,
+                owner.platform_paused,
+            )
+            .hides_cluster_from_members()
+        })
+}
+
 fn has_cluster_access(store: &Store, cluster: &Cluster, auth: &AuthContext) -> bool {
+    if cluster_owner_hidden_in_store(store, cluster, auth) {
+        return false;
+    }
     if auth.is_admin || cluster.owner_id == auth.user_id {
         return true;
     }
@@ -17698,6 +17776,13 @@ fn refuse_role(
 /// Owner is derived from `clusters.owner_id`, other roles from `cluster_members`.
 /// Platform admins get Owner-equivalent rank.
 /// Returns `None` if the caller has no access.
+///
+/// VEZHA-81 (an orchestrator default pending the owner's veto, TESTING.md "VEZHA-81"): when the
+/// cluster's OWNER is a deleted customer, everybody but a platform admin has no access (`None`,
+/// the non-member answer of every route; nothing says why), whatever the member, grant or owner
+/// rows say. This is the central place of the rule for the role-based routes; the other
+/// membership helpers ask [`cluster_hidden_from_caller`] / [`cluster_owner_hidden_in_store`]
+/// (the guard `cluster_access_is_decided_only_by_the_central_helpers` lists them all).
 async fn get_caller_cluster_role_db(
     client: &tokio_postgres::Client,
     cluster_id: Uuid,
@@ -17705,16 +17790,31 @@ async fn get_caller_cluster_role_db(
 ) -> Result<Option<u8>, ApiError> {
     let owner_row = client
         .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
+            &format!(
+                "SELECT c.owner_id, {} FROM clusters c \
+                 LEFT JOIN app_users u ON u.id = c.owner_id WHERE c.id = $1",
+                owner_standing::COLUMNS
+            ),
             &[&cluster_id],
         )
         .await
         .map_err(|e| db_error("failed to load cluster for role check", e))?;
-    let owner_id = match owner_row {
-        Some(row) => row.get::<_, Uuid>("owner_id"),
+    let (owner_id, owner_hides_cluster) = match owner_row {
+        Some(row) => (
+            row.get::<_, Uuid>("owner_id"),
+            owner_standing::standing_of(&row)
+                .state
+                .hides_cluster_from_members(),
+        ),
         None => return Ok(None),
     };
-    if auth.is_admin || owner_id == auth.user_id {
+    if auth.is_admin {
+        return Ok(Some(cluster_role_rank("Owner")));
+    }
+    if owner_hides_cluster {
+        return Ok(None);
+    }
+    if owner_id == auth.user_id {
         return Ok(Some(cluster_role_rank("Owner")));
     }
     let member_row = client
@@ -17756,6 +17856,9 @@ async fn get_caller_cluster_role_db(
 /// Returns the caller's cluster role rank from the in-memory store.
 fn get_caller_cluster_role_mem(store: &Store, cluster_id: Uuid, auth: &AuthContext) -> Option<u8> {
     let cluster = store.clusters.get(&cluster_id)?;
+    if cluster_owner_hidden_in_store(store, cluster, auth) {
+        return None;
+    }
     if auth.is_admin || cluster.owner_id == auth.user_id {
         return Some(cluster_role_rank("Owner"));
     }
@@ -23519,6 +23622,17 @@ async fn has_cluster_membership_with(
             Ok(g) => g,
             Err(err) => return on_failure.fold(err).map(|()| false),
         };
+        // VEZHA-81: a deleted owner's cluster is the non-member answer (the one read of
+        // `get_caller_cluster_role_db`); a failed read is no access under `Deny` (fail closed)
+        // and a 500 under `Surface`.
+        match owner_standing::cluster_hidden_from_caller(&client, cluster_id, auth.is_admin).await {
+            Ok(true) => return Ok(false),
+            Ok(false) => {}
+            Err(err) => {
+                on_failure.query_failed(&err)?;
+                return Ok(false);
+            }
+        }
         let is_owner = match client
             .query_opt(
                 "SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2",
@@ -23572,6 +23686,9 @@ async fn has_cluster_membership_with(
     }
     let store = state.store.read().await;
     if let Some(c) = store.clusters.get(&cluster_id) {
+        if cluster_owner_hidden_in_store(&store, c, auth) {
+            return Ok(false);
+        }
         if c.owner_id == auth.user_id {
             return Ok(true);
         }
