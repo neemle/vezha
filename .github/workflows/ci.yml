@@ -38,6 +38,13 @@ jobs:
       # URL and the cleanup below all read these.
       PG_PORT: "54330"
       PG_CONTAINER: vezha-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
+      # VEZHA-193: how many tests a tier may pass ABOVE its floor in ci/baselines/test-floor.txt
+      # (scripts/ci/backend-tests.sh; below the floor always fails). Strict (0) on main and on the
+      # integration / gate branches, where the floor must equal the count; 25 on every other branch and
+      # pull request, so a branch that adds tests does not go red while other branches merge: the integrator
+      # re-sets the floors in the merge commit. (The idiom puts the truthy '25' first: a '0' string is not
+      # a safe `&&` operand.)
+      FLOOR_SLACK: ${{ (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/integration') && !startsWith(github.ref, 'refs/heads/gate')) && '25' || '0' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:

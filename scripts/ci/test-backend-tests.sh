@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of the floor check of scripts/ci/backend-tests.sh (VEZHA-193): runs the script against a
 # FAKE `cargo` that prints canned `test result:` lines, and checks that a tier passes only when its
-# passed count EQUALS the floor in ci/baselines/test-floor.txt (plus the one named slack, 0): a count
+# passed count EQUALS the floor in ci/baselines/test-floor.txt (plus FLOOR_SLACK, default 0; CI passes 0 on main and 25 on a branch): a count
 # above the floor fails ("the floor lags"), a count below it fails, and the other ways a "green" tier
 # can be empty or broken still fail. Same style as test-agent-tests.sh.
 #
@@ -65,7 +65,7 @@ failures=0
 run() {
   local name=$1 mode=$2 want=$3 text=$4 rc=0
   shift 4
-  (cd "$tmp/t" && env PATH="$tmp/bin:$PATH" FAKE_PLAIN="$tmp/fake-plain" FAKE_DB="$tmp/fake-db" FAKE_ARGS="$tmp/args" \
+  (cd "$tmp/t" && env -u FLOOR_SLACK PATH="$tmp/bin:$PATH" FAKE_PLAIN="$tmp/fake-plain" FAKE_DB="$tmp/fake-db" FAKE_ARGS="$tmp/args" \
     VEZHA_TEST_DATABASE_URL=postgres://fake@localhost:1/postgres "$@" \
     bash scripts/ci/backend-tests.sh "$mode" >"$tmp/out" 2>&1) || rc=$?
   if [ "$rc" -ne "$want" ]; then
@@ -84,12 +84,12 @@ no_text() {
   if grep -qF -- "$2" "$tmp/out"; then echo "FAIL $1: the output has: $2"; failures=$((failures + 1)); else echo "ok   $1"; fi
 }
 
-# --- the real script: the slack is one named constant and it is 0
-slack=$(sed -n 's/^floor_slack=\([0-9][0-9]*\)$/\1/p' "$root/scripts/ci/backend-tests.sh")
-if [ "$(printf '%s\n' "$slack" | grep -c .)" -eq 1 ] && [ "$slack" = 0 ]; then
-  echo "ok   backend-tests.sh: one 'floor_slack=0' line (floors are raised in the commit that adds tests)"
+# --- the real script: the slack comes from FLOOR_SLACK in one place and its default is 0 (strict)
+slack=$(grep -c '^floor_slack=${FLOOR_SLACK:-0}$' "$root/scripts/ci/backend-tests.sh" || true)
+if [ "$slack" = 1 ] && [ "$(grep -c '^floor_slack=[0-9]' "$root/scripts/ci/backend-tests.sh" || true)" = 0 ]; then
+  echo "ok   backend-tests.sh: one 'floor_slack=\${FLOOR_SLACK:-0}' line (strict unless CI says otherwise)"
 else
-  echo "FAIL backend-tests.sh: expected exactly one 'floor_slack=0' line, got: '${slack}' (a deliberate slack is a decision: change this check with it)"
+  echo "FAIL backend-tests.sh: expected exactly one 'floor_slack=\${FLOOR_SLACK:-0}' line (a different default is a decision: change this check with it)"
   failures=$((failures + 1))
 fi
 
@@ -152,7 +152,7 @@ if [ "$(grep -c . "$tmp/args")" -eq 1 ]; then echo "ok   all: cargo was started 
 
 # --- the floor file
 fresh; sed -e '/^plain /d' "$tmp/t/ci/baselines/test-floor.txt" >"$tmp/f" && cp "$tmp/f" "$tmp/t/ci/baselines/test-floor.txt"; plain_prints "$(result ok "$plain_floor" 0)"
-run "no plain line in the floor file fails" plain 1 "no 'plain <number>' line"
+run "no plain line in the floor file fails" plain 1 "exactly one 'plain <number>' line"
 
 fresh; rm "$tmp/t/ci/baselines/test-floor.txt"; plain_prints "$(result ok "$plain_floor" 0)"
 run "no floor file fails" plain 1 "test-floor.txt is missing"
@@ -160,15 +160,58 @@ run "no floor file fails" plain 1 "test-floor.txt is missing"
 fresh; sed -e 's/^agent 7$/agent 7000/' "$tmp/t/ci/baselines/test-floor.txt" >"$tmp/f" && cp "$tmp/f" "$tmp/t/ci/baselines/test-floor.txt"; plain_prints "$(result ok "$plain_floor" 0)"
 run "the agent line of the floor file is not this script's business" plain 0 "plain: ${plain_floor} passed"
 
-# --- the one named slack: the boundary is exact (a copy of the script with floor_slack=3)
-fresh; sed -i -e 's/^floor_slack=0$/floor_slack=3/' "$tmp/t/scripts/ci/backend-tests.sh"
-if ! grep -q '^floor_slack=3$' "$tmp/t/scripts/ci/backend-tests.sh"; then echo "FAIL slack copy: the sed did not change floor_slack"; failures=$((failures + 1)); fi
-plain_prints "$(result ok $((plain_floor + 3)) 0)"
-run "slack 3: floor + 3 passes" plain 0 "plain: $((plain_floor + 3)) passed (floor ${plain_floor})"
-plain_prints "$(result ok $((plain_floor + 4)) 0)"
-run "slack 3: floor + 4 fails" plain 1 "more than 3 above the committed floor"
-plain_prints "$(result ok $((plain_floor - 1)) 0)"
-run "slack 3: below the floor still fails" plain 1 "below the committed floor"
+# --- floor file shapes (QA of VEZHA-193): every malformed shape fails closed, with the one message
+floor_case() { # NAME WANT_EXIT WANT_TEXT PRINTF_FORMAT...: a floor file written with printf, plain tier at 120 passed
+  local name=$1 want=$2 text=$3
+  shift 3
+  fresh
+  printf "$@" >"$tmp/t/ci/baselines/test-floor.txt"
+  plain_prints "$(result ok "$plain_floor" 0)"
+  run "floor file: $name" plain "$want" "$text"
+}
+floor_case "a duplicated plain line fails (the comparison would otherwise error out and read as false)" 1 "exactly one 'plain <number>' line" 'plain 100\nplain 120\ndb 40\n'
+floor_case "a duplicated plain line with the same value fails too" 1 "exactly one 'plain <number>' line" 'plain 120\nplain 120\ndb 40\n'
+floor_case "a non-numeric value fails" 1 "exactly one 'plain <number>' line" 'plain abc\ndb 40\n'
+floor_case "a value with trailing letters fails" 1 "exactly one 'plain <number>' line" 'plain 120abc\ndb 40\n'
+floor_case "a zero-padded value fails (0120 would be octal in the arithmetic)" 1 "exactly one 'plain <number>' line" 'plain 0120\ndb 40\n'
+floor_case "an invalid octal value fails (08)" 1 "exactly one 'plain <number>' line" 'plain 08\ndb 40\n'
+floor_case "a value wider than 64 bits fails (it used to pass: the comparison errored out as false)" 1 "exactly one 'plain <number>' line" 'plain 99999999999999999999\ndb 40\n'
+floor_case "a negative value fails" 1 "exactly one 'plain <number>' line" 'plain -5\ndb 40\n'
+floor_case "a decimal value fails" 1 "exactly one 'plain <number>' line" 'plain 120.0\ndb 40\n'
+floor_case "no value fails" 1 "exactly one 'plain <number>' line" 'plain\ndb 40\n'
+floor_case "an empty floor file fails" 1 "exactly one 'plain <number>' line" ''
+floor_case "a commented-out plain line is no line" 1 "exactly one 'plain <number>' line" '# plain 120\ndb 40\n'
+floor_case "CRLF line endings are read" 0 "plain: ${plain_floor} passed" 'plain 120\r\ndb 40\r\n'
+floor_case "no newline at the end of the file" 0 "plain: ${plain_floor} passed" 'db 40\nplain 120'
+floor_case "another tier whose name starts with the tier's is not the tier" 0 "plain: ${plain_floor} passed" 'plain2 999\nplain 120\ndb 40\n'
+floor_case "a trailing comment after the number is allowed" 0 "plain: ${plain_floor} passed" 'plain 120 # the count\ndb 40\n'
+
+# --- the slack: FLOOR_SLACK, default 0 (the mode switch CI uses: 0 on main, 25 on a branch); the boundary is exact
+# and below the floor ALWAYS fails
+for slack in 3 25; do
+  fresh; plain_prints "$(result ok $((plain_floor + slack)) 0)"
+  run "FLOOR_SLACK=$slack: floor + $slack passes" plain 0 "plain: $((plain_floor + slack)) passed (floor ${plain_floor})" FLOOR_SLACK=$slack
+  plain_prints "$(result ok $((plain_floor + slack + 1)) 0)"
+  run "FLOOR_SLACK=$slack: floor + $((slack + 1)) fails" plain 1 "more than $slack above the committed floor" FLOOR_SLACK=$slack
+  plain_prints "$(result ok $((plain_floor - 1)) 0)"
+  run "FLOOR_SLACK=$slack: below the floor still fails" plain 1 "below the committed floor" FLOOR_SLACK=$slack
+  db_prints "$(result ok $((db_floor + slack)) 0)"
+  run "FLOOR_SLACK=$slack: the db tier takes the slack too" db 0 "db: $((db_floor + slack)) passed" FLOOR_SLACK=$slack
+  db_prints "$(result ok $((db_floor - 1)) 0)"
+  run "FLOOR_SLACK=$slack: the db tier below its floor fails" db 1 "below the committed floor" FLOOR_SLACK=$slack
+done
+fresh; plain_prints "$(result ok $((plain_floor + 1)) 0)"
+run "FLOOR_SLACK=0 spelled out: floor + 1 fails" plain 1 "the floor lags" FLOOR_SLACK=0
+run "FLOOR_SLACK empty (an unset CI expression): strict" plain 1 "the floor lags" FLOOR_SLACK=
+run "FLOOR_SLACK=00: strict, not octal trouble" plain 1 "the floor lags" FLOOR_SLACK=00
+plain_prints "$(result ok $((plain_floor + 8)) 0)"
+run "FLOOR_SLACK=08: read as 8, not as invalid octal" plain 0 "plain: $((plain_floor + 8)) passed" FLOOR_SLACK=08
+rm -f "$tmp/args"
+for bad in abc -1 1.5 100 "1 2" 0x10; do
+  plain_prints "$(result ok "$plain_floor" 0)"
+  run "FLOOR_SLACK='$bad' is refused (it must not turn the gate off)" plain 1 "FLOOR_SLACK=" "FLOOR_SLACK=$bad"
+done
+if [ ! -e "$tmp/args" ]; then echo "ok   a bad FLOOR_SLACK stops before cargo runs"; else echo "FAIL a bad FLOOR_SLACK did not stop before cargo"; failures=$((failures + 1)); fi
 
 # --- the real floor file is readable by the real function (the numbers themselves are checked by backend-tests.sh)
 floor_file="$root/ci/baselines/test-floor.txt"

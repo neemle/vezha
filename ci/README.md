@@ -209,7 +209,7 @@ after a normal run, a failed run and a SIGTERM. It also checks that `cargo` is c
 fails ("the floor lags", and the message names the exact line to set), a count below it fails, counts summed over binaries (equal and
 one above), zero tests, no `test result:` line, a failing test, both tiers (a lagging db floor is not excused by the plain tier; a lagging
 plain floor stops the run before the db tier starts), a missing plain line or floor file, and the `agent` line (not this script's
-business). It pins `floor_slack=0` in the real script and, on a copy with `floor_slack=3`, that floor + 3 passes and floor + 4 fails.
+business), every malformed floor file (a duplicated, non-numeric, zero-padded or 20-digit value fails; CRLF is read), and the slack switch: `FLOOR_SLACK` unset or 0 is strict, with 3 and 25 floor + slack passes and floor + slack + 1 fails, below the floor always fails, a non-number or three digits is refused before cargo runs. It pins that the script's default is `FLOOR_SLACK:-0`.
 
 Locally (Linux, or a Linux container with `protoc`; see "Running the scripts locally" for the container form):
 
@@ -247,7 +247,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee; the train-3 gate measured `plain 1167`, `db 901`, `agent 127` at 9d477b2; the train-4 gate measured `plain 1288` (1286 passed and the 2 failures of VEZHA-144, fixed in the gate fix: 1288), `db 977`, `agent 147` at e62bd37, which are the floors now committed; since VEZHA-193 a count ABOVE the floor fails the backend tiers too: the floor is raised in the commit that adds tests, `floor_slack=0` in `backend-tests.sh` is the one named allowance, and the failure prints the line to set; the agent script still only prints the line to raise the floor to). Each tier runs under GNU `timeout`
+`ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee; the train-3 gate measured `plain 1167`, `db 901`, `agent 127` at 9d477b2; the train-4 gate measured `plain 1288` (1286 passed and the 2 failures of VEZHA-144, fixed in the gate fix: 1288), `db 977`, `agent 147` at e62bd37, which are the floors now committed; since VEZHA-193 a count ABOVE the floor fails the backend tiers too: the floor is raised in the commit that adds tests, the allowance is `FLOOR_SLACK` (default 0, strict), and the failure prints the line to set. THE RULE: on main (and the integration / gate branches) the floor equals the exact count; the integrator re-sets the floors in the merge commit after the last merge; any other branch or pull request may lag by at most FLOOR_SLACK (25 per tier, set in `ci.yml`, job `test-backend`), and a tier BELOW its floor fails everywhere. The agent script still only prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT`, 1200 s, and `VEZHA_CI_DB_TIMEOUT`, 2400 s: the database tier passed 1100 tests and took about 22 minutes on a hosted runner, which is why 1200 s timed it out on the run of 1794e329), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
 the workflow also sets `timeout-minutes` on every long step.
@@ -434,7 +434,7 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 | `fmt-agent.txt` | `<diff lines> rustfmt <file>`: the agent is not formatted yet | a file gets more diff lines in `cargo fmt --check`, or a clean file becomes unformatted |
 | `audit-backend.txt`, `audit-agent.txt` | `<RUSTSEC id> <crate>` plus the **reason** as comment lines above it; vulnerabilities, unmaintained, unsound and yanked | an (id, crate) pair is not listed |
 | `banned-crates.txt` | one crate name per line, the reason in the comment lines above it (required) | `Cargo.lock` of the backend or the agent lists the crate (checked by `audit-gate.sh` before `cargo audit`, no network needed) |
-| `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers) and `agent <n>` (the host agent): the passed tests of the tier, raised in the commit that adds tests | a backend tier ran fewer tests than the floor, or more than the floor plus `floor_slack` (0, VEZHA-193), none, or printed no `test result:` line; the agent tier fails only below its floor |
+| `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers) and `agent <n>` (the host agent): the passed tests of the tier, raised in the commit that adds tests | a backend tier ran fewer tests than the floor, or more than the floor plus `FLOOR_SLACK` (0 on main, 25 on a branch, VEZHA-193), none, or printed no `test result:` line; the agent tier fails only below its floor |
 
 ### Policy for `banned-crates.txt` (VEZHA-193)
 
@@ -518,7 +518,7 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
 - **Test floors** (`test-floor.txt`, `agent` included) sum every `test result:` line (doc-tests and multiple
   binaries included). An equal count with different tests is not detected, and the "raise
   the floor" notice did not fail, so the floors lagged; since VEZHA-193 the backend tiers FAIL when the count is
-  more than `floor_slack` (0) above the floor (see "Zero-test floor" above).
+  more than `FLOOR_SLACK` above the floor: 0 on main, 25 on a branch or pull request (see "Zero-test floor" above).
 - **Agent lint coverage** is Linux without the `enigo` feature and without
   `cfg(windows/macos)` code.
 - **Rust version.** `ci/RUST_VERSION` also pins the lint set: a bump changes the clippy and fmt
