@@ -12654,11 +12654,10 @@ async fn create_geo_block_by_user(
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        let user_exists = client
-            .query_opt("SELECT 1 FROM app_users WHERE id = $1", &[&user_id])
+        let user_exists = owner_standing::read_user(client, &user_id)
             .await
             .map_err(|err| db_error("failed to check geo block user", err))?;
-        if user_exists.is_none() {
+        if !user_exists.exists() {
             return Err(ApiError::bad_request(
                 0x0008000D,
                 "user for geo block was not found",
@@ -13113,15 +13112,11 @@ async fn update_user_role(
         let found = {
             let conn = pool.get().await?;
             let client: &tokio_postgres::Client = &conn;
-            client
-                .query_opt(
-                    "SELECT 1 FROM app_users WHERE id = $1 AND deleted_at IS NULL",
-                    &[&user_id],
-                )
+            owner_standing::read_user(client, &user_id)
                 .await
                 .map_err(|e| db_error("failed to read user for role change", e))?
         };
-        if found.is_none() {
+        if !found.is_live() {
             return Err(ApiError::not_found(0x0008001E, "user not found"));
         }
     } else {
@@ -13201,14 +13196,10 @@ async fn target_is_platform_admin(state: &AppState, target: Uuid) -> Result<bool
     if let Some(ref pool) = state.business_db {
         let conn = pool.get().await?;
         let client: &tokio_postgres::Client = &conn;
-        let row = client
-            .query_opt(
-                "SELECT is_admin FROM app_users WHERE id = $1 AND deleted_at IS NULL",
-                &[&target],
-            )
+        let standing = owner_standing::read_user(client, &target)
             .await
             .map_err(|e| db_error("failed to read user role", e))?;
-        if row.is_some_and(|row| row.get::<_, bool>("is_admin")) {
+        if standing.is_live() && standing.is_admin {
             return Ok(true);
         }
     }
@@ -13286,16 +13277,10 @@ async fn customer_is_actionable(
 ) -> Result<bool, ApiError> {
     let conn = pool.get().await?;
     let client: &tokio_postgres::Client = &conn;
-    let sql = if customers_only {
-        "SELECT 1 FROM app_users WHERE id = $1 AND deleted_at IS NULL AND is_admin = FALSE"
-    } else {
-        "SELECT 1 FROM app_users WHERE id = $1 AND deleted_at IS NULL"
-    };
-    let row = client
-        .query_opt(sql, &[&customer_id])
+    let standing = owner_standing::read_user(client, &customer_id)
         .await
         .map_err(|e| db_error(what, e))?;
-    Ok(row.is_some())
+    Ok(standing.is_live() && !(customers_only && standing.is_admin))
 }
 
 /// Block a customer (VEZHA-80, an orchestrator default pending the owner's veto; TESTING.md
@@ -16492,17 +16477,6 @@ async fn stream_historical_metrics(
         user_id,
         SessionRecheck::RemoteControl {
             server_id: server_uuid,
-    require_user_with(state, token, PausedRule::Refuse).await
-}
-
-/// The one authenticated-request entry point (VEZHA-91): the user of the access token, then the
-/// standing check under `paused` (`PausedRule::Refuse` for every request, `Allow` for
-/// `GET /api/auth/me` alone).
-async fn require_user_with(
-    state: &AppState,
-    token: &str,
-    paused: PausedRule,
-) -> Result<AuthContext, ApiError> {
             auth,
         },
     );
@@ -16518,6 +16492,17 @@ async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthConte
 }
 
 async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
+    require_user_with(state, token, PausedRule::Refuse).await
+}
+
+/// The one authenticated-request entry point (VEZHA-91): the user of the access token, then the
+/// standing check under `paused` (`PausedRule::Refuse` for every request, `Allow` for
+/// `GET /api/auth/me` alone).
+async fn require_user_with(
+    state: &AppState,
+    token: &str,
+    paused: PausedRule,
+) -> Result<AuthContext, ApiError> {
     let user = ensure_oidc_user_for_access_token(state, token, InvitationAcceptance::Skip).await?;
     reject_by_standing(state, &user.id, paused).await?;
     Ok(AuthContext {

@@ -101,6 +101,19 @@ pub(crate) struct OwnerStanding {
     pub(crate) is_admin: bool,
 }
 
+impl OwnerStanding {
+    /// There is an `app_users` row for the id, deleted or not.
+    pub(crate) fn exists(self) -> bool {
+        self.state != OwnerState::Missing
+    }
+
+    /// There is an `app_users` row and it is not deleted (`deleted_at IS NULL`): the row a
+    /// platform admin's role change, block, unblock and delete act on (VEZHA-80, 84, 88).
+    pub(crate) fn is_live(self) -> bool {
+        !matches!(self.state, OwnerState::Missing | OwnerState::Deleted)
+    }
+}
+
 /// The columns every lookup returns, all prefixed `owner_` so that a caller that joins `app_users`
 /// into a statement of its own (the policy refresh, whose `servers` row has its own
 /// `platform_paused`) cannot collide with them; `owner_row_id` is NULL when the join found no
