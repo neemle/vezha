@@ -15086,8 +15086,13 @@ async fn list_server_license_assignments(
 ///
 /// * `new_assignment` inserts the assignment FROM the licence's row, so a licence id that does
 ///   not exist inserts nothing (the check of the licence's existence lives in the statement; a
-///   platform admin is not asked whose licence it is). It activates on the day after the
-///   DATABASE's today, the date the licence checks use (VEZHA-180).
+///   platform admin is not asked whose licence it is). It activates on the DATABASE's today
+///   (`CURRENT_DATE`, the date the licence checks use, VEZHA-180) and not on the day after
+///   (VEZHA-76, an orchestrator default pending the owner's veto, see TESTING.md): the resolver
+///   reads `deactivated_at IS NOT NULL` as "out of force" with no date comparison, so the
+///   previous assignment, closed with `CURRENT_DATE` below, stops licensing the server today
+///   and the new one licenses it from today: exactly one in force, no gap day, no overlap day.
+///   To revert, put `CURRENT_DATE + 1` back here (the old one-day gap returns).
 /// * `released` deactivates the server's current assignments (`deactivated_at = CURRENT_DATE`)
 ///   only when `new_assignment` produced its row. It does not see the row inserted above (a
 ///   statement has one snapshot). An error anywhere, a failing insert included, undoes the
@@ -15104,7 +15109,7 @@ async fn list_server_license_assignments(
 const ASSIGN_LICENSE_SQL: &str = concat!(
     "WITH new_assignment AS ( \
        INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) \
-       SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE + 1 FROM licenses l WHERE l.id = $2::uuid \
+       SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE FROM licenses l WHERE l.id = $2::uuid \
        RETURNING id, server_id, license_id, activates_at, deactivated_at \
      ), released AS ( \
        UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE \

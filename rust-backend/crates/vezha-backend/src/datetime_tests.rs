@@ -1511,7 +1511,7 @@ async fn check_licence_labels_in(zone: &str) -> bool {
             assert_eq!(row["isPending"], pending, "{ctx}: {path}: {what}: {row}");
         }
     }
-    // assigning a licence from the web: it activates on the database's tomorrow, pending
+    // assigning a licence from the web: it activates on the database's TODAY, in force and not pending (VEZHA-76; it was tomorrow and pending)
     let assigned = call(
         &built,
         admin,
@@ -1527,8 +1527,8 @@ async fn check_licence_labels_in(zone: &str) -> bool {
         assigned.text()
     );
     let assigned = assigned.json();
-    assert_eq!(assigned["activatesAt"], tomorrow, "{ctx}: {assigned}");
-    assert_eq!(assigned["isPending"], true, "{ctx}: {assigned}");
+    assert_eq!(assigned["activatesAt"], today, "{ctx}: {assigned}");
+    assert_eq!(assigned["isPending"], false, "{ctx}: {assigned}");
 
     scalar(&built, "SELECT CURRENT_DATE::text").await == today
 }

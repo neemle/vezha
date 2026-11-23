@@ -4187,8 +4187,8 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
         fixture.id("license_id").to_string(),
         fixture.id("spare_license_id").to_string(),
     );
-    let tomorrow = scalar(&built, "SELECT (CURRENT_DATE + 1)::text").await;
-    // A closed historical row, a pending row (activates tomorrow, never active yet) and a row on
+    let today = scalar(&built, "SELECT CURRENT_DATE::text").await;
+    // A closed historical row, the row of step 1 below (VEZHA-76: it activates today, so it is in force at once and never pending) and a row on
     // another server of the cluster; web also has its one active assignment of the fixture.
     run_sql(
         &built,
@@ -4203,7 +4203,7 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
     let history_before = scalar(&built, history_row).await;
 
     // 1. The SAME licence again (the one the server holds): closed today, a new row active from
-    //    tomorrow, same licence id; the response is the new row.
+    //    TODAY (VEZHA-76: no gap day, the old one stopped licensing today), same licence id; the response is the new row.
     let again = call(
         &built,
         Some(Who::Owner),
@@ -4219,9 +4219,9 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
         again["serverId"],
         fixture.id("server_id").to_string().as_str()
     );
-    assert_eq!(again["activatesAt"], tomorrow.as_str());
+    assert_eq!(again["activatesAt"], today.as_str());
     assert_eq!(again["deactivatedAt"], serde_json::Value::Null);
-    assert_eq!(again["isPending"], true, "{again}");
+    assert_eq!(again["isPending"], false, "{again}");
     assert_eq!(
         scalar(
             &built,
@@ -4261,7 +4261,7 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
         "the row inserted by the statement is not the row it closes"
     );
 
-    // 2. A pending row (the one step 1 made: it starts tomorrow) is closed too, history rows are
+    // 2. The row step 1 made (it activates today and is in force) is closed too, history rows are
     //    not touched, no other server's row changes.
     let pending = call(
         &built,
@@ -4281,11 +4281,11 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
         .await,
         "1"
     );
-    // the one the previous call made (activates tomorrow, never active) is closed, with today
+    // the one the previous call made (activates today) is closed, with today
     assert_eq!(
         scalar(
             &built,
-            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}' AND activates_at = CURRENT_DATE + 1 AND deactivated_at = CURRENT_DATE"
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}' AND activates_at = CURRENT_DATE AND deactivated_at = CURRENT_DATE"
         )
         .await,
         "1",
@@ -4327,7 +4327,7 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
     )
     .await;
     assert_eq!(fresh.status, StatusCode::CREATED, "{}", fresh.text());
-    assert_eq!(fresh.json()["activatesAt"], tomorrow.as_str());
+    assert_eq!(fresh.json()["activatesAt"], today.as_str());
     assert_eq!(
         scalar(
             &built,
@@ -4347,7 +4347,7 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
     assert_eq!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, web_rows);
 
     // 4. A licence that starts in the future (and a short one that has ended): the assignment
-    //    date does not read the licence's dates, as before: it is "tomorrow" either way.
+    //    date does not read the licence's dates, as before: it is today either way (VEZHA-76).
     run_sql(
         &built,
         "UPDATE licenses SET start_date = CURRENT_DATE + 30, end_date = CURRENT_DATE + 400 WHERE id = '{spare_license_id}'",
@@ -4362,8 +4362,8 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
     )
     .await;
     assert_eq!(future.status, StatusCode::CREATED, "{}", future.text());
-    assert_eq!(future.json()["activatesAt"], tomorrow.as_str());
-    assert_eq!(future.json()["isPending"], true);
+    assert_eq!(future.json()["activatesAt"], today.as_str());
+    assert_eq!(future.json()["isPending"], false);
     assert_eq!(
         scalar(
             &built,
@@ -4387,7 +4387,7 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
     )
     .await;
     assert_eq!(ended.status, StatusCode::CREATED, "{}", ended.text());
-    assert_eq!(ended.json()["activatesAt"], tomorrow.as_str());
+    assert_eq!(ended.json()["activatesAt"], today.as_str());
 
     // 5. NOT checked here as a defect, recorded: a paused, cancelled or soft-deleted licence is
     //    accepted exactly as before (no condition on those columns in the old route either).
@@ -4419,6 +4419,197 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
         }
         assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, spare);
     }
+}
+
+/// VEZHA-76 (berserk, an orchestrator default pending the owner's veto; TESTING.md "Licence
+/// assignment: no gap day"). The plain tier: the new assignment activates on the database's
+/// today and not the day after, and the old ones are still closed with the same date, so the
+/// two dates agree (the resolver reads `deactivated_at IS NOT NULL` with no date comparison).
+#[test]
+fn the_new_assignment_activates_today_and_the_old_ones_close_today() {
+    let sql = crate::ASSIGN_LICENSE_SQL;
+    assert!(
+        sql.contains("SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE FROM licenses l"),
+        "the new assignment starts on the database's today: {sql}"
+    );
+    assert!(
+        !sql.contains("CURRENT_DATE + 1") && !sql.contains("CURRENT_DATE+1"),
+        "no day after: that was the one-day gap: {sql}"
+    );
+    assert!(
+        sql.contains("SET deactivated_at = CURRENT_DATE"),
+        "the old assignments close with the same date: {sql}"
+    );
+}
+
+/// VEZHA-76. The day boundary, on DATABASE dates only (no wall clock: every date is read from or
+/// written relative to the database's own `CURRENT_DATE`). Web holds the fixture's `Total`
+/// licence A (from 2020); assigning the `Level360` licence B and then A again must leave the
+/// server with EXACTLY ONE assignment in force on today AND on tomorrow (no gap day, no overlap
+/// day), and the resolver (`load_licence_of_server`, which judges by the database's date) must
+/// give B's level at once, then A's, with the licence's own end date. Before the change the
+/// resolver answered "no licence" for the day (the ingest gate said Ignore).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow() {
+    use crate::licence_resolver::Level;
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let server = fixture.id("server_id");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    let probe = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha76-boundary",
+    )
+    .await
+    .expect("connect the probe");
+    // How many assignments of web are in force on the database's day `CURRENT_DATE + n`, and
+    // which licences: begun (`activates_at <= day`) and not deactivated.
+    let in_force_on = |n: i32| {
+        format!(
+            "SELECT coalesce(string_agg(license_id::text, ',' ORDER BY license_id::text), '') \
+             FROM server_license_assignments WHERE server_id = '{{server_id}}' \
+             AND deactivated_at IS NULL AND activates_at <= CURRENT_DATE + {n}"
+        )
+    };
+    let licence_now = || async {
+        let held = crate::grpc_modes::load_licence_of_server(&probe, server)
+            .await
+            .expect("load the licence of the server");
+        (held.judged_on, held.licence)
+    };
+
+    // the starting point: A alone, Total
+    assert_eq!(scalar(&built, &in_force_on(0)).await, total);
+    let (_, held) = licence_now().await;
+    assert_eq!(held.expect("A licenses web").level, Level::Total);
+
+    for (who, to, level, label) in [
+        (Who::Owner, &spare, Level::L360, "A -> B (an owner)"),
+        (Who::ClusterAdmin, &total, Level::Total, "B -> A (an Admin)"),
+        (Who::Admin, &spare, Level::L360, "A -> B (a platform admin)"),
+    ] {
+        let body = format!(r#"{{"licenseId":"{to}"}}"#);
+        let response = call(&built, Some(who), "POST", ASSIGNMENTS, Some(&body)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::CREATED,
+            "{label}: {}",
+            response.text()
+        );
+        // no gap day, no overlap day: exactly the new licence is in force today and tomorrow
+        for n in [0, 1] {
+            assert_eq!(
+                scalar(&built, &in_force_on(n)).await,
+                *to,
+                "{label}: in force on today + {n}"
+            );
+        }
+        // the resolver, which judges by the database's date, reflects the new licence at once
+        let (judged_on, held) = licence_now().await;
+        let held = held.unwrap_or_else(|| {
+            panic!("{label}: the resolver finds no licence in force (a gap day), judged on {judged_on:?}")
+        });
+        assert_eq!(held.level, level, "{label}: the effective level is the new one");
+        assert_eq!(
+            crate::datetime::day_to_string(held.expires_on),
+            "2099-12-31",
+            "{label}: the expiry is the new licence's own end date"
+        );
+        // the row the route made starts on the database's today (no clock in the test)
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT (activates_at = CURRENT_DATE)::text FROM server_license_assignments \
+                     WHERE server_id = '{{server_id}}' AND license_id = '{to}' AND deactivated_at IS NULL"
+                )
+            )
+            .await,
+            "true",
+            "{label}"
+        );
+    }
+}
+
+/// VEZHA-76: a FIRST assignment (the server holds none) and the SAME licence assigned again keep
+/// their meaning: the first one is the only row and is in force today; the same licence again
+/// closes the old row of it and opens a new one, still one in force. Customer-ownership denials
+/// leave the rows untouched (VEZHA-73 is not changed by VEZHA-76).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_force() {
+    use crate::licence_resolver::Level;
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (db_server, total) = (fixture.id("db_server_id"), fixture.id("license_id"));
+    run_sql(
+        &built,
+        "DELETE FROM server_license_assignments WHERE server_id = '{db_server_id}'",
+    )
+    .await;
+    let probe = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "vezha76-first",
+    )
+    .await
+    .expect("connect the probe");
+    let level_of_db_server = || async {
+        crate::grpc_modes::load_licence_of_server(&probe, db_server)
+            .await
+            .expect("load the licence of the server")
+            .licence
+            .map(|l| l.level)
+    };
+    assert_eq!(level_of_db_server().await, None, "no assignment: no licence");
+    let path = "/api/clusters/{cluster_id}/servers/{db_server_id}/license-assignments";
+    let body = format!(r#"{{"licenseId":"{total}"}}"#);
+    for round in 1..=2 {
+        let response = call(&built, Some(Who::Owner), "POST", path, Some(&body)).await;
+        assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+        assert_eq!(
+            level_of_db_server().await,
+            Some(Level::Total),
+            "round {round}: in force at once"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{db_server_id}' AND deactivated_at IS NULL AND activates_at <= CURRENT_DATE"
+            )
+            .await,
+            "1",
+            "round {round}"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{db_server_id}'"
+            )
+            .await,
+            round.to_string(),
+            "round {round}: the old row is kept as history"
+        );
+    }
+    // a licence of another customer is still refused for an owner (VEZHA-73) and changes nothing
+    let rows_before = scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await;
+    let foreign = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{foreign_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.text());
+    assert_eq!(scalar(&built, ALL_ASSIGNMENT_ROWS_OF_WEB).await, rows_before);
 }
 
 /// VEZHA-67 QA: the malformed and the unknown ids, before the statement, change nothing. A

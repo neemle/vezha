@@ -12,7 +12,7 @@ content-type: application/json
   "durationMonths": 12,
   "endDate": "<date>",
   "id": "<uuid-1>",
-  "isPending": true,
+  "isPending": false,
   "level": "Level720",
   "licenseId": "<license-foreign>",
   "serverId": "<server-web>"

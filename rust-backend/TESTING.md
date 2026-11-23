@@ -1142,9 +1142,9 @@ How the runner behaves (details in the `characterization.rs` header):
   serialised: both can insert and both new assignments stay active. Closing it needs a partial
   unique index on `server_license_assignments (server_id) WHERE deactivated_at IS NULL`, a
   migration that first needs the servers that already hold two active assignments cleaned
-  (VEZHA-86); the loser would then get a 500 and nothing written. (2) THE DATE GAP. The old
-  assignments end at `CURRENT_DATE` and the new one starts at `CURRENT_DATE + 1`, so the server
-  has no licence for a day: the owner decision of VEZHA-76 (unchanged here).
+  (VEZHA-86); the loser would then get a 500 and nothing written. (2) THE DATE GAP (CLOSED by VEZHA-76, berserk run 1: the new
+  assignment now starts on `CURRENT_DATE`, see "Licence assignment: no gap day (VEZHA-76)"; the
+  text of this note and of the QA tests below describes the state before it).
   VEZHA-67 QA added three database tests in `http_characterization_clusters_tests.rs`:
   `the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` (the same licence
   again, a pending row closed, closed history rows and every other server's rows byte for byte as
@@ -4540,12 +4540,14 @@ QA of VEZHA-160 (owner notes and what was added). What the hub drops is exactly 
 covers "never licensed", "ends yesterday", "assignment not begun" and "assignment deactivated"), so such a
 server's telemetry is no longer stored either; a joined server is not in that state, because
 `JoinWithOtp` issues the 30-day Total trial in the same statement as the server (proved end to end by
-`a_freshly_joined_server_is_stored_from_its_first_sample`). **Owner decision, not changed here:** the
-user route that assigns a licence to a server (`assign_license_to_server`) deactivates the server's current
-assignments with `deactivated_at = CURRENT_DATE` and activates the new one on `CURRENT_DATE + 1` (the
-server-issue route does the same release with the start date of its request, so a future start leaves the same
-gap); a server that is re-licensed that way is told Ignore (licence reason) until the new assignment begins,
-and since VEZHA-160 the hub holds the agent to it instead of trusting it (the agent already stopped on it).
+`a_freshly_joined_server_is_stored_from_its_first_sample`). **Owner decision, CLOSED for the user route by VEZHA-76
+(berserk run 1, an orchestrator default, see "Licence assignment: no gap day (VEZHA-76)"):** the
+user route that assigns a licence to a server (`assign_license_to_server`) deactivated the server's current
+assignments with `deactivated_at = CURRENT_DATE` and activated the new one on `CURRENT_DATE + 1`, so a server that was
+re-licensed that way was told Ignore (licence reason) for the day; the new one now activates on `CURRENT_DATE` and that
+Ignore gap no longer exists for it. STILL OPEN: the server-issue route does the same release with the start date of its
+request, so a future start leaves the same gap. Since VEZHA-160 the hub holds the agent to the ingest mode instead of
+trusting it (the agent already stopped on it).
 The last sample the hub held before the mode changed stays as the server's latest until the stream ends (a
 refresh that says Ignore does not clear it). QA added: the gate of a stream is
 never replaced by the gate of an OLDER generation (`register_relaying` awaits after it hands the generation
@@ -9141,3 +9143,63 @@ of it), and remove this section.
 Still open (not done by this ticket): a session that is already open when the server is paused or
 its licence lapses is NOT ended (the watchdog re-checks the role gate only); an ingest mode of
 `Ignore` on its own does not refuse; service / container control and prune are not gated.
+
+### Licence assignment: no gap day (VEZHA-76)
+
+**Status of the decision: an ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1, rulebook 0.22). The
+owner never confirmed the date rule of `POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments`
+(`assign_license_to_server`, `ASSIGN_LICENSE_SQL`). Before this change the statement closed the server's current
+assignments with `deactivated_at = CURRENT_DATE` and inserted the new one with `activates_at = CURRENT_DATE + 1`.
+
+What the resolver does (read first, `licence_resolver.rs`): an assignment is out of force as soon as
+`deactivated_at IS NOT NULL` (the column is read as a boolean, the date in it is never compared), and a new one is in force
+when `activates_at <= today`, today being the database's `CURRENT_DATE`. So the old assignment stopped licensing the
+server the moment it was closed and the new one started a day later: the server had NO licence in force for the rest of
+that day (the handshake told the agent Ignore with the reason LicenseExpired; since VEZHA-160 the hub holds a stream to
+it), and the platform-admin server list showed no active licence.
+
+The default chosen: **the new assignment activates on the database's today.**
+
+| What | Before | Now |
+|---|---|---|
+| `server_license_assignments.activates_at` of the new row | `CURRENT_DATE + 1` | `CURRENT_DATE` |
+| `deactivated_at` of the old rows | `CURRENT_DATE` | `CURRENT_DATE` (unchanged: the resolver reads it as "out of force from now", so the old one is out today, the new one is in today: exactly one in force, no gap day, no overlap day) |
+| response `activatesAt` / `isPending` | tomorrow / `true` | today / `false` |
+| first assignment (no previous) | in force from tomorrow | in force from today |
+| the same licence again | old row closed, new row from tomorrow | old row closed, new row from today |
+| ownership checks (VEZHA-73), platform-admin override, audit row (VEZHA-82/194), one statement (VEZHA-67) | | unchanged |
+| the server-issue route (`issue_license_to_server`) | closes the old ones with `CURRENT_DATE`, new one from the licence's start date | unchanged (a future start date still leaves a gap: STILL OPEN) |
+| swagger | | unchanged (pin 100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`) |
+
+The VEZHA-160 consequence is CLOSED for this route: a server re-licensed through the web API is no longer told Ignore
+for the day (the next policy refresh, at most 30 s later, tells the agent the new licence).
+
+Where: `ASSIGN_LICENSE_SQL` in `main.rs`, the one `CURRENT_DATE` of its `new_assignment` step (and its doc comment).
+
+**Pins flipped deliberately** (all pins that showed the gap): in `http_characterization_clusters_tests.rs`,
+`the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` (the new row's `activatesAt` is today in
+the four places it was tomorrow, `isPending` `true` -> `false` twice, the "closed pending row" lookup now reads
+`activates_at = CURRENT_DATE`); in `datetime_tests.rs`, `check_licence_labels_in` (the assignment made from the web:
+`activatesAt` today, `isPending` false, in every zone); the snapshots `clusters_servers/assign_license_as_owner.snap` and
+`clusters_servers/assign_a_licence_of_another_customer_as_platform_admin_is_accepted.snap` (`isPending` `true` ->
+`false`; `activatesAt` is normalised to `<date>`, so the date itself is pinned by the database tests). The snapshot probe
+"ACTIVE assignments of server web" counts pending rows too and still reads 1 -> 1.
+
+**New tests** (`http_characterization_clusters_tests.rs`): plain tier
+`the_new_assignment_activates_today_and_the_old_ones_close_today` (source pin of the statement); database tier
+`a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow` (A -> B -> A -> B by an owner, an Admin and a
+platform admin: after each, exactly one assignment in force on `CURRENT_DATE` and on `CURRENT_DATE + 1`, and the
+resolver (`load_licence_of_server`, judged by the database's date) returns the new licence's level and expiry at once;
+database dates only, no wall clock) and `a_first_assignment_and_the_same_licence_again_leave_one_licence_in_force` (no
+previous assignment, the same licence twice, a foreign licence still refused).
+
+**How to revert** (if the owner vetoes): in `ASSIGN_LICENSE_SQL` put `CURRENT_DATE + 1` back in the `new_assignment`
+insert (the one-day gap returns), flip the pins and the two snapshots above back (tomorrow, `isPending` true), delete
+the two database tests and the plain source pin, and remove this section (`git revert` of the VEZHA-76 commit does all
+of it). If the owner wants the gap closed differently (for example keep the old assignment in force until the new one
+begins), the new assignment would keep `CURRENT_DATE + 1` and the release would have to be deferred, which needs an
+`ends_at` column or a scheduled release: a migration, not done here.
+
+**Owing** (berserk, settled by the orchestrator): a test for the midnight rollover itself (the database tests read the
+date and would fail only if it moved during the call, like their siblings); a planted failure of the new tests; the same
+fix for the server-issue route with a future start date.
