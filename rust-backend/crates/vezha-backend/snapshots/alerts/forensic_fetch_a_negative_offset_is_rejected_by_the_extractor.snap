@@ -4,9 +4,12 @@ GET /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{re
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
 
 400 Bad Request
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to deserialize query string: offset: invalid digit found in string
+{
+  "code": "0x00FF000E",
+  "error": "the request could not be read"
+}
 
 agent commands the backend relayed over NATS:
   (none)

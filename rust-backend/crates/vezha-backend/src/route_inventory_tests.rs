@@ -388,3 +388,128 @@ fn inventory_extractor_sees_the_known_shape() {
         "a route uses a form the extractor cannot summarise: {inv}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The auxiliary-mode router (VEZHA-64 (10))
+// ---------------------------------------------------------------------------
+
+/// The registrations of `build_aux_router` (the router of the six auxiliary modes), read from
+/// the source with the same extractor as the business router.
+fn aux_inventory() -> String {
+    const END: &str = ".with_state(aux_state)";
+    let start = SOURCE
+        .find("fn build_aux_router(")
+        .expect("build_aux_router in main.rs");
+    let rest = &SOURCE[start..];
+    let begin = rest
+        .find("Router::new()")
+        .expect("Router::new() in the aux router");
+    let end = rest.find(END).expect("with_state") + END.len();
+    inventory_of(&rest[begin..end])
+}
+
+#[test]
+fn aux_router_inventory_is_pinned() {
+    assert_eq!(
+        aux_inventory(),
+        [
+            "route /healthz => get:healthz",
+            "route /api/health => get:healthz",
+            "route /readyz => get:aux_mode_readyz",
+            "route /metrics => get:metrics_empty",
+            "route / => get:aux_mode_info",
+            "with_state aux_state",
+        ]
+        .join("\n"),
+        "the auxiliary router changed; it has no authentication layer, so a new route here is open \
+         to whoever reaches the port (the production stack publishes none)"
+    );
+}
+
+/// What the aux router answers, request by request (no authentication, no fallback, no layer:
+/// an unknown path is the framework's empty 404, a wrong method its empty 405).
+#[tokio::test]
+async fn aux_router_answers_what_it_is_pinned_to() {
+    use crate::{AuxModeCheck, AuxModeState, build_aux_router};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let state = Arc::new(AuxModeState {
+        mode: "alert-evaluator",
+        description: "pinned description",
+        startup_checks: vec![AuxModeCheck {
+            name: "env:X".into(),
+            status: "configured".into(),
+        }],
+    });
+    let send = |method: Method, path: &'static str| {
+        let app = build_aux_router(state.clone());
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let allow = response
+                .headers()
+                .get("allow")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let text = String::from_utf8(
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            (status, allow, text)
+        }
+    };
+    assert_eq!(
+        send(Method::GET, "/healthz").await,
+        (StatusCode::OK, None, "ok".into())
+    );
+    assert_eq!(
+        send(Method::GET, "/api/health").await,
+        (StatusCode::OK, None, "ok".into())
+    );
+    assert_eq!(
+        send(Method::GET, "/readyz").await,
+        (StatusCode::OK, None, "ready".into())
+    );
+    assert_eq!(
+        send(Method::GET, "/metrics").await,
+        (StatusCode::OK, None, String::new())
+    );
+    let (status, _, body) = send(Method::GET, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        info,
+        serde_json::json!({
+            "mode": "alert-evaluator",
+            "description": "pinned description",
+            "startupChecks": [{"name": "env:X", "status": "configured"}],
+        })
+    );
+    // no fallback: everything else is the framework's empty 404; a wrong method is its 405
+    assert_eq!(
+        send(Method::GET, "/api/servers").await,
+        (StatusCode::NOT_FOUND, None, String::new())
+    );
+    assert_eq!(
+        send(Method::GET, "/swagger").await,
+        (StatusCode::NOT_FOUND, None, String::new())
+    );
+    let (status, allow, _) = send(Method::POST, "/healthz").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(allow.as_deref(), Some("GET,HEAD"));
+}

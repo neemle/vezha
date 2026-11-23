@@ -4,6 +4,9 @@ PUT /api/platform-admin/servers/{server_id}/ip-stick-mode
 > body: {}
 
 422 Unprocessable Entity
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to deserialize the JSON body into the target type: missing field `enabled` at line 1 column 2
+{
+  "code": "0x00FF0010",
+  "error": "the request body does not fit the route"
+}

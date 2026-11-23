@@ -243,3 +243,44 @@ pub(crate) async fn authenticate_before_extractor_errors(
         None => response,
     }
 }
+
+/// VEZHA-64 (6): the ONE place that gives a framework rejection (a `text/plain` 400, 415 or 422
+/// of the `Json`, `Query` or `Path` extractor, left as it is by the layer above for a caller who
+/// has a credential) the JSON `{code, error}` envelope of every other answer, with a fixed code
+/// and a fixed text per status. The framework's own text (it names the field, and is owned by a
+/// dependency that may reword it) is dropped. The refusals of the upgrade extractor on the
+/// streaming routes stay as they are (the protocol's answer, see [`UPGRADE_REFUSALS`]). To
+/// revert: remove this layer from `build_router`.
+pub(crate) async fn envelope_extractor_refusals(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let (code, message) = match response.status() {
+        StatusCode::BAD_REQUEST => (
+            crate::codes::ERR_REQUEST_REJECTED_BAD_REQUEST,
+            "the request could not be read",
+        ),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+            crate::codes::ERR_REQUEST_REJECTED_MEDIA_TYPE,
+            "unsupported content type",
+        ),
+        StatusCode::UNPROCESSABLE_ENTITY => (
+            crate::codes::ERR_REQUEST_REJECTED_UNPROCESSABLE,
+            "the request body does not fit the route",
+        ),
+        _ => return response,
+    };
+    if !is_extractor_refusal(&response) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    if UPGRADE_REFUSALS.iter().any(|text| bytes == text.as_bytes()) {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    ApiError {
+        status: parts.status,
+        code,
+        message: message.to_string(),
+        retry_after: None,
+    }
+    .into_response()
+}

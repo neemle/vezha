@@ -1,7 +1,7 @@
 POST /api/auth/login
 > idp: /token issues tokens for a valid user
 > database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
-> body: {"email":"User@Vezha.Test","password":"<secret>"}
+> body: {"email":"Outsider@Vezha.Test","password":"<secret>"}
 
 200 OK
 content-type: application/json

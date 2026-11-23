@@ -1,6 +1,7 @@
-GET /healthzzz
+POST /some-page
 > web root: a directory with index.html, main-3BWOMYVS.js and logo.svg
 
-404 Not Found
+405 Method Not Allowed
+allow: GET, HEAD
 
 <empty body>

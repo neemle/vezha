@@ -2,6 +2,9 @@ POST /api/auth/login
 > body: {not json
 
 400 Bad Request
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Failed to parse the request body as JSON: key must be a string at line 1 column 2
+{
+  "code": "0x00FF000E",
+  "error": "the request could not be read"
+}

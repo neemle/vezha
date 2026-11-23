@@ -1290,6 +1290,9 @@ struct LoginRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RefreshRequest {
+    /// VEZHA-64 (7): `refreshToken` (the wire name of every client so far) and `refresh_token`
+    /// (the snake_case the other request fields use) are both read.
+    #[serde(alias = "refresh_token")]
     refresh_token: String,
 }
 
@@ -3949,13 +3952,7 @@ async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
     // Spawn mode-specific background workers
     spawn_aux_workers(mode).await;
 
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/api/health", get(healthz))
-        .route("/readyz", get(aux_mode_readyz))
-        .route("/metrics", get(metrics_empty))
-        .route("/", get(aux_mode_info))
-        .with_state(aux_state.clone());
+    let app = build_aux_router(aux_state.clone());
 
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -3966,6 +3963,20 @@ async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .with_context(|| format!("auxiliary mode {mode_name} terminated with error"))
+}
+
+/// The router of the six auxiliary modes (VEZHA-64 (10): its own function so that the route
+/// inventory and the characterisation tests can build it without binding a port). It has no
+/// authentication, no CSRF guard and no client-address layer: the aux ports are not published
+/// by the production stack.
+fn build_aux_router(aux_state: Arc<AuxModeState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/health", get(healthz))
+        .route("/readyz", get(aux_mode_readyz))
+        .route("/metrics", get(metrics_empty))
+        .route("/", get(aux_mode_info))
+        .with_state(aux_state)
 }
 
 async fn spawn_aux_workers(mode: ServiceMode) {
@@ -4610,9 +4621,15 @@ fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
     // body or query that does not fit) with the route's own 401 when the caller has no valid
     // credential, so that nothing about the shape of the API is told before authentication.
     let client_ip_policy = state.client_ip.clone();
+    //
+    // VEZHA-64 (6): the layer right outside it gives what is left of a framework rejection (an
+    // authenticated caller's 400 / 415 / 422) the JSON `{code, error}` envelope.
     app.layer(axum::middleware::from_fn_with_state(
         state.clone(),
         auth_first::authenticate_before_extractor_errors,
+    ))
+    .layer(axum::middleware::from_fn(
+        auth_first::envelope_extractor_refusals,
     ))
     .layer(axum::middleware::from_fn(csrf_guard))
     .layer(axum::middleware::from_fn_with_state(
@@ -5383,9 +5400,12 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str
 }
 
 async fn serve_agent_download(
+    State(state): State<Arc<AppState>>,
     axum::extract::Path(filename): axum::extract::Path<String>,
 ) -> Response {
-    agent_download_response(Path::new(AGENT_BINARY_DIR), &filename).await
+    // VEZHA-64 (8): the directory of the state (`AppConfig.agent_binary_dir`, the one the
+    // checksums and the upgrade sidecars are read from), not the literal of the image.
+    agent_download_response(&state.agent_binary_dir, &filename).await
 }
 
 /// The size of one read of an agent binary being served.
@@ -5465,7 +5485,16 @@ async fn serve_metrics(
     // user/server/cluster counts and per-server gauges to anyone with
     // network reach.  Static `PROMETHEUS_BEARER_TOKEN` env var lets
     // the scraper authenticate without an OIDC round-trip.
-    let _ctx = require_prometheus_auth(&headers, &state).await?;
+    let ctx = require_prometheus_auth(&headers, &state).await?;
+    // VEZHA-64 (1): the exposition carries global counts (users, servers, clusters, per-server
+    // gauges), so it is for a platform admin or the static scrape token (which
+    // `require_prometheus_auth` answers as an admin context), not for any signed-in user.
+    if !ctx.is_admin {
+        return Err(ApiError::forbidden(
+            codes::ERR_METRICS_ADMIN_ONLY,
+            "metrics are for platform administrators",
+        ));
+    }
 
     // Update connected agents gauge from AgentHub
     let agent_count = state.agent_hub.connected_count().await;
@@ -5533,8 +5562,9 @@ async fn metrics_empty() -> (StatusCode, &'static str) {
 }
 
 fn should_expose_swagger_ui() -> bool {
-    let value = first_present_env(&["produnction", "production", "PRODUNCTION", "PRODUCTION"])
-        .unwrap_or_default();
+    // VEZHA-64 (9): the same four spellings as `AppConfig` (`PRODUCTION_KEYS`: the real key and
+    // the legacy `produnction` typo that `docker-compose.yml` still passes and tests pin).
+    let value = first_present_env(PRODUCTION_KEYS).unwrap_or_default();
     !is_truthy_env_flag(&value)
 }
 
@@ -5658,13 +5688,11 @@ async fn refresh_cookie(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
-    // Deliberately not rate-limited (TASK-039-G originally applied a 1
-    // request / 5s / route / IP throttle here). The auth_refresh_token
-    // cookie is HttpOnly + SameSite=Strict and signed by Keycloak,
-    // so an attacker without it can't drive this endpoint, and rate
-    // limiting failed legitimate flows: silent refresh from multiple
-    // open tabs hitting the endpoint within a 5-second window would
-    // permanently 429 every tab but one until reload.
+    // VEZHA-64 (5): limited again, but with a burst (`auth_rate_limit_allowance`), not the 1
+    // request / 5s / route / IP of TASK-039-G, which 429'd every tab but one of a silent refresh
+    // from several open tabs. The cookie is HttpOnly + SameSite=Strict and signed by the
+    // provider, so the limit only bounds what an address can drive through the provider.
+    enforce_auth_rate_limit(&headers, "refresh-cookie")?;
     let refresh_token = extract_cookie_token(&headers, "auth_refresh_token")
         .ok_or_else(|| ApiError::unauthorized(0x00010026, "missing refresh cookie"))?;
     let payload = RefreshRequest {
@@ -5688,8 +5716,10 @@ async fn refresh_cookie(
 /// TASK-040-K — clear the httpOnly auth cookies. Must be called
 /// from the SPA before navigating to Keycloak's end-session endpoint
 /// because the SPA can't clear httpOnly cookies itself.
-async fn logout() -> (HeaderMap, StatusCode) {
-    (clear_auth_cookies(), StatusCode::NO_CONTENT)
+async fn logout(headers: HeaderMap) -> Result<(HeaderMap, StatusCode), ApiError> {
+    // VEZHA-64 (5): counted in the burst bucket of the address like the other cookie routes.
+    enforce_auth_rate_limit(&headers, "logout")?;
+    Ok((clear_auth_cookies(), StatusCode::NO_CONTENT))
 }
 
 async fn auth_me(
@@ -5736,13 +5766,22 @@ async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResp
     let oidc = &state.oidc;
     let mut form = vec![
         ("grant_type".to_string(), "password".to_string()),
-        ("username".to_string(), email),
+        ("username".to_string(), email.clone()),
         ("password".to_string(), payload.password.clone()),
         ("scope".to_string(), oidc.scope.clone()),
     ];
+    let submitted_email = email;
     let token_response = exchange_oidc_token(oidc, &mut form, "invalid credentials").await?;
-    let user = ensure_oidc_user_for_access_token(
+    // VEZHA-64 (3): the identity the provider vouches for must be the one the caller named. A
+    // mismatch (case-insensitive) is refused exactly like bad credentials, before anything is
+    // stored or any invitation is accepted for the other identity.
+    let profile = fetch_oidc_profile(oidc, &token_response.access_token).await?;
+    if !profile.email.trim().eq_ignore_ascii_case(&submitted_email) {
+        return Err(ApiError::unauthorized(0x00010019, "invalid credentials"));
+    }
+    let user = ensure_oidc_user_for_profile(
         state,
+        &profile,
         &token_response.access_token,
         InvitationAcceptance::AtSignIn,
     )
@@ -5778,18 +5817,14 @@ struct OidcExchangeResponse {
 
 async fn oidc_exchange(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     Json(payload): Json<OidcExchangeRequest>,
 ) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
-    // Deliberately not rate-limited. The `code` is a single-use,
-    // short-lived Keycloak-signed token: brute-forcing it is
-    // pointless (signature won't validate, and it expires in
-    // seconds). The previous 1-request-per-5-seconds throttle
-    // permanently broke legitimate flows: a redirect loop, a
-    // back-button retry, or two tabs racing to log in would all
-    // burn through the window in <5s and then 429 forever, since
-    // every loop iteration sits within the rate-limit interval of
-    // the previous one.
+    // VEZHA-64 (5): limited with a burst (`auth_rate_limit_allowance`), not the 1 request / 5 s
+    // that permanently broke a redirect loop, a back-button retry or two tabs racing to log in.
+    // The `code` is a single-use, short-lived provider-signed token; the limit only bounds what
+    // an address can drive through the provider.
+    enforce_auth_rate_limit(&headers, "oidc-exchange")?;
     if payload.code.trim().is_empty() || payload.code_verifier.trim().is_empty() {
         return Err(ApiError::bad_request(
             0x00010025,
@@ -6145,15 +6180,26 @@ async fn ensure_oidc_user_for_access_token(
     token: &str,
     acceptance: InvitationAcceptance,
 ) -> Result<User, ApiError> {
+    let profile = fetch_oidc_profile(&state.oidc, token).await?;
+    ensure_oidc_user_for_profile(state, &profile, token, acceptance).await
+}
+
+/// `ensure_oidc_user_for_access_token` for a profile the caller already read (the login reads it
+/// first to compare the identity with the submitted e-mail before anything is stored).
+async fn ensure_oidc_user_for_profile(
+    state: &AppState,
+    profile: &OidcUserInfoResponse,
+    token: &str,
+    acceptance: InvitationAcceptance,
+) -> Result<User, ApiError> {
     let oidc = &state.oidc;
-    let profile = fetch_oidc_profile(oidc, token).await?;
 
     let synced = if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        ensure_oidc_user_db(client, oidc, &profile, token, acceptance).await?
+        ensure_oidc_user_db(client, oidc, profile, token, acceptance).await?
     } else {
-        ensure_oidc_user_in_memory(state, &profile, token).await?
+        ensure_oidc_user_in_memory(state, profile, token).await?
     };
     let OidcUserSync {
         user: stored,
@@ -16836,12 +16882,32 @@ const AUTH_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(5);
 /// concurrent unique-IP login traffic.
 const AUTH_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
 
+/// The bucket of one `(route, client)`: when its window opened and how many requests it let in.
+type AuthRateBucket = (Instant, u32);
+
 static AUTH_RATE_LIMIT: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<(&'static str, String), Instant>>,
+    std::sync::Mutex<HashMap<(&'static str, String), AuthRateBucket>>,
 > = std::sync::OnceLock::new();
 
-fn auth_rate_limit_map() -> &'static std::sync::Mutex<HashMap<(&'static str, String), Instant>> {
+fn auth_rate_limit_map()
+-> &'static std::sync::Mutex<HashMap<(&'static str, String), AuthRateBucket>> {
     AUTH_RATE_LIMIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The bucket a request without a resolved address is counted in: every such request shares it
+/// (VEZHA-64 (5): the limiter fails CLOSED, a caller that cannot be told apart is not exempt).
+const AUTH_RATE_UNKNOWN_CLIENT: &str = "unknown";
+
+/// Requests one client may make per [`AUTH_RATE_LIMIT_WINDOW`] on `route`. The password-bearing
+/// routes (`login`, `register`, `refresh`) keep the one request per window. The three cookie-flow
+/// routes added by VEZHA-64 (`refresh-cookie`, `oidc-exchange`, `logout`) take a burst: several
+/// open tabs silently refresh at once and a redirect loop retries within seconds, which a limit
+/// of one per window broke before (the reason they were left out).
+fn auth_rate_limit_allowance(route: &str) -> u32 {
+    match route {
+        "refresh-cookie" | "oidc-exchange" | "logout" => 20,
+        _ => 1,
+    }
 }
 
 /// Enforce 1-request-per-AUTH_RATE_LIMIT_WINDOW per (route, client_ip).
@@ -16853,13 +16919,14 @@ fn auth_rate_limit_map() -> &'static std::sync::Mutex<HashMap<(&'static str, Str
 /// peer, or the `TRUSTED_PROXY_COUNT`th entry from the right of
 /// `X-Forwarded-For` (never a value the caller chose; VEZHA-209).
 ///
-/// Falls open if there is no address (no peer information, which a served
-/// connection always has; only a request that did not come over a socket,
-/// as in the in-process tests, lacks it) - defensive: better to let a
-/// request through than to hard-block all unauthenticated traffic.
+/// Fails CLOSED if there is no address (VEZHA-64 (5); it failed open): a request with no peer
+/// information (a served connection always has one; only a request that did not come over a
+/// socket, as in the in-process tests, lacks it) is counted in the one shared `unknown` bucket
+/// of its route, so a path that strips the address gets the strictest treatment, not none.
 fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
-    let Some(ip) = extract_client_ip(headers) else {
-        return Ok(());
+    let client = match extract_client_ip(headers) {
+        Some(ip) => client_ip::throttle_key(&ip),
+        None => AUTH_RATE_UNKNOWN_CLIENT.to_string(),
     };
     let mut map = match auth_rate_limit_map().lock() {
         Ok(g) => g,
@@ -16870,11 +16937,14 @@ fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(
     // Keeps the map bounded without paying eviction cost on every call.
     if map.len() % 100 == 0 {
         let stale = AUTH_RATE_LIMIT_WINDOW * 2;
-        map.retain(|_, t| now.duration_since(*t) < stale);
+        map.retain(|_, (opened, _)| now.duration_since(*opened) < stale);
         // Hard cap as a backstop against an attacker rotating IPs to
         // skip eviction. Drop oldest first.
         while map.len() >= AUTH_RATE_LIMIT_MAX_ENTRIES {
-            let oldest = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone());
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, (opened, _))| *opened)
+                .map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => {
                     map.remove(&k);
@@ -16884,16 +16954,22 @@ fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(
         }
     }
     // IPv6 clients are keyed on their /64 (VEZHA-209); the audit log keeps the full address.
-    let key = (route, client_ip::throttle_key(&ip));
-    if let Some(last) = map.get(&key) {
-        if now.duration_since(*last) < AUTH_RATE_LIMIT_WINDOW {
-            return Err(ApiError::too_many_requests(
-                0x00010013,
-                "rate limit: try again in a few seconds",
-            ));
+    let key = (route, client);
+    let allowance = auth_rate_limit_allowance(route);
+    match map.get_mut(&key) {
+        Some((opened, count)) if now.duration_since(*opened) < AUTH_RATE_LIMIT_WINDOW => {
+            if *count >= allowance {
+                return Err(ApiError::too_many_requests(
+                    0x00010013,
+                    "rate limit: try again in a few seconds",
+                ));
+            }
+            *count += 1;
+        }
+        _ => {
+            map.insert(key, (now, 1));
         }
     }
-    map.insert(key, now);
     Ok(())
 }
 
@@ -17707,18 +17783,17 @@ async fn csrf_guard(
             | axum::http::Method::PATCH
             | axum::http::Method::DELETE,
     );
-    if !unsafe_method || !path.starts_with("/api") || is_csrf_exempt_path(&path) {
+    if !unsafe_method || !path_is_at_or_under(&path, "/api") || is_csrf_exempt_path(&path) {
         return next.run(request).await;
     }
     let headers = request.headers();
     // Only enforce CSRF when the request is using cookie auth.
     // A request with a Bearer Authorization header is a programmatic
     // API consumer (CLI / curl / CI) that isn't subject to CSRF.
+    // VEZHA-64 (4): the cookie is read by its exact name from the parsed `name=value` pairs
+    // (`xauth_token=` is another cookie), as `extract_bearer_token` reads it.
     let using_cookie = headers.get(header::AUTHORIZATION).is_none()
-        && headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.contains("auth_token="));
+        && extract_cookie_token(headers, "auth_token").is_some();
     if !using_cookie {
         return next.run(request).await;
     }
@@ -24157,12 +24232,23 @@ async fn has_cluster_membership_with(
 
 async fn spa_fallback(
     State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
     let path = uri.path();
 
     if is_internal_path(path) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+
+    // VEZHA-64 (2): the shell is a page; only GET and HEAD read it. Any other method on a path
+    // that is not an API route answers 405 instead of the page with a 200.
+    if !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return response;
     }
 
     if let Some(file_path) = resolve_static_file(&state.web_root, path) {
@@ -24177,11 +24263,20 @@ async fn spa_fallback(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
+/// The roots the process answers itself; the SPA fallback never serves the shell under them.
+const INTERNAL_PATH_ROOTS: &[&str] = &["/api", "/swagger", "/metrics", "/healthz"];
+
+/// Is `path` the root or below it, on a path-segment boundary (VEZHA-64 (2): `/apiary` and
+/// `/healthzzz` are not under `/api` and `/healthz`; they are SPA routes).
+fn path_is_at_or_under(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 fn is_internal_path(path: &str) -> bool {
-    path.starts_with("/api")
-        || path.starts_with("/swagger")
-        || path.starts_with("/metrics")
-        || path.starts_with("/healthz")
+    INTERNAL_PATH_ROOTS
+        .iter()
+        .any(|root| path_is_at_or_under(path, root))
 }
 
 fn resolve_static_file(web_root: &Path, request_path: &str) -> Option<PathBuf> {

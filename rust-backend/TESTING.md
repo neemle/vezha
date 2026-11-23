@@ -12346,3 +12346,106 @@ says "69: fixed in VEZHA-145" and points here). The swagger pin (100751 B, sha25
     code of the unified `otps` table (no foreign key can reach it: `otp_type` is polymorphic). No other `otp_type` has
     a server or cluster subject in the code today (`email_verify` belongs to a notification channel); a new type with
     such a subject must be added to `DELETE_SERVER_SQL` / `DELETE_CLUSTER_SQL`.
+
+## VEZHA-64 BERSERK (run 2): the questionable HTTP behaviours of the characterization suite, decided
+
+Entered by the user's explicit command (rulebook 0.22). The ten items of VEZHA-64 each got the decision of the
+orchestrator below. **They are orchestrator defaults, pending the owner's veto**; each says how to revert it. The
+section-701 tests and the 702.1 floor of the new code are DEBT of the run (list at the end); the snapshots and tests
+that the behaviour changes turned red are fixed (plain tier and the five characterization DB cases, run alone).
+
+### Decisions, where they live, how to revert
+
+| # | Decision | Code | Revert |
+|---|---|---|---|
+| 1 | `GET /metrics` needs a platform admin or the static scrape token (`PROMETHEUS_BEARER_TOKEN`, which `require_prometheus_auth` answers as an admin context); any other signed-in user: 403 `0x000A0004` (`codes::ERR_METRICS_ADMIN_ONLY`). The per-user and per-server Prometheus endpoints are NOT changed: they are already scoped (own user, or cluster admin of the server, or admin) and a user scraping their own metrics is their purpose. | `serve_metrics` | delete the `if !ctx.is_admin` block |
+| 2 | The SPA fallback answers GET and HEAD only (405 with `Allow: GET, HEAD` otherwise). The internal-path guard (`/api`, `/swagger`, `/metrics`, `/healthz`) matches on a segment boundary: `/healthzzz` and `/apiary` are SPA routes (index.html 200), `/api`, `/api/x` stay 404. | `spa_fallback`, `is_internal_path`, `path_is_at_or_under` | restore the `starts_with` chain and drop the method check |
+| 3 | Login compares the submitted e-mail (trimmed, case-insensitive) with the identity the IdP returns in userinfo; a mismatch is 401 `0x00010019` `invalid credentials`, like bad credentials, BEFORE the user is synced or an invitation accepted (the profile is read once and handed to `ensure_oidc_user_for_profile`; `ensure_oidc_user_for_access_token` is the unchanged wrapper). | `login_oidc` | drop the comparison in `login_oidc` |
+| 4 | The CSRF guard reads the cookie `auth_token` by exact name from the parsed Cookie pairs (`extract_cookie_token`, non-empty value), and `/api` on a segment boundary. `xauth_token=` no longer triggers it. Owner note: it still does not check that the cookie holds a VALID token (the bearer is validated downstream; an invalid cookie token is a 401 there). | `csrf_guard` | restore `contains("auth_token=")` and `starts_with("/api")` |
+| 5 | VERIFIED: the limiter keys on the address `client_ip::stamp_client_ip` resolved (the `TRUSTED_PROXY_COUNT`th `X-Forwarded-For` entry from the right, else the TCP peer, IPv6 on its /64; VEZHA-209), never on a client-written first entry. NEW: no address fails CLOSED (the shared `unknown` bucket of the route); `refresh-cookie`, `oidc-exchange` and `logout` are counted too, with a burst of 20 per 5 s window (`auth_rate_limit_allowance`; `login`, `register`, `refresh` keep 1 per window). The burst, not 1 per window, because the 1/5 s limit of TASK-039-G is what 429'd every tab but one of a silent refresh and a redirect loop (the reason those routes were left out). | `enforce_auth_rate_limit`, `auth_rate_limit_allowance` | return `Ok(())` for no address; drop the three calls |
+| 6 | Extractor rejections (400, 415, 422; text/plain from `Json`, `Query`, `Path`) answer the JSON `{code,error}` envelope with the fixed codes `0x00FF000E` (400), `0x00FF000F` (415), `0x00FF0010` (422) and a fixed text per status; the framework text (it names the field and changes with a dependency bump) is dropped. ONE layer, `auth_first::envelope_extractor_refusals`, placed just outside the VEZHA-94 layer (so an anonymous caller still gets the route's 401 first). The refusals of the upgrade extractor on the streaming routes (`UPGRADE_REFUSALS`) and the 413 stay as they are. | `auth_first.rs`, `build_router` | remove the layer line from `build_router` |
+| 7 | `POST /api/auth/refresh` accepts `refreshToken` and `refresh_token` (`#[serde(alias)]`). | `RefreshRequest` | drop the alias |
+| 8 | The ticket says "already fixed, verify only": it was NOT. `AppState.agent_binary_dir` (VEZHA-74/225: the checksums and the upgrade sidecars) existed, but `serve_agent_download` still read the literal `/app/downloads`. It now serves from `state.agent_binary_dir` (the `AGENT_BINARY_DIR` constant stays the default of the config). The success path of the download is now reachable in-process with a temp dir: owed test. | `serve_agent_download` | restore `Path::new(AGENT_BINARY_DIR)` |
+| 9 | `should_expose_swagger_ui` now reads the same four spellings as `AppConfig` (`PRODUCTION_KEYS`: the real `PRODUCTION`/`production` AND the legacy typo `produnction`/`PRODUNCTION`). The typo key is KEPT as an alias on purpose: `app_config_tests` and `agent_download_tests` pin it and `docker-compose.yml` still passes `produnction`; a key that only adds spellings can only turn production ON (fail safe). SRI for the unpkg Swagger assets is NOT done (owner note below). | `should_expose_swagger_ui` | |
+| 10 | The aux-mode router is `build_aux_router` (extracted so it can be built without a socket) and is characterised: `route_inventory_tests::aux_router_inventory_is_pinned` and `aux_router_answers_what_it_is_pinned_to`. | `build_aux_router` | |
+
+Swagger pin: NOT touched (100751 B, sha256 `77007a05...ccd8d6b383` LF-normalised): `logout`, the cookie routes and
+the extractor answers can now answer 429 / the new envelope codes, which the spec does not document; the pin
+test still passes. A documentation pass over the spec for these answers is owed (debt below).
+
+### Snapshot rows that flipped (every one deliberate)
+
+`health_auth` (plain tier):
+
+* `metrics_with_user_token`: 200 openmetrics -> 403 `0x000A0004` (1).
+* `spa_answers_post_too` -> RENAMED `spa_post_is_405`: 200 index -> 405 with `allow: GET, HEAD` (2).
+* `spa_internal_prefix_is_matched_by_prefix` -> RENAMED `spa_internal_guard_is_on_a_segment_boundary`: `GET /healthzzz` 404 -> 200 index (2).
+* `csrf_guard_ignores_paths_outside_api`: `POST /some-page` 404 -> 405 (the SPA fallback now refuses the method) (2).
+* `refresh_snake_case_field_is_not_accepted` -> RENAMED `refresh_snake_case_field_is_accepted`: 422 text -> 200 with tokens, the IdP stub now issues (7).
+* `login_malformed_json`, `login_missing_field`, `login_without_body`, `login_without_content_type`,
+  `oidc_exchange_missing_redirect_uri`, `register_rejects_incomplete_body`,
+  `csrf_exempt_register_ignores_the_cookie`, `csrf_exempt_refresh_ignores_the_cookie`,
+  `csrf_exempt_oidc_exchange_ignores_the_cookie` (their vehicle is a 415): text/plain -> the JSON envelope (6).
+* `login_ok_admin`: FIXTURE change, the output is unchanged: the body now names `Admin@Vezha.Test`, the identity the stub issues for the admin (the old body named the user and is refused by (3)).
+* NEW: `login_identity_mismatch_is_refused_like_bad_credentials` (401 `0x00010019`), `spa_apiary_is_a_spa_route` (200 index).
+
+`health_auth` DB cases (run alone with `database_cases_match_their_snapshots`): `db_login_seeded_user`,
+`db_login_blocked_user`, `db_login_deleted_user`: FIXTURE change, the output is unchanged (the body names the seeded
+identity: `Outsider@`, `Blocked@`, `Deleted@Vezha.Test`); `db_metrics_counts_the_seeded_rows` now asks as the platform admin (a plain user is the 403 above).
+
+Other suites (the extractor envelope (6)), text/plain -> JSON, nothing else changed in them:
+`alerts/` create_alert_rule_a_fractional_threshold_is_rejected_by_the_extractor,
+create_alert_rule_missing_fields_is_rejected_by_the_extractor, create_channel_missing_type_is_rejected_by_the_extractor,
+create_group_missing_name_is_rejected_by_the_extractor, forensic_fetch_a_negative_offset_is_rejected_by_the_extractor,
+forensic_start_negative_days_are_rejected_by_the_extractor, forensic_start_without_a_body_is_rejected_by_the_extractor,
+integrity_diff_start_missing_stamp_is_rejected_by_the_extractor, integrity_watch_create_missing_path_is_rejected_by_the_extractor,
+list_incidents_page_must_be_a_number, update_display_name_missing_field_is_rejected_by_the_extractor,
+verify_otp_missing_code_is_rejected_by_the_extractor; `clusters_servers/create_cluster_missing_name`;
+`platform_admin/` cancel_license_without_a_body_is_rejected_by_the_extractor,
+create_global_geo_block_missing_field_is_rejected_by_the_extractor, create_license_missing_duration_is_rejected_by_the_extractor,
+ip_stick_mode_missing_field_is_rejected_by_the_extractor, list_customers_invalid_page_is_rejected_by_the_extractor,
+pause_license_without_a_reason_is_rejected_by_the_extractor, pause_user_snake_case_field_is_rejected;
+`streaming/` historical_stream_non_numeric_interval_is_a_query_error, live_telemetry_invalid_server_id,
+services_invalid_server_id, terminal_invalid_server_id (a path or query refusal that is NOT the upgrade
+extractor's own text). The route inventory snapshot gained one `layer` line.
+
+Tests changed (not snapshots): `auth_first_tests` and `auth_first_qa_tests` (the valid caller's refusal is the
+envelope, `is_text_refusal` accepts it), `channel_config_qa_tests` (the 422 check reads the code),
+`client_ip_tests::http_a_caller_cannot_send_the_internal_address_header` and
+`http_characterization_tests::rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_fails_closed_without_an_address`
+(renamed from `..._fails_open_...`: no address is refused after the first request of the process-global `unknown`
+bucket), `role_refusal_log_tests` (`0x000A0004` is classified NOT_A_ROLE_GATE: a platform-level gate),
+`cluster_owner_deleted_tests` (`ensure_oidc_user_for_profile` listed beside its wrapper).
+
+### Owner notes
+
+* (3) A realm that lets a user sign in with a USERNAME that is not the e-mail is now refused (the field is called
+  `email`; the IdP's userinfo e-mail is compared). Check the realm's `loginWithEmailAllowed` / username policy before
+  shipping; a mismatch is the same 401 as a wrong password.
+* (4) The guard still does not validate the cookie's token (downstream does).
+* (5) With `TRUSTED_PROXY_COUNT` left at 0 behind a proxy every caller shares the proxy's address AND, if the peer is
+  missing, the `unknown` bucket: login is 1 request per 5 s for the whole site. The count is the deployment's setting
+  (`stack/DEPLOY.md`). The `unknown` bucket is process-global and shared with the other routes' labels only by name:
+  each route has its own.
+* (6) The envelope drops the framework text, so a client that showed it (`Failed to deserialize ... missing field`) shows the fixed text now. The frontend was not read for this.
+* (9) SRI: the Swagger UI loads `swagger-ui-dist@5` from unpkg without `integrity`; the `@5` range is not a fixed file, so SRI needs a pinned version (`@5.x.y`) and the hashes of its two files; or serve the assets from the image. NOT done.
+* (1) The per-user Prometheus endpoints still accept any signed-in user for their own `user_id`.
+
+### BERSERK DEBT (what was left untested or off-pattern)
+
+Untested (no test written, the behaviour is only exercised through the snapshots above):
+* (1) the static scrape token on `/metrics` (needs the process-global `PROMETHEUS_BEARER_TOKEN`; the existing UNCOVERED row stays) and its 403 with a DB-backed non-admin; HEAD on `/metrics`.
+* (2) HEAD, PUT, DELETE, PATCH, OPTIONS on the SPA fallback; `/swagger`-style and `/metricsx`, `/api` exact and `/api/` boundaries (only `/apiary`, `/healthzzz` and POST are pinned); the `Allow` header on a path under a static file.
+* (3) the invitation and sync side: a mismatch must store nothing and accept no invitation (asserted only by the order of the code); an IdP userinfo without e-mail; the register path (it logs in with the normalised e-mail, which matches).
+* (4) `xauth_token=`, `auth_token=` empty, `/apiary`, `/api` exact and the cookie among several pairs (no snapshot case: a new `Creds` variant touches six tables of the runner).
+* (5) the shared `unknown` bucket is only asserted loosely (the process-global map is shared with parallel tests); the burst of 20 and its reset after the window need a clock seam; the cookie routes' 429 is untested; the sweep and the entry cap stay untested (as before).
+* (6) 413 and 426 stay text/plain by design and untested as such; the envelope on a HEAD request; the upgrade-refusal exemption on the four streaming routes is covered only by the existing `auth_first_qa_tests`.
+* (7) `refreshToken` AND `refresh_token` both present; the refresh-cookie route is unaffected.
+* (9) `should_expose_swagger_ui` itself (it reads the process environment; only `PRODUCTION_KEYS` through `AppConfig` is covered).
+* (10) the aux router is not run under a mode (the 405 body, HEAD, and `AuxModeState` of a real mode).
+* the swagger spec does not document the new 403/429/envelope answers (the pin test would have to be updated consciously).
+* the frontend: nothing reads the envelope of 400/415/422 yet; not checked.
+
+Not run: the whole DB tier (only `in_memory`/`database_cases_match_their_snapshots` of the five characterization suites, 4 threads) and the db_* tests of `client_ip_tests` / `auth_first_*` that use a database.
+
+Off-pattern or duplicated: the `unknown` bucket label is a literal beside `client_ip::throttle_key`; `is_text_refusal` in `auth_first_qa_tests` and the `leaks` helper both test for "an extractor's refusal" with different rules; the three codes `0x00FF000E/F/10` sit in the `0x00FF` family of "shared" codes, a spec registry is not updated.

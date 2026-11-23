@@ -427,14 +427,13 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
             r#"{"offlineThresholdSeconds":5}"#,
         ))
         .await;
+    // VEZHA-64 (6): the extractor's refusal is the JSON envelope with a fixed code and text
     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(answer.header("content-type"), Some("application/json"));
+    assert_eq!(answer.json()["code"], "0x00FF0010");
     assert_eq!(
-        answer.header("content-type"),
-        Some("text/plain; charset=utf-8")
-    );
-    assert_eq!(
-        answer.text(),
-        "Failed to deserialize the JSON body into the target type: missing field `name` at line 1 column 29"
+        answer.json()["error"],
+        "the request body does not fit the route"
     );
     let answer = app
         .fetch(
@@ -444,21 +443,15 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
         )
         .await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        answer.header("content-type"),
-        Some("text/plain; charset=utf-8")
-    );
-    assert_eq!(
-        answer.text(),
-        "Failed to deserialize query string: page: invalid digit found in string"
-    );
+    assert_eq!(answer.header("content-type"), Some("application/json"));
+    assert_eq!(answer.json()["code"], "0x00FF000E");
     // a plain user on an admin route: authenticated, so the extractor answers (the role gate
     // is the handler's, behind the body): unchanged, see TESTING.md "owner notes" of VEZHA-94
     let answer = app
         .fetch(post(&user, "/api/platform-admin/licenses", "{}"))
         .await;
     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(answer.text().contains("missing field"), "{}", answer.text());
+    assert_eq!(answer.json()["code"], "0x00FF0010", "{}", answer.text());
 
     // and the whole matrix: a valid token is never turned into a 401 by the layer, and the
     // extractor refusals (text/plain 4xx) are still there to be seen
@@ -476,9 +469,10 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
                 let what = format!("{method} {path}{} ({})", input.query, input.label);
                 assert_ne!(answer.status, StatusCode::UNAUTHORIZED, "{what}");
                 if answer.status.is_client_error()
-                    && answer
+                    && (answer
                         .header("content-type")
                         .is_some_and(|value| value.starts_with("text/plain"))
+                        || answer.text().contains("\"0x00FF00"))
                 {
                     refusals += 1;
                 }
@@ -496,10 +490,10 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
 async fn the_public_routes_are_unchanged() {
     let app = TestApp::in_memory().await;
     for (path, body, text) in [
-        ("/api/auth/login", "{}", "missing field `email`"),
-        ("/api/auth/register", "{}", "missing field"),
-        ("/api/auth/refresh", "{}", "missing field"),
-        ("/api/auth/oidc-exchange", "{}", "missing field"),
+        ("/api/auth/login", "{}", "0x00FF0010"),
+        ("/api/auth/register", "{}", "0x00FF0010"),
+        ("/api/auth/refresh", "{}", "0x00FF0010"),
+        ("/api/auth/oidc-exchange", "{}", "0x00FF0010"),
     ] {
         let answer = app
             .fetch(
@@ -511,7 +505,7 @@ async fn the_public_routes_are_unchanged() {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
         assert_eq!(
             answer.header("content-type"),
-            Some("text/plain; charset=utf-8"),
+            Some("application/json"),
             "{path}"
         );
         assert!(answer.text().contains(text), "{path}: {}", answer.text());
