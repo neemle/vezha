@@ -10959,3 +10959,66 @@ Gates (container `s3a-dev`, target `/target/s3a/plain` and `/target/s3a/clip`, 4
 What stage 3 still owes: every item of the plan above (P1-P8, D1-D9, T1-T6 except the three fixed); the `vezha70.rs` and
 `nats_auth_handler_tests.rs` case-level repetition; the fmt line above; a §201.2 Architecture Decision (module identities,
 edge list, declared-interface registry) for the crate, without which the next drift check is manual again.
+
+### Stage 3 refactor r3: P7 (log gate), P2 (Keycloak exchange), test helpers T1 / T2 / T3 / T5
+
+Branch `berserk-s3-r3` (from `c2421d57`), three commits, behaviour, routes, codes and `swagger.json` unchanged.
+
+**P7, one `log_gate` module.** `log_gate.rs` holds the rule "one log line per window, the next one carries the count held back"
+and four small types over it: `Window` (the rule as pure state, with a `burst`), `LogGate` (a mutex around a `Window`, burst 1,
+a `const fn new` so it can be a `static`, the window is the caller's: the old `WarnThrottle`), `IntervalGate` (a `LogGate` that
+owns its window) and `AtomicGate` (the lock-free form on a millisecond clock, `0` = no line yet, the slot claimed by a
+`compare_exchange`). Users: `ReconnectBackoff` and `warn_admin_unverified` and the three gRPC `static`s (`LogGate`, renamed
+from `WarnThrottle`; its three test uses renamed), `RefusalLogLimiter` (its per-key window arithmetic is `Window::admit` with the
+burst; the verdict type and the full-table rule stay), `ingress_guard.rs` (`LineGate` x3 -> `IntervalGate`), `client_ip.rs`
+(`WarnGate` x3 -> `IntervalGate`), `grpc_modes.rs` (`RefusalLogGate` keeps its name, `origin` and `permit`; it is an
+`AtomicGate` plus the origin, the first ms is shifted by 1 because the gate reads 0 as "none"), `nats_auth.rs`
+(`warn_last_ms` / `warn_suppressed` -> one `AtomicGate`; `warn_if_due(last, now, ..)` still takes the value the caller READ, so
+the lost-claim race test of `nats_auth_tests` is unchanged, and `log_gate_tests` has the same race as the gate's own test).
+Removed: `WarnThrottle` (31 lines), `LineGate` (34), `WarnGate` (28), the two atomic bodies of `RefusalLogGate` (25) and of
+`warn_if_due` (13): about 130 lines of production code in five files, against 166 lines of `log_gate.rs` (about 70 of them
+doc) and 122 of tests (11 tests: windows, the burst, the zero burst, per-call windows, the lock-free gate, the lost claim). Log
+text, windows and held-back counts are the old ones. Two tests had to follow the types they pinned: `role_refusal_qa_tests` read
+the tuple inside `seen` (now `Window::counts()`), `tunnel_out_qa_tests` read the `suppressed` atomic (now
+`gate.held_back()`). Left on purpose: `ReconnectBackoff::admit_log` (a delegate, no logic) and the `RefusalLogging` enum (the
+limiter's verdict, asserted by three test files). `nats_auth.rs` now imports `crate::log_gate` (a leaf with no imports of its own),
+the one `crate::` edge of that adapter.
+
+**P2, one `keycloak_exchange`.** `KeycloakFailure` (the transport log line and code, the status log line, code and public text),
+`keycloak_admin_request` (URL from `admin_base_url` + realm, the verb, the bearer, an optional JSON body), `keycloak_exchange`
+(send, map the transport error to 500 `identity provider unavailable`, drain a refused body and log the status only; a status in
+`pass` comes back for the caller, which is how a 404 "already gone" and the 409 of the user creation stay the caller's) and
+`keycloak_json`. The six functions (`get_keycloak_admin_token`, `create_keycloak_user` with both of its calls,
+`keycloak_set_user_enabled`, `keycloak_delete_user`, `keycloak_set_platform_admin_role` with both of its calls,
+`keycloak_user_exists`) describe their failure and call it; every code (`0x00010001` .. `0x00010035`), public text and log
+message is unchanged, a response body is still never read into the log, `"identity provider unavailable"` is written twice (the
+helper and the JSON parse) instead of ten times. Line count is level (+8 in `main.rs`: the struct literals are vertical), the
+duplicated logic is not. Two log-field details moved: the status of a failed admin-token request is now the number (`403`, as in
+every other call) and no longer `403 Forbidden`, and the role-mapping failure line no longer repeats `grant` (the verb of the
+request says it); neither is asserted by a test. This does NOT move the functions out of `main.rs` (`keycloak.rs`, D1): that is
+for the later plan step, now a copy-paste of one block.
+
+**Test helpers.** T1: `Built::exec_sql(label, sql)` in `characterization.rs`; the six free helpers of the report
+(`berserk_s2g2_tests::sql`, `s2_vezha91::sql`, `http_characterization_admin_tests::exec_sql`,
+`http_characterization_clusters_tests::exec_sql`, `http_characterization_alerts_tests::run_sql`,
+`platform_admin_constraint_tests::run_sql`) are one-line forwards (about 85 callers keep their call sites; a failing probe now
+panics with the statement and the error everywhere). T2: `cluster_fixture::in_memory_cluster` / `in_memory_server` replace 6
+`Cluster` and 6 `Server` literals in `cluster_owner_deleted_tests`, `server_role_gate_tests` (3 + 3), `ws_platform_admin_recheck_tests`
+and `ws_session_recheck_tests`. T3: `nats_keyed_tests::child_prelude()` (child process? install the key) replaces the prelude at
+7 sites. T5: `TokenSpec::verified(email)` (6 sites in `vezha70.rs`; its 3 `fixture.auth.<who>.token_spec().email_verified(true)` chains now
+use the existing `token_spec(Who::.., ..)`) and `OidcStub::admin_and_rogue_tokens(email)` (4 sites in `auth_tests` and `auth_admin_sync_tests`).
+Net of the test-helper commit: +150 / -341 lines. Not done: T4 (the one-shot HTTP listeners of `s2_vezha84.rs` as `AdminMode`s: a
+rewrite of a 426-line file), T6 (table-driven assert blocks), the probe helpers on harness structs of T1 (`enrolment_lockout_tests`,
+`grpc_ingress_tests`, `owner_gate_tests`, `grpc_modes/mint_token_tests`, `ws_session_recheck_tests`: no `Built` there, a different
+shape), the `auth_db_outage_tests` / `berserk_s2g2_tests` sign-in chains (T5 remainder, per-file `spec(..)`) and the
+`nats_auth_handler_tests` repeat count.
+
+**Tests run** (container `s3r3-dev`, target `/target/s3r3`, 4 test threads, disposable Postgres `s3r3-pg`): after P7, and again
+after P2 + the helpers (one combined run for those two commits: the commits touch disjoint files): plain tier
+`cargo test --workspace --locked` 1 586 passed (1 575 before; +11 `log_gate_tests`), 0 failed; `clippy-gate.sh backend` "nothing
+new relative to the baseline" (baselines not refreshed); DB tests, alone: `nats_ ingress_guard client_ip grpc_modes::
+http_characterization_admin_tests vezha84 vezha70 auth_`, 195 passed, 0 failed; and, for the suites whose probe helper, fixtures
+or keyed prelude changed, `http_characterization_clusters_tests platform_admin_constraint berserk_s2g2 server_role_gate
+ws_platform_admin_recheck ws_session_recheck cluster_owner_deleted keyed_tunnel http_characterization_alerts_tests`, 305
+passed, 0 failed. `cargo fmt --all --check` clean. No planted failure was added: the stage-2 tests of the regions were the net,
+and none had to change what it asserts.

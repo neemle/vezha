@@ -14,6 +14,7 @@
 //! platform-admin / grant rules shows up in both tables below.
 
 use super::*;
+use crate::cluster_fixture::{in_memory_cluster, in_memory_server};
 use crate::http_harness::TestApp;
 use crate::pg_test_harness::TestDb;
 
@@ -207,40 +208,12 @@ async fn role_gates_follow_the_ladder_without_a_business_database() {
     ];
     {
         let mut store = state.store.write().await;
-        store.clusters.insert(
-            cluster,
-            Cluster {
-                id: cluster,
-                owner_id: owner,
-                name: "c".into(),
-                offline_threshold_seconds: 300,
-                metric_window_config_json: None,
-                selected_charts_json: None,
-                enabled_collectors_json: None,
-                created_at: datetime::now(),
-            },
-        );
-        store.servers.insert(
-            server,
-            Server {
-                id: server,
-                cluster_id: cluster,
-                name: "s".into(),
-                hostname: None,
-                os: None,
-                pinned_ip: None,
-                platform_paused: false,
-                ingest_mode: "Active".into(),
-                alias: None,
-                ip_stick_mode: false,
-                created_at: datetime::now(),
-                agent_version: None,
-                arch: None,
-                last_ip: None,
-                last_seen_at: None,
-                has_gui: None,
-            },
-        );
+        store
+            .clusters
+            .insert(cluster, in_memory_cluster(cluster, owner));
+        store
+            .servers
+            .insert(server, in_memory_server(server, cluster));
         let mut members = HashMap::new();
         for (label, role, expect) in MEMBER_ROLES {
             let id = Uuid::new_v4();
@@ -291,40 +264,12 @@ async fn the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
     );
     {
         let mut store = state.store.write().await;
-        store.clusters.insert(
-            cluster,
-            Cluster {
-                id: cluster,
-                owner_id: owner,
-                name: "c".into(),
-                offline_threshold_seconds: 300,
-                metric_window_config_json: None,
-                selected_charts_json: None,
-                enabled_collectors_json: None,
-                created_at: datetime::now(),
-            },
-        );
-        store.servers.insert(
-            server,
-            Server {
-                id: server,
-                cluster_id: cluster,
-                name: "s".into(),
-                hostname: None,
-                os: None,
-                pinned_ip: None,
-                platform_paused: false,
-                ingest_mode: "Active".into(),
-                alias: None,
-                ip_stick_mode: false,
-                created_at: datetime::now(),
-                agent_version: None,
-                arch: None,
-                last_ip: None,
-                last_seen_at: None,
-                has_gui: None,
-            },
-        );
+        store
+            .clusters
+            .insert(cluster, in_memory_cluster(cluster, owner));
+        store
+            .servers
+            .insert(server, in_memory_server(server, cluster));
         store
             .cluster_members
             .insert(cluster, HashMap::from([(viewer, "Viewer".to_string())]));
@@ -380,40 +325,12 @@ async fn the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_text()
     );
     {
         let mut store = state.store.write().await;
-        store.clusters.insert(
-            cluster,
-            Cluster {
-                id: cluster,
-                owner_id: owner,
-                name: "c".into(),
-                offline_threshold_seconds: 300,
-                metric_window_config_json: None,
-                selected_charts_json: None,
-                enabled_collectors_json: None,
-                created_at: datetime::now(),
-            },
-        );
-        store.servers.insert(
-            server,
-            Server {
-                id: server,
-                cluster_id: cluster,
-                name: "s".into(),
-                hostname: None,
-                os: None,
-                pinned_ip: None,
-                platform_paused: false,
-                ingest_mode: "Active".into(),
-                alias: None,
-                ip_stick_mode: false,
-                created_at: datetime::now(),
-                agent_version: None,
-                arch: None,
-                last_ip: None,
-                last_seen_at: None,
-                has_gui: None,
-            },
-        );
+        store
+            .clusters
+            .insert(cluster, in_memory_cluster(cluster, owner));
+        store
+            .servers
+            .insert(server, in_memory_server(server, cluster));
         store.cluster_members.insert(
             cluster,
             HashMap::from([

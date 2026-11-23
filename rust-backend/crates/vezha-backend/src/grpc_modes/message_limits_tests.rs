@@ -205,7 +205,7 @@ async fn a_nats_relayed_frame_over_the_cap_is_dropped_before_queueing() {
 
 /// Frames over the cap can arrive without end on paths that ignore the error (NATS frames,
 /// resize-shaped WebSocket frames): the one `warn!` of the check sits behind the process-wide
-/// `WarnThrottle` (VEZHA-213), so the log gets one line per window with the count it held back,
+/// `LogGate` (VEZHA-213), so the log gets one line per window with the count it held back,
 /// not one line per frame (TL of VEZHA-148; the throttle itself is tested with the JWKS warning).
 /// The refusal is not throttled: every frame over the cap is still refused.
 #[test]

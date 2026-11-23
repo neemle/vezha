@@ -261,12 +261,7 @@ async fn jwks_cache_obeys_the_configured_lifetime() {
 async fn unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
-    let valid = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    let rogue = stub.mint(
-        &TokenSpec::user("a@vezha.test")
-            .admin()
-            .rogue_key_with_its_own_kid(),
-    );
+    let (valid, rogue) = stub.admin_and_rogue_tokens("a@vezha.test");
     assert_eq!(verify_admin_role(&oidc, &valid).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 1);
 
@@ -309,12 +304,7 @@ async fn unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later() {
 async fn failed_forced_refetches_spend_the_unknown_kid_budget_and_keep_the_cache() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
-    let valid = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    let rogue = stub.mint(
-        &TokenSpec::user("a@vezha.test")
-            .admin()
-            .rogue_key_with_its_own_kid(),
-    );
+    let (valid, rogue) = stub.admin_and_rogue_tokens("a@vezha.test");
     assert_eq!(verify_admin_role(&oidc, &valid).await, AdminVerdict::Admin);
     let cached_at = oidc.jwks_cache.read().await.fetched_at;
     assert!(cached_at.is_some());

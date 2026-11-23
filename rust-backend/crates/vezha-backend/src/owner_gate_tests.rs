@@ -1428,7 +1428,7 @@ fn the_gate_is_one_early_call_in_each_entry_point() {
 }
 
 /// Every refusal of an owner who is out is one warning, and a blocked customer's agents retry
-/// every few seconds: the one `warn!` of the gate sits behind the process-wide `WarnThrottle`
+/// every few seconds: the one `warn!` of the gate sits behind the process-wide `LogGate`
 /// (VEZHA-213), so the log gets one line per window with the count it held back, not one line
 /// per refusal (TL of VEZHA-163; the throttle itself is tested with the JWKS warning).
 #[test]

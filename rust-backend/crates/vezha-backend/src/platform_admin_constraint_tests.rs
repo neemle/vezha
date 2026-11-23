@@ -30,17 +30,7 @@ async fn build() -> Built {
 }
 
 async fn run_sql(built: &Built, sql: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "vezha92-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(&fixture.resolve(sql))
-        .await
-        .expect("probe statement");
+    built.exec_sql("vezha92-probe", sql).await;
 }
 
 async fn count(built: &Built, table: &str) -> String {

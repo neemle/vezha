@@ -26,17 +26,7 @@ use crate::{
 
 /// Runs `statement` (with `{name}` ids resolved) on a probe connection of the test's own database.
 pub(super) async fn sql(built: &Built, statement: &str) {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "berserk-s2-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .batch_execute(&fixture.resolve(statement))
-        .await
-        .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    built.exec_sql("berserk-s2-probe", statement).await;
 }
 
 /// The standing of the fixture's outsider, as the four columns the decision reads.

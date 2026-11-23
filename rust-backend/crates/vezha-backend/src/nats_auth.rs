@@ -62,6 +62,8 @@ use rand::RngCore;
 use sha2::Sha256;
 use tracing::{info, warn};
 
+use crate::log_gate::AtomicGate;
+
 /// First bytes of every signed message.
 pub(crate) const ENVELOPE_MAGIC: &[u8; 4] = b"VZN1";
 const TS_LEN: usize = 8;
@@ -169,8 +171,7 @@ pub(crate) struct NatsAuth {
     replay: Mutex<ReplayCache>,
     last_ts: AtomicU64,
     rejected: AtomicU64,
-    warn_last_ms: AtomicU64,
-    warn_suppressed: AtomicU64,
+    warn_gate: AtomicGate,
 }
 
 impl std::fmt::Debug for NatsAuth {
@@ -199,8 +200,7 @@ impl NatsAuth {
             replay: Mutex::new(ReplayCache::new(capacity)),
             last_ts: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
-            warn_last_ms: AtomicU64::new(0),
-            warn_suppressed: AtomicU64::new(0),
+            warn_gate: AtomicGate::new(),
         }
     }
 
@@ -302,7 +302,7 @@ impl NatsAuth {
     /// Messages dropped without a warn since the last warn.
     #[cfg(test)]
     pub(crate) fn warn_suppressed(&self) -> u64 {
-        self.warn_suppressed.load(Ordering::Relaxed)
+        self.warn_gate.held_back()
     }
 
     /// [`NatsAuth::warn_if_due`] for a test (a deterministic interleaving of two droppers).
@@ -314,7 +314,7 @@ impl NatsAuth {
     /// Time of the last warn, ms since the epoch (0: none yet).
     #[cfg(test)]
     pub(crate) fn warn_last_ms(&self) -> u64 {
-        self.warn_last_ms.load(Ordering::Relaxed)
+        self.warn_gate.last_ms()
     }
 
     #[cfg(test)]
@@ -330,8 +330,7 @@ impl NatsAuth {
     fn note_rejection(&self, subject: &str, why: AuthError) {
         self.rejected.fetch_add(1, Ordering::Relaxed);
         let now = now_ms();
-        let last = self.warn_last_ms.load(Ordering::Relaxed);
-        self.warn_if_due(last, now, subject, why);
+        self.warn_if_due(self.warn_gate.last_ms(), now, subject, why);
     }
 
     /// The warn decision, given the time of the last warn as the caller READ it (`last`) and the
@@ -339,19 +338,9 @@ impl NatsAuth {
     /// slot loses the claim and only counts (the lost `compare_exchange`); split out so a test can
     /// hand it the stale value a racing thread would have held.
     fn warn_if_due(&self, last: u64, now: u64, subject: &str, why: AuthError) {
-        if last != 0 && now.saturating_sub(last) < WARN_INTERVAL_MS {
-            self.warn_suppressed.fetch_add(1, Ordering::Relaxed);
+        let Some(suppressed) = self.warn_gate.admit_from(last, now, WARN_INTERVAL_MS) else {
             return;
-        }
-        if self
-            .warn_last_ms
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            self.warn_suppressed.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let suppressed = self.warn_suppressed.swap(0, Ordering::Relaxed);
+        };
         let subject: String = subject.chars().take(SUBJECT_LOG_MAX).collect();
         warn!(
             reason = why.as_str(),

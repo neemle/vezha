@@ -20,6 +20,7 @@ use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
+use log_gate::{LogGate, Window};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -145,6 +146,9 @@ mod live_session_count_tests;
 mod log_filter;
 #[cfg(test)]
 mod log_filter_tests;
+mod log_gate;
+#[cfg(test)]
+mod log_gate_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
@@ -360,11 +364,11 @@ struct PoolHealth {
     unauthenticated_backoff: ReconnectBackoff,
     /// One `ERROR` line of the pool per hold-off window, with the count of the failures it
     /// stands for (VEZHA-251): the line of a reconnect that failed.
-    reconnect_log: WarnThrottle,
+    reconnect_log: LogGate,
     /// The same for the line a CALLER logs when the pool could not hand it a connection
     /// (`PgPool::admit_unavailable_log`): without it every call that is turned away during the
     /// hold-off would add a line of its own.
-    unavailable_log: WarnThrottle,
+    unavailable_log: LogGate,
 }
 
 impl PoolHealth {
@@ -397,8 +401,8 @@ impl PoolHealth {
             stalled: std::sync::atomic::AtomicU64::new(0),
             reconnecting: tokio::sync::Mutex::new(()),
             connect_failures: std::sync::atomic::AtomicU64::new(0),
-            reconnect_log: WarnThrottle::new(),
-            unavailable_log: WarnThrottle::new(),
+            reconnect_log: LogGate::new(),
+            unavailable_log: LogGate::new(),
             backoff,
         })
     }
@@ -534,7 +538,7 @@ impl ReconnectBackoff {
 
     /// Lets `gate` pass one log line per window of this hold-off, by this hold-off's clock:
     /// `Some(held_back)` = log now, `held_back` lines were swallowed since the last one.
-    fn admit_log(&self, gate: &WarnThrottle) -> Option<u64> {
+    fn admit_log(&self, gate: &LogGate) -> Option<u64> {
         gate.admit((self.clock)(), self.window)
     }
 }
@@ -954,7 +958,7 @@ struct OidcConfig {
     /// Bounds the warning `verify_admin_role` logs when it cannot verify a token
     /// (VEZHA-213): while the JWKS endpoint is down EVERY authenticated request
     /// ends there, so an unbounded warning would be one line per request.
-    admin_unverified_warn: Arc<WarnThrottle>,
+    admin_unverified_warn: Arc<LogGate>,
     /// `OIDC_AUDIENCE` (VEZHA-55): when not empty, `verify_admin_role` elevates only a token
     /// whose `aud` contains one of these or whose `azp` is one of these. Empty: not checked.
     audiences: Vec<String>,
@@ -962,37 +966,6 @@ struct OidcConfig {
     jwks_ttl: StdDuration,
     /// The clock the key set's age is read from (a test moves it).
     jwks_clock: Arc<JwksClock>,
-}
-
-/// At most one log line per window, counting what it swallowed (VEZHA-213).
-struct WarnThrottle {
-    /// When the last line was let through, and how many were held back since.
-    state: std::sync::Mutex<(Option<Instant>, u64)>,
-}
-
-impl WarnThrottle {
-    const fn new() -> Self {
-        Self {
-            state: std::sync::Mutex::new((None, 0)),
-        }
-    }
-
-    /// `Some(held_back)` when the caller should log now (`held_back` lines were
-    /// swallowed since the previous one), `None` when this one is swallowed.
-    fn admit(&self, now: Instant, window: StdDuration) -> Option<u64> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match state.0 {
-            Some(last) if now.saturating_duration_since(last) < window => {
-                state.1 += 1;
-                None
-            }
-            _ => {
-                let held_back = state.1;
-                *state = (Some(now), 0);
-                Some(held_back)
-            }
-        }
-    }
 }
 
 /// One "could not verify the admin role" warning per this long (VEZHA-213).
@@ -2466,6 +2439,80 @@ fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {
     }
 }
 
+/// How one exchange with the Keycloak admin API fails: what is logged and what the caller is
+/// told, for the two ways it can go wrong (BERSERK run 1, stage 3, P2: this was written out in
+/// each of the calls below). Every answer is a 500 and the text is public: the log line
+/// names the call, never a body (see [`keycloak_exchange`]).
+struct KeycloakFailure {
+    /// Logged when no answer came (connection, timeout).
+    transport_log: &'static str,
+    transport_code: u64,
+    /// Logged, with the status, when the answer was not a success.
+    status_log: &'static str,
+    status_code: u64,
+    status_text: &'static str,
+}
+
+/// The request of one Keycloak admin API call: `method` on `/admin/realms/{realm}{path}` with
+/// the admin bearer token and, when given, a JSON body.
+fn keycloak_admin_request(
+    oidc: &OidcConfig,
+    method: reqwest::Method,
+    path: &str,
+    admin_token: &str,
+    body: Option<&serde_json::Value>,
+) -> reqwest::RequestBuilder {
+    let url = format!(
+        "{}/admin/realms/{}{}",
+        oidc.admin_base_url, oidc.realm, path
+    );
+    let request = oidc
+        .http_client
+        .request(method, &url)
+        .bearer_auth(admin_token);
+    match body {
+        Some(body) => request.json(body),
+        None => request,
+    }
+}
+
+/// Sends `request` and checks the answer: a transport failure or a status that is neither a
+/// success nor one of `pass` is logged by `failure` and answered with its 500. A status in
+/// `pass` comes back as `Ok` for the caller to read (a 404 that means "already gone", a 409
+/// that means "exists"). The body of a refused answer is read and thrown away: Keycloak can
+/// echo client-secret hints, tokens or the password just sent, and only the status is of use
+/// to an operator; the rest is leak surface.
+async fn keycloak_exchange(
+    request: reqwest::RequestBuilder,
+    failure: &KeycloakFailure,
+    pass: &[reqwest::StatusCode],
+) -> Result<reqwest::Response, ApiError> {
+    let response = request.send().await.map_err(|err| {
+        error!(?err, "{}", failure.transport_log);
+        ApiError::internal(failure.transport_code, "identity provider unavailable")
+    })?;
+    let status = response.status();
+    if !status.is_success() && !pass.contains(&status) {
+        let _ = response.text().await;
+        error!(status = %status.as_u16(), "{}", failure.status_log);
+        return Err(ApiError::internal(failure.status_code, failure.status_text));
+    }
+    Ok(response)
+}
+
+/// The JSON body of an answer that was a success; a body that is not JSON is logged by
+/// `log` and answered with the 500 of `code`.
+async fn keycloak_json(
+    response: reqwest::Response,
+    log: &'static str,
+    code: u64,
+) -> Result<serde_json::Value, ApiError> {
+    response.json().await.map_err(|err| {
+        error!(?err, "{log}");
+        ApiError::internal(code, "identity provider unavailable")
+    })
+}
+
 async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError> {
     // Prefer service account (client credentials) over admin user/password
     let (token_url, form_params) = if let (Some(cid), Some(csecret)) =
@@ -2499,33 +2546,26 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
         )
     };
 
-    let response = oidc
-        .http_client
-        .post(&token_url)
-        .form(&form_params)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to obtain Keycloak admin token");
-            ApiError::internal(0x00010001, "identity provider unavailable")
-        })?;
-    if !response.status().is_success() {
-        let status = response.status();
-        // Body intentionally NOT logged: Keycloak responses on auth-flow
-        // failure can echo client_secret hints, tokens, or stack traces
-        // depending on misconfiguration. We only need the status code
-        // for ops debugging; the rest is leak surface.
-        let _ = response.text().await;
-        error!(%status, "Keycloak admin token request failed");
-        return Err(ApiError::internal(
-            0x00010002,
-            "failed to authenticate with identity provider admin",
-        ));
-    }
-    let body: serde_json::Value = response.json().await.map_err(|err| {
-        error!(?err, "failed to parse Keycloak admin token response");
-        ApiError::internal(0x00010003, "identity provider unavailable")
-    })?;
+    // Body intentionally NOT logged (see `keycloak_exchange`): the answer of a failed token
+    // request can echo client_secret hints, tokens or stack traces.
+    let response = keycloak_exchange(
+        oidc.http_client.post(&token_url).form(&form_params),
+        &KeycloakFailure {
+            transport_log: "failed to obtain Keycloak admin token",
+            transport_code: 0x00010001,
+            status_log: "Keycloak admin token request failed",
+            status_code: 0x00010002,
+            status_text: "failed to authenticate with identity provider admin",
+        },
+        &[],
+    )
+    .await?;
+    let body = keycloak_json(
+        response,
+        "failed to parse Keycloak admin token response",
+        0x00010003,
+    )
+    .await?;
     body.get("access_token")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
@@ -2556,33 +2596,28 @@ async fn create_keycloak_user(
         "lastName": last,
     });
 
-    let users_url = format!("{}/admin/realms/{}/users", oidc.admin_base_url, oidc.realm,);
-    let response = oidc
-        .http_client
-        .post(&users_url)
-        .bearer_auth(admin_token)
-        .json(&user_payload)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to create user in Keycloak");
-            ApiError::internal(0x00010005, "identity provider unavailable")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::CONFLICT {
+    let response = keycloak_exchange(
+        keycloak_admin_request(
+            oidc,
+            reqwest::Method::POST,
+            "/users",
+            admin_token,
+            Some(&user_payload),
+        ),
+        &KeycloakFailure {
+            transport_log: "failed to create user in Keycloak",
+            transport_code: 0x00010005,
+            status_log: "Keycloak user creation failed",
+            status_code: 0x00010007,
+            status_text: "failed to create user in identity provider",
+        },
+        &[reqwest::StatusCode::CONFLICT],
+    )
+    .await?;
+    if response.status() == reqwest::StatusCode::CONFLICT {
         return Err(ApiError::conflict(
             0x00010006,
             "user with this email already exists",
-        ));
-    }
-    if !status.is_success() {
-        // See keycloak admin token error above — body kept out of logs.
-        let _ = response.text().await;
-        error!(status = %status.as_u16(), "Keycloak user creation failed");
-        return Err(ApiError::internal(
-            0x00010007,
-            "failed to create user in identity provider",
         ));
     }
 
@@ -2599,37 +2634,31 @@ async fn create_keycloak_user(
         ));
     }
 
-    let pwd_url = format!(
-        "{}/admin/realms/{}/users/{}/reset-password",
-        oidc.admin_base_url, oidc.realm, kc_user_id,
-    );
     let pwd_payload = serde_json::json!({
         "type": "password",
         "value": password,
         "temporary": false,
     });
-    let pwd_response = oidc
-        .http_client
-        .put(&pwd_url)
-        .bearer_auth(admin_token)
-        .json(&pwd_payload)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to set password in Keycloak");
-            ApiError::internal(0x00010009, "identity provider unavailable")
-        })?;
-    if !pwd_response.status().is_success() {
-        let status = pwd_response.status();
-        // Body kept out of logs — could contain the password we just sent
-        // back in an echoed error envelope on misconfigured Keycloak builds.
-        let _ = pwd_response.text().await;
-        error!(status = %status.as_u16(), "Keycloak password reset failed");
-        return Err(ApiError::internal(
-            0x0001000A,
-            "failed to set password in identity provider",
-        ));
-    }
+    // The body of a refused answer stays out of the log: a misconfigured Keycloak can echo
+    // the password we just sent.
+    keycloak_exchange(
+        keycloak_admin_request(
+            oidc,
+            reqwest::Method::PUT,
+            &format!("/users/{kc_user_id}/reset-password"),
+            admin_token,
+            Some(&pwd_payload),
+        ),
+        &KeycloakFailure {
+            transport_log: "failed to set password in Keycloak",
+            transport_code: 0x00010009,
+            status_log: "Keycloak password reset failed",
+            status_code: 0x0001000A,
+            status_text: "failed to set password in identity provider",
+        },
+        &[],
+    )
+    .await?;
 
     Ok(())
 }
@@ -2644,39 +2673,26 @@ async fn keycloak_set_user_enabled(
     keycloak_user_id: &str,
     enabled: bool,
 ) -> Result<(), ApiError> {
-    let url = format!(
-        "{}/admin/realms/{}/users/{}",
-        oidc.admin_base_url, oidc.realm, keycloak_user_id,
-    );
     let payload = serde_json::json!({ "enabled": enabled });
-    let response = oidc
-        .http_client
-        .put(&url)
-        .bearer_auth(admin_token)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to update user enabled in Keycloak");
-            ApiError::internal(0x0001000B, "identity provider unavailable")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        // User already gone from Keycloak; nothing to do.
-        return Ok(());
-    }
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "Keycloak set user enabled failed",
-        );
-        return Err(ApiError::internal(
-            0x0001000C,
-            "failed to update user in identity provider",
-        ));
-    }
+    // A 404 passes: the user is already gone from Keycloak, nothing to do.
+    keycloak_exchange(
+        keycloak_admin_request(
+            oidc,
+            reqwest::Method::PUT,
+            &format!("/users/{keycloak_user_id}"),
+            admin_token,
+            Some(&payload),
+        ),
+        &KeycloakFailure {
+            transport_log: "failed to update user enabled in Keycloak",
+            transport_code: 0x0001000B,
+            status_log: "Keycloak set user enabled failed",
+            status_code: 0x0001000C,
+            status_text: "failed to update user in identity provider",
+        },
+        &[reqwest::StatusCode::NOT_FOUND],
+    )
+    .await?;
     Ok(())
 }
 
@@ -2687,36 +2703,24 @@ async fn keycloak_delete_user(
     admin_token: &str,
     keycloak_user_id: &str,
 ) -> Result<(), ApiError> {
-    let url = format!(
-        "{}/admin/realms/{}/users/{}",
-        oidc.admin_base_url, oidc.realm, keycloak_user_id,
-    );
-    let response = oidc
-        .http_client
-        .delete(&url)
-        .bearer_auth(admin_token)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to delete user in Keycloak");
-            ApiError::internal(0x0001000D, "identity provider unavailable")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(());
-    }
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "Keycloak delete user failed",
-        );
-        return Err(ApiError::internal(
-            0x0001000E,
-            "failed to delete user in identity provider",
-        ));
-    }
+    keycloak_exchange(
+        keycloak_admin_request(
+            oidc,
+            reqwest::Method::DELETE,
+            &format!("/users/{keycloak_user_id}"),
+            admin_token,
+            None,
+        ),
+        &KeycloakFailure {
+            transport_log: "failed to delete user in Keycloak",
+            transport_code: 0x0001000D,
+            status_log: "Keycloak delete user failed",
+            status_code: 0x0001000E,
+            status_text: "failed to delete user in identity provider",
+        },
+        &[reqwest::StatusCode::NOT_FOUND],
+    )
+    .await?;
     Ok(())
 }
 
@@ -2741,36 +2745,30 @@ async fn keycloak_set_platform_admin_role(
     keycloak_user_id: &str,
     grant: bool,
 ) -> Result<(), ApiError> {
-    let role_url = format!(
-        "{}/admin/realms/{}/roles/{}",
-        oidc.admin_base_url, oidc.realm, PLATFORM_ADMIN_REALM_ROLE,
-    );
-    let response = oidc
-        .http_client
-        .get(&role_url)
-        .bearer_auth(admin_token)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to read the platform-admin role in Keycloak");
-            ApiError::internal(0x00010030, "identity provider unavailable")
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "Keycloak platform-admin role lookup failed",
-        );
-        return Err(ApiError::internal(
-            0x00010031,
-            "failed to update user in identity provider",
-        ));
-    }
-    let role: serde_json::Value = response.json().await.map_err(|err| {
-        error!(?err, "failed to parse the Keycloak platform-admin role");
-        ApiError::internal(0x00010032, "identity provider unavailable")
-    })?;
+    let response = keycloak_exchange(
+        keycloak_admin_request(
+            oidc,
+            reqwest::Method::GET,
+            &format!("/roles/{PLATFORM_ADMIN_REALM_ROLE}"),
+            admin_token,
+            None,
+        ),
+        &KeycloakFailure {
+            transport_log: "failed to read the platform-admin role in Keycloak",
+            transport_code: 0x00010030,
+            status_log: "Keycloak platform-admin role lookup failed",
+            status_code: 0x00010031,
+            status_text: "failed to update user in identity provider",
+        },
+        &[],
+    )
+    .await?;
+    let role = keycloak_json(
+        response,
+        "failed to parse the Keycloak platform-admin role",
+        0x00010032,
+    )
+    .await?;
     let Some(role_id) = role.get("id").and_then(|id| id.as_str()) else {
         error!("Keycloak platform-admin role has no id");
         return Err(ApiError::internal(
@@ -2779,38 +2777,30 @@ async fn keycloak_set_platform_admin_role(
         ));
     };
 
-    let mapping_url = format!(
-        "{}/admin/realms/{}/users/{}/role-mappings/realm",
-        oidc.admin_base_url, oidc.realm, keycloak_user_id,
-    );
     let payload = serde_json::json!([{ "id": role_id, "name": PLATFORM_ADMIN_REALM_ROLE }]);
-    let request = if grant {
-        oidc.http_client.post(&mapping_url)
+    let method = if grant {
+        reqwest::Method::POST
     } else {
-        oidc.http_client.delete(&mapping_url)
+        reqwest::Method::DELETE
     };
-    let response = request
-        .bearer_auth(admin_token)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to change the platform-admin role in Keycloak");
-            ApiError::internal(0x00010034, "identity provider unavailable")
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            grant,
-            "Keycloak platform-admin role mapping failed",
-        );
-        return Err(ApiError::internal(
-            0x00010035,
-            "failed to update user in identity provider",
-        ));
-    }
+    keycloak_exchange(
+        keycloak_admin_request(
+            oidc,
+            method,
+            &format!("/users/{keycloak_user_id}/role-mappings/realm"),
+            admin_token,
+            Some(&payload),
+        ),
+        &KeycloakFailure {
+            transport_log: "failed to change the platform-admin role in Keycloak",
+            transport_code: 0x00010034,
+            status_log: "Keycloak platform-admin role mapping failed",
+            status_code: 0x00010035,
+            status_text: "failed to update user in identity provider",
+        },
+        &[],
+    )
+    .await?;
     Ok(())
 }
 
@@ -2891,37 +2881,25 @@ async fn keycloak_user_exists(
     admin_token: &str,
     keycloak_user_id: &str,
 ) -> Result<bool, ApiError> {
-    let url = format!(
-        "{}/admin/realms/{}/users/{}",
-        oidc.admin_base_url, oidc.realm, keycloak_user_id,
-    );
-    let response = oidc
-        .http_client
-        .get(&url)
-        .bearer_auth(admin_token)
-        .send()
-        .await
-        .map_err(|err| {
-            error!(?err, "failed to query Keycloak user");
-            ApiError::internal(0x0001000F, "identity provider unavailable")
-        })?;
-
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(false);
-    }
-    if !status.is_success() {
-        let _ = response.text().await;
-        error!(
-            status = %status.as_u16(),
-            "Keycloak user lookup failed",
-        );
-        return Err(ApiError::internal(
-            0x00010010,
-            "failed to query user in identity provider",
-        ));
-    }
-    Ok(true)
+    let response = keycloak_exchange(
+        keycloak_admin_request(
+            oidc,
+            reqwest::Method::GET,
+            &format!("/users/{keycloak_user_id}"),
+            admin_token,
+            None,
+        ),
+        &KeycloakFailure {
+            transport_log: "failed to query Keycloak user",
+            transport_code: 0x0001000F,
+            status_log: "Keycloak user lookup failed",
+            status_code: 0x00010010,
+            status_text: "failed to query user in identity provider",
+        },
+        &[reqwest::StatusCode::NOT_FOUND],
+    )
+    .await?;
+    Ok(response.status() != reqwest::StatusCode::NOT_FOUND)
 }
 
 /// Explicit OIDC / Keycloak settings. Every field maps 1:1 to one
@@ -3040,7 +3018,7 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         realm,
         service_client_id,
         service_client_secret,
-        admin_unverified_warn: Arc::new(WarnThrottle::new()),
+        admin_unverified_warn: Arc::new(LogGate::new()),
         audiences,
         jwks_ttl,
         jwks_clock: Arc::new(JwksClock::default()),
@@ -17765,8 +17743,8 @@ struct RefusalLogLimiter {
     burst: u32,
     window: StdDuration,
     max_keys: usize,
-    /// key -> (start of the window, lines logged in it, refusals suppressed in it)
-    seen: HashMap<(Uuid, Uuid, u64), (Instant, u32, u32)>,
+    /// key -> its window (when it started, lines logged in it, refusals suppressed in it)
+    seen: HashMap<(Uuid, Uuid, u64), Window>,
 }
 
 impl RefusalLogLimiter {
@@ -17782,26 +17760,25 @@ impl RefusalLogLimiter {
     fn admit(&mut self, key: (Uuid, Uuid, u64), now: Instant) -> RefusalLogging {
         if self.seen.len() >= self.max_keys && !self.seen.contains_key(&key) {
             let window = self.window;
-            self.seen
-                .retain(|_, (start, ..)| now.saturating_duration_since(*start) < window);
+            self.seen.retain(|_, entry| {
+                entry
+                    .started()
+                    .is_some_and(|start| now.saturating_duration_since(start) < window)
+            });
             if self.seen.len() >= self.max_keys {
                 return RefusalLogging::Log { suppressed: 0 };
             }
         }
-        let entry = self.seen.entry(key).or_insert((now, 0, 0));
-        let mut carried = 0;
-        if now.saturating_duration_since(entry.0) >= self.window {
-            carried = entry.2;
-            *entry = (now, 0, 0);
-        }
-        if entry.1 < self.burst {
-            entry.1 += 1;
-            RefusalLogging::Log {
-                suppressed: carried,
-            }
-        } else {
-            entry.2 += 1;
-            RefusalLogging::Suppress
+        match self
+            .seen
+            .entry(key)
+            .or_default()
+            .admit(now, self.window, self.burst)
+        {
+            Some(carried) => RefusalLogging::Log {
+                suppressed: u32::try_from(carried).unwrap_or(u32::MAX),
+            },
+            None => RefusalLogging::Suppress,
         }
     }
 }

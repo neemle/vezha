@@ -28,6 +28,7 @@
 //! (`FaultyPostgres::never_answering_a_query`), the database tests a blackholing proxy in front
 //! of the real Postgres (`FaultyPostgres::blackhole`).
 
+use super::cluster_fixture::{in_memory_cluster, in_memory_server};
 use super::db_fault_harness::FaultyPostgres;
 use super::http_harness::TestApp;
 use super::pg_test_harness::TestDb;
@@ -344,41 +345,13 @@ impl MemoryWorld {
         {
             let mut store = app.state.store.write().await;
             for (cluster_id, owner) in [(cluster, "owner"), (other_cluster, "other_owner")] {
-                store.clusters.insert(
-                    cluster_id,
-                    Cluster {
-                        id: cluster_id,
-                        owner_id: users[owner],
-                        name: "c".into(),
-                        offline_threshold_seconds: 300,
-                        metric_window_config_json: None,
-                        selected_charts_json: None,
-                        enabled_collectors_json: None,
-                        created_at: datetime::now(),
-                    },
-                );
+                store
+                    .clusters
+                    .insert(cluster_id, in_memory_cluster(cluster_id, users[owner]));
             }
-            store.servers.insert(
-                server,
-                Server {
-                    id: server,
-                    cluster_id: cluster,
-                    name: "s".into(),
-                    hostname: None,
-                    os: None,
-                    pinned_ip: None,
-                    platform_paused: false,
-                    ingest_mode: "Active".into(),
-                    alias: None,
-                    ip_stick_mode: false,
-                    created_at: datetime::now(),
-                    agent_version: None,
-                    arch: None,
-                    last_ip: None,
-                    last_seen_at: None,
-                    has_gui: None,
-                },
-            );
+            store
+                .servers
+                .insert(server, in_memory_server(server, cluster));
             let mut members = HashMap::new();
             for (name, role) in [
                 ("admin", "Admin"),

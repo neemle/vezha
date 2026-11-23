@@ -249,12 +249,7 @@ async fn verdict_is_unknown_when_the_jwks_cannot_be_used() {
 async fn an_unknown_verdict_does_not_poison_the_jwks_cache() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
-    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    let rotated = stub.mint(
-        &TokenSpec::user("a@vezha.test")
-            .admin()
-            .rogue_key_with_its_own_kid(),
-    );
+    let (admin, rotated) = stub.admin_and_rogue_tokens("a@vezha.test");
 
     // Cold cache, endpoint failing: Unknown, the cache stays cold, nothing is remembered.
     stub.set_jwks_mode(JwksMode::Status(500));
@@ -384,7 +379,7 @@ async fn an_unknown_verdict_logs_one_warning_without_the_token() {
 /// and counted, the next window's line says how many were held back.
 #[test]
 fn the_warning_throttle_lets_one_line_through_per_window_and_counts_the_rest() {
-    let throttle = WarnThrottle::new();
+    let throttle = LogGate::new();
     let window = StdDuration::from_secs(60);
     let t0 = Instant::now();
     let at = |secs: u64| t0 + StdDuration::from_secs(secs);
@@ -644,12 +639,7 @@ async fn a_key_set_that_answers_without_the_kid_is_a_decision_not_unknown() {
 #[tokio::test]
 async fn a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone() {
     let stub = OidcStub::start().await;
-    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    let rotated = stub.mint(
-        &TokenSpec::user("a@vezha.test")
-            .admin()
-            .rogue_key_with_its_own_kid(),
-    );
+    let (admin, rotated) = stub.admin_and_rogue_tokens("a@vezha.test");
 
     // cold cache: Unknown, nothing cached, the next healthy answer verifies at once
     for (label, body) in UNUSABLE_KEY_SETS {
