@@ -44,11 +44,6 @@ tonic = { version = "0.14.9", features = ["transport"] }
 tonic-prost = "0.14.9"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
-# uuid is HELD BACK in Cargo.lock at 1.23.1 (the requirement below is deliberately unchanged): 1.29.x
-# reports the invalid-character position 0-based, which changes the recorded body of the three
-# streaming/{live_telemetry,services,terminal}_invalid_server_id snapshots. A plain `cargo update`
-# (or `cargo update -p uuid`) brings 1.29 back and fails the DB tier. Decision tracked in VEZHA-189
-# (VEZHA-52 phase 1); see ci/README.md "Held-back dependency update".
 uuid = { version = "1.18.1", features = ["v4", "serde"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 prometheus-client = "0.23"

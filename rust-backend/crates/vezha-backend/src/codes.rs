@@ -95,6 +95,15 @@ pub(crate) const ERR_REMOTE_SESSION_NO_LICENCE: u64 = 0x000B0010;
 /// 503: the remote-session gate could not read the paused flag or the licence; it fails closed.
 pub(crate) const ERR_REMOTE_SESSION_GATE_UNAVAILABLE: u64 = 0x000B0011;
 
+// ---------------------------------------------------------------------------------------------
+// 0x00FF: shared helpers (VEZHA-189)
+// ---------------------------------------------------------------------------------------------
+
+/// 500: the path extractor of a handler does not fit the route it is mounted on (a bug of ours,
+/// never of the caller); fixed text, the rejection is in the log only. A bad id in the path is
+/// the existing `0x00FF0006` (`parse_uuid`), not a new code.
+pub(crate) const ERR_PATH_EXTRACTOR_MISMATCH: u64 = 0x00FF000E;
+
 /// The name `codes.rs` gives the code written as `hex` (`"0x00050006"`), when it names it (for the
 /// source scans that look for a code at a call that may spell it either way).
 #[cfg(test)]

@@ -12346,3 +12346,65 @@ says "69: fixed in VEZHA-145" and points here). The swagger pin (100751 B, sha25
     code of the unified `otps` table (no foreign key can reach it: `otp_type` is polymorphic). No other `otp_type` has
     a server or cluster subject in the code today (`email_verify` belongs to a notification channel); a new type with
     such a subject must be added to `DELETE_SERVER_SQL` / `DELETE_CLUSTER_SQL`.
+
+## VEZHA-189: a bad id in the path answers one fixed JSON text, and `uuid` is no longer held back
+
+**Decision (the orchestrator's default, reversible, pending the owner's veto).** Of the two options of the ticket
+(accept the new parser text and re-record, or keep the answer stable by mapping the error ourselves) the second was
+taken: the text of an invalid server id was a parser detail on the wire (`UUID parsing failed: invalid character:
+found `n` at 1`, plus the value quoted back), the same class as the leaks VEZHA-176 and VEZHA-182 closed, and it
+moved with the `uuid` crate (1.29 counts the position from 0). Now the answer does not depend on the crate at all, and
+the hold-back of `uuid` at 1.23.1 (VEZHA-52 phase 1) is lifted.
+
+**The mapper.** `src/path_rejection.rs`: `ApiPath<T>` is `axum::extract::Path<T>` whose rejection is an `ApiError`;
+`path_rejection_error` is the ONE mapper. A path parameter that does not parse (every rejection axum answers 400) is
+`400 {"code": "0x00FF0006", "error": "invalid uuid"}`: the answer of `parse_uuid`, byte for byte, which the sibling
+server routes (`historical-metrics-stream`, the `Path<(String, String)>` routes) already gave. No new code for it, and nothing
+of the parser, the parameter name or the value. A rejection that is the server's own mistake (an extractor that does not fit its
+route, axum's 500) is `500 {"code": "0x00FF000E", "error": "internal error"}` (`codes::ERR_PATH_EXTRACTOR_MISMATCH`, new), with the
+rejection text in the log only. The order of the checks did not change: the extraction still comes before the
+authentication, as with axum's own extractor (an invalid id is 400 even for an unauthenticated caller, as before).
+
+**Routes covered (27 handlers: every one that took a `Uuid` out of the path with `AxumPath`).** The three streaming
+routes of the ticket (`live-telemetry`, `services`, `terminal`) and the other server routes with `{server_id}`:
+service control, docker containers / logs / exec / prune, forensic start / status / fetch / delete, the integrity watch
+and snapshot routes, agent upgrade, VNC. Their invalid-id answer was the same leaking text; only the three snapshots
+below recorded it (the other routes had no snapshot of an invalid id; their tests pass unchanged).
+
+**How to revert.** Replace `ApiPath` by `AxumPath` (and drop the `use path_rejection::ApiPath;` line) in the 27 handler
+signatures, delete `src/path_rejection.rs`, its `mod` line and the `ERR_PATH_EXTRACTOR_MISMATCH` constant, restore the three
+snapshots (`git show 156c25d8:<path>`), and put `uuid` back to 1.23.1 (`cargo update -p uuid --precise 1.23.1`, then the
+hold-back comment in `Cargo.toml` and the paragraph in `ci/README.md`). Anything between (the mapper kept, `uuid` held)
+is also valid.
+
+**`Cargo.lock`.** `uuid` 1.23.1 -> 1.29.3 (the newest 1.29.x in the registry cache), and ONLY that: `version` and `checksum`
+of the `uuid` entry, 2 lines. (`cargo update -p uuid --precise 1.29.3` also flipped `tempfile`'s `getrandom` from
+0.4.3 to 0.3.4; that was undone by hand and `cargo test --locked` accepts the file, so the lock is exactly the uuid bump.)
+The hold-back comment in `rust-backend/Cargo.toml` and the "Held-back dependency update" paragraph of `ci/README.md`
+are removed; no CI script or self-test mentioned the pin (the only mention was that paragraph), so no guard changed. The
+agent has its own lock and is not touched.
+
+**The three snapshots, reviewed one by one** (all in `snapshots/streaming/`; each diff changes only the content type and the body,
+and the new body equals the recorded `historical_stream_invalid_server_id`):
+
+| snapshot | before (recorded on 1.23.1; 1.29.3 says `at 0`) | after |
+|---|---|---|
+| `live_telemetry_invalid_server_id` | `400`, `text/plain; charset=utf-8`, `Invalid URL: Cannot parse `server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 1` | `400`, `application/json`, `{"code": "0x00FF0006", "error": "invalid uuid"}` |
+| `services_invalid_server_id` | the same text | the same JSON |
+| `terminal_invalid_server_id` | the same text (the WebSocket handshake is refused before the upgrade) | the same JSON |
+
+No snapshot contains `UUID parsing failed` or `invalid character` any more.
+
+**Tests.** The three snapshot cases above (DB tier, `http_characterization_streaming_tests::database_cases_match_their_snapshots`);
+in `path_rejection::tests` (plain): `a_bad_uuid_is_400_with_the_fixed_json_answer` (status, content type, the two keys),
+`the_answer_is_the_same_whatever_the_parser_says` (eight shapes of bad id, the one that moved between 1.23 and 1.29 among
+them: the body is exactly the fixed JSON and contains no parser wording, no parameter name and no part of the value, so it
+cannot change with the crate), `a_valid_uuid_passes` (hyphenated and simple spellings),
+`an_extractor_that_does_not_fit_its_route_is_a_fixed_500`, `the_text_is_the_one_of_parse_uuid` (the mapper and `parse_uuid`
+cannot drift apart), `no_handler_takes_a_uuid_from_the_path_with_the_axum_extractor` (source pin: no `AxumPath<..Uuid..>` left
+in `main.rs`, the three streaming handlers use `ApiPath`) and the self-test of its scan.
+
+**Planted failure.** The three streaming handlers switched back to `AxumPath` (in the build container only, restored): the
+three snapshots fail, now on 1.29.3, showing `content-type: text/plain; charset=utf-8` and `Invalid URL: Cannot parse
+`server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 0` (the parser text is back, and
+the position moved). Restored; nothing planted is in the tree.

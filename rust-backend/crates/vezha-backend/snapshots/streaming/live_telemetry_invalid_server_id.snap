@@ -4,6 +4,9 @@ GET /api/clusters/{cluster_id}/servers/not-a-uuid/live-telemetry
 > transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
 
 400 Bad Request
-content-type: text/plain; charset=utf-8
+content-type: application/json
 
-Invalid URL: Cannot parse `server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 1
+{
+  "code": "0x00FF0006",
+  "error": "invalid uuid"
+}
