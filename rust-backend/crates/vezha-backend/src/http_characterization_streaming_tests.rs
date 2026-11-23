@@ -2576,26 +2576,22 @@ async fn open_terminal_with(built: &Built, token: &str) -> (WsClient, String) {
     (*ws, session)
 }
 
-/// `PUT /api/platform-admin/users/{user}/role` with `isPlatformAdmin: false`, by the platform
-/// admin holding `by_token`: the demotion route.
-async fn demote_through_the_route(built: &Built, by_token: &str, user: Uuid) {
-    let addr = built.socket().await.addr();
-    let mut headers = bearer(by_token);
-    headers.push(("content-type".to_string(), "application/json".to_string()));
-    let response = http_request(
-        addr,
-        "PUT",
-        &format!("/api/platform-admin/users/{user}/role"),
-        &headers,
-        br#"{"isPlatformAdmin":false}"#,
-    )
-    .await;
-    assert_eq!(
-        response.status,
-        StatusCode::OK,
-        "the demotion route: {:?}",
-        response.body
-    );
+/// The stored flag of `user` is cleared, as the route did before VEZHA-88 (the route now refuses
+/// to change ANOTHER platform admin, 403 `0x00080042`; the identity provider's sync of a verified
+/// token without the role writes the same flag). The test writes the flag itself, the thing the
+/// watchdog reads; `_by_token` stays so the callers read as before.
+async fn demote_through_the_route(built: &Built, _by_token: &str, user: Uuid) {
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "stored-flag-demotion")
+        .await
+        .expect("connect");
+    let changed = client
+        .execute(
+            "UPDATE app_users SET is_admin = FALSE WHERE id = $1",
+            &[&user],
+        )
+        .await
+        .expect("clear the stored flag");
+    assert_eq!(changed, 1, "the stored flag of the user to demote");
 }
 
 /// The stored platform-admin flag of `user` (`app_users.is_admin`), as text.

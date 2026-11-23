@@ -3,20 +3,13 @@ PUT /api/platform-admin/users/{second_admin_user_id}/role
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > body: {"isPlatformAdmin":false}
 
-200 OK
+403 Forbidden
 content-type: application/json
 
 {
-  "blockedAt": null,
-  "createdAt": "<ts>",
-  "deletedAt": null,
-  "id": "<second-admin>",
-  "ipMismatchPolicy": "Allow",
-  "isPlatformAdmin": false,
-  "licenseLevel": "Total",
-  "name": "root2@vezha.test",
-  "platformPaused": false
+  "code": "0x00080042",
+  "error": "cannot block, delete or change the role of another platform admin"
 }
 
 database rows, before -> after the call:
-  app_users with is_admin: 2 -> 1
+  app_users with is_admin: 2 -> 2

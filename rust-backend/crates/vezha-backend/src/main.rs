@@ -12534,23 +12534,31 @@ async fn update_user_role(
     if auth.user_id == user_id && !payload.is_platform_admin {
         return Err(ApiError::bad_request(0x0008001D, "cannot demote yourself"));
     }
+    // VEZHA-88: another platform admin's role is not changed from here, either way.
+    if auth.user_id != user_id {
+        refuse_if_target_is_platform_admin(&state, user_id).await?;
+    }
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
+        // The statement itself leaves another admin's row alone (the check above and the
+        // write are two steps; a promotion between them must not be undone here).
         let row = client
             .query_opt(
                 "UPDATE app_users SET is_admin = $2 \
                  WHERE id = $1 AND deleted_at IS NULL \
+                   AND (is_admin = FALSE OR id = $3) \
                  RETURNING id, email, password, name, is_admin, \
                            created_at, license_level, \
                            license_expires_at, platform_paused, \
                            ip_mismatch_policy, blocked_at, deleted_at",
-                &[&user_id, &payload.is_platform_admin],
+                &[&user_id, &payload.is_platform_admin, &auth.user_id],
             )
             .await
             .map_err(|e| db_error("failed to update user role", e))?;
         let Some(row) = row else {
+            refuse_if_target_is_platform_admin(&state, user_id).await?;
             return Err(ApiError::not_found(0x0008001E, "user not found"));
         };
         let user = user_from_row(&row);
@@ -12573,6 +12581,51 @@ async fn update_user_role(
     Ok(Json(admin_user_to_response(user)))
 }
 
+/// The one answer of the platform-admin peer guard (VEZHA-88): block, delete and role change
+/// of ANOTHER platform admin are refused with 403 `0x00080042` and this text, and nothing
+/// changes. (The code stays a literal at the call: `role_refusal_log_tests` scans for it.)
+const PEER_ADMIN_REFUSED_TEXT: &str =
+    "cannot block, delete or change the role of another platform admin";
+
+/// Whether `target` is a platform admin: the STORED flag (`app_users.is_admin`, which the
+/// token's verified admin claim syncs at the target's own requests) or its in-memory mirror
+/// says so. A target that does not exist is not an admin (the handler answers its own 404).
+/// A database that cannot answer is an error, never "not an admin" (fail closed).
+async fn target_is_platform_admin(state: &AppState, target: Uuid) -> Result<bool, ApiError> {
+    if let Some(ref pool) = state.business_db {
+        let conn = pool.get().await?;
+        let client: &tokio_postgres::Client = &conn;
+        let row = client
+            .query_opt(
+                "SELECT is_admin FROM app_users WHERE id = $1 AND deleted_at IS NULL",
+                &[&target],
+            )
+            .await
+            .map_err(|e| db_error("failed to read user role", e))?;
+        if row.is_some_and(|row| row.get::<_, bool>("is_admin")) {
+            return Ok(true);
+        }
+    }
+    let store = state.store.read().await;
+    Ok(store
+        .users
+        .get(&target)
+        .is_some_and(|user| user.deleted_at.is_none() && user.is_admin))
+}
+
+/// `403 0x00080042` when `target` is a platform admin (see
+/// `target_is_platform_admin`). Callers apply it to another user only: the self-actions keep
+/// their own answers.
+async fn refuse_if_target_is_platform_admin(
+    state: &AppState,
+    target: Uuid,
+) -> Result<(), ApiError> {
+    if target_is_platform_admin(state, target).await? {
+        return Err(ApiError::forbidden(0x00080042, PEER_ADMIN_REFUSED_TEXT));
+    }
+    Ok(())
+}
+
 /// Block a customer: sets `app_users.blocked_at = NOW()` and disables the
 /// user in Keycloak so token exchange is rejected. Idempotent: an already
 /// blocked customer keeps the time of the FIRST block (VEZHA-89). The keeping
@@ -12592,6 +12645,7 @@ async fn admin_block_customer(
     if auth.user_id == customer_id {
         return Err(ApiError::bad_request(0x00080020, "cannot block yourself"));
     }
+    refuse_if_target_is_platform_admin(&state, customer_id).await?;
 
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080021, "DB required"));
@@ -12606,6 +12660,7 @@ async fn admin_block_customer(
             .query_opt(
                 "UPDATE app_users SET blocked_at = COALESCE(blocked_at, NOW()) \
                  WHERE id = $1 AND deleted_at IS NULL \
+                   AND is_admin = FALSE \
                  RETURNING id",
                 &[&customer_id],
             )
@@ -12613,6 +12668,8 @@ async fn admin_block_customer(
             .map_err(|e| db_error("failed to block customer", e))?
     };
     if row.is_none() {
+        // No row: absent, or promoted since the check above (the statement skips admins).
+        refuse_if_target_is_platform_admin(&state, customer_id).await?;
         return Err(ApiError::not_found(0x00080022, "customer not found"));
     }
 
@@ -12674,6 +12731,7 @@ async fn admin_delete_customer(
     if auth.user_id == customer_id {
         return Err(ApiError::bad_request(0x00080025, "cannot delete yourself"));
     }
+    refuse_if_target_is_platform_admin(&state, customer_id).await?;
 
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x00080026, "DB required"));
@@ -12687,6 +12745,7 @@ async fn admin_delete_customer(
             .query_opt(
                 "UPDATE app_users SET deleted_at = NOW() \
                  WHERE id = $1 AND deleted_at IS NULL \
+                   AND is_admin = FALSE \
                  RETURNING id",
                 &[&customer_id],
             )
@@ -12694,6 +12753,8 @@ async fn admin_delete_customer(
             .map_err(|e| db_error("failed to delete customer", e))?
     };
     if row.is_none() {
+        // As in `admin_block_customer`: the statement skips admins.
+        refuse_if_target_is_platform_admin(&state, customer_id).await?;
         return Err(ApiError::not_found(0x00080027, "customer not found"));
     }
 

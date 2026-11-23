@@ -182,8 +182,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "the platform-level admin writes leave no audit row (audit_log rows 3 -> 3 in block_customer_ok, delete_customer_ok, create_license_ok and update_user_role_promotes_a_user): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers have no cluster to write it under, so blocking or deleting a customer, creating a licence or changing a role is recorded in no audit table (VEZHA-82 slice B, an owner design choice); the server-scoped writes are audited since VEZHA-82 slice A (block, unblock, ip-stick-mode, issue-license and a platform admin's license-assignments write one row each under the server's cluster: audit_log rows 3 -> 4 in issue_license_ok and block_server_ok; proved in full by the vezha82 tests), and clear-metrics writes a ServerMetricsClear row since VEZHA-90",
     ),
     (
-        "block_another_platform_admin_is_allowed / delete_another_platform_admin_is_allowed / block_customer_cannot_block_yourself / delete_customer_cannot_delete_yourself",
-        "the only guard on block / delete / demote is 'not yourself': any platform admin can block or delete another platform admin (there is no last-admin or peer protection); a blocked admin is then refused at 0x00010017 before the role check (VEZHA-88)",
+        "block_another_platform_admin_is_refused / delete_another_platform_admin_is_refused / block_customer_cannot_block_yourself / delete_customer_cannot_delete_yourself",
+        "a platform admin cannot block, delete or change the role of ANOTHER platform admin: 403 0x00080042, nothing changes, no Keycloak call (VEZHA-88, an orchestrator default pending owner veto, see TESTING.md); self-block / self-delete / self-demotion keep their 400s, unblocking another admin stays allowed (recovery), the same actions on non-admin users are unchanged. The ticket's old pin ('any platform admin can block or delete another platform admin') flipped deliberately",
     ),
     (
         "block_customer_keeps_blocked_at_of_a_blocked_customer",
@@ -947,9 +947,14 @@ fn user_cases() -> Vec<Case> {
             .json(ROLE_BODY)
             .own_db()
             .probes(&[P_ADMINS, P_AUDIT]),
-        case("update_user_role_demotes_another_platform_admin", "PUT", "/api/platform-admin/users/{second_admin_user_id}/role")
+        case("update_user_role_demotes_another_platform_admin_is_refused", "PUT", "/api/platform-admin/users/{second_admin_user_id}/role")
             .bearer_of(Admin)
             .json(r#"{"isPlatformAdmin":false}"#)
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_re_promoting_another_platform_admin_is_refused", "PUT", "/api/platform-admin/users/{second_admin_user_id}/role")
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
             .own_db()
             .probe(P_ADMINS.0, P_ADMINS.1),
         case("update_user_role_cannot_demote_yourself", "PUT", "/api/platform-admin/users/{platform_admin_user_id}/role")
@@ -1440,7 +1445,7 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::Ok)
             .own_db()
             .probes(&[P_BLOCKED, P_CLUSTERS, P_SERVERS]),
-        case("block_another_platform_admin_is_allowed", "POST", "/api/platform-admin/customers/{second_admin_user_id}/block")
+        case("block_another_platform_admin_is_refused", "POST", "/api/platform-admin/customers/{second_admin_user_id}/block")
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
             .own_db()
@@ -1500,6 +1505,11 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::Ok)
             .own_db()
             .probes(CUSTOMER_PROBES),
+        case("unblock_another_platform_admin_is_allowed", "POST", "/api/platform-admin/customers/{second_admin_user_id}/unblock")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_BLOCKED, P_ADMINS]),
         case("unblock_customer_that_is_not_blocked", "POST", "/api/platform-admin/customers/{outsider_user_id}/unblock")
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
@@ -1584,7 +1594,7 @@ fn customer_cases() -> Vec<Case> {
             .kc(AdminMode::Ok)
             .own_db()
             .probes(&[P_DELETED, P_USERS]),
-        case("delete_another_platform_admin_is_allowed", "DELETE", "/api/platform-admin/customers/{second_admin_user_id}")
+        case("delete_another_platform_admin_is_refused", "DELETE", "/api/platform-admin/customers/{second_admin_user_id}")
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
             .own_db()

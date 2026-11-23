@@ -4462,6 +4462,47 @@ constant, the `NOT_A_ROLE_GATE` line, and flip the three database tests back (th
 If the owner wants a different meaning (for example a pause that only stops ingest), the single switch is the
 `PausedRule` each caller passes; the agent side's `OwnerState::may_run_agents` is independent.
 
+### A platform admin cannot block, delete or re-role another platform admin (VEZHA-88)
+
+**Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Until VEZHA-88 the
+only guard on `POST customers/{id}/block`, `DELETE customers/{id}` and `PUT users/{id}/role` was "not yourself" (VEZHA-46
+pinned that any platform admin can block, delete or demote another one). The meaning chosen:
+
+| What | Answer |
+|---|---|
+| block, delete, or any role change (demote OR re-promote) of ANOTHER platform admin | 403 `0x00080042` `cannot block, delete or change the role of another platform admin`; nothing changes (no row, no Keycloak call) |
+| self-block, self-delete | unchanged: 400 `0x00080020` / `0x00080025` (checked first) |
+| self-demotion | unchanged: 400 `0x0008001D`; re-promoting yourself stays 200 (no change of state) |
+| unblock of another platform admin | allowed (recovery of an admin blocked before this change, or by the identity provider's side) |
+| block, delete, role change of a NON-admin (and promoting one) | unchanged |
+| unknown or deleted target | unchanged 404 (the guard treats an absent target as "not an admin") |
+| an account that is a platform admin only through the stored flag | cannot be demoted from the API at all (refused as above); only the identity provider's claim can change it (VEZHA-84: the next request of that user syncs the flag from the verified claim) |
+
+Where: `target_is_platform_admin(state, target)` and `refuse_if_target_is_platform_admin` in `main.rs` (one helper, three
+callers), the constants `PEER_ADMIN_REFUSED_CODE` / `PEER_ADMIN_REFUSED_TEXT`. "Is a platform admin" = the STORED flag
+(`app_users.is_admin`, read by id) OR the in-memory mirror of it; the target's token claim is not available to another
+admin's request, it reaches the stored flag when the target's own request syncs it (VEZHA-213). A database that cannot answer is an
+error (fail closed, never "not an admin"). The three UPDATE statements also carry the condition themselves
+(`is_admin = FALSE`; for the role route `is_admin = FALSE OR id = <caller>`), so an admin promoted between the check and
+the write is not changed; the no-row path re-asks the helper to choose 403 or 404.
+Swagger: unchanged (the document lists no per-route errors for these routes; pin 100751 B, sha256
+`77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`).
+
+**Pins flipped deliberately** (VEZHA-46, `http_characterization_admin_tests.rs`, snapshots `platform_admin/`): renamed and
+re-recorded `block_another_platform_admin_is_allowed` -> `..._is_refused` (204 -> 403, blocked users 1 -> 1, no Keycloak
+call), `delete_another_platform_admin_is_allowed` -> `..._is_refused` (204 -> 403, deleted users 1 -> 1, no Keycloak call),
+`update_user_role_demotes_another_platform_admin` -> `..._is_refused` (200 -> 403, admins 2 -> 2); new
+`update_user_role_re_promoting_another_platform_admin_is_refused` and `unblock_another_platform_admin_is_allowed`; the
+`PINNED_QUESTIONABLE` row naming the three old cases is reworded to the new decision. No other snapshot row moved
+(the matrices target non-admin users).
+
+**How to revert** (if the owner vetoes): delete the three `refuse_if_target_is_platform_admin` calls (block, delete,
+role), the `is_admin = FALSE` / `(is_admin = FALSE OR id = $3)` conditions and the no-row re-check in the same handlers
+(keep `$3` out of the parameter list), delete the helper pair and the two constants, flip the three refused snapshots back
+(rename to `..._is_allowed`, re-record with `VEZHA_UPDATE_SNAPSHOTS=1 VEZHA_CASE=another_platform_admin`), delete the two
+new cases, and restore the `PINNED_QUESTIONABLE` text. If the owner wants a narrower rule (for example "never the LAST admin"),
+the single switch is the helper: count `app_users WHERE is_admin` there instead of reading the target's flag.
+
 ### The hub enforces the ingest mode (VEZHA-160)
 
 The ingest mode (Active / Ignore, with the reasons licence expired, platform paused, geo blocked) used to be

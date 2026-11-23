@@ -1,19 +1,19 @@
-POST /api/platform-admin/customers/{second_admin_user_id}/block
+DELETE /api/platform-admin/customers/{second_admin_user_id}
 > auth: bearer token of a valid platform admin
 > keycloak admin API: answers normally (token 200, user calls 204)
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
-204 No Content
+403 Forbidden
+content-type: application/json
 
-<empty body>
+{
+  "code": "0x00080042",
+  "error": "cannot block, delete or change the role of another platform admin"
+}
 
 database rows, before -> after the call:
-  blocked users: 1 -> 2
+  deleted users: 1 -> 1
   app_users with is_admin: 2 -> 2
 
 keycloak admin API calls the backend made:
-  1. POST /realms/master/protocol/openid-connect/token
-       body: grant_type=password&client_id=admin-cli&username=stub-admin&password=
-  2. PUT /admin/realms/vezha-test/users/<second-admin>
-       authorization: Bearer <the admin token the stub issued>
-       body: {"enabled":false}
+  (none)
