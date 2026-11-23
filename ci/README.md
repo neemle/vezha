@@ -103,6 +103,9 @@ in plain scripts so they can be run in a container:
   the switch is kept so the self-test can show both states: 0 would let a tree without both pass).
   The two thresholds are each pinned to their own canary, not to each other. It also fails on any
   `uses:` under `.github/` that is not pinned by a 40-hex commit SHA (VEZHA-245, "GitHub Actions pins").
+- `verify-action-pins.sh` (VEZHA-245, run by hand, **not** in CI) re-checks every pin against upstream
+  with `gh`; `test-verify-action-pins.sh` is its self-test (the parsing and the judging of the API
+  answers, with a fake `gh`: no network).
 - `test-toolchain-pin.sh` covers both scripts: it plants each of those deletions and mismatches in
   a copy of the tree, and it runs `setup-rust.sh` in the copy with a fake `rustup`/`rustc`/`cargo`
   (no install, no network) to show that a bumped Dockerfile, a deleted `ci.yml` step or a deleted
@@ -261,41 +264,62 @@ convention for humans: `# <exact release> (<floating major the old line used>), 
 `setup-rust.sh` and as a `lint-rust` step, so it is guarded like the other checks) fails on anything
 else: a tag, a branch, a 39- or 41-char or uppercase ref, a missing `@`, an expression, an alias, a
 flow-style `{uses: ...}` or a multi-line value (these cannot be read, so they fail closed). Exempt:
-`uses: ./...` (a local action or reusable workflow of this repo, reviewed in the same commit);
-`docker://image` is not exempt, it passes only with `@sha256:<64 hex>`. The self-test
-(`test-toolchain-pin.sh`, the `pins:` cases) plants each of these in a copy of the tree. The guard
-does not prove the SHA belongs to the tag in the comment: that is the re-verification below.
+`uses: ./.github/...` (a local action or reusable workflow of this repo: it is scanned like the rest
+and reviewed in the same commit); a local path elsewhere, or with a `..` segment, fails, because the
+steps of such an action would not be scanned. Symlinked `*.yml` under `.github/` are scanned; a
+dangling one fails. `docker://image` is not exempt, it passes only with `@sha256:<64 hex>`. A line
+that only looks like `uses:` inside a `run: |` script (a heredoc that writes a workflow) is flagged
+too: the scan is line based and fails closed, so rename it. The self-test (`test-toolchain-pin.sh`,
+the `pins:` cases) plants each of these in a copy of the tree. **The guard checks the form of the pin
+only.** It cannot tell a SHA with one wrong nibble, or the SHA of another commit, from the right one:
+that is proven by the first CI run (the job's "Set up job" step fails on a SHA that resolves nowhere,
+which catches a typo) and, for the tag-to-commit and fork questions, by
+`scripts/ci/verify-action-pins.sh` (below).
 
-**Re-verifying a pin** (needs `gh`; OWNER/REPO and TAG from the pinned line and its comment):
+**Re-verifying the pins.** `bash scripts/ci/verify-action-pins.sh` (by hand, needs `gh auth login`, not
+in CI) checks every distinct pin: the commit exists, its committer date is the date in the comment, the
+tag or branch named first in the comment resolves (an annotated tag dereferenced) to exactly that
+commit, and `compare/<tag>...<sha>` is `identical` (`identical` or `behind` for a branch pin such as
+`dtolnay`). It reports whether the floating major in the comment still points at the pinned commit (a
+moved major is not a failure: that is what Dependabot bumps). Its self-test is
+`scripts/ci/test-verify-action-pins.sh`. The same by hand, with OWNER/REPO and TAG from the pinned line
+and its comment:
 
 ```bash
 # 1. the commit the tag points to (a lightweight tag points at the commit, an annotated one at a tag object)
 gh api repos/OWNER/REPO/git/ref/tags/TAG --jq '.object.type + " " + .object.sha'
 # 2. only when the type is `tag`: dereference it to the commit
 gh api repos/OWNER/REPO/git/tags/<sha from 1> --jq .object.sha
-# 3. the commit exists in that repo, and its date (the date in the comment)
+# 3. the commit exists, and its date (the date in the comment). NOT sufficient alone: see below
 gh api repos/OWNER/REPO/commits/<commit sha> --jq '.sha + " " + .commit.committer.date'
 # 4. the commit sha must equal the pinned one; for a floating major (v4), which release is it?
 gh api "repos/OWNER/REPO/git/matching-refs/tags/v4." --paginate --jq '.[] | .ref + " " + .object.sha'
 #    (compare each sha, dereferenced as in 2 when annotated, with the pinned commit)
-# 5. optional cross-check: the tag and the pinned commit are the same commit
-gh api repos/OWNER/REPO/compare/TAG...<pinned sha> --jq '.status'   # identical
+# 5. REQUIRED: the pinned commit is part of the upstream history of the tag
+gh api repos/OWNER/REPO/compare/TAG...<pinned sha> --jq '.status'   # identical (behind, for a branch)
 ```
 
-A SHA that does not exist in the upstream repo (a typo, or a commit that lives only in a fork of it)
-fails at the job's "Set up job" step, which is how a wrong pin shows on the first CI run.
-`arduino/setup-protoc` publishes `v3` as a **branch** (equal to the `v3.0.0` tag today), so check it
-with `git/matching-refs/heads/v3` as well.
+**A fork-network commit resolves too.** GitHub answers `repos/OWNER/REPO/commits/<sha>` and runs
+`uses: OWNER/REPO@<sha>` for a commit that exists only in a FORK of OWNER/REPO (checked on 2026-11-23
+with a commit of a fork of `actions/checkout`: the upstream commits API returned it, while `compare`
+against the upstream tag said `diverged`). So "the commit exists in the upstream repo" (step 3, and the
+"Set up job" step of a CI run) does not prove that the SHA is upstream code; step 5 does. Anyone can
+open a fork, push a commit and hand out its SHA: run `verify-action-pins.sh` on every pin that a person
+or Dependabot changes. `arduino/setup-protoc` publishes `v3` as a **branch** (equal to the `v3.0.0` tag
+today), so check it with `git/matching-refs/heads/v3` as well; the script looks for a tag first and
+then for a branch of that name.
 
 **How Dependabot moves them.** `.github/dependabot.yml` (ecosystem `github-actions`, directory `/`,
 weekly, all updates in one grouped pull request, at most 5 open) proposes the bump of the SHA and its
-`# <tag>` comment together. A pull request from Dependabot is reviewed like code: run steps 1-4
-for each changed line, read the upstream release notes and diff (`compare/OLD...NEW`), and fix the
-comment by hand when Dependabot leaves the date or the `(vN)` part stale (it rewrites the version
-it finds in the comment, not the date). The guard keeps passing, because a Dependabot pin is again a
-40-hex SHA; a pull request that puts a tag back fails `lint-rust` and every other Rust job. Dependabot
-needs the repository's "Dependabot version updates" setting enabled (a repository setting, not a
-file: not proven by this tree).
+trailing comment together. A pull request from Dependabot is reviewed like code: run
+`verify-action-pins.sh` on its branch, read the upstream release notes and diff (`compare/OLD...NEW`),
+and fix the comment by hand when Dependabot leaves the date or the `(vN)` part stale (the comment here
+is richer than the plain `# v4.4.0` that Dependabot writes; how it rewrites it was not observed: no
+Dependabot run happened in this verification). The guard keeps passing, because a Dependabot pin is
+again a 40-hex SHA; a pull request that puts a tag back fails `lint-rust` and every other Rust job.
+`directory: "/"` covers `.github/workflows`; a composite action added later under `.github/actions/<x>`
+needs its own `directories` entry. Dependabot needs the repository's "Dependabot version updates"
+setting enabled (a repository setting, not a file: not proven by this tree).
 
 ## Baselines (`ci/baselines/`)
 
@@ -571,7 +595,13 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   (tags and `workflow_dispatch`: `actions/cache`, `upload-artifact`, `download-artifact`,
   `docker/login-action`, `docker/metadata-action`, `softprops/action-gh-release`),
   `cleanup-ghcr.yml` (weekly or manual: `actions/delete-package-versions`) and the pull-request-only jobs
-  of `ci.yml` (`arduino/setup-protoc`). Dependabot's own run is a repository setting.
+  of `ci.yml` (`arduino/setup-protoc`, and `dtolnay/rust-toolchain`, which `release.yml` runs too).
+  Dependabot's own run is a repository setting. QA (VEZHA-245) re-resolved all 14 pins (the 13 plus the
+  older `dtolnay/rust-toolchain`) against upstream with `gh` (tag to commit, annotated tags
+  dereferenced, the floating major, `compare` identical, committer dates), ran the guard under mawk
+  1.3.4 (2020, 2024 and 2025 builds), gawk 5.2 and 5.3, onetrue-awk 20231127 and busybox awk, and under
+  bash 5 and 3.2, validated `dependabot.yml` against the SchemaStore `dependabot-2.0` schema, and
+  checked that `verify-action-pins.sh` fails on a real fork-network commit.
 - **The agent clippy.toml and the Dockerfile line endings** (VEZHA-246): no image was built (only
   `docker build --check`, which pulls nothing); the Windows and macOS agent code (cfg-gated, `enigo`
   feature) was not linted; a Windows checkout with `core.autocrlf=true` was simulated in a clone, not on

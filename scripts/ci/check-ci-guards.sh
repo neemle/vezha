@@ -37,8 +37,10 @@
 #      commit (VEZHA-245): `uses: owner/repo[/path]@<40 lowercase hex>`. A tag or a branch
 #      (@v4, @master, @main) is mutable: whoever controls the upstream repo can move it, and every
 #      run then executes the moved code with this repo's token. Exempt, because they carry no
-#      mutable remote ref: local actions and reusable workflows of this repo (`uses: ./...`, they are
-#      reviewed in the same commit as the workflow that calls them). `docker://image` is NOT exempt:
+#      mutable remote ref: local actions and reusable workflows of this repo under .github/
+#      (`uses: ./.github/...`: they are scanned too, and reviewed in the same commit as the
+#      workflow that calls them); a local path elsewhere or one with `..` fails, because its steps
+#      would not be scanned (symlinked *.yml under .github are scanned, a dangling one fails). `docker://image` is NOT exempt:
 #      a tag of an image is as mutable as a git tag, so it passes only with a digest
 #      (`docker://image@sha256:<64 hex>`). Anything the scan cannot read (an empty or multi-line
 #      value, a flow-style `{uses: ...}`, an expression, an alias, a ref-less name) fails closed. The
@@ -316,7 +318,12 @@ BEGIN { SQ = "\047" }
   sub(/^#.*$/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
   if (v ~ /^".*"$/ || v ~ ("^" SQ ".*" SQ "$")) v = substr(v, 2, length(v) - 2)
   if (v == "") { fail("uses: has no value on its line (multi-line values cannot be read)"); next }
-  if (substr(v, 1, 2) == "./") { nlocal++; next }
+  if (substr(v, 1, 2) == "./") {
+    # a local action is read from this checkout, but only the files under .github are scanned here: a
+    # local path elsewhere (or one that climbs out with ..) would hide an unpinned composite step
+    if (substr(v, 1, 10) != "./.github/" || v ~ /(^|\/)\.\.(\/|$)/) { fail("uses: " v " is a local action outside .github/ (its steps would not be scanned; move it under .github/actions)"); next }
+    nlocal++; next
+  }
   if (substr(v, 1, 9) == "docker://") {
     i = index(v, "@sha256:")
     if (i == 0 || length(substr(v, i + 8)) != 64 || nothex(substr(v, i + 8))) { fail("uses: " v " is a docker image without an @sha256:<64 hex> digest"); next }
@@ -325,7 +332,7 @@ BEGIN { SQ = "\047" }
   n = index(v, "@")
   if (n == 0) { fail("uses: " v " has no @<commit sha>"); next }
   name = substr(v, 1, n - 1); ref = substr(v, n + 1)
-  if (name !~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\/[^@ \t]+)?$/) { fail("uses: " v " is not owner/repo[/path]@sha (or ./local, docker://image@sha256:...)"); next }
+  if (name ~ /(^|\/)\.\.(\/|$)/ || name !~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\/[^@ \t]+)?$/) { fail("uses: " v " is not owner/repo[/path]@sha (or ./local, docker://image@sha256:...)"); next }
   if (length(ref) != 40 || nothex(ref)) { fail("uses: " name "@" ref " is not pinned by a 40-hex lowercase commit SHA (a tag or branch can be moved upstream; see ci/README.md, GitHub Actions pins)"); next }
   pinned++
 }
@@ -336,7 +343,9 @@ locals=0
 if [ ! -d .github/workflows ]; then
   report ".github/workflows is missing (the action pins were not checked)"
 else
-  yml_files=$(find .github -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+  # -type l too: a symlinked workflow or action.yml is read by the runner; a dangling one makes awk
+  # fail, which is reported below (fails closed)
+  yml_files=$(find .github \( -type f -o -type l \) \( -name '*.yml' -o -name '*.yaml' \) | sort)
   if [ -z "$yml_files" ]; then
     report ".github holds no *.yml / *.yaml (the action pins were not checked)"
   else

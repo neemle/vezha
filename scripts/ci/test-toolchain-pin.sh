@@ -268,6 +268,21 @@ fresh; printf 'name: planted\non: push\njobs:\n  call:\n    uses: owner/repo/.gi
 fresh; plant .github/workflows/planted.yml "      - uses: ./.github/actions/local";          meta "pins: a local action passes" 0
 fresh; printf 'name: planted\non: push\njobs:\n  call:\n    uses: ./.github/workflows/ci.yml\n' >"$tmp/t/.github/workflows/planted.yml"; meta "pins: a local reusable workflow passes" 0
 fresh; plant .github/workflows/planted.yml "      - uses: ../outside@v1";                    meta "pins: a ../ path is not a local action and fails" 1
+# QA (VEZHA-245): a local action is exempt only under .github/, where its steps are scanned too
+fresh; mkdir -p "$tmp/t/ci/evil"; printf 'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n' >"$tmp/t/ci/evil/action.yml"; plant .github/workflows/planted.yml "      - uses: ./ci/evil"; meta "pins: a local action OUTSIDE .github/ fails (its steps are not scanned)" 1
+meta_says 'local action outside \.github/' "pins: the local action outside .github/ is named"
+fresh; plant .github/workflows/planted.yml "      - uses: ./.github/../ci/evil";            meta "pins: a ./.github/../ local path fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: ./.github/actions/x/..";          meta "pins: a local path ending in .. fails" 1
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout/../x@$sha";      meta "pins: a .. segment in the action path fails even with a SHA" 1
+fresh; plant .github/workflows/planted.yml "      - uses: owner/repo/a..b/c@$sha";          meta "pins: a path segment that merely contains .. passes" 0
+# a symlinked yml under .github is read by the runner (composite action files): scanned; dangling fails closed
+fresh; mkdir -p "$tmp/t/ci/evil" "$tmp/t/.github/actions/x"; printf 'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n' >"$tmp/t/ci/evil/action.yml"; ln -s ../../../ci/evil/action.yml "$tmp/t/.github/actions/x/action.yml"; meta "pins: a symlinked action.yml holding a tag fails" 1
+fresh; ln -s /nonexistent/target.yml "$tmp/t/.github/workflows/dangling.yml"; meta "pins: a dangling symlinked workflow fails closed" 1
+# a uses: line inside a run: script is flagged (documented: fails closed); one-line mentions are not
+fresh; plant .github/workflows/planted.yml "      - run: |" "          cat <<'EOF' > w.yml" "          - uses: actions/checkout@v4" "          EOF"; meta "pins: a uses: line inside a run: heredoc is flagged (fails closed)" 1
+fresh; plant .github/workflows/planted.yml "      - run: echo 'uses: actions/checkout@v4'"; meta "pins: a uses: mention inside a one-line run: passes" 0
+fresh; plant .github/workflows/planted.yml "      - uses: actions/checkout@$sha#v4";        meta "pins: a SHA glued to a #comment is not a pin" 1
+fresh; plant .github/workflows/planted.yml "      - uses: \"actions/checkout\\x40v4\"";      meta "pins: an escaped @ in a double-quoted value fails" 1
 fresh; plant .github/workflows/planted.yml "      - uses: docker://alpine:3.20";             meta "pins: a docker:// image on a tag fails" 1
 fresh; plant .github/workflows/planted.yml "      - uses: docker://alpine@sha256:$sha$sha";  meta "pins: a docker:// digest of 80 hex fails" 1
 fresh; plant .github/workflows/planted.yml "      - uses: docker://alpine@sha256:$(printf '%064d' 7)"; meta "pins: a docker:// image with a sha256 digest passes" 0
