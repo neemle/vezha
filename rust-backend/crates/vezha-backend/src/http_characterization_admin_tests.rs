@@ -3732,6 +3732,148 @@ async fn a_deleted_customers_clusters_are_refused_to_their_members_and_kept_for_
     );
 }
 
+/// VEZHA-81, BERSERK fix batch 3: the WRITE routes of a deleted owner's cluster that mint
+/// something outward (an invitation, a join code, a reconnect code) or change an invitation are
+/// refused to its members exactly as to an outsider and write nothing; a platform admin keeps
+/// them; and clearing / setting the mark takes effect on the very next request, in both
+/// directions, with no cache in between (several flips in a row, no wait).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_write_routes_of_a_deleted_customers_cluster_are_refused_to_members_and_restore_is_immediate()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    const WRITES: [(&str, &str, Option<&str>); 5] = [
+        (
+            "POST",
+            "/api/clusters/{cluster_id}/members",
+            Some(r#"{"email":"new.person@vezha.test","role":"Viewer"}"#),
+        ),
+        (
+            "PUT",
+            "/api/clusters/{cluster_id}/invitations/{invitation_id}",
+            Some(r#"{"role":"Manager"}"#),
+        ),
+        (
+            "DELETE",
+            "/api/clusters/{cluster_id}/invitations/{invitation_id}",
+            None,
+        ),
+        (
+            "POST",
+            "/api/clusters/{cluster_id}/servers/generate-otp",
+            None,
+        ),
+        (
+            "POST",
+            "/api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp",
+            None,
+        ),
+    ];
+    let writes = "SELECT (SELECT count(*) FROM cluster_invitations)::text || '/' || \
+         (SELECT count(*) FROM cluster_join_otps) || '/' || \
+         (SELECT count(*) FROM server_reconnect_otps) || '/' || \
+         (SELECT count(*) FROM otps) || '/' || (SELECT count(*) FROM cluster_members) || '/' || \
+         (SELECT string_agg(role, ',' ORDER BY id::text) FROM cluster_invitations)";
+    let delete_owner = || {
+        exec_sql(
+            &built,
+            "UPDATE app_users SET deleted_at = NOW() WHERE id = '{owner_user_id}'",
+        )
+    };
+    let restore_owner = || {
+        exec_sql(
+            &built,
+            "UPDATE app_users SET deleted_at = NULL WHERE id = '{owner_user_id}'",
+        )
+    };
+    // while the owner is fine the cluster Admin uses them (the writes are real)
+    for (method, path, body) in &WRITES[..1] {
+        let ok = call(&built, Some(Who::ClusterAdmin), method, path, *body).await;
+        assert!(ok.status.is_success(), "{method} {path}: {}", ok.text());
+    }
+    // flip the mark several times in a row and ask at once: the answer follows the mark
+    for round in 0..3 {
+        delete_owner().await;
+        let refused = call(
+            &built,
+            Some(Who::ClusterAdmin),
+            "GET",
+            "/api/clusters/{cluster_id}",
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "round {round} deleted"
+        );
+        restore_owner().await;
+        let back = call(
+            &built,
+            Some(Who::ClusterAdmin),
+            "GET",
+            "/api/clusters/{cluster_id}",
+            None,
+        )
+        .await;
+        assert_eq!(
+            back.status,
+            StatusCode::OK,
+            "round {round} restored at once: {}",
+            back.text()
+        );
+    }
+    delete_owner().await;
+    let state_before = scalar(&built, writes).await;
+    for who in [Who::ClusterAdmin, Who::Manager, Who::Viewer] {
+        for (method, path, body) in WRITES {
+            let stranger = call(&built, Some(Who::Outsider), method, path, body).await;
+            let member = call(&built, Some(who), method, path, body).await;
+            assert_eq!(
+                (member.status, member.text(), member.header("content-type")),
+                (
+                    stranger.status,
+                    stranger.text(),
+                    stranger.header("content-type")
+                ),
+                "{who:?} {method} {path} reads as the outsider's answer"
+            );
+            assert!(
+                !member.status.is_success(),
+                "{who:?} {method} {path}: {}",
+                member.text()
+            );
+        }
+    }
+    assert_eq!(
+        scalar(&built, writes).await,
+        state_before,
+        "no invitation, join code, reconnect code or member was written or changed"
+    );
+    // a platform admin keeps the routes while the owner is deleted
+    for (method, path, body) in [WRITES[3], WRITES[4], WRITES[1]] {
+        let admin = call(&built, Some(Who::Admin), method, path, body).await;
+        assert!(
+            admin.status.is_success(),
+            "platform admin {method} {path}: {} {}",
+            admin.status,
+            admin.text()
+        );
+    }
+    // and the restore brings the member's write back at once
+    restore_owner().await;
+    let again = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/generate-otp",
+        None,
+    )
+    .await;
+    assert!(again.status.is_success(), "{}", again.text());
+}
+
 /// `datetime::add_months` of the licence end date, read through the API.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]

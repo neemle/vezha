@@ -3647,6 +3647,8 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
 mod dev132;
 // VEZHA-132 independent QA
 mod qa132;
+// VEZHA-81 batch 3: notifications of a deleted owner's cluster
+mod vezha81_notify;
 // VEZHA-110 independent QA
 mod qa110;
 mod qa110_real_run;
