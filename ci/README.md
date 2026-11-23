@@ -319,7 +319,12 @@ Dependabot run happened in this verification). The guard keeps passing, because 
 again a 40-hex SHA; a pull request that puts a tag back fails `lint-rust` and every other Rust job.
 `directory: "/"` covers `.github/workflows`; a composite action added later under `.github/actions/<x>`
 needs its own `directories` entry. Dependabot needs the repository's "Dependabot version updates"
-setting enabled (a repository setting, not a file: not proven by this tree).
+setting enabled (a repository setting, not a file: not proven by this tree). `dtolnay/rust-toolchain`
+is pinned to a dated `master` commit, not to a release: Dependabot is not expected to propose a bump
+for it (not observed), so move it by hand (`verify-action-pins.sh` checks it as a branch pin). Run
+`release.yml` or `cleanup-ghcr.yml` by `workflow_dispatch` only on purpose: both act for real (the
+first builds and pushes images to GHCR, including `latest`, and may create a release; the second
+deletes package versions).
 
 ## Baselines (`ci/baselines/`)
 
