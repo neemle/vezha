@@ -6,6 +6,8 @@
 #
 #   test-unused-deps.sh
 #
+# It also checks (last section) that .github/workflows/ci.yml keeps the job non-blocking.
+#
 # Runs on the committed/working tree without touching it (a copy of the script lives in a mktemp
 # directory with an empty rust-backend/ and agent/, removed on exit; no real machete, no compile).
 # Needs bash, awk, coreutils. Exit 0 when every case behaves as expected.
@@ -238,6 +240,78 @@ if grep -nE '^[[:space:]]*(exit 1|cargo install|curl|wget)\b' "$root/scripts/ci/
   failures=$((failures + 1))
 else
   echo "ok   no 'exit 1', install or download in unused-deps.sh"
+fi
+
+# --- 13. the job stays non-blocking (VEZHA-244 TL): in .github/workflows/ci.yml the job unused-deps
+#     exists once, has job-level `continue-on-error: true`, its scan step (`run: bash
+#     scripts/ci/unused-deps.sh`) has `continue-on-error: true`, and no other job lists it in
+#     `needs:`. Nothing else notices a drift here (actionlint and check-ci-guards.sh do not look at
+#     this job); a gate by accident would turn a report into a red workflow. Block-style YAML only:
+#     anything this reader cannot place counts as missing (fails closed). The checker is run on the
+#     real workflow and on planted drifts of a copy of it.
+check_workflow() { # check_workflow FILE: problems on stdout, exit 1 when there is one
+  awk '
+    function ind(s,   t) { t = s; sub(/[^ ].*$/, "", t); return length(t) }
+    function flush() { if (isscan) { scanseen = 1; if (!scoe) bad("the scan step has no continue-on-error: true") } isscan = 0; scoe = 0 }
+    function bad(m) { print "ci.yml: " m; n++ }
+    function names(s) { return (s ~ /(^|[^A-Za-z0-9_-])unused-deps([^A-Za-z0-9_-]|$)/) }
+    { sub(/\r$/, "") }
+    /^[ \t]*(#.*)?$/ { next }
+    { i = ind($0) }
+    i == 0 { flush(); injobs = ($0 ~ /^jobs:[ \t]*$/); job = ""; inneeds = 0; next }
+    !injobs { next }
+    i == 2 { flush(); inneeds = 0; job = $0; sub(/^  /, "", job); sub(/:.*$/, "", job); if (job == "unused-deps") seen++; next }
+    i == 4 {
+      flush(); inneeds = 0
+      if ($0 ~ /^    needs:/) { inneeds = 1; if (job != "unused-deps" && names($0)) bad("job " job " lists unused-deps in needs") }
+      if (job == "unused-deps" && $0 ~ /^    continue-on-error:[ \t]*true[ \t]*(#.*)?$/) jcoe = 1
+      next
+    }
+    inneeds && job != "unused-deps" { if (names($0)) bad("job " job " lists unused-deps in needs"); next }
+    job == "unused-deps" && i == 6 && $0 ~ /^      -([ \t]|$)/ { flush() }
+    job == "unused-deps" {
+      if ($0 ~ /run:[ \t]*bash scripts\/ci\/unused-deps\.sh[ \t]*$/) isscan = 1
+      if ($0 ~ /^        continue-on-error:[ \t]*true[ \t]*(#.*)?$/) scoe = 1
+    }
+    END {
+      flush()
+      if (seen != 1) bad("the job unused-deps must exist exactly once (found " seen + 0 ")")
+      if (!jcoe) bad("the job unused-deps has no job-level continue-on-error: true")
+      if (!scanseen) bad("the job unused-deps has no step running scripts/ci/unused-deps.sh")
+      exit n ? 1 : 0
+    }
+  ' "$1"
+}
+wf="$root/.github/workflows/ci.yml"
+if [ -f "$wf" ]; then
+  if out=$(check_workflow "$wf"); then
+    echo "ok   ci.yml: unused-deps stays non-blocking (job and scan step continue-on-error, nobody needs it)"
+  else
+    echo "FAIL ci.yml: the job unused-deps is not non-blocking:"
+    echo "$out" | sed -e 's/^/     | /'
+    failures=$((failures + 1))
+  fi
+  # planted drifts of a copy: each must be caught; the control (an unrelated needs) must pass
+  first_runs_on() { awk -v ins="$1" '{ print } !done && /^    runs-on:/ { print ins; done = 1 }' "$wf"; }
+  drift() { # drift NAME WANT(0|1) then the mutated workflow on stdin
+    cat >"$tmp/ci.mut.yml"
+    local rc=0
+    check_workflow "$tmp/ci.mut.yml" >"$tmp/ci.mut.out" 2>&1 || rc=$?
+    if [ "$rc" -eq "$2" ]; then echo "ok   ci.yml drift: $1 (exit $rc)"; else
+      echo "FAIL ci.yml drift: $1: checker exit $rc, expected $2"; failures=$((failures + 1)); fi
+  }
+  # (process substitution, not a pipe: drift must run in this shell to count failures)
+  drift "inline needs of another job" 1 < <(first_runs_on '    needs: [unused-deps]')
+  drift "quoted needs of another job" 1 < <(first_runs_on '    needs: ["unused-deps", other]')
+  drift "block needs of another job" 1 < <(first_runs_on '    needs:\n      - unused-deps')
+  drift "control: needs of another job on something else" 0 < <(first_runs_on '    needs: [test-frontend]')
+  drift "job-level continue-on-error removed" 1 < <(awk '/^  unused-deps:/ { j = 1 } /^  [A-Za-z0-9_-]+:/ && !/^  unused-deps:/ { j = 0 } !(j && /^    continue-on-error: true/)' "$wf")
+  drift "job-level continue-on-error false" 1 < <(sed -e '/^  unused-deps:/,/^  [a-z-]*:$/ s/^    continue-on-error: true/    continue-on-error: false/' "$wf")
+  drift "scan step continue-on-error removed" 1 < <(awk '/name: cargo-machete \(report only\)/ { s = 1 } !(s && /continue-on-error: true/ && !d++)' "$wf")
+  drift "job renamed" 1 < <(sed -e 's/^  unused-deps:/  unused-deps-renamed:/' "$wf")
+else
+  echo "FAIL ci.yml not found at $wf"
+  failures=$((failures + 1))
 fi
 
 if [ "$failures" -ne 0 ]; then

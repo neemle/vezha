@@ -278,14 +278,24 @@ workflow red. The script exits 2 when the tool itself cannot run (not on `PATH`,
 or exit 1 with output it cannot read as a finding), so a broken tool shows as a failed (but
 non-blocking) step instead of a clean "0 findings". `scripts/ci/test-unused-deps.sh`, a step of
 `lint-rust`, proves each of these against a fake `cargo-machete` (findings, none, tool missing,
-crash, killed, odd output, CRLF, odd names, an unwritable step summary).
+crash, killed, odd output, CRLF, odd names, an unwritable step summary). Its last section (VEZHA-244
+TL) also keeps the workflow itself non-blocking: it reads `.github/workflows/ci.yml` and fails
+`lint-rust` when the job `unused-deps` is missing or duplicated, loses its job-level or its scan
+step's `continue-on-error: true`, or when any other job lists it in `needs:` (checked on the real
+file and on planted drifts of a copy; block-style YAML only, anything it cannot place counts as
+missing). Neither actionlint nor `check-ci-guards.sh` looks at this job, so without it a later edit
+could turn the report into a gate by accident.
 
 `continue-on-error` at the job level is the backstop for what the step flags cannot cover (checkout
 or `setup-rust.sh` failing, a runner lost, the job timeout); GitHub documents it as preventing a
 workflow run from failing when the job fails. In the normal case (a finding, a broken tool, a failed
 install) only a step fails and the job itself is green. What the checks list shows for a job that
 fails through the backstop was not observable outside GitHub (VEZHA-244 QA); no branch protection
-should name this job as required either way.
+should name this job as required either way. The price of the backstop is that a checkout or
+toolchain failure confined to this one job does not turn the workflow red; that is accepted for a
+report (the other jobs run the same checkout and `setup-rust.sh`, so a real CI-infra fault shows
+there), and it is the reason to drop the backstop together with the step flags when the job becomes a
+gate.
 
 **What it sees.** machete is a text scan, not a compile: a dependency is reported when its crate
 name appears in none of the crate's `*.rs` files (a mention in a comment alone does not count: QA
@@ -320,8 +330,10 @@ three lines above show in every run until an ignore entry exists, and a **new** 
   Do it in a ticket that may edit those manifests, before any gate.
 - To promote it to a gate later: first add the ignore entries above (so the baseline is empty), then
   make `unused-deps.sh` exit 1 when `total` is greater than 0 (keep exit 2 for a broken tool), drop
-  `continue-on-error` from the job and from both tool steps (a gate that can be skipped is no gate), update `test-unused-deps.sh` (its case 1 and the "no `exit 1`" check state
-  today's report-only contract), and add the job to the required status checks. An allow-list in
+  `continue-on-error` from the job and from both tool steps (a gate that can be skipped is no gate),
+  update `test-unused-deps.sh` (its case 1, the "no `exit 1`" check and the section that keeps the
+  workflow non-blocking state today's report-only contract), and add the job to the required status
+  checks. An allow-list in
   `ci/baselines/` is not the way: the ignore list lives next to the crate in its `Cargo.toml`, where
   the reason is reviewed with the dependency.
 - The findings are **not** in `ci/baselines/` (no file there, no refresh): a baseline file is for
