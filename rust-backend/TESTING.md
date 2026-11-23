@@ -3573,7 +3573,8 @@ contains a certificate, a key, the test identity secret or a port.
   sample, not protobuf, over 4 MiB, a second hello), geo blocks (21 rows over a
   MaxMind database BUILT BY THE TEST from the format specification: continent,
   country, subdivision, city levels, the global `Ingress` / `Total` / `Business`
-  block types, no database, an unreadable block table), the ~30 s policy refresh on
+  block types, no database, an unreadable block table; VEZHA-161 flipped seven of the 21 rows and re-drove the rest, see
+  section "VEZHA-161" at the end), the ~30 s policy refresh on
   the paused clock (pinned only between 26 s and 35 s; its geo recheck is NOT
   exercised: that ingress has no GeoIP reader, TL review of VEZHA-49). The mTLS question is answered by `transport_security`: the
   ingress is plain h2c, no client certificate is requested or checked, and no
@@ -9606,10 +9607,10 @@ change (no route and no documented answer changed: 100751 bytes, sha256 77007a05
 2. The layer decides "extractor refusal" by shape (refusal status + `text/plain`). A new handler that
    turns a rejection into its OWN JSON error BEFORE it authenticates would not be caught by the layer; the
    inventory test, which sends malformed input to every authenticated route, is what catches it.
-3. The customer list (`GET /api/platform-admin/customers`) still silently ignores an unparsable `from` /
-   `to` (VEZHA-193 owns that), an unknown `sortField` / `sortOrder` (falls back to creation time /
+3. The customer list (`GET /api/platform-admin/customers`) still silently ignored an unparsable `from` /
+   `to` (VEZHA-193 owned that and made it a 400, see "VEZHA-193" at the end of this file), still ignores an unknown `sortField` / `sortOrder` (falls back to creation time /
    descending) and clamps `pageSize` (to 200) without saying so; `page=abc` / `page=-1` are the extractor's
-   400. All of it is pinned by `list_customers_invalid_dates_are_ignored`,
+   400. All of it was pinned by `list_customers_invalid_dates_are_ignored` (now `list_customers_invalid_dates_are_refused`),
    `list_customers_unknown_sort_field_falls_back_to_creation_time`,
    `list_customers_page_size_is_clamped_to_200` and left as it is: a 400 for each would be a visible
    contract change owned by the list's ticket, not by this one.
@@ -12363,7 +12364,7 @@ that the behaviour changes turned red are fixed (plain tier and the five charact
 | 3 | Login compares the submitted e-mail (trimmed, case-insensitive) with the identity the IdP returns in userinfo; a mismatch is 401 `0x00010019` `invalid credentials`, like bad credentials, BEFORE the user is synced or an invitation accepted (the profile is read once and handed to `ensure_oidc_user_for_profile`; `ensure_oidc_user_for_access_token` is the unchanged wrapper). | `login_oidc` | drop the comparison in `login_oidc` |
 | 4 | The CSRF guard reads the cookie `auth_token` by exact name from the parsed Cookie pairs (`extract_cookie_token`, non-empty value), and `/api` on a segment boundary. `xauth_token=` no longer triggers it. Owner note: it still does not check that the cookie holds a VALID token (the bearer is validated downstream; an invalid cookie token is a 401 there). | `csrf_guard` | restore `contains("auth_token=")` and `starts_with("/api")` |
 | 5 | VERIFIED: the limiter keys on the address `client_ip::stamp_client_ip` resolved (the `TRUSTED_PROXY_COUNT`th `X-Forwarded-For` entry from the right, else the TCP peer, IPv6 on its /64; VEZHA-209), never on a client-written first entry. NEW: no address fails CLOSED (the shared `unknown` bucket of the route); `refresh-cookie`, `oidc-exchange` and `logout` are counted too, with a burst of 20 per 5 s window (`auth_rate_limit_allowance`; `login`, `register`, `refresh` keep 1 per window). The burst, not 1 per window, because the 1/5 s limit of TASK-039-G is what 429'd every tab but one of a silent refresh and a redirect loop (the reason those routes were left out). | `enforce_auth_rate_limit`, `auth_rate_limit_allowance` | return `Ok(())` for no address; drop the three calls |
-| 6 | Extractor rejections (400, 415, 422; text/plain from `Json`, `Query`, `Path`) answer the JSON `{code,error}` envelope with the fixed codes `0x00FF000E` (400), `0x00FF000F` (415), `0x00FF0010` (422) and a fixed text per status; the framework text (it names the field and changes with a dependency bump) is dropped. ONE layer, `auth_first::envelope_extractor_refusals`, placed just outside the VEZHA-94 layer (so an anonymous caller still gets the route's 401 first). The refusals of the upgrade extractor on the streaming routes (`UPGRADE_REFUSALS`) and the 413 stay as they are. | `auth_first.rs`, `build_router` | remove the layer line from `build_router` |
+| 6 | Extractor rejections (400, 415, 422; text/plain from `Json`, `Query`, `Path`) answer the JSON `{code,error}` envelope with the fixed codes `0x00FF0011` (400), `0x00FF0012` (415), `0x00FF0013` (422) (renumbered at the stage-1 merge; they were 0x00FF000E/0F/10 on the run branch) and a fixed text per status; the framework text (it names the field and changes with a dependency bump) is dropped. ONE layer, `auth_first::envelope_extractor_refusals`, placed just outside the VEZHA-94 layer (so an anonymous caller still gets the route's 401 first). The refusals of the upgrade extractor on the streaming routes (`UPGRADE_REFUSALS`) and the 413 stay as they are. | `auth_first.rs`, `build_router` | remove the layer line from `build_router` |
 | 7 | `POST /api/auth/refresh` accepts `refreshToken` and `refresh_token` (`#[serde(alias)]`). | `RefreshRequest` | drop the alias |
 | 8 | The ticket says "already fixed, verify only": it was NOT. `AppState.agent_binary_dir` (VEZHA-74/225: the checksums and the upgrade sidecars) existed, but `serve_agent_download` still read the literal `/app/downloads`. It now serves from `state.agent_binary_dir` (the `AGENT_BINARY_DIR` constant stays the default of the config). The success path of the download is now reachable in-process with a temp dir: owed test. | `serve_agent_download` | restore `Path::new(AGENT_BINARY_DIR)` |
 | 9 | `should_expose_swagger_ui` now reads the same four spellings as `AppConfig` (`PRODUCTION_KEYS`: the real `PRODUCTION`/`production` AND the legacy typo `produnction`/`PRODUNCTION`). The typo key is KEPT as an alias on purpose: `app_config_tests` and `agent_download_tests` pin it and `docker-compose.yml` still passes `produnction`; a key that only adds spellings can only turn production ON (fail safe). SRI for the unpkg Swagger assets is NOT done (owner note below). | `should_expose_swagger_ui` | |
@@ -12657,3 +12658,748 @@ changed for this item.
   gates.
 * Not run: the whole DB tier (only the streaming characterization suite and `health_auth`, 4 threads) and the frontend
   e2e.
+
+### VEZHA-161: geo and IP checks use the address the ingress resolves, never the agent's claim, and fail closed
+
+Found by VEZHA-49 (the 21 rows of `handshake_geo_matrix`). This is the decision the ticket records, taken by the
+orchestrator under the user's standing order and **reversible, pending the owner's veto**.
+
+**Decision.**
+
+1. `agent_public_ip` (the field of the hello the agent fills in) is NEVER used for an access decision. It is still
+   stored: `servers.last_ip` follows a valid claim (a display value; the Welcome's `effective_ip` is not that).
+2. The address a hello comes from is the TCP peer, or, when the peer is inside the trusted-proxy set, the right-most
+   `x-forwarded-for` entry that is not inside it (`TrustedProxies::client_address` in `client_ip.rs`; the entries are
+   parsed by the same `parse_address` and walked by the same right-to-left iterator as the VEZHA-209 count rule, there
+   is no second parser). A peer outside the set is the client and its header is ignored. With no entry the peer is the
+   client; with only trusted entries the left-most one is. An entry that is not an address (or more than 32 entries of
+   ours) gives NO address, it is not guessed.
+3. The check fails CLOSED. "Rules" = any owner block (`geo_blocks`) or any global block the ingress enforces
+   (`global_geo_blocks`, type `Ingress` or `Total`). With none, nothing is blocked and neither the address nor a GeoIP
+   database is needed. With rules, a hello whose check cannot be made is REFUSED: no GeoIP database, no address, an
+   address the database has no record for, an IPv6 address against an IPv4-only database (an IPv4-mapped IPv6 address
+   is its IPv4 address and is judged), or a block table that cannot be read. The refusal is the gRPC status
+   `Unavailable` with the fixed text `[0x000C0019] the client address could not be verified right now, try again
+   later` (generic on purpose since the TL review, F6: the first text said "geo blocks" and so told an authenticated agent
+   that its owner has geo rules; no details, the same bytes for every cause; the cause is one word in the server log, rate
+   limited to one line per 10 s). A BLOCKED agent is a different answer and unchanged: it is admitted with ingest
+   `Ignore` and the reason `GeoBlocked` (the "403" of this protocol); `Unavailable` is the "503".
+4. VEZHA-72 / VEZHA-209 (`client_ip.rs`) is reused: `TrustedProxies` lives in that file next to `ClientIpPolicy`.
+
+**What changed in the code.** `client_ip.rs` (`TrustedProxies`, `forwarded_entries_from_right`, `entry_address`; the
+count rule now goes through the same iterator), `grpc_modes.rs` (`agent_stream` resolves `client_ip`;
+`effective_ip_for_geo` and `extract_forwarded_ip` are gone; `check_geo_blocks` / `decide_geo` / `load_geo_rules`;
+`GEO_UNDECIDED_TEXT`; `GrpcRuntimeState::with_trusted_proxies`; the policy is now resolved BEFORE the hello is written
+to the server row, so a refused hello leaves no `last_ip`, version or `last_seen_at` behind), `main.rs`
+(`trusted_proxies_from_lookup`, read once at start for `MODE=ingress` and for the embedded ingress). No proto change, no
+schema change, nothing under `stack/`. The swagger pin (100751 bytes, sha256 `77007a05...ccd8cb383`, LF-normalised) is
+unchanged: the document lists no per-route gRPC errors.
+
+**Environment variable (owner work, not in `stack/`).** `TRUSTED_PROXY_CIDRS`: a comma separated list of addresses and
+networks (`10.0.0.0/8, 192.0.2.7, fd00::/8`). Unset or blank = loopback + RFC 1918 + IPv6 unique-local
+(`127.0.0.0/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7`), which is what Traefik inside the stack
+presents; `none` trusts nobody (the TCP peer is always the client); anything else that does not parse stops the start.
+It is independent of `TRUSTED_PROXY_COUNT`, which still keys the per-peer stream limits (VEZHA-170), the enrolment failure
+limit (VEZHA-230) and the HTTP client address. OWNER WORK: add `TRUSTED_PROXY_CIDRS` to the `ingress` service of
+`stack/stack.yml` (and `stack.env`, `DEPLOY.md`) when the proxy is not on a private address; make sure Traefik really
+forwards `X-Forwarded-For` to the gRPC ingress; and know that with ANY enforced rule and no GeoIP database
+(`GEOIP_DB_PATH`) every agent is now refused, which is the intended fail-closed behaviour but must be known before geo
+block rows are created in production. Nothing was verified behind the real Traefik (outside this repo).
+
+**How to revert.** Revert the commit of VEZHA-161; `TRUSTED_PROXY_CIDRS` unset means the default, so no environment change
+is needed in either direction. A softer rollback without code: delete the geo block rows (no rule, no database needed).
+
+**Known remaining.** (a) SUPERSEDED by the TL review below (F1): a live stream whose refresh cannot decide is no longer
+skipped, see "TL review of VEZHA-161 (run 2)". (b) An unreadable block table is refused whoever the owner is: it cannot be known whether a rule applies, so "no rules"
+means "readable and empty". (c) Block codes are still compared as typed (`de` never matches `DE`; pinned row).
+(d) `last_ip` still shows the agent's claim. (e) The per-peer stream limits do not use `TRUSTED_PROXY_CIDRS`.
+
+**Flipped VEZHA-49 snapshot rows (`handshake_geo_matrix`, 21 rows).** The seed no longer carries geo rules in every world
+(`World::seed_geo_rules` adds them: with rules and no database every hello is refused now, so the matrices that run an
+ingress without a database run in a world with no rules; nothing in those matrices changed except the rows named below).
+The geo rows were then re-driven: the address that used to come from the claim now comes from the trusted proxy's
+`x-forwarded-for` (the loopback peer is trusted by default).
+
+| # | row (new label) | before | after | why |
+|---|---|---|---|---|
+| 7 | address in no database record (8.8.8.8) | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | rules configured, address unknown: fail closed |
+| 8 | address is IPv6 in an IPv4 database | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | rules configured, the lookup fails: fail closed |
+| 17 | x-forwarded-for chain `192.0.2.1, 198.51.100.7` | ADMITTED Ignore GeoBlocked (first entry RU) | ADMITTED Active (DE) | the right-most untrusted entry counts; what the client wrote to its left is never read |
+| 18 | x-forwarded-for `garbage, 198.51.100.7` | ADMITTED Ignore GeoBlocked (peer RU decided) | ADMITTED Active (DE) | only the right-most untrusted entry is read |
+| 19 | SPOOF: header RU, claim DE | ADMITTED Active (the claim won) | ADMITTED Ignore GeoBlocked (RU) | the claim decides nothing |
+| 20 | no GeoIP database, rules configured | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | fail closed |
+| 21 | block tables dropped | ADMITTED Active | STATUS Unavailable `[0x000C0019]` | fail closed |
+
+The other 14 rows keep their decision and their effects: row 1 (the peer decides), rows 2-6 and 10-15 (global types, and the
+country, subdivision, city, continent levels and the lower-case code; they were driven by the claim and are now driven by
+the proxy header, only the label changed from "public IP in X" to "address in X"), row 9 (claim garbage, no header: the peer
+decides) and row 16 (header only). Outside that file the same decision flips: `handshake_matrix` rows "pinned ..., the agent
+reports ..." (five rows) and "agent_public_ip is an IPv6 address", and `handshake_identity_matrix` "PUBLIC IP changed after
+signing", now tell the PEER as `effective_ip` (the claim is stored as `last_ip` only); `handshake_matrix` "x-forwarded-for first
+entry garbage" (peer -> 198.51.100.7) and "the agent's own public IP beats x-forwarded-for" (now it does NOT:
+`effective_ip` is the header's address); the chain row changed its label only. Unit tests of `grpc_modes.rs` that pinned the
+old precedence (`agent_public_ip_wins_when_present`, `forwarded_ip_wins_over_peer_when_agent_ip_empty`,
+`geo_uses_the_same_precedence`, `extract_forwarded_ip_*`) are replaced by `grpc_modes/ip_resolution_tests.rs`; the VEZHA-183
+refresh test `the_policy_refresh_rereads_the_geo_blocks_for_the_ip_the_hello_reported` supplies the DE address through
+`x-forwarded-for` instead of the claim. The pinned entry of `PINNED_QUESTIONABLE` for VEZHA-161 is rewritten (SEVERITY LOW,
+what remains). `db_outage_tests` and `enrolment_retry_tests` find the end of the production source by the line
+`mod ip_resolution_tests;` (it used to be an inline module).
+
+**Tests (one per acceptance point).** Plain tier: `client_ip_tests/trusted_proxies.rs` (the default and listed sets, `none`,
+malformed lists, untrusted peer, several entries, several header lines, ports and brackets, IPv4-mapped, bytes outside
+ASCII, junk, the 32-entry bound, no peer), `grpc_modes/ip_resolution_tests.rs` (the claim is only what `last_ip` shows, a
+source pin that nothing that decides reads `agent_public_ip`, the refusal is one fixed text). Database tier,
+`grpc_ingress_tests/geo_fail_closed_tests.rs`, over the real ingress and the test-built GeoIP database:
+`claim_cannot_change_the_decision` (point 1: a blocked-country peer claiming an allowed address is still blocked, an
+allowed address claiming a blocked one is still allowed);
+`the_address_is_the_peer_or_behind_a_trusted_proxy_the_right_most_untrusted_entry` (point 2: a trusted loopback peer, an
+untrusted peer through `Ingress::start_trusting`, `none`, several entries, ports, mapped IPv4, an unreadable right-most
+entry); `with_rules_a_check_that_cannot_be_made_refuses_with_one_fixed_status` (point 3: unknown address, private
+address, IPv6, no database, no address, dropped tables; blocked is admitted and is not the refusal; a refused hello writes
+nothing); `the_refusal_leaks_nothing_of_the_internals` (the same bytes for every cause, no word of the tables, the database,
+the rules, the address or the country, no details); `with_no_rule_nothing_is_refused_and_no_database_is_needed` (point 3,
+second half: the same conditions admit with no rule; a `Business`-type global block is no rule; another owner's rule is not
+this owner's; removing the rule admits again). The ingress under test for `trusted_proxies` is `Ingress::start_trusting`
+(`fake_agent.rs`).
+
+**Planted failures** (applied to the scratch copy of the source inside the build container, never to the tree; each one was
+red and the original was restored):
+
+| point | mutation | red |
+|---|---|---|
+| 1 | `resolve_server_policy` gets `agent_public_ip.parse().ok().or(client_ip)` | `claim_cannot_change_the_decision`, `nothing_that_decides_reads_agent_public_ip` |
+| 2 | `if !self.trusts(peer)` -> `if false` (a header from any peer is read) | `an_untrusted_peer_is_the_client_and_its_header_is_ignored`, `unset_and_blank_are_the_default_and_none_trusts_nobody`, the DB address test |
+| 2 | entries read left to right (`rsplit` -> `split`) | four unit tests and the DB address test |
+| 3 | no GeoIP database => `Ok(false)` | the three DB tests of the refusal |
+| 3 | address not found => a default record | the refusal tests and `handshake_geo_matrix` |
+| 3 | IPv6 => `Ok(false)` | the refusal tests and `handshake_geo_matrix` |
+| 3 | no address => a fixed address | the address test and the refusal tests |
+| 3 | unreadable tables => no rules | the refusal tests and `handshake_geo_matrix` |
+| 3 | rules are not needed (the `rules.is_empty()` early return removed) | `with_no_rule_nothing_is_refused_and_no_database_is_needed` |
+| 3 | the refusal text names the cause (`(no GeoIP database)` added) | `the_refusal_is_one_fixed_text_that_names_no_cause`, `the_refusal_leaks_nothing_of_the_internals`, all the refusal tests, `handshake_geo_matrix` (6 red) |
+
+#### VEZHA-161 QA (independent)
+
+Branch `qa2-161` (the developer's `run2-dev161` tip c85d8c78, the QA commits, and the merge of the TL branch `run2-fix161`
+f37a2f42; rows 1-31 of the mutants table ran against c85d8c78, rows 32 and on against the merged code). **Verdict: PASS WITH NOTES**: no
+defect in the code of the change was found and nothing in production code was changed; four mutants survived the
+developer's tests (three behaviours and one wiring) and now have tests; the one open end of the decision found here (a live
+stream whose refresh cannot decide) is closed by the TL fix F1 on the merged tip; one deployment fact (the `ingress` service of
+`stack.yml` has no `GEOIP_DB_PATH`, so with any geo rule every agent is refused) stays open for the owner, below.
+
+**Mutants** (applied to a scratch copy of the source inside the build container, never to the tree; every mutant is a
+run-time switch `QA_MUT=<name>` of ONE test binary, so one build ran them all; selection: `client_ip_tests`,
+`geo_fail_closed_tests`, `ip_resolution_tests`, `handshake_*matrix`, `policy_refresh_tests`, `trusted_proxies_from_lookup`,
+`qa_vezha161`, ignored tests included; the baseline is 76 green). "Developer's tests" = the suite before this QA.
+
+| # | mutant | developer's tests | after this QA (first red test) |
+|---|---|---|---|
+| 1 | CIDR match one bit loose (`shift + 1`) | red | red (`a_network_ends_exactly_at_its_prefix_on_both_sides`) |
+| 2 | CIDR match one bit tight (`shift - 1`) | red | red (same) |
+| 3 | unique-local range `fd00::/8` instead of `fc00::/7` | red | red (`the_unique_local_range_is_fc00_slash_7_both_halves`) |
+| 4 | a trusted peer or entry in IPv4-mapped form not canonicalised | red | red (`an_ipv4_mapped_peer_or_proxy_is_its_ipv4_address`) |
+| 5 | an entry with a port (`a.b.c.d:p`, `[v6]:p`) not read | red | red |
+| 6 | a bracketed IPv6 entry not read | red | red (`what_a_trusted_proxy_can_write...`) |
+| 7 | entries not trimmed (`198.51.100.7, 10.0.0.1`) | red | red |
+| 8 | only the last `x-forwarded-for` LINE read | red (VEZHA-209 tests) | red (`several_header_lines_are_one_list...`, `the_header_as_the_wire_carries_it`: the developer's own test never sent two lines on the wire, the harness inserted instead of appending) |
+| 9 | the 32-entry bound one too many | red | red |
+| 10 | the 32-entry bound one too few | red | red |
+| 11 | `none` read only in lower case | **STAYED GREEN** | red (`none_is_read_in_any_case_and_only_when_it_is_the_whole_value`) |
+| 12 | `none,10.0.0.0/8` (anything that starts with `none`) means "trust nobody" | **STAYED GREEN** | red (same) |
+| 13 | an empty item in the list is skipped | red | red |
+| 14 | only trusted entries: the right-most instead of the left-most | red | red |
+| 15 | an entry that is not an address is skipped instead of ending the walk | red | red |
+| 16 | a bad `TRUSTED_PROXY_CIDRS` falls back to the default instead of stopping the start | red | red (`startup_reads_the_variable_through_the_lookup`) |
+| 17 | the refusal for "no database" has another gRPC code | red | red |
+| 18 | the refusal for "address not found" has one extra byte of text | red | red |
+| 19 | the GLOBAL block table unreadable on its own admits | **STAYED GREEN** (the developer's test dropped the owner table first, so the global one was never the only cause) | red (`the_global_block_table_unreadable_on_its_own_refuses`) |
+| 20 | the OWNER block table unreadable on its own admits | red (one test) | red (two) |
+| 21 | the rules of ALL owners count for this owner | red | red |
+| 22 | a global block of any type counts (the ingress enforces `Ingress` and `Total` only) | red | red |
+| 23 | only `Ingress` global blocks count (`Total` dropped) | red | red |
+| 24 | a blocked hello is answered with the refusal instead of the Ignore/GeoBlocked admission | red | red |
+| 25 | the hello is written to the server row before the policy decision | red | red |
+| 26 | the 30 s refresh looks up no address | red | red |
+| 27 | the 30 s refresh looks up the TCP peer instead of the hello's address | red | red |
+| 28 | the rules are combined with "all" instead of "any" | red | red |
+| 29 | block codes upper-cased before the comparison (`de` would block `DE`) | red (the pinned row) | red |
+| 30 | the configured trusted set is ignored by `GrpcRuntimeState` (the default is used) | red | red |
+| 31 | `.with_trusted_proxies(...)` removed from `build_grpc_runtime_state` (`MODE=ingress` ignores the variable) | **STAYED GREEN** (no test starts either process: both need the environment of a deployment) | red (`both_processes_that_serve_the_ingress_read_the_trusted_proxy_variable`, a source pin of both functions; this mutant is a source edit, not a switch) |
+
+Not mutated, and why: `.to_canonical()` in `decide_geo` (an equivalent mutant: every address is already canonical when
+`client_address` returns it); the `decode()` failure arm of the GeoIP lookup (`LookupFailed` for a corrupt record: it needs a
+corrupt database file, the test builder writes valid ones only).
+
+**Edge cases driven through the real ingress and the test-built database**
+(`grpc_ingress_tests/qa_vezha161.rs`, `the_header_as_the_wire_carries_it` and the tests next to it):
+
+| case | result |
+|---|---|
+| two `x-forwarded-for` lines, the last one written by the proxy (DE client) | admitted as DE |
+| two lines, the last one is the client's (RU) with a DE line before it | blocked as RU: what is to the left of an untrusted entry is never read |
+| a client line, then a proxy line that holds the DE client | admitted as DE |
+| spaces around the entry; a bracketed IPv4-mapped entry with a port | admitted as DE |
+| a bracketed IPv6 entry with a port, a unique-local entry | refused (no record in an IPv4 database / in any) |
+| a client behind two proxies of ours (one line, or one line per proxy) | the client is found |
+| a client behind a second proxy that is NOT in the set (a public CDN edge) | the EDGE is the client and its country is judged; listing the edge (`127.0.0.1, 203.0.113.0/24`) finds the client |
+| a peer that is trusted and sends no header | the peer is the client (RU, blocked) |
+| a header made only of trusted addresses | the left-most entry; with no record, refused |
+| an entry equal to the peer; the peer repeated to the right of a DE client | blocked as the peer; admitted as DE |
+| the client is the 32nd entry from the right; the 33rd | admitted; refused (nothing guessed) |
+| an empty header value from a trusted peer | refused (not an address) |
+| the loopback peer when the list does not name it | the peer is the client, its header is not read |
+| the owner table alone unreadable; the global table alone unreadable | refused whoever the owner is (the second one was not tested before) |
+| an owner with rules "for another cluster only" | no such thing: the tables are per owner (`geo_blocks.customer_id`) and global, there is no cluster column, no `enabled` or expiry column, so "rules present but disabled or expired" does not exist; a rule exists or it does not |
+| `de` against `DE`, a lower-case level (`country`), an unknown level (`Planet`) | compared as typed: `de` does NOT block DE, `DE` does; this is the behaviour before VEZHA-161 (`matches_geo` is untouched by the commit); a rule that can never match still counts as a rule, so with only such a rule and no database the hello is refused |
+| IPv6 address with the IPv4-only database | refused; the reverse (an IPv4 address against an IPv6 database) was not driven: the test builder writes IPv4 trees only |
+| rules inserted while 7 hellos arrive (database present: Active or Ignore/GeoBlocked only; no database: Active or the refusal only; after the insert returned: all Ignore / all refused) | holds for both outcomes of the race, 3 rounds (`VEZHA166_QA_ROUNDS`) |
+| every path that places a hello | only `agent_stream`: `resolve_admission` (hello) and `run_policy_loop` (refresh) call `resolve_server_policy` -> `check_geo_blocks`; enrolment (`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`) makes no geo check, before or after this change |
+
+**Leak checks.** The refusal is the same status and bytes for every cause (the developer's test plus the new
+tests: all go through one `verdict` that compares code, text and empty details). The warning of a refusal names one word of
+cause and is rate limited; the process-wide WARN capture shows no header text, no `x-forwarded` name, no `.mmdb` path and
+no caller address in any geo line (`the_warnings_of_a_refusal_carry_neither_the_header_nor_a_path`; the line is gated to one
+per 10 s, so another test may hold the slot, and the assertion is then about the lines that exist). The only log lines
+that carry an address are the existing INFO `geo lookup result` and `client_ip` of the policy line: the RESOLVED address,
+never the header. The GeoIP path is logged at start by `load_geoip_reader_from` exactly as before.
+
+**Agent in the field (agent crate and stack).** The agent always sends `agent_public_ip = ""` (`agent/src/grpc/stream.rs`,
+since TASK-040-D), so nothing about a deployed agent changes: the field was never the source of its address in production.
+Behind Traefik the ingress peer is Traefik's address on the overlay (`traefik-net`, Docker overlay subnets are 10.x or
+172.16/12 or 192.168/16), which the default set trusts, and Traefik appends the address it saw to `x-forwarded-for` (an
+incoming header from an untrusted client is replaced by Traefik's entrypoint unless `forwardedHeaders.trustedIPs` says
+otherwise), so the default `TRUSTED_PROXY_CIDRS` reads the client from the header with no setting. Not verifiable from this
+repository: whether Traefik itself sees the real client address (a Swarm routing-mesh source NAT makes every client one
+private address: then every header entry is ours, the left-most private address has no record, and every agent is refused
+visibly rather than mis-placed), and whether a CDN in front of Traefik must be listed.
+
+**Findings.**
+
+1. MEDIUM, deployment, NOT fixed (`stack/` is owner work): the `ingress` service of `stack/stack.yml` has no `GEOIP_DB_PATH`
+   (`business-api` and `alert-evaluator` have it; the image ships `/app/geoip/*.mmdb`, and `load_geoip_reader` reads only that
+   variable). Before VEZHA-161 the ingress with no reader silently did not geo-check; now, the first geo block row (owner or
+   global `Ingress`/`Total`) makes the ingress refuse EVERY hello with the fixed status until the variable is added to
+   that service. The developer's owner work lists `GEOIP_DB_PATH` in general; this names the service.
+2. LOW to MEDIUM, decision, FIXED by the TL branch `run2-fix161` (F1), merged here: on c85d8c78 a LIVE stream whose 30 s
+   refresh could not decide (no GeoIP database, address with no record, ...) skipped the tick and kept ingesting after a
+   rule was added (this QA pinned it with a test). The merged code ends such a stream with the fixed refusal for the causes
+   that are the same at every tick, keeps the last geo state for the transient ones, and keeps the rest of the tick. The
+   pinned test was removed; the TL tests (`geo_refresh_tests.rs`) cover it, and the QA mutants on that path (rows 32-39) are
+   all red.
+3. LOW, tests: four mutants survived (rows 11, 12, 19, 31); each has a test now (row 31's source pin was superseded by the TL's
+   `trusted_proxies_wiring_tests.rs` and removed). The harness (`fake_agent::OpenStream`) now
+   APPENDS repeated metadata keys instead of replacing them, so a test can send two header lines on the wire (nothing
+   else passed one key twice).
+4. NOTE: `Cidr::parse` rejects an IPv4-mapped NETWORK (`::ffff:10.0.0.0/104`): it stops the start with a message naming the
+   variable; a single mapped address works. Pinned in `an_ipv4_mapped_peer_or_proxy_is_its_ipv4_address`.
+5. NOTE: with ANY enforced rule, an agent that reaches the ingress from a private address with no header (a VPN or on-premise
+   network, no proxy) has no record in the GeoIP database and is refused; before it was admitted. That is the
+   fail-closed decision, but it applies to every owner as soon as one global rule exists.
+6. NOTE: every private-address peer is trusted by default: another container on `traefik-net` or `internal` that connects to
+   the ingress directly can write its own `x-forwarded-for`. The ingress has no published port in `stack.yml`; this is the
+   same trust as the HTTP count rule ("reachable only through the proxy").
+
+**Tests added** (14 after the merge). Plain tier, `client_ip_tests/qa_vezha161.rs` (8): `none_is_read_in_any_case_and_only_when_it_is_the_whole_value`,
+`a_network_ends_exactly_at_its_prefix_on_both_sides`, `the_unique_local_range_is_fc00_slash_7_both_halves`,
+`the_host_bits_of_a_network_are_ignored_and_spaces_around_the_slash_are_allowed`, `an_ipv4_mapped_peer_or_proxy_is_its_ipv4_address`,
+`several_header_lines_are_one_list_and_the_last_line_is_the_right_end`,
+`what_a_trusted_proxy_can_write_that_is_not_an_address_is_not_guessed`, `a_client_behind_two_proxies_needs_the_second_proxy_to_be_listed`. Database tier, `grpc_ingress_tests/qa_vezha161.rs` (6):
+`the_header_as_the_wire_carries_it`, `the_global_block_table_unreadable_on_its_own_refuses`,
+`the_owner_block_table_unreadable_on_its_own_refuses_even_with_no_global_rule`,
+`country_codes_are_compared_as_typed_and_an_unmatchable_rule_still_demands_the_database`,
+`a_rule_added_while_hellos_arrive_is_seen_or_not_and_never_garbled` (every assertion holds for both outcomes),
+`the_warnings_of_a_refusal_carry_neither_the_header_nor_a_path`.
+
+**Mutants on the merged code (rows 32-47)**, same method, a second scratch copy and build; selection adds
+`geo_refresh_tests` and `trusted_proxies*` (the TL tests). The `both_sites_...` source pin of the TL is red in every run of this
+copy because the scratch switches edit `main.rs`; it is left out of the judgement.
+
+| # | mutant | result (first red test) |
+|---|---|---|
+| 32 | a permanent cause (no database, no address, not found, IPv6 vs IPv4) does not end the live stream | red (`a_stream_admitted_with_no_rule_ends_at_the_next_refresh...`) |
+| 33 | every cause is permanent (a transient one ends the stream too) | red (`a_transient_cause_keeps_the_stream...`, `only_a_cause_that_may_pass_keeps_a_live_stream`) |
+| 34 | a stream told GeoBlocked is forgotten when the tables become unreadable | red (`a_transient_cause_keeps_the_stream...`) |
+| 35 | the ending status is another one than the hello's refusal | red (`a_stream_admitted_with_no_rule_ends...`) |
+| 36 | the IPv6-against-IPv4-database guard removed (the lookup fails and is transient) | red (same) |
+| 37 | IPv6-against-IPv4 is transient | red (`only_a_cause_that_may_pass_keeps_a_live_stream`) |
+| 38 | address-not-found is transient | red (`only_a_cause_that_may_pass_keeps_a_live_stream`, `a_stream_admitted_with_no_rule_ends...`) |
+| 39 | no-database is transient | red (same two) |
+| 40 | no-address is transient | red (same two) |
+| 41 | the hello admits when the check cannot be made | red (12 tests, `with_rules_a_check_that_cannot_be_made_refuses...` among them) |
+| 42 | a prefix of 0 is accepted (F3) | red (`a_zero_prefix_is_refused_for_both_families...`, `startup_stops_on_a_zero_prefix`, and the QA `a_network_ends_exactly_at_its_prefix_on_both_sides`) |
+| 43 | no start-up warning for networks outside the private set (F3) | red (`a_network_outside_the_private_set_is_named...`) |
+| 44 | the chain warning needs count > 2 instead of > 1 (F4) | red (`a_proxy_chain_with_the_default_networks_is_named`) |
+| 45 | `MODE=enrollment` reads `TRUSTED_PROXY_CIDRS` (F5) | red (`a_malformed_value_stops_the_ingress_runtime_and_is_not_read_by_the_enrolment_one`) |
+| 46 | carried over, still applicable: hello written before the policy, `none` case, `none` prefix, global table alone, blocked answered as refusal, refresh with no address, refresh with the peer | all red (the QA tests for `none` and the global table; the developer's and TL tests for the rest) |
+| 47 | a bad `TRUSTED_PROXY_CIDRS` falls back to the default | run last; its test is the unchanged `startup_reads_the_variable_through_the_lookup` (red in the run on c85d8c78, row 16) |
+
+**Gates (merged tip).** `cargo fmt --check` clean; clippy gate `151 in 23 (lint, file) groups` (baseline untouched; limit 155 / 24);
+plain tier `cargo test --workspace --locked` 1642 passed, 0 failed (floor 1490); DB tier, 4 threads, each alone: `client_ip` 5/0,
+`geo` 17/0, `grpc_ingress_tests` 227/0, `grpc_modes::` 21/0, `enrol` 48/0, `qa_vezha161` 6/0 (the six new DB tests).
+No whole DB tier was run.
+
+#### TL review of VEZHA-161 (run 2): what was fixed after the first implementation
+
+Each fix is one commit on the review branch with a regression test that was red on the code it fixes (a scratch mutation or
+the old function put back inside the build container, never in the tree).
+
+* **F1 (major): the 30 s refresh and a geo step that cannot decide.** `resolve_server_policy` used to FAIL in its geo step, so
+  the whole tick was skipped: a stream admitted while its owner had no rules stayed unchecked for ever once a rule appeared
+  (every cause that is the same at every tick: no GeoIP database, no usable address, an address the database does not know,
+  IPv6 against an IPv4 database), the tick also skipped the owner gate (a blocked, deleted or paused owner), the licence-days
+  push, the collector push and the policy update, and each stream logged a `warn` every 30 s. Now the geo outcome is separate
+  (`ServerPolicy::geo_undecided`; the hello goes through `resolve_hello_policy`, which fails closed as before) and the rest of
+  the tick runs as always. A PERMANENT cause (`GeoUndecided::is_transient()` is false: no database, no address, not found,
+  IPv6 against IPv4, the last now its own cause `Ipv6AgainstIpv4Database`, found by `reader.metadata.ip_version`) ends the stream
+  with the refusal status of a hello (the agent reconnects and is refused at its hello: one fixed code, no detail). A
+  TRANSIENT cause (the rules table is unreadable, the lookup itself failed) keeps the stream and its LAST geo state for that tick
+  (a stream told `GeoBlocked` stays blocked, an Active one stays Active; the pause, the licence and the collectors still move).
+  The log is one line per 30 s for all streams (`log_gate::IntervalGate`, held-back count), not a warn per stream per tick.
+  Tests (`grpc_ingress_tests/geo_refresh_tests.rs`, database tier): `a_stream_admitted_with_no_rule_ends_at_the_next_refresh_when_a_rule_appears_and_the_check_cannot_be_made`
+  (the four permanent causes, then the reconnect is refused with the same bytes), `the_owner_gate_runs_on_a_tick_whose_geo_step_fails`,
+  `a_transient_cause_keeps_the_stream_and_its_last_geo_state_and_the_rest_of_the_tick_runs` (pause and licence days reach the
+  stream, a blocked stream stays blocked, the stream stays); plain: `only_a_cause_that_may_pass_keeps_a_live_stream`. RED on the
+  old `grpc_modes.rs`: all three database tests.
+* **F3: `TRUSTED_PROXY_CIDRS` refuses a `/0`.** `0.0.0.0/0` and `::/0` (any prefix of 0) made every peer a trusted proxy and
+  the client-written left-most entry the judge. A prefix of 0 now stops the start with an error that names the value; a single
+  address is `/32` or `/128` and stays valid. The unit test that asserted `/0` was accepted now asserts the refusal. One WARN at
+  start names every configured network that is not entirely inside the default private set (an operator opting into public
+  proxies sees it): `TrustedProxies::public_networks_warning`. Tests: `client_ip_tests/trusted_proxies_review.rs`
+  (`a_zero_prefix_is_refused_for_both_families_and_the_error_names_the_value`, `startup_stops_on_a_zero_prefix`,
+  `a_network_outside_the_private_set_is_named_and_a_private_one_is_not`) and `trusted_proxies::a_list_is_networks_and_single_addresses`.
+  RED with the refusal switched off.
+* **F4: `TRUSTED_PROXY_COUNT` above 1 with `TRUSTED_PROXY_CIDRS` unset.** One start-up WARN (no secrets): the per-peer limits count
+  the hops from the right, the geo check judges the right-most entry outside the default private ranges. `client_ip::proxy_chain_warning`,
+  `proxy_chain_warning_from_lookup`; tests `a_proxy_chain_with_the_default_networks_is_named`,
+  `startup_reads_the_count_and_the_list_for_the_chain_warning`. RED with the warning switched off.
+* **F5: the set must reach the ingress, and `MODE=enrollment`.** Both construction sites of the ingress runtime (`MODE=ingress` through
+  `build_grpc_runtime_state`, the embedded ingress through `start_embedded_grpc`) now call ONE builder, `grpc_runtime_from_parts`,
+  which wires the set; `trusted_proxies_wiring_tests.rs` starts that builder as the process does (the environment given by a lookup, a
+  pool of the fake database, so it runs in every `cargo test`) with `TRUSTED_PROXY_CIDRS=none` (a loopback peer with an
+  `X-Forwarded-For` is judged as the peer), a custom value, unset and blank, and pins that nothing else of `main.rs` builds a
+  `GrpcRuntimeState` or calls `.with_trusted_proxies`. DECISION for `MODE=enrollment`: it does NOT read `TRUSTED_PROXY_CIDRS` (it never
+  places a hello), so a malformed value does not stop it (simpler and consistent than an error that names an unused variable); the
+  ingress modes still stop on a malformed value. RED with `.with_trusted_proxies(...)` removed from the builder (all three tests).
+* **F6: the refusal text is generic.** It said "geo blocks", which told an authenticated agent that its owner has geo rules. It is
+  now `[0x000C0019] the client address could not be verified right now, try again later` (same code, same status); the text is pinned
+  in `handshake_geo_matrix.snap`, the two database test files and `ip_resolution_tests`, whose leak lists now include `geo`, `block`
+  and `checked against` (RED on the old text).
+* **F8 (documentation, no code): what this decision leaves to the owner, and what it does not protect.**
+  1. Under the DEFAULT `TRUSTED_PROXY_CIDRS` every peer in a private range is a "proxy" for the header. When the ingress is exposed
+     DIRECTLY on a private network (a host or overlay network whose other machines are not proxies), any peer in that range can write
+     `X-Forwarded-For` and choose the address it is judged by. The default is only right when the ONLY private peers of the ingress are
+     the reverse proxy; otherwise set `TRUSTED_PROXY_CIDRS` to the proxy's address, or `none`.
+  2. Legitimate agents on a private network (an agent on `10.x` reaching the ingress directly, or behind a proxy that does not add
+     its entry) have no public address and are REFUSED as soon as ANY rule exists ("no record for the address"): with rules the check
+     fails closed for them too.
+  3. OWNER WORK (nothing under `stack/` was touched): (a) `GEOIP_DB_PATH` is set on `business-api` and `alert-evaluator` in
+     `stack/stack.yml` but NOT on the `ingress` service, so once ONE geo block or one global `Ingress`/`Total` block exists every hello
+     is refused (no database, fail closed): give the `ingress` service the database (and its volume) BEFORE the first rule is created;
+     (b) pass `TRUSTED_PROXY_CIDRS` through to `ingress` (and `stack.env`) when the proxy is not on a private address;
+     (c) `stack/DEPLOY.md` (the paragraph "The `ingress` gRPC service is not covered by this setting; it reads the forwarded header on
+     its own") is out of date: the ingress places a hello by `TRUSTED_PROXY_CIDRS`, not by reading the header on its own;
+     (d) UNVERIFIED behind the real proxy: whether Traefik (`forwardedHeaders` trusted IPs, gRPC/h2c) really forwards and appends
+     `X-Forwarded-For` to the ingress, and whether the Swarm routing mesh SNATs the client address (then the peer is a mesh address
+     and the header, if any, is all there is); check both on the live stack before geo rules are used in production.
+  (F7 of the review is not part of this fix.)
+
+## VEZHA-193: date-time follow-ups after the chrono removal
+
+Four parts, one commit each (D, C, A, B). The decisions are the orchestrator's defaults of the ticket, reversible, with
+the owner's veto open.
+
+### A. Customer list `from` / `to`: strict RFC 3339 and a 400 (OWNER-VISIBLE API CHANGE)
+
+`GET /api/platform-admin/customers?from=&to=` read its bounds with `datetime::parse_rfc3339_lax` (bug-compatible with
+chrono's `str::parse`: blanks around the fields, `+0200` without a colon, a `UTC` suffix, a signed year, `:60`) and
+**silently dropped** a value even that refused (a 200 with every customer). Decisions:
+
+| Input | Before | Now |
+|-------|--------|-----|
+| absent, or empty (`from=`) | no filter | no filter (unchanged) |
+| strict RFC 3339 (`2025-01-01T03:00:00Z`, `.000Z`, `+01:00`, the `t` / `z` / space spellings the strict reader always took) | filter | filter (unchanged) |
+| lax-only forms (`+0000`, a leading or trailing blank, a blank before `Z`, a `UTC` suffix, a signed year) | filter | **400** |
+| unparseable (`yesterday`, `2025-01-01`, no offset, hour 25, month 13, a lone blank) | no filter, 200 | **400** |
+| an offset with an UNENCODED `+` (`from=2025-01-01T03:00:00+02:00`: the query string decodes `+` as a blank, so the value arrives as `...:00 02:00`) | no filter, 200 (silently dropped, the offset never applied) | **400**: a client must percent-encode `+` as `%2B` (OWNER NOTE; the answer carries no hint, the fixed text stays; the admin UI sends `...Z`, no `+`, and Angular would not encode it either) |
+| the Unicode minus (U+2212) as the sign of an offset (`...T03:00:00−01:00`) | no filter or the instant (the shared reader, chrono-compatible, reads it) | **400** (added by the independent QA: Postgres and RFC 3339 refuse it; refused in `parse_customer_list_bound`, the shared reader keeps chrono parity for the other routes) |
+
+* "Strict" means the existing `datetime::parse_rfc3339`, which is chrono-compatible and wider than RFC 3339 / Postgres in
+  a few places, all of them accepted by this route on purpose or by the shared reader's parity: a lowercase `t` / `z`, a
+  space instead of `T`, a leap second (`:60`, the next second, as Postgres reads it), more than 9 fraction digits (read and
+  dropped, as Postgres rounds them), `-00:00`, a year `0000` (Postgres refuses that literal; here it is an instant, no 500), and
+  offsets up to `+-23:59` (Postgres refuses anything beyond `+-15:59` as text; the handler sends an instant, not the text,
+  so the answer is a 200). Refused: the Unicode minus (see the table), a fraction with no digit (`.Z`), `+24:00`, `+00:60`.
+* The 400 is `ApiError::bad_request(codes::ERR_CUSTOMER_LIST_BOUND_INVALID = 0x00080096, ...)` with one of two fixed
+  texts, `invalid from: expected an RFC 3339 date-time` or `invalid to: expected an RFC 3339 date-time`: it names the
+  parameter and the accepted format, never the value and never the reader (the test also checks that the answer holds
+  neither `chrono`, `parse` nor the year of the request). With both bounds bad, `from` is the one named.
+* The bounds are checked in the handler **before** the store is picked, so the database store and the in-memory store
+  answer alike (`parse_customer_list_bound` in `main.rs`; `list_admin_customers_db` / `_mem` now take the parsed
+  `Option<Timestamp>`s).
+* The strict reader is the existing `datetime::parse_rfc3339`. `parse_rfc3339_lax` is deleted with its golden table
+  `PARSE_RFC3339_LAX` (97 lines), its table test, its two rows of `LEAP_SECONDS`, its assertion in the leap-second test and
+  `colon_or_space` (the offset scanner lost its colon-callback argument: one caller left). The strict golden table gained
+  six rows for forms the permissive reader took (`UTC`, `-0330`, a blank in the date, `yesterday`, one blank).
+* The frontend sends `Date.toISOString()` (`2025-01-01T03:00:00.000Z`, `admin-customers.component.ts`), which is strict
+  RFC 3339: the admin UI is not affected. A script that sent `+0200`-style offsets, blanks or a bare date to this route
+  now gets the 400 and has to send RFC 3339. **Revert**: restore `parse_rfc3339_lax` from the parent of this commit
+  (`git show <parent>:rust-backend/crates/vezha-backend/src/datetime.rs`), call it in `parse_customer_list_bound` instead
+  of `parse_rfc3339` and make it return `Ok(None)` on failure (the planted failure below is exactly that), and put the
+  snapshot rows back.
+* Swagger: the route is not in `swagger.json`, so there is no per-route error to update; the pin
+  (100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`) is unchanged and its case stays green.
+
+**Snapshot rows.** Flipped deliberately (the one row that pinned the old behaviour):
+`platform_admin/list_customers_invalid_dates_are_ignored.snap` (`from=yesterday&to=tomorrow`: 200, two customers) was
+replaced by `list_customers_invalid_dates_are_refused.snap` (400, `0x00080096`, `invalid from: ...`): a rename, because the
+old name states the old behaviour. Added: `list_customers_an_offset_without_a_colon_is_refused.snap` (`to=...%2B0000`, a lax
+form), `list_customers_a_date_without_a_time_is_refused.snap` (`from=2025-01-01`), `list_customers_empty_dates_are_no_filter.snap`
+(`from=&to=`: 200, unchanged behaviour, now pinned). Every other `list_customers_*` snapshot (including
+`list_customers_created_window`, strict values) is byte-identical. The characterization table is one test, so the plain and
+database counts do not change from these rows. Owner note 3 of VEZHA-94 above named `list_customers_invalid_dates_are_ignored`
+and "VEZHA-193 owns that": this is that.
+
+**Tests.** `the_customer_list_filters_read_strict_rfc3339_and_refuse_the_rest_with_a_400` (database tier; replaces
+`the_customer_list_filters_read_their_instants_with_the_permissive_reader`): 8 strict spellings give the canonical total for
+both bounds, empty is no filter (also next to the other bound), 16 refused values for each of `from` and `to` answer the
+fixed 400, a good bound does not excuse a bad one. `the_customer_list_filters_answer_a_400_for_a_non_rfc3339_value_in_the_in_memory_store`
+(plain tier, new): the same contract without a database. Plain tier: -1 (the permissive golden test) +1 (this one), so the
+count is unchanged by A; database tier: -1 +1, unchanged.
+
+**Planted failure (A).** The lax reader restored (the original `datetime.rs` back, `parse_customer_list_bound` calling
+`parse_rfc3339_lax` and dropping what it refuses): both new tests red (`from=yesterday` answered 200 with every customer in
+the in-memory test; `from=...%2B0000` answered 200 in the database test). Reverted; the tree holds no mutation.
+
+### C. A floor that lags fails the gate
+
+`backend-tests.sh` `check_floor` printed a NOTICE when a tier passed more tests than its floor; commits c5db2d1 and c23f1eb
+added tests and left the floors at 1288 / 977 while the real counts were 1620 / 1236 (measured at the start of this ticket:
+`cargo test --workspace --locked`, and the ignored tier with 4 threads). Now it **fails** when the count is more than
+`floor_slack` (one named constant at the top of the script, 0) above the floor; the message names the exact line to set.
+`ci/baselines/test-floor.txt` was raised to the real counts in that commit (the one explicit exception to "nothing under
+`ci/baselines`"). `scripts/ci/test-backend-tests.sh` is the self-test (a fake `cargo`, about 30 s, wired into `lint-rust`
+after the agent gate's self-test): above / equal / below the floor for both tiers, sums over binaries, zero tests, no result
+line, a failing test, `all` mode (a lagging db floor is not excused, a lagging plain floor stops before the db tier), the
+floor file's own failure modes, and `floor_slack` pinned to 0 in the real script with the boundary (`+3` passes, `+4` fails)
+proven on a copy with 3. **Planted failure (C):** the old floor `plain 1288` put back, the real
+`bash scripts/ci/backend-tests.sh plain` over the real tests: `FAIL: plain tier passed 1620 tests, more than 0 above the
+committed floor of 1288 ... the floor lags`, exit 1. Restored. The agent gate (`agent-tests.sh`) still only prints the
+line to raise (its own floor line is untouched).
+
+### D. Policy of `ci/baselines/banned-crates.txt`
+
+Written in `ci/README.md` ("Policy for `banned-crates.txt`"): any developer adds an entry with a reason (comment lines
+above it, as `baseline.py` already requires); only the owner removes one; the reason format; and the `iana-time-zone` case
+(chrono's dependency is not banned in advance, and is added with a reason line only if it comes back without chrono). The
+file under `ci/baselines` is not edited.
+
+### B. The Postgres oracle test, promoted to the database tier
+
+`src/datetime_oracle_tests.rs` (registered in `main.rs` next to `datetime_tests`, `#[cfg(test)]`, three `#[ignore]`d tests
+that each build a disposable database through `pg_test_harness::TestDb`) is the TL's throw-away test of the VEZHA-52 phase 3
+review (local branch `vezha52-p3tl-oracle`), rewritten: the golden tables of `datetime_tests.rs` prove "same as chrono",
+here **the server decides what is right**.
+
+| Test | What Postgres decides |
+|------|-----------------------|
+| `add_months_agrees_with_postgres_date_plus_make_interval` | `add_months(d, n)` equals `(d + make_interval(months => n))::date` for ~80,000 random dates (years -4700..262142, concentrated on month ends and leap days) and counts from 0 to 6.3 million; where Postgres' result is outside the facade's range, `add_months` must answer `None` (the facade reads such a date as an error). |
+| `timestamptz_round_trips_and_texts_agree_with_postgres_in_14_session_zones` | 14 session zones (UTC, +14, -12, half-hour and 45-minute offsets, a 30-minute DST shift, a zone that skipped a day, a rule that changed): the instant sent comes back unchanged, `EXTRACT(EPOCH)` agrees, `to_rfc3339` prints what `to_char` prints for the same UTC instant (years 1..9999), and the zone offset Postgres prints (`TZH:TZM`) is read back by the strict reader (the colon-less `TZHTZM` form is refused: that is why the customer list answers 400 for it, part A). |
+| `offset_and_fraction_strings_are_read_the_way_postgres_reads_them` | 21 curated strings (fractions of 1 to 6 digits, `Z` / `z`, offsets -12:00 to +14:00 with minutes, space and `t`, year 1 and 9999) and ~30,000 generated ones: `parse_rfc3339(s)` and `s::timestamptz` give the same instant. |
+
+Fixed seeds (the same inputs on every run, so a red run reproduces); the loops are sized (`MONTH_BATCHES`,
+`ZONE_BATCHES`, `PARSE_BATCHES`) for 17 s on an idle machine and about 30 s on a loaded one (the three run in parallel under the
+CI's 8 threads, so the wall time is the longest of them). The throw-away version also tested the removed permissive reader;
+those asserts are gone with it, and the `catch_unwind` around the day constructor is replaced by the leap-year rule (the
+`add_months` it ran against still panicked in the original; it answers `None` since VEZHA-130).
+
+**Floor.** DB floor 1236 -> 1239 in the same commit (the plain tier is untouched: the file is in the database tier only).
+
+**Planted failure (B).** `add_months` mutated so that a day past the 29th is clamped one day short
+(`day.min(last.saturating_sub(1).max(28))`): `add_months_agrees_with_postgres_date_plus_make_interval` red
+(`1969-05-31 + 1059832 months`: ours 29, Postgres 30), the other two green as they should be. Restored; the tree holds no mutation.
+
+### How to revert VEZHA-193
+
+Each part is its own commit: revert B (delete the file and its `mod` line, floor `db 1236`), A (see "Revert" above; snapshot rows
+back), C (the NOTICE instead of the failure, and the floors, which the next test commit would then have to raise again by
+hand), D (README text only).
+
+### VEZHA-193 QA (independent)
+
+Branch `qa2-193` (from `run2-dev193` eae4b632). Mutations were made in a scratch copy of the tree inside the build container
+(run-time switches read from `VEZHA_MUT` in one test binary, so one build serves every mutant); the tree holds none.
+
+**A: mutants of the customer list bounds** (red = which tests failed; "QA" = `qa_vezha193.rs`, "dev" = the developer's tests):
+
+| # | Mutant | Result |
+|---|--------|--------|
+| 1 | only `from` validated (a bad `to` is dropped) | red: dev in-memory test, QA |
+| 2 | the `to` text says `from` | red: dev in-memory test, QA |
+| 3 | an empty value is a 400 | red: dev in-memory test, QA |
+| 4 | a blank-only value is no filter | red: QA only (the dev's blank cases are in the database test, not run for this mutant) |
+| 5 | a date without a time is read as midnight | red: dev in-memory test |
+| 6 | `+0200` (no colon) accepted | red: dev in-memory test, QA |
+| 7 | the lax planted failure (a bad bound dropped, 200) | red: dev in-memory test, QA |
+| 8 | blanks around the value trimmed | red: dev in-memory test, QA |
+| 9 | the Unicode minus accepted (the QA guard removed) | red: QA only (new row) |
+| 10 | another error code | red: dev in-memory test, QA |
+| 11 | a zero-digit fraction (`.Z`) accepted | red: dev golden table, QA |
+| 12 | a fraction of 10+ digits refused | red: dev golden table, QA |
+| 13 | a leap second (`:60`) refused | red: dev `leap_seconds_have_a_recorded_behaviour`, QA |
+| 14 / 15 | year 0000 / 9999 refused | red: dev golden table, QA |
+| 16 | `+24:00` accepted | red: dev golden table, QA |
+| 17 / 18 / 19 | lowercase `t` / lowercase `z` / the space separator refused | red: dev golden table, dev in-memory test, QA |
+| 20 | an offset minute of 60..99 accepted | red: dev golden table, QA |
+| 21 | a colon-less offset accepted by the reader | red: dev golden table, dev in-memory test, QA |
+| 22 | the bounds are checked BEFORE authentication | red: QA only (`..._after_authentication_and_authorisation`) |
+| 23 | the in-memory store never validates | red: dev in-memory test, QA (plain and database comparison) |
+| 24 | the database store never validates | red: dev database test, QA database test |
+| 25 | `to` is read first (both bad: the other text) | red: dev in-memory test, QA |
+| 26 / 27 / 28 | the in-memory filter is `>` for `>=`, `<` for `<=`, or ignores `to` | red: QA only (the dev's in-memory test checks only the status 200) |
+| 29 / 30 | the database count SQL is `>` for `>=`, `<` for `<=` | **STAYED GREEN** against the dev's tests and against the first version of the QA test (no row sat on a bound); red after the QA test put rows exactly on the bounds |
+
+Survivors and their tests: 26-30 (the bounds are applied inclusively, in both stores) had no test: added
+`qa193_the_in_memory_store_applies_the_bounds_inclusively_in_every_strict_spelling` and the database test below (the
+dev's database test counts rows through the same code for the canonical and the variant spellings, so a wrong bound kept
+all its assertions true). 4, 9 and 22 are covered by the QA tests only.
+
+**Added tests** (`http_characterization_admin_tests/qa_vezha193.rs`; plain +4, database +1):
+the in-memory store applies both bounds inclusively for 15 spellings of one instant (offsets up to +-23:59, fractions of 1, 3, 9,
+10 and 14 digits, `t` / `z` / space, a leap second) and for years 0000 / 9999, an inverted window is an empty 200;
+about 50 refused values for both parameters (zero-digit fraction, `+24:00`, a one-digit offset, an unencoded `+`, NUL, tab, newline,
+BOM, a fullwidth colon and digits, the Unicode minus, an epoch number, `null`, 4000 characters, invalid UTF-8) answer the one fixed JSON
+400 and never echo the value; which bound is named when both are bad; a bad bound after the 401 / 403; and the database test: the same values
+answer identically from the database store and the in-memory store, and for 24 accepted values the API's `total` equals
+Postgres' own `count(*) ... created_at >= / <= value::timestamptz` (rows sit on the hour or half a second after it).
+
+**Frontend / callers.** `grep` of `frontend/src`: the only caller of the customer list is `admin-customers.component.ts`, which sends
+`Date.toISOString()` (`...Z`, strict RFC 3339); no caller sends an offset. An unencoded `+02:00` in a hand-written URL arrives as a
+blank and is now a 400 (it was a silent drop before): see the table of A above.
+
+**B: the oracle tests.** The three tests alone: 12-25 s per run (the three in parallel, 4 threads), green under the default,
+`TZ=Pacific/Kiritimati PGTZ=Pacific/Kiritimati`, `TZ=America/Adak PGTZ=Etc/GMT+12`, and against a Postgres started with
+`-c timezone=Pacific/Kiritimati` (+14): no dependence on the host clock, zone or the server's setting (each batch sets its own zone;
+fixed seeds). Mutants: add_months day clamp one short (101), no February clamp in leap years (102), a multiple of 12 months off by
+one (103), truncating instead of floor division for negative years (104): the `add_months` oracle red (the dev's golden tests red
+too); offset sign flipped (105) and offset minutes at the wrong weight (106): the offset-string and the 14-zone round-trip oracle
+red; a fraction printed in the wrong group (107): the round-trip oracle red; one fraction digit mis-scaled (108): the offset/fraction
+oracle red. Registered in the floor: `cargo test -p vezha-backend --locked -- --ignored --list | grep -c ': test'` = 1239 on
+eae4b632 (= its `db 1239`), 1240 on this branch (= `db 1240`).
+Finding Q7 fixed: the offset read-back range ended at the last microsecond of year 9999 in UTC, which prints a five-digit year when the
+session zone is +14; it now stops 15 hours short (no run was red before: the seeded draws never land there).
+
+**C: the floor gate.** `scripts/ci/test-backend-tests.sh` green (about 3 s). Two rounds of mutants of `backend-tests.sh` against the
+self-test (12, then 20): `>` for `>=`, `<` for `<=`, the slack not added, a default slack of 1, the slack ignored, the slack relaxing the
+floor from below, summing replaced by the last binary, the NOTICE instead of the failure, the two zero checks off, the tier match by regex,
+a duplicate accepted, a bad value accepted, no digit limit, leading zeros accepted, CRLF not stripped, the `FLOOR_SLACK` validation
+weakened. The first round left two survivors (the tier match by regex and the dropped numeric check): self-test cases added. In the second
+all are red except `$((10#...))` removed (no observable difference on this bash: kept, harmless). Attacks on `check_floor` / `floor_of`
+(the real functions): floor equal / +1 / -1 (pass / fail / fail, as designed); a duplicated tier line (**fail-open before**: the numeric
+comparison errored out and read as false for the below-floor test; now fails closed with one message); a 20-digit floor (**passed
+before** with 120 tests: same cause; now refused); `0120` (octal in the arithmetic: a misleading "floor lags"), `08` (an arithmetic
+error); `plain abc`, `120abc`, `120.0`, `-5`, `+120`, `plain=120`, an empty file, a missing line, a commented-out line: all fail closed
+with the same message; CRLF (**failed closed before**, now read), no final newline, a tab, indentation, a trailing comment: read;
+`plain2 999` before the plain line: ignored. Cargo output with doc-test / extra binary `test result:` lines is summed (a self-test case);
+a result line with no number counts as nothing (fails when it is all there is; adds nothing otherwise). New in the script (the
+orchestrator's decision F1): the slack is `FLOOR_SLACK` (default 0; CI passes 0 on `main` and on `integration*` / `gate*` branches, 25
+elsewhere; three digits or a non-number is refused before cargo runs; below the floor always fails). The real gate over the real tree:
+`bash scripts/ci/backend-tests.sh plain` = 1624 passed and, with the floor still at 1620, `FAIL ... the floor lags` (exit 1); green at 1624.
+
+**D: banned-crates policy.** `baseline.py check-banned` against the README rules, run on trial files: the README example format
+passes; a blank line between the reason and the name is refused ("no reason"); an inline comment on the name line is refused ("expected one
+crate name"); a duplicate is refused; an entry present in a lockfile fails with the reason lines printed; CRLF reads. Neither lockfile
+lists `iana-time-zone`, `android-tzdata` or `chrono` (matches the README). Notes: the name match is exact and case-sensitive (an entry
+`Chrono` would never match: cargo names are lower case, so write them so); the file's own header repeats "remove only with the owner's
+decision" but not "anyone may add with a reason" (the README states both).
+
+**Findings.**
+
+| # | Sev | Scenario | Result |
+|---|-----|----------|--------|
+| Q1 | low | `floor_of` with a duplicated or 20-digit tier line | the below-floor comparison errored out and read as false: the gate passed with a floor it could not read. Fixed in the script, a self-test case each |
+| Q2 | low | the database count SQL with `>` / `<` instead of `>=` / `<=` | no test noticed (the dev's tests compare the API with itself). Fixed: rows on the bounds, Postgres as the oracle |
+| Q3 | low | the in-memory store's filter | only its status was tested; the applied-bound tests added |
+| Q4 | low | the Unicode minus in an offset | the shared chrono-compatible reader took it, Postgres refuses it. Refused in `parse_customer_list_bound` (the shared reader is golden-tested against chrono and used by other routes, so it is left alone); table row and tests |
+| Q5 | note | an unencoded `+` in an offset arrives as a blank | 400 (it was a silent drop): an owner note, clients must send `%2B` |
+| Q6 | note | the strict reader is wider than RFC 3339 / Postgres: `t` / `z`, a space, `:60`, 10+ fraction digits, `-00:00`, year 0000, offsets up to +-23:59 (Postgres refuses beyond +-15:59 as text) | documented in the A section; the handler sends an instant, so all of them answer 200 |
+| Q7 | low | oracle read-back range | capped 15 hours short of year 10000 |
+| N1 | note | a bound with sub-microsecond digits | the database store truncates to microseconds (and Postgres rounds a literal), the in-memory store compares nanoseconds: a row exactly on a sub-microsecond bound can differ between the stores. Pre-existing, not changed |
+
+**Verdict: PASS WITH NOTES.** Fixed here: Q1, Q2 / Q3 (tests), Q4, Q7; the notes are documentation (Q5, Q6, N1).
+
+## VEZHA-189: a bad id in the path answers one fixed JSON text, and `uuid` is no longer held back
+
+**Decision (the orchestrator's default, reversible, pending the owner's veto).** Of the two options of the ticket
+(accept the new parser text and re-record, or keep the answer stable by mapping the error ourselves) the second was
+taken: the text of an invalid server id was a parser detail on the wire (`UUID parsing failed: invalid character:
+found `n` at 1`, plus the value quoted back), the same class as the leaks VEZHA-176 and VEZHA-182 closed, and it
+moved with the `uuid` crate (1.29 counts the position from 0). Now the answer does not depend on the crate at all, and
+the hold-back of `uuid` at 1.23.1 (VEZHA-52 phase 1) is lifted.
+
+**The mapper.** `src/path_rejection.rs`: `ApiPath<T>` is `axum::extract::Path<T>` whose rejection is an `ApiError`;
+`path_rejection_error` is the ONE mapper. A path parameter that does not parse (every rejection axum answers 400) is
+`400 {"code": "0x00FF0006", "error": "invalid uuid"}`: the answer of `parse_uuid`, byte for byte, which the sibling
+server routes (`historical-metrics-stream`, the `Path<(String, String)>` routes) already gave. No new code for it, and nothing
+of the parser, the parameter name or the value. A rejection that is the server's own mistake (an extractor that does not fit its
+route, axum's 500) is `500 {"code": "0x00FF000E", "error": "internal error"}` (`codes::ERR_PATH_EXTRACTOR_MISMATCH`, new), with the
+rejection text in the log only. The order of the checks did not change: the extraction still comes before the
+authentication, as with axum's own extractor, and the VEZHA-94 layer (`auth_first`) still answers the 401 / Origin 403 of the
+route to an anonymous caller. That layer recognised an extractor's refusal by its `text/plain` body, which is gone; the
+first version of this item therefore turned the anonymous answer into the 400 (6 plain tests of `auth_first_tests` and
+`auth_first_qa_tests` failed: an oracle regression, found by the plain tier). The fix: `ApiPath`'s rejection (`PathRefusal`) puts
+the response extension `ExtractorRefusal` on its 400, and `auth_first::is_extractor_refusal` accepts a refusal status with that
+mark as well as a `text/plain` one (a 500 with the mark is still no refusal). A valid caller gets the JSON 400. One test of
+`auth_first_qa_tests` (`a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token`) now expects the fixed JSON
+for a 2000-character server segment instead of axum's text (the point of that test, a non-empty whole answer, is kept), and
+`is_extractor_refusal`'s unit test pins the mark; `only_the_400_is_marked_as_an_extractor_refusal` pins the mapper side.
+
+**Routes covered (27 handlers: every one that took a `Uuid` out of the path with `AxumPath`).** The three streaming
+routes of the ticket (`live-telemetry`, `services`, `terminal`) and the other server routes with `{server_id}`:
+service control, docker containers / logs / exec / prune, forensic start / status / fetch / delete, the integrity watch
+and snapshot routes, agent upgrade, VNC. Their invalid-id answer was the same leaking text; only the three snapshots
+below recorded it (the other routes had no snapshot of an invalid id; their tests pass unchanged).
+
+**How to revert.** Replace `ApiPath` by `AxumPath` (and drop the `use path_rejection::ApiPath;` line) in the 27 handler
+signatures, delete `src/path_rejection.rs`, its `mod` line and the `ERR_PATH_EXTRACTOR_MISMATCH` constant, restore the three
+snapshots (`git show 156c25d8:<path>`), and put `uuid` back to 1.23.1 (`cargo update -p uuid --precise 1.23.1`, then the
+hold-back comment in `Cargo.toml` and the paragraph in `ci/README.md`). Anything between (the mapper kept, `uuid` held)
+is also valid.
+
+**`Cargo.lock`.** `uuid` 1.23.1 -> 1.29.3 (the newest 1.29.x in the registry cache), and ONLY that: `version` and `checksum`
+of the `uuid` entry, 2 lines. (`cargo update -p uuid --precise 1.29.3` also flipped `tempfile`'s `getrandom` from
+0.4.3 to 0.3.4; that was undone by hand and `cargo test --locked` accepts the file, so the lock is exactly the uuid bump.)
+The hold-back comment in `rust-backend/Cargo.toml` and the "Held-back dependency update" paragraph of `ci/README.md`
+are removed; no CI script or self-test mentioned the pin (the only mention was that paragraph), so no guard changed. The
+agent has its own lock and is not touched.
+
+**The three snapshots, reviewed one by one** (all in `snapshots/streaming/`; each diff changes only the content type and the body,
+and the new body equals the recorded `historical_stream_invalid_server_id`):
+
+| snapshot | before (recorded on 1.23.1; 1.29.3 says `at 0`) | after |
+|---|---|---|
+| `live_telemetry_invalid_server_id` | `400`, `text/plain; charset=utf-8`, `Invalid URL: Cannot parse `server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 1` | `400`, `application/json`, `{"code": "0x00FF0006", "error": "invalid uuid"}` |
+| `services_invalid_server_id` | the same text | the same JSON |
+| `terminal_invalid_server_id` | the same text (the WebSocket handshake is refused before the upgrade) | the same JSON |
+
+No snapshot contains `UUID parsing failed` or `invalid character` any more.
+
+**Tests.** The three snapshot cases above (DB tier, `http_characterization_streaming_tests::database_cases_match_their_snapshots`);
+in `path_rejection::tests` (plain): `a_bad_uuid_is_400_with_the_fixed_json_answer` (status, content type, the two keys),
+`the_answer_is_the_same_whatever_the_parser_says` (eight shapes of bad id, the one that moved between 1.23 and 1.29 among
+them: the body is exactly the fixed JSON and contains no parser wording, no parameter name and no part of the value, so it
+cannot change with the crate), `a_valid_uuid_passes` (hyphenated and simple spellings),
+`an_extractor_that_does_not_fit_its_route_is_a_fixed_500`, `the_text_is_the_one_of_parse_uuid` (the mapper and `parse_uuid`
+cannot drift apart), `no_handler_takes_a_uuid_from_the_path_with_the_axum_extractor` (source pin: no `AxumPath<..Uuid..>` left
+in `main.rs`, the three streaming handlers use `ApiPath`) and the self-test of its scan.
+
+**Planted failure.** The three streaming handlers switched back to `AxumPath` (in the build container only, restored): the
+three snapshots fail, now on 1.29.3, showing `content-type: text/plain; charset=utf-8` and `Invalid URL: Cannot parse
+`server_id` with value `not-a-uuid`: UUID parsing failed: invalid character: found `n` at 0` (the parser text is back, and
+the position moved). Restored; nothing planted is in the tree.
+
+**Gates of the item (Linux container, uuid 1.29.3).** fmt clean; clippy 153 warnings in 24 groups (baseline untouched, nothing
+new); plain tier `cargo test --workspace --locked` 1628 passed (floor unchanged); DB tests with the filter `characterization`
+(it includes `http_characterization_streaming_tests` and `http_characterization_tests`; 4 threads) 626 passed;
+`check-toolchain-pin`, `check-ci-guards`, `test-toolchain-pin`, `test-unused-deps` and `test-verify-action-pins` green on Linux;
+the swagger snapshot is not in the diff.
+
+### VEZHA-189 QA (independent)
+
+Branch `qa2-189` (tip of the developer `7c6164ef`). Verdict: **PASS WITH NOTES** (no defect in the change; one low gap next to it, F1).
+
+**Mutants (production code mutated in a scratch copy of the container, run-time switch `QA_MUTANT=<n>` in ONE test binary; nothing
+is left in the tree).** Tier columns: dev = the developer's tests before this QA, new = tests added here, DB = the DB-tier tests
+(`database_cases_match_their_snapshots` of the streaming suite and `qa_vezha189`).
+
+| # | mutant | result |
+|---|---|---|
+| 1 | mapper answers the parser text for ONE shape of bad id (the wrong length) | red: dev (`a_long_extractor_text_on_an_upgrade_route...`), new (spellings, odd segments) |
+| 2 | status 422 instead of 400 | red: dev (14), new, DB (snapshots, matrix) |
+| 3 | `ApiPath` not applied to ONE of the 27 handlers (`integrity_diff_fetch`: axum's own text) | red: new only (`a_valid_caller_gets_the_fixed_400_on_every_converted_route`, the `%FF` test, DB `...everywhere`). SURVIVED the developer's runtime tests (3 snapshots cover 3 routes); the source pin catches the source form of it. New tests added |
+| 4 | the response extension missing: an ANONYMOUS caller gets the 400, not the 401 | red: dev (5 of `auth_first*`), new, DB matrix |
+| 5 | the mark also on the 500 of a mismatch | red: dev (`only_the_400_is_marked...`), new. Green in the DB tier (the layer's status check hides it): the plain unit test is the guard |
+| 51 | the layer takes the mark alone as a refusal (no status check) | red: dev (`only_the_refusal_of_an_extractor_is_recognised`) |
+| 52 | the layer ignores the mark | red: dev (5), new, DB matrix |
+| 6 | the 500 of a mismatch carries the rejection text | red: dev, new |
+| 7 | the mapper answers 200 | red: dev (14), new, DB |
+| 8 | the simple spelling (32 hex) refused | red: dev (`a_valid_uuid_passes`), new (spellings) |
+| 9 | a long value (over 400 characters) echoed in the answer | red: dev, new (odd segments) |
+| 10 | invalid UTF-8 in the segment answers 500 | red: new only (odd segments, `%FF` test) |
+| 11 | the upper-case hyphenated spelling refused | red: new only (spellings) |
+| 13 | the 400 / 500 branches swapped | red: dev, new, DB |
+| 14 | another code than `0x00FF0006` | red: dev, new |
+| 15 | the 400 body is `text/plain` | red: dev, new |
+
+Not a mutation of the mapper, tested instead: the mark on a route whose caller is authenticated but forbidden. The mark is put
+only by `PathRefusal` on a 400 (and never on a 403 / 404), the layer acts only on the refusal statuses, and the DB matrix below
+shows the 403 / 404 / 200 of every valid caller unchanged. Mutant 3 and 10 and 11 were survivors of the developer's tests; each now
+has a test. An id of 1000 and of 20000 characters, bytes that are no UTF-8 (`%FF`, `%C3%28`, `%C0%AF`, a surrogate), an encoded NUL,
+`..`, an extra segment, a trailing slash and a double slash are driven in `odd_segments_...`: the answer is the fixed 400 or a
+route miss, never a plain-text refusal, never parser wording.
+
+**`ApiPath` against `parse_uuid`.** `apipath_and_parse_uuid_agree_on_every_spelling_of_an_id` (29 spellings): hyphenated, upper,
+mixed, simple, urn (any case), braced, leading / trailing space, newline, tab, NUL, `+`, a missing hyphen, 31 / 33 hex, 35 / 37
+characters, fullwidth digits, an encoded hyphen / digit / slash, a double encoding, nil, max. For each, `Uuid::parse_str` on the
+decoded text, the `ApiPath` route (`.../services`) and the `parse_uuid` route (`.../servers/{id}`) say the same (valid = passes,
+else the fixed 400); no parser wording in any of them.
+
+**Routes.** 108 routes in the router, 27 `ApiPath` handlers (the list is derived from the route inventory and the signatures, and
+equals the number of `ApiPath<` in `main.rs`). Every other route with a path parameter (95 route / parameter cells, `AxumPath<String>`
+and `AxumPath<(String, String)>`) parses the id with `parse_uuid`: `not-a-uuid` in any parameter is JSON everywhere
+(`the_routes_that_parse_the_id_themselves_answer_json_to_a_malformed_id`). Not covered by `ApiPath`: those ~80 String routes,
+`/api/downloads/{filename}` (public, a file name, `axum::extract::Path<String>`), and the test stub `oidc_stub` (not a product route).
+No `Path<(Uuid, Uuid)>`, nested router or cluster-mode router with a uuid path exists. Query strings with a `Uuid` are out of scope.
+
+**Matrix (DB tier, `qa_vezha189`; status and code; the three streaming routes and three others).** Rows of the output of the test
+(`--nocapture`); `S` = the stream would open (not driven in process).
+
+| route | anonymous | bad token | outsider (valid user) | Viewer | Owner | platform admin |
+|---|---|---|---|---|---|---|
+| live-telemetry valid / malformed / unknown | 401 `000E0004` x3 | 401 `0001001E` x3 | 403 `00030022` / 400 `00FF0006` / 404 `00030024` | S / 400 / 404 | S / 400 / 404 | S / 400 / 404 |
+| services | 401 `00010023` x3 | 401 `0001001E` x3 | 403 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 |
+| terminal (a GET that is no handshake) | 400 upgrade text / 401 `000B0001` / 400 upgrade text | 400 upgrade / 401 `0001001E` / 400 upgrade | 400 upgrade / 400 `00FF0006` / 400 upgrade | S / 400 / 400 upgrade | S / 400 / 400 upgrade | S / 400 / 400 upgrade |
+| containers | 401 x3 | 401 x3 | 403 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 |
+| prune (POST) | 401 x3 | 401 x3 | 403 / 400 / 404 | 403 `000B000A` / 400 / 404 | 200 / 400 / 404 | 200 / 400 / 404 |
+| integrity watches | 401 x3 | 401 x3 | 403 / 400 / 404 | 403 `000B000D` / 400 / 404 | 500 `000D0034`* / 400 / 404 | 500* / 400 / 404 |
+
+`*` the fake agent of the suite answers the integrity proxy with no JSON; see N3. Reading: a caller without a valid credential never
+sees the 400 (the layer of VEZHA-94 answers the 401 of the route, whichever the id), a valid caller sees the fixed 400 before
+membership is asked (as it saw axum's text before), and the 403 / 404 / 200 of the route are untouched. A second DB test drives
+the malformed server id as Owner and as platform admin on every converted route taken from the inventory (54 calls).
+
+**Tests added.** `src/path_rejection_qa_tests.rs` (plain, 10 + 1 ignored): the 27 handlers of the source, the fixed 400 for a valid
+caller on EVERY converted route with 6 shapes of bad id (162 calls; TL item 4), anonymous / bad token get the 401 (not the 400) on
+every converted route, an unknown id is not taken for a malformed one, the 29 spellings, odd segments, `%FF` in a String segment of a
+converted route (TL optional item), no recorded snapshot contains parser text (1089 snapshots), the 500 of a mismatch leaks nothing,
+the String routes answer JSON to `not-a-uuid`; the pinned gap is F1. `http_characterization_streaming_tests/qa_vezha189.rs` (DB, 2).
+TL items folded in: (1) the source pin of `path_rejection.rs` now scans every spelling of the axum extractor (`Path<`,
+`axum::extract::Path<`, the `AxumPath` alias) and not `ApiPath`, with a self-test; (3) the 400 branch of the mapper logs
+`rejection.body_text()` at debug level (log only); (4) the inventory-driven test above.
+
+**Uuid upgrade.** `git diff 156c25d8 7c6164ef -- rust-backend/Cargo.lock` is the `uuid` entry only (version and checksum: 1.23.1 ->
+1.29.3, 2 lines). `cargo tree -i uuid`: one `uuid 1.29.3`, used by `mock-agent`, `postgres-types` (through `tokio-postgres`) and
+`vezha-backend`; the workspace requirement is `1.18.1` (caret), nobody pins below 1.29. The agent has its own lock, untouched (no
+diff in `agent/`, `proto/`, `stack/`).
+
+**Findings.**
+- **F1 (low, not fixed): a segment that is not UTF-8 (`%FF`) in a String path parameter of the ~80 routes that did not move to
+  `ApiPath` is answered by axum itself: `400 text/plain`, `Invalid URL: Invalid UTF-8 in `cluster_id``** (95 cells,
+  e.g. `GET /api/clusters/%FF`). No parser text, no value, but a framework text naming a parameter, and not the JSON envelope; the
+  anonymous caller still gets the 401 (the layer). Fix, when wanted: take the String routes through `ApiPath` as well (they call
+  `parse_uuid` right after, so "invalid uuid" is exactly their answer); it touches ~80 signatures (or the `Path as AxumPath` alias),
+  so it was left to the owner. Pinned by the plain test `the_routes_that_parse_the_id_themselves_still_answer_axums_text_to_invalid_utf8_known_gap`
+  (integration gate of run 2: it was `#[ignore]`d as a "known gap", and the database tier runs every `#[ignore]`d test, so it failed that tier;
+  it now asserts the 95 cells are exactly axum's text, and fails when the gap is closed so that it gets turned into `is_empty()`).
+- N1 (note, VEZHA-94 by design, unchanged): on the tunnel routes a well-formed id with a request that is no handshake is refused
+  with the upgrade extractor's fixed text before the credential is looked at, while a malformed id is the 401: an anonymous caller
+  can tell the shape of an id, nothing more.
+- N2 (note, pre-existing, not this item): a valid user outside the cluster gets `403 00030022` for an existing server and
+  `404 00030024` for an unknown one on the same cluster path (the matrix above): an existence oracle for server ids (unguessable v4
+  ids; the tests of VEZHA-146 pin the wrong-cluster answers).
+- N3 (note, pre-existing, VEZHA-176 / 182 class): `run_agent_json_command` answers `500 000D0034 invalid agent JSON: <serde_json text>`
+  and `000D0033` echoes the agent's own error text, to the client.
+- N4 (note): a missing or ill-typed JSON body is still a `415 / 422 text/plain` (the `Json` extractor) for a valid caller, by design of VEZHA-94.
+
+**Gates (Linux container).** fmt clean; clippy 153 warnings in 24 groups (no new group; baselines untouched); plain tier
+`cargo test --workspace --locked` 1638 passed (floor 1490); DB filters `http_characterization_streaming_tests`, `auth_first`,
+`http_characterization_tests` (4 threads) 238 passed.

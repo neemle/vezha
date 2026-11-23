@@ -3543,6 +3543,10 @@ pub struct GrpcRuntimeState {
     /// The nonces of the hellos whose identity proof verified (VEZHA-159): per process, like the
     /// hub; one hello is admitted once per window.
     hello_replay: Arc<crate::nonce_cache::ReplayGuard>,
+    /// The reverse proxies whose `X-Forwarded-For` the ingress believes when it decides which
+    /// address a hello comes from (`TRUSTED_PROXY_CIDRS`, VEZHA-161). The default set until
+    /// `with_trusted_proxies`.
+    trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
 }
 
 /// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
@@ -3623,7 +3627,25 @@ impl GrpcRuntimeState {
             ingress_guard: Arc::new(IngressGuard::new(IngressLimits::default(), 0)),
             db_call_limit: ENROLMENT_DB_CALL_TIMEOUT,
             hello_replay,
+            trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         }
+    }
+
+    /// This runtime with the given trusted-proxy set (`TRUSTED_PROXY_CIDRS`, VEZHA-161): the
+    /// processes read it from the environment once at start, the tests give literals.
+    pub(crate) fn with_trusted_proxies(
+        mut self,
+        trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
+    ) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
+    }
+
+    /// TEST-ONLY: the trusted-proxy set this runtime places a hello by (the wiring tests of
+    /// `main.rs` read what the process builder put there).
+    #[cfg(test)]
+    pub(crate) fn trusted_proxies(&self) -> &crate::client_ip::TrustedProxies {
+        &self.trusted_proxies
     }
 
     /// TEST-ONLY: this runtime with a bound of its own for the database part of an
@@ -4451,12 +4473,16 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         &self,
         request: Request<tonic::Streaming<grpc::AgentToServer>>,
     ) -> Result<Response<Self::AgentStreamStream>, Status> {
-        let peer_ip = request.remote_addr().map(|a| a.ip());
-        // Behind an L7 ingress (nginx, envoy, cloud LB) the gRPC peer
-        // is the proxy, not the agent. Honour an `x-forwarded-for`
-        // metadata entry set by the ingress — first value in the
-        // left-to-right chain is the original client.
-        let forwarded_ip = extract_forwarded_ip(request.metadata());
+        // VEZHA-161: the address this hello comes from is the TCP peer, or, when the peer is one
+        // of the trusted proxies (`TRUSTED_PROXY_CIDRS`), the right-most `x-forwarded-for` entry
+        // that is not a trusted proxy (`client_ip.rs`). The agent's own `agent_public_ip` is never
+        // part of it: a client does not get to say where it is when that decides an access
+        // question. `None` when no address can be had; the geo check then refuses (when blocks
+        // are configured), it does not guess.
+        let client_ip = self.state.trusted_proxies.client_address(
+            &request.metadata().clone().into_headers(),
+            request.remote_addr().map(|a| a.ip()),
+        );
         // VEZHA-170: the slot of this stream in the per-peer limits (`ingress_guard.rs`). The
         // permit is the stream's life: every way out of this handler (the `?`s, a handler dropped
         // by tonic) releases it, and the two paths that outlive the handler (the registered
@@ -4512,7 +4538,6 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             return Ok(wrap_stream(rx));
         };
         let hello = extract_hello(first_message)?;
-        let geo_ip = effective_ip_for_geo(&hello, peer_ip, forwarded_ip);
         // The admission (a pooled connection and the queries behind the hello) is under the same
         // deadline: a database that does not answer ends the stream with the deadline status
         // instead of holding an unauthenticated slot. Dropping the admission mid-way changes
@@ -4522,8 +4547,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             resolve_admission(
                 &db,
                 &hello,
-                peer_ip,
-                forwarded_ip,
+                client_ip,
                 self.state.geoip_reader.as_deref(),
                 &self.state.hello_replay,
             )
@@ -4606,7 +4630,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                         &policy_hub,
                         sid,
                         generation,
-                        geo_ip,
+                        client_ip,
                         geo.as_deref(),
                         &policy_tx,
                         cancel_clone,
@@ -4711,60 +4735,21 @@ async fn read_first_message(
     })
 }
 
-/// Derive the effective IP for geo-blocking: prefer the agent's
-/// self-reported public IP (what the agent thinks the internet sees
-/// it as), then the ingress-forwarded IP (useful when the agent
-/// couldn't hit ipify but the ingress knows the real client), and
-/// finally the gRPC peer address (the proxy itself in ingress-fronted
-/// deployments — only reliable when the backend is exposed directly).
-fn effective_ip_for_geo(
-    hello: &grpc::Hello,
-    peer_ip: Option<IpAddr>,
-    forwarded_ip: Option<IpAddr>,
-) -> Option<IpAddr> {
-    if !hello.agent_public_ip.is_empty() {
-        if let Ok(ip) = hello.agent_public_ip.parse::<IpAddr>() {
-            return Some(ip);
-        }
+/// The address stored in `servers.last_ip` (shown to the owner, never used for a decision): the
+/// agent's own report when it is an address, else the address the ingress resolved
+/// (`TrustedProxies::client_address`). VEZHA-161: the geo blocks no longer read the agent's report
+/// at all, see `check_geo_blocks`.
+fn effective_ip_for_record(hello: &grpc::Hello, client_ip: Option<IpAddr>) -> Option<String> {
+    if !hello.agent_public_ip.is_empty() && hello.agent_public_ip.parse::<IpAddr>().is_ok() {
+        return Some(hello.agent_public_ip.clone());
     }
-    forwarded_ip.or(peer_ip)
-}
-
-/// Same precedence, but returns a string for persisting to
-/// `servers.last_ip`. Same rationale — the peer address is almost
-/// always the ingress proxy in hosted deployments, so treat it as
-/// the last-resort fallback, not the primary source.
-fn effective_ip_for_record(
-    hello: &grpc::Hello,
-    peer_ip: Option<IpAddr>,
-    forwarded_ip: Option<IpAddr>,
-) -> Option<String> {
-    if !hello.agent_public_ip.is_empty() {
-        if hello.agent_public_ip.parse::<IpAddr>().is_ok() {
-            return Some(hello.agent_public_ip.clone());
-        }
-    }
-    forwarded_ip.or(peer_ip).map(|ip| ip.to_string())
-}
-
-/// Read the first IP from an `x-forwarded-for` gRPC metadata entry.
-/// The header is a comma-separated left-to-right list; the left-most
-/// entry is the original client. Returns `None` if the metadata is
-/// absent, malformed, or empty.
-fn extract_forwarded_ip(md: &tonic::metadata::MetadataMap) -> Option<IpAddr> {
-    let raw = md.get("x-forwarded-for")?.to_str().ok()?;
-    raw.split(',')
-        .next()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<IpAddr>().ok())
+    client_ip.map(|ip| ip.to_string())
 }
 
 async fn resolve_admission(
     db: &Client,
     hello: &grpc::Hello,
-    peer_ip: Option<IpAddr>,
-    forwarded_ip: Option<IpAddr>,
+    client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     replay: &crate::nonce_cache::ReplayGuard,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
@@ -4822,6 +4807,10 @@ async fn resolve_admission(
     if !server_owner_may_run_agents(db, server_id).await? {
         return Ok((None, cluster_disabled_welcome()));
     }
+    // The policy (licence, pause, geo blocks) is decided BEFORE the hello is written to the
+    // server row: a hello refused because its geo check cannot be made (VEZHA-161) leaves no
+    // version, address or `last_seen_at` behind.
+    let policy = resolve_hello_policy(db, server_id, client_ip, geoip).await?;
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
     //
@@ -4830,9 +4819,9 @@ async fn resolve_admission(
     let agent_ver: Option<String> =
         stored_hello_text(&hello.agent_version, AGENT_VERSION_MAX_BYTES);
     let arch: Option<String> = stored_hello_text(&hello.arch, OTHER_TEXT_MAX_BYTES);
-    // `last_ip` — prefer the agent's self-reported public IP over the
-    // raw gRPC peer (the peer is the ingress proxy in hosted deploys).
-    let record_ip: Option<String> = effective_ip_for_record(hello, peer_ip, forwarded_ip);
+    // `last_ip` is shown to the owner: the agent's own report when it is an address, else the
+    // resolved client address. It decides nothing (VEZHA-161).
+    let record_ip: Option<String> = effective_ip_for_record(hello, client_ip);
     // `has_gui` — the agent always sends a concrete bool, but legacy
     // agents still send the proto default (false). We don't have a
     // way to distinguish "no GUI" from "old agent", so the UI treats
@@ -4848,8 +4837,6 @@ async fn resolve_admission(
             &[&agent_ver, &arch, &record_ip, &has_gui, &server_id],
         )
         .await;
-    let geo_ip = effective_ip_for_geo(hello, peer_ip, forwarded_ip);
-    let policy = resolve_server_policy(db, server_id, geo_ip, geoip).await?;
     let welcome = grpc::Welcome {
         admission: 1,
         rejection_reason: 0,
@@ -5634,12 +5621,41 @@ struct ServerPolicy {
     /// refresh of a live stream judges the owner with the row it reads anyway, not with a second
     /// query per stream).
     owner: crate::owner_standing::OwnerStanding,
+    /// `Some` when geo rules apply and the check could not be made (VEZHA-161 TL review). The
+    /// hello refuses on it (`resolve_hello_policy`); the 30 s refresh of a live stream decides
+    /// what to do with it by its cause (`run_policy_loop`), and the rest of the policy above is
+    /// valid either way (the owner gate, the licence, the collectors do not wait for the geo step).
+    geo_undecided: Option<GeoUndecided>,
 }
 
+/// The policy of a HELLO: the policy of `resolve_server_policy`, or the fixed refusal when the
+/// geo check cannot be made (fail closed, VEZHA-161).
+async fn resolve_hello_policy(
+    db: &Client,
+    server_id: Uuid,
+    client_ip: Option<IpAddr>,
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+) -> Result<ServerPolicy, Status> {
+    let policy = resolve_server_policy(db, server_id, client_ip, geoip).await?;
+    if let Some(undecided) = policy.geo_undecided {
+        if let Some(held_back) = GEO_UNDECIDED_LOG.due(std::time::Instant::now()) {
+            warn!(
+                reason = undecided.as_str(),
+                held_back,
+                "geo blocks are configured and the check could not be made: the hello is refused (fail closed). Logged at most once every 10 seconds"
+            );
+        }
+        return Err(undecided.status());
+    }
+    Ok(policy)
+}
+
+/// The policy of a server. A geo check that cannot be made does NOT fail this function: it is
+/// reported in `ServerPolicy::geo_undecided` and the rest of the policy is complete.
 async fn resolve_server_policy(
     db: &Client,
     server_id: Uuid,
-    peer_ip: Option<IpAddr>,
+    client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
 ) -> Result<ServerPolicy, Status> {
     let row = db
@@ -5698,15 +5714,16 @@ async fn resolve_server_policy(
         mode = 2;
     }
 
-    let effective_ip = peer_ip.map(|ip| ip.to_string()).unwrap_or_default();
+    let effective_ip = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
 
-    check_geo_blocks(db, geoip, peer_ip, owner_id, &mut mode, &mut reasons).await;
+    let geo_undecided =
+        check_geo_blocks(db, geoip, client_ip, owner_id, &mut mode, &mut reasons).await;
 
     let ip_policy = resolve_ip_policy(db, owner_id).await;
 
     info!(
         %server_id,
-        peer_ip = %effective_ip,
+        client_ip = %effective_ip,
         %eff_license,
         %platform_paused,
         db_ingest = %db_ingest,
@@ -5725,6 +5742,7 @@ async fn resolve_server_policy(
         pinned_ip,
         enabled_collectors,
         owner,
+        geo_undecided,
     })
 }
 
@@ -5850,80 +5868,164 @@ async fn resolve_license(
     })
 }
 
-async fn check_geo_blocks(
-    db: &Client,
-    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
-    peer_ip: Option<IpAddr>,
-    owner_id: Uuid,
-    mode: &mut i32,
-    reasons: &mut Vec<i32>,
-) {
-    let (Some(reader), Some(ip)) = (geoip, peer_ip) else {
-        info!("geo check skipped: no reader or no peer ip");
-        return;
-    };
-    let city: maxminddb::geoip2::City = match reader
-        .lookup(ip)
-        .and_then(|r| r.decode().map(|opt| opt.unwrap_or_default()))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            info!(%ip, ?e, "geo lookup failed, skipping");
-            return;
+/// The text of the refusal of a hello whose geo check could not be made (VEZHA-161): blocks are
+/// configured and the address of the caller cannot be placed (no GeoIP database, no address, an
+/// address the database does not know, an IPv6 address against an IPv4 database) or the block
+/// tables cannot be read. gRPC `Unavailable` (the 503 of this protocol), a fixed text that names
+/// no cause: a caller must not learn which rule, which table or which database state refused it
+/// (the cause goes to the server log, one word). A caller that IS blocked is not refused: it is
+/// admitted with ingest `Ignore` and the reason `GeoBlocked` (the 403 of this protocol), which
+/// is a different answer.
+const GEO_UNDECIDED_TEXT: &str =
+    "[0x000C0019] the client address could not be verified right now, try again later";
+
+/// Why a geo check could not be made. Server log only (`as_str`); never sent to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeoUndecided {
+    /// A block table could not be read, so it is not known whether any rule applies.
+    RulesUnreadable,
+    /// Rules apply and no GeoIP database is loaded.
+    NoDatabase,
+    /// Rules apply and no client address could be resolved.
+    NoAddress,
+    /// Rules apply and the database has no record for the address.
+    AddressNotFound,
+    /// Rules apply and the address is IPv6 while the database is IPv4-only: it cannot be asked.
+    Ipv6AgainstIpv4Database,
+    /// Rules apply and the lookup itself failed or answered unreadably.
+    LookupFailed,
+}
+
+impl GeoUndecided {
+    fn as_str(self) -> &'static str {
+        match self {
+            GeoUndecided::RulesUnreadable => "block-tables-unreadable",
+            GeoUndecided::NoDatabase => "no-geoip-database",
+            GeoUndecided::NoAddress => "no-client-address",
+            GeoUndecided::AddressNotFound => "address-not-found",
+            GeoUndecided::Ipv6AgainstIpv4Database => "ipv6-against-ipv4-database",
+            GeoUndecided::LookupFailed => "lookup-failed",
         }
-    };
+    }
 
-    let country = city.country.iso_code.unwrap_or("??");
-    let continent = city.continent.code.unwrap_or("??");
-    info!(%ip, %country, %continent, "geo lookup result");
+    /// True for a cause that may be gone at the next refresh (the rules could not be read for the
+    /// moment, the lookup failed): a LIVE stream keeps its last geo state for that tick. The other
+    /// causes are the same at every tick (no database, no usable address, an address the database
+    /// does not know, IPv6 against an IPv4 database): a live stream that meets one while rules
+    /// exist ends with the refusal a hello gets (VEZHA-161 TL review).
+    fn is_transient(self) -> bool {
+        matches!(
+            self,
+            GeoUndecided::RulesUnreadable | GeoUndecided::LookupFailed
+        )
+    }
 
-    let owner_blocked = is_owner_geo_blocked(db, owner_id, &city).await;
-    let global_blocked = is_global_geo_blocked(db, &city).await;
-
-    if owner_blocked || global_blocked {
-        info!(
-            %ip, owner_blocked, global_blocked,
-            "geo blocked",
-        );
-        *mode = 2;
-        reasons.push(3); // GeoBlocked
+    /// The refusal: always the same status, whatever the cause.
+    fn status(self) -> Status {
+        fixed(Code::Unavailable, GEO_UNDECIDED_TEXT)
     }
 }
 
-async fn is_owner_geo_blocked(
+/// At most one warning in this long about hellos refused because a geo check could not be made.
+const GEO_UNDECIDED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
+static GEO_UNDECIDED_LOG: crate::log_gate::IntervalGate =
+    crate::log_gate::IntervalGate::new(GEO_UNDECIDED_LOG_INTERVAL);
+
+/// At most one warning in this long about live streams whose geo check could not be made at the
+/// policy refresh (one gate for all the streams: the refresh runs every 30 s per stream).
+const GEO_REFRESH_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
+static GEO_REFRESH_UNDECIDED_LOG: crate::log_gate::IntervalGate =
+    crate::log_gate::IntervalGate::new(GEO_REFRESH_LOG_INTERVAL);
+
+/// The geo and IP rules that apply to an owner's hello: the owner's own blocks and the global
+/// blocks of the types the ingress enforces (`Ingress`, `Total`), as `(level, code)`.
+async fn load_geo_rules(
     db: &Client,
     owner_id: Uuid,
-    city: &maxminddb::geoip2::City<'_>,
-) -> bool {
-    let rows = db
+) -> Result<Vec<(String, String)>, GeoUndecided> {
+    let owner_rows = db
         .query(
             "SELECT level, code FROM geo_blocks \
              WHERE customer_id = $1",
             &[&owner_id],
         )
         .await
-        .unwrap_or_default();
-    rows.iter().any(|r| {
-        let level: String = r.get("level");
-        let code: String = r.get("code");
-        matches_geo(&level, &code, city)
-    })
-}
-
-async fn is_global_geo_blocked(db: &Client, city: &maxminddb::geoip2::City<'_>) -> bool {
-    let rows = db
+        .map_err(|_| GeoUndecided::RulesUnreadable)?;
+    let global_rows = db
         .query(
             "SELECT level, code FROM global_geo_blocks \
              WHERE block_type IN ('Ingress', 'Total')",
             &[],
         )
         .await
-        .unwrap_or_default();
-    rows.iter().any(|r| {
-        let level: String = r.get("level");
-        let code: String = r.get("code");
-        matches_geo(&level, &code, city)
-    })
+        .map_err(|_| GeoUndecided::RulesUnreadable)?;
+    Ok(owner_rows
+        .iter()
+        .chain(global_rows.iter())
+        .map(|row| (row.get("level"), row.get("code")))
+        .collect())
+}
+
+/// The geo check of a hello (VEZHA-161), FAIL CLOSED.
+///
+/// * The rules are read first. With none (no owner block, no global block the ingress enforces)
+///   nothing is blocked and neither the address nor the GeoIP database is needed: an empty
+///   configuration works with no database at all.
+/// * With rules, the check needs the address (`client_ip`: the TCP peer or, behind a trusted
+///   proxy, the right-most untrusted `x-forwarded-for` entry; never what the agent says of
+///   itself) and an answer of the GeoIP database for it. Whatever is missing refuses the hello
+///   (`GeoUndecided`): no database, no address, no record for the address, an IPv6 address the
+///   (IPv4-only) database cannot be asked about. An IPv4-mapped IPv6 address is the IPv4 address.
+/// * A blocked address is not refused: the server is told to ignore the stream
+///   (ingest mode 2, reason GeoBlocked).
+async fn check_geo_blocks(
+    db: &Client,
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    client_ip: Option<IpAddr>,
+    owner_id: Uuid,
+    mode: &mut i32,
+    reasons: &mut Vec<i32>,
+) -> Option<GeoUndecided> {
+    match decide_geo(db, geoip, client_ip, owner_id).await {
+        Ok(true) => {
+            info!("geo blocked");
+            *mode = 2;
+            reasons.push(3); // GeoBlocked
+            None
+        }
+        Ok(false) => None,
+        Err(undecided) => Some(undecided),
+    }
+}
+
+/// `Ok(true)` blocked, `Ok(false)` allowed (also when no rule applies), `Err` cannot decide.
+async fn decide_geo(
+    db: &Client,
+    geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    client_ip: Option<IpAddr>,
+    owner_id: Uuid,
+) -> Result<bool, GeoUndecided> {
+    let rules = load_geo_rules(db, owner_id).await?;
+    if rules.is_empty() {
+        return Ok(false);
+    }
+    let reader = geoip.ok_or(GeoUndecided::NoDatabase)?;
+    let ip = client_ip.ok_or(GeoUndecided::NoAddress)?.to_canonical();
+    if ip.is_ipv6() && reader.metadata.ip_version == 4 {
+        return Err(GeoUndecided::Ipv6AgainstIpv4Database);
+    }
+    let city: maxminddb::geoip2::City = reader
+        .lookup(ip)
+        .map_err(|_| GeoUndecided::LookupFailed)?
+        .decode()
+        .map_err(|_| GeoUndecided::LookupFailed)?
+        .ok_or(GeoUndecided::AddressNotFound)?;
+    let country = city.country.iso_code.unwrap_or("??");
+    let continent = city.continent.code.unwrap_or("??");
+    info!(%ip, %country, %continent, "geo lookup result");
+    Ok(rules
+        .iter()
+        .any(|(level, code)| matches_geo(level, code, &city)))
 }
 
 fn matches_geo(level: &str, code: &str, city: &maxminddb::geoip2::City<'_>) -> bool {
@@ -5966,7 +6068,7 @@ async fn run_policy_loop(
     hub: &AgentHub,
     server_id: Uuid,
     generation: StreamGeneration,
-    peer_ip: Option<IpAddr>,
+    client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     tx: &AgentTx,
     cancel: tokio_util::sync::CancellationToken,
@@ -5995,7 +6097,10 @@ async fn run_policy_loop(
                 }
             };
             // (the policy statement also reads the owner's standing: no second query per stream)
-            match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
+            // A geo check that cannot be made is NOT a failure of this step (VEZHA-161 TL
+            // review): it comes back in `policy.geo_undecided` and the rest of the policy (the
+            // owner gate, the licence, the collectors) is used as always.
+            match resolve_server_policy(&db, server_id, client_ip, geoip).await {
                 Ok(p) => Ok((db, p)),
                 Err(e) => {
                     warn!(%server_id, ?e, "policy refresh failed");
@@ -6004,7 +6109,7 @@ async fn run_policy_loop(
             }
         })
         .await;
-        let Ok((db, policy)) = stepped else {
+        let Ok((db, mut policy)) = stepped else {
             continue;
         };
         // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
@@ -6016,6 +6121,40 @@ async fn run_policy_loop(
         if !owner_gate(Some(policy.owner), "server", server_id) {
             owner_out.cancel();
             break;
+        }
+
+        // The geo step (VEZHA-161 TL review). Rules exist and the check cannot be made:
+        //  * a cause that is the same at every tick (no GeoIP database, no usable address, an
+        //    address the database does not know, IPv6 against an IPv4 database) ends the stream
+        //    with the refusal a hello gets: the agent reconnects and is refused at its hello, one
+        //    fixed status. A stream admitted while the owner had no rules must not stay
+        //    unchecked for ever.
+        //  * a transient cause (the rules could not be read, the lookup failed) keeps the last geo
+        //    state of the stream for this tick; the rest of the tick runs.
+        if let Some(undecided) = policy.geo_undecided {
+            if let Some(held_back) = GEO_REFRESH_UNDECIDED_LOG.due(std::time::Instant::now()) {
+                warn!(
+                    reason = undecided.as_str(),
+                    ends_the_stream = !undecided.is_transient(),
+                    held_back,
+                    "geo blocks are configured and the check of a live stream could not be made at the policy refresh. Logged at most once per interval"
+                );
+            }
+            if !undecided.is_transient() {
+                tokio::select! {
+                    _ = hub.send_bounded(server_id, generation, tx, Err(undecided.status())) => {}
+                    _ = cancel.cancelled() => {}
+                }
+                owner_out.cancel();
+                break;
+            }
+            // the last geo state: a stream that was told GeoBlocked stays blocked
+            if ingest_gate.dropping() == Some(crate::metrics::IngestDropReason::GeoBlocked) {
+                policy.ingest_mode = 2;
+                if !policy.ignore_reasons.contains(&3) {
+                    policy.ignore_reasons.push(3);
+                }
+            }
         }
 
         // Cache license days for live-view injection
@@ -7075,117 +7214,8 @@ fn is_undefined_column(err: &tokio_postgres::Error) -> bool {
 // `ca_credentials` table — see `crate::ca`. The CA private key never
 // leaves the backend's DB; per-agent certs are minted on demand
 // inside the `mint_cert` enrollment RPC.
-
 #[cfg(test)]
-mod ip_resolution_tests {
-    use super::*;
-
-    fn hello_with(agent_ip: &str) -> grpc::Hello {
-        grpc::Hello {
-            server_id: String::new(),
-            agent_version: String::new(),
-            hostname: String::new(),
-            os: String::new(),
-            os_version: String::new(),
-            arch: String::new(),
-            proxy_in_use: false,
-            proxy_type: String::new(),
-            agent_public_ip: agent_ip.to_string(),
-            local_ips: Vec::new(),
-            session_id: String::new(),
-            has_gui: false,
-            identity_hmac_hex: String::new(),
-            identity_nonce_hex: String::new(),
-            identity_timestamp: 0,
-        }
-    }
-
-    #[test]
-    fn agent_public_ip_wins_when_present() {
-        let hello = hello_with("203.0.113.7");
-        let peer: IpAddr = "10.0.0.5".parse().unwrap();
-        let forwarded: IpAddr = "198.51.100.9".parse().unwrap();
-        assert_eq!(
-            effective_ip_for_record(&hello, Some(peer), Some(forwarded)),
-            Some("203.0.113.7".to_string()),
-        );
-    }
-
-    #[test]
-    fn forwarded_ip_wins_over_peer_when_agent_ip_empty() {
-        let hello = hello_with("");
-        let peer: IpAddr = "10.0.0.5".parse().unwrap();
-        let forwarded: IpAddr = "198.51.100.9".parse().unwrap();
-        assert_eq!(
-            effective_ip_for_record(&hello, Some(peer), Some(forwarded)),
-            Some("198.51.100.9".to_string()),
-        );
-    }
-
-    #[test]
-    fn peer_ip_used_as_last_resort() {
-        let hello = hello_with("");
-        let peer: IpAddr = "10.0.0.5".parse().unwrap();
-        assert_eq!(
-            effective_ip_for_record(&hello, Some(peer), None),
-            Some("10.0.0.5".to_string()),
-        );
-    }
-
-    #[test]
-    fn garbage_agent_ip_does_not_poison_the_result() {
-        // Malformed `agent_public_ip` should not mask a valid forwarded
-        // address — drop it and fall through.
-        let hello = hello_with("not-an-ip");
-        let forwarded: IpAddr = "198.51.100.9".parse().unwrap();
-        assert_eq!(
-            effective_ip_for_record(&hello, None, Some(forwarded)),
-            Some("198.51.100.9".to_string()),
-        );
-    }
-
-    #[test]
-    fn no_sources_yields_none() {
-        let hello = hello_with("");
-        assert_eq!(effective_ip_for_record(&hello, None, None), None);
-    }
-
-    #[test]
-    fn geo_uses_the_same_precedence() {
-        let hello = hello_with("203.0.113.7");
-        let peer: IpAddr = "10.0.0.5".parse().unwrap();
-        assert_eq!(
-            effective_ip_for_geo(&hello, Some(peer), None),
-            Some("203.0.113.7".parse().unwrap()),
-        );
-    }
-
-    #[test]
-    fn extract_forwarded_ip_takes_left_most_entry() {
-        let mut md = tonic::metadata::MetadataMap::new();
-        md.insert(
-            "x-forwarded-for",
-            "198.51.100.9, 10.0.0.1, 10.0.0.2".parse().unwrap(),
-        );
-        assert_eq!(
-            extract_forwarded_ip(&md),
-            Some("198.51.100.9".parse().unwrap()),
-        );
-    }
-
-    #[test]
-    fn extract_forwarded_ip_absent_metadata_is_none() {
-        let md = tonic::metadata::MetadataMap::new();
-        assert_eq!(extract_forwarded_ip(&md), None);
-    }
-
-    #[test]
-    fn extract_forwarded_ip_rejects_malformed_entry() {
-        let mut md = tonic::metadata::MetadataMap::new();
-        md.insert("x-forwarded-for", "garbage, 10.0.0.1".parse().unwrap());
-        assert_eq!(extract_forwarded_ip(&md), None);
-    }
-}
+mod ip_resolution_tests;
 
 #[cfg(test)]
 mod db_outage_tests;

@@ -8,7 +8,7 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}
 content-type: application/json
 
 {
-  "code": "0x00FF0010",
+  "code": "0x00FF0013",
   "error": "the request body does not fit the route"
 }
 

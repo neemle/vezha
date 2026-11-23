@@ -7,7 +7,7 @@ GET /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{re
 content-type: application/json
 
 {
-  "code": "0x00FF000E",
+  "code": "0x00FF0011",
   "error": "the request could not be read"
 }
 

@@ -6,6 +6,6 @@ POST /api/auth/login
 content-type: application/json
 
 {
-  "code": "0x00FF000F",
+  "code": "0x00FF0012",
   "error": "unsupported content type"
 }

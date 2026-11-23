@@ -412,7 +412,7 @@ async fn a_mistyped_field_is_a_422_that_never_repeats_a_string_or_a_structure() 
         // VEZHA-64 (6): the framework text is dropped, the answer is the envelope with the
         // fixed code of a body that does not fit
         assert!(
-            response.text().contains("0x00FF0010"),
+            response.text().contains("0x00FF0013"),
             "{}",
             response.text()
         );

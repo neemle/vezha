@@ -142,7 +142,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "login_malformed_json / login_missing_field / login_without_content_type / login_without_body",
-        "DECIDED by VEZHA-64 (6): framework rejections (400/415/422) are the JSON {code,error} envelope with the fixed codes 0x00FF000E/F/10 (the snapshots flipped); the framework text is dropped",
+        "DECIDED by VEZHA-64 (6): framework rejections (400/415/422) are the JSON {code,error} envelope with the fixed codes 0x00FF0011/12/13 (the snapshots flipped); the framework text is dropped",
     ),
 ];
 

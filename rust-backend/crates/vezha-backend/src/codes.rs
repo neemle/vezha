@@ -86,6 +86,8 @@ pub(crate) const ERR_DELETE_CUSTOMER_NOT_FOUND: u64 = 0x00080027;
 pub(crate) const ERR_PEER_PLATFORM_ADMIN: u64 = 0x00080042;
 /// 500: the task that carries a platform-admin role change to its end ended abnormally (VEZHA-84).
 pub(crate) const ERR_ROLE_CHANGE_TASK_FAILED: u64 = 0x00080043;
+/// 400: the customer list's `from` or `to` is not an RFC 3339 date-time (strict; empty = no filter; VEZHA-193).
+pub(crate) const ERR_CUSTOMER_LIST_BOUND_INVALID: u64 = 0x00080096;
 
 // ---------------------------------------------------------------------------------------------
 // 0x000B: remote-control sessions (VEZHA-146)
@@ -107,15 +109,25 @@ pub(crate) const ERR_REMOTE_SESSION_GATE_UNAVAILABLE: u64 = 0x000B0011;
 pub(crate) const ERR_METRICS_ADMIN_ONLY: u64 = 0x000A0004;
 
 // ---------------------------------------------------------------------------------------------
-// 0x00FF: request shape (VEZHA-64)
+// 0x00FF: shared helpers (VEZHA-189)
+// ---------------------------------------------------------------------------------------------
+
+/// 500: the path extractor of a handler does not fit the route it is mounted on (a bug of ours,
+/// never of the caller); fixed text, the rejection is in the log only. A bad id in the path is
+/// the existing `0x00FF0006` (`parse_uuid`), not a new code.
+pub(crate) const ERR_PATH_EXTRACTOR_MISMATCH: u64 = 0x00FF000E;
+
+// ---------------------------------------------------------------------------------------------
+// 0x00FF: request shape (VEZHA-64; renumbered at the stage-1 merge: on the run branch these were
+// 0x00FF000E / 0x00FF000F / 0x00FF0010, and 0x00FF000E is VEZHA-189's path-extractor mismatch)
 // ---------------------------------------------------------------------------------------------
 
 /// 400: an extractor (body, query or path) refused the request; the framework text is dropped.
-pub(crate) const ERR_REQUEST_REJECTED_BAD_REQUEST: u64 = 0x00FF000E;
+pub(crate) const ERR_REQUEST_REJECTED_BAD_REQUEST: u64 = 0x00FF0011;
 /// 415: the body's content type is not the one the route reads.
-pub(crate) const ERR_REQUEST_REJECTED_MEDIA_TYPE: u64 = 0x00FF000F;
+pub(crate) const ERR_REQUEST_REJECTED_MEDIA_TYPE: u64 = 0x00FF0012;
 /// 422: the body is well-formed but does not fit the route's shape.
-pub(crate) const ERR_REQUEST_REJECTED_UNPROCESSABLE: u64 = 0x00FF0010;
+pub(crate) const ERR_REQUEST_REJECTED_UNPROCESSABLE: u64 = 0x00FF0013;
 
 /// The name `codes.rs` gives the code written as `hex` (`"0x00050006"`), when it names it (for the
 /// source scans that look for a code at a call that may spell it either way).

@@ -3,9 +3,9 @@
 #
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
-#   plain  `cargo test --workspace`: every test that needs no database (~1288 tests)
-#   db     `cargo test -p vezha-backend -- --ignored --test-threads 8`: the #[ignore]d tier
-#          (~977 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
+#   plain  `cargo test --workspace`: every test that needs no database (the `plain` line of the floor file)
+#   db     `cargo test -p vezha-backend -- --ignored --test-threads 8`: the #[ignore]d tier (the `db` line)
+#          against the disposable Postgres in VEZHA_TEST_DATABASE_URL
 #   all    plain, then db
 #
 # Every mode first asserts that no environment switch that changes what the tests record
@@ -14,7 +14,9 @@
 #
 # A tier is only green when it really ran tests (the VEZHA-54 failure class was a "green"
 # job that ran none): the `test result:` lines must exist and the summed `passed` count must
-# reach the floor in ci/baselines/test-floor.txt. Higher counts never fail.
+# reach the floor in ci/baselines/test-floor.txt. A count ABOVE the floor fails too (VEZHA-193: the
+# floor is raised in the commit that adds tests; FLOOR_SLACK, default 0, is the allowed difference: CI
+# sets 0 on main and the integration / gate branches, 25 elsewhere; below the floor always fails).
 #
 # Every tier is bounded by `timeout` (VEZHA_CI_PLAIN_TIMEOUT, default 1200 s; VEZHA_CI_DB_TIMEOUT,
 # default 2400 s: the db tier passed 1100 tests and ran ~22 min on a hosted runner), so a Postgres that accepts connections and never answers cannot hang the
@@ -35,6 +37,20 @@ case "$mode" in plain | db | all) ;; *) echo "usage: $0 [plain|db|all]" >&2; exi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 floor_file="$root/ci/baselines/test-floor.txt"
+# VEZHA-193: how many passed tests a tier may have ABOVE its floor before the gate fails. FLOOR_SLACK (default 0
+# = strict: the floor is the real count, and a commit that adds tests raises it in the same commit; a lagging floor
+# was a NOTICE nobody read: commits c5db2d1 / c23f1eb added tests and left the floor behind). CI sets 0 on main and
+# on the integration / gate branches and a small slack (25) on every other branch and pull request, so a branch that
+# adds tests need not re-set the floor while others merge; the integrator re-sets it in the merge commit. The slack
+# never relaxes the check BELOW the floor. The only slack there is, in one place.
+floor_slack=${FLOOR_SLACK:-0}
+case "$floor_slack" in
+  *[!0-9]* | ???*)
+    echo "backend-tests: FAIL: FLOOR_SLACK='${FLOOR_SLACK}' is not a number of at most 2 digits (default 0)." >&2
+    exit 1
+    ;;
+esac
+floor_slack=$((10#$floor_slack))
 
 # --- guards -------------------------------------------------------------------------
 # VEZHA_UPDATE_SNAPSHOTS / VEZHA_UPDATE_SNAPSHOT: update mode (the second is the route
@@ -81,15 +97,23 @@ log_dir=$(mktemp -d)
 trap 'rm -rf "$log_dir"' EXIT
 
 # floor_of TIER: the committed minimum of passed tests ('plain 1288' / 'db 977' lines).
+#   Exactly one line per tier, a number of at most 9 digits without a leading zero (CRLF tolerated): a missing,
+#   duplicated, non-numeric, zero-padded or huge value fails closed (the comparisons below would otherwise
+#   error out and read as "false", or read 0120 as octal, or wrap around).
 floor_of() {
-  awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$floor_file"
+  awk -v tier="$1" '
+    { sub(/\r$/, "") }
+    $1 == tier { n++; if ($2 ~ /^(0|[1-9][0-9]*)$/ && length($2) <= 9) v = $2; else bad = 1 }
+    END { if (n != 1 || bad) exit 1; print v }
+  ' "$floor_file"
 }
 
-# check_floor TIER LOG: fail unless the tier really ran at least the floor of tests.
+# check_floor TIER LOG: fail unless the tier really ran the floor of tests (not fewer, and not more than
+# floor_slack more).
 check_floor() {
   local tier=$1 log=$2 floor results passed
   if ! floor=$(floor_of "$tier"); then
-    echo "backend-tests: FAIL: no '${tier} <number>' line in ${floor_file}." >&2
+    echo "backend-tests: FAIL: ${floor_file} needs exactly one '${tier} <number>' line (digits only, at most 9, no leading zero); found none, a duplicate or a malformed one." >&2
     return 1
   fi
   # An example line (illustrative numbers): `test result: ok. 205 passed; 0 failed; 152 ignored; ...`, once per test binary.
@@ -109,8 +133,11 @@ check_floor() {
     echo "  lower '${tier} ${floor}' in ci/baselines/test-floor.txt in the same commit." >&2
     return 1
   fi
-  if [ "$passed" -gt "$floor" ]; then
-    echo "backend-tests: NOTICE: ${tier} tier passed ${passed} tests, above the floor of ${floor}; raise it: set '${tier} ${passed}' in ci/baselines/test-floor.txt."
+  if [ "$passed" -gt $((floor + floor_slack)) ]; then
+    echo "backend-tests: FAIL: ${tier} tier passed ${passed} tests, more than ${floor_slack} above the committed floor of ${floor} (ci/baselines/test-floor.txt): the floor lags." >&2
+    echo "  Tests were added without raising the floor, so a later loss of those tests would pass unnoticed. Set '${tier} ${passed}' in" >&2
+    echo "  ci/baselines/test-floor.txt, in the same commit that adds the tests (allowed slack: FLOOR_SLACK=${floor_slack}; CI allows 25 on a branch or pull request, 0 on main)." >&2
+    return 1
   fi
   echo "backend-tests: ${tier}: ${passed} passed (floor ${floor}) in ${results} test binaries."
 }

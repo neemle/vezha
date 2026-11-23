@@ -21,6 +21,7 @@ use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use log_gate::{LogGate, Window};
+use path_rejection::ApiPath;
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,8 @@ mod codes;
 #[cfg(test)]
 mod connection_string_tests;
 mod datetime;
+#[cfg(test)]
+mod datetime_oracle_tests;
 #[cfg(test)]
 mod datetime_tests;
 #[cfg(test)]
@@ -180,6 +183,9 @@ mod pagination;
 mod pagination_route_tests;
 #[cfg(test)]
 mod pagination_tests;
+mod path_rejection;
+#[cfg(test)]
+mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
@@ -225,6 +231,8 @@ mod telemetry_ingest;
 mod telemetry_redaction_tests;
 #[cfg(test)]
 mod terminal_audit_tests;
+#[cfg(test)]
+mod trusted_proxies_wiring_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
 #[cfg(test)]
@@ -2354,6 +2362,66 @@ fn ingress_guard_from_lookup(
     )))
 }
 
+/// The reverse proxies whose `X-Forwarded-For` the agent ingress believes when it places a hello
+/// (`TRUSTED_PROXY_CIDRS`, VEZHA-161: unset or blank is loopback + RFC 1918 + the IPv6 unique-local
+/// range, `none` trusts nobody, a malformed value stops the start) and what it says about it.
+fn trusted_proxies_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<client_ip::TrustedProxies>, String> {
+    let proxies = client_ip::TrustedProxies::from_env_value(
+        lookup(client_ip::TRUSTED_PROXY_CIDRS_KEY).as_deref(),
+    )?;
+    info!(
+        trusted_proxy_networks = proxies.len(),
+        "agent ingress: the client address of a hello is the TCP peer, or behind a trusted proxy the right-most untrusted X-Forwarded-For entry"
+    );
+    // one line each, at start (VEZHA-161 TL review, F3 and F4): an operator who trusts a public
+    // network, or who runs a proxy chain on the default networks, should see it
+    if let Some(line) = proxies.public_networks_warning() {
+        warn!("{line}");
+    }
+    if let Some(line) = proxy_chain_warning_from_lookup(lookup) {
+        warn!("{line}");
+    }
+    Ok(Arc::new(proxies))
+}
+
+/// [`client_ip::proxy_chain_warning`] for the environment's `TRUSTED_PROXY_COUNT` and
+/// `TRUSTED_PROXY_CIDRS`. A malformed count is reported by the guards that own it: no line here.
+fn proxy_chain_warning_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let count =
+        client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref()).unwrap_or(0);
+    client_ip::proxy_chain_warning(count, lookup(client_ip::TRUSTED_PROXY_CIDRS_KEY).as_deref())
+}
+
+/// The runtime of `MODE=enrollment` (`ingress_guard` is `None`) and of `MODE=ingress`. Only the
+/// ingress places a hello, so only the ingress reads `TRUSTED_PROXY_CIDRS` (VEZHA-161 TL review,
+/// F5): the enrolment service does not use it and does not stop on a malformed value. The one
+/// builder both modes go through, so that a test starts it as the process does.
+#[allow(clippy::too_many_arguments)]
+fn grpc_runtime_from_parts(
+    pool: PgPool,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+    geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    redis_conn: Option<redis::aio::ConnectionManager>,
+    nats_client: Option<async_nats::Client>,
+    enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
+    ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<grpc_modes::GrpcRuntimeState, String> {
+    let mut state =
+        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
+    if let Some(guard) = enrolment_guard {
+        state = state.with_enrolment_guard(guard);
+    }
+    if let Some(guard) = ingress_guard {
+        state = state
+            .with_ingress_guard(guard)
+            .with_trusted_proxies(trusted_proxies_from_lookup(lookup)?);
+    }
+    Ok(state)
+}
+
 async fn build_grpc_runtime_state(
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
@@ -2366,14 +2434,17 @@ async fn build_grpc_runtime_state(
     let redis_conn = connect_redis().await;
     let nats_settings = load_nats_settings()?;
     let nats_client = connect_nats_at(&nats_settings).await;
-    let mut state =
-        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
-    if let Some(guard) = enrolment_guard {
-        state = state.with_enrolment_guard(guard);
-    }
-    if let Some(guard) = ingress_guard {
-        state = state.with_ingress_guard(guard);
-    }
+    let state = grpc_runtime_from_parts(
+        pool,
+        agent_hub,
+        geoip_reader,
+        redis_conn,
+        nats_client,
+        enrolment_guard,
+        ingress_guard,
+        &env_lookup,
+    )
+    .map_err(|m| anyhow!(m))?;
     Ok(Arc::new(state))
 }
 
@@ -2400,14 +2471,17 @@ async fn start_embedded_grpc(
         state.client_ip.trusted_proxy_count(),
     ));
     let grpc_state = Arc::new(
-        grpc_modes::GrpcRuntimeState::new(
+        grpc_runtime_from_parts(
             pool,
             agent_hub,
             state.geoip_reader.clone(),
             state.redis_conn.clone(),
             state.nats_client.clone(),
+            None,
+            Some(ingress_guard),
+            &env_lookup,
         )
-        .with_ingress_guard(ingress_guard),
+        .map_err(|message| anyhow!(message))?,
     );
     tokio::spawn(async move {
         if let Err(e) =
@@ -12311,19 +12385,55 @@ async fn list_admin_customers(
     Query(query): Query<CustomerListQuery>,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
+    // Checked before the store is touched, so both stores answer a bad bound alike (VEZHA-193).
+    let from = parse_customer_list_bound(query.from.as_deref(), CUSTOMER_LIST_FROM_INVALID)?;
+    let to = parse_customer_list_bound(query.to.as_deref(), CUSTOMER_LIST_TO_INVALID)?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        return list_admin_customers_db(client, &query).await;
+        return list_admin_customers_db(client, &query, from, to).await;
     }
 
-    list_admin_customers_mem(&state, &query).await
+    list_admin_customers_mem(&state, &query, from, to).await
+}
+
+/// The fixed texts of the 400 for an unreadable `from` / `to` of the customer list: they name the
+/// parameter and the format that is accepted, never the reader or the value.
+const CUSTOMER_LIST_FROM_INVALID: &str = "invalid from: expected an RFC 3339 date-time";
+const CUSTOMER_LIST_TO_INVALID: &str = "invalid to: expected an RFC 3339 date-time";
+
+/// One bound of the customer list (`from` / `to`, VEZHA-193): absent or empty = no filter, strict
+/// RFC 3339 (`datetime::parse_rfc3339`: a date-time with an offset or `Z`, a fraction allowed) = the
+/// instant, anything else (also a blank, a date without a time, an offset without a colon) = 400
+/// `codes::ERR_CUSTOMER_LIST_BOUND_INVALID` with `invalid_text`. Until VEZHA-193 such a value was
+/// read by a permissive reader and, when even that failed, silently dropped.
+fn parse_customer_list_bound(
+    value: Option<&str>,
+    invalid_text: &'static str,
+) -> Result<Option<Timestamp>, ApiError> {
+    match value {
+        // The reader is chrono-compatible (shared with other routes, golden-tested against chrono) and
+        // so takes U+2212 (the Unicode minus) as the sign of an offset, which Postgres and RFC 3339
+        // refuse: this route's contract is the Postgres/ISO reading, so it is refused here (QA, VEZHA-193).
+        Some(s) if !s.is_empty() && !s.contains('\u{2212}') => {
+            datetime::parse_rfc3339(s).map(Some).ok_or_else(|| {
+                ApiError::bad_request(codes::ERR_CUSTOMER_LIST_BOUND_INVALID, invalid_text)
+            })
+        }
+        Some(s) if !s.is_empty() => Err(ApiError::bad_request(
+            codes::ERR_CUSTOMER_LIST_BOUND_INVALID,
+            invalid_text,
+        )),
+        _ => Ok(None),
+    }
 }
 
 async fn list_admin_customers_db(
     client: &tokio_postgres::Client,
     query: &CustomerListQuery,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let window = pagination::page_window_u32(
         query.page,
@@ -12339,8 +12449,6 @@ async fn list_admin_customers_db(
         .filter(|s| !s.is_empty())
         .map(escape_like);
     let search = search.as_deref();
-    let from: Option<Timestamp> = query.from.as_deref().and_then(datetime::parse_rfc3339_lax);
-    let to: Option<Timestamp> = query.to.as_deref().and_then(datetime::parse_rfc3339_lax);
 
     let col = query
         .sort_field
@@ -12458,6 +12566,8 @@ async fn list_admin_customers_db(
 async fn list_admin_customers_mem(
     state: &AppState,
     query: &CustomerListQuery,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let window = pagination::page_window_u32(
         query.page,
@@ -12471,8 +12581,6 @@ async fn list_admin_customers_mem(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase());
-    let from: Option<Timestamp> = query.from.as_deref().and_then(datetime::parse_rfc3339_lax);
-    let to: Option<Timestamp> = query.to.as_deref().and_then(datetime::parse_rfc3339_lax);
 
     let include_deleted = query.include_deleted;
     let store = state.store.read().await;
@@ -19256,7 +19364,7 @@ fn is_resize_json(data: &[u8]) -> bool {
 async fn stream_live_telemetry(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Query(query): Query<LiveTelemetryQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
@@ -19855,7 +19963,7 @@ async fn get_telemetry_sample(
 async fn list_services(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ServiceInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -19875,7 +19983,7 @@ const SERVICE_CONTROL_NOT_IMPLEMENTED: bool = true;
 async fn control_service(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, service_name, action)): AxumPath<(
+    ApiPath((path_cluster, server_id, service_name, action)): ApiPath<(
         String,
         Uuid,
         String,
@@ -19963,7 +20071,7 @@ async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool
 async fn list_containers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ContainerInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -19979,7 +20087,7 @@ async fn list_containers(
 async fn control_container(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, container_id, action)): AxumPath<(
+    ApiPath((path_cluster, server_id, container_id, action)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20027,7 +20135,7 @@ async fn control_container(
 async fn get_container_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, container_id)): ApiPath<(String, Uuid, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20077,7 +20185,7 @@ fn audit_container_id(id: &str) -> String {
 async fn prune_docker_images(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20130,7 +20238,7 @@ struct ForensicFetchQuery {
 async fn forensic_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Json(body): Json<ForensicStartRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20160,7 +20268,7 @@ async fn forensic_start(
 async fn forensic_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, report_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20176,7 +20284,7 @@ async fn forensic_status(
 async fn forensic_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, report_id)): ApiPath<(String, Uuid, String)>,
     Query(query): Query<ForensicFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20201,7 +20309,7 @@ async fn forensic_fetch(
 async fn forensic_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, report_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20270,7 +20378,7 @@ struct IntegrityDiffFetchQuery {
 async fn integrity_watch_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20283,7 +20391,7 @@ async fn integrity_watch_list(
 async fn integrity_watch_create(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20312,7 +20420,7 @@ async fn integrity_watch_create(
 async fn integrity_watch_get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20326,7 +20434,7 @@ async fn integrity_watch_get(
 async fn integrity_watch_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20355,7 +20463,7 @@ async fn integrity_watch_update(
 async fn integrity_watch_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20385,7 +20493,7 @@ async fn integrity_watch_delete(
 async fn integrity_reset_baseline(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20413,7 +20521,7 @@ async fn integrity_reset_baseline(
 async fn integrity_snapshot_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20427,7 +20535,7 @@ async fn integrity_snapshot_list(
 async fn integrity_snapshot_run_now(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     require_server_in_path_cluster(&state, &path_cluster, server_id).await?;
@@ -20454,7 +20562,7 @@ async fn integrity_snapshot_run_now(
 async fn integrity_diff_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, watch_id)): ApiPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityDiffRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -20493,7 +20601,7 @@ async fn integrity_diff_start(
 async fn integrity_diff_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
+    ApiPath((path_cluster, server_id, watch_id, report_id)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20515,7 +20623,7 @@ async fn integrity_diff_status(
 async fn integrity_diff_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
+    ApiPath((path_cluster, server_id, watch_id, report_id)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20547,7 +20655,7 @@ async fn integrity_diff_fetch(
 async fn integrity_diff_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, watch_id, report_id)): AxumPath<(
+    ApiPath((path_cluster, server_id, watch_id, report_id)): ApiPath<(
         String,
         Uuid,
         String,
@@ -20808,7 +20916,7 @@ struct UpgradeAgentResponse {
 async fn upgrade_agent(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((cluster_id, server_id)): ApiPath<(String, Uuid)>,
 ) -> Result<(StatusCode, Json<UpgradeAgentResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = server_id;
@@ -21275,7 +21383,7 @@ async fn require_remote_session_allowed(state: &AppState, server_id: Uuid) -> Re
 async fn ws_terminal(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -21383,7 +21491,7 @@ async fn ws_terminal(
 async fn ws_vnc(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id)): AxumPath<(String, Uuid)>,
+    ApiPath((path_cluster, server_id)): ApiPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -21495,7 +21603,7 @@ async fn remote_session_has_agent(
 async fn ws_docker_exec(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((path_cluster, server_id, container_id)): AxumPath<(String, Uuid, String)>,
+    ApiPath((path_cluster, server_id, container_id)): ApiPath<(String, Uuid, String)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {

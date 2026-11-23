@@ -193,14 +193,33 @@ fn credentials_of(headers: &HeaderMap) -> HeaderMap {
     headers.clone()
 }
 
-/// An axum extractor rejection: a refusal status with a `text/plain` body.
-pub(crate) fn is_extractor_refusal(response: &Response) -> bool {
+/// A framework (axum) extractor rejection: a refusal status with a `text/plain` body written by
+/// the framework. Together with the mark below it is the ONE definition of "an extractor
+/// refusal".
+fn is_framework_text_refusal(response: &Response) -> bool {
     EXTRACTOR_REFUSALS.contains(&response.status())
         && response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/plain"))
+}
+
+/// An extractor refusal: the framework text (above), or (VEZHA-189) the 400 of `ApiPath` (a path
+/// parameter that is no uuid): its body is the JSON `{code, error}` of `parse_uuid`, no longer
+/// axum's text, so it carries the `ExtractorRefusal` mark and an anonymous caller still gets the
+/// 401 of the route, not the 400.
+///
+/// (Stage 1 of run 2) The two compose: the VEZHA-94 layer treats both as refusals (the credential
+/// is checked first); the VEZHA-64 envelope layer converts the framework text only, so the marked
+/// JSON 400 reaches the caller as `0x00FF0006`, never wrapped a second time.
+pub(crate) fn is_extractor_refusal(response: &Response) -> bool {
+    is_framework_text_refusal(response)
+        || (EXTRACTOR_REFUSALS.contains(&response.status())
+            && response
+                .extensions()
+                .get::<crate::path_rejection::ExtractorRefusal>()
+                .is_some())
 }
 
 /// The layer: see the module comment.
@@ -268,7 +287,9 @@ pub(crate) async fn envelope_extractor_refusals(request: Request, next: Next) ->
         ),
         _ => return response,
     };
-    if !is_extractor_refusal(&response) {
+    // The framework text only: the marked JSON 400 of `ApiPath` (VEZHA-189) is already the
+    // envelope of `parse_uuid` (`0x00FF0006`) and passes through untouched.
+    if !is_framework_text_refusal(&response) {
         return response;
     }
     let (parts, body) = response.into_parts();

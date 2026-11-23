@@ -6,6 +6,6 @@ GET /api/platform-admin/customers?page=-1
 content-type: application/json
 
 {
-  "code": "0x00FF000E",
+  "code": "0x00FF0011",
   "error": "the request could not be read"
 }

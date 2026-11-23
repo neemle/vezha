@@ -7,6 +7,6 @@ GET /api/clusters/{cluster_id}/servers/not-a-uuid/live-telemetry
 content-type: application/json
 
 {
-  "code": "0x00FF000E",
-  "error": "the request could not be read"
+  "code": "0x00FF0006",
+  "error": "invalid uuid"
 }

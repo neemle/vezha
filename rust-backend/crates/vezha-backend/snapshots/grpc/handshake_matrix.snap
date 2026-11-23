@@ -91,31 +91,31 @@ no public IP, no forwarded header: the gRPC peer is the effective IP
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
 pinned 203.0.113.50, the agent reports the SAME public IP (policy Allow)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=203.0.113.50
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
 
 pinned 203.0.113.50, the agent reports ANOTHER IP (policy Allow): admitted, last_ip follows the agent
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=203.0.113.50
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
 
 same, owner policy REJECT: the policy is only TOLD to the agent, the ingress admits
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=<peer> pinned_ip=203.0.113.50
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
 
 same, owner policy IGNORE
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=<peer> pinned_ip=203.0.113.50
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
 
 same, ip_stick_mode = false on the server (the column is not read by the ingress)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=<peer> pinned_ip=203.0.113.50
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
@@ -126,20 +126,20 @@ x-forwarded-for 198.51.100.7 only
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-x-forwarded-for with a chain: the first entry counts
+x-forwarded-for with a chain: the right-most entry that is not a trusted proxy counts (the 10.x entries are ours)
   -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-x-forwarded-for first entry garbage: ignored, the peer is used
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+x-forwarded-for first entry garbage: only the right-most untrusted entry is read
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
-  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
-the agent's own public IP beats x-forwarded-for
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+the agent's own public IP does NOT beat x-forwarded-for (VEZHA-161): the header decides the effective IP, the claim is only stored as last_ip
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
@@ -151,7 +151,7 @@ agent_public_ip garbage: ignored
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
 agent_public_ip is an IPv6 address
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=2001:db8::1 pinned_ip=""
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=2001:db8::1 has_gui=Some(false) last_seen_at=set

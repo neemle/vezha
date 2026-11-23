@@ -246,6 +246,19 @@ fn only_the_refusal_of_an_extractor_is_recognised() {
     )
         .into_response();
     assert!(!is_extractor_refusal(&json));
+    // ... unless it is the 400 of `ApiPath` (VEZHA-189), which carries the mark of an extractor's
+    let mut marked = (
+        StatusCode::BAD_REQUEST,
+        axum::Json(serde_json::json!({"code": "0x00FF0006", "error": "invalid uuid"})),
+    )
+        .into_response();
+    marked
+        .extensions_mut()
+        .insert(crate::path_rejection::ExtractorRefusal);
+    assert!(is_extractor_refusal(&marked));
+    // the mark does not turn a status outside the refusal statuses into one
+    *marked.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    assert!(!is_extractor_refusal(&marked));
 }
 
 /// Acceptance 1: no credential at all.
@@ -430,7 +443,7 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
     // VEZHA-64 (6): the extractor's refusal is the JSON envelope with a fixed code and text
     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(answer.header("content-type"), Some("application/json"));
-    assert_eq!(answer.json()["code"], "0x00FF0010");
+    assert_eq!(answer.json()["code"], "0x00FF0013");
     assert_eq!(
         answer.json()["error"],
         "the request body does not fit the route"
@@ -444,14 +457,14 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
         .await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     assert_eq!(answer.header("content-type"), Some("application/json"));
-    assert_eq!(answer.json()["code"], "0x00FF000E");
+    assert_eq!(answer.json()["code"], "0x00FF0011");
     // a plain user on an admin route: authenticated, so the extractor answers (the role gate
     // is the handler's, behind the body): unchanged, see TESTING.md "owner notes" of VEZHA-94
     let answer = app
         .fetch(post(&user, "/api/platform-admin/licenses", "{}"))
         .await;
     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(answer.json()["code"], "0x00FF0010", "{}", answer.text());
+    assert_eq!(answer.json()["code"], "0x00FF0013", "{}", answer.text());
 
     // and the whole matrix: a valid token is never turned into a 401 by the layer, and the
     // extractor refusals (text/plain 4xx) are still there to be seen
@@ -490,10 +503,10 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
 async fn the_public_routes_are_unchanged() {
     let app = TestApp::in_memory().await;
     for (path, body, text) in [
-        ("/api/auth/login", "{}", "0x00FF0010"),
-        ("/api/auth/register", "{}", "0x00FF0010"),
-        ("/api/auth/refresh", "{}", "0x00FF0010"),
-        ("/api/auth/oidc-exchange", "{}", "0x00FF0010"),
+        ("/api/auth/login", "{}", "0x00FF0013"),
+        ("/api/auth/register", "{}", "0x00FF0013"),
+        ("/api/auth/refresh", "{}", "0x00FF0013"),
+        ("/api/auth/oidc-exchange", "{}", "0x00FF0013"),
     ] {
         let answer = app
             .fetch(
