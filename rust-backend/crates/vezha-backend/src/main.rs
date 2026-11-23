@@ -12295,9 +12295,18 @@ fn parse_customer_list_bound(
     invalid_text: &'static str,
 ) -> Result<Option<Timestamp>, ApiError> {
     match value {
-        Some(s) if !s.is_empty() => datetime::parse_rfc3339(s).map(Some).ok_or_else(|| {
-            ApiError::bad_request(codes::ERR_CUSTOMER_LIST_BOUND_INVALID, invalid_text)
-        }),
+        // The reader is chrono-compatible (shared with other routes, golden-tested against chrono) and
+        // so takes U+2212 (the Unicode minus) as the sign of an offset, which Postgres and RFC 3339
+        // refuse: this route's contract is the Postgres/ISO reading, so it is refused here (QA, VEZHA-193).
+        Some(s) if !s.is_empty() && !s.contains('\u{2212}') => {
+            datetime::parse_rfc3339(s).map(Some).ok_or_else(|| {
+                ApiError::bad_request(codes::ERR_CUSTOMER_LIST_BOUND_INVALID, invalid_text)
+            })
+        }
+        Some(s) if !s.is_empty() => Err(ApiError::bad_request(
+            codes::ERR_CUSTOMER_LIST_BOUND_INVALID,
+            invalid_text,
+        )),
         _ => Ok(None),
     }
 }

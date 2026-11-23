@@ -242,7 +242,11 @@ async fn timestamptz_round_trips_and_texts_agree_with_postgres_in_14_session_zon
             }
             // The offset Postgres prints for the zone, read back by the strict reader. Instants
             // before 1972 are skipped: their offsets can carry seconds (LMT), which `to_char` cuts.
-            if (63_072_000_000_000..253_402_300_799_999_999).contains(&micros) {
+            // The upper bound leaves 15 hours below the end of year 9999: in a UTC+14 zone `to_char`
+            // prints the LOCAL time, and a later instant would print a five-digit year (VEZHA-193 QA).
+            if (63_072_000_000_000..253_402_300_800_000_000 - 15 * 3_600 * 1_000_000)
+                .contains(&micros)
+            {
                 let colon: String = row.get(3);
                 let no_colon: String = row.get(4);
                 assert_eq!(
