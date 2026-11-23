@@ -64,6 +64,8 @@ use super::connect_postgres;
 use super::fake_agent::AgentScript;
 use super::pg_test_harness::TestDb;
 
+mod berserk_s2_g1;
+
 const SUITE_NAME: &str = "streaming";
 
 /// In-scope routes that no case covers, as `("METHOD path", reason)`.
