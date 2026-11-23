@@ -2492,8 +2492,8 @@ an agent that is really connected to the hub.
   text as before). The relay's 502 `0x000D0014` (the reply subscription closed after the publish) is
   `reply_lost` too. An agent that disconnects while a command is out drops the waiter of its stream at
   once (VEZHA-248; before, the waiter stayed registered and the call ended in the 30 s 504 with the
-  `timeout` row): the call ends in the 500 `0x000D0008` `Command waiter dropped` and leaves the
-  `reply_lost` row (`an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_500`).
+  `timeout` row): the call ends in the 502 `0x000D0008` `Command waiter dropped` (a 500 before VEZHA-151) and leaves the
+  `reply_lost` row (`an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_502`).
   Tests (suite 5, DB):
   `integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row` and
   `..._on_the_nats_relay_...` (the 30 s timer is moved by hand: 29 s must not end the call, 31 s must),
@@ -12449,3 +12449,93 @@ Untested (no test written, the behaviour is only exercised through the snapshots
 Not run: the whole DB tier (only `in_memory`/`database_cases_match_their_snapshots` of the five characterization suites, 4 threads) and the db_* tests of `client_ip_tests` / `auth_first_*` that use a database.
 
 Off-pattern or duplicated: the `unknown` bucket label is a literal beside `client_ip::throttle_key`; `is_text_refusal` in `auth_first_qa_tests` and the `leaks` helper both test for "an extractor's refusal" with different rules; the three codes `0x00FF000E/F/10` sit in the `0x00FF` family of "shared" codes, a spec registry is not updated.
+## VEZHA-151: read rules and failure answers of the agent-command routes (BERSERK run 2)
+
+Two decisions, both **orchestrator defaults pending owner veto** (ticket refined description; the stage
+settles them). The only code change is the alignment of transport failures; everything else is a record.
+
+### Decision 1: the historical stream needs Admin, the live stream any member (accepted, documented)
+
+`GET .../historical-metrics-stream` needs cluster Admin (`require_server_cluster_admin_db`, `0x00FF0004` /
+`0x00FF0005`); `GET .../live-telemetry` needs membership. The reason is deliberate: the history exposes the
+WHOLE STORED HISTORY of a server (every window the retention keeps, as aggregates), the live stream only the
+current sample. The stricter rule for the history is kept. No code change. The reason is in
+`PINNED_QUESTIONABLE` of suite 5 (entry "inconsistent rule", now `DECIDED by VEZHA-151`).
+**To flip:** replace the Admin gate in `stream_historical_metrics` (`main.rs`) with the membership gate the live
+stream uses, drop the `AdminHistory` re-check variant of the session watchdog to the membership tick, and
+re-bless the Viewer and Manager cases of the historical stream (and the matrix over its routes).
+
+### Decision 2: two failure families (accepted, documented) and one transport answer (aligned)
+
+* **Domain failure** (the agent ran the command and reports it failed: `success: false` / error text): keeps
+  the shape of its route family. Service, container, logs and prune are `200` + `{"success": false, "error": ...}`
+  (a result the UI renders; no audit row is written); forensic and integrity proxies answer `500`
+  `0x000D0033` with the agent's text (they proxy a JSON document, there is no result to render).
+* **Transport failure** (the command did not reach the agent or the answer did not come back): the same on every
+  route since VEZHA-151: `502` for not connected / the way broke / the relay failed, `504` for the 30 s timeout,
+  with the codes `execute_command_via_nats` and the hub already used; no new wording.
+
+**To flip the domain family:** the shared mapping is `run_agent_json_command` (500 on `success: false`) against
+`execute_agent_command` returning the `CommandResultDto` as it is (200); map the failure in one of them, and the
+agent-failure snapshots of the other family (suite 4 `forensic_*` / `integrity_*` for the 500, suite 5 for the
+200) flip. **To flip the transport family** (e.g. back to 500 for a NATS error): `agent_transport_error` and
+`hub_command_error` in `main.rs` are the only two places.
+
+### The route-by-route table (verified against the code at 156c25d8 + this change)
+
+All command routes funnel through `execute_agent_command` (agent on this node: `execute_agent_command_local` ->
+`hub_command_error`; agent on another node: `execute_command_via_nats`; neither: 502 `0x000D0011`), so (b)-(d)
+are one code path; the only route that had its own transport answers was the agent upgrade.
+
+| Route (handler, command) | (a) agent reports failure | (b) agent not connected | (c) 30 s timeout | (d) hub / NATS transport failure |
+|---|---|---|---|---|
+| `GET .../services` (`list_services`), `GET .../docker/containers` (`list_containers`) | no agent command: they read the last telemetry sample (empty list without one) | n/a (200, empty) | n/a | n/a |
+| `POST .../services/{name}/{action}` (`control_service`, 10 / 11 / 1) | 200 + `success:false` | 502 `0x000D0011` | 504 `0x000D0013` (local) / `0x000D0015` (relay) | 502 (codes below); the start / stop / restart arm is **owned by VEZHA-198** (it answers an immediate 501; not touched here) |
+| `POST .../docker/containers/{id}/{action}` (`control_container`, 12 / 13 / 14) | 200 + `success:false` | 502 `0x000D0011` | 504 | 502 |
+| `GET .../docker/containers/{id}/logs` (`get_container_logs`, 15) | 200 + `success:false` | 502 `0x000D0011` | 504 | 502 |
+| `POST .../docker/images/prune` (`prune_docker_images`, 18) | 200 + `success:false` | 502 `0x000D0011` | 504 | 502 |
+| forensic: `POST .../web-stats/forensic-report` (20), `GET .../{id}` (21), `GET .../{id}/chunk` (22), `DELETE .../{id}` | 500 `0x000D0033` (agent text) | 502 `0x000D0011` | 504 | 502 |
+| integrity reads: watch list (34), watch get, snapshot list, diff status / chunk | 500 `0x000D0033` | 502 `0x000D0011` | 504 | 502 |
+| integrity writes (audited, VEZHA-104 / 211): watch create (25), update, delete, reset-baseline, snapshot run-now, diff start / delete | 500 `0x000D0033`, no audit row (it did not run) | 502 `0x000D0011`, no row (nothing sent) | 504, row `unknown` / `timeout` | 502 before the send: no row; `0x000D0008` waiter dropped / `0x000D0014` reply lost: row `unknown` / `reply_lost` |
+| `POST .../upgrade` (`upgrade_agent`, 19, fire-and-forget, 202) | no result is awaited (n/a) | 502 `0x000D0011` (was `0x000D0010`: FLIPPED) | n/a (no wait) | hub send failure: 502 `0x000D0012` / `0x000D0008` (was always `0x000D000F`: FLIPPED); relay publish failure 502 `0x000D000B` (was a 500 `0x000D0007`: FLIPPED) |
+| terminal / VNC / docker exec WebSockets (`ws_terminal`, `ws_vnc`, `ws_docker_exec`) | no HTTP failure answer: the upgrade succeeds, the session reports in-band | no HTTP answer: the upgrade answers 101 and the socket closes at once (`remote_session_has_agent`) | n/a | n/a; the refusals before the upgrade are gates (403 / 503), not agent failures |
+
+Transport codes (every command route): no agent anywhere `0x000D0011` 502; the hub's own "not connected" (agent
+vanished between `is_online` and the send, or stopped reading for the bound) `0x000D0012` 502; the hub's wait
+ended `0x000D0013` 504; the hub dropped the waiter or the send failed `0x000D0008` 502 (was 500); NATS subscribe /
+flush / publish `0x000D0009` / `0x000D000A` / `0x000D000B` 502 (were 500); the relay's reply stream closed
+`0x000D0014` 502; the relay's 30 s wait `0x000D0015` 504.
+
+### What changed
+
+Code (`main.rs`): `agent_transport_error` (a 502 with a given code and text) and `hub_command_error` (the hub's error
+to its 502 / 504) replace the places that answered the same condition differently:
+1. NATS subscribe / flush / publish in `execute_command_via_nats`: 500 -> 502, code and text unchanged.
+2. A hub error that is neither "not connected" nor "timed out" (`Send to agent failed`, `Command waiter dropped`):
+   500 -> 502, code `0x000D0008` and text unchanged (the VEZHA-211 classifier reads code and text, not the status).
+3. The upgrade route: no agent `0x000D0010` -> `0x000D0011`; a hub send failure `0x000D000F` -> the hub codes above;
+   a NATS publish failure 500 `0x000D0007` -> 502 `0x000D000B`. `0x000D0007`, `0x000D000F`, `0x000D0010` are not
+   used any more.
+
+Tests and snapshots that went with it (nothing else flips; no other route's transport answer changed):
+
+| Name | Why |
+|---|---|
+| `snapshots/clusters_servers/upgrade_agent_not_connected.snap` | the code of the "no agent" 502 of the upgrade is `0x000D0011`, the code of every other route (status and text are the same as before) |
+| `nats_command_error_tests`: `a_client_that_cannot_subscribe_fails_with_0x000d0009`, `a_request_larger_than_the_servers_limit_fails_with_0x000d000b` | subscribe / publish failures are 502, not 500 |
+| `http_characterization_streaming_tests`: `an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_502` (was `..._500`) | the waiter-dropped answer is 502, same as the relay's lost reply |
+
+The Swagger pin (100751 B) is unchanged: the routes document no 500 / 502 split.
+
+### BERSERK DEBT (untested; the stage settles it)
+
+* No new section-701 test for the alignment: nothing yet drives the upgrade's hub send failure (`0x000D0012` /
+  `0x000D0008`) or its NATS publish failure (`0x000D000B`); only the "no agent" snapshot covers the upgrade.
+* No cross-route matrix test that asserts (b)-(d) are identical on every command route (service, container, logs,
+  prune, forensic, integrity reads and writes); the table above is from reading the code and the existing snapshots
+  (`*_without_a_connected_agent_is_a_502`, the 504 tests of VEZHA-142 / 211).
+* The relay's flush failure (`0x000D000A`) stays untestable with the real client (see `nats_command_error_tests`).
+* The WebSocket rows of the table (terminal / VNC / docker exec with no agent) are read from the code, not re-proved.
+* The 702.1 coverage floor of the new helpers `agent_transport_error` / `hub_command_error` is carried by the
+  existing tests that reach them, not by a unit test of their own.
+* The DB tier was run only for the suites of the changed routes (see the gates in the report), not the whole tier.

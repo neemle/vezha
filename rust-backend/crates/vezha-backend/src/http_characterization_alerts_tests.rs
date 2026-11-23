@@ -111,7 +111,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "recorded here: no agent (502 0x000D0011) and the NATS relay answered by a stub (the path of an agent on another node). Recorded by the streaming suite (suite 5, VEZHA-48) as dedicated tests, because the route owner stays this suite and its snapshots are unchanged: `execute_agent_command_local` with a fake agent connected through the real ingress gRPC stream (a JSON answer for forensic start and the integrity watch list with the exact command and parameters the agent received, an agent that answers success=false, an agent that vanished before the call) and the 30 s timeout (504 0x000D0013, by moving a paused clock; shown on the service command that shares `execute_agent_command_local`). STILL not recorded: the hub's own 'not connected' 502 0x000D0012 (a race between `is_online` and the send) and what a REAL agent answers (VEZHA-49)",
     ),
     (
-        "the NATS relay timeout and failure answers (504 0x000D0015 after 30 s, 502 0x000D0014 when the reply stream closes, 500 0x000D0009 / 0x000D000A / 0x000D000B on subscribe / flush / publish errors)",
+        "the NATS relay timeout and failure answers (504 0x000D0015 after 30 s, 502 0x000D0014 when the reply stream closes, 502 0x000D0009 / 0x000D000A / 0x000D000B on subscribe / flush / publish errors)",
         "the 30 s timeout is a fixed constant of `execute_command_via_nats`; waiting for it would make a test 30 s long, and the error branches need a NATS server that fails in the middle of a request, which the stub does not model",
     ),
     (

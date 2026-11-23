@@ -20911,17 +20911,16 @@ async fn upgrade_agent(
     // Fire the command — don't wait for a result. After the upgrade, the
     // agent will exit and reconnect with the new version.
     // Try direct hub first, then NATS relay (agent may be on ingress, not business-api).
+    // The transport answers are those of `execute_agent_command` (VEZHA-151): the same status,
+    // code and text for no agent (502 `0x000D0011`), a hub that cannot send (`hub_command_error`)
+    // and a failed NATS publish (502 `0x000D000B`); the upgrade had its own `0x000D0010`,
+    // `0x000D000F` and a 500 `0x000D0007` for the same three.
     if state.agent_hub.is_online(server_id).await {
         state
             .agent_hub
             .fire_command(server_id, 19, params)
             .await
-            .map_err(|e| ApiError {
-                status: StatusCode::BAD_GATEWAY,
-                code: 0x000D000F,
-                message: e,
-                retry_after: None,
-            })?;
+            .map_err(hub_command_error)?;
     } else if let Some(ref nats) = state.nats_client {
         let payload = serde_json::json!({
             "command_type": 19,
@@ -20931,14 +20930,9 @@ async fn upgrade_agent(
         let subject = format!("vezha.cmd.{server_id}");
         nats_auth::publish(nats, subject, bytes)
             .await
-            .map_err(|e| ApiError::internal(0x000D0007, format!("NATS publish: {e}")))?;
+            .map_err(|e| agent_transport_error(0x000D000B, format!("NATS publish: {e}")))?;
     } else {
-        return Err(ApiError {
-            status: StatusCode::BAD_GATEWAY,
-            code: 0x000D0010,
-            message: "Agent not connected".into(),
-            retry_after: None,
-        });
+        return Err(agent_transport_error(0x000D0011, "Agent not connected"));
     }
 
     Ok((
@@ -21029,12 +21023,7 @@ async fn execute_agent_command(
     if let Some(nats) = &state.nats_client {
         return execute_command_via_nats(nats, server_id, cmd_type, params).await;
     }
-    Err(ApiError {
-        status: StatusCode::BAD_GATEWAY,
-        code: 0x000D0011,
-        message: "Agent not connected".into(),
-        retry_after: None,
-    })
+    Err(agent_transport_error(0x000D0011, "Agent not connected"))
 }
 
 async fn execute_agent_command_local(
@@ -21061,19 +21050,45 @@ async fn execute_agent_command_local(
                 Some(r.error)
             },
         })),
-        Err(e) if e.contains("not connected") => Err(ApiError {
+        Err(e) => Err(hub_command_error(e)),
+    }
+}
+
+/// The answer for an error of the agent hub while a command is sent or awaited (VEZHA-151): a
+/// TRANSPORT failure, the same on every route that reaches an agent. The agent is not connected
+/// (502 `0x000D0012`), the 30 s wait ended (504 `0x000D0013`), or the way to the agent or back
+/// broke (502 `0x000D0008`: the send failed, or the hub dropped the waiter; it was a 500 before
+/// VEZHA-151, the NATS relay already answered its lost reply as a 502). The code and the text
+/// are untouched, so the VEZHA-211 outcome classifier (`unknown_outcome_reason`, it reads the
+/// code and the text) is unaffected.
+fn hub_command_error(e: String) -> ApiError {
+    if e.contains("not connected") {
+        ApiError {
             status: StatusCode::BAD_GATEWAY,
             code: 0x000D0012,
             message: e,
             retry_after: None,
-        }),
-        Err(e) if e.contains("timed out") => Err(ApiError {
+        }
+    } else if e.contains("timed out") {
+        ApiError {
             status: StatusCode::GATEWAY_TIMEOUT,
             code: 0x000D0013,
             message: e,
             retry_after: None,
-        }),
-        Err(e) => Err(ApiError::internal(0x000D0008, e)),
+        }
+    } else {
+        agent_transport_error(0x000D0008, e)
+    }
+}
+
+/// A transport failure toward an agent (VEZHA-151): 502, with the code and the text of the call
+/// site. Never a 500: the backend itself did not fail, the way to the agent did.
+fn agent_transport_error(code: u64, message: impl Into<String>) -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_GATEWAY,
+        code,
+        message: message.into(),
+        retry_after: None,
     }
 }
 
@@ -21087,13 +21102,13 @@ async fn execute_command_via_nats(
     let mut sub = nats
         .subscribe(inbox.clone())
         .await
-        .map_err(|e| ApiError::internal(0x000D0009, format!("NATS subscribe: {e}")))?;
+        .map_err(|e| agent_transport_error(0x000D0009, format!("NATS subscribe: {e}")))?;
 
     // Use a closure so that early-return errors still unsubscribe.
     let result = async {
         nats.flush()
             .await
-            .map_err(|e| ApiError::internal(0x000D000A, format!("NATS flush: {e}")))?;
+            .map_err(|e| agent_transport_error(0x000D000A, format!("NATS flush: {e}")))?;
         let payload = serde_json::json!({
             "command_type": cmd_type,
             "params": params,
@@ -21102,7 +21117,7 @@ async fn execute_command_via_nats(
         let subject = format!("vezha.cmd.{server_id}");
         nats_auth::publish_with_reply(nats, subject, inbox, bytes)
             .await
-            .map_err(|e| ApiError::internal(0x000D000B, format!("NATS publish: {e}")))?;
+            .map_err(|e| agent_transport_error(0x000D000B, format!("NATS publish: {e}")))?;
         let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
         loop {
             let result = tokio::time::timeout_at(deadline, sub.next()).await;
@@ -23835,7 +23850,7 @@ fn agent_reply_changed_nothing(reply: &serde_json::Value) -> bool {
 /// - the agent answered with an output that is not JSON (`0x000D0034`), or the NATS reply
 ///   envelope was not (`0x00FF000D`),
 /// - the way back was lost after the command was sent (`reply_lost`): the hub dropped the waiter
-///   (500 `0x000D0008`, whose text is `COMMAND_WAITER_DROPPED`; the same code and a different
+///   (502 `0x000D0008` since VEZHA-151, a 500 before; its text is `COMMAND_WAITER_DROPPED`; the same code and a different
 ///   text, `Send to agent failed`, mean the command never left and are NOT recorded), or the
 ///   relay's reply subscription closed after the publish (502 `0x000D0014`).
 ///

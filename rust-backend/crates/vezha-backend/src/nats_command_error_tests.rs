@@ -125,7 +125,7 @@ async fn a_client_that_cannot_subscribe_fails_with_0x000d0009() {
     assert!(gone, "the client never closed");
     let error = failure(command(&nats, HashMap::new()).await);
     assert_eq!(error.code, 0x000D0009, "{}", error.message);
-    assert_eq!(error.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
     assert!(
         error.message.starts_with("NATS subscribe"),
         "{}",
@@ -141,7 +141,7 @@ async fn a_request_larger_than_the_servers_limit_fails_with_0x000d000b() {
     let params = HashMap::from([("blob".to_string(), "x".repeat(1_100_000))]);
     let error = failure(command(&nats, params).await);
     assert_eq!(error.code, 0x000D000B, "{}", error.message);
-    assert_eq!(error.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
     assert!(
         error.message.starts_with("NATS publish"),
         "{}",
