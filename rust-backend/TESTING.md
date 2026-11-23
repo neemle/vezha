@@ -10959,3 +10959,51 @@ Gates (container `s3a-dev`, target `/target/s3a/plain` and `/target/s3a/clip`, 4
 What stage 3 still owes: every item of the plan above (P1-P8, D1-D9, T1-T6 except the three fixed); the `vezha70.rs` and
 `nats_auth_handler_tests.rs` case-level repetition; the fmt line above; a §201.2 Architecture Decision (module identities,
 edge list, declared-interface registry) for the crate, without which the next drift check is manual again.
+
+### Stage 3 refactor r1 (P4, P3, P1; branch `berserk-s3-r1` from `c2421d57`)
+
+Three plan clusters of `main.rs` / `owner_standing.rs`, one commit each, no route, status, code, text, log line or swagger change.
+
+* P4 (`64ddf228`): `require_user_from_token` and `require_user_allowing_paused` are two entries of `require_user_with(state, token, PausedRule)`;
+  `reject_if_blocked_or_deleted` and the paused twin are views of `reject_by_standing(state, id, PausedRule)`. The tests name both
+  `reject_if_*` functions, so both stay; the paused one is `#[cfg(test)]` now (production reaches it through `require_user_with`).
+  The `0x00010029` literal stays spelled in `read_account_standing` and `in_memory_account_standing`: the role-refusal source scan
+  (`role_refusal_log_tests`) was not touched and is green. P5 (one classification) was NOT done: it is not in this scope.
+* P3 (`9ff0bfad`): `update_user_role`, `target_is_platform_admin`, `customer_is_actionable` and the geo-block user check no longer
+  carry their own `SELECT .. FROM app_users WHERE id = $1`; they ask `owner_standing::read_user` and its two new views
+  `OwnerStanding::exists` (any row: the geo-block check keeps its "deleted rows count" meaning) and `is_live` (row and not deleted).
+  The four hand-written statements are now the one in `owner_standing`; the signatures and the fixed error texts that
+  `s2_round2` pins are unchanged.
+* P1 (`f42f61e1`): `admin_block_customer`, `admin_unblock_customer` and `admin_delete_customer` are one-line entries of
+  `customer_action(state, headers, id, CustomerAction)`. The skeleton repeated three times (admin, id, self-refusal, lock, peer
+  refusal, database guard, read, "absent or promoted" 404, Keycloak token, one Keycloak call, one `UPDATE .. RETURNING id`, the 404
+  without a row) exists once; the per-action part is the `CustomerActionTexts` table (codes `0x00080020`-`0x00080027`, texts), the
+  Keycloak verb and the UPDATE of one `match` each, and delete's in-memory eviction. The order is kept exactly, including the
+  quirk that unblock asks for the database BEFORE the lock and has no self or peer refusal.
+  Two plain-tier source scans pinned the duplicate structure itself and were updated consciously (not weakened): the VEZHA-97
+  scan (`the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call`: one connection, taken after Keycloak,
+  lock before Keycloak) now scans `customer_action` once and also checks that each handler delegates with its own action and takes no
+  connection of its own; the VEZHA-89 scan (`the_block_handler_keeps_an_existing_blocked_at_in_its_one_statement_and_unblock_clears_it`)
+  scans the skeleton for the same two statements, written after the Keycloak call, and counts two `blocked_at = ` writes.
+
+Re-measure (same method as the report: counting the repeated calls inside the three handlers, and the statements): `lock_customer_action(` 3 -> 1,
+`get_keycloak_admin_token(` 3 -> 1, `customer_is_actionable(` 3 -> 1, `refuse_if_target_is_platform_admin(` 6 -> 3, `"DB required"` 3 -> 1,
+`query_opt(` 3 -> 1 inside the block 13286-13506; the `app_users` existence / admin statements 4 -> 0 in `main.rs` (one in `owner_standing`);
+`require_user*` bodies 2 -> 1, `reject_if_*` bodies 2 -> 1. Lines: `main.rs` 24 653 -> 24 697 (+44), `owner_standing.rs` +13, one test file +20:
+the repetition is gone but the explicit per-action table (about 45 lines with its doc comments) and the three handlers' doc comments cost more
+lines than the removed bodies, so the gain is structural (one skeleton to change, one place for the order), not in line count. The three
+entries are 5 lines each; no pair of 50+ tokens is left inside the new block.
+
+Gates (container `s3r1-dev`, target `/target/s3r1`, 4 test threads, disposable Postgres `s3r1-pg`), after each step and on the tip:
+
+* `cargo fmt --all --check`: clean.
+* clippy (`scripts/ci/clippy-gate.sh backend`, baselines not refreshed): 153 warnings in 24 groups (limits 155 / 24), nothing new. (The first P1 run
+  showed one new `single_element_loop` in the updated scan; fixed before the commit.)
+* plain tier `cargo test --workspace --locked`: 1 579 passed, 0 failed, 1 195 ignored (floor 1 490), after P4, P3 and P1.
+* DB tests that touch the region, each filter alone: `http_characterization_admin_tests` 113 passed, `role_refusal_qa_tests` 5,
+  `auth_db_outage_tests` 11, `ws_session_recheck_tests` 17, `cluster_owner_deleted_tests` 2 after P4 and after P3;
+  after P1 the same plus `platform_admin_constraint_tests` 7 (the 404 code pairs and the geo-block check): all passed, 0 failed.
+  The whole DB tier was not run here.
+
+Left: P2, P5, P6, P7, P8 and the D items are other agents' or later work; the P1 skeleton still lives in `main.rs` (D2 / D3 move it
+with the use-case module).
