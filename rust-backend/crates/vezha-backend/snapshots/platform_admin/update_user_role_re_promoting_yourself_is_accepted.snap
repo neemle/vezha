@@ -1,5 +1,6 @@
 PUT /api/platform-admin/users/{platform_admin_user_id}/role
 > auth: bearer token of a valid platform admin
+> keycloak admin API: answers normally (token 200, user calls 204)
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > body: {"isPlatformAdmin":true}
 
@@ -20,3 +21,12 @@ content-type: application/json
 
 database rows, before -> after the call:
   app_users with is_admin: 2 -> 2
+
+keycloak admin API calls the backend made:
+  1. POST /realms/master/protocol/openid-connect/token
+       body: grant_type=password&client_id=admin-cli&username=stub-admin&password=
+  2. GET /admin/realms/vezha-test/roles/platform-admin
+       authorization: Bearer <the admin token the stub issued>
+  3. POST /admin/realms/vezha-test/users/<platform-admin>/role-mappings/realm
+       authorization: Bearer <the admin token the stub issued>
+       body: [{"id":"stub-role-id-platform-admin","name":"platform-admin"}]

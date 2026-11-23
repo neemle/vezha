@@ -279,6 +279,10 @@ pub(crate) enum AdminMode {
     TokenStatus(u16),
     /// The token endpoint works; PUT / DELETE / GET on a user answer this status.
     UsersStatus(u16),
+    /// (VEZHA-84) The token endpoint and the role lookup
+    /// (`GET /admin/realms/{realm}/roles/{role}`) work; the role-mapping calls
+    /// (`POST|DELETE /admin/realms/{realm}/users/{id}/role-mappings/realm`) answer this status.
+    RoleMappingStatus(u16),
     /// The identity provider becomes unreachable right after it has served the
     /// request's authentication (userinfo and the first JWKS fetch): every
     /// stub response carries `Connection: close` (so no pooled connection
@@ -472,6 +476,64 @@ async fn serve_admin_user(
     }
 }
 
+/// (VEZHA-84) `GET /admin/realms/{realm}/roles/{role}`: the role's representation. Answers
+/// like a user call in [`AdminMode::UsersStatus`]; every other mode serves the role.
+async fn serve_admin_role(
+    State(state): State<Arc<StubState>>,
+    axum::extract::Path((_realm, role)): axum::extract::Path<(String, String)>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    record_admin_call(&state, "GET", &uri, &headers, String::new());
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::UsersStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => Json(serde_json::json!({
+            "id": format!("stub-role-id-{role}"),
+            "name": role,
+        }))
+        .into_response(),
+    }
+}
+
+/// (VEZHA-84) `POST|DELETE /admin/realms/{realm}/users/{id}/role-mappings/realm`.
+async fn serve_admin_role_mapping(
+    State(state): State<Arc<StubState>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    record_admin_call(&state, method.as_str(), &uri, &headers, body);
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::UsersStatus(status) | AdminMode::RoleMappingStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+fn record_admin_call(
+    state: &StubState,
+    method: &str,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    body: String,
+) {
+    state.admin_calls.lock().unwrap().push(AdminCall {
+        method: method.to_string(),
+        path: uri.path().to_string(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        body,
+    });
+}
+
 async fn serve_jwks(State(state): State<Arc<StubState>>) -> Response {
     state.jwks_hits.fetch_add(1, Ordering::SeqCst);
     let hook = state.jwks_hook.lock().unwrap().clone();
@@ -644,6 +706,12 @@ impl OidcStub {
                 axum::routing::put(serve_admin_user)
                     .delete(serve_admin_user)
                     .get(serve_admin_user),
+            )
+            // (VEZHA-84) the role calls of the role endpoint
+            .route("/admin/realms/{realm}/roles/{role}", get(serve_admin_role))
+            .route(
+                "/admin/realms/{realm}/users/{id}/role-mappings/realm",
+                post(serve_admin_role_mapping).delete(serve_admin_role_mapping),
             )
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -1216,5 +1284,43 @@ mod stub_tests {
             assert_eq!(again.status().as_u16(), 200);
             drop(kept);
         }
+    }
+
+    /// (VEZHA-84) The role calls of the stub's Keycloak admin API: the role lookup serves a
+    /// representation with an id, the mapping calls answer 204, and the modes fail exactly the
+    /// calls they name (`UsersStatus` both, `RoleMappingStatus` the mapping only).
+    #[tokio::test]
+    async fn the_role_calls_of_the_stub_follow_the_admin_mode() {
+        let stub = OidcStub::start().await;
+        let base = stub.issuer().split("/realms/").next().unwrap().to_string();
+        let role_url = format!("{base}/admin/realms/{REALM}/roles/platform-admin");
+        let mapping_url =
+            format!("{base}/admin/realms/{REALM}/users/some-user/role-mappings/realm");
+        let client = reqwest::Client::new();
+        let status = |response: reqwest::Response| response.status().as_u16();
+
+        let role = client.get(&role_url).send().await.unwrap();
+        assert_eq!(role.status().as_u16(), 200);
+        let role: serde_json::Value = role.json().await.unwrap();
+        assert_eq!(role["name"], "platform-admin");
+        assert!(role["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(status(client.post(&mapping_url).send().await.unwrap()), 204);
+        assert_eq!(
+            status(client.delete(&mapping_url).send().await.unwrap()),
+            204
+        );
+
+        stub.set_admin_mode(AdminMode::RoleMappingStatus(409));
+        assert_eq!(status(client.get(&role_url).send().await.unwrap()), 200);
+        assert_eq!(status(client.post(&mapping_url).send().await.unwrap()), 409);
+        assert_eq!(
+            status(client.delete(&mapping_url).send().await.unwrap()),
+            409
+        );
+
+        stub.set_admin_mode(AdminMode::UsersStatus(500));
+        assert_eq!(status(client.get(&role_url).send().await.unwrap()), 500);
+        assert_eq!(status(client.post(&mapping_url).send().await.unwrap()), 500);
+        assert_eq!(stub.admin_calls().len(), 8, "every call is recorded");
     }
 }

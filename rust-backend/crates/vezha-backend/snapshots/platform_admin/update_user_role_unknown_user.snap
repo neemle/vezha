@@ -1,5 +1,6 @@
 PUT /api/platform-admin/users/<uuid-1>/role
 > auth: bearer token of a valid platform admin
+> keycloak admin API: answers normally (token 200, user calls 204)
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > body: {"isPlatformAdmin":true}
 
@@ -10,3 +11,6 @@ content-type: application/json
   "code": "0x0008001E",
   "error": "user not found"
 }
+
+keycloak admin API calls the backend made:
+  (none)
