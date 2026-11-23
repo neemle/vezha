@@ -64,6 +64,7 @@ use super::socket_harness::{
 };
 
 mod agent_frames_tests;
+mod berserk_s2g2_tests;
 mod enrolment_audit_tests;
 mod ingest_mode_tests;
 mod message_limits_tests;

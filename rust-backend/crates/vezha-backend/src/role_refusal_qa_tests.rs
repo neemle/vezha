@@ -115,17 +115,26 @@ async fn ten_thousand_probes_of_one_route_log_a_bounded_number_of_lines() {
     let fixture = built.fixture.as_ref().expect("a database app");
     let user = fixture.id("user_id");
     let cluster = fixture.id("cluster_id");
+    // BERSERK stage 2 (VEZHA-81 debt "runs > 60 s"): the token is minted ONCE. `call` minted an
+    // RS256 token per request, and `jsonwebtoken` with `rust_crypto` signs RSA-2048 in about a
+    // tenth of a second in a debug build, so 10 000 probes spent their time signing, not probing
+    // (the route itself runs the same one statement as before VEZHA-81).
+    let token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Viewer, built.fixture.as_ref()));
+    let path = fixture.resolve("/api/clusters/{cluster_id}/invitations");
     let started = Instant::now();
     let mut statuses = std::collections::BTreeMap::new();
     for _ in 0..10_000 {
-        let response = call(
-            &built,
-            Some(Who::Viewer),
-            "GET",
-            "/api/clusters/{cluster_id}/invitations",
-            None,
-        )
-        .await;
+        let response = built
+            .app
+            .fetch(
+                TestRequest::new("GET", &path)
+                    .client_ip(&crate::http_harness::next_client_ip())
+                    .bearer(&token),
+            )
+            .await;
         *statuses.entry(response.status.as_u16()).or_insert(0u32) += 1;
     }
     let took = started.elapsed();

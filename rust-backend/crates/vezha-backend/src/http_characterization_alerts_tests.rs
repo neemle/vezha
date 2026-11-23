@@ -84,6 +84,7 @@ use super::mail_stub::MailMode;
 use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
+mod berserk_s2g2;
 mod vezha105;
 mod vezha105_qa;
 mod vezha106;

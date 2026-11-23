@@ -4494,6 +4494,54 @@ trial of one customer, an admin's licence is never limited) and
 with what is left), plus the per-join licence expectations of the tests that join one owner more than
 once (listed in the commit message).
 
+#### BERSERK stage 2: coverage and planted failures of the trial rule (VEZHA-164)
+
+Stage 2 of BERSERK RUN 1 (group 2). The written surface is `redeem_join_otp_sql` and the
+trial-log lines of `redeem_join_otp` (the schema script and `ASSIGN_LICENSE_SQL` are SQL text:
+line coverage cannot see them, the planted failures below are their measure). Measured with
+`cargo-llvm-cov` 0.9.2 (source-based, the 1.100.0 toolchain's `llvm-cov`; stable rustc has no
+branch instrumentation here, so BRANCHES ARE NOT MEASURED: LLVM region coverage is the nearest
+proxy and is reported instead) over the test binary of the DB tier, filtered to the ticket's
+tests plus the existing redeem fault tests:
+
+| | lines | regions | functions |
+|---|---|---|---|
+| before this stage | 16/16 | 17/21 | 2/2 |
+| after | 16/16 | 17/21 | 2/2 |
+
+The four uncovered regions are not on a branch of the trial rule (not analysed one by one). The
+number did not move because the first run's tests already walked every written line; the owed
+part of this ticket was never line coverage but the planted failures and the missing sites:
+
+* Added (`grpc_ingress_tests/berserk_s2g2_tests.rs`, DB tier): `an_owner_with_an_old_unmarked_trial_gets_one_more_marked_trial_and_then_none`
+  (old-trial path: pins the documented hole), `the_legacy_column_variant_mints_at_most_one_trial_per_customer`
+  (`full_columns = false`), `without_the_unique_index_the_statement_alone_mints_one_trial_and_the_startup_restores_the_index`,
+  `the_startup_script_survives_two_marked_trials_of_one_customer_and_the_join_adds_none` (the
+  `EXCEPTION` branch of the index `DO` block, measured by behaviour: it finishes, no row changes,
+  the index stays absent, the join mints no third trial). And over the real route
+  (`berserk_s2g2_tests.rs`): `a_trial_licence_is_refused_to_a_second_server_over_the_route_while_the_first_holds_it`
+  (owner, cluster Admin, platform admin: 404 `0x00080039`, no assignment row, no audit row; the
+  holder itself may take it again; an unmarked licence is never held back; a closed holder frees it).
+* Planted failures (throwaway build with `S2G2_MUT` run-time switches, nothing committed; each
+  mutation was made, the named tests went red, the mutation was removed):
+  `164_attach` (the trial clause removed from `ASSIGN_LICENSE_SQL`, at the route's call site) -> the
+  new route test red, while the existing `a_trial_licence_cannot_be_attached_to_a_second_server_while_the_first_holds_it`
+  stayed GREEN (it runs the constant itself, not the route: the owed "no HTTP route test" was a real gap);
+  `164_notexists` (`WHERE NOT EXISTS` removed from the licence insert) -> ONLY the two new
+  index-less tests red (every older test stays green: with the unique index in place `ON CONFLICT
+  DO NOTHING` does the same job, the clause matters only when the index is missing);
+  `164_noconflict` (`ON CONFLICT DO NOTHING` removed) -> `parallel_first_joins_of_one_customer_mint_exactly_one_trial`
+  and `the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors` red;
+  `164_unmarked` (`is_trial` written FALSE) -> six tests red (the old one-trial test, both race
+  tests, three new); static: `CREATE INDEX` instead of `CREATE UNIQUE INDEX` -> both race tests and
+  the two new index tests red.
+* No production change. Finding: the `NOT EXISTS` is redundant with the index while the index
+  exists (defence in depth, kept); only the new tests can tell it from nothing.
+* STILL OWES: the whole DB tier and the other join-heavy files (ingest_mode, hello_text, retry)
+  were not re-run by this stage; the forced-race test still sleeps 800 ms; the start-up lock and
+  duration of the new column and index are unmeasured; the audit-from-the-server-alone clause is
+  not mutated; branch coverage proper needs a nightly `-Cinstrument-coverage` branch mode.
+
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 
 The web routes write a join or reconnect code to its legacy table AND to the unified `otps` table; the
@@ -4813,6 +4861,78 @@ follows: the macro, the Rust reads and the in-memory path all ask the one rule) 
 (`a_deleted_customers_clusters_are_refused_...` back to the old pin, `cluster_owner_deleted_tests.rs` deleted); to remove
 the code as well, delete the owner-standing reads from the helpers named above and the SQL macro uses, and restore the
 old `PINNED_QUESTIONABLE` text. No data or schema migration is involved either way.
+
+#### BERSERK stage 2: coverage and planted failures of the deleted-owner rule (VEZHA-81)
+
+Stage 2 of BERSERK RUN 1 (group 2). Written surface: the lines the ticket added in
+`owner_standing.rs` (the rule, the SQL macro, `cluster_hidden_from_caller`) and its hunks of
+`main.rs` (`list_clusters`, `get_cluster`, `update_cluster`, the prometheus user list,
+`get_cluster_my_role`, `has_cluster_access_db`, `get_member_role_db`, the in-memory store helpers,
+`get_caller_cluster_role_db`/`_mem`, `has_cluster_membership_with`): 141 instrumented lines.
+Method as under VEZHA-164 (lines and LLVM regions, branches not measured); filter: the clusters
+suite, `cluster_owner_deleted_tests`, the admin HTTP test, `ws_session_recheck_tests`, the
+session/outage fault tests and the new tests (211 + 22 tests, all green).
+
+| | lines | regions | functions |
+|---|---|---|---|
+| before this stage | 124/141 (87.9%) | 159/201 (79.1%) | 18/26 |
+| after | 132/141 (93.6%) | 170/201 (84.6%) | 19/26 |
+
+What is still uncovered is only the `map_err` closures of the statements that read the owner's
+standing or the membership (`update_cluster` 2, `get_cluster_my_role`, `has_cluster_access_db`,
+`get_member_role_db`, `get_caller_cluster_role_db` 3): each needs a fault planted on that one
+statement (the same fault harness as the redeem tests). The 100% floor is NOT reached; those nine
+lines are owed (listed under STILL OWES). The functions column counts closure instances: the
+seven uncalled ones are those closures.
+
+* Added (`berserk_s2g2_tests.rs`, DB tier unless noted): `a_deleted_owners_cluster_refuses_the_write_routes_of_its_members_and_writes_nothing`
+  (12 write routes: member add / change / remove, invitation, generate-otp, server PUT / pause,
+  reconnect-otp, rule / group / favorite create, licence assign: a cluster Admin and a Manager get
+  the outsider's bytes after the delete, and nothing is written; the control shows the same
+  routes work for the cluster Admin before), `a_grant_holder_of_a_deleted_owners_cluster_is_refused_like_an_outsider_over_http`
+  (the grants table created, 10 routes, the holder works before the delete and reads the
+  outsider's answer after, restore brings it back at once), `a_deleted_owners_servers_leave_the_prometheus_scrape_of_a_member`
+  (the macro of the prometheus user list, with the metrics stand-in; the platform admin keeps
+  them), and the plain-tier `in_memory_the_rule_routes_and_my_role_follow_the_ownership_and_deleted_owner_rules`
+  (in-memory HTTP: my-role `0x00020038`, the list; shared with VEZHA-125).
+* Planted failures (throwaway run-time switches in a build that is not committed; each mutation
+  was made, the named tests went red, it was removed): `81_has_access` (`has_cluster_access_db`)
+  -> 5 tests red (the helper tests, the admin HTTP test, both new HTTP tests); `81_member_role`
+  (`get_member_role_db`) -> 3; `81_central` (`get_caller_cluster_role_db`) -> 6 (including
+  `ws_session_recheck_tests::db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree`);
+  `81_membership` (`has_cluster_membership_with`, the websocket watchdog's and `verify_server_*`'s
+  gate) -> 4 tests (the 2 helper DB tests and the 2 `ws_session_recheck_tests` case tables); `81_rule` (`hides_cluster_from_members`
+  false) -> 9; `81_my_role` -> ONE test (the admin HTTP test); `81_update` (`update_cluster`'s
+  Admin-member branch) -> ONE test (the same); `81_admin_exempt` (a platform admin no longer
+  exempt) -> ONE test (the same); `81_mem` (`cluster_owner_hidden_in_store`) -> ONE test (the
+  existing in-memory helper test; the new in-memory HTTP test was written after that build and was
+  not run against this mutant). Static mutation of the SQL macro (the NOT EXISTS body made FALSE)
+  -> the admin HTTP test, both resolver DB tests, the new holder and prometheus tests and
+  `the_sql_form_of_the_rule_names_the_same_mark_and_takes_the_admin_exemption` red. So four
+  helpers are single points: one test stands between each of them and a silent regression.
+* The slow test `role_refusal_qa_tests::ten_thousand_probes_of_one_route_log_a_bounded_number_of_lines`:
+  RE-RUN AND CAUSE. Unmodified, on a host that was not quiet (load average 9 to 14 on 24 cores:
+  other agents were running), it was still running after 6 minutes and was stopped. The cause is
+  the test, not the rule: `call` mints a token for every request and `jsonwebtoken` with the
+  `rust_crypto` feature signs RS256 (RSA-2048) in pure Rust, about a tenth of a second per
+  signature in a debug build, so the 10 000 probes spent their time signing (the same cost shows in
+  the new write-route test: about 70 requests take seconds). The probed route reads the owner's
+  standing in the statement that already read the owner, so VEZHA-81 added no round trip to it.
+  Changed (test only, `role_refusal_qa_tests.rs`): the token is minted once and the loop issues the
+  requests through `TestApp::fetch`. Result on the same non-quiet host (load average 9 to 11):
+  PASSES in 69.5 s, `10 000 probes in 69.1s: 20 lines, 8713 reported suppressed, 1267 pending`
+  (20 + 8713 + 1267 = 10 000, the bound holds), about 7 ms per request. A quiet-host figure is
+  still to be taken (the host was never quiet during this stage).
+* No production change.
+* STILL OWES: the nine uncovered error-closure lines above (fault tests, one per statement);
+  GET `/api/alert-rules` still lists a member's own rules of a deleted owner's cluster (owner
+  decision, untouched); streaming / websocket routes with a deleted owner are tested at helper
+  level only (the watchdog's gate is mutated above, the routes' own wiring is not); the OTP mint
+  and rule/favorite writes are covered by the new write-route test, not by a per-route matrix;
+  no cache test for "restore works at once" beyond the one request after the update; the
+  `get_cluster_my_role` / `update_cluster` inline owner and member reads remain next to
+  `get_caller_cluster_role_db` (drift); mutants for the invitation accept path and for
+  `alert_eval::target_may_be_notified` (by design untouched) were not made.
 
 ### The platform-admin role is driven in Keycloak (VEZHA-84)
 
@@ -5757,6 +5877,56 @@ also a Viewer deleting a Manager's item; a test that the refused routes write no
 not hide the edit and delete buttons of other users' rules, groups and favorites from a Manager or Viewer
 (the backend now answers 403; the buttons were not changed); the Swagger text of the five routes does not
 state the model (pin unchanged: 100751 bytes).
+
+#### BERSERK stage 2: coverage and planted failures of the ownership rule (VEZHA-125)
+
+Stage 2 of BERSERK RUN 1 (group 2). Written surface: the ownership helper, its database wrapper
+and the five handlers' ownership lines (`update_alert_rule`, `delete_alert_rule`,
+`update_alert_rule_group`, `delete_alert_rule_group`, `delete_process_favorite`, database and
+in-memory paths): 56 instrumented lines. Method as under VEZHA-164 (lines and LLVM regions,
+branches not measured); filter: the alerts suite's database cases, `vezha125`, `vezha121` (the
+cross-cluster 404 closures live there), the new tests (`http_characterization_alerts_tests`,
+`berserk_s2g2_tests`).
+
+| | lines | regions | functions |
+|---|---|---|---|
+| before this stage | 51/56 (91.1%) | 154/175 (88.0%) | 27/30 |
+| after | 53/56 (94.6%) | 158/175 (90.3%) | 27/30 |
+
+The two lines that moved are the in-memory twins' 403 refusals (`0x00050008`, `0x0005000C`), only
+source-scanned before (without `vezha121` in the filter the first measurement read 43/56 and
+49/56). The three that remain are the `map_err` closures of the statements that load a group or a
+favorite (`update_alert_rule_group`, `delete_alert_rule_group`, `delete_process_favorite`): each
+needs a fault on that one statement. The 100% floor is NOT reached; those lines are owed. The
+three uncalled "functions" are the same closures.
+
+* Added (`http_characterization_alerts_tests/berserk_s2g2.rs`, DB tier): `every_cell_of_the_delete_rule_for_an_item_a_manager_created`
+  (rule, group, favorite: a Viewer and a non-member are refused with the family's code and the
+  item stays and no audit row is written; the creator, a cluster Admin, the Owner and a platform
+  admin delete it), `an_access_grant_holder_ranks_as_an_owner_for_the_items_of_others` (the
+  outsider is refused, then holds a grant and may delete all three), `a_manager_who_is_not_the_creator_is_refused_for_the_viewers_items_and_nothing_is_written`
+  (the world's Viewer-made rule and favorite: another Manager refused, the Admin allowed),
+  `the_update_routes_follow_the_same_rule_for_a_rule_and_a_group_of_a_manager` (PUT: refused cells
+  leave the row byte-identical by `md5(row)`, allowed cells write). And in `berserk_s2g2_tests.rs`
+  the in-memory HTTP test shared with VEZHA-81 (non-member and Viewer-member refused with
+  `0x00050008` / `0x0005000C`, platform admin and owner allowed).
+* Planted failures (throwaway run-time switches, removed): `125_none` (a non-member passes) ->
+  the grant, delete-cell and update tests, `vezha125::the_rule_is_creator_admin_owner_and_nothing_else`
+  and the alerts snapshot cases red; `125_creator` (the creator loses the right to own items) -> the
+  delete-cell and update tests, the truth table and the snapshot cases red; `125_owner_only` (the
+  constant raised to `Owner`: a cluster Admin refused) -> the four new DB tests, the truth table and
+  the snapshot cases red; `125_any` (everyone with a role may modify) -> the four new DB tests, the
+  truth table and the snapshot cases red; `125_skip` (the helper's database wrapper lets every call
+  through) -> the four new DB tests and the snapshot cases red (the truth table stays green: it
+  tests the pure function); `125_grant` (an access-grant holder no longer ranks as an Owner in
+  `get_caller_cluster_role_db`) -> ONLY `an_access_grant_holder_ranks_as_an_owner_for_the_items_of_others`
+  red: nothing before this stage could see that regression.
+* No production change.
+* STILL OWES: the three error-closure lines above; the frontend still shows edit and delete
+  buttons for others' items to a Manager or Viewer (now a 403); swagger text does not describe
+  the ownership model; the in-memory twins are tested through rules only (no group or favorite
+  routes exist in memory); the audit side of an ALLOWED delete is not asserted per family; the
+  full alerts DB suite in compare mode on this tree was run only as the filtered cases above.
 
 ### Dashboard session counts (VEZHA-149)
 
@@ -9787,6 +9957,44 @@ begins), the new assignment would keep `CURRENT_DATE + 1` and the release would 
 date and would fail only if it moved during the call, like their siblings); a planted failure of the new tests; the same
 fix for the server-issue route with a future start date.
 
+#### BERSERK stage 2: coverage and planted failures of the assignment date (VEZHA-76)
+
+Stage 2 of BERSERK RUN 1 (group 2). The change is one token of `ASSIGN_LICENSE_SQL` (a constant:
+no line of it is instrumented), so the measured surface is the assign handler that runs it and
+the measure that matters is the planted failures. Method as under VEZHA-164 (lines and LLVM
+regions, branches not measured):
+
+| | lines | regions | functions |
+|---|---|---|---|
+| before this stage | 24/24 | 50/51 | 6/6 |
+| after | 24/24 | 50/51 | 6/6 |
+
+* Added (`berserk_s2g2_tests.rs`, DB tier): `a_licence_assigned_today_licenses_from_today_by_its_own_start_and_end_dates`
+  (the expiry side the first run owed: a licence whose last valid day is today licenses at once
+  and the resolver reports today as the expiry; one that ended yesterday or starts tomorrow is
+  assigned with 201 and licenses nothing; one that starts today licenses at once; the row is
+  written with the database's `CURRENT_DATE`, the previous one is closed, nothing else is left
+  open) and `issuing_a_licence_that_starts_later_still_leaves_the_server_unlicensed_until_its_start_day`
+  (pins what `issue_license_to_server` does TODAY: the new assignment begins on the licence's start
+  day, so a future start is a gap: an owner note kept visible, not a wish; the test changes with
+  the statement if the owner closes the gap).
+* Planted failures (throwaway run-time switches, removed): `76_plus1` (`CURRENT_DATE + 1` back in
+  `new_assignment`) -> `a_first_assignment_and_the_same_licence_again_leave_one_licence_in_force`,
+  `a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow`,
+  `the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` and the new
+  `a_licence_assigned_today_...` red (the plain source pin was not exercised: the mutation was
+  made at the route's call site, the constant stayed as written). `76_closetomorrow` (the old
+  assignment closed with `CURRENT_DATE + 1`) -> ONLY `the_one_statement_keeps_the_dates_...` red: a
+  single point (the resolver reads `deactivated_at IS NOT NULL` with no date comparison, so the
+  other tests cannot see the date).
+* No production change.
+* STILL OWES: a midnight-rollover guard (the new tests read the database's date in separate
+  statements: a run that crosses the database's midnight can flake); the other DB suites that call
+  the assign route for status codes (`vezha77`, `vezha82`, role-refusal) were not re-run; whether a
+  UI or report that shows `deactivated_at` as an end date now reads "ends today" is unchecked;
+  the cross-replica race (two sessions can leave two open assignments) is unchanged; one LLVM
+  region of the handler is uncovered and was not analysed.
+
 ### VEZHA-75 BERSERK: `onlineServers` of the cluster stats is the connected, unpaused agents
 
 **Status of the decision: an ORCHESTRATOR DEFAULT, pending the owner's veto** (BERSERK run 1, rulebook 0.22). The
@@ -9835,6 +10043,33 @@ loop in `get_cluster_stats` and the expected series of the first test change.
 **Owing** (berserk, settled by the orchestrator): a planted failure of the new tests (the old code fails the first one
 at the first reading, 0 expected against 1 or 2, but it was not run); a test of the metrics database being unreachable
 (the answer no longer reads it, so none is needed, but none proves it); the platform-admin dashboard decision above.
+
+#### BERSERK stage 2: coverage and planted failures of the online count (VEZHA-75)
+
+Stage 2 of BERSERK RUN 1 (group 2). Written surface: the online-count block of `get_cluster_stats`
+(9 instrumented lines). Method as under VEZHA-164 (lines and LLVM regions, branches not measured).
+
+| | lines | regions | functions |
+|---|---|---|---|
+| before this stage | 8/9 | 11/15 | 1/2 |
+| after (measured) | 8/9 | 11/15 | 1/2 |
+
+The uncovered line is the `map_err` closure of the server-list statement. The test added for it
+(`stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_be_read`, DB tier: the
+column the list reads is renamed, the route answers 500 with the fixed database text, no
+`onlineServers`, no SQL) was written AFTER the coverage run and was not re-measured: the line
+count above is the measured one, 9/9 is expected, not claimed.
+
+* Planted failures (throwaway run-time switches, removed): `75_paused` (a paused server counted)
+  -> `online_servers_is_the_connected_unpaused_agents_with_or_without_a_metrics_database` red;
+  `75_never` (always 0) and `75_always` (every unpaused server counted, connected or not) -> that
+  test and `the_other_stats_fields_do_not_depend_on_the_connected_agents` red. The owed plant
+  against the OLD metric-based code was not made (the old code was not restored): the three
+  mutants above stand for "the hub is the only source" and "a pause removes the server".
+* No production change.
+* STILL OWES: stats with the metrics database down; the platform-admin dashboard snapshot's own
+  `onlineServers` (decision); the swagger text of the field; the metrics and streaming suites
+  outside the filters were not re-run.
 
 ### VEZHA-70 BERSERK: cluster invitations are accepted at sign-in, duplicates are refused
 
