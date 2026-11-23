@@ -1528,6 +1528,98 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   looser than the agent's `is_safe_uuid` (a watch id of the diff routes is never sent to the
   agent); the display name has no length limit; a percent-encoded spelling of a root (`%2F`) is
   a plain name for the backend and the agent alike (neither decodes), so it is not a root.
+- **The integrity routes have their own licence gate (VEZHA-129).** **ORCHESTRATOR DEFAULT, pending an
+  owner veto** (the owner answered "no preference" to the question, so the orchestrator decided; it is
+  recorded here and reversible). Before: the twelve integrity routes (watch list, create, get, update,
+  delete, baseline reset, snapshot list, run-now, diff start, status, fetch, delete) called
+  `require_total_license`, the gate written for the web forensics routes, so a caller without the Total
+  licence read `Web log forensics requires the Total license` (403 `0x000D0032`) about directory
+  integrity, and a platform admin was refused like anybody else, unlike every other route that has an
+  admin override (`auth.is_admin`, e.g. `require_license_of_cluster_owner_db`). Now: they call
+  `require_integrity_license(&state, server_id, &auth)`: (1) a platform admin is exempt (the licence is
+  not even read, so a licence-lookup outage 503 `0x000D0047` cannot reach a platform admin on these
+  routes either); (2) everybody else is judged by the same check as before
+  (`require_total_license_or_refuse`, the loader and resolver of VEZHA-162, the 503 of VEZHA-214) and
+  refused with `Directory integrity monitoring requires the Total license`; (3) the CODE stays
+  `0x000D0032`: nothing reads the text (the integrity page decides on its own from the server's
+  `effectiveLicenseLevel` and shows its own `integrity.licenseRequired` page; only a 403 that reaches the
+  page anyway, for instance a licence that lapsed after the page loaded, shows the server text through the
+  page's generic error line, now the integrity one), no document pins a different code, and the
+  forensics gate shares the code, so a separate integrity code would only be a second number for the same
+  refusal. Order is
+  unchanged (sign-in, membership, ROLE, then the licence, then the id and body checks, then the send).
+  **UNCHANGED on purpose:** the four forensic routes (`forensic_start` / `_status` / `_fetch` /
+  `_delete`) keep their text AND their refusal of a platform admin; the decision names the integrity
+  routes only. That leaves one visible asymmetry (a platform admin passes the integrity licence gate
+  and not the forensics one), listed as an owner note: extending the exemption to the four forensic
+  handlers is the same one-line change per handler (`require_integrity_license` with a forensics text),
+  and is not done here. The VEZHA-104 / VEZHA-211 audit rows are untouched: an accepted integrity write
+  by a platform admin still writes its row (`IntegritySnapshotRun` etc., actor the admin, under the
+  cluster of the server). Swagger: the 403 descriptions name the code `0x000D0032` only and are
+  unchanged, so the pin is unchanged (100751 B, sha256
+  `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383`); they do not say that a platform
+  admin is exempt (nor do they for any other admin override).
+  **How to revert** (back to the shared gate, text and no exemption): in the twelve `integrity_*`
+  handlers of `main.rs` call `require_total_license(&state, server_id)` instead of
+  `require_integrity_license(&state, server_id, &auth)`, re-record the snapshots below, set the integrity
+  rows of the two matrices in `http_characterization_streaming_tests.rs` back to the forensic text and
+  to a refused platform admin (`is_integrity_route` becomes `false` for every route), and delete the
+  plain test `the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs`.
+  To keep the new text but refuse a platform admin: delete the `auth.is_admin` early return of
+  `require_integrity_license` and flip the platform-admin cells back the same way. **Snapshots:** one
+  re-recorded, two added, none else (the platform-admin cell of the FORENSIC routes did not change):
+  `integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs` was RE-RECORDED under
+  the name `integrity_watch_list_on_a_server_without_a_total_licence` (same 403 `0x000D0032`, the new
+  text; reason: the text); ADDED `integrity_watch_list_as_a_platform_admin_skips_the_total_licence`
+  (200, the watch list command 34 relayed on a server without a Total licence) and
+  `integrity_snapshot_run_now_as_a_platform_admin_skips_the_total_licence_and_is_audited` (200,
+  command 33 relayed, `audit_log rows 3 -> 4`); UNCHANGED, same bytes:
+  `forensic_start_on_a_server_without_a_total_licence` and
+  `forensic_start_as_a_platform_admin_still_needs_the_total_licence`. Tests (suite 5, DB): the three
+  matrices `integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing` and the read-route one
+  now check the TEXT per feature and the platform-admin cell per route kind on server db-01 (no Total
+  licence and no agent connected there: the platform admin on the seven integrity writes and the five
+  integrity reads is past the licence gate and meets the 502 `0x000D0011` of a server without an agent,
+  nothing sent, no audit row; on the two forensic writes and two forensic reads it is still the 403
+  `0x000D0032` with the forensics text); the accepted case (200, the command relayed, the audit row)
+  is pinned by the two added snapshots, which run on the in-process NATS that answers for any server;
+  plain: `the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs`
+  (every handler calls its own gate, after the role gate and before anything is validated or sent).
+  QA additions (VEZHA-129): plain `the_platform_admin_exemption_is_only_the_request_claim_and_only_on_the_integrity_gate`
+  (the exemption is exactly `if auth.is_admin { return Ok(()) }` in `require_integrity_license`, ahead of the licence
+  read; the shared check and the forensics gate never read the caller); DB
+  `integrity_licence_exemption_needs_a_verified_admin_claim_and_an_account_in_good_standing` (suite 5: on db-01, over
+  the twelve integrity routes, a cluster Owner whose STORED `is_admin` flag is set but whose token has no verified admin
+  claim, or plain roles, is refused with the integrity licence text; a BLOCKED or DELETED platform admin with a valid
+  admin token is refused for the account, `0x00010017` / `0x00010016`, never reaching the licence gate; no agent
+  command, no audit row).
+  **TL review (VEZHA-129), decisions and OWNER NOTES.** (a) Consistent with the other gates: the only
+  licence-LEVEL gate in the backend is this Total check; the service / container control, prune and
+  terminal routes have role gates only (a platform admin passes them through `verify_server_role`), and
+  the one other licence rule (`require_license_of_cluster_owner_db`, VEZHA-73) exempts a platform admin
+  with the same `auth.is_admin`. So exempting a platform admin from the integrity licence gate matches
+  every other gate that distinguishes one; the exemption reads the verified request claim, as `my-role`
+  does (`isPlatformAdmin` is `auth.is_admin`), never the stored flag (pinned by the QA tests).
+  (b) The four forensic routes were NOT given the exemption: the decision names the integrity routes, the
+  forensics refusal of a platform admin is pinned on purpose (`forensic_start_as_a_platform_admin_still_needs_the_total_licence`),
+  and changing it moves that snapshot, two matrix cells and the web-stats page. OWNER NOTE: the asymmetry
+  (a platform admin passes the integrity licence gate and not the forensics one) is real; closing it is the
+  same early return in `require_total_license` plus the snapshot and the matrix cells flipped, and should
+  be one decision for both features. (c) Frontend, NOT changed (OWNER NOTE): the integrity page
+  (`IntegrityComponent.bootstrap`) and the server page (`ServerDetailComponent.onGatedAction`) judge the
+  licence from `effectiveLicenseLevel === 'Total'` for EVERYONE, and so do the processes, terminal, VNC,
+  services, containers and web-stats entries; a platform admin on a non-Total server therefore still meets
+  the licence-required modal or page, and the backend exemption helps API callers only. The page does know
+  the role (`ClusterService.getMyRole` returns `isPlatformAdmin`, loaded in parallel with the server, so a
+  client-side exemption needs the page to wait for it) but a change confined to the integrity page would
+  leave its entry in the server page and every sibling feature gated differently for the same person; it
+  is a UI policy ("a platform admin sees every feature") for the owner to set across all of them. (d)
+  Swagger, NOT changed (OWNER NOTE): the twelve integrity 403 descriptions say `no Total licence
+  (0x000D0032)` and do not mention the exemption (nor does any other route that has an admin override);
+  the document is pinned byte for byte (100751 B), so a wording change is a deliberate re-pin, not a
+  by-the-way edit. (e) This section's claim that the licence is not read for a platform admin is the
+  intended cost of the exemption: a server whose licence cannot be read still lets a platform admin
+  through on these twelve routes.
 - **Mail.** `Env::Mail(mode)` configures `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` /
   `SMTP_PASS` / `SMTP_FROM` (the production configuration) for the SMTP stub in
   `Accept`, `RefuseRecipient`, `RefuseMessage`, `RefuseLogin` or `Drop` mode; the
@@ -5263,17 +5355,77 @@ sweep checks the inventory, and the corpus test checks one line per refusal. Fro
 **Frontend.** `alert-rule-list.component` already loads `my-role` per cluster, so the rule and group create
 actions are gated by it: the two header buttons are hidden when every cluster of the caller is read-only for
 them, the cluster choice of the two create forms lists only the clusters where the caller may create, and the
-`Add rule` button of a group is hidden for a Viewer of the group's cluster. A role that is unknown (not
-loaded, or `my-role` refused: a legacy grant holder) and a platform admin are NOT hidden: the backend decides.
-**Owner note (not changed):** `process-list.component` (the "Add favorite" action on the process list) does
-not load the caller's role, so a Viewer still sees the action and gets the generic `Failed to add favorite`
-error (the component maps a 403 to `License 720+ required`, which would now be a wrong message for a Viewer).
-Giving the component the role (`my-role` of the server's cluster) is a small change left for the owner or a
-follow-up: this ticket gated only where a role was already known.
+`Add rule` button of a group is hidden for a Viewer of the group's cluster. A platform admin, and a caller whose
+`my-role` ANSWERED with no role or FAILED (a legacy grant holder), are NOT hidden: the backend decides. While
+`my-role` has not answered the actions are hidden too (TL: see "TL review" below; the dev and QA showed them until
+the answer, so a Viewer saw them flash).
+`process-list.component` (the "Add favorite" action on the process list) did not load the caller's role: a
+Viewer still saw the action and got `License 720+ required` for the 403 (a wrong message: the one 403 of that
+route is the role refusal). Fixed in QA: the component loads `my-role` of its cluster (`myRole`,
+`isPlatformAdmin`), `canAddFavorite()` hides "Add favorite" (flat and tree view) for a Viewer (a platform admin,
+a failed lookup and a caller with no member role are not hidden: the backend decides; before the answer it is
+hidden, TL), and the 403 now says
+`Adding a favorite needs the Manager role or higher`. Removing a favorite is not gated.
 
-**Not verified.** The in-memory twin of the rule route (`0x00050004`) is proved by the sweep and the
-source scan only, not by a run (the in-memory store has no cluster members to seed over HTTP); the live
-product was not exercised.
+**QA additions (VEZHA-105 QA).** `http_characterization_alerts_tests/vezha105_qa.rs`: (plain, a RUN of the
+in-memory twin) `in_memory_the_rule_create_needs_manager_and_answers_0x00050004`: Viewer, a member with an
+unrecognised role text (`Superuser`), a lower-case `manager` and an outsider get the same 403 bytes
+`0x00050004`, nothing is stored; a Manager, a member Admin, a platform admin and the owner get 201; the 400
+of a malformed filter and the 404 of an unknown cluster come first. (DB) a member whose stored role is not a
+rung of the ladder (`Superuser`, `manager`, `MANAGER`, `Manager ` with a trailing space, the empty text) is
+refused with the outsider's bytes (role text is matched exactly, case-sensitively: that is the ladder of
+every other gate), the same member with `Manager` creates, and a legacy access-grant holder (ranked Owner)
+still creates all three; (DB) the 400 of a body the rule handler rejects before any lookup and the 404 of an
+unknown cluster come before the Viewer's 403, with the same bytes for the Viewer and the outsider.
+A missed test: `alert_rule_reference_tests::database_the_gates_and_the_older_checks_come_before_the_references`
+(a database-tier test outside the filters the dev ran) POSTed a rule with a foreign group as a Viewer and
+expected the 400 `0x00050023`; a Viewer now gets the 403 `0x00050002` first. It now asks as a Manager for
+the 400 and asserts the Viewer's 403 (the gate comes before the references). Frontend: `process-list.component.spec.ts` (7 tests: the role signal, the rendered button in the flat and the
+tree view, the 403 message) and one rendered test of the group's `Add rule` button in
+`alert-rule-list.component.spec.ts`.
+
+**TL review (VEZHA-105 TL).** (1) The threshold: Manager is consistent with the neighbouring routes: Manager is the
+floor of incident acknowledgement and of the integrity/forensics reads and of the creation of watches and scans,
+Admin is the floor of the cluster configuration, members, servers and OTPs; a rule, a group and a favourite
+are the same kind of write as the first group (they change what the cluster monitors and who is paged), not
+of the second. A Viewer keeps every read and the edit and delete of what it created earlier (ownership), so a
+downgraded member is not locked out of its own rules; if the owner wants that closed too, it is a gate on
+`update_*` / `delete_*` (VEZHA-121 / VEZHA-125), not a change of this constant. (2) The shared 403: the Viewer and the
+outsider get the same bytes. A Viewer who is told "cluster access denied" learns nothing it did not know (it can
+list the cluster's rules, so it knows it is a member); an outsider learns nothing about membership. The only
+difference between the two is the server log (`caller_role=Viewer` / `none`), which is the intent of VEZHA-226.
+An oracle between "not a member" and "Viewer" would need two different answers, and none exists. (3) The log: the
+outsider of these routes is now logged as a role refusal (it shares the code with the Viewer), only for a cluster
+that exists (an unknown cluster is still the 404 before the gate), through the same keyed limiter as every other
+gate, so the flood bound of VEZHA-226 holds (the flood tests of `role_refusal_log_tests` ran in the plain tier;
+the corpus and sweep tests cover the four new codes). (4) Frontend flicker: the dev and QA showed the create
+actions until `my-role` answered, so a Viewer saw them flash and could click them in that window (the backend
+403 is the safety net, the message was already a role message). The server-detail page of the same product
+already hides its admin controls until the role is known, and shows them to a caller whose `my-role` failed (the
+legacy grant holder). The same rule now applies here: `alert-rule-list.component` keeps `rolesSettled` (the
+clusters whose `my-role` answered, with a role, with none or with an error) and offers the create actions of a
+cluster only for a platform admin, a Manager or higher, or a settled cluster without a member role;
+`process-list.component` treats the not-yet-known role (`undefined`) as hidden and a failed lookup as `null` (left
+to the server). Specs: the alert list offers nothing while `my-role` never answers (a `NEVER` observable), and
+leaves a `role: null` answer and a failed lookup to the server; the process list does not offer Add favorite
+before the answer. Cost: a Manager sees the header buttons a request later (one `my-role` round trip).
+Owner notes: (a) `isPlatformAdmin` in `alert-rule-list` is global (any cluster's `my-role` says so), as the
+backend's `auth.is_admin` is global; (b) the create forms of the alert list list only the clusters where the caller
+may create, so a Viewer-only user with no cluster chosen sees no button at all and no explanation (a tooltip or a
+read-only hint would be a product decision); (c) the frontend tests, the production build (`ng build --configuration production`) ran on `node:24` (the CI
+version): 76 files, 1090 tests; there is no `lint` target in `angular.json`, CI runs none.
+
+**TL runs and mutations (VEZHA-105 TL).** Plain tier 1483 passed (floor 1288); the whole database tier ONCE
+(`--ignored --test-threads 8`, 1119 tests, the 10 000-probe flood test included) ran on the QA backend, which the TL
+did not change; fmt clean; clippy 154 warnings in 24 groups (limit 155 / 24); swagger 100751 bytes, sha256
+77007a05... (unchanged). Planted mutations, each on a throw-away copy: (1) `CLUSTER_OBJECT_CREATE_MIN_ROLE` set to
+`"Viewer"`: `the_ladder_of_the_gate_and_its_three_handlers_are_pinned` and
+`in_memory_the_rule_create_needs_manager_and_answers_0x00050004` fail; (2) the favourite handler's gate loosened to
+"any member": the ladder/scan test fails (plain) and `a_viewer_is_refused_the_three_creates...` and
+`an_unrecognised_member_role_is_refused...` fail (database); (3) frontend: `canCreateIn` returning `true` before
+`my-role` answers: the new "offers nothing until my-role has answered" spec fails.
+
+**Not verified.** The live product was not exercised. Swagger is unchanged (100751 bytes, sha256 77007a05...).
 
 ### Ownership of alert rules, groups and favorites (VEZHA-125)
 

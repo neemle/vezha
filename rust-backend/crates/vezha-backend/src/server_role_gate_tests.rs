@@ -1111,3 +1111,143 @@ fn swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_
         assert!(spec["paths"].get(stale).is_none(), "{stale} is back");
     }
 }
+
+/// VEZHA-129: the twelve integrity handlers call the integrity licence gate (own refusal text, a
+/// platform admin exempt) and the four forensic handlers keep the forensics gate; the gate comes
+/// right after the role gate and before anything is validated or sent. A handler that goes back
+/// to the shared gate, or a forensic one that moves to the integrity gate, fails here. The two
+/// texts are fixed and name their own feature, over the one code `0x000D0032`.
+#[test]
+fn the_integrity_handlers_use_the_integrity_licence_gate_and_the_forensic_ones_keep_theirs() {
+    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let source = &full[..full
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("the tests module of main.rs")];
+    let handler = |name: &str| -> String {
+        let at = source
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("no async fn {name}"));
+        source[at..].split("\n}\n").next().unwrap().to_string()
+    };
+    const INTEGRITY: [&str; 12] = [
+        "integrity_watch_list",
+        "integrity_watch_create",
+        "integrity_watch_get",
+        "integrity_watch_update",
+        "integrity_watch_delete",
+        "integrity_reset_baseline",
+        "integrity_snapshot_list",
+        "integrity_snapshot_run_now",
+        "integrity_diff_start",
+        "integrity_diff_status",
+        "integrity_diff_fetch",
+        "integrity_diff_delete",
+    ];
+    const FORENSIC: [&str; 4] = [
+        "forensic_start",
+        "forensic_status",
+        "forensic_fetch",
+        "forensic_delete",
+    ];
+    for name in INTEGRITY {
+        let body = handler(name);
+        let gate = body
+            .find("require_integrity_license(&state, server_id, &auth)")
+            .unwrap_or_else(|| panic!("{name} does not call require_integrity_license"));
+        assert!(
+            !body.contains("require_total_license("),
+            "{name} calls the forensics licence gate"
+        );
+        let role = body
+            .find("verify_server_")
+            .unwrap_or_else(|| panic!("{name} has no role gate"));
+        assert!(
+            role < gate,
+            "{name}: the licence gate comes before the role gate"
+        );
+        for later in ["validate_", "run_agent_json_command"] {
+            if let Some(at) = body.find(later) {
+                assert!(gate < at, "{name}: {later} comes before the licence gate");
+            }
+        }
+    }
+    for name in FORENSIC {
+        let body = handler(name);
+        assert!(
+            body.contains("require_total_license(&state, server_id)"),
+            "{name} lost the forensics licence gate"
+        );
+        assert!(
+            !body.contains("require_integrity_license("),
+            "{name} calls the integrity licence gate"
+        );
+    }
+    // every call of the shared gate in main.rs is one of the four forensic handlers
+    assert_eq!(
+        source
+            .matches("require_total_license(&state, server_id)")
+            .count(),
+        FORENSIC.len()
+    );
+    assert_eq!(
+        source
+            .matches("require_integrity_license(&state, server_id, &auth)")
+            .count(),
+        INTEGRITY.len()
+    );
+    // the texts: one per feature, the code shared
+    assert_eq!(
+        INTEGRITY_LICENSE_REFUSAL,
+        "Directory integrity monitoring requires the Total license"
+    );
+    assert!(!INTEGRITY_LICENSE_REFUSAL.contains("forensics"));
+    assert!(source.contains("\"Web log forensics requires the Total license\""));
+    assert_eq!(
+        source
+            .matches("ApiError::forbidden(0x000D0032, refusal)")
+            .count(),
+        1,
+        "one place builds the licence refusal, for both gates"
+    );
+}
+
+/// VEZHA-129 QA: the platform-admin exemption lives in ONE place and is exactly the request's
+/// `auth.is_admin` (the verified token claim, as `require_license_of_cluster_owner_db`): the
+/// integrity gate returns early on it and otherwise goes through the shared check with the
+/// integrity text; the forensics gate and the shared check never look at the caller. A change
+/// that widens the exemption (any other test of `auth`, the stored flag, `true`), moves it
+/// after the licence read, or lets the forensics gate or the shared check read `auth`, fails here.
+#[test]
+fn the_platform_admin_exemption_is_only_the_request_claim_and_only_on_the_integrity_gate() {
+    let full = include_str!("main.rs").replace("\r\n", "\n");
+    let source = &full[..full
+        .rfind("\n#[cfg(test)]\nmod tests {")
+        .expect("the tests module of main.rs")];
+    let function = |name: &str| -> String {
+        let at = source
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("no async fn {name}"));
+        source[at..].split("\n}\n").next().unwrap().to_string()
+    };
+    let integrity = function("require_integrity_license");
+    let compact: String = integrity.split_whitespace().collect();
+    assert!(
+        compact.contains("{ifauth.is_admin{returnOk(());}require_total_license_or_refuse(state,server_id,INTEGRITY_LICENSE_REFUSAL).await"),
+        "the integrity gate is `if auth.is_admin {{ return Ok(()) }}`, then the shared check with the \
+         integrity text, and nothing else: {integrity}"
+    );
+    assert_eq!(
+        integrity.matches("auth").count(),
+        2,
+        "the exemption reads `auth` once (plus the parameter): {integrity}"
+    );
+    for name in ["require_total_license", "require_total_license_or_refuse"] {
+        let body = function(name);
+        for caller_test in ["auth", "is_admin", "is_platform_admin", "user_id"] {
+            assert!(
+                !body.contains(caller_test),
+                "{name} looks at the caller ({caller_test}): the forensics gate has no exemption"
+            );
+        }
+    }
+}

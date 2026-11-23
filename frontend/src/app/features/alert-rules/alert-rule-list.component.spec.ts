@@ -4,7 +4,7 @@ import { provideAnimationsAsync } from '@angular/platform-browser/animations/asy
 import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
-import { of, throwError } from 'rxjs';
+import { NEVER, of, throwError } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { TranslateModule } from '@ngx-translate/core';
@@ -584,11 +584,29 @@ describe('AlertRuleListComponent', () => {
       expect(component.canCreateAnywhere()).toBe(true);
     });
 
-    it('leaves an unknown role to the server (a legacy access-grant holder is ranked Owner)', () => {
-      component.clusters.set(mockClusters);
-      component.clusterRoles.set(new Map());
+    it('leaves a role my-role gave none for to the server (a legacy access-grant holder is ranked Owner)', () => {
+      clusterServiceSpy['getMyRole'].mockReturnValue(of({ role: null, isPlatformAdmin: false }));
+      component.ngOnInit();
       expect(component.canCreateIn('cluster-1')).toBe(true);
       expect(component.canCreateAnywhere()).toBe(true);
+    });
+
+    it('leaves a failed my-role lookup to the server', () => {
+      clusterServiceSpy['getMyRole'].mockReturnValue(
+        throwError(() => new HttpErrorResponse({ status: 403 })),
+      );
+      component.ngOnInit();
+      expect(component.canCreateIn('cluster-1')).toBe(true);
+      expect(component.canCreateAnywhere()).toBe(true);
+    });
+
+    it('offers nothing until my-role has answered (a Viewer never sees the buttons flash)', () => {
+      clusterServiceSpy['getMyRole'].mockReturnValue(NEVER);
+      fixture.detectChanges();
+      expect(component.canCreateIn('cluster-1')).toBe(false);
+      expect(component.canCreateAnywhere()).toBe(false);
+      expect(component.creatableClusters()).toEqual([]);
+      expect(fixture.nativeElement.querySelector('.header-actions')).toBeNull();
     });
 
     it('lists only the clusters where the caller may create', () => {
@@ -622,6 +640,35 @@ describe('AlertRuleListComponent', () => {
     it('shows the header buttons of a Manager in the page', () => {
       fixture.detectChanges();
       expect(fixture.nativeElement.querySelector('.header-actions')).not.toBeNull();
+    });
+
+    // QA: the Add rule button of a group, and the cluster choice of the create forms, in the page
+    it('hides Add rule of a group in a cluster where the caller is a Viewer, and shows it to a Manager', () => {
+      const group = {
+        id: 'g1',
+        userId: 'u1',
+        clusterId: 'cluster-1',
+        name: 'Group one',
+        cooldownSeconds: 300,
+        channelsJson: null,
+        createdAt: '2026-01-01T00:00:00Z',
+        rules: [],
+      };
+      const buttons = (): number =>
+        fixture.nativeElement.querySelectorAll('.rule-actions button').length;
+      fixture.detectChanges();
+      component.clusters.set(mockClusters);
+      component.groups.set([group]);
+      component.clusterRoles.set(rolesOf('Manager'));
+      fixture.detectChanges();
+      const withAdd = buttons();
+      expect(withAdd).toBeGreaterThan(0);
+      component.clusterRoles.set(rolesOf('Viewer'));
+      fixture.detectChanges();
+      expect(buttons()).toBe(withAdd - 1);
+      component.isPlatformAdmin.set(true);
+      fixture.detectChanges();
+      expect(buttons()).toBe(withAdd);
     });
   });
 

@@ -132,21 +132,27 @@ export class AlertRuleListComponent implements OnInit {
   /** A platform admin creates everywhere; `my-role` says so on every cluster (VEZHA-105). */
   readonly isPlatformAdmin = signal(false);
 
+  /** The clusters whose `my-role` has answered (with a role, with none, or with an error). */
+  readonly rolesSettled = signal<ReadonlySet<string>>(new Set());
+
   /**
    * Whether the caller may CREATE a rule or a group in this cluster: the backend refuses a
-   * Viewer (VEZHA-105), so the create actions are not offered there. A role that is not known
-   * (not loaded yet, or `my-role` refused: a legacy access-grant holder, whom the backend ranks
-   * as Owner) is left to the server.
+   * Viewer (VEZHA-105), so the create actions are not offered there. Until `my-role` has answered
+   * the actions are NOT offered (a Viewer never sees them flash); once it has answered with no
+   * role, or failed (a legacy access-grant holder, whom the backend ranks as Owner, gets no
+   * member role), the decision is left to the server.
    */
   canCreateIn(clusterId: string): boolean {
     if (this.isPlatformAdmin()) return true;
     const role = this.clusterRoles().get(clusterId);
-    return role === undefined || ALERT_OBJECT_CREATE_ROLES.includes(role);
+    if (role !== undefined) return ALERT_OBJECT_CREATE_ROLES.includes(role);
+    return this.rolesSettled().has(clusterId);
   }
 
   /** The clusters of the create forms: those where the caller may create. */
   readonly creatableClusters = computed(() => {
     this.clusterRoles();
+    this.rolesSettled();
     this.isPlatformAdmin();
     return this.clusters().filter((c) => this.canCreateIn(c.id));
   });
@@ -744,6 +750,7 @@ export class AlertRuleListComponent implements OnInit {
         .subscribe({
           next: (resp) => {
             if (resp.isPlatformAdmin) this.isPlatformAdmin.set(true);
+            this.settleRole(cluster.id);
             if (!resp.role) return;
             const updated = new Map(this.clusterRoles());
             updated.set(cluster.id, resp.role);
@@ -753,9 +760,13 @@ export class AlertRuleListComponent implements OnInit {
               this.loadAdminRules(cluster.id);
             }
           },
-          error: () => { /* non-critical */ },
+          error: () => this.settleRole(cluster.id), // non-critical: the server decides
         });
     }
+  }
+
+  private settleRole(clusterId: string): void {
+    this.rolesSettled.set(new Set([...this.rolesSettled(), clusterId]));
   }
 
   private loadClusterMembers(clusterId: string): void {

@@ -631,7 +631,18 @@ async fn database_the_gates_and_the_older_checks_come_before_the_references() {
         "0X00050020",
         "the comparator is checked before the references",
     );
-    // a cluster member who may create is told about the group
+    // a cluster member who may create (a Manager, VEZHA-105) is told about the group
+    let manager_token = w.app.stub.mint(&w.fx.manager.token_spec());
+    let manager = call(
+        &w.app,
+        Some(&manager_token),
+        "POST",
+        &rules_path(w.fx.cluster_id),
+        &bad,
+    )
+    .await;
+    assert_refused(&manager, GROUP_REFUSAL, "a member of the cluster");
+    // a Viewer may not create: the role gate answers before the references are looked at
     let viewer = call(
         &w.app,
         Some(&w.viewer_token),
@@ -640,7 +651,8 @@ async fn database_the_gates_and_the_older_checks_come_before_the_references() {
         &bad,
     )
     .await;
-    assert_refused(&viewer, GROUP_REFUSAL, "a member of the cluster");
+    assert_eq!(viewer.status, StatusCode::FORBIDDEN, "{}", viewer.text());
+    assert_eq!(code_of(&viewer), "0X00050002", "{}", viewer.text());
 
     let rule = w.created(&[]).await;
     let update =
