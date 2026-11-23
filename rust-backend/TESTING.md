@@ -4566,12 +4566,18 @@ reads `pg_indexes` and logs an ERROR (`tracing::error!`, never fails the start-u
 `a_startup_that_could_not_build_the_trial_index_logs_an_error_and_a_full_one_says_nothing` (`grpc_ingress_tests/berserk_s2g2_tests.rs`:
 index present -> not absent, no ERROR; index dropped and two marked trials of one customer -> the schema script still succeeds,
 the helper reports absent and an ERROR line is captured; the duplicates removed and the script run again -> index back, no new
-ERROR).
+ERROR). Red check: with the helper's absence branch disabled (`if false && ...`) the test fails at "the index could not be built:
+reported absent". The helper did not exist before, so "old code" is the disabled branch.
 
 (b) The refusal of a trial held by another server is still the unknown-licence answer (404 `0x00080039` `license not found`). A
 distinct answer is NOT cheap: the statement returns no row for both causes, telling them apart needs a second statement (or a
 second branch in the CTE), and the answer is pinned by `a_trial_licence_is_refused_to_a_second_server_over_the_route_while_the_first_holds_it`
 and described in the ticket as "the way an unknown licence is"; a new code or text changes the wire contract. Left, owner note.
+
+Found, not caused by this batch (no join code was touched): `grpc_ingress_tests::a_join_races_the_minting_of_a_new_code_a_reconnect_and_a_second_cluster_without_error`
+fails on its own in 2 of 3 runs ("round N: licences", 1 against 2): it expects the join of the second cluster to mint a trial for
+the same owner next to the first cluster's join, which the one-trial-per-customer rule (VEZHA-164) now allows only once. Needs the
+test's expectation reconciled with the rule (or `forget_trials` made to cover it); left for the owner of the VEZHA-164 tests.
 
 ### Enrolment: the spent code leaves both tables, three calls write an audit row (VEZHA-167)
 
@@ -10241,6 +10247,14 @@ replaced by `issuing_a_licence_that_starts_later_keeps_the_previous_licence_in_f
 ended yesterday: open rows 1 / 2 / 3, resolver 720 throughout, never none). New: `a_licence_from_the_default_create_route_starts_tomorrow_and_the_server_keeps_its_licence_today`
 (the licence is made through `POST /api/platform-admin/licenses` with no `startDate`, assigned by the owner: 201, the resolver
 still finds Total, the old row open, the new row waiting) and `a_paused_cancelled_or_deleted_licence_does_not_release_the_previous_assignment`.
+Also changed: `the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_route` steps 4 and 5 (a future, ended, paused,
+cancelled or soft-deleted licence: 201 as before, but one more OPEN row each time instead of exactly the new one).
+
+Red on the old code (throwaway build with the release condition of both statements replaced by `TRUE`): the two new tests,
+`a_licence_assigned_today_...` ("it ended yesterday": 0 open rows against 1), `issuing_a_licence_that_starts_later_keeps_...`
+(1 open row against 2) and `the_one_statement_keeps_...` all red; green on the fix. The first mutation of the two statements was
+made at once, so a test that only catches one of them was not separated (the assign tests and the issue test each name their own
+route, so each fails on its own statement).
 
 ### VEZHA-75 BERSERK: `onlineServers` of the cluster stats is the connected, unpaused agents
 
@@ -10360,6 +10374,15 @@ modes compared; the API's hub asserted empty throughout),
 API's own hub on a stale row: still 0) and `the_other_stats_fields_do_not_depend_on_the_online_servers`.
 `stats_are_a_500_and_never_a_made_up_count_when_the_server_list_cannot_be_read` (berserk_s2g2) still holds: the count statement
 reads `platform_paused`. Swagger unchanged.
+
+Red on the old code (one throwaway build of the committed tests with the pre-fix hub block of `get_cluster_stats` put back, plus the
+mutations named under VEZHA-76 and VEZHA-164 below, then removed): `online_servers_is_the_unpaused_servers_seen_within_the_threshold_...`
+reads `[0, 0, 0, 0, 0, 0, 0, 0, 0]` against `[1, 1, 2, 1, 2, 2, 1, 0, 0]` (the API's hub is empty, exactly the production
+situation), `online_servers_counts_an_agent_connected_to_another_process_...` reads 0 against 1, and
+`the_other_stats_fields_do_not_depend_on_the_online_servers` red. All three green on the fix.
+
+Owing: the dashboard definition (above); no test runs a real ingress and a real business-api as two processes (the two-hub test
+stands for it); the up-to-`offline_threshold_seconds` lag after a disconnect is documented, not pinned by a test.
 
 ### VEZHA-70 BERSERK: cluster invitations are accepted at sign-in, duplicates are refused
 
