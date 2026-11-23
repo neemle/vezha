@@ -11540,3 +11540,125 @@ Gates (container `s3r1-dev`, target `/target/s3r1`, 4 test threads, disposable P
 
 Left: P2, P5, P6, P7, P8 and the D items are other agents' or later work; the P1 skeleton still lives in `main.rs` (D2 / D3 move it
 with the use-case module).
+
+## BERSERK QA 1: independent QA of VEZHA-91, 88, 84, 146 and 80 (tip 3f2e793a)
+
+QA agent `qa1` of BERSERK RUN 1 (rulebook 0.22), branch `berserk-qa1`, tests and this section only (no production change).
+The developers wrote their tests and ran their own mutations; this pass re-did the mutations DIFFERENTLY (each one a scratch
+edit of `main.rs`, restored with `git show HEAD:...` after the run, the tree never committed mutated), looked for what the tests
+do not say, and read every new error answer for internal detail. Several mutations were run in ONE build (the attribution
+below is by the test that went red and the code it names; the ambiguous ones are marked). New tests: one file per ticket,
+`http_characterization_admin_tests/qa_vezha{91,88,84,80,146}.rs` and `http_characterization_streaming_tests/qa_vezha146.rs`
+(14 DB-tier tests, all green on the clean tree, each red under the mutation named for it).
+
+**Finding 0 (BLOCKER for the plain tier, fixed here).** The tip did not compile in the test profile: the merge `b40d28f9`
+("merge fix3") joined two appends to the end of `berserk_s2g2_tests.rs` and dropped the three closing lines of
+`a_paused_cancelled_or_deleted_licence_does_not_release_the_previous_assignment` (`error: this file contains an unclosed
+delimiter`, line 1212). `cargo test --workspace` could not have run at 3f2e793a. Restored (`    }` `}` and a blank line);
+`git diff` of that file is exactly three added lines. Nobody could have run the plain tier or any DB test on the merge, so
+every "green at the tip" in the stage reports of fix batches 2 and 3 describes the branches before the merge, not the tip.
+
+**Mutations (all twelve, one row each).** "Red" means a test failed that passes on the clean tree.
+
+| # | Ticket | Mutation (not one of the documented ones) | Result |
+|---|---|---|---|
+| M1 | 80 / 88 | `ROLE_CHANGE_LOCK` taken only for a block (a delete runs without it) | red: `s2_vezha88::a_promotion_through_the_role_api_holds_block_and_delete_back_and_keycloak_is_never_ahead` |
+| M2 | 80 | no per-customer lock for a delete only | red: `two_deletes_of_one_customer_at_once_call_keycloak_once`, `s2_round2::a_customer_action_that_meets_a_dead_database_after_its_sign_in_...` |
+| M3 | 146 | licence lookup error answers `Ok(())` (fails OPEN) | red: `s2_vezha146::a_gate_that_cannot_read_the_flag_or_the_licence_answers_503_and_never_passes`, `s2_round2::an_open_tunnel_ends_at_the_next_tick_...` |
+| M5 | 91 | the watchdog reads the standing under `PausedRule::Allow` | red: `s2_vezha91::the_watchdog_ends_the_session_of_a_user_paused_mid_session_and_keeps_an_admin` |
+| M6 | 91 | the in-memory standing ignores `platform_paused` | red: `auth_db_outage_tests::in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router`, `in_memory_standing_comes_from_the_store_and_fails_closed_without_it` |
+| M7 | 84 | the `tokio::spawn` result is `unwrap()`ed instead of mapped to `0x00080043` | **SURVIVED every developer test** (nothing could make the task panic; the code `0x00080043` was in no test). Killed by the new `qa_vezha84::a_role_change_task_that_panics_answers_the_fixed_500_and_releases_the_role_lock` |
+| M8 | 88 | the peer-admin guard of the role change only on a DEMOTION | red: `s2_vezha88::in_memory_a_peer_admin_is_refused_on_block_delete_and_role_and_nothing_reaches_keycloak` |
+| M9 | 88 | the delete UPDATE without `AND is_admin = FALSE` | red: `s2_vezha88::a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays` |
+| M10 | 146 | the watchdog treats a missing server (404) as "keep" (`is_access_refusal` without NOT_FOUND) | red: `ws_session_recheck_tests::only_a_refusal_of_the_gate_ends_the_session` and the DB scenario tables; also the new `qa_vezha146::a_server_deleted_while_the_tunnel_is_open_ends_it_...` |
+| M11 | 146 | the tick skips the server gate for a platform admin's tunnel (`&& !auth.is_admin`) | **SURVIVED all 78 developer tests of `s2_*`, `ws_session_recheck_tests`, `tunnels_refuse*`, `berserk_s2_g1`** (run alone, one mutation). Killed by the new `qa_vezha146::the_tick_gates_a_platform_admins_tunnel_and_a_grant_holders_like_anybodys` |
+| M14 | 146 | the in-memory gate lets an unknown server through | red: `s2_vezha146::in_memory_a_paused_server_is_refused_an_unpaused_one_passes_and_an_unknown_one_is_404` |
+| M15 | 146 | a FAILED paused-flag lookup is treated as "not paused" (fails open) | red: `s2_vezha146::a_gate_that_cannot_read_the_flag_or_the_licence_answers_503_and_never_passes` (one test covers both lookups: it cannot tell M3 from M15 alone) |
+
+Two surviving mutations (M7, M11) are findings of the tests, not of the code; both now have a test. A mutation run in a combined
+build also turned red `role_refusal_qa_tests::no_handler_answers_403_by_a_spelling_the_role_sweep_cannot_see` and
+`session_grace_tests::in_memory_a_user_the_store_does_not_hold_has_no_authority_at_the_watchdog` (source-text scans of the
+edited lines; mutation artefacts, not attributed).
+
+### BERSERK QA 1 (VEZHA-91, paused user refused)
+
+Edge cases (new `qa_vezha91.rs`, DB tier): a paused user with an EXPIRED token gets the 401 of the token, the paused 403 and its
+code never reach an unauthenticated caller; a paused platform admin whose realm role is withdrawn in the identity provider is
+refused like any paused user (the claim syncs the stored flag first, `is_admin` becomes false, then the standing is read) while
+with the role held it is not; the refusal body is the fixed text and carries no user id, SQL or column name. Looked at and NOT a
+defect: the handler scan (`every_handler_of_the_router_is_public_by_name_or_authenticates_the_user`) accepts a handler whose
+SOURCE merely contains `require_user(` (a call in only one branch, or one in a comment, would pass it); no handler is like that
+today. **Verdict: PASS** (M5, M6 caught; the scan caveat is an owner note).
+
+### BERSERK QA 1 (VEZHA-88, platform-admin target refusal)
+
+Edge cases (`qa_vezha88.rs`): a peer admin that is ALSO blocked and paused is still refused 403 `0x00080042` on block, delete and
+both role changes, the answer names nobody, Keycloak is not asked and the row is byte-for-byte unchanged; the same peer, deleted,
+is a 404 (not "another platform admin" any more). M1, M8, M9 caught by developer tests. **Verdict: PASS.**
+
+### BERSERK QA 1 (VEZHA-84, role endpoint drives Keycloak; runs in `tokio::spawn`)
+
+Edge cases (`qa_vezha84.rs`): the whole HTTP answer of the role, block and delete routes under every identity-provider failure of
+the stub (token 500 and 401, users 500, role mapping 500 and 403, unreachable) carries a code, the fixed text, no stub address, no
+admin token, no `/admin/realms` or `role-mappings`, no client-library wording, no SQL, and stores NOTHING (6 modes x 3 routes, at least 10 of the 18 cases fail by construction, the rest are modes the route does not call);
+**M7 survived** until the new test made the spawned task panic (the column type of `app_users.license_level` is changed to BYTEA
+while the request is parked in Keycloak's token call, so `user_from_row` panics on the `RETURNING`): the caller gets 500
+`0x00080043` with "failed to update user role" and no panic text, and the role lock is released (a block of another customer
+completes at once). Note for the owner: in that panic case Keycloak already holds the role and the UPDATE has committed; only the
+in-memory mirror is not refreshed, and the answer says "failed". **Verdict: PASS WITH NOTES** (the abnormal-end mapping had no
+test at all before this pass).
+
+### BERSERK QA 1 (VEZHA-146, remote-session gate and watchdog recheck)
+
+Edge cases: (`qa_vezha146.rs`, tick level) a licence whose END DATE passed yesterday, a paused, a cancelled and a deleted licence
+each end an open tunnel at the next tick, refuse a new session, and keep the tunnel again when restored; a platform admin's tunnel
+and a grant holder's tunnel (the legacy `cluster_access_grants` table, an Owner-equivalent with no member row) end when the server
+is paused and when the licence goes; a server DELETED while the tunnel is open ends it and the gate says 404 without naming the
+server. (streaming `qa_vezha146.rs`, real sockets) a grant holder opens its terminal, then is refused 403 `0x000B000F` (paused) and
+`0x000B0010` (unlicensed) on terminal, VNC and docker exec, and an unreadable licence table answers the fixed 503 `0x000B0011` on
+all three; none of the bodies contains a table name, `relation`, `SQLSTATE`, the driver name or an address. The tick-level tests use
+`session_tick` (the real watchdog waits 60 s per tick), so the 60 s loop itself is exercised only by the developers' existing
+`the_watchdog_ticks_every_60_seconds...`. **M11 survived the developer tests** (a platform admin's open tunnel on a paused server
+was never ticked); fixed by the new test. Note: a failed licence lookup at a tick keeps the session by design ("unanswered"), and the
+tunnels are exempt from the unanswered-tick limit, so a database that fails ONLY the licence statement would keep a tunnel open on a
+server whose licence lapsed until the statement works again. **Verdict: PASS WITH NOTES.**
+
+### BERSERK QA 1 (VEZHA-80, per-target lock, Keycloak first; block and delete take the role lock)
+
+Edge cases (`qa_vezha80.rs`): an unblock parked in Keycloak holds a DELETE of the same customer back (the delete is not allowed to
+reach Keycloak first; the order of the stub's user calls is PUT then DELETE); a deleted customer is a 404 for block, unblock,
+delete, promote and demote with ZERO new Keycloak calls and no row change; a block and a delete fired together end in one of the two
+legal orders (block 204 then delete 204, or delete first and the block a 404 that asked Keycloak nothing), 3 rounds, no deadlock.
+Block of an already blocked customer, concurrent blocks and unblock racing block were already pinned by the developers
+(`blocking_an_already_blocked_customer_keeps_the_first_time...`, `concurrent_blocks_of_one_customer...`). M1 and M2 caught by
+developer tests. Notes for the owner: `ROLE_CHANGE_LOCK` is process-global, so while ONE block or delete is parked in a slow Keycloak
+call every other block, delete and role change of ANY customer waits behind it (bounded by the 10 s HTTP timeout of the identity
+client, up to three calls per action); the lock order (per customer, then role) has no cycle. **Verdict: PASS WITH NOTES.**
+
+### BERSERK QA 1: gates
+
+* `cargo fmt --all --check`: clean.
+* clippy (`scripts/ci/clippy-gate.sh backend`, baselines NOT refreshed): 153 warnings in 24 groups (limits 155 / 24), nothing new.
+* plain tier `cargo test --workspace --locked`: 1 592 passed, 0 failed, 1 219 ignored (floor 1 490). One earlier run failed
+  `notify::tests::smtp_connections_open_at_once_never_exceed_the_limit` (3 connections open where the test allows 2) while clippy and
+  another agent's build shared the machine; it passes alone and in the rerun (a timing test, nothing of these tickets).
+* DB tests, each filter alone, 4 threads (`VEZHA_TEST_DATABASE_URL` on the disposable Postgres): `qa_vezha` 14 passed;
+  `ws_session_recheck_tests` 36 passed; `role_refusal_qa_tests` 8 passed; `auth_db_outage_tests` 19 passed;
+  `platform_admin_constraint_tests` 9 passed; `tunnel` 232 passed; **`http_characterization_admin_tests` 161 passed, 2 FAILED**
+  (below). The whole DB tier was not run.
+
+**Finding 1 (MAJOR, not fixed here: two owner decisions collide).** The DB filter `http_characterization_admin_tests` is red at the
+tip, reproducibly (alone, `--exact`, one thread), in two places of VEZHA-85 / VEZHA-76, none of them a ticket of this pass:
+`a_future_start_replaces_every_current_and_pending_assignment_today` (left "4", right "1") and
+`database_cases_match_their_snapshots` (`platform_admin/issue_license_of_one_day_is_a_zero_month_licence`: active assignments of
+web 2 -> 3, recorded 2 -> 1). Cause: VEZHA-76 fix batch 1 (`c74d4898`) made `assign` AND `issue` release the previous assignment
+only when the NEW licence is in force today; both pins still describe the VEZHA-85 owner decision "a future (or already ended) start
+releases everything today, the server holds no licence until the start date". The pins were not updated, so the two decisions
+disagree and one of them has to be amended by the owner / orchestrator (the behaviour of the tip is the VEZHA-76 one). Not edited
+here: choosing which decision stands is not a QA call.
+
+**Findings 2 and notes (no code change).** (a) The two mutations that survived the developers' tests (M7, M11) are closed by tests.
+(b) New test M2 coverage: `qa_vezha80::a_delete_waits_for_an_unblock_of_the_same_customer_parked_in_keycloak` was not re-run under
+M2 (the developers' two tests already kill it); it passes on the clean tree. (c) Verdicts: VEZHA-91 PASS, VEZHA-88 PASS,
+VEZHA-84 PASS WITH NOTES, VEZHA-146 PASS WITH NOTES, VEZHA-80 PASS WITH NOTES; the pass as a whole is conditional on Finding 0
+(fixed) and Finding 1 (open).
