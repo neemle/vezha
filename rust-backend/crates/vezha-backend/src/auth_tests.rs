@@ -18,6 +18,7 @@ use super::oidc_stub::*;
 use super::pg_test_harness::TestDb;
 use crate::{AdminVerdict, build_oidc_config_from, connect_postgres, verify_admin_role};
 use axum::http::StatusCode;
+use std::time::Duration as StdDuration;
 use uuid::Uuid;
 
 /// A platform-admin-only route (`require_admin`).
@@ -175,28 +176,233 @@ async fn unknown_key_rejection_is_real_not_a_cache_artefact() {
     );
 }
 
-/// Documents current behaviour (not an endorsement; tracked as VEZHA-55, so a
-/// deliberate hardening flips this test on purpose): a key that is already
-/// in the cache keeps verifying after the IdP withdraws it, until
-/// `JWKS_CACHE_TTL` (1 h) expires. Key revocation therefore lags by up to an
-/// hour.
+/// VEZHA-55 (the pin `verifier_keeps_trusting_a_cached_key_after_it_is_withdrawn` flipped
+/// on purpose): a key already in the cache keeps verifying after the IdP withdraws it only
+/// until the cache lifetime (default 300 s, was 1 h) is over; then the key set is fetched
+/// again and the withdrawn key stops verifying. The clock is the cache's injectable one:
+/// nothing sleeps.
 #[tokio::test]
-async fn verifier_keeps_trusting_a_cached_key_after_it_is_withdrawn() {
+async fn verifier_stops_trusting_a_withdrawn_key_once_the_cache_lifetime_is_over() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
+    assert_eq!(oidc.jwks_ttl, StdDuration::from_secs(300), "the default");
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
     assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
     stub.publish_only(vec![(ROGUE_KID, &ROGUE)]);
+
+    oidc.jwks_clock.advance(StdDuration::from_secs(299));
     assert_eq!(
         verify_admin_role(&oidc, &token).await,
         AdminVerdict::Admin,
         "cache hit: no refetch while the cache is fresh and the kid is present"
     );
     assert_eq!(stub.jwks_hits(), 1);
+
+    oidc.jwks_clock.advance(StdDuration::from_secs(2));
+    assert_eq!(
+        verify_admin_role(&oidc, &token).await,
+        AdminVerdict::NotAdmin,
+        "past the lifetime the key set is fetched again and the key is gone"
+    );
+    assert_eq!(stub.jwks_hits(), 2);
     assert_eq!(
         verify_admin_role(&stub.oidc_config(), &token).await,
         AdminVerdict::NotAdmin
     );
+}
+
+/// `OIDC_JWKS_TTL_SECONDS`: configurable, clamped to 60..=3600 s, an unusable value is the
+/// default.
+#[tokio::test]
+async fn jwks_ttl_setting_is_clamped_and_defaults() {
+    let stub = OidcStub::start().await;
+    for (raw, want) in [
+        (None, 300),
+        (Some("120"), 120),
+        (Some(" 900 "), 900),
+        (Some("1"), 60),
+        (Some("0"), 60),
+        (Some("60"), 60),
+        (Some("3600"), 3600),
+        (Some("99999"), 3600),
+        (Some("abc"), 300),
+        (Some("-5"), 300),
+        (Some("1.5"), 300),
+    ] {
+        let extra: Vec<(&str, &str)> = raw
+            .map(|v| ("OIDC_JWKS_TTL_SECONDS", v))
+            .into_iter()
+            .collect();
+        let oidc = build_oidc_config_from(stub.settings(&extra)).expect("config");
+        assert_eq!(oidc.jwks_ttl, StdDuration::from_secs(want), "{raw:?}");
+    }
+}
+
+/// The configured lifetime is the one the cache obeys (a clock, not a sleep).
+#[tokio::test]
+async fn jwks_cache_obeys_the_configured_lifetime() {
+    let stub = OidcStub::start().await;
+    let oidc =
+        build_oidc_config_from(stub.settings(&[("OIDC_JWKS_TTL_SECONDS", "60")])).expect("config");
+    let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
+    oidc.jwks_clock.advance(StdDuration::from_secs(59));
+    assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 1, "still fresh at 59 s");
+    oidc.jwks_clock.advance(StdDuration::from_secs(2));
+    assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 2, "stale at 61 s: fetched again");
+}
+
+/// A flood of tokens with made-up kids reaches the IdP only `JWKS_UNKNOWN_KID_BURST`
+/// times per window; past that the token is "could not verify" (not elevated, nothing
+/// written) without a call. The next window allows a refetch again (a rotation still works).
+#[tokio::test]
+async fn unknown_kid_flood_is_rate_limited_and_a_rotation_still_works_later() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let valid = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    let rogue = stub.mint(
+        &TokenSpec::user("a@vezha.test")
+            .admin()
+            .rogue_key_with_its_own_kid(),
+    );
+    assert_eq!(verify_admin_role(&oidc, &valid).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 1);
+
+    let burst = crate::JWKS_UNKNOWN_KID_BURST as usize;
+    for _ in 0..burst {
+        assert_eq!(
+            verify_admin_role(&oidc, &rogue).await,
+            AdminVerdict::NotAdmin
+        );
+    }
+    assert_eq!(stub.jwks_hits(), 1 + burst, "each used one forced refetch");
+    for _ in 0..50 {
+        assert_eq!(
+            verify_admin_role(&oidc, &rogue).await,
+            AdminVerdict::Unknown,
+            "budget used up: not elevated, no verdict against the user"
+        );
+    }
+    assert_eq!(stub.jwks_hits(), 1 + burst, "the IdP was not called again");
+    assert_eq!(
+        verify_admin_role(&oidc, &valid).await,
+        AdminVerdict::Admin,
+        "a cached key still verifies"
+    );
+
+    // the next window: a rotation (the rogue kid is published now) is picked up
+    stub.publish_only(vec![(PRIMARY_KID, &PRIMARY), (ROGUE_KID, &ROGUE)]);
+    oidc.jwks_clock
+        .advance(crate::JWKS_UNKNOWN_KID_WINDOW + StdDuration::from_secs(1));
+    assert_eq!(verify_admin_role(&oidc, &rogue).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 2 + burst);
+}
+
+// ---------------------------------------------------------------------------
+// OIDC_AUDIENCE (VEZHA-55): aud / azp
+// ---------------------------------------------------------------------------
+
+fn config_with_audience(stub: &OidcStub, audience: &str) -> std::sync::Arc<crate::OidcConfig> {
+    build_oidc_config_from(stub.settings(&[("OIDC_AUDIENCE", audience)])).expect("config")
+}
+
+/// Unset: nothing changes (any aud/azp, or none, still verifies as admin).
+#[tokio::test]
+async fn audience_unset_checks_nothing() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    assert!(oidc.audiences.is_empty());
+    for spec in [
+        TokenSpec::user("a@vezha.test").admin(),
+        TokenSpec::user("a@vezha.test")
+            .admin()
+            .aud(serde_json::json!("somebody-else"))
+            .azp(serde_json::json!("other-client")),
+        TokenSpec::user("a@vezha.test")
+            .admin()
+            .aud(serde_json::Value::Null)
+            .azp(serde_json::Value::Null),
+    ] {
+        let token = stub.mint(&spec);
+        assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
+    }
+}
+
+/// Set: a right aud (string or list) or a right azp elevates; a wrong or missing one does
+/// not (and says nothing about the stored flag: `NoClaim`), and a bad signature is still
+/// `NotAdmin` whatever the audience.
+#[tokio::test]
+async fn audience_set_elevates_only_a_matching_aud_or_azp() {
+    let stub = OidcStub::start().await;
+    let oidc = config_with_audience(&stub, " vezha-backend , account2 ,,");
+    assert_eq!(oidc.audiences, vec!["vezha-backend", "account2"]);
+    let admin = || TokenSpec::user("a@vezha.test").admin();
+    let cases: Vec<(&str, TokenSpec, AdminVerdict)> = vec![
+        (
+            "aud string matches",
+            admin().aud(serde_json::json!("vezha-backend")),
+            AdminVerdict::Admin,
+        ),
+        (
+            "aud list holds a match",
+            admin().aud(serde_json::json!(["account", "account2"])),
+            AdminVerdict::Admin,
+        ),
+        (
+            "azp matches, aud does not",
+            admin()
+                .aud(serde_json::json!("account"))
+                .azp(serde_json::json!("vezha-backend")),
+            AdminVerdict::Admin,
+        ),
+        ("neither matches", admin(), AdminVerdict::NoClaim),
+        (
+            "aud list without a match, azp absent",
+            admin()
+                .aud(serde_json::json!(["a", "b"]))
+                .azp(serde_json::Value::Null),
+            AdminVerdict::NoClaim,
+        ),
+        (
+            "no aud and no azp",
+            admin()
+                .aud(serde_json::Value::Null)
+                .azp(serde_json::Value::Null),
+            AdminVerdict::NoClaim,
+        ),
+        (
+            "aud of a wrong type",
+            admin()
+                .aud(serde_json::json!(42))
+                .azp(serde_json::Value::Null),
+            AdminVerdict::NoClaim,
+        ),
+        (
+            "a prefix of the audience is not the audience",
+            admin()
+                .aud(serde_json::json!("vezha-back"))
+                .azp(serde_json::Value::Null),
+            AdminVerdict::NoClaim,
+        ),
+        (
+            "right audience, bad signature",
+            admin()
+                .aud(serde_json::json!("vezha-backend"))
+                .signed_by_rogue_key(),
+            AdminVerdict::NotAdmin,
+        ),
+        (
+            "right audience, no admin role",
+            TokenSpec::user("a@vezha.test").aud(serde_json::json!("vezha-backend")),
+            AdminVerdict::NotAdmin,
+        ),
+    ];
+    for (label, spec, want) in cases {
+        let token = stub.mint(&spec);
+        assert_eq!(verify_admin_role(&oidc, &token).await, want, "{label}");
+    }
 }
 
 #[tokio::test]

@@ -72,18 +72,194 @@ async fn wait_until_closed(pool: &PgPool) {
 // plain tier: the function itself
 // ---------------------------------------------------------------------------
 
-/// Situation (a): no business database. There is no pool and nothing to look
-/// up; that is not an error (it is the in-memory mode of the dev and test
-/// builds), whoever the user is.
+/// An in-memory `User` with the given standing (the shape `ensure_oidc_user_in_memory` stores).
+fn memory_user(blocked: bool, deleted: bool, paused: bool, admin: bool) -> User {
+    User {
+        id: Uuid::new_v4(),
+        email: format!("{}@vezha.test", Uuid::new_v4()),
+        password: "oidc:x".to_string(),
+        name: "memory".to_string(),
+        is_admin: admin,
+        created_at: datetime::now(),
+        license_level: "Total".to_string(),
+        license_expires_at: None,
+        platform_paused: paused,
+        ip_mismatch_policy: "Allow".to_string(),
+        blocked_at: blocked.then(datetime::now),
+        deleted_at: deleted.then(datetime::now),
+    }
+}
+
+/// Situation (a): no business database (the in-memory mode of the dev and test builds).
+/// VEZHA-55 (the pin `no_business_database_means_no_status_lookup` flipped on purpose): the
+/// check no longer passes whoever the user is. The in-memory store answers with the same
+/// codes as the database does, and a user it does not hold is refused with the fixed 503
+/// `0x00010028` (nothing leaks: no cause in the body).
 #[tokio::test]
-async fn no_business_database_means_no_status_lookup() {
+async fn in_memory_standing_comes_from_the_store_and_fails_closed_without_it() {
     let app = TestApp::in_memory().await;
     assert!(app.state.business_db.is_none());
-    assert!(
-        reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
-            .await
-            .is_ok()
+
+    // a user the store cannot answer for: refused, the fixed 503
+    let err = reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
+        .await
+        .expect_err("fails closed");
+    assert_eq!(
+        (err.status, err.code, err.message.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0001_0028,
+            "account status temporarily unavailable"
+        )
     );
+
+    // the other wrapper fails closed alike; the watchdog's read says "no row" (it keeps its rule)
+    let unknown = Uuid::new_v4();
+    let err = reject_if_blocked_deleted_or_paused(&app.state, &unknown)
+        .await
+        .expect_err("fails closed");
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::SERVICE_UNAVAILABLE, 0x0001_0028)
+    );
+    assert_eq!(
+        read_account_standing(&app.state, &unknown, PausedRule::Refuse)
+            .await
+            .expect("no verdict"),
+        AccountRow::Missing
+    );
+
+    // (blocked, deleted, paused, admin) -> (allow-paused rule, refuse-paused rule)
+    let ok = None;
+    let cases = [
+        ("active", (false, false, false, false), ok, ok),
+        (
+            "blocked",
+            (true, false, false, false),
+            Some(0x0001_0017),
+            Some(0x0001_0017),
+        ),
+        (
+            "deleted",
+            (false, true, false, false),
+            Some(0x0001_0016),
+            Some(0x0001_0016),
+        ),
+        (
+            "blocked and deleted",
+            (true, true, false, false),
+            Some(0x0001_0016),
+            Some(0x0001_0016),
+        ),
+        ("paused", (false, false, true, false), ok, Some(0x0001_0029)),
+        ("paused admin", (false, false, true, true), ok, ok),
+        (
+            "blocked admin",
+            (true, false, false, true),
+            Some(0x0001_0017),
+            Some(0x0001_0017),
+        ),
+    ];
+    for (label, (blocked, deleted, paused, admin), allow, refuse) in cases {
+        let user = memory_user(blocked, deleted, paused, admin);
+        app.state
+            .store
+            .write()
+            .await
+            .users
+            .insert(user.id, user.clone());
+        for (rule, want) in [(PausedRule::Allow, allow), (PausedRule::Refuse, refuse)] {
+            let got = read_account_standing(&app.state, &user.id, rule).await;
+            match want {
+                None => assert_eq!(
+                    got.expect(label),
+                    AccountRow::Stored { is_admin: admin },
+                    "{label} {rule:?}"
+                ),
+                Some(code) => {
+                    let err = got.expect_err(label);
+                    assert_eq!(
+                        (err.status, err.code),
+                        (StatusCode::FORBIDDEN, code),
+                        "{label} {rule:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            reject_if_blocked_or_deleted(&app.state, &user.id)
+                .await
+                .err()
+                .map(|e| e.code),
+            allow,
+            "{label}"
+        );
+    }
+}
+
+/// Through the router in the in-memory mode: a user the IdP vouches for who is marked
+/// blocked, deleted or paused in the store is refused as the database mode refuses them
+/// (it used to pass: the in-memory mode failed open), on the login-time route
+/// (`/api/auth/me`, paused allowed) and on an ordinary one.
+#[tokio::test]
+async fn in_memory_mode_refuses_blocked_deleted_and_paused_users_through_the_router() {
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("standing@vezha.test"));
+    let me = app
+        .fetch(TestRequest::new("GET", ME_ROUTE).bearer(&token))
+        .await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.text());
+    let id = *app
+        .state
+        .store
+        .read()
+        .await
+        .users_by_email
+        .get("standing@vezha.test")
+        .expect("provisioned in the store");
+
+    for (label, blocked, deleted, paused, me_code, route_code) in [
+        (
+            "blocked",
+            true,
+            false,
+            false,
+            Some(ERR_BLOCKED),
+            Some(ERR_BLOCKED),
+        ),
+        (
+            "deleted",
+            false,
+            true,
+            false,
+            Some(ERR_DELETED),
+            Some(ERR_DELETED),
+        ),
+        ("paused", false, false, true, None, Some("0x00010029")),
+        ("active again", false, false, false, None, None),
+    ] {
+        {
+            let mut store = app.state.store.write().await;
+            let user = store.users.get_mut(&id).expect("user");
+            user.blocked_at = blocked.then(datetime::now);
+            user.deleted_at = deleted.then(datetime::now);
+            user.platform_paused = paused;
+        }
+        for (route, want) in [(ME_ROUTE, me_code), (USER_ROUTE, route_code)] {
+            let response = app
+                .fetch(TestRequest::new("GET", route).bearer(&token))
+                .await;
+            let code = response.json()["code"].as_str().map(str::to_string);
+            match want {
+                Some(code_want) => assert_eq!(
+                    (response.status, code.as_deref()),
+                    (StatusCode::FORBIDDEN, Some(code_want)),
+                    "{label} {route}"
+                ),
+                None => assert_eq!(response.status, StatusCode::OK, "{label} {route}"),
+            }
+        }
+    }
 }
 
 /// Collects what is logged at warn level or above on THIS thread (the tests run
