@@ -124,7 +124,19 @@ fn the_refusal_is_one_fixed_text_that_names_no_cause() {
         assert!(!status.message().contains(cause.as_str()), "{cause:?}");
     }
     assert!(GEO_UNDECIDED_TEXT.starts_with("[0x000C0019] "));
-    for word in ["geo_blocks", "database", "table", "IPv6", "country", "rule"] {
+    // F6 of the VEZHA-161 review: the text told an authenticated agent that its owner has geo
+    // rules ("geo blocks"); it now says nothing of what is checked, or against what
+    for word in [
+        "geo_blocks",
+        "geo",
+        "block",
+        "database",
+        "table",
+        "IPv6",
+        "country",
+        "rule",
+        "checked against",
+    ] {
         assert!(
             !GEO_UNDECIDED_TEXT.contains(word),
             "the refusal text leaks `{word}`"

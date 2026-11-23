@@ -5869,7 +5869,7 @@ async fn resolve_license(
 /// (the cause goes to the server log, one word). A caller that IS blocked is not refused: it is
 /// admitted with ingest `Ignore` and the reason `GeoBlocked` (the 403 of this protocol), which
 /// is a different answer.
-const GEO_UNDECIDED_TEXT: &str = "[0x000C0019] the client address cannot be checked against the geo blocks right now, try again later";
+const GEO_UNDECIDED_TEXT: &str = "[0x000C0019] the client address could not be verified right now, try again later";
 
 /// Why a geo check could not be made. Server log only (`as_str`); never sent to the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

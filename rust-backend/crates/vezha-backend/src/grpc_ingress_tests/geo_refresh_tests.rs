@@ -18,7 +18,7 @@
 use super::*;
 
 /// The whole refusal text on the wire, pinned as a literal (the constant lives in `grpc_modes`).
-const REFUSED: &str = "[0x000C0019] the client address cannot be checked against the geo blocks right now, try again later";
+const REFUSED: &str = "[0x000C0019] the client address could not be verified right now, try again later";
 
 async fn ingress_with_geo(world: &World) -> Ingress {
     Ingress::start_with(

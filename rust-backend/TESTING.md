@@ -12257,8 +12257,9 @@ orchestrator under the user's standing order and **reversible, pending the owner
    database is needed. With rules, a hello whose check cannot be made is REFUSED: no GeoIP database, no address, an
    address the database has no record for, an IPv6 address against an IPv4-only database (an IPv4-mapped IPv6 address
    is its IPv4 address and is judged), or a block table that cannot be read. The refusal is the gRPC status
-   `Unavailable` with the fixed text `[0x000C0019] the client address cannot be checked against the geo blocks right
-   now, try again later` (no details, the same bytes for every cause; the cause is one word in the server log, rate
+   `Unavailable` with the fixed text `[0x000C0019] the client address could not be verified right now, try again
+   later` (generic on purpose since the TL review, F6: the first text said "geo blocks" and so told an authenticated agent
+   that its owner has geo rules; no details, the same bytes for every cause; the cause is one word in the server log, rate
    limited to one line per 10 s). A BLOCKED agent is a different answer and unchanged: it is admitted with ingest
    `Ignore` and the reason `GeoBlocked` (the "403" of this protocol); `Unavailable` is the "503".
 4. VEZHA-72 / VEZHA-209 (`client_ip.rs`) is reused: `TrustedProxies` lives in that file next to `ClientIpPolicy`.

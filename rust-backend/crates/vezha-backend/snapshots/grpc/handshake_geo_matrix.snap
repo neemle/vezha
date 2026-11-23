@@ -48,10 +48,10 @@ address in FR
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.66.0.9 has_gui=Some(false) last_seen_at=set
 
 address in no database record at all (no rule can be judged: refused, fail closed)
-  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
 
 address is IPv6 in an IPv4 database (the lookup fails: refused, fail closed)
-  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
 
 claim garbage, no header: ignored, the peer (RU) decides
   -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
@@ -120,7 +120,7 @@ SPOOF: the agent is in RU (header) and says it is in DE: the claim is ignored, R
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
 
 NO GeoIP database loaded, rules configured: refused (fail closed)
-  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
 
 the geo block tables are unreadable (dropped): refused (fail closed)
-  -> STATUS Unavailable [0x000C0019] the client address cannot be checked against the geo blocks right now, try again later
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
