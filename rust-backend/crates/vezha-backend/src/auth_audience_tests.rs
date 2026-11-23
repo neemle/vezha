@@ -122,18 +122,21 @@ async fn a_token_of_another_client_never_demotes_a_stored_administrator() {
         let response = app.request("GET", ADMIN_ROUTE, Some(&wrong)).await;
         assert_eq!(response.0, StatusCode::FORBIDDEN, "{}", response.1);
     }
-    // the stored flag was not written: the right token is an administrator again, and the stored
-    // user (the in-memory mirror) still says so
+    // NOTHING was written: the stored flag is still an administrator's right after the wrong
+    // tokens (before any right token could write it again)
+    {
+        let store = app.state.store.read().await;
+        let id = store.users_by_email["root@vezha.test"];
+        assert!(
+            store.users[&id].is_admin,
+            "a token of another client demoted the stored administrator"
+        );
+    }
+    // and the right token is an administrator again
     let (status, me) = app.request("GET", "/api/auth/me", Some(&right)).await;
     assert_eq!(
         (status, &me["isPlatformAdmin"]),
         (StatusCode::OK, &serde_json::json!(true))
-    );
-    let store = app.state.store.read().await;
-    let id = store.users_by_email["root@vezha.test"];
-    assert!(
-        store.users[&id].is_admin,
-        "the stored flag was never written back"
     );
 }
 

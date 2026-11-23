@@ -9671,13 +9671,14 @@ it into a membership, and the same invitation could be stored again and again (t
 fire, the table had no unique index).
 
 **Acceptance** (`accept_pending_invitations` and `ACCEPT_PENDING_INVITATIONS_SQL` in `main.rs`, called by
-`ensure_oidc_user_db`, which every sign-in and every authenticated request goes through, for a new user and for an
-existing one):
+`ensure_oidc_user_db`; BERSERK stage 2 moved the call: it runs at PROVISIONING (a user created by the request, whichever
+request it is) and at SIGN-IN (the four routes that hand out tokens: `/api/auth/login`, `/oidc-exchange`, `/refresh`,
+`/refresh-cookie`), not on every authenticated request any more, see "BERSERK stage 2" below):
 
 * **The `email_verified` rule (security).** Only when the identity provider asserts `email_verified = true` for the token
   (userinfo claim `email_verified`: the JSON boolean `true`, or the string `"true"` which some providers send; read by
   `deserialize_email_verified`). An absent, `false`, `null`, numeric, array or any other value is **not verified: nothing
-  is accepted, nothing fails, the invitation stays pending** and is taken at the first later request that carries a
+  is accepted, nothing fails, the invitation stays pending** and is taken at the first later SIGN-IN that carries a
   verified claim. Without this rule anybody who registers an address they do not own would inherit that address's
   invitations. In the in-memory mode (no database) there are no invitations.
 * **Who.** The match is the token's e-mail, lower-cased, against `lower(cluster_invitations.email)`. A **blocked or
@@ -9700,8 +9701,8 @@ the lowest `id`, is kept; because the index is on `lower(email)` the dedupe cove
 could not be built), then creates the index. The block runs inside an `EXCEPTION WHEN OTHERS` handler: if anything fails
 (for example another start-up creating the index at the same moment) the block rolls back as a whole, a `WARNING` is
 raised and the start-up goes on, so **it never fails the start-up**; a second run finds nothing to delete. A plain index
-`idx_cluster_invitations_email (lower(email))` keeps the lookup of the acceptance statement cheap (it runs once per
-authenticated request). No other data is changed. The route already turned a unique violation (23505) into
+`idx_cluster_invitations_email (lower(email))` keeps the lookup of the acceptance statement cheap (it runs at
+provisioning and at sign-in, not on every request). No other data is changed. The route already turned a unique violation (23505) into
 `409 0x00020016 "invitation already pending for this email"`; with the index it now fires (same cluster, the address in
 any case, any role). Inviting an address that already has an account still adds the member directly (as before); the same
 address may be invited into another cluster.
@@ -9743,6 +9744,54 @@ VEZHA-70 commit does the code and tests; the index and the deleted duplicates ne
 database that already started with the change.
 
 **Owing** (berserk, settled by the orchestrator): see the dev report of the run (untested branches, the owner's veto).
+
+#### VEZHA-70 BERSERK stage 2 (coverage and the owed tests)
+
+**The per-request cost is gone (production change, the debt item).** `ensure_oidc_user_for_access_token` takes an
+`InvitationAcceptance`: `AtSignIn` for the four token routes (login, code exchange, refresh, refresh by cookie),
+`Skip` for the ordinary authenticated request (`require_user_from_token`, `require_user_allowing_paused`).
+`ensure_oidc_user_db` accepts, for an EXISTING user, only on `AtSignIn`; a user PROVISIONED by the request (a new one, or
+one taken from the legacy tables) takes the invitations whichever request created it. Effect: one statement less on every
+authenticated request; the statement runs at most once per token lifetime (the SPA refreshes about every 5 minutes) per
+user. Behaviour that changed on purpose: an existing person who is invited while signed in sees the membership at the
+next token refresh, not at the next request (at most one access-token lifetime later). The swagger is unchanged (no
+route, no shape). To revert: pass `AtSignIn` at the two request sites (or drop the `acceptance` test in
+`ensure_oidc_user_db`).
+
+**Coverage of the written surface** (llvm-cov source based, `cargo llvm-cov test` over the tests whose names match
+`vezha70 auth_ nats_auth jwks audience in_memory_standing in_memory_mode keyed nats_keyed`, the DB cases included, 4
+threads; the surface = the lines `git blame` attributes to the two VEZHA-70 commits `ba07ac98` and `62f7c5a4`: 47
+instrumented lines). Regions stand for branches (stable `llvm-cov` has no branch counters). Before (stage 1 tree
+`7286d2dd`): lines 43/47 (91.5%), regions 37/42 (88.1%), functions 6/7. After (this change, same surface): lines 42/46
+(91.3%), regions 33/38 (86.8%), functions 6/7; the written surface PLUS the move (`5bf5859a`) is lines 74/78 (94.9%),
+regions 72/81 (88.9%), functions 6/7. The percentages did not rise because the uncovered remainder is the argument lines of
+the `warn!` of the failing acceptance (`sqlstate = err.code()...` and the closure inside it): the log-capture test
+`a_failing_acceptance_never_fails_the_sign_in` asserts the line (user id, SQLSTATE 23514, no address, no server message)
+and passes, yet the report shows those argument lines (and the closure) uncovered; the cause is not found in the time of
+the stage (it looks like an instrumentation artefact of the `tracing` macro and was not proven). The 100% floor of
+rulebook 702.1 is therefore NOT claimed.
+
+**Tests added** (`http_characterization_clusters_tests/vezha70.rs`, database tier): `an_ordinary_request_accepts_nothing_and_every_token_route_accepts`
+(three ordinary requests of an existing user take nothing; each of the four token routes takes the invitation; the
+membership is live for the next request), `a_sign_in_without_a_verified_email_leaves_the_invitation_for_a_verified_one`
+(all four routes, unverified), `a_legacy_user_provisioned_at_a_request_takes_the_invitation` (the legacy-table path, the
+tables are made in the test's own database); the log-capture assertion of `a_failing_acceptance_never_fails_the_sign_in`
+(warn without the address); the existing tests keep their behaviour, their helper `sign_in` is now a real sign-in (the
+refresh route) and `request_with` is the former bearer request (provisioning). All 11 `vezha70` tests green.
+
+**Planted failures (production mutated, test red, mutation reverted):** (1) `ensure_oidc_user_db` accepts whatever the
+kind (the old per-request behaviour): `an_ordinary_request_accepts_nothing_and_every_token_route_accepts` fails at the
+"takes nothing" assertion. (2) the existing user never accepts at sign-in (the `AtSignIn` test made false): nine of the
+`vezha70` database tests fail, among them `an_ordinary_request_accepts_nothing_and_every_token_route_accepts`,
+`a_sign_in_without_a_verified_email_leaves_the_invitation_for_a_verified_one` and
+`an_email_the_provider_does_not_assert_as_verified_accepts_nothing`. (3) the provisioning path does not accept (the
+brand-new and the legacy user): `a_pending_invitation_becomes_a_membership_at_the_first_verified_sign_in`,
+`a_legacy_user_provisioned_at_a_request_takes_the_invitation` and `parallel_first_sign_ins_accept_once` fail.
+
+**STILL OWING (VEZHA-70):** the `WARNING` branch of the start-up `DO` block (a concurrent start-up) has no test; the
+in-memory path has no invitations (nothing to test); the argument lines of the failing-acceptance `warn!` show uncovered
+(see above, unexplained); `exec_vezha71/sql` helper drift between `vezha70.rs` and `vezha77.rs` is untouched; the
+dedupe stays one-way (reverting the code leaves both indexes); the 100% floor is not reached; no QA/TL review.
 
 ### VEZHA-55 BERSERK: auth hardening (fail-closed standing, audience, JWKS lifetime, userinfo trust)
 
@@ -9789,6 +9838,43 @@ audience, 200 for a right one, `/api/auth/me` for both); a log-capture test of t
 until the unanswered-tick limit); a planted failure for each new test; the unknown-kid refusal says "JWKS unavailable" in
 the (throttled) admin-unverified warn, wording not refined; comments elsewhere that still say "hourly" (the `OidcConfig`
 cache field, the module header of `auth_admin_sync_tests.rs`).
+
+#### VEZHA-55 BERSERK stage 2 (coverage and the owed tests)
+
+**Coverage of the written surface** (llvm-cov source based, the filter set of the VEZHA-70 stage-2 note; the surface = the
+239 lines of `main.rs` that `git blame` attributes to `08c1f743` and `fadcf1c2`: 122 instrumented lines, 143 regions, 18
+functions). Before (`7286d2dd`): lines 119/122 (97.5%), regions 140/143 (97.9%), functions 18/18. After: lines 119/122
+(97.5%), regions 140/143 (97.9%), functions 18/18. The unit tests of the dev run already walked every function of the
+surface; what this stage adds is the ROUTER level, the logs and the planted failures, which a line count does not show. The
+three lines still reported uncovered are the message lines of two `warn!` macros (the startup "OIDC_AUDIENCE is not set"
+and the in-memory standing refusal) that the new log-capture tests assert and pass (the same artefact as in VEZHA-70: the
+report marks the argument lines of a `tracing` macro; not proven). The 100% floor of rulebook 702.1 is therefore not
+claimed.
+
+**Tests added** (`src/auth_audience_tests.rs`, plain tier, no database; green):
+`the_admin_route_follows_the_configured_audience` (the real router, in-memory mode: `GET /api/platform-admin/users` is 200 for
+an `aud` string, an `aud` list and an `azp` alone, 403 `0x00080038` for another client's token, for no `aud`/`azp` and for a
+list without a match; `/api/auth/me` says the same; an ordinary route answers in every case: the audience never decides
+authentication), `a_token_of_another_client_never_demotes_a_stored_administrator` (a wrong-audience token is not elevated
+for its request and does not write the stored flag: the next right-audience token is an administrator again and the store
+mirror still says so),
+`the_startup_warns_once_that_the_audience_is_not_checked_and_only_then` (log capture: one warn when unset or blank, none
+when set), `an_unparsable_jwks_lifetime_is_the_default_and_is_logged` (log capture: `abc`, `1.5`, `-5`, `3600s` default +
+one warn; empty is silent; `120` is silent),
+`the_in_memory_standing_that_cannot_answer_is_logged_and_refused` (log capture: the user id, the fixed 503).
+
+**Planted failures** (production mutated in a scratch copy, tests red, mutation not kept): `token_audience_matches` always
+true: `auth_audience_tests::the_admin_route_follows_the_configured_audience`,
+`auth_tests::audience_set_elevates_only_a_matching_aud_or_azp` and
+`a_token_of_another_client_never_demotes_a_stored_administrator` (the last one proved too weak at first: a later right token
+re-wrote the flag; it now reads the stored flag BEFORE that token); a wrong audience answering `NotAdmin` instead of
+`NoClaim` (a demotion): `a_token_of_another_client_never_demotes_a_stored_administrator` fails at the stored flag; the
+startup warn removed: `the_startup_warns_once_that_the_audience_is_not_checked_and_only_then` fails.
+
+**STILL OWING (VEZHA-55):** an in-memory watchdog test for an unknown user; a DB-tier test of fail-closed standing with a
+dead pool (the VEZHA-96 tests cover it); an unknown-kid refusal with a failed refetch inside the window; the wording of the
+unknown-kid refusal; the stale "hourly expiry" header of `auth_admin_sync_tests.rs`; the burst constant (8 per 60 s); no
+QA/TL review.
 
 ### VEZHA-210 BERSERK: NATS command and tunnel messages are signed, the NATS connection takes credentials and TLS
 
@@ -9883,3 +9969,65 @@ real certificate; log-capture tests of the single startup warn and of the bounde
 per-subject permissions are the fix); `connect_nats()` of the alert and notification workers installs the same process-wide
 authentication, but those two workers neither sign nor verify anything; `NatsSettings.url` repeats `AppConfig.nats_url` (a
 duplicate); a key rotation story (one key, no key id).
+
+#### VEZHA-210 BERSERK stage 2 (coverage and the owed tests)
+
+**How a keyed test works.** `nats_auth::install` is a process-wide `OnceLock`, and hundreds of tests use the publish and
+receive sites without a key, so no test may install one in the shared process. A keyed test is therefore a PAIR: the parent
+(a normal test) starts this very test binary again, filtered by `--exact` to one `child::` test, with
+`VEZHA_NATS_KEYED_CHILD=1`; the child installs the key the way production does (`install` from `NatsSettings::from_lookup`
+with `NATS_MESSAGE_KEY`) and drives the REAL site against the NATS stub; the parent asserts the child ran exactly one test and
+passed. A `child::` test run outside a parent returns at once. Files: `src/nats_keyed_tests.rs` (the runner, the execution
+and install/startup children, the settings, `AppConfig`, log and connect tests) and
+`src/grpc_modes/tunnel_closed_tests/keyed.rs` (relay, closed messages, config push and subscriber). No production code was
+changed for this (no test seam).
+
+**Coverage of the written surface** (llvm-cov source based, the same filter set as VEZHA-70 above, child processes
+included; the surface = lines of `nats_auth.rs` plus the lines `git blame` attributes to `d4cd1f8e` in `main.rs` and
+`grpc_modes.rs`: 462 instrumented lines, 601 regions, 61 functions). Before (`7286d2dd`): lines 299/462 (64.7%), regions
+350/601 (58.2%), functions 42/61. After: lines 390/462 (84.4%), regions 465/601 (77.4%), functions 56/61. The 100% floor of
+rulebook 702.1 is NOT reached; the remainder is listed under "STILL OWING".
+
+**Tests added** (plain tier, all green): `keyed_execute_command_signs_the_request_and_ignores_forged_replies` (the request
+is an envelope the agent side verifies; an unsigned reply, a reply signed with another key and a reply signed for another
+subject are each refused and counted while the wait goes on; the genuine reply is the answer),
+`keyed_install_signs_and_verifies_process_wide_and_the_first_install_wins` (`publish` and `publish_with_reply` sign, the
+subject is bound, `open` verifies and refuses a replay and an unsigned message, a second `install` changes nothing),
+`keyed_install_without_a_key_warns_once_and_leaves_messages_unsigned` (log capture: ONE warn however many installs),
+`require_signed_without_a_key_stops_the_startup_end_to_end` (`NATS_REQUIRE_SIGNED=true` in the environment of a child:
+`load_nats_settings`, `connect_nats` and `build_app_state` all refuse, nothing is installed),
+`install_refuses_require_signed_without_a_key_and_installs_nothing`,
+`the_rejection_warn_is_one_line_and_carries_neither_payload_nor_key` (log capture: one warn for five drops, reason and
+subject cut at 80 characters, no payload, no key),
+`the_app_config_carries_the_nats_settings_and_hides_the_secrets` (the `AppConfig` nats field, the `Debug` of settings,
+credentials and `NatsAuth`, bad settings without echoing the value),
+`the_connection_takes_each_credential_form_and_logs_no_secret` (`connect_nats_at` with none, user and password, token; TLS
+options; an unusable creds file disables the relay and the log holds neither the URL's password nor a secret),
+`keyed_relayed_frames_and_closed_messages_are_signed` (`relay_tunnel_to_nats`, `publish_closed_batch`),
+`keyed_config_push_is_signed` (`push_collection_config`),
+`keyed_config_subscriber_drops_a_forged_push_and_takes_a_signed_one` (`run_nats_config_sub`: unsigned and wrongly signed
+pushes cache nothing, the signed one is cached).
+
+**Planted failures** (production code mutated in a scratch copy, the named tests red, the mutation not kept): verify skips
+the MAC: `nats_auth_tests::{a_wrong_key_is_refused, an_altered_payload_subject_timestamp_nonce_or_tag_is_refused,
+forged_messages_do_not_touch_the_replay_memory, unsigned_and_truncated_messages_are_refused}` and
+`keyed_execute_command_...`; verify skips the freshness check:
+`a_stale_or_future_timestamp_is_refused_and_the_window_edges_are_inclusive`; verify skips the replay memory:
+`a_replayed_message_is_refused_inside_the_window`, `the_replay_memory_is_bounded_...`; `open_with` lets a failed message
+through: `open_with_a_key_drops_an_unsigned_message_and_counts_it`, `keyed_execute_command_...`,
+`keyed_install_signs_and_verifies_...`, `keyed_config_subscriber_...`; `relay_tunnel_to_nats` publishing unsigned:
+`keyed_relayed_frames_and_closed_messages_are_signed`; `push_collection_config` publishing unsigned:
+`keyed_config_push_is_signed`; the config subscriber skipping `open`: `keyed_config_subscriber_...`. `seal_with` returning the
+plain payload (no site signs): `keyed_install_signs_and_verifies_process_wide_and_the_first_install_wins` and
+`keyed_relayed_frames_and_closed_messages_are_signed` fail; `publish_closed_batch` publishing unsigned (alone):
+`keyed_relayed_frames_and_closed_messages_are_signed` fails at the closed message.
+
+**STILL OWING (VEZHA-210):** the two `tunnel-out` relay loops (`run_terminal_nats_with_audit`, `relay_nats_loop`) dropping a
+forged frame (database tier, needs a keyed child of the streaming suite: not written in the time of the stage); the wrappers
+`handle_nats_command` and `handle_nats_tunnel` that pass `global()` to the `_with` handlers; the agent upgrade publish
+(`vezha.cmd.<server>` in the upgrade handler) with a key; the error branches of `execute_command_via_nats` (subscribe,
+flush, publish failure, closed subscription, the 30 s timeout); the concurrent-warn branches of `note_rejection` (a lost
+`compare_exchange`: not deterministic); the `Debug` arm of a creds-file credential in the settings; connect options against
+a server that requires credentials or TLS (the stub models neither) and `NATS_TLS_CA_FILE` with a real certificate; the
+macro argument lines of the startup `info!`; the unsigned subjects, the worker `connect_nats()` and the key rotation
+(owner work, unchanged); no QA/TL review.
