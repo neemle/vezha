@@ -408,6 +408,137 @@ fn resolved(built: &Built, template: &str) -> String {
     path
 }
 
+/// `(METHOD, path) -> handler name` of every registration of the route inventory.
+fn inventory_handlers() -> std::collections::BTreeMap<(String, String), String> {
+    let mut handlers = std::collections::BTreeMap::new();
+    for line in crate::route_inventory_tests::inventory().lines() {
+        let Some(rest) = line.strip_prefix("route ") else {
+            continue;
+        };
+        let (path, registered) = rest.split_once(" => ").expect("route line shape");
+        for part in registered.split(',') {
+            if let Some((method, handler)) = part.split_once(':') {
+                handlers.insert(
+                    (method.to_ascii_uppercase(), path.to_string()),
+                    handler.trim().to_string(),
+                );
+            }
+        }
+    }
+    handlers
+}
+
+/// The text of `fn {name}(` of `main.rs`, up to its closing brace at column 0.
+fn handler_source(main: &str, name: &str) -> String {
+    let needle = format!("fn {name}(");
+    let from = main
+        .match_indices(&needle)
+        .map(|(at, _)| at)
+        .find(|at| {
+            let line_start = main[..*at].rfind('\n').map_or(0, |n| n + 1);
+            matches!(
+                &main[line_start..*at],
+                "" | "async " | "pub(crate) " | "pub(crate) async "
+            )
+        })
+        .unwrap_or_else(|| panic!("the handler `{name}` of the route inventory is not in main.rs"));
+    let rest = &main[from..];
+    rest[..rest.find("\n}\n").expect("the end of the handler")].to_string()
+}
+
+/// What authenticates the caller as a user (and so applies the standing check, `PausedRule`).
+const USER_AUTH_CALLS: [&str; 5] = [
+    "require_user(",
+    "require_user_from_token(",
+    "require_user_with(",
+    "require_user_allowing_paused(",
+    "require_admin(",
+];
+
+/// Helpers a handler may authenticate through; each is itself checked to reach a user-auth call.
+const AUTH_HELPERS: [&str; 2] = ["customer_action(", "require_prometheus_auth("];
+
+/// The routes that authenticate no user by design: health, sign-in, the public config, the
+/// agent download, the API description.
+const PUBLIC_HANDLERS: [&str; 12] = [
+    "health",
+    "healthz",
+    "login",
+    "logout",
+    "oidc_config",
+    "oidc_exchange",
+    "refresh",
+    "refresh_cookie",
+    "register",
+    "serve_agent_download",
+    "swagger_spec",
+    "swagger_ui",
+];
+
+fn authenticates(main: &str, source: &str) -> bool {
+    USER_AUTH_CALLS.iter().any(|call| source.contains(call))
+        || AUTH_HELPERS.iter().any(|helper| {
+            source.contains(helper)
+                && USER_AUTH_CALLS
+                    .iter()
+                    .any(|call| handler_source(main, helper.trim_end_matches('(')).contains(call))
+        })
+}
+
+#[test]
+fn every_handler_of_the_router_is_public_by_name_or_authenticates_the_user() {
+    // BERSERK fix batch 2 (VEZHA-91): the sweep of the database tier only counts a route as
+    // covered when the handler was reached; a route whose body the extractor refuses first never
+    // is. This plain-tier scan covers every route by its handler: it calls a user-auth function
+    // (`require_user*`, `require_admin`, directly or through a helper that does), or it is on
+    // the list of the public handlers, which stays short and named.
+    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let handlers = inventory_handlers();
+    assert!(
+        handlers.len() >= 100,
+        "the inventory is read: {}",
+        handlers.len()
+    );
+    let mut public = std::collections::BTreeSet::new();
+    for ((method, path), handler) in &handlers {
+        if PUBLIC_HANDLERS.contains(&handler.as_str()) {
+            public.insert(handler.as_str());
+            continue;
+        }
+        let source = handler_source(&main, handler);
+        assert!(
+            authenticates(&main, &source),
+            "{method} {path}: the handler `{handler}` neither is a public handler nor calls a \
+             require_user* / require_admin function: a paused or blocked user would not be refused"
+        );
+    }
+    assert_eq!(
+        public.len(),
+        PUBLIC_HANDLERS.len(),
+        "a name of PUBLIC_HANDLERS is not on the router any more: {public:?}"
+    );
+}
+
+#[test]
+fn the_authentication_scan_sees_a_missing_call() {
+    // the scan itself: a handler without the call, or with one only in a comment-free helper that
+    // does not authenticate, is not accepted
+    let main = [
+        "async fn good() {\n    let a = require_admin(&h, &s).await?;\n}\n",
+        "async fn delegating() {\n    customer_action(&s).await\n}\n",
+        "async fn customer_action() {\n    require_admin(&h, &s).await\n}\n",
+        "async fn bad() {\n    let a = parse_uuid(x);\n}\n",
+        "async fn require_prometheus_auth() {\n    nothing()\n}\n",
+        "async fn through_prometheus() {\n    require_prometheus_auth(&h).await\n}\n",
+    ]
+    .concat();
+    let source = |name: &str| handler_source(&main, name);
+    assert!(authenticates(&main, &source("good")));
+    assert!(authenticates(&main, &source("delegating")));
+    assert!(!authenticates(&main, &source("bad")));
+    assert!(!authenticates(&main, &source("through_prometheus")));
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_paused_user_is_refused_on_every_authenticated_route_but_the_identity_read() {
@@ -436,15 +567,27 @@ async fn a_paused_user_is_refused_on_every_authenticated_route_but_the_identity_
         }
         built.app.fetch(request)
     };
+    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let handlers = inventory_handlers();
     let (mut refused, mut identity, mut other) = (0usize, 0usize, 0usize);
+    let (mut body_first, mut swept) = (Vec::new(), 0usize);
+    let mut unreached: Vec<String> = Vec::new();
     for (method, template) in inventory_routes() {
         if method == "FALLBACK" || method == "ANY" {
             continue;
         }
+        swept += 1;
+        let handler = handlers
+            .get(&(method.clone(), template.clone()))
+            .unwrap_or_else(|| panic!("{method} {template}: no handler in the inventory"))
+            .clone();
         let path = resolved(&built, &template);
         let anonymous = send(&method, &path, None).await;
         if anonymous.status != StatusCode::UNAUTHORIZED {
-            other += 1; // public, a socket upgrade (the streaming suite owns those) or a fallback
+            // public, a socket upgrade (the streaming suite owns those) or a fallback: not
+            // reached here, so the handler must be public by name or authenticate (the scan)
+            other += 1;
+            unreached.push(handler);
             continue;
         }
         let answer = send(&method, &path, Some(&token)).await;
@@ -457,6 +600,7 @@ async fn a_paused_user_is_refused_on_every_authenticated_route_but_the_identity_
         if answer.status == StatusCode::UNAUTHORIZED {
             // does not look at the bearer at all (refresh by cookie, a login form ...)
             other += 1;
+            unreached.push(handler);
         } else if code.as_deref() == Some("0x00010029") {
             assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method} {template}");
             assert!(
@@ -472,12 +616,36 @@ async fn a_paused_user_is_refused_on_every_authenticated_route_but_the_identity_
                 answer.status,
                 answer.text()
             );
-            other += 1;
+            // the extractor refused the minimal body `{}` before the handler ran: this sweep
+            // did not reach the handler, so the scan has to vouch for it
+            body_first.push(format!("{method} {template} ({handler})"));
+            unreached.push(handler);
         }
     }
     assert_eq!(identity, 1, "GET /api/auth/me is the one exception");
+    // BERSERK fix batch 2: a computed expectation, no magic number. Every route of the
+    // inventory landed in exactly one bucket, and every route this sweep did not reach with a
+    // handler (public, socket upgrade, credential-free, body refused first) is vouched for by
+    // the source scan: its handler is public by name or calls a user-auth function.
+    assert_eq!(
+        refused + identity + other + body_first.len(),
+        swept,
+        "every swept route is in one bucket"
+    );
+    for handler in &unreached {
+        assert!(
+            PUBLIC_HANDLERS.contains(&handler.as_str())
+                || authenticates(&main, &handler_source(&main, handler)),
+            "`{handler}` was not reached with a valid body and does not authenticate"
+        );
+    }
     assert!(
-        refused >= 60,
-        "only {refused} authenticated routes refused the paused user ({other} others)"
+        refused > 0 && refused + body_first.len() + other + identity == swept,
+        "{refused} refused, {} body-first, {other} others",
+        body_first.len()
+    );
+    eprintln!(
+        "paused sweep: {swept} routes: {refused} refused, {identity} identity, {} body first, {other} other; body-first: {body_first:?}",
+        body_first.len()
     );
 }

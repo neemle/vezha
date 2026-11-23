@@ -424,3 +424,72 @@ async fn role_changes_are_serialised_one_after_the_other() {
         app.stub.admin_calls()
     );
 }
+
+#[tokio::test]
+async fn a_request_dropped_after_the_keycloak_call_started_still_stores_the_role() {
+    // BERSERK fix batch 2 (VEZHA-84): the Keycloak call and the store are two steps with the
+    // identity provider ahead after the first. A client that disconnects in between drops the
+    // request future (axum drops the handler future of a closed connection); the change now
+    // runs as a spawned task, so it still reaches Keycloak's role mapping and the store, and
+    // the lock is released. Here the request is dropped while its Keycloak token call is parked.
+    let app = TestApp::in_memory().await;
+    let (root, _) = memory_user(&app, "root@vezha.test", true).await;
+    let (_, target) = memory_user(&app, "target@vezha.test", false).await;
+    app.stub.clear_admin_calls();
+    let hold = app.stub.hold_admin_call(AdminHoldPoint::Token);
+    let route = format!("/api/platform-admin/users/{target}/role");
+    let mut request = Some(Box::pin(memory_call(
+        &app,
+        &root,
+        "PUT",
+        &route,
+        Some(r#"{"isPlatformAdmin":true}"#),
+    )));
+    tokio::select! {
+        _ = request.as_mut().unwrap() => panic!("the request finished while Keycloak was parked"),
+        () = hold.reached() => {}
+    }
+    // the client goes away
+    drop(request.take());
+    hold.release();
+
+    let stored = async {
+        loop {
+            if app.state.store.read().await.users[&target].is_admin {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), stored)
+        .await
+        .expect(
+            "the role was granted in Keycloak but never stored: the work died with the request",
+        );
+    let made: Vec<String> = app
+        .stub
+        .admin_calls()
+        .iter()
+        .map(|c| format!("{} {}", c.method, c.path))
+        .collect();
+    assert!(
+        made.iter()
+            .any(|c| c.starts_with("POST ") && c.contains("role-mappings")),
+        "{made:?}"
+    );
+    // the role lock was let go: the next change is served
+    let (_, other) = memory_user(&app, "other@vezha.test", false).await;
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        memory_call(
+            &app,
+            &root,
+            "PUT",
+            &format!("/api/platform-admin/users/{other}/role"),
+            Some(r#"{"isPlatformAdmin":true}"#),
+        ),
+    )
+    .await
+    .expect("the role lock was never released");
+    assert_eq!(next.status, StatusCode::OK, "{}", next.text());
+}

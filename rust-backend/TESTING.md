@@ -4699,8 +4699,10 @@ VEZHA-163). The meaning chosen: a paused user is REFUSED by the HTTP API like a 
 
 Where: `read_account_standing(state, user_id, PausedRule)` in `main.rs`; the code `0x00010029` (next
 free code of the auth family, listed in `NOT_A_ROLE_GATE` of `role_refusal_log_tests.rs`) and `ACCOUNT_PAUSED_MESSAGE`. The paused check is a third arm next to the deleted and
-blocked ones; no new query. In the in-memory (no business database) mode there is no standing lookup, so nothing is
-refused there (as for blocked and deleted).
+blocked ones; no new query. In the in-memory (no business database) mode the standing is read from the store's user
+record (`in_memory_account_standing`, since VEZHA-55): blocked, deleted and paused are refused there with the same codes,
+and a user the store does not hold is refused with the fixed 503, never let through (BERSERK fix batch 2 corrected this
+sentence; it said "no standing lookup" and was stale since VEZHA-55).
 
 **Pins flipped deliberately** (VEZHA-46, `http_characterization_admin_tests.rs`): the dedicated test
 `a_paused_user_can_still_use_the_api` is now
@@ -4796,6 +4798,37 @@ the artefact (every argument line counted 1), so it is not a general fault of `w
 how rustc 1.100 attributes the macro-argument spans in these functions (multi-line field list with `format_args!`);
 the mechanism was not isolated further. These lines are named, not padded: no assertion could move them.
 
+#### BERSERK fix batch 2 (VEZHA-91): the sweep is computed and every handler is scanned
+
+TL review minors, closed (the production change is one literal; the rest is tests):
+
+- **The stale sentence** about the in-memory mode ("no standing lookup, so nothing is refused there") is corrected above
+  (it was stale since VEZHA-55: the store is the account record there, and a user it does not hold gets the fixed 503).
+- **`0x00010023` in `require_user_allowing_paused`** is now `codes::ERR_MISSING_BEARER_TOKEN` (the constant exists with
+  that value, in `codes.rs`); the same answer, the scan tests stay green.
+- **The authenticated-route sweep** (`s2_vezha91::a_paused_user_is_refused_on_every_authenticated_route_but_the_identity_read`,
+  DB tier) no longer ends on the magic `refused >= 60`. It sorts EVERY route of the inventory into exactly one bucket
+  (refused with the fixed 403, the identity read, a route this sweep did not reach with a handler) and asserts that the
+  buckets add up to the routes swept (a route cannot be skipped silently). Measured at this batch: 130 routes swept: 86
+  refused with the fixed 403 `0x00010029`, 1 identity read, 25 whose extractor refuses `{}` first (create_cluster,
+  add_cluster_member, create_license, ... listed by the test's output) and 18 public / upgrade / credential-free: the
+  "refused >= 60" it replaced let those 25 pass unreached with no one noticing. The routes it did not reach (public, socket
+  upgrades, credential-free, and the ones whose extractor refuses the minimal body `{}` first, 400 / 415 / 422) are
+  vouched for by a source scan instead: **`every_handler_of_the_router_is_public_by_name_or_authenticates_the_user`
+  (plain tier)** takes the handler name of every registration of the route inventory and requires the handler either to
+  be on `PUBLIC_HANDLERS` (twelve names: health, healthz, login, logout, oidc_config, oidc_exchange, refresh,
+  refresh_cookie, register, serve_agent_download, swagger_spec, swagger_ui) or to call `require_user`,
+  `require_user_from_token`, `require_user_with`, `require_user_allowing_paused` or `require_admin`, directly or through a
+  helper that does (`customer_action`, `require_prometheus_auth`, each itself checked). A name of the public list that is
+  no longer routed fails too, so the list cannot grow stale. Self-test: `the_authentication_scan_sees_a_missing_call`.
+  **Red on the old code:** with `admin_vacuum_metrics` calling a wrapper (`authz(..)`) instead of `require_admin`, the
+  scan test fails naming that handler (run in the mutated build of this batch). The scan is a source scan: it proves the
+  call is there, not that its answer is used; the sweep proves the answer for the routes it reaches.
+- **`/me` `platformPaused` for the frontend: NOT done, owed.** Adding `platformPaused: bool` to `AuthMeResponse` changes
+  the swagger document (pin 100751 B, sha256 `77007a05ba15c09d9203703e42efdc8c359c90554d1b4cf170c16faa8dccb383` LF-normalised) and the
+  `auth/me` snapshots; that is a conscious pin update with a frontend change beside it, not a drive-by of this batch.
+  The frontend still cannot show the paused state.
+
 ### A platform admin cannot block, delete or re-role another platform admin (VEZHA-88)
 
 **Decision: an orchestrator default of berserk run 1 (rulebook 0.22), PENDING THE OWNER'S VETO.** Until VEZHA-88 the
@@ -4879,6 +4912,42 @@ in-memory path (which has no such read) proves the call. Kept, not removed (defe
 the rule); an owner can drop them. The `AND is_admin = FALSE` of the DELETE statement removed on its own -> RED:
 `a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays` (the round-1 planted failure covered the block
 statement; the role statement's clause was not mutated in round 2).
+
+#### BERSERK fix batch 2 (VEZHA-88, with VEZHA-80): block and delete hold the role lock
+
+**The race (TL review, MAJOR).** `customer_action` took the per-customer lock; `update_user_role` takes the
+process-wide `ROLE_CHANGE_LOCK`: two different locks. A block or delete of X parked in its Keycloak call while another
+admin promoted X through the role API left Keycloak ahead: Keycloak disabled / deleted X, the row UPDATE (`AND is_admin =
+FALSE`) matched nothing, the answer was 403, and nothing compensated, for a user the database already treated as an admin.
+
+**The fix (the simplest that closes it, Keycloak-first order and every code and text kept).** Block and delete also take
+`ROLE_CHANGE_LOCK`, right after the per-customer lock and before the peer-admin guard, and hold it for the whole action
+(Keycloak call and row write). A promotion through the role API holds the same lock across its own Keycloak call and
+write, so the two are one at a time, in either order. **Lock order (documented at both places):** the per-customer lock
+FIRST, `ROLE_CHANGE_LOCK` SECOND; `change_user_role` takes only the second, unblock only the first (it needs no guard),
+so no path takes them in the other order and there is no cycle. Cost: a block or delete now waits for an in-flight role
+change of ANY user and the other way round (they are rare, admin-only, and a role change is two short Keycloak calls).
+The one promotion outside the lock is the token sync (the stored flag follows the target's own admin claim at its next
+request): that path stays covered by the `AND is_admin = FALSE` clause and the re-ask of the guard, and by the
+existing `a_promotion_between_the_check_and_the_write_is_refused_and_the_row_stays` (whose comment now says so).
+
+**Test (DB tier):** `s2_vezha88::a_promotion_through_the_role_api_holds_block_and_delete_back_and_keycloak_is_never_ahead`,
+for block and delete, in both orders, ASSERTING THE KEYCLOAK SIDE. Order 1: the promotion parked in its Keycloak token
+call: the block / delete neither finishes nor reaches Keycloak (only the one parked token call is recorded), then after
+the release the promotion is 200, the block / delete is 403 `0x00080042`, NO `PUT` / `DELETE .../users/{id}` call reached
+the stub for the promoted user, the row is not blocked / deleted and is_admin stays true. Order 2: the block / delete
+parked in its user call: the promotion waits (no Keycloak call of it), then the block / delete is 204, exactly one
+disable / delete call, the row is blocked / deleted, and the promotion that follows is a whole action of its own (block:
+200 with the role mapping call AFTER the disable; delete: 404 and no role mapping call). **Red on the old code:** with
+the new `ROLE_CHANGE_LOCK` line made inert the test fails in order 1 ("only the parked token call of the promotion":
+the block's own token call was recorded too, 2 calls instead of 1, and with it released the block would go on to disable
+the promoted user); proved in one mutated build with the mutations of 84, 146 and 91 of this batch. Order 2 on the old
+code was not run on its own (the test stops at order 1 first); by the same missing lock the promotion would complete
+while the block is parked (more than the two recorded calls).
+
+**Still owes:** the unsynced IdP-only admin (stored flag not yet synced) can still be blocked or deleted, as documented
+by `a_refused_admin_carries_on_and_a_stale_admin_flag_decides_until_the_next_sync` (owner decision of VEZHA-88: an admin
+that exists only in Keycloak is unknown to us); `customer_action` is not spawned (see VEZHA-84 (a)).
 
 ### The cluster of a deleted customer is refused to its members (VEZHA-81)
 
@@ -5285,6 +5354,43 @@ statement-level fault; the same kind of read of `customer_is_actionable` is cove
 but the handler's own read has no pool-level fault that is deterministic while the sign-in works); the `pool.get()` of the update
 (`let _pool_guard = pool.get().await?`, reached only by a pool that dies between the read and the update); the second
 in-memory 404 (a race only).
+
+#### BERSERK fix batch 2 (VEZHA-84): the change survives a dropped request; one role name; owner decisions
+
+**(a) A client that disconnects after the Keycloak call.** `update_user_role` ran the Keycloak call and the store in
+the request future; axum drops that future when the client goes away, so Keycloak could be ahead (the role granted) with
+nothing stored. After the self-demotion check the handler now hands the rest to `change_user_role` and runs it with
+`tokio::spawn`, awaiting the `JoinHandle`: the task runs to its end (Keycloak, then the store, then the lock released)
+whatever happens to the request. A task that panics answers 500 `0x00080043` `failed to update user role`
+(`codes::ERR_ROLE_CHANGE_TASK_FAILED`, new, logged). No other behaviour, code or text changed; the order is still
+Keycloak first. Test (plain tier, in-memory app): `s2_vezha84::a_request_dropped_after_the_keycloak_call_started_still_stores_the_role`
+parks the Keycloak token call in the stub, DROPS the request future while it is parked, releases it, and asserts the role
+mapping call reached the stub, the stored flag becomes true, and the next role change is served (the lock was released).
+**Red on the old code:** with the spawn replaced by an inline await the test fails at its 10 s wait ("the role was
+granted in Keycloak but never stored: the work died with the request"). Not done: `customer_action` (block / unblock /
+delete, VEZHA-80) has the same shape (Keycloak, then the row) and is NOT spawned; a dropped block leaves Keycloak
+disabled with the row unblocked until a retry (the retry works: both calls are idempotent). Owed, a follow-up of the same
+size.
+
+**(b) One literal.** `verify_admin_role` compared the realm roles with the literal `"platform-admin"`; it now reads
+`PLATFORM_ADMIN_REALM_ROLE`, the constant `keycloak_set_platform_admin_role` writes, so the claim that is read and the
+role that is written cannot drift apart. No behaviour change (the source-scan tests stay green).
+
+**Owner decisions (stated plainly; NOT changed by this batch):**
+
+1. **Rights of the `vezha-service` client.** The role change is made through the Keycloak admin API with the service
+   account of that client; it needs realm-management rights to view the realm roles (`view-realm`), map them to users
+   (`map-roles`) and manage users (`manage-users`), or an equivalent composite. Without them the change answers the
+   identity-provider failure (`0x00010030`..`0x00010035`) and stores nothing. Whether the rights are granted is
+   an operator's decision on the live realm; this repository neither checks nor sets them.
+2. **Token lag.** The stored flag is overwritten by the admin claim of the user's NEXT token (the claim wins at every
+   request of that user): a promotion or demotion stored here flips back if the target's current token still carries the
+   old claim, until the target refreshes it (up to the token lifetime). The role route does not invalidate tokens.
+3. **No API path demotes a peer admin.** Another platform admin is refused (VEZHA-88, 403 `0x00080042`) in both
+   directions; an admin who is one only through the stored flag, or whose role must be removed, is demoted in Keycloak
+   itself by an operator. Self-demotion stays refused (400 `0x0008001D`).
+4. **Live Keycloak is unverified.** Every test runs against the stub or a one-shot server; the role calls were never
+   exercised against a real Keycloak realm in this run (paths, the 204 on an already-held role, the representation shape).
 
 ### Customer block / unblock / delete ask Keycloak first (VEZHA-80)
 
@@ -10268,6 +10374,41 @@ server's flag or licence). Written instead, and honest about it: `an_open_tunnel
 the same server refuses a NEW open with `0x000B000F`; a paused caller ends it: `End`); the `Keep` lines are the ones to
 flip the day the recheck learns the server's state. This is a FINDING for the owner (a session opened before the pause
 keeps running), not a defect of the test.
+
+#### BERSERK fix batch 2 (VEZHA-146): the watchdog asks the server's gate too
+
+The TL review found the gap above a MAJOR defect (a session opened before the pause or the licence lapse kept
+running), and it is closed. `ask_the_session_gates` (the `SessionRecheck::RemoteControl` arm: the terminal, VNC and
+docker exec tunnels and the history stream that uses their gate) now asks `require_remote_session_allowed` after the
+Admin gate answered `Ok`: the SAME function the upgrade calls (no copy, no second predicate), so the paused flag
+(`0x000B000F`) and the effective licence (`0x000B0010`, the one resolver of the agent handshake) end the session at
+the next tick (`WS_REAUTH_INTERVAL`, 60 s). Both refusals are 403 and so an `End`. A lookup that FAILS is the gate's 503
+(`0x000B0011` or the pool's) and, as for every failed lookup of a tick, is a `Keep` with `answered = false`: the
+unanswered-tick limit semantics (`UnansweredTicks`, VEZHA-214) are untouched, and a tunnel is exempt from that limit
+as ever (`holds_admin_authority`). Cost: two more statements per tunnel and tick (the paused flag, the licence; the
+count of queries in the doc of `WS_REAUTH_INTERVAL` says so). No account is exempt, as at the upgrade.
+
+Test: `s2_round2::an_open_tunnel_is_not_ended_when_its_server_is_paused_later_the_documented_gap` is renamed
+`an_open_tunnel_ends_at_the_next_tick_when_its_server_is_paused_or_loses_its_licence` (DB tier) and asserts the opposite
+of the gap on one tunnel, tick by tick: open on a licensed, unpaused server -> `Keep`; the server paused -> `End`;
+unpaused -> `Keep` again (the End was the pause's); the licence assignment deactivated -> `End`; restored -> `Keep`;
+the licence table unreadable (renamed in the test's own database) -> `Keep` with `answered == false` (a failed lookup
+never ends the session); a paused caller still ends it (the control). **Red on the old code:** with the
+`require_remote_session_allowed` call replaced by `Ok(cluster_id)` the test fails at its first assertion (`left: Keep,
+right: End`, "the tunnel that was open before the pause ends at the next tick"); run in one mutated build together with
+the three mutations of VEZHA-88, 84 and 91 of this batch, restored afterwards.
+
+**The history stream is not a tunnel (found while doing this).** The historical-metrics SSE stream (VEZHA-220) used
+`SessionRecheck::RemoteControl` as its recheck, but its route never asked the paused / licence gate at its start. With
+the licence gate inside `RemoteControl` a history of a server without a licence (the Free level) would have been cut at
+its first tick. So the history stream has its own variant, `SessionRecheck::AdminHistory` (the Admin gate alone, as
+before; `holds_admin_authority` and `admin_withdrawn` treat it as `RemoteControl`), and `RemoteControl` is only the
+terminal, VNC and docker exec tunnels. `db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree` now compares the
+route's gate with `AdminHistory`, and the renamed test above asserts a paused server does not cut an `AdminHistory`
+session.
+
+Still open (unchanged, not this batch): an ingest mode of `Ignore` on its own does not refuse; service / container
+control and prune are not gated; the in-memory mode checks the store's paused flag only (no licence, as at the upgrade).
 
 ### Licence assignment: no gap day (VEZHA-76)
 
