@@ -13382,7 +13382,7 @@ TL items folded in: (1) the source pin of `path_rejection.rs` now scans every sp
 diff in `agent/`, `proto/`, `stack/`).
 
 **Findings.**
-- **F1 (low, not fixed): a segment that is not UTF-8 (`%FF`) in a String path parameter of the ~80 routes that did not move to
+- **F1 (low, CLOSED at stage 1 of run 2 by the VEZHA-64 envelope layer, see the last section; text as of the QA): a segment that is not UTF-8 (`%FF`) in a String path parameter of the ~80 routes that did not move to
   `ApiPath` is answered by axum itself: `400 text/plain`, `Invalid URL: Invalid UTF-8 in `cluster_id``** (95 cells,
   e.g. `GET /api/clusters/%FF`). No parser text, no value, but a framework text naming a parameter, and not the JSON envelope; the
   anonymous caller still gets the 401 (the layer). Fix, when wanted: take the String routes through `ApiPath` as well (they call
@@ -13403,3 +13403,89 @@ diff in `agent/`, `proto/`, `stack/`).
 **Gates (Linux container).** fmt clean; clippy 153 warnings in 24 groups (no new group; baselines untouched); plain tier
 `cargo test --workspace --locked` 1638 passed (floor 1490); DB filters `http_characterization_streaming_tests`, `auth_first`,
 `http_characterization_tests` (4 threads) 238 passed.
+
+## BERSERK run 2 stage 1: the merged tree builds, the build gate is green (rulebook 0.22)
+
+Branch `berserk2-stage1` (the run branch, `d3451b32` = `156c25d8` + VEZHA-64, VEZHA-151, VEZHA-198 written fast without tests) merged with
+`main` at `23e2cfef` (VEZHA-65, VEZHA-161, VEZHA-189, VEZHA-193). The two lines conflicted semantically, not only textually. This
+section is the evidence of stage 1; the coverage the berserk tickets owe (their BERSERK DEBT lists) is stage 2, the drift and duplicate
+pass is stage 3.
+
+### Merge conflicts and how each was resolved
+
+| File | Conflict | Resolution |
+|---|---|---|
+| `TESTING.md` | both sides appended sections at the end | both kept, in order: the berserk sections (VEZHA-64, 151, 198), then main's (VEZHA-161, 193, 189); the decision 6 row of VEZHA-64 got the renumbered codes |
+| `src/codes.rs` | both added a `0x00FF` block (`ERR_PATH_EXTRACTOR_MISMATCH = 0x00FF000E` and `ERR_REQUEST_REJECTED_BAD_REQUEST = 0x00FF000E`) | VEZHA-189 keeps `0x00FF000E`; the VEZHA-64 family is renumbered (next section); the `0x000A` block (metrics) is kept |
+| `snapshots/streaming/{live_telemetry,services,terminal}_invalid_server_id.snap` | VEZHA-64 had recorded the text/plain refusal as the envelope `0x00FF000E` "the request could not be read"; VEZHA-189 records `400 {"code":"0x00FF0006","error":"invalid uuid"}` (`ApiPath`) | the semantic of VEZHA-189 wins (main's text): a bad uuid in the path is `0x00FF0006` and the envelope layer must leave it alone (below); the three snapshots are main's |
+| `src/auth_first.rs`, `main.rs`, `auth_first_tests.rs`, `auth_first_qa_tests.rs`, `http_characterization_streaming_tests.rs`, `client_ip_tests.rs` | merged without a textual conflict; reviewed for the semantics | see the composition below; `main.rs` mounts `ApiPath` on the 27 handlers and the VEZHA-64 layer sits just outside the VEZHA-94 layer, as before |
+| `ci/baselines/test-floor.txt`, `src/swagger.json`, `snapshots/health_auth/swagger_spec.snap` | no conflict | the swagger document was NOT changed by `main` since `156c25d8` (checked with a diff of both files): the pin of VEZHA-198 stands, 101686 bytes, sha256 `397ccd2f1b8f69c2b16d2cd3616427e462e8636028c8cdba6ed24117fdaf79f9` (the snapshot and the pin test agree with the document on the merged tree: the plain tier is green); the floor was re-set (below) |
+
+### Code collision and the new codes
+
+`0x00FF000E` was defined twice: VEZHA-189 `ERR_PATH_EXTRACTOR_MISMATCH` (500 `internal error`, a handler whose path extractor does not
+fit its route) and VEZHA-64 `ERR_REQUEST_REJECTED_BAD_REQUEST` (400, the framework's extractor refusal as the envelope). VEZHA-189
+keeps `0x00FF000E`; the whole VEZHA-64 request-shape family was renumbered so that it stays contiguous and unique:
+
+| Meaning | On the run branch | Now |
+|---|---|---|
+| 400 an extractor (body, query, path) refused the request | `0x00FF000E` | `0x00FF0011` (`ERR_REQUEST_REJECTED_BAD_REQUEST`) |
+| 415 the content type is not the one the route reads | `0x00FF000F` | `0x00FF0012` (`ERR_REQUEST_REJECTED_MEDIA_TYPE`) |
+| 422 the body is well-formed but does not fit | `0x00FF0010` | `0x00FF0013` (`ERR_REQUEST_REJECTED_UNPROCESSABLE`) |
+
+Every use was updated: `codes.rs`, `auth_first.rs` (through the constants), `auth_first_tests.rs`, `auth_first_qa_tests.rs`,
+`channel_config_qa_tests.rs`, `http_characterization_tests.rs` and the 30 snapshots that now record the envelope (the three streaming
+`invalid_server_id` snapshots are not among them: they are VEZHA-189's `0x00FF0006`). Highest code of the `0x00FF` family now:
+`0x00FF0013`; no other family collides (`0x00FF0001` to `0x00FF000E` are the pre-existing helpers and VEZHA-189's).
+
+### Composition of the two extractor mappings (one definition)
+
+`auth_first.rs` has ONE definition of an extractor refusal, in two parts: `is_framework_text_refusal` (a status of the extractor
+family with a `text/plain` body, written by axum) and the `ExtractorRefusal` mark that VEZHA-189's `ApiPath` puts on its JSON 400.
+`is_extractor_refusal` = text OR mark, and is what the VEZHA-94 layer reads (an anonymous caller still gets the route's own 401 for
+both kinds, so nothing of the API's shape is told before authentication). The VEZHA-64 envelope layer converts the framework text
+ONLY (`is_framework_text_refusal`, status 400 / 415 / 422; 413 and the upgrade refusals stay as they are), so the marked 400 of a bad
+uuid reaches an authenticated caller as `{"code":"0x00FF0006","error":"invalid uuid"}`, never wrapped a second time, and a body or
+query refusal on the same router is `0x00FF0011` / `0x00FF0012` / `0x00FF0013`. New plain test
+`auth_first_tests::the_marked_path_400_passes_the_envelope_layer_untouched` (the bad uuid answers `0x00FF0006`, the same URL without
+a credential answers 401, a malformed JSON body answers `0x00FF0011`).
+
+### Tests that the berserk decisions turned red, and what was done (each deliberately; none is a flake)
+
+| Test | Why it was red | Fix |
+|---|---|---|
+| plain `path_rejection_qa_tests::the_routes_that_parse_the_id_themselves_still_answer_axums_text_to_invalid_utf8_known_gap` (VEZHA-189 QA finding F1, which pinned that the String routes answer axum's `Invalid UTF-8` text) | the gap is CLOSED by the VEZHA-64 envelope layer: the 95 cells now answer `400 {"code":"0x00FF0011","error":"the request could not be read"}`; the test failed by design ("the gap is closed: assert `offenders.is_empty()`") | renamed `the_routes_that_parse_the_id_themselves_answer_json_to_invalid_utf8`: asserts no offender and pins the envelope of `GET /api/clusters/%FF/members`. F1 of the VEZHA-189 QA section below is therefore closed |
+| DB `auth_db_outage_tests::db_with_a_healthy_database_the_decisions_are_unchanged` | `/metrics` for an ordinary signed-in user is now 403 `0x000A0004` (VEZHA-64 decision 1) | the ordinary user on the metrics route is expected 403 `0x000A0004`, the admin 200 |
+| DB `auth_db_outage_tests::db_token_routes_issue_nothing_while_the_status_cannot_be_read` | the login request carried a fixed e-mail; the e-mail must now be the identity the IdP answers for (VEZHA-64 decision 3), so the login answered 401 before the status check and "the fault must have happened" failed | the four token requests are built for the account under test (`fn(&str) -> TestRequest`) |
+| DB `http_characterization_admin_tests::s2_vezha91::the_sign_in_family_lets_a_paused_user_in_and_the_next_request_is_refused`, `http_characterization_clusters_tests::vezha70::{an_ordinary_request_accepts_nothing_and_every_token_route_accepts, a_sign_in_without_a_verified_email_leaves_the_invitation_for_a_verified_one}` | same login e-mail mismatch: 401 `0x00010019` | the login request uses the e-mail of the `TokenSpec` / fixture user the stub issues |
+| DB `http_characterization_admin_tests::every_boundary_of_a_licence_duration_is_answered_and_none_panics` | pinned the serde text/plain 422 | pins the envelope `0x00FF0013` `the request body does not fit the route` and that neither the serde text nor the value is in the answer (every boundary value and the absent field) |
+| DB `http_characterization_admin_tests::vezha82::the_attach_answers_the_documented_refusals_and_leaves_no_row` | pinned "no code" for the extractor refusals of the attach | 400 `0x00FF0011`, 422 `0x00FF0013`, 415 (no body) `0x00FF0012` for owner, cluster admin and platform admin |
+
+The VEZHA-189 QA note "N4: a missing or ill-typed JSON body is still a 415 / 422 text/plain for a valid caller, by design of VEZHA-94"
+is superseded by VEZHA-64 decision 6: it is the envelope since this merge.
+
+### Floors set (ci/baselines/test-floor.txt, `FLOOR_SLACK=0`)
+
+`plain 1668` (was 1665 on `main`; the berserk tickets and this stage add tests) and `db 1256` (unchanged: the 1256 `#[ignore]`d tests of
+the tree, all passed). `agent 147` is untouched.
+
+### Stage-1 gates on the merged tree (container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres 18, `max_connections=100`)
+
+| Gate | Result |
+|---|---|
+| `cargo build --tests --workspace --locked` | clean, no warning (first build of the merged tree compiled without an error) |
+| `cargo fmt --all --check` | clean |
+| `scripts/ci/clippy-gate.sh backend` (no refresh) | 150 warnings in 23 groups (limit 155 / 24), nothing new relative to the baseline; eight groups improved, baselines not refreshed |
+| `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` | 1668 passed, 0 failed, 1256 ignored |
+| `FLOOR_SLACK=0 scripts/ci/backend-tests.sh db` (the whole tier, no rebuild while it ran) | see the line below |
+| frontend `npm ci`, `npm run test:ci`, `npm run build` (node 24, volume `b2d198-nm`) | 76 files, 1090 tests passed; the production build succeeds (the CommonJS warnings of jspdf / html2canvas are old) |
+| `check-toolchain-pin`, `check-ci-guards`, `test-backend-tests`, `test-unused-deps`, `test-verify-action-pins`, `test-toolchain-pin`, `test-agent-tests` | all OK |
+| `scripts/ci/agent-tests.sh` | 147 passed (floor 147), the agent is untouched |
+
+### What stage 2 and stage 3 still owe
+
+Stage 2 (coverage): the tests the three berserk tickets owe, as listed in their own "BERSERK DEBT" sections above (VEZHA-64, VEZHA-151,
+VEZHA-198: they were written without tests; this stage only repaired the tests their decisions turned red and added the one composition
+test). Stage 3 (drift and duplicates): the `is_text_refusal` helper of `auth_first_qa_tests` and the `leaks` helper both test for an
+extractor's text and are copies of the definition that now lives in `auth_first.rs`; the swagger document does not describe VEZHA-193's
+`0x00080096` 400 of the customer list nor VEZHA-189's 400 `invalid uuid` on the converted routes (it was re-recorded for VEZHA-198 only).
