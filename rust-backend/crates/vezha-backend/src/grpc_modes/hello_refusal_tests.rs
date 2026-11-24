@@ -470,7 +470,7 @@ fn the_identity_check_spends_the_same_work_on_every_branch() {
             + start;
         &GRPC_MODES_SOURCE[start..end]
     };
-    let body = function_body("fn check_identity_proof(");
+    let body = function_body("fn check_proof_kind(");
     assert!(
         !body.contains("return") && !body.contains("?;") && !body.contains(".await"),
         "no early exit in the check: {body}"

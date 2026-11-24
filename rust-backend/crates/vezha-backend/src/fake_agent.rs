@@ -448,11 +448,33 @@ impl Enrollment {
         pool: crate::PgPool,
         guard: Option<Arc<crate::grpc_modes::EnrolmentGuard>>,
     ) -> Enrollment {
+        Self::start_full(state, pool, guard, None).await
+    }
+
+    /// An Enrollment replica with a Redis connection (the shared layer of the replay memory of
+    /// the renewal proofs, VEZHA-178 TL F7: the test's [`crate::redis_stub::RedisStub`]).
+    pub(crate) async fn start_with_redis(
+        state: &AppState,
+        redis: redis::aio::ConnectionManager,
+    ) -> Enrollment {
+        let pool = state
+            .business_db
+            .clone()
+            .expect("the enrollment server needs the business database");
+        Self::start_full(state, pool, None, Some(redis)).await
+    }
+
+    async fn start_full(
+        state: &AppState,
+        pool: crate::PgPool,
+        guard: Option<Arc<crate::grpc_modes::EnrolmentGuard>>,
+        redis: Option<redis::aio::ConnectionManager>,
+    ) -> Enrollment {
         let mut runtime = crate::grpc_modes::GrpcRuntimeState::new(
             pool,
             state.agent_hub.clone(),
             None,
-            None,
+            redis,
             None,
         );
         // Without a guard of the caller's the server runs as it did when VEZHA-165 pinned it: a
@@ -656,6 +678,15 @@ impl EnrollmentClient {
         request: grpc::MintCertRequest,
     ) -> Result<grpc::MintCertResponse, tonic::Status> {
         self.unary("/vezha.v1.Enrollment/MintCert", request).await
+    }
+
+    /// `AcknowledgeIdentityRotation` (VEZHA-181).
+    pub(crate) async fn acknowledge_identity_rotation(
+        &self,
+        request: grpc::AcknowledgeIdentityRotationRequest,
+    ) -> Result<grpc::AcknowledgeIdentityRotationResponse, tonic::Status> {
+        self.unary("/vezha.v1.Enrollment/AcknowledgeIdentityRotation", request)
+            .await
     }
 
     /// A unary call with raw request bytes on any path; the answer is the raw

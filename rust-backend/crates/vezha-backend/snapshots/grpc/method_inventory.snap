@@ -6,10 +6,12 @@ is a bidirectional stream called here with ONE empty message.
 Enrollment/JoinWithOtp on the enrollment server: InvalidArgument [0x000C000C] invalid cluster_id
 Enrollment/ReconnectWithOtp on the enrollment server: InvalidArgument [0x000C000C] invalid server_id
 Enrollment/MintCert on the enrollment server: Unauthenticated [0x000C0004] Invalid bootstrap token
+Enrollment/AcknowledgeIdentityRotation on the enrollment server: InvalidArgument [0x000C000C] invalid server_id
 AgentControl/AgentStream on the enrollment server: Unimplemented 
 an unknown method, the standard health service and server reflection on the enrollment server: Unimplemented / Unimplemented / Unimplemented
 Enrollment/JoinWithOtp on the ingress server: Unimplemented 
 Enrollment/ReconnectWithOtp on the ingress server: Unimplemented 
 Enrollment/MintCert on the ingress server: Unimplemented 
+Enrollment/AcknowledgeIdentityRotation on the ingress server: Unimplemented 
 AgentControl/AgentStream on the ingress server: InvalidArgument [0x000C0005] missing payload
 an unknown method, the standard health service and server reflection on the ingress server: Unimplemented / Unimplemented / Unimplemented

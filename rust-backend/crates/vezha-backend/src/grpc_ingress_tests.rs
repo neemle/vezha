@@ -68,6 +68,8 @@ mod berserk_s2g2_tests;
 mod enrolment_audit_tests;
 mod geo_fail_closed_tests;
 mod geo_refresh_tests;
+mod identity_rotation_tests;
+mod identity_rotation_fix_tests;
 mod ingest_mode_tests;
 mod ip_stick_qa_tests;
 mod ip_stick_review_tests;
@@ -85,6 +87,7 @@ const SNAPSHOTS: &[&str] = &[
     "enrollment_join_matrix",
     "enrollment_reconnect_matrix",
     "enrollment_mint_matrix",
+    "enrollment_mint_renewal_matrix",
     "enrollment_certificate",
     "enrollment_persisted_rows",
     "enrollment_error_oracle",
@@ -223,16 +226,16 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY HIGH (a misleading control, tied to VEZHA-158: the committed stack.yml has no client-certificate TLS option for the ingress router, code reading). The agent certificate MintCert issues (30 days, CN and SPIFFE URI of the server, client-auth) is not used by anything in this code: both servers are plain h2c, no client certificate is requested or checked, no forwarded-certificate header is read, and nothing can revoke a certificate (no CRL, deleting the server revokes nothing; the CA is a 10-year key kept in the `ca_credentials` table). Identity rests on the server id and the optional HMAC alone. Proof: test (no TLS, headers ignored), code reading (no revocation) (VEZHA-177)",
     ),
     (
-        "enrollment_mint_matrix / code reading (agent/src/grpc/stream.rs try_renew_cert)",
-        "SEVERITY MEDIUM (certificate renewal can never succeed). MintCert accepts only a bootstrap token that an OTP join or reconnect issued and that this process remembers, once. The agent's renewal (`try_renew_cert`, code reading, agent side) builds its token as `<server id>:<random uuid>` and calls MintCert, which refuses every such token (`Unauthenticated [0x000C0004]`, the random-suffix row of the mint matrix): a certificate near its 30-day expiry cannot be renewed and the agent keeps the old one; nothing at the ingress checks the certificate, so it goes unnoticed. Proof: snapshot (the refusal), code reading (the agent's token) (VEZHA-178)",
+        "enrollment_mint_renewal_matrix / an_acknowledged_rotation_retires_the_old_secret_and_the_new_one_authenticates / enrollment_mint_matrix / code reading (agent/src/grpc/stream.rs try_renew_cert)",
+        "SEVERITY LOW (was MEDIUM; FIXED by VEZHA-178 / VEZHA-181, rust-backend/TESTING.md `## VEZHA-178 / VEZHA-181`: a renewal is a MintCert with no token and a proof of the CURRENT identity secret (`enrollment_mint_renewal_matrix`), the agent builds it (`agent/src/grpc/renewal.rs`); what is left: a legacy server WITHOUT a secret cannot renew, its first secret still comes only from an admin reconnect OTP, and nothing checks the certificate until VEZHA-177). WHAT IT WAS: (certificate renewal can never succeed). MintCert accepts only a bootstrap token that an OTP join or reconnect issued and that this process remembers, once. The agent's renewal (`try_renew_cert`, code reading, agent side) builds its token as `<server id>:<random uuid>` and calls MintCert, which refuses every such token (`Unauthenticated [0x000C0004]`, the random-suffix row of the mint matrix): a certificate near its 30-day expiry cannot be renewed and the agent keeps the old one; nothing at the ingress checks the certificate, so it goes unnoticed. Proof: snapshot (the refusal), code reading (the agent's token) (VEZHA-178)",
     ),
     (
         "a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out / five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused",
         "SEVERITY HIGH. A reconnect OTP (6 digits, 10 minutes, five guesses since VEZHA-165) is enough to take over an ALREADY ENROLLED server that has an identity secret: whoever HOLDS a code gets a bootstrap token, MintCert issues a certificate and a NEW identity secret and replaces the stored one, so the real agent's secret stops working (`Identity proof required`) and only the attacker authenticates. The code is not bound to the agent, so reading it off the screen or having it passed on is enough; guessing it (a window of 41 codes around the real one, which opened it before VEZHA-165) is now refused after five guesses. The only input besides the code is the server id. Proof: test (VEZHA-179)",
     ),
     (
-        "code reading (grpc_modes.rs mint_cert)",
-        "SEVERITY LOW. MintCert writes the new identity secret to `servers.identity_secret` BEFORE the response that carries it is sent: a response lost on the way leaves the agent with its old secret and the server with a new one, so the agent can no longer authenticate until a new reconnect OTP is made, and the bootstrap token that would retry is already consumed. Proof: code reading only (the response cannot be dropped deterministically in process) (VEZHA-181)",
+        "an_acknowledged_rotation_retires_the_old_secret_and_the_new_one_authenticates / code reading (grpc_modes.rs mint_cert)",
+        "SEVERITY LOW (was LOW; FIXED for the RENEWAL by VEZHA-181: the new secret is PENDING until the agent acknowledges it or signs a Hello with it, the old one stays valid, `a_lost_renewal_answer_promotes_nothing_and_the_retry_gets_the_same_pending_secret`; still true for an ENROLMENT mint (a token from an OTP join or an admin reconnect: the secret is current at once, a lost answer there needs a new OTP, as before)). WHAT IT WAS: MintCert writes the new identity secret to `servers.identity_secret` BEFORE the response that carries it is sent: a response lost on the way leaves the agent with its old secret and the server with a new one, so the agent can no longer authenticate until a new reconnect OTP is made, and the bootstrap token that would retry is already consumed. Proof: code reading only (the response cannot be dropped deterministically in process) (VEZHA-181)",
     ),
 ];
 
@@ -1913,6 +1916,7 @@ async fn enrol(world: &World, client: &EnrollmentClient, cluster: &str) -> Enrol
     let mint = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect("mint the certificate");
@@ -1942,6 +1946,7 @@ async fn mint_row(
     let result = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: token.to_string(),
+            ..Default::default()
         })
         .await;
     let after = match server {
@@ -2117,6 +2122,7 @@ async fn enrollment_mint_matrix() {
                 client
                     .mint_cert(grpc::MintCertRequest {
                         bootstrap_token: token,
+                        ..Default::default()
                     })
                     .await
             })
@@ -2175,6 +2181,22 @@ async fn enrollment_mint_matrix() {
         rows.join("\n\n")
     );
     record("enrollment_mint_matrix", &world.norm().text(&text));
+}
+
+/// VEZHA-178 / VEZHA-181: the renewal by proof and the acknowledgement, row by row (the rows of
+/// the token mint above are unchanged: the old request shape is answered as before).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn enrollment_mint_renewal_matrix() {
+    identity_rotation_tests::renewal_matrix().await;
+}
+
+/// The two-phase rotation end to end: a renewal, an acknowledgement, and then only the NEW secret
+/// authenticates (VEZHA-181).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_acknowledged_rotation_retires_the_old_secret_and_the_new_one_authenticates() {
+    identity_rotation_tests::acknowledged_rotation_retires_the_old_secret().await;
 }
 
 #[tokio::test]
@@ -2491,6 +2513,7 @@ async fn enrol_again(client: &EnrollmentClient, server: Uuid, otp: &str) -> grpc
     client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: reconnect.bootstrap_token,
+            ..Default::default()
         })
         .await
         .expect("mint again")
@@ -2586,6 +2609,7 @@ async fn the_enrollment_error_messages_tell_an_attacker_nothing_about_which_chec
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token,
+                ..Default::default()
             })
             .await
             .expect_err("refused");
@@ -4767,6 +4791,7 @@ async fn a_bootstrap_token_is_valid_across_replicas_and_restarts() {
     client_2
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: joined.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect("replica 2 honours the token of replica 1");
@@ -4775,6 +4800,7 @@ async fn a_bootstrap_token_is_valid_across_replicas_and_restarts() {
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: joined.bootstrap_token.clone(),
+                ..Default::default()
             })
             .await
             .expect_err("a token is single use");
@@ -4798,6 +4824,7 @@ async fn a_bootstrap_token_is_valid_across_replicas_and_restarts() {
         .await
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: joined.bootstrap_token,
+            ..Default::default()
         })
         .await
         .expect("a new process honours the token issued before the restart");
@@ -4907,6 +4934,7 @@ async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on
     let reminted = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: reconnect.bootstrap_token,
+            ..Default::default()
         })
         .await
         .expect("mint again");
@@ -5014,6 +5042,7 @@ async fn the_otps_a_cluster_admin_mints_still_enrol_and_reconnect_and_a_viewer_o
     let minted = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect("mint the certificate");
@@ -5055,6 +5084,7 @@ async fn the_otps_a_cluster_admin_mints_still_enrol_and_reconnect_and_a_viewer_o
     let reminted = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: reconnect.bootstrap_token,
+            ..Default::default()
         })
         .await
         .expect("mint again");
@@ -6022,6 +6052,7 @@ async fn a_server_without_a_secret_that_was_never_seen_is_refused_like_a_wrong_p
     let mint = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect("mint the certificate");
@@ -7433,6 +7464,7 @@ async fn the_decode_text_layer_leaves_the_texts_of_the_handlers_alone() {
     let status = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: "never-issued".to_string(),
+            ..Default::default()
         })
         .await
         .expect_err("no such token");
@@ -12956,6 +12988,7 @@ async fn a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_a
     let reminted = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: bootstrap,
+            ..Default::default()
         })
         .await
         .expect("the attacker is issued a certificate and a new identity secret");
@@ -13015,6 +13048,7 @@ async fn a_bootstrap_token_expires_thirty_minutes_after_it_was_issued() {
     client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: young.bootstrap_token,
+            ..Default::default()
         })
         .await
         .expect("a token aged 29 minutes still works");
@@ -13029,6 +13063,7 @@ async fn a_bootstrap_token_expires_thirty_minutes_after_it_was_issued() {
     let status = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: old.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect_err("a token aged 31 minutes is refused");
@@ -14335,6 +14370,15 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "enrollment_mint_matrix",
             "the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_are_persisted",
             "a_bootstrap_token_is_valid_across_replicas_and_restarts",
+            "enrollment_mint_renewal_matrix",
+        ],
+    ),
+    (
+        "Enrollment",
+        "AcknowledgeIdentityRotation",
+        &[
+            "enrollment_mint_renewal_matrix",
+            "an_acknowledged_rotation_retires_the_old_secret_and_the_new_one_authenticates",
         ],
     ),
     (
@@ -14460,6 +14504,7 @@ fn every_rpc_of_the_enrollment_and_agent_control_services_is_covered_or_listed()
             "Enrollment/JoinWithOtp",
             "Enrollment/ReconnectWithOtp",
             "Enrollment/MintCert",
+            "Enrollment/AcknowledgeIdentityRotation",
             "AgentControl/AgentStream"
         ],
         "the services changed: cover the new method (and add it to COVERED_METHODS or UNCOVERED_BEHAVIOURS)"
@@ -14501,6 +14546,7 @@ fn every_rpc_of_the_enrollment_and_agent_control_services_is_covered_or_listed()
             ("JoinWithOtp", RpcShape::UNARY),
             ("ReconnectWithOtp", RpcShape::UNARY),
             ("MintCert", RpcShape::UNARY),
+            ("AcknowledgeIdentityRotation", RpcShape::UNARY),
             ("AgentStream", RpcShape::BIDIRECTIONAL),
         ]
     );

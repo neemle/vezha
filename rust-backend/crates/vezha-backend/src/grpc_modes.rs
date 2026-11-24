@@ -34,6 +34,7 @@ use crate::telemetry_ingest::TelemetryIngestStats;
 use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
 mod agent_frames;
+pub(crate) mod identity_rotation;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
@@ -4068,6 +4069,9 @@ pub async fn run_enrollment_server<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // VEZHA-181: pending identity secrets nobody asked about are expired (and audited) here; the
+    // task ends with the server.
+    let _sweeper = identity_rotation::spawn_sweeper(state.clone());
     let service = EnrollmentGrpcService { state };
     info!(%bind_addr, "enrollment mode started");
 
@@ -4369,7 +4373,15 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         &self,
         request: Request<grpc::MintCertRequest>,
     ) -> Result<Response<grpc::MintCertResponse>, Status> {
+        let peer = self.peer_key(&request);
         let payload = request.into_inner();
+        // VEZHA-178: a request without a bootstrap token that carries the fields of a proof is a
+        // RENEWAL (authorised by the agent's current identity secret). Every other request,
+        // including every request of a deployed agent (which sets the token and nothing else) and
+        // an empty one, takes the unchanged path below.
+        if identity_rotation::is_renewal_request(&payload) {
+            return self.do_renew_mint(&payload, peer.as_deref()).await;
+        }
         let token = payload.bootstrap_token.as_str();
         // The token is TAKEN here (single use under concurrency: one taker, whatever the number
         // of parallel calls) and goes back only when the database work below fails
@@ -4444,7 +4456,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
 
             // TASK-039-A residual — generate and persist a fresh 32-byte
             // HMAC secret. Returned to the agent in the response so it
-            // can sign every Hello with it. Rotated on every mint_cert.
+            // can sign every Hello with it. Set by an enrolment mint (current at once; an admin reconnect clears a pending rotation); a renewal is `do_renew_mint` (VEZHA-178 / 181).
             let identity_secret: [u8; 32] = {
                 use rand::RngCore;
                 let mut buf = [0u8; 32];
@@ -4467,7 +4479,10 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                     // while its cascade waits for the server's row (VEZHA-167 QA).
                     db.query_one(
                         "WITH upd AS ( \
-                           UPDATE servers SET identity_secret = $2 WHERE id = $1 \
+                           UPDATE servers SET identity_secret = $2, \
+                                              pending_identity_secret = NULL, \
+                                              pending_identity_expires_at = NULL \
+                             WHERE id = $1 \
                              AND (SELECT id FROM clusters \
                                   WHERE id = (SELECT cluster_id FROM servers WHERE id = $1) \
                                   FOR KEY SHARE) IS NOT NULL \
@@ -4514,6 +4529,8 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                 }),
                 serial: minted.serial_hex,
                 identity_secret_hex,
+                identity_secret_pending: false,
+                identity_pending_expires_at: None,
             })
         }
         .await;
@@ -4532,6 +4549,36 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                 Err(status)
             }
         }
+    }
+
+    async fn acknowledge_identity_rotation(
+        &self,
+        request: Request<grpc::AcknowledgeIdentityRotationRequest>,
+    ) -> Result<Response<grpc::AcknowledgeIdentityRotationResponse>, Status> {
+        let peer = self.peer_key(&request);
+        let payload = request.into_inner();
+        self.state
+            .within_db_bound(identity_rotation::acknowledge(
+                &self.state,
+                &payload,
+                peer.as_deref(),
+            ))
+            .await
+            .map(Response::new)
+    }
+}
+
+impl EnrollmentGrpcService {
+    /// The renewal mint (VEZHA-178 / VEZHA-181), see [`identity_rotation`].
+    async fn do_renew_mint(
+        &self,
+        payload: &grpc::MintCertRequest,
+        peer: Option<&str>,
+    ) -> Result<Response<grpc::MintCertResponse>, Status> {
+        self.state
+            .within_db_bound(identity_rotation::renew(&self.state, payload, peer))
+            .await
+            .map(Response::new)
     }
 }
 
@@ -4990,15 +5037,17 @@ async fn resolve_admission(
     // (it must not be told apart). A legacy hello proved nothing and remembers nothing. This
     // comes BEFORE the owner gate below: a replayed capture must not learn "cluster disabled"
     // (that answer is only for a hello whose proof is still fresh).
-    if matches!(identity, HelloIdentity::Proven)
-        && replay
-            .admit(
-                server_id,
-                &hello.identity_nonce_hex,
-                hello.identity_timestamp,
-            )
-            .await
-            .is_err()
+    if matches!(
+        identity,
+        HelloIdentity::Proven | HelloIdentity::ProvenPending(_)
+    ) && replay
+        .admit(
+            server_id,
+            &hello.identity_nonce_hex,
+            hello.identity_timestamp,
+        )
+        .await
+        .is_err()
     {
         log_identity_refusal(
             &UNKNOWN_SERVER_HELLO_WARN,
@@ -5012,6 +5061,23 @@ async fn resolve_admission(
     // the owner gate (VEZHA-163): before anything is written for this hello
     if !server_owner_may_run_agents(db, server_id).await? {
         return Ok((None, cluster_disabled_welcome()));
+    }
+    // VEZHA-181: the first proof with the pending secret of a renewal is its acknowledgement: the
+    // secret becomes the current one and the old one is retired. A promotion that finds nothing to
+    // promote (the pending secret expired or was replaced since the proof was checked) refuses
+    // the hello like a wrong proof; the agent's old secret, if it was not retired, is still good.
+    if let HelloIdentity::ProvenPending(secret) = &identity {
+        if !identity_rotation::promote(db, server_id, secret, identity_rotation::Via::Hello).await?
+        {
+            log_identity_refusal(
+                &UNKNOWN_SERVER_HELLO_WARN,
+                std::time::Instant::now(),
+                UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+                server_id,
+                IdentityCause::ProofMismatch,
+            );
+            return Ok((None, identity_refusal()));
+        }
     }
     // The policy (licence, pause, geo blocks) is decided BEFORE the hello is written to the
     // server row: a hello refused because its geo check cannot be made (VEZHA-161) leaves no
@@ -7061,11 +7127,18 @@ pub(crate) async fn verify_hello_identity(
 ) -> Result<HelloIdentity, Status> {
     let row = db
         .query_opt(
-            "SELECT identity_secret, last_seen_at IS NOT NULL AS seen FROM servers WHERE id = $1",
+            "SELECT identity_secret, last_seen_at IS NOT NULL AS seen, \
+                    CASE WHEN pending_identity_expires_at > now() \
+                         THEN pending_identity_secret END AS pending_secret \
+             FROM servers WHERE id = $1",
             &[&server_id],
         )
         .await
         .map_err(db_status)?;
+    // VEZHA-181: the live (unexpired) pending secret of a renewal, if there is one
+    let pending: Option<Vec<u8>> = row
+        .as_ref()
+        .and_then(|row| row.get::<_, Option<Vec<u8>>>("pending_secret"));
     let mut never_seen_without_secret = false;
     let (key, known): (Vec<u8>, bool) = match row {
         // no such server: the proof is checked against a fixed key, so that this branch does the
@@ -7096,12 +7169,32 @@ pub(crate) async fn verify_hello_identity(
     if identity_fields_too_long(hello) {
         return Ok(HelloIdentity::Refused(IdentityCause::FieldTooLong));
     }
-    match check_identity_proof(&key, known, server_id, hello, datetime::unix_now()) {
+    // VEZHA-178: a proof whose purpose slot is one of the labels of the enrolment calls was made
+    // for MintCert / AcknowledgeIdentityRotation, never for a stream: refused like a wrong proof
+    // (after the same work, so that nothing tells the answer apart).
+    let reserved = identity_rotation::is_reserved_purpose(&hello.session_id);
+    let now = datetime::unix_now();
+    match check_identity_proof(&key, known, server_id, hello, now) {
+        Ok(()) if reserved => Ok(HelloIdentity::Refused(IdentityCause::ProofMismatch)),
         Ok(()) => Ok(HelloIdentity::Proven),
         Err(IdentityCause::UnknownServer) if never_seen_without_secret => {
             Ok(HelloIdentity::Refused(IdentityCause::NoSecretNeverSeen))
         }
-        Err(cause) => Ok(HelloIdentity::Refused(cause)),
+        Err(cause) => {
+            // VEZHA-181: not the current secret; the pending one of a renewal that the agent has
+            // not acknowledged is tried next (the first proof with it promotes it). Only a server
+            // that has a live pending secret does this second computation.
+            match pending {
+                Some(pending)
+                    if known
+                        && check_identity_proof(&pending, true, server_id, hello, now).is_ok()
+                        && !reserved =>
+                {
+                    Ok(HelloIdentity::ProvenPending(pending))
+                }
+                _ => Ok(HelloIdentity::Refused(cause)),
+            }
+        }
     }
 }
 
@@ -7182,6 +7275,9 @@ fn identity_fields_too_long(hello: &grpc::Hello) -> bool {
 pub(crate) enum HelloIdentity {
     /// The server has a secret and the hello proved it.
     Proven,
+    /// VEZHA-181: the hello proved the PENDING secret of an unacknowledged renewal (the secret is
+    /// carried so that the promotion is compare-and-set on it). The caller promotes it.
+    ProvenPending(Vec<u8>),
     /// The server has no secret (a legacy agent): admitted without a proof.
     Legacy,
     /// Not proven; the cause is for the log, never for the peer.
@@ -7204,6 +7300,9 @@ pub(crate) enum IdentityCause {
     ProofMissing,
     TimestampOutsideWindow,
     ProofNotHex,
+    /// The session id has a `|` or the nonce is not exactly 32 lowercase hex characters
+    /// (VEZHA-178 TL F4), whatever the MAC says.
+    ProofMalformed,
     ProofMismatch,
 }
 
@@ -7220,6 +7319,7 @@ impl IdentityCause {
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",
             Self::ProofNotHex => "proof is not hex",
+            Self::ProofMalformed => "session id has a separator or the nonce is not 32 hex characters",
             Self::ProofMismatch => "proof does not match",
         }
     }
@@ -7238,14 +7338,65 @@ fn check_identity_proof(
     hello: &grpc::Hello,
     now_unix: i64,
 ) -> Result<(), IdentityCause> {
+    check_proof_kind(ProofKind::Hello, key, known, server_id, hello, now_unix)
+}
+
+/// Which call a proof was made for. The payload of the two differs in its FIRST field (VEZHA-178
+/// TL F4), so a proof made for one is no proof for the other whatever its other fields say: no
+/// Hello can ever form the payload of a renewal or an acknowledgement, and the other way round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProofKind {
+    /// The agent's Hello: `identity_v1|{server_id}|{session_id}|{nonce}|{timestamp}`.
+    Hello,
+    /// The enrolment calls of a rotation (`MintCert` renewal, `AcknowledgeIdentityRotation`):
+    /// `identity_mint_v1|{server_id}|{purpose}|{nonce}|{timestamp}`.
+    Enrolment,
+}
+
+impl ProofKind {
+    pub(crate) const fn prefix(self) -> &'static str {
+        match self {
+            Self::Hello => "identity_v1",
+            Self::Enrolment => "identity_mint_v1",
+        }
+    }
+}
+
+/// Whether the text of a proof's `session_id` slot and its nonce have the shape that makes the
+/// payload unambiguous and the nonce one value (VEZHA-178 TL F4): no `|` in the session id (the
+/// payload's separator: `a|b` + nonce `c` and `a` + nonce `b|c` would be one payload), and a nonce
+/// of exactly 32 LOWERCASE hex characters (what the agent sends: 16 random bytes as `{b:02x}`).
+/// The nonce is the replay memory's key, so `AB..` and `ab..` must not be two nonces.
+fn identity_proof_shape_ok(hello: &grpc::Hello) -> bool {
+    let nonce = hello.identity_nonce_hex.as_bytes();
+    !hello.session_id.contains('|')
+        && nonce.len() == 32
+        && nonce
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// [`check_identity_proof`] for a kind of call (see [`ProofKind`]); the work is the same for both.
+fn check_proof_kind(
+    kind: ProofKind,
+    key: &[u8],
+    known: bool,
+    server_id: Uuid,
+    hello: &grpc::Hello,
+    now_unix: i64,
+) -> Result<(), IdentityCause> {
     let fields_present = !hello.identity_hmac_hex.is_empty()
         && !hello.identity_nonce_hex.is_empty()
         && hello.identity_timestamp != 0;
     let in_window = now_unix.abs_diff(hello.identity_timestamp) <= IDENTITY_PROOF_WINDOW_SECS;
+    let shape_ok = identity_proof_shape_ok(hello);
 
     let payload = format!(
-        "identity_v1|{server_id}|{}|{}|{}",
-        hello.session_id, hello.identity_nonce_hex, hello.identity_timestamp,
+        "{}|{server_id}|{}|{}|{}",
+        kind.prefix(),
+        hello.session_id,
+        hello.identity_nonce_hex,
+        hello.identity_timestamp,
     );
     let expected = identity_mac(key, payload.as_bytes());
     let provided = hex::decode(&hello.identity_hmac_hex);
@@ -7266,6 +7417,8 @@ fn check_identity_proof(
         Err(IdentityCause::TimestampOutsideWindow)
     } else if provided.is_err() {
         Err(IdentityCause::ProofNotHex)
+    } else if !shape_ok {
+        Err(IdentityCause::ProofMalformed)
     } else if !matches {
         Err(IdentityCause::ProofMismatch)
     } else {
@@ -7544,6 +7697,9 @@ mod hello_refusal_tests;
 
 #[cfg(test)]
 mod policy_loop_bound_tests;
+
+#[cfg(test)]
+mod identity_rotation_sweep_tests;
 
 #[cfg(test)]
 mod message_limits_tests;

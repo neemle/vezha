@@ -175,6 +175,7 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
     let mint = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: token.clone(),
+            ..Default::default()
         })
         .await
         .expect("mint the certificate");
@@ -242,6 +243,7 @@ async fn a_full_enrolment_consumes_the_unified_code_and_writes_one_audit_row_per
     let again = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: reconnect.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect("mint again");
@@ -448,6 +450,7 @@ async fn a_refused_attempt_writes_no_audit_row_and_leaves_the_unified_row() {
     let unknown = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: format!("{total}:{}", Uuid::new_v4().simple()),
+            ..Default::default()
         })
         .await
         .expect_err("a token nobody issued");
@@ -464,6 +467,7 @@ async fn a_refused_attempt_writes_no_audit_row_and_leaves_the_unified_row() {
     let refused = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token,
+            ..Default::default()
         })
         .await
         .expect_err("a token of a server that does not exist");
@@ -529,6 +533,7 @@ async fn a_call_whose_audit_row_cannot_be_written_changes_nothing() {
     let status = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect_err("the row cannot be written");
@@ -548,6 +553,7 @@ async fn a_call_whose_audit_row_cannot_be_written_changes_nothing() {
     client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect("the token that came back mints");
@@ -606,6 +612,7 @@ async fn a_mint_whose_secret_cannot_be_stored_writes_no_audit_row() {
     let status = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token,
+            ..Default::default()
         })
         .await
         .expect_err("the secret cannot be stored");
@@ -893,6 +900,7 @@ async fn a_mint_audit_failure_by_constraint_gives_the_token_back_and_stores_no_s
     let status = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect_err("the row is rejected");
@@ -914,6 +922,7 @@ async fn a_mint_audit_failure_by_constraint_gives_the_token_back_and_stores_no_s
     let minted = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: join.bootstrap_token.clone(),
+            ..Default::default()
         })
         .await
         .expect("the returned token mints");
@@ -1051,6 +1060,7 @@ async fn a_mint_that_meets_a_cluster_deletion_takes_the_cluster_lock_first_and_n
             client
                 .mint_cert(grpc::MintCertRequest {
                     bootstrap_token: token,
+                    ..Default::default()
                 })
                 .await
         })

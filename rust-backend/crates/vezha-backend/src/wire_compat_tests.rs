@@ -346,6 +346,30 @@ fn requests() -> Vec<(&'static str, Vec<u8>)> {
             "enrol_mint_cert_request",
             grpc::MintCertRequest {
                 bootstrap_token: "bootstrap-token-fixture".to_string(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+        // VEZHA-178 / VEZHA-181 (additive): the renewal by proof and the acknowledgement. The
+        // fixtures above are unchanged (an old agent's bytes are what they were).
+        (
+            "enrol_mint_cert_renewal_request",
+            grpc::MintCertRequest {
+                bootstrap_token: String::new(),
+                server_id: SERVER.to_string(),
+                identity_hmac_hex: "ab".repeat(32),
+                identity_nonce_hex: "cd".repeat(16),
+                identity_timestamp: 1_800_000_000,
+            }
+            .encode_to_vec(),
+        ),
+        (
+            "enrol_acknowledge_identity_rotation_request",
+            grpc::AcknowledgeIdentityRotationRequest {
+                server_id: SERVER.to_string(),
+                identity_hmac_hex: "ab".repeat(32),
+                identity_nonce_hex: "cd".repeat(16),
+                identity_timestamp: 1_800_000_000,
             }
             .encode_to_vec(),
         ),
@@ -488,8 +512,28 @@ fn responses() -> Vec<(&'static str, Vec<u8>)> {
                 not_after: Some(timestamp(1_800_000_000)),
                 serial: "0a1b2c".to_string(),
                 identity_secret_hex: "ef".repeat(32),
+                ..Default::default()
             }
             .encode_to_vec(),
+        ),
+        (
+            "enrol_mint_cert_renewal_response",
+            grpc::MintCertResponse {
+                client_cert_pem: b"cert".to_vec(),
+                client_key_pem: b"key".to_vec(),
+                ca_chain_pem: b"chain".to_vec(),
+                not_before: Some(timestamp(1_700_000_000)),
+                not_after: Some(timestamp(1_800_000_000)),
+                serial: "0a1b2c".to_string(),
+                identity_secret_hex: "ef".repeat(32),
+                identity_secret_pending: true,
+                identity_pending_expires_at: Some(timestamp(1_700_086_400)),
+            }
+            .encode_to_vec(),
+        ),
+        (
+            "enrol_acknowledge_identity_rotation_response",
+            grpc::AcknowledgeIdentityRotationResponse { promoted: true }.encode_to_vec(),
         ),
     ]
 }

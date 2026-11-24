@@ -937,6 +937,7 @@ impl World {
 fn mint_request(token: &str) -> grpc::MintCertRequest {
     grpc::MintCertRequest {
         bootstrap_token: token.to_string(),
+        ..Default::default()
     }
 }
 

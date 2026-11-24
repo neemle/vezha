@@ -14,8 +14,15 @@ service Enrollment {
   // Reconnect an existing server using reconnect OTP
   rpc ReconnectWithOtp(ReconnectWithOtpRequest) returns (ReconnectWithOtpResponse);
 
-  // Mint a client certificate using bootstrap token
+  // Mint a client certificate using a bootstrap token (enrolment), or, for an agent that
+  // already has an identity secret, using a proof of that secret (renewal, VEZHA-178).
   rpc MintCert(MintCertRequest) returns (MintCertResponse);
+
+  // VEZHA-181: the agent tells the server that it received the identity secret a renewal
+  // issued (it proves it by signing with that new secret). Only then does the server retire
+  // the old secret. Additive: an agent that never calls it is not affected (the new secret
+  // is also promoted by the first Hello that is signed with it, and expires after 24 h).
+  rpc AcknowledgeIdentityRotation(AcknowledgeIdentityRotationRequest) returns (AcknowledgeIdentityRotationResponse);
 }
 
 message JoinWithOtpRequest {
@@ -44,7 +51,23 @@ message ReconnectWithOtpResponse {
 }
 
 message MintCertRequest {
+  // Enrolment: the token JoinWithOtp / ReconnectWithOtp issued. When it is non-empty the
+  // request is an enrolment and fields 2-5 are ignored (the shape of every deployed agent).
   string bootstrap_token = 1;
+
+  // ── VEZHA-178: renewal by proof of the CURRENT identity secret ──
+  //
+  // Set when bootstrap_token is empty. The proof is the one of the Hello (one scheme,
+  // HMAC-SHA256 hex over "identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}",
+  // keyed with the identity secret), with the session_id slot holding the fixed purpose
+  // label "mint_cert_v1" (so that a proof made for a Hello cannot be played here and the
+  // other way round). The timestamp must be within +-120 s of the server's clock and a
+  // nonce is accepted once. A server that has no identity secret (a legacy server) cannot
+  // renew this way: its first secret comes from an admin reconnect OTP.
+  string server_id = 2;
+  string identity_hmac_hex = 3;
+  string identity_nonce_hex = 4;     // 16 random bytes hex-encoded (32 chars)
+  int64  identity_timestamp = 5;     // Unix seconds
 }
 
 message MintCertResponse {
@@ -63,4 +86,29 @@ message MintCertResponse {
   // no proof" gap without requiring TLS termination at the backend
   // or Traefik passthrough.
   string identity_secret_hex = 7;
+
+  // ── VEZHA-181: two-phase rotation ──
+  //
+  // True on the answer to a renewal (a proof-authorised MintCert): identity_secret_hex is then
+  // a PENDING secret. The old secret stays valid until the agent calls
+  // AcknowledgeIdentityRotation (or signs a Hello with the new secret); an unacknowledged
+  // pending secret expires at identity_pending_expires_at. False (the default) on an
+  // enrolment: the secret is current at once, as before.
+  bool identity_secret_pending = 8;
+  google.protobuf.Timestamp identity_pending_expires_at = 9;
+}
+
+message AcknowledgeIdentityRotationRequest {
+  string server_id = 1;
+  // The proof of the Hello's scheme, keyed with the NEW (pending) secret, with the session_id
+  // slot holding the purpose label "mint_ack_v1".
+  string identity_hmac_hex = 2;
+  string identity_nonce_hex = 3;
+  int64  identity_timestamp = 4;
+}
+
+message AcknowledgeIdentityRotationResponse {
+  // True when the secret the agent proved is now the server's current secret (promoted by
+  // this call, or already promoted by an earlier one or by a Hello).
+  bool promoted = 1;
 }
