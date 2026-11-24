@@ -298,3 +298,27 @@ fn the_skip_is_logged_once_per_interval() {
     assert!(note(t0 + Duration::from_secs(601)), "one per interval");
     assert_eq!(logged.load(Ordering::Relaxed), 2);
 }
+
+// ---------------------------------------------------------------------------
+// F3: a self-serve registrant's address is not verified
+// ---------------------------------------------------------------------------
+
+/// The Keycloak user that a self-serve registration creates carries `emailVerified: false`
+/// (the registrant never proved the address; the VEZHA-70 invitation gate reads the claim), and
+/// nothing else about the representation changed.
+#[test]
+fn the_registered_keycloak_user_has_an_unverified_email() {
+    let payload = crate::keycloak_registration_payload("new@vezha.test", "New", "Person");
+    assert_eq!(payload["emailVerified"], serde_json::json!(false));
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "username": "new@vezha.test",
+            "email": "new@vezha.test",
+            "emailVerified": false,
+            "enabled": true,
+            "firstName": "New",
+            "lastName": "Person",
+        })
+    );
+}
