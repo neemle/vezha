@@ -15059,3 +15059,113 @@ compiler, not by reading: two `AdminServerRow` initialisers of the QA tests (`ip
 * Frontend (`node:24`, volume `b2d198-nm`): `npm ci`, `npm run test:ci` 82 files / 1169 tests passed, `npm run build` succeeded.
 * CI helper scripts run locally and green: `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh`, `test-unused-deps.sh`, `test-verify-action-pins.sh`.
 * Flake runs: `ip_stick_review_tests` (10 tests) and `ip_stick_qa_tests` (13 tests) run 12 times each in a row, 8 test threads, beside 24 busy-looping processes: 24 / 24 green.
+
+## VEZHA-206
+
+Audit data lifecycle: the retention worker, the cap on the stored command, the S3 export claim. Branch `run4-206` (from `02254453`, `refactor/backend-hexagonal` = `main`). No route,
+code, swagger or snapshot changed (route inventory and `swagger.json` are as they were: no re-record).
+
+**Code.** `audit_retention.rs` (the worker and its setting), `audit_command.rs` (the one helper that caps the stored command text), `metrics::audit_retention_deleted`, the call in
+`run_business_api`, one index in `BUSINESS_SCHEMA_SQL`, the terminal parser (`TerminalAuditCtx::take_line` / `ingest`) and the writer task of the terminal rows (`main.rs`).
+
+**Decisions.**
+1. *Retention worker in `business-api`.* It is the mode that has `AUDIT_DB_RETENTION_DAYS` in `stack/stack.yml` and the other background database worker (the Keycloak sync loop); the six
+   auxiliary modes only run NATS-driven workers (`spawn_aux_workers`), and `audit-export` has no arm (see the owner notes). There is no scheduler outside the application. First run 120 s
+   after the start, then every hour; after a run that hit its cap, in 60 s; after a failed run or a missing connection, in 5 min. The cutoff is the database's clock (`NOW()`).
+2. *The setting.* Unset or blank = 30 (the stack passes an empty value when the env file has none). `0` = off. A whole number 1..=36500 = that many days. ANYTHING else (negative, `+5`,
+   `30d`, `1.5`, `1e2`, a number over 36500 or over `u32`, non-ASCII digits) is INVALID and then retention is OFF (nothing is deleted) with one ERROR line at start: the rows are
+   evidence, so a typo must never delete. This follows the architecture handoff ("unparsable-negative disables"); the alternative, falling back to 30, would delete on a typo. No
+   value of the setting gives a cutoff later than now minus one day (`no_value_of_the_setting_gives_a_cutoff_later_than_one_day`).
+3. *Bounded.* One statement deletes at most `batch_rows` = 1000 rows (`WITH doomed AS (SELECT id ... ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED) DELETE ... USING doomed`, the
+   oldest first); a run makes at most `max_rows_per_run` = 100,000 / 1000 = 100 statements, with a 200 ms pause between two and a 60 s limit on each; a short batch ends the run. A run
+   that reaches the cap says `capped=true`; its backlog goes on in the next run (a first run on a table that never was pruned takes about `rows / 100,000` runs, one minute apart).
+   One log line per run (`audit retention run`, INFO: `retention_days`, `deleted`, `batches`, `capped`; `audit retention run failed` at WARN with the cause). The metric follows
+   `audit_write_failures`: a process-wide counter that is NOT in the scrape registry (a registry series would change the recorded `/metrics` snapshots).
+4. *Two replicas.* `FOR UPDATE SKIP LOCKED`: the second replica takes other rows or none, a row goes once, a statement that finds nothing changes nothing (`two_replicas_...`). A row held
+   by a cluster-deletion cascade or by another run is skipped, never waited for (`rows_held_by_another_transaction_...`). The cascade (`audit_log.cluster_id ... ON DELETE CASCADE`) is the
+   database's and is untouched.
+5. *Index (the one schema change).* `audit_log` had only `(cluster_id, created_at DESC)`, which does not serve a cutoff over all clusters: the batch would scan the table. Added
+   `CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log (created_at)` to `BUSINESS_SCHEMA_SQL` (the only migration mechanism of this codebase: the idempotent schema script
+   every business mode applies at start; no direct database mutation). On a large existing table `CREATE INDEX` takes a write lock on `audit_log` for the build (audit inserts wait; a
+   few seconds per million rows): see the owner notes.
+6. *The cap: 4096 characters, one row per line, REPLACING the cut-and-continue of VEZHA-156.* The stored text of a typed line is its first 4096 characters and `…[truncated N chars]`
+   (`N` = characters not stored). Characters, not bytes, and never inside a character (`audit_command::cap_audit_command`, `Cow`: no copy when within the cap). The parser keeps at most
+   4096 characters and a counter (the pending buffer stays bounded as before), the writer task applies the same helper again right before the INSERT, and the helper is idempotent
+   (a capped text is recognised by its exact marker after exactly 4096 characters, so the second application cannot cut the marker off; a text that only looks like a marker is cut).
+   VEZHA-156 (QA) had decided that a line over 8192 bytes becomes SEVERAL rows ("everything typed stays on the record"); that is gone: a 399,000-character paste is ONE row of
+   4096 characters and the marker, and the audit READ stays small (200 rows of at most about 4.2 KB; `tunnel_terminal_audit_stores_a_399000_character_line_capped_and_the_read_stays_small`).
+   Reasons: the ticket asks for it, a canonical tty line holds 4096 bytes (a longer line is not one command the shell reads), and the continuation rows were an unbounded row
+   count per paste. Cost: text beyond 4096 characters of ONE line is not on the record (the number of dropped characters is). Two side effects of the parser: leading blanks are not kept
+   (they were trimmed anyway), so padding in front of a command does not use the 4096; a backspace past the cap edits the counted characters first.
+7. *Other audit rows.* Only `TerminalCommand` carries typed text. The other writers store ids (`AgentEnroll`, `AgentReconnect`, `AgentCertMint`, licences, incidents, ...), a metric key or
+   name cut to 64 (`left(..., 64)`), a service name cut to 256, a container id cut to 128 (VEZHA-211/217), or a path (the integrity watch rows, `{"path": body.path}`, whose request
+   field is validated by the agent command builder, not capped at the audit write). The path rows are NOT capped here; recorded as an owner note, not changed.
+8. *Reads.* `GET /api/clusters/{id}/audit` is paged (default 50, at most `LIST_MAX_PAGE_SIZE` = 200 rows), so a read is 200 rows of at most ~4.2 KB for rows written from now on. Rows
+   written before this change keep their length (out of scope: VEZHA-204 remediation) and are still returned whole.
+9. *S3 export.* Nothing implements it. The README no longer claims it (the diagram node and edge, the feature line, the mode table; MinIO is shown as provisioned and unused). The
+   `audit-export` mode still exists as a health-check-only placeholder (its required env list is unchanged).
+
+**Tests** (every DB test is `#[ignore = "needs VEZHA_TEST_DATABASE_URL ..."]`, the convention of the DB tier; nothing else is ignored).
+* `audit_command_tests.rs` plain (14): 4095 / 4096 / 4097 boundary, the 399,000-character command, multibyte (2-byte at the cap, 3- and 4-byte at every offset around the boundary,
+  marker counts characters), exactly 4096 not copied, empty, idempotence, a fake marker still cut, the counted form, no overflow, bounded length for any shape. DB (1):
+  `the_writer_caps_a_line_that_reaches_it_uncapped`.
+* `terminal_audit_tests.rs` plain: the VEZHA-156 cut tests are rewritten for the one-row cap (cap 4096 / exact / one over / one under / 399,000 / a paste without newline stays at the cap /
+  blanks before a command do not use the budget / a blank run stores nothing / the count does not leak into the next line / backspace and Ctrl+C with the count). Removed on purpose:
+  `a_cut_line_still_audits_a_command_behind_a_long_benign_prefix` and the `the_cap_is_8_kib_...` pair (the continuation they pinned is gone, decision 6).
+* `http_characterization_streaming_tests.rs` DB: `tunnel_terminal_audit_truncates_a_line_over_the_cap_to_one_row_with_a_marker` (replaces `..._cuts_a_line_over_the_cap_and_keeps_every_byte`;
+  one frame, three frames, exactly the cap, a 1 MB paste), `tunnel_terminal_audit_stores_a_399000_character_line_capped_and_the_read_stays_small` (row bytes and the audit read), and the NATS
+  path test adjusted to the marker.
+* `audit_retention_tests.rs` plain (9): the setting (default, `0`, whole numbers, every invalid shape, no cutoff later than one day), the statement text (one bounded SKIP LOCKED batch,
+  one DELETE, no TRUNCATE), default bounds finite, the worker is started once and only inside `run_business_api`, the index is in the schema. DB (14): old deleted / recent kept (29 d and
+  31 d), the days setting moves the cutoff, batch size bounds the statement and the oldest go first, the per-run cap stops a run and the next goes on, a short batch is one statement and an
+  empty run is one statement, idempotent re-run (the id set is identical), cluster-delete cascade and retention leave each other alone, locked rows skipped not waited for, two replicas at
+  once (1500 rows deleted exactly once, no failure), one log line per run (and one WARN for a failed run), a killed connection is a failed run that deletes nothing, the index serves the
+  cutoff (`EXPLAIN` with sequential scans off), `0` and invalid settings start no worker and delete nothing (7 values), a valid / empty setting starts the worker which deletes.
+
+**Planted failures** (each mutated in production code, the named tests went red, restored; scratch sed script, not committed). A mutant was run with others of a disjoint effect in one
+build and the failing tests attributed by name; the ones that overlap were also run alone (marked "alone").
+| # | Mutation | Red tests |
+|---|---|---|
+| P1 | `nth(AUDIT_COMMAND_MAX_CHARS)` -> `nth(... - 1)` (off by one) | `a_command_of_exactly_4096_characters_is_stored_unchanged`, `..._4097_...`, the 399,000 test, the multibyte tests, the parser tests (exact cap, one over, paste, 399,000, backspace), the writer DB test, three streaming DB tests |
+| P2 | marker counts `kept[at..].len()` (bytes) instead of characters | `a_multibyte_command_is_counted_in_characters_not_bytes`, `the_marker_counts_the_characters_not_the_bytes`, `a_cut_never_lands_inside_a_character`, `a_text_that_only_looks_like_a_marker_is_still_cut`, the writer DB test (the ASCII terminal tests stay green: bytes = characters there, which is why the multibyte unit tests exist) |
+| P3 | idempotence removed (`if false && is_marker(..)`) | `capping_twice_is_the_same_as_capping_once` and the three streaming DB tests (the writer cut its own marker off again) |
+| P4 | parser cap removed (`if false {` for the `cmd_buf.len() >= CAP` check) | `a_paste_without_a_newline_keeps_the_pending_buffer_at_the_cap` (the buffer grows) |
+| P5 | writer-site cap removed | `the_writer_caps_a_line_that_reaches_it_uncapped` only (the parser still caps, so the relay tests stay green: that is why the writer test queues uncapped lines directly) |
+| P6 | cutoff inverted (`created_at > NOW() - ...`) | 11 of the 14 DB retention tests (old kept, recent deleted) and the statement-text test (the wiring test was red in the same build by P12) |
+| P7 | `LIMIT $2` -> `LIMIT 100000000` | `the_delete_statement_is_one_bounded_skip_locked_batch_by_created_at` and the batch / cap DB tests |
+| P8 | per-run cap ignored (`room` never reaches 0) | `a_run_makes_a_bounded_number_of_statements_and_the_cap_stops_it` |
+| P9 | an invalid setting falls back to 30 days instead of an error | `an_invalid_setting_is_an_error_and_never_a_number_of_days`, `zero_and_invalid_settings_start_no_worker_and_delete_nothing` (it started a worker which deleted the old rows) |
+| P10 | `0` -> `Days(0)` (cutoff now: "delete everything") | `zero_turns_the_retention_off`, `no_value_of_the_setting_gives_a_cutoff_later_than_one_day`, `zero_and_invalid_settings_start_no_worker_and_delete_nothing` |
+| P11 | `SKIP LOCKED` removed | `rows_held_by_another_transaction_are_skipped_not_waited_for` (the run waits; the 20 s bound fails it), the statement-text test |
+| P12 | the start removed from `run_business_api` | `the_worker_is_started_by_business_api_and_only_there` |
+| P13 | index renamed away in the schema | `the_schema_has_the_index_the_cutoff_needs`, `the_cutoff_statement_can_use_the_created_at_index` |
+| P14 | the batch deletes every row of the doomed rows' clusters (alone) | `a_cluster_deletion_cascade_and_the_retention_leave_each_other_alone`, `rows_older_than_the_retention_are_deleted_and_recent_ones_kept`, 8 more DB tests |
+| P15 | leading blanks kept (alone) | `blanks_before_a_command_do_not_use_the_budget`, `a_blank_run_over_the_cap_stores_nothing` |
+| P16 | backspace ignores the count (alone) | `backspace_edits_the_counted_characters_first_and_ctrl_c_clears_the_count` |
+
+**Gates** (Docker `vezha165-live:1`, target `/target/r4206`, disposable `pg.lite` `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), on the final tree:
+* `cargo fmt --check`: clean. Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups, the same as the tip it branched from (baseline file 171 / 26, not
+  refreshed; nothing new).
+* Plain tier: 1881 passed, 0 failed (1855 + 26: 14 + 9 + the net of the terminal parser tests); with `FLOOR_SLACK=25` it failed with "the floor lags" (+26 is over the slack), so the floor is
+  set to `plain 1881` in this commit.
+* Database tier (`scripts/ci/backend-tests.sh db`, 8 threads): 1333 passed, 0 failed, 510 s (1317 + 14 retention + 1 writer + 1 net streaming); floor set to `db 1333`. The last step of the
+  script (snapshot drift) cannot run `git` in the container of a worktree; `git status` on the host after the runs shows no snapshot file changed.
+* The new tests alone: `audit_command_tests` 14 + 1, `audit_retention_tests` 9 + 14, `terminal_audit_tests` 38, `tunnel_terminal*` 26 (DB), all green.
+
+**OWNER NOTES** (nothing here was changed; `stack/` is owner-only):
+1. `stack/stack.yml` still deploys `MODE: audit-export` (service `audit-export`, with `S3_*` env and the MinIO bucket); nothing in the backend exports anything (`spawn_aux_workers` has no arm
+   for it; the mode starts, answers health checks and idles). `stack/DEPLOY.md` says `audit-export` "Exports audit logs to S3 on schedule" (service table, line ~408), describes
+   `VEZHA_S3_AUDIT_BUCKET` as "S3 bucket for audit log exports" (line ~229) and `VEZHA_AUDIT_DB_RETENTION_DAYS` as "Audit record retention" (line ~233, now true). Decide: remove the service and
+   those lines, or commission an export. The README no longer claims it. The dev `docker-compose.yml` (service `audit-export`, port 5106) and `task.md` (requirement 7, "exports audit rows to
+   S3 daily; prunes DB retention") were left as they are: compose is configuration and `task.md` is the original requirement list, not documentation of what exists.
+2. `AUDIT_DB_RETENTION_DAYS=30` is now ENFORCED from the first run after the deploy: audit rows older than 30 days are deleted (about 100,000 per hour of backlog). Retention DELETES EVIDENCE
+   rows. The period (30 days) is a compliance decision that is the owner's; the worker only reads the value. Raise it, or set `0`, BEFORE deploying if 30 days is shorter than the compliance
+   period; and take any export/backup the compliance needs first, because there is no export. An invalid value turns retention off (ERROR line at start), it never deletes.
+3. Existing long rows (a command of 399,000 characters stored before this change) stay as they are, and are returned whole by the audit read until they age out or VEZHA-204 remediates
+   them. Retention removes them after the period; nothing rewrites them.
+4. The new index builds at the first start of a business mode after the deploy: `CREATE INDEX` on `audit_log` blocks audit inserts for the build (seconds per million rows). Plan the
+   deploy window if the table is large; the schema script is idempotent and every business mode runs it, so the first mode to start builds it.
+5. The audit rows of the integrity watch (`IntegrityWatchCreate` and its siblings) store the requested `path` uncapped (validated by the agent command builder, not at the audit write). Out of
+   scope here (not a command line); a cap at the audit write would be one more call of the same helper.
+6. Text beyond 4096 characters of a typed line is no longer recorded (only the count): the reversal of the VEZHA-156 QA continuation rows (decision 6). If the owner wants the full paste
+   evidence, that is a different design (a size-bounded side store), not a longer cap.
