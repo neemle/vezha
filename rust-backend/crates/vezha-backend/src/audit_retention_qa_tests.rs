@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::audit_retention::{
-    DELETE_BATCH_SQL, MAX_RETENTION_DAYS, Retention, RunLimits, retention_from_value, run_once,
+    DELETE_BATCH_SQL, MAX_RETENTION_DAYS, Retention, RunLimits, connect_for_run,
+    retention_from_value, run_once,
 };
 use super::pg_test_harness::TestDb;
 use super::{BUSINESS_SCHEMA_SQL, connect_postgres};
@@ -254,9 +255,9 @@ async fn qa_rows_within_seconds_of_the_cutoff_and_rows_from_the_future() {
     }
 }
 
-/// 120k old rows and 20k recent ones. A run stops at the per-run cap (100 statements of 1000
-/// rows), the next one takes the rest, and a third changes nothing. A second connection inserts
-/// new rows the whole time: none of them is lost, and an insert is never held up behind the run (a 15 s bound: 2.0 s was seen on a host running the whole tier plus builds).
+/// 120k old rows and 20k recent ones. A run stops at the per-run cap (the DEFAULT of the worker: 100,000 rows in statements of 500, so 200 of them),
+/// the next one takes the rest, and a third changes nothing. A second connection inserts
+/// new rows the whole time: none of them is lost, and an insert is never held up behind the run (the bound is in the assertion).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_140k_rows_batching_the_cap_and_concurrent_inserts_during_a_run() {
@@ -291,20 +292,35 @@ async fn qa_140k_rows_batching_the_cap_and_concurrent_inserts_during_a_run() {
         (inserted, worst)
     });
 
-    // the defaults of the worker, except the pause (2 ms, so the test is short)
-    let first = run_once(&w.client, 30, &limits(1_000, 100_000, 2)).await;
+    // the DEFAULT limits of the worker, except the pause (2 ms, so the test is short): the expectations come from the constants, not from numbers written here
+    let lim = RunLimits {
+        pause: Duration::from_millis(2),
+        ..RunLimits::default()
+    };
+    let per_run = lim.max_rows_per_run;
+    let batch = lim.batch_rows;
+    assert_eq!((per_run, batch), (100_000, 500));
+    let first = run_once(&w.client, 30, &lim).await;
     assert!(!first.failed);
-    assert_eq!(first.deleted, 100_000);
-    assert_eq!(first.batches, 100, "100 statements of 1000 rows");
+    assert_eq!(first.deleted, u64::try_from(per_run).unwrap());
+    assert_eq!(
+        first.batches,
+        u32::try_from(per_run / batch).unwrap(),
+        "200 statements of 500 rows"
+    );
     assert!(first.capped, "the cap stopped the run with rows still due");
     assert_eq!(w.count("action = 'Old'").await, 20_000);
 
-    let second = run_once(&w.client, 30, &limits(1_000, 100_000, 2)).await;
+    let second = run_once(&w.client, 30, &lim).await;
     assert_eq!(second.deleted, 20_000);
-    assert_eq!(second.batches, 21, "20 full batches and the empty one");
+    assert_eq!(
+        second.batches,
+        u32::try_from(20_000 / batch).unwrap() + 1,
+        "40 full batches and the empty one"
+    );
     assert!(!second.capped && !second.failed);
 
-    let third = run_once(&w.client, 30, &limits(1_000, 100_000, 2)).await;
+    let third = run_once(&w.client, 30, &lim).await;
     assert_eq!((third.deleted, third.batches), (0, 1));
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -319,8 +335,9 @@ async fn qa_140k_rows_batching_the_cap_and_concurrent_inserts_during_a_run() {
         "an insert made during a run was lost"
     );
     assert_eq!(w.count("action = 'Recent'").await, 20_000);
+    eprintln!("qa_140k: {inserted} inserts, the slowest waited {worst:?}");
     assert!(
-        worst < Duration::from_secs(15),
+        worst < Duration::from_secs(5),
         "an insert waited {worst:?} behind a retention batch"
     );
 }
@@ -469,45 +486,54 @@ async fn qa_the_schema_script_adds_the_index_to_an_existing_database_and_is_idem
     );
 }
 
-/// CHARACTERISATION (a finding, see TESTING.md): the 60 s statement bound is the client's
-/// `tokio::time::timeout` around `execute`. Dropping the future does not cancel the statement on
-/// the server, so a statement that "times out" goes on and deletes its rows, and the run reports
-/// 0 deleted and the metric does not count them. The bound limits how long the WORKER waits,
-/// not how long the database works. The test pins the current behaviour; if the worker gains a
-/// server-side bound (`statement_timeout` or a cancel token) this test fails, and should then
-/// assert the rows are NOT deleted by a timed-out statement.
+/// QA F2, FIXED by the TL review (F1: the run has a connection of its own and the database
+/// enforces the bound). It was the characterisation `qa_note_the_statement_bound_is_client_side_
+/// and_the_server_finishes_the_delete`: the 60 s bound was the client's `tokio::time::timeout`, a
+/// timed-out statement went on and deleted its rows, and the run reported 0 deleted. Now the
+/// connection of a run (`connect_for_run`) carries `statement_timeout`: the SERVER cancels a
+/// statement that takes too long, nothing it had begun is deleted (the statement is one
+/// transaction), the run reports a failure with 0 deleted, and the connection is usable at once.
+/// This is the flip the test itself asked for.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_note_the_statement_bound_is_client_side_and_the_server_finishes_the_delete() {
+async fn qa_the_statement_bound_is_enforced_by_the_server_and_a_timed_out_delete_deletes_nothing() {
     let w = world().await;
     let c = w.cluster().await;
     w.seed_secs(c, -(40 * DAY), 400_000, "Old").await;
     let before = crate::metrics::audit_retention_deleted().get();
-    let outcome = run_once(
-        &w.client,
-        30,
-        &RunLimits {
-            batch_rows: 400_000,
-            max_rows_per_run: 400_000,
-            pause: Duration::ZERO,
-            statement_timeout: Duration::from_millis(60),
-        },
-    )
-    .await;
+    let limits = RunLimits {
+        batch_rows: 400_000,
+        max_rows_per_run: 400_000,
+        pause: Duration::ZERO,
+        statement_timeout: Duration::from_millis(60),
+    };
+    let own = connect_for_run(w.db.url(), &limits)
+        .await
+        .expect("the connection of a run");
+    let started = Instant::now();
+    let outcome = run_once(&own, 30, &limits).await;
     assert!(outcome.failed, "the bound fired: {outcome:?}");
     assert_eq!(outcome.deleted, 0);
-    assert_eq!(crate::metrics::audit_retention_deleted().get(), before);
-    // the connection is still usable only once the server has finished the statement
-    let mut left = i64::MAX;
-    for _ in 0..300 {
-        left = w.count("action = 'Old'").await;
-        if left == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(
-        left, 0,
-        "the server finished the delete the worker had given up on (reported as 0 deleted)"
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the server cancelled the statement: it did not run for {:?}",
+        started.elapsed()
     );
+    assert_eq!(crate::metrics::audit_retention_deleted().get(), before);
+    // the statement was cancelled by the server, not finished: every row is still there, at once
+    assert_eq!(w.count("action = 'Old'").await, 400_000);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        w.count("action = 'Old'").await,
+        400_000,
+        "a cancelled statement went on deleting"
+    );
+    // and the same rows go with a bound that is long enough
+    let ok = RunLimits {
+        statement_timeout: Duration::from_secs(120),
+        ..limits
+    };
+    let own = connect_for_run(w.db.url(), &ok).await.unwrap();
+    let done = run_once(&own, 30, &ok).await;
+    assert!(!done.failed && done.deleted == 400_000, "{done:?}");
 }

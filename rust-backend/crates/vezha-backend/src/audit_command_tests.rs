@@ -127,7 +127,16 @@ fn a_row_cut_by_the_terminal_parser_is_left_as_it_is_and_a_fake_cut_marker_is_no
     assert!(CUT_MARKER.contains(&CAP.to_string()));
     assert_eq!(cap_audit_command(&cut), cut.as_str());
     assert!(matches!(cap_audit_command(&cut), Cow::Borrowed(_)));
-    // the marker after any other number of characters, or with a tail behind it, is just text
+    // a cut row is NOT always 4096 characters: the parser trims the blanks at the end of the row
+    // before it appends the marker (integration fix 1), so 1 to 4096 characters and the marker
+    // are a capped text too, and so is the same before a truncation marker
+    for head in [1, 4041, 4042, 4044, 4090, CAP - 1, CAP] {
+        let cut = format!("{}{CUT_MARKER}", "a".repeat(head));
+        assert_eq!(cap_audit_command(&cut), cut.as_str(), "{head} characters");
+        let truncated = format!("{}{}", "a".repeat(head), truncation_marker(1234));
+        assert_eq!(cap_audit_command(&truncated), truncated.as_str(), "{head}");
+    }
+    // the marker after MORE than the cap (4097 and up), or with a tail behind it, is just text
     for fake in [
         format!("{}{CUT_MARKER}", "a".repeat(CAP + 1)),
         format!("{}{CUT_MARKER}tail", "a".repeat(CAP)),

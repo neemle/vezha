@@ -25,10 +25,11 @@ use std::borrow::Cow;
 pub(crate) const AUDIT_COMMAND_MAX_CHARS: usize = 4096;
 
 /// The marker the terminal parser puts at the end of a row of a LONG line that goes on in the next
-/// row (the VEZHA-156 cut-and-continue; its per-row cap is 4096 since VEZHA-206). A text of 4096
-/// characters that ends with exactly this is a row the parser cut: it is stored as it is (the
-/// writer's second application of the cap leaves it), like a text that ends with the truncation
-/// marker.
+/// row (the VEZHA-156 cut-and-continue; its per-row cap is 4096 since VEZHA-206). A text of at most
+/// 4096 characters followed by exactly this is a row the parser cut (the parser trims the blanks
+/// at the end of the row first, so it can be shorter than 4096): it is stored as it is (the
+/// writer's second application of the cap leaves it), like a text of at most 4096 characters
+/// that ends with the truncation marker.
 pub(crate) const CUT_MARKER: &str = " [cut: line over 4096 bytes, continues in the next row]";
 
 const MARKER_PREFIX: &str = "…[truncated ";
@@ -52,6 +53,24 @@ fn is_marker(tail: &str) -> bool {
             })
 }
 
+/// Whether `text` is a capped text: at most [`AUDIT_COMMAND_MAX_CHARS`] characters, then exactly
+/// one marker. The part before the marker is NOT always the full cap: the terminal parser trims
+/// the blanks at the end of a row before it appends the cut marker (`take_buffer`), so a cut row
+/// holds 4096 characters or fewer; the same for the last row of a budget. A marker after MORE
+/// than the cap (4097 characters and up) is only text and is cut like any other (the tail of such
+/// a text is what the cap exists to bound).
+fn ends_in_marker_within_cap(text: &str) -> bool {
+    let within_cap = |head: &str| head.char_indices().nth(AUDIT_COMMAND_MAX_CHARS).is_none();
+    if let Some(head) = text.strip_suffix(CUT_MARKER) {
+        return within_cap(head);
+    }
+    // the last "…[truncated " is the marker's own start if the text ends in a marker at all
+    match text.rfind(MARKER_PREFIX) {
+        Some(at) => is_marker(&text[at..]) && within_cap(&text[..at]),
+        None => false,
+    }
+}
+
 /// `command` as the audit row stores it: unchanged when it has at most
 /// [`AUDIT_COMMAND_MAX_CHARS`] characters (or already is a capped text), else its first
 /// [`AUDIT_COMMAND_MAX_CHARS`] characters and the truncation marker.
@@ -69,7 +88,7 @@ pub(crate) fn cap_audit_command_counted(kept: &str, already_dropped: usize) -> C
         None => Cow::Owned(format!("{kept}{}", truncation_marker(already_dropped))),
         // over the cap: `at` is the byte offset of the first character that is not stored
         Some((at, _)) => {
-            if already_dropped == 0 && is_marker(&kept[at..]) {
+            if already_dropped == 0 && ends_in_marker_within_cap(kept) {
                 return Cow::Borrowed(kept);
             }
             let dropped = kept[at..].chars().count().saturating_add(already_dropped);

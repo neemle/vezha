@@ -60,6 +60,8 @@ mod audit_command;
 mod audit_command_qa_tests;
 #[cfg(test)]
 mod audit_command_tests;
+#[cfg(test)]
+mod audit_integration_tests;
 mod audit_retention;
 #[cfg(test)]
 mod audit_retention_qa_tests;

@@ -18,7 +18,11 @@
 //!
 //! The first run of every start also logs the rows due and the oldest `created_at` before it
 //! deletes (the first run of a table that never was pruned may delete a lot: the line is the
-//! record of what was about to go).
+//! record of what was about to go). The count is bounded (`DUE_SQL` looks at the oldest 1,000,001
+//! due rows: "over 1000000" beyond), and the line says that up to `max_rows_per_run` rows go per
+//! run and the rest in the runs that follow. A first cycle that could not connect or count
+//! deletes nothing and is asked for again: the report is not lost. `run_once` and `count_due`
+//! REFUSE 0 days themselves (an ERROR line, a failed outcome, no statement sent), whoever calls.
 //!
 //! The run (`run_once`) is bounded in every way: at most `RunLimits::batch_rows` rows per
 //! statement, at most `RunLimits::max_rows_per_run` rows per run (so at most
@@ -60,6 +64,21 @@ pub(crate) const ENV_DRY_RUN: &str = "AUDIT_DB_RETENTION_DRY_RUN";
 pub(crate) const DEFAULT_RETENTION_DAYS: u32 = 30;
 /// 100 years: the largest value the setting takes (a bound for the interval arithmetic).
 pub(crate) const MAX_RETENTION_DAYS: u32 = 36_500;
+
+/// `days` as the statements take it: at most `MAX_RETENTION_DAYS`. `None` for 0: `retention_from_
+/// value` never yields 0 days (0 is OFF), and `run_once` / `count_due` refuse it themselves, send
+/// no statement and report a failure, so that no caller can turn "0 days" into "delete everything
+/// older than now" (VEZHA-206 integration, QA F3).
+fn cutoff_days(days: u32) -> Option<i32> {
+    if days == 0 {
+        return None;
+    }
+    Some(i32::try_from(days.min(MAX_RETENTION_DAYS)).unwrap_or(i32::MAX))
+}
+
+/// The message of a refused 0.
+const ZERO_DAYS_REFUSED: &str = "a retention of 0 days is refused (0 means retention OFF and the \
+worker never runs then); nothing was sent to the database";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retention {
@@ -194,9 +213,19 @@ WITH doomed AS ( \
 DELETE FROM audit_log a USING doomed d WHERE a.id = d.id";
 
 /// The rows a cutoff makes due, and the oldest of them. `$1` the retention in days.
+/// The count is BOUNDED: it looks at the oldest `DUE_COUNT_LIMIT + 1` due rows only (an index scan
+/// that stops there, whatever the backlog), so the report of a table that never was pruned is
+/// cheap; `min` of the oldest rows is the oldest row.
 pub(crate) const DUE_SQL: &str = "\
-SELECT count(*)::BIGINT, min(created_at)::TEXT FROM audit_log \
-WHERE created_at < NOW() - make_interval(days => $1::INT)";
+SELECT count(*)::BIGINT, min(created_at)::TEXT FROM ( \
+  SELECT created_at FROM audit_log \
+  WHERE created_at < NOW() - make_interval(days => $1::INT) \
+  ORDER BY created_at \
+  LIMIT 1000001 \
+) due";
+
+/// How many due rows the report counts exactly; more is reported as "over" this.
+pub(crate) const DUE_COUNT_LIMIT: i64 = 1_000_000;
 
 /// The connection of a run (see the module comment): a new one, with the bounds the DATABASE
 /// enforces, `statement_timeout` and `lock_timeout`, set before anything else is sent. `Err`
@@ -232,8 +261,22 @@ pub(crate) struct Due {
     pub oldest: Option<String>,
 }
 
+impl Due {
+    /// The count as the log says it: the number, or `over 1000000` when the bound was reached.
+    pub(crate) fn rows_text(&self) -> String {
+        if self.rows > DUE_COUNT_LIMIT {
+            format!("over {DUE_COUNT_LIMIT}")
+        } else {
+            self.rows.to_string()
+        }
+    }
+}
+
 pub(crate) async fn count_due(client: &tokio_postgres::Client, days: u32) -> Result<Due, String> {
-    let days_param = i32::try_from(days.min(MAX_RETENTION_DAYS)).unwrap_or(i32::MAX);
+    let Some(days_param) = cutoff_days(days) else {
+        error!(days, "{ZERO_DAYS_REFUSED}");
+        return Err(ZERO_DAYS_REFUSED.to_string());
+    };
     let row = client
         .query_one(DUE_SQL, &[&days_param])
         .await
@@ -251,12 +294,17 @@ pub(crate) async fn run_once(
     days: u32,
     limits: &RunLimits,
 ) -> RunOutcome {
-    let days_param = i32::try_from(days.min(MAX_RETENTION_DAYS)).unwrap_or(i32::MAX);
     let mut outcome = RunOutcome {
         deleted: 0,
         batches: 0,
         capped: false,
         failed: false,
+    };
+    let Some(days_param) = cutoff_days(days) else {
+        error!(days, "audit retention run refused: {ZERO_DAYS_REFUSED}");
+        crate::metrics::audit_retention_failures().inc();
+        outcome.failed = true;
+        return outcome;
     };
     let mut failure: Option<String> = None;
     loop {
@@ -334,12 +382,29 @@ pub(crate) struct Settings {
 /// One cycle of the worker: a connection of its own, the report of what is due (the first cycle
 /// of a start, and every cycle of a dry run), the run (not in a dry run). Returns how long to wait
 /// before the next cycle.
+#[cfg(test)]
 pub(crate) async fn run_cycle(
     conn_str: &str,
     settings: Settings,
     limits: &RunLimits,
     first: bool,
 ) -> Duration {
+    run_cycle_reporting(conn_str, settings, limits, first)
+        .await
+        .0
+}
+
+/// [`run_cycle`], and whether the cycle did what the FIRST cycle of a start owes: `true` when
+/// `first` was not asked for or the report of the rows due was written. A cycle that could not
+/// connect, or could not count, returns `false`, deletes NOTHING when `first` was asked for (the
+/// report is the record of what was about to go: no report, no delete), and the worker asks for
+/// the first cycle again (`run_loop`).
+pub(crate) async fn run_cycle_reporting(
+    conn_str: &str,
+    settings: Settings,
+    limits: &RunLimits,
+    first: bool,
+) -> (Duration, bool) {
     let client = match connect_for_run(conn_str, limits).await {
         Ok(client) => client,
         Err(cause) => {
@@ -349,22 +414,24 @@ pub(crate) async fn run_cycle(
                 %cause,
                 "audit retention run skipped: no database connection of its own"
             );
-            return RUN_INTERVAL_AFTER_FAILURE;
+            return (RUN_INTERVAL_AFTER_FAILURE, !first);
         }
     };
     if first || settings.dry_run {
         match count_due(&client, settings.days).await {
             Ok(due) if settings.dry_run => info!(
                 retention_days = settings.days,
-                rows_due = due.rows,
+                rows_due = %due.rows_text(),
                 oldest_created_at = due.oldest.as_deref().unwrap_or("none"),
                 "audit retention DRY RUN: these rows would be deleted, nothing is deleted"
             ),
             Ok(due) => info!(
                 retention_days = settings.days,
-                rows_due = due.rows,
+                rows_due = %due.rows_text(),
                 oldest_created_at = due.oldest.as_deref().unwrap_or("none"),
-                "audit retention first run: these rows are due and are deleted now"
+                max_rows_per_run = limits.max_rows_per_run,
+                "audit retention first run: these rows are due; up to max_rows_per_run are \
+                 deleted per run, the rest in the runs that follow"
             ),
             Err(cause) => {
                 let failures = crate::metrics::audit_retention_failures().inc() + 1;
@@ -373,16 +440,24 @@ pub(crate) async fn run_cycle(
                     %cause,
                     "audit retention could not count the rows that are due"
                 );
-                if settings.dry_run {
-                    return RUN_INTERVAL_AFTER_FAILURE;
-                }
+                // a dry run has nothing else to do; a first run does not delete without its
+                // report, and is asked for again
+                return (RUN_INTERVAL_AFTER_FAILURE, !first);
             }
         }
     }
     if settings.dry_run {
-        return RUN_INTERVAL;
+        return (RUN_INTERVAL, true);
     }
-    wait_after(&run_once(&client, settings.days, limits).await)
+    (
+        wait_after(&run_once(&client, settings.days, limits).await),
+        true,
+    )
+}
+
+/// Whether the next cycle is still "the first": yes until a cycle reported (`run_cycle_reporting`).
+pub(crate) fn first_after(first: bool, reported: bool) -> bool {
+    first && !reported
 }
 
 /// The worker: a cycle, a wait, a cycle. Never returns; a failed cycle is logged and tried again.
@@ -395,8 +470,10 @@ pub(crate) async fn run_loop(
     tokio::time::sleep(first_delay).await;
     let mut first = true;
     loop {
-        let wait = run_cycle(&conn_str, settings, &limits, first).await;
-        first = false;
+        let (wait, reported) = run_cycle_reporting(&conn_str, settings, &limits, first).await;
+        // `first` stays until the report of the rows due was written (a failed connect or count
+        // does not use it up)
+        first = first_after(first, reported);
         tokio::time::sleep(wait).await;
     }
 }

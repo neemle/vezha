@@ -15226,7 +15226,7 @@ reused. Test: `a_running_retention_batch_does_not_delay_a_request_on_the_shared_
 pool take under 700 ms and the batch is still running afterwards).
 
 **F4: the first deletion is announced, a dry run exists, unset and blank differ.**
-* The first cycle of every start logs, before it deletes, `audit retention first run`: `rows_due` and `oldest_created_at` (`count_due`, one indexed aggregate).
+* The first cycle of every start logs, before it deletes, `audit retention first run`: `rows_due` and `oldest_created_at` (`count_due`). CORRECTED in the integration (see `## VEZHA-206 integration fixes`): it was claimed to be "one indexed aggregate"; it was a `count(*)` of ALL due rows, an index range scan that reads every due row (a first run on a table that was never pruned reads millions), and the line said the rows "are deleted now" though a run deletes at most 100,000. Now the count stops at 1,000,001 rows and the line says up to the per-run cap goes per run.
 * `AUDIT_DB_RETENTION_DRY_RUN` = `true` / `1` (also `yes`, `on`): every cycle logs `audit retention DRY RUN: these rows would be deleted, nothing is deleted` with the same two fields and
   deletes nothing. Unset, blank, `false`, `0`, `no`, `off`: deletes. Anything else is unclear and counts as a DRY RUN with an ERROR line (a delete cannot be undone). The variable is NOT in
   `stack/stack.yml` (owner-only): see the owner notes.

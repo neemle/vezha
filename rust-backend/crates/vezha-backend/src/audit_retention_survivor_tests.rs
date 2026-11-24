@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use super::audit_retention::{RunLimits, run_once, start};
+use super::audit_retention::{RunLimits, connect_for_run, count_due, run_once, start};
 use super::pg_test_harness::TestDb;
 use super::{PgPool, connect_postgres};
 
@@ -136,13 +136,27 @@ async fn qa_the_pause_is_taken_between_full_batches_and_not_after_the_last() {
 }
 
 /// Survivor `no_timeout`: a statement that is blocked (here by a table lock another session
-/// holds, which SKIP LOCKED does not skip) ends the run as a failure at the bound.
+/// holds, which SKIP LOCKED does not skip) ends the run as a failure at the bound. INTEGRATION:
+/// the bound is now enforced by the DATABASE on the connection of the run (`connect_for_run`:
+/// `statement_timeout`, with a `lock_timeout` of 5 s behind it), so the test uses that
+/// connection and the run must end at the 400 ms bound, not at the lock timeout (5 s) or the
+/// client backstop (the bound plus 15 s) that a plain connection ends at; before, the bound was
+/// the client's alone and a plain connection was enough.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a_blocked_statement_ends_the_run_as_a_failure_at_the_bound() {
     let w = world().await;
     let c = w.cluster().await;
     w.seed_secs(c, -(40 * DAY), 50, "Old").await;
+    let bound = RunLimits {
+        batch_rows: 10,
+        max_rows_per_run: 100,
+        pause: Duration::ZERO,
+        statement_timeout: Duration::from_millis(400),
+    };
+    let own = connect_for_run(w.db.url(), &bound)
+        .await
+        .expect("the connection of a run");
     let holder = connect_postgres(w.db.url(), "audit-retention-qa-holder")
         .await
         .unwrap();
@@ -151,24 +165,17 @@ async fn qa_a_blocked_statement_ends_the_run_as_a_failure_at_the_bound() {
         .await
         .unwrap();
     let started = Instant::now();
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(20),
-        run_once(
-            &w.client,
-            30,
-            &RunLimits {
-                batch_rows: 10,
-                max_rows_per_run: 100,
-                pause: Duration::ZERO,
-                statement_timeout: Duration::from_millis(400),
-            },
-        ),
-    )
-    .await
-    .expect("the run did not end at its statement bound (it waits for the lock)");
+    let outcome = tokio::time::timeout(Duration::from_secs(20), run_once(&own, 30, &bound))
+        .await
+        .expect("the run did not end at its statement bound (it waits for the lock)");
     assert!(outcome.failed, "{outcome:?}");
     assert_eq!((outcome.deleted, outcome.batches), (0, 0));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    // the bound is 400 ms; the lock timeout behind it is 5 s: ending before 3 s is the bound
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the run ended after {:?}, not at its statement bound",
+        started.elapsed()
+    );
     holder.batch_execute("ROLLBACK").await.unwrap();
 }
 
@@ -265,17 +272,46 @@ async fn qa_a_huge_number_of_days_is_clamped_and_deletes_nothing_recent() {
     assert_eq!(w.count("TRUE").await, 5);
 }
 
-/// FINDING (low, characterisation): `run_once` has no floor of one day of its own. The
-/// "never later than now minus one day" of the module comment is enforced ONLY by
-/// `retention_from_value` (the one production caller); `run_once(.., 0, ..)` deletes every row
-/// older than NOW(), that is, everything. Pinned so a change is noticed; defence in depth would
-/// be `days.clamp(1, MAX)` in `run_once`.
+/// QA F3, FIXED in the integration (it was the characterisation `qa_note_run_once_itself_does_
+/// not_floor_the_days_at_one`: `run_once(.., 0, ..)` deleted every row older than NOW()).
+/// `run_once` now REFUSES 0 days itself, whoever calls it: a failed outcome, nothing deleted, and
+/// no statement is sent (proved by a table lock that would make a sent statement wait).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_note_run_once_itself_does_not_floor_the_days_at_one() {
+async fn qa_run_once_refuses_zero_days_and_deletes_nothing() {
     let w = world().await;
     let c = w.cluster().await;
     w.seed_secs(c, -5, 4, "FiveSecondsOld").await;
+    w.seed_secs(c, -(40 * DAY), 3, "Old").await;
     let outcome = run_once(&w.client, 0, &limits(1_000, 100_000, 0)).await;
-    assert_eq!(outcome.deleted, 4, "run_once(0) deletes rows seconds old");
+    assert!(outcome.failed, "{outcome:?}");
+    assert_eq!((outcome.deleted, outcome.batches), (0, 0));
+    assert_eq!(
+        w.count("TRUE").await,
+        7,
+        "nothing is deleted, not even the old rows"
+    );
+    // no statement is sent: with the table locked, a statement would wait for the lock
+    let holder = connect_postgres(w.db.url(), "audit-retention-qa-holder0")
+        .await
+        .unwrap();
+    holder
+        .batch_execute("BEGIN; LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_once(&w.client, 0, &limits(1_000, 100_000, 0)),
+    )
+    .await
+    .expect("run_once(0) sent a statement (it waited for the table lock)");
+    assert!(outcome.failed && outcome.deleted == 0);
+    let due = tokio::time::timeout(Duration::from_secs(3), count_due(&w.client, 0))
+        .await
+        .expect("count_due(0) sent a statement (it waited for the table lock)");
+    assert!(due.is_err(), "{due:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(w.count("TRUE").await, 7);
 }

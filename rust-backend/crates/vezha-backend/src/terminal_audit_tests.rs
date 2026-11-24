@@ -631,3 +631,66 @@ fn a_terminated_sequence_before_a_newline_is_unchanged() {
         strings(&["ls", "pwd"])
     );
 }
+
+#[test]
+fn a_cut_row_trimmed_below_the_cap_survives_the_writers_own_cap_unchanged() {
+    // integration fix 1 (TL re-review): `take_buffer` trims the blanks at the end of a row before
+    // `cut_line` appends the cut marker, so a cut row holds FEWER than 4096 characters when the
+    // buffer ended in blanks. The writer's `cap_audit_command` must leave it as it is (it cut
+    // such a row again and appended a false `…[truncated ~49 chars]`). 4090 characters, six
+    // blanks and a `b`: the first row is 4090 characters and the cut marker, the second is "b".
+    let mut input = "a".repeat(CAP - 6).into_bytes();
+    input.extend_from_slice(b"      b\r");
+    let rows = ctx().ingest(&input);
+    assert_eq!(
+        rows,
+        vec![
+            format!("{}{TERMINAL_AUDIT_CUT_MARKER}", "a".repeat(CAP - 6)),
+            "b".to_string()
+        ]
+    );
+    for row in &rows {
+        assert_eq!(
+            audit_command::cap_audit_command(row),
+            row.as_str(),
+            "{row:?}"
+        );
+    }
+    // the same for every number of trailing blanks that makes the cut row longer than the cap
+    // (the row is 4096 - blanks characters and the marker)
+    for blanks in 1..=60usize {
+        let mut input = "k".repeat(CAP - blanks).into_bytes();
+        input.extend_from_slice(" ".repeat(blanks).as_bytes());
+        input.extend_from_slice(b"z\r");
+        let rows = ctx().ingest(&input);
+        assert_eq!(rows.len(), 2, "{blanks} blanks");
+        assert_eq!(
+            rows[0].chars().count(),
+            CAP - blanks + TERMINAL_AUDIT_CUT_MARKER.chars().count()
+        );
+        for row in &rows {
+            assert_eq!(
+                audit_command::cap_audit_command(row),
+                row.as_str(),
+                "{blanks} blanks"
+            );
+        }
+    }
+    // every row of a long line whose rows end in blanks, past its budget, is whole as well
+    let mut input = Vec::new();
+    for _ in 0..=BUDGET {
+        input.extend_from_slice("q".repeat(CAP - 6).as_bytes());
+        input.extend_from_slice(b"      ");
+    }
+    input.extend_from_slice(b"tail\r");
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET);
+    for row in &rows {
+        assert_eq!(audit_command::cap_audit_command(row), row.as_str());
+    }
+    assert!(
+        rows[BUDGET - 1].ends_with(" chars]"),
+        "{:?}",
+        rows[BUDGET - 1]
+    );
+}
