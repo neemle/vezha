@@ -53,6 +53,7 @@ mod alert_rule_clear_tests;
 mod alert_rule_reference_tests;
 #[cfg(test)]
 mod alert_rule_validation_tests;
+mod alert_window;
 #[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
@@ -4123,13 +4124,6 @@ async fn spawn_aux_workers(mode: ServiceMode) {
                     return;
                 }
             };
-            let redis = match connect_redis().await {
-                Some(c) => c,
-                None => {
-                    error!("AlertEvaluator: failed to connect Redis");
-                    return;
-                }
-            };
             let nats = match connect_nats().await {
                 Some(c) => c,
                 None => {
@@ -4137,7 +4131,8 @@ async fn spawn_aux_workers(mode: ServiceMode) {
                     return;
                 }
             };
-            tokio::spawn(alert_eval::run(business_db, metrics_db, redis, nats));
+            // no Redis here since VEZHA-21: the sliding windows are in this process (alert_window)
+            tokio::spawn(alert_eval::run(business_db, metrics_db, nats));
             info!("AlertEvaluator worker spawned");
         }
         ServiceMode::Notifications => {

@@ -1,14 +1,15 @@
 //! TEST-ONLY in-process Redis stub (VEZHA-47).
 //!
-//! The alert evaluator keeps its sliding window per (cluster, server, metric,
+//! The alert evaluator kept its sliding window per (cluster, server, metric,
 //! dimensions) in a Redis hash (`HMGET` / `HSET` / `EXPIRE`, see
-//! `alert_eval::update_window_and_get_avg`). This stub speaks RESP2 on
+//! `alert_window::legacy`, now the oracle of the VEZHA-21 equivalence tests;
+//! the live telemetry read still uses `GET`). This stub speaks RESP2 on
 //! `127.0.0.1:0` well enough for the real `redis` client's `ConnectionManager`
 //! and implements exactly the commands the evaluator (and the live telemetry
 //! read, `GET`) uses; everything else answers `+OK` for the client's own
 //! handshake commands (`CLIENT`, `SELECT`, `PING`) or `-ERR unknown command`.
 //! The hashes are kept in memory and readable by the test
-//! ([`RedisStub::hash`], [`RedisStub::hash_keys`], [`RedisStub::expiry`]).
+//! ([`RedisStub::hash`], [`RedisStub::expiry`], [`RedisStub::commands`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,8 @@ struct Data {
     error_sets: bool,
     /// Keys written by `SET .. NX` and the `EX` they were given (VEZHA-159).
     nx_keys: HashMap<String, Option<u64>>,
+    /// The name of every command received, in order (VEZHA-21: the legacy window issued three per sample).
+    commands: Vec<String>,
 }
 
 pub(crate) struct RedisStub {
@@ -57,6 +60,7 @@ fn execute(data: &mut Data, args: &[String]) -> Vec<u8> {
         .first()
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_default();
+    data.commands.push(name.clone());
     match name.as_str() {
         "HMGET" if args.len() >= 3 => {
             let hash = data.hashes.get(&args[1]);
@@ -194,13 +198,6 @@ impl RedisStub {
         self.data.lock().unwrap().hashes.get(key).cloned()
     }
 
-    /// The keys of every hash written so far, sorted.
-    pub(crate) fn hash_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.data.lock().unwrap().hashes.keys().cloned().collect();
-        keys.sort();
-        keys
-    }
-
     /// How many `SET`s of `key` the stub has received.
     pub(crate) fn set_count(&self, key: &str) -> usize {
         self.data
@@ -244,6 +241,12 @@ impl RedisStub {
             .unwrap()
             .blobs
             .insert(key.to_string(), bytes);
+    }
+
+    /// The names of the commands received so far, in order, uppercased (the client's own
+    /// handshake commands included).
+    pub(crate) fn commands(&self) -> Vec<String> {
+        self.data.lock().unwrap().commands.clone()
     }
 
     /// The `EXPIRE` seconds recorded for `key`.

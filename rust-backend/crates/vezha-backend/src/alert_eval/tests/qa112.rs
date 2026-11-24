@@ -5,7 +5,7 @@
 //! label set; a warning next to a critical one is not reported), plus the group incident and the
 //! auto-resolve with a rule that has several label sets.
 //!
-//! A child module of the evaluator tests (shares `world()`, `rule_with`, `labels`, `RedisStub`).
+//! A child module of the evaluator tests (shares `world()`, `rule_with`, `labels`, `ClusterWindows`).
 
 use super::*;
 
@@ -323,8 +323,7 @@ fn sample_for(targets: &[f64], n: usize) -> f64 {
 /// wanted after message 3, 4, ...).
 struct Driver<'a> {
     w: &'a World,
-    _stub: RedisStub,
-    redis: redis::aio::ConnectionManager,
+    windows: ClusterWindows,
     rules: Vec<AlertRule>,
     tracks: Vec<(&'static str, Vec<f64>)>,
     sent: usize,
@@ -336,12 +335,10 @@ impl<'a> Driver<'a> {
         rules: Vec<AlertRule>,
         tracks: Vec<(&'static str, Vec<f64>)>,
     ) -> Driver<'a> {
-        let stub = RedisStub::start().await;
-        let redis = redis_connection(&stub).await;
+        let windows = ClusterWindows::new();
         Driver {
             w,
-            _stub: stub,
-            redis,
+            windows,
             rules,
             tracks,
             sent: 0,
@@ -365,7 +362,7 @@ impl<'a> Driver<'a> {
             evaluate(
                 &self.w.biz,
                 &self.w.met,
-                &mut self.redis,
+                &self.windows,
                 &self.w.client,
                 &telemetry,
                 &self.rules,
@@ -552,8 +549,7 @@ async fn a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_l
         let cpu = w
             .rule("cpu.total", "Above", Some(80), Some(95), 300, Some(group))
             .await;
-        let stub = RedisStub::start().await;
-        let mut redis = redis_connection(&stub).await;
+        let windows = ClusterWindows::new();
         let rules = [disk, cpu];
         let mounts: Vec<[(&str, &str); 1]> = points.iter().map(|(m, _)| [("mount", *m)]).collect();
         for seq in 1..=3u64 {
@@ -564,7 +560,7 @@ async fn a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_l
                 .collect();
             message.push(("cpu.total", &[], 85.0));
             let telemetry = w.telemetry("server_id", seq, &message);
-            evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+            evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
                 .await
                 .unwrap();
         }

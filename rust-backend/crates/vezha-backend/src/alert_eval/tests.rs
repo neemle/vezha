@@ -6,13 +6,13 @@
 //! * pure logic, in every `cargo test`: `evaluate_threshold`,
 //!   `matches_dimension_filter`, `compute_dim_hash`, the severity text, the
 //!   incident metadata JSON;
-//! * the sliding window (`update_window_and_get_avg`) against the Redis stub
-//!   (`redis_stub`), also in every `cargo test`;
+//! * the sliding window (`alert_window`, in memory since VEZHA-21) against the Redis window
+//!   it replaced (`alert_window::legacy`, on the Redis stub), also in every `cargo test`;
 //! * the database layer (`fire_incident`, `fire_group_incident`,
 //!   `evaluate_groups`, `resolve_stale_incidents`, `inject_license_metric`,
 //!   `write_metrics`, `load_rules_cached`, the whole `evaluate`), against a
 //!   disposable business database, a plain-Postgres stand-in for the metrics
-//!   database, the Redis stub and the NATS stub (`nats_stub`), under
+//!   database and the NATS stub (`nats_stub`), under
 //!   `--ignored`. The NATS stub records what the evaluator publishes
 //!   (`vezha.incident.started`, `vezha.incident.resolved`,
 //!   `vezha.notification.request`). The loop of `run` is covered end to end by
@@ -31,10 +31,9 @@ use super::*;
 use crate::alert_pipeline::create_metric_tables;
 use crate::characterization::Fixture;
 use crate::cluster_fixture;
+use crate::connect_postgres;
 use crate::nats_stub::{NatsStub, Published};
 use crate::pg_test_harness::TestDb;
-use crate::redis_stub::RedisStub;
-use crate::{connect_postgres, connect_redis_at};
 
 // ---------------------------------------------------------------------------
 // Pure logic
@@ -933,28 +932,25 @@ fn crafted_label_values_can_collide_in_the_dimension_hash() {
 }
 
 // ---------------------------------------------------------------------------
-// The sliding window (Redis stub)
+// The sliding window (in memory since VEZHA-21)
+//
+// Every test below drives the in-memory window AND the Redis window it replaced (`legacy`, on
+// the Redis stub) with the same samples through `Both`, which asserts every answer is the same
+// (bit for bit) before the test asserts the value it is about. So these characterization tests
+// also prove, sample by sample, that the replacement answers as the original did. The
+// assertions that read the Redis hash itself (its fields, its `EXPIRE`) pinned the STORAGE and
+// were flipped: see the VEZHA-21 section of TESTING.md.
 // ---------------------------------------------------------------------------
 
-async fn redis_connection(stub: &RedisStub) -> redis::aio::ConnectionManager {
-    connect_redis_at(stub.url())
-        .await
-        .expect("connect to the Redis stub")
-}
+use crate::alert_window::harness::Both;
+use crate::alert_window::window_continues;
 
 #[tokio::test]
 async fn the_window_needs_three_samples_before_it_reports_an_average() {
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
-    let first = update_window_and_get_avg(&mut redis, "w", 10.0, 10, "s1", 1)
-        .await
-        .unwrap();
-    let second = update_window_and_get_avg(&mut redis, "w", 20.0, 10, "s1", 2)
-        .await
-        .unwrap();
-    let third = update_window_and_get_avg(&mut redis, "w", 60.0, 10, "s1", 3)
-        .await
-        .unwrap();
+    let mut both = Both::new().await;
+    let first = both.push(0, 10.0, 10, "s1", 1).await;
+    let second = both.push(0, 20.0, 10, "s1", 2).await;
+    let third = both.push(0, 60.0, 10, "s1", 3).await;
     assert_eq!(
         (first, second),
         (None, None),
@@ -965,47 +961,33 @@ async fn the_window_needs_three_samples_before_it_reports_an_average() {
 
 #[tokio::test]
 async fn the_window_averages_the_last_ten_samples_only() {
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let mut both = Both::new().await;
     let mut last = None;
     // 1, 2, ... 12: after 12 samples the window holds 3..=12, mean 7.5
     for n in 1..=12u64 {
-        last = update_window_and_get_avg(&mut redis, "w", n as f64, 10, "s1", n)
-            .await
-            .unwrap();
+        last = both.push(0, n as f64, 10, "s1", n).await;
     }
     assert_eq!(last, Some(7.5));
+    assert_eq!(both.count(0), 10);
     // exactly ten samples: 1..=10, mean 5.5
-    let stub2 = RedisStub::start().await;
-    let mut redis2 = redis_connection(&stub2).await;
+    let mut both2 = Both::new().await;
     let mut ten = None;
     for n in 1..=10u64 {
-        ten = update_window_and_get_avg(&mut redis2, "w", n as f64, 10, "s1", n)
-            .await
-            .unwrap();
+        ten = both2.push(0, n as f64, 10, "s1", n).await;
     }
     assert_eq!(ten, Some(5.5));
 }
 
 #[tokio::test]
 async fn a_new_session_starts_the_window_over() {
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let mut both = Both::new().await;
     for n in 1..=5u64 {
-        update_window_and_get_avg(&mut redis, "w", 100.0, 10, "s1", n)
-            .await
-            .unwrap();
+        both.push(0, 100.0, 10, "s1", n).await;
     }
     // the agent reconnected: new session, sequence starts again
-    let a = update_window_and_get_avg(&mut redis, "w", 1.0, 10, "s2", 1)
-        .await
-        .unwrap();
-    let b = update_window_and_get_avg(&mut redis, "w", 1.0, 10, "s2", 2)
-        .await
-        .unwrap();
-    let c = update_window_and_get_avg(&mut redis, "w", 4.0, 10, "s2", 3)
-        .await
-        .unwrap();
+    let a = both.push(0, 1.0, 10, "s2", 1).await;
+    let b = both.push(0, 1.0, 10, "s2", 2).await;
+    let c = both.push(0, 4.0, 10, "s2", 3).await;
     assert_eq!((a, b), (None, None), "the old session's samples are gone");
     assert_eq!(c, Some(2.0));
 }
@@ -1013,21 +995,17 @@ async fn a_new_session_starts_the_window_over() {
 #[tokio::test]
 async fn a_gap_a_repeat_or_a_step_back_in_the_sequence_starts_the_window_over() {
     for (name, next_seq) in [("gap", 5u64), ("repeat", 3), ("step back", 1)] {
-        let stub = RedisStub::start().await;
-        let mut redis = redis_connection(&stub).await;
+        let mut both = Both::new().await;
         for n in 1..=3u64 {
-            update_window_and_get_avg(&mut redis, "w", 100.0, 10, "s1", n)
-                .await
-                .unwrap();
+            both.push(0, 100.0, 10, "s1", n).await;
         }
-        let after = update_window_and_get_avg(&mut redis, "w", 1.0, 10, "s1", next_seq)
-            .await
-            .unwrap();
+        let after = both.push(0, 1.0, 10, "s1", next_seq).await;
         assert_eq!(
             after, None,
             "{name}: the window restarted, so it is warming up again"
         );
-        let hash = stub.hash("w").unwrap();
+        assert_eq!(both.count(0), 1, "{name}");
+        let hash = both.legacy_hash(0).unwrap();
         assert_eq!(hash["count"], "1", "{name}");
         assert_eq!(hash["last_seq"], next_seq.to_string(), "{name}");
     }
@@ -1038,18 +1016,11 @@ async fn a_gap_a_repeat_or_a_step_back_in_the_sequence_starts_the_window_over() 
 // kept sending seq 0 filled the window with duplicates (the pin `sequence_zero_never_counts_as_a_gap`,
 // removed: it pinned the defect) and a window whose last sample was 0 never saw a gap after it.
 
-/// Sends `(value, seq)` samples of session `s1` to the window `w` and returns every answer.
-async fn feed_window(
-    redis: &mut redis::aio::ConnectionManager,
-    samples: &[(f64, u64)],
-) -> Vec<Option<f64>> {
+/// Sends `(value, seq)` samples of session `s1` to series 0 of `both` and returns every answer.
+async fn feed_window(both: &mut Both, samples: &[(f64, u64)]) -> Vec<Option<f64>> {
     let mut answers = Vec::new();
     for (value, seq) in samples {
-        answers.push(
-            update_window_and_get_avg(redis, "w", *value, 10, "s1", *seq)
-                .await
-                .unwrap(),
-        );
+        answers.push(both.push(0, *value, 10, "s1", *seq).await);
     }
     answers
 }
@@ -1123,122 +1094,130 @@ fn window_continues_only_for_the_direct_successor_of_the_stored_sample_in_the_sa
 #[tokio::test]
 async fn sequence_zero_first_begins_a_window_that_the_next_sample_continues() {
     // the mock agent numbers its samples 0, 1, 2, ...: the window of such a stream is kept
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
-    let answers = feed_window(&mut redis, &[(10.0, 0), (20.0, 1), (60.0, 2)]).await;
+    let mut both = Both::new().await;
+    let answers = feed_window(&mut both, &[(10.0, 0), (20.0, 1), (60.0, 2)]).await;
     assert_eq!(answers, [None, None, Some(30.0)]);
-    assert_eq!(stub.hash("w").unwrap()["count"], "3");
-    assert_eq!(stub.hash("w").unwrap()["last_seq"], "2");
+    assert_eq!(both.count(0), 3);
+    assert_eq!(both.legacy_hash(0).unwrap()["count"], "3");
+    assert_eq!(both.legacy_hash(0).unwrap()["last_seq"], "2");
 }
 
 #[tokio::test]
 async fn sequence_zero_after_a_run_starts_the_window_over() {
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
-    let run = feed_window(&mut redis, &[(100.0, 5), (100.0, 6), (100.0, 7)]).await;
+    let mut both = Both::new().await;
+    let run = feed_window(&mut both, &[(100.0, 5), (100.0, 6), (100.0, 7)]).await;
     assert_eq!(run, [None, None, Some(100.0)]);
     // the counter restarted: the old run's samples are gone, the average waits for three new ones
-    let after = feed_window(&mut redis, &[(1.0, 0), (1.0, 1), (4.0, 2)]).await;
+    let after = feed_window(&mut both, &[(1.0, 0), (1.0, 1), (4.0, 2)]).await;
     assert_eq!(
         after,
         [None, None, Some(2.0)],
         "100.0 never enters the average"
     );
-    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+    assert_eq!(both.count(0), 3);
+    assert_eq!(both.legacy_hash(0).unwrap()["count"], "3");
 }
 
 #[tokio::test]
 async fn sequence_zero_repeated_restarts_the_window_every_time_so_it_never_reports() {
     // Before: the third 0 reported Some(20.0). A stream that does not number its samples is
     // indeterminate (VEZHA-133: nothing fires, nothing resolves), not evaluated on duplicates.
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let mut both = Both::new().await;
     let answers = feed_window(
-        &mut redis,
+        &mut both,
         &[(10.0, 0), (20.0, 0), (30.0, 0), (40.0, 0), (50.0, 0)],
     )
     .await;
     assert_eq!(answers, [None; 5]);
-    let hash = stub.hash("w").unwrap();
+    let hash = both.legacy_hash(0).unwrap();
     assert_eq!(
         hash["count"], "1",
         "only the newest sample is in the window"
     );
+    assert_eq!(both.count(0), 1);
     assert_eq!(hash["last_seq"], "0");
 }
 
 #[tokio::test]
 async fn a_gap_after_a_stored_sequence_zero_starts_the_window_over() {
     // Before: the guard `stored_seq > 0` hid it, the window went on with 100.0 in it
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
-    let answers = feed_window(&mut redis, &[(100.0, 0), (100.0, 5), (1.0, 6), (1.0, 7)]).await;
+    let mut both = Both::new().await;
+    let answers = feed_window(&mut both, &[(100.0, 0), (100.0, 5), (1.0, 6), (1.0, 7)]).await;
     assert_eq!(
         answers,
         [None, None, None, Some(34.0)],
         "(100 + 1 + 1) / 3 after the restart at 5"
     );
-    assert_eq!(stub.hash("w").unwrap()["count"], "3");
+    assert_eq!(both.count(0), 3);
+    assert_eq!(both.legacy_hash(0).unwrap()["count"], "3");
 }
 
 #[tokio::test]
 async fn a_normal_gap_still_starts_the_window_over_and_the_end_of_the_counter_does_not_panic() {
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
-    let answers = feed_window(&mut redis, &[(9.0, 1), (9.0, 2), (9.0, 3), (1.0, 5)]).await;
+    let mut both = Both::new().await;
+    let answers = feed_window(&mut both, &[(9.0, 1), (9.0, 2), (9.0, 3), (1.0, 5)]).await;
     assert_eq!(answers, [None, None, Some(9.0), None]);
     // the end of the u64 counter: `stored_seq + 1` used to overflow (a panic in a debug build)
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
-    let answers = feed_window(&mut redis, &[(1.0, u64::MAX), (1.0, 0), (1.0, 1), (1.0, 2)]).await;
+    let mut both = Both::new().await;
+    let answers = feed_window(&mut both, &[(1.0, u64::MAX), (1.0, 0), (1.0, 1), (1.0, 2)]).await;
     assert_eq!(answers, [None, None, None, Some(1.0)]);
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
-    let answers = feed_window(&mut redis, &[(1.0, u64::MAX), (1.0, u64::MAX)]).await;
+    let mut both = Both::new().await;
+    let answers = feed_window(&mut both, &[(1.0, u64::MAX), (1.0, u64::MAX)]).await;
     assert_eq!(answers, [None, None]);
-    assert_eq!(stub.hash("w").unwrap()["count"], "1");
+    assert_eq!(both.count(0), 1);
+    assert_eq!(both.legacy_hash(0).unwrap()["count"], "1");
 }
 
+// FLIPPED (VEZHA-21): `the_window_state_is_a_redis_hash_that_expires_after_ten_minutes` pinned
+// the Redis fields (`count`, `idx`, `ring` as JSON, `sum` as 17 decimals) and `EXPIRE 600`. The
+// storage is gone; what it stood for is that the state is the last samples, their sum and the
+// last (session, seq), and that it expires after ten minutes. Both are pinned here on the memory
+// window, and the ten minutes at the boundary in `alert_window::tests`.
 #[tokio::test]
-async fn the_window_state_is_a_redis_hash_that_expires_after_ten_minutes() {
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+async fn the_window_state_is_the_last_samples_of_the_series_and_it_expires_after_ten_minutes() {
+    let mut both = Both::new().await;
     for (n, value) in [(1u64, 1.5), (2, 2.5), (3, 3.5)] {
-        update_window_and_get_avg(&mut redis, "win:key", value, 4, "sess", n)
-            .await
-            .unwrap();
+        both.push(0, value, 4, "sess", n).await;
     }
-    let hash = stub.hash("win:key").expect("the hash exists");
-    let mut fields: Vec<&str> = hash.keys().map(String::as_str).collect();
-    fields.sort_unstable();
-    assert_eq!(
-        fields,
-        ["count", "idx", "last_seq", "last_session_id", "ring", "sum"]
-    );
+    assert_eq!(both.count(0), 3);
+    let samples: Vec<f64> = both
+        .windows
+        .samples_of(
+            both.cluster,
+            &crate::alert_window::SeriesRef {
+                server_id: Both::server(0),
+                metric_key: &Both::metric(0),
+                dim_hash: &Both::dim(0),
+            },
+        )
+        .iter()
+        .map(|(_, v)| *v)
+        .collect();
+    assert_eq!(samples, [1.5, 2.5, 3.5]);
+    // the Redis hash it replaces held the same state, and expired after 600 s
+    let hash = both.legacy_hash(0).expect("the hash exists");
     assert_eq!(hash["count"], "3");
-    assert_eq!(hash["idx"], "3", "the next slot of a ring of 4");
     assert_eq!(hash["last_seq"], "3");
     assert_eq!(hash["last_session_id"], "sess");
     assert_eq!(hash["ring"], "[1.5,2.5,3.5,0.0]");
     assert_eq!(hash["sum"], format!("{:.17}", 7.5), "17 decimals");
-    assert_eq!(stub.expiry("win:key"), Some(600));
+    // ten minutes without a sample: the successor of the last one starts a new window
+    both.advance(600_000);
+    assert_eq!(both.push(0, 9.0, 4, "sess", 4).await, None);
+    assert_eq!(both.count(0), 1);
 }
 
 #[tokio::test]
 async fn a_stored_ring_of_another_size_is_discarded() {
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let mut both = Both::new().await;
     for n in 1..=4u64 {
-        update_window_and_get_avg(&mut redis, "w", 50.0, 10, "s1", n)
-            .await
-            .unwrap();
+        both.push(0, 50.0, 10, "s1", n).await;
     }
-    // the same key read with a window of 5 (a changed setting): start over
-    let again = update_window_and_get_avg(&mut redis, "w", 2.0, 5, "s1", 5)
-        .await
-        .unwrap();
+    // the same series read with a window of 5 (a changed setting): start over
+    let again = both.push(0, 2.0, 5, "s1", 5).await;
     assert_eq!(again, None);
-    assert_eq!(stub.hash("w").unwrap()["count"], "1");
+    assert_eq!(both.count(0), 1);
+    assert_eq!(both.legacy_hash(0).unwrap()["count"], "1");
 }
 
 // ---------------------------------------------------------------------------
@@ -1857,8 +1836,7 @@ async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has
     let rule = w
         .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
         .await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let rules = std::slice::from_ref(&rule);
     let both = [
         ("disk.used_pct", &[("mount", "/")][..], 99.0),
@@ -1866,7 +1844,7 @@ async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has
     ];
     for seq in 1..=3u64 {
         let telemetry = w.telemetry("server_id", seq, &both);
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, rules)
             .await
             .unwrap();
     }
@@ -1888,7 +1866,7 @@ async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has
     // the other label set alone: its own key, so it fires; and then it is silent
     for seq in 4..=6u64 {
         let telemetry = w.telemetry("server_id", seq, &both[rest..=rest]);
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, rules)
             .await
             .unwrap();
     }
@@ -1908,8 +1886,7 @@ async fn through_evaluate_two_breaching_rules_of_one_server_both_open_an_inciden
     let disk = w
         .rule("disk.used_pct", "Above", Some(80), None, 300, None)
         .await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let rules = [cpu.clone(), disk.clone()];
     for seq in 1..=4u64 {
         let telemetry = w.telemetry(
@@ -1920,7 +1897,7 @@ async fn through_evaluate_two_breaching_rules_of_one_server_both_open_an_inciden
                 ("disk.used_pct", &[("mount", "/")], 91.0),
             ],
         );
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
             .await
             .unwrap();
     }
@@ -2345,8 +2322,7 @@ async fn a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules() {
         .rule("cpu.total", "Above", Some(80), None, 300, Some(ghost_group))
         .await;
     let control = w.rule("load.1m", "Above", Some(1), None, 300, None).await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let rules = [ghost, control];
     for seq in 1..=3u64 {
         let telemetry = w.telemetry(
@@ -2354,7 +2330,7 @@ async fn a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules() {
             seq,
             &[("cpu.total", &[], 99.0), ("load.1m", &[], 5.0)],
         );
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
             .await
             .unwrap();
     }
@@ -2381,8 +2357,7 @@ async fn a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_
     let rule = w
         .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
         .await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     for seq in 1..=3u64 {
         let telemetry = w.telemetry(
             "server_id",
@@ -2395,7 +2370,7 @@ async fn a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_
         evaluate(
             &w.biz,
             &w.met,
-            &mut redis,
+            &windows,
             &w.client,
             &telemetry,
             std::slice::from_ref(&rule),
@@ -2412,12 +2387,11 @@ async fn a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_
     let metadata: serde_json::Value =
         serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
     assert_eq!(metadata["avg_value"], 99.0);
-    // each label set has its own window in Redis
+    // each label set has its own window
     assert_eq!(
-        stub.hash_keys().len(),
+        windows.stats().series,
         2,
-        "one window per (cluster, server, metric, dimension hash): {:?}",
-        stub.hash_keys()
+        "one window per (cluster, server, metric, dimension hash)"
     );
 }
 
@@ -2433,8 +2407,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         .rule("disk.used_pct", "Above", Some(80), None, 300, None)
         .await;
     filtered.dimension_filter_json = Some(r#"{"mount":"/data"}"#.to_string());
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     for seq in 1..=3u64 {
         let telemetry = w.telemetry(
             "server_id",
@@ -2444,7 +2417,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         evaluate(
             &w.biz,
             &w.met,
-            &mut redis,
+            &windows,
             &w.client,
             &telemetry,
             std::slice::from_ref(&filtered),
@@ -2475,7 +2448,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         evaluate(
             &w.biz,
             &w.met,
-            &mut redis,
+            &windows,
             &w.client,
             &telemetry,
             std::slice::from_ref(&filtered),
@@ -2510,7 +2483,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         evaluate(
             &w.biz,
             &w.met,
-            &mut redis,
+            &windows,
             &w.client,
             &telemetry,
             std::slice::from_ref(&filtered),
@@ -2953,12 +2926,11 @@ async fn a_rule_that_has_no_enabled_level_or_no_matching_metric_creates_nothing(
         .rule("mem.used_pct", "Above", Some(1), None, 300, None)
         .await;
     let unknown_comparator = w.rule("cpu.total", ">", Some(1), Some(1), 300, None).await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let rules = [off, other_metric, unknown_comparator];
     for seq in 1..=4u64 {
         let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 99.0)]);
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
             .await
             .unwrap();
     }
@@ -2970,26 +2942,29 @@ async fn a_rule_that_has_no_enabled_level_or_no_matching_metric_creates_nothing(
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn evaluate_keeps_a_window_of_ten_samples_per_series() {
     let w = world().await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     // no rules: the windows are updated anyway
     for seq in 1..=11u64 {
         let telemetry = w.telemetry("server_id", seq, &[("any.metric", &[], seq as f64)]);
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &[])
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &[])
             .await
             .unwrap();
     }
-    let key = format!(
-        "win:{}:{}:any.metric:default",
-        w.id("cluster_id"),
-        w.id("server_id")
-    );
-    let hash = stub.hash(&key).expect("the window exists");
-    let ring: Vec<f64> = serde_json::from_str(&hash["ring"]).unwrap();
+    let ring: Vec<f64> = windows
+        .samples_of(
+            w.id("cluster_id"),
+            &SeriesRef {
+                server_id: w.id("server_id"),
+                metric_key: "any.metric",
+                dim_hash: "default",
+            },
+        )
+        .iter()
+        .map(|(_, value)| *value)
+        .collect();
     assert_eq!(ring.len(), 10, "the default window is ten samples");
-    assert_eq!(hash["count"], "10");
     // 2..=11 are in the ring (the 11th replaced the 1st): mean 6.5
-    assert_eq!(hash["sum"].parse::<f64>().unwrap(), 65.0);
+    assert_eq!(ring.iter().sum::<f64>(), 65.0);
 }
 
 #[tokio::test]
@@ -3152,12 +3127,11 @@ async fn a_still_breaching_incident_stays_open_while_the_window_is_warming_up_af
     let rule = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let rules = [rule];
     for seq in 1..=3u64 {
         let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 99.0)]);
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
             .await
             .unwrap();
     }
@@ -3177,7 +3151,7 @@ async fn a_still_breaching_incident_stays_open_while_the_window_is_warming_up_af
     // the agent reconnects: a new session, the metric is STILL 99
     let mut reconnected = w.telemetry("server_id", 1, &[("cpu.total", &[], 99.0)]);
     reconnected.session_id = "session-2".to_string();
-    evaluate(&w.biz, &w.met, &mut redis, &w.client, &reconnected, &rules)
+    evaluate(&w.biz, &w.met, &windows, &w.client, &reconnected, &rules)
         .await
         .unwrap();
     assert_eq!(
@@ -3568,8 +3542,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
         .rule("ssl.days_left", "Below", Some(30), None, 300, None)
         .await;
     ssl.dimension_filter_json = Some("subject:secret.example.com".to_string());
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     fn run(w: &World, seq: u64) -> TelemetryAccepted {
         w.telemetry(
             "server_id",
@@ -3588,7 +3561,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
     // the group has a rule that selects nothing, the SSL rule too: no incident however long
     let rules = [cpu.clone(), disk.clone(), ssl.clone()];
     for seq in 1..=6u64 {
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &run(&w, seq), &rules)
             .await
             .unwrap();
     }
@@ -3605,7 +3578,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
     disk.dimension_filter_json = Some(r#"{"mount":"/data"}"#.to_string());
     let rules = [cpu.clone(), disk.clone(), ssl.clone()];
     for seq in 7..=9u64 {
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &run(&w, seq), &rules)
             .await
             .unwrap();
     }
@@ -3631,7 +3604,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
     ssl.dimension_filter_json = Some(r#"{"subject":"secret.example.com"}"#.to_string());
     let rules = [ssl.clone()];
     for seq in 10..=12u64 {
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &run(&w, seq), &rules)
             .await
             .unwrap();
     }
@@ -3693,3 +3666,7 @@ mod qa111;
 // VEZHA-111 TL: one incident with metadata that is not JSON does not stop the auto-resolve of
 // the others (the guarded JSONB cast of the resolve query)
 mod tl111;
+
+// VEZHA-21: the in-memory window: the decisions are the same from either window; the horizon
+// follows the rules
+mod vezha21;

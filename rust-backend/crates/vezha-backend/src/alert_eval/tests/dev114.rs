@@ -374,18 +374,12 @@ async fn the_evaluator_uses_an_edited_rule_at_once_after_the_hook_and_not_before
     let cluster = w.id("cluster_id");
     let rule = insert_rule(&w, cluster, "cpu.total").await; // warn above 80
     w.channels().await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     // one message of 60 % CPU, evaluated against the rules the cache gives now
-    async fn step(
-        w: &World,
-        redis: &mut redis::aio::ConnectionManager,
-        cluster: Uuid,
-        seq: u64,
-    ) -> Vec<AlertRule> {
+    async fn step(w: &World, windows: &ClusterWindows, cluster: Uuid, seq: u64) -> Vec<AlertRule> {
         let rules = load_rules_cached(&w.biz, cluster).await;
         let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 60.0)]);
-        evaluate(&w.biz, &w.met, redis, &w.client, &telemetry, &rules)
+        evaluate(&w.biz, &w.met, windows, &w.client, &telemetry, &rules)
             .await
             .unwrap();
         rules
@@ -393,7 +387,7 @@ async fn the_evaluator_uses_an_edited_rule_at_once_after_the_hook_and_not_before
 
     // 60 against a threshold of 80: nothing opens
     for seq in 1..=3 {
-        step(&w, &mut redis, cluster, seq).await;
+        step(&w, &windows, cluster, seq).await;
     }
     assert_eq!(open(&w).await, 0);
 
@@ -405,13 +399,13 @@ async fn the_evaluator_uses_an_edited_rule_at_once_after_the_hook_and_not_before
         )
         .await
         .unwrap();
-    let rules = step(&w, &mut redis, cluster, 4).await;
+    let rules = step(&w, &windows, cluster, 4).await;
     assert_eq!(rules[0].warn_threshold, 80, "no hook yet: the cached rule");
     assert_eq!(open(&w).await, 0);
 
     // the hook the write handlers call: the very next evaluation uses the new threshold
     invalidate_cached_rules(cluster);
-    let rules = step(&w, &mut redis, cluster, 5).await;
+    let rules = step(&w, &windows, cluster, 5).await;
     assert_eq!(rules[0].warn_threshold, 50);
     assert_eq!(open(&w).await, 1, "60 is above the new threshold of 50");
 }

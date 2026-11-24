@@ -1,12 +1,12 @@
-//! VEZHA-110 QA, the real run: the production worker (`alert_eval::run`) on the NATS and Redis
-//! stubs and a disposable Postgres (as the `alert_pipeline` lifecycle test), played a server
+//! VEZHA-110 QA, the real run: the production worker (`alert_eval::run`) on the NATS stub
+//! and a disposable Postgres (as the `alert_pipeline` lifecycle test), played a server
 //! that breaches a CPU rule and a disk rule at the same time.
 //!
 //! Self-contained on purpose: it uses nothing of the evaluator's own test module, so the same
 //! file also compiles against the tree before the change (it asserts the FIXED behaviour: two
 //! incidents; the unfixed tip opens one and the assertion message says so).
 
-use crate::alert_pipeline::{Pipeline, create_metric_tables, wait_until};
+use crate::alert_pipeline::{Pipeline, create_metric_tables};
 use crate::cluster_fixture;
 use crate::connect_postgres;
 use crate::pg_test_harness::TestDb;
@@ -70,17 +70,28 @@ async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a
             );
         }
     };
+    // FLIPPED (VEZHA-21): this waited until the Redis hash of the memory window showed the last
+    // sequence number. The window is in memory now and cannot be read from outside the task, so
+    // it waits until the evaluator has STORED the last sample (it writes the samples before it
+    // evaluates them); the pause after each wait covers the evaluation of that message.
+    let metrics_db = connect_postgres(metrics.url(), "qa110-real-metrics")
+        .await
+        .unwrap();
     let settled = |last: u64| {
-        let key = format!("win:{cluster}:{web}:mem.used_pct:default");
-        wait_until("the window to take the last sample", {
-            let pipeline = &pipeline;
-            move || {
-                pipeline
-                    .redis
-                    .hash(&key)
-                    .is_some_and(|h| h["last_seq"] == last.to_string())
-            }
-        })
+        let metrics_db = &metrics_db;
+        crate::alert_pipeline::wait_for(
+            "the evaluator to store the last sample",
+            move || async move {
+                metrics_db
+                    .query_one(
+                        "SELECT count(*) FROM metric_samples WHERE metric_key = 'mem.used_pct'",
+                        &[],
+                    )
+                    .await
+                    .map(|row| row.get::<_, i64>(0) == last as i64)
+                    .unwrap_or(false)
+            },
+        )
     };
 
     // three samples warm the windows up, the 3rd breaches; four more follow (the cooldown)

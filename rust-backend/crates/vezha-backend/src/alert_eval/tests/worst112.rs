@@ -191,8 +191,7 @@ async fn evaluate_disk(w: &World, points: &[Point]) -> AlertRule {
     let rule = w
         .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
         .await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let mounts: Vec<[(&str, &str); 1]> = points.iter().map(|(m, _)| [("mount", *m)]).collect();
     for seq in 1..=3u64 {
         let message: Vec<_> = points
@@ -205,7 +204,7 @@ async fn evaluate_disk(w: &World, points: &[Point]) -> AlertRule {
         evaluate(
             &w.biz,
             &w.met,
-            &mut redis,
+            &windows,
             &w.client,
             &telemetry,
             std::slice::from_ref(&rule),
@@ -356,8 +355,7 @@ async fn a_group_reports_the_worst_breach_of_a_rule_with_several_label_sets() {
     let cpu = w
         .rule("cpu.total", "Above", Some(80), Some(95), 300, Some(group))
         .await;
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let rules = [disk, cpu];
     for seq in 1..=3u64 {
         let telemetry = w.telemetry(
@@ -369,7 +367,7 @@ async fn a_group_reports_the_worst_breach_of_a_rule_with_several_label_sets() {
                 ("cpu.total", &[], 85.0),
             ],
         );
-        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &rules)
             .await
             .unwrap();
     }

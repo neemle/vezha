@@ -9474,11 +9474,24 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
             &[("load.1m", &[], 12.0)],
         );
     }
-    super::alert_pipeline::wait_until("the window to take the 7th sample", || {
-        pipeline
-            .redis
-            .hash(&format!("win:{cluster}:{web}:load.1m:default"))
-            .is_some_and(|h| h["last_seq"] == "7")
+    // FLIPPED (VEZHA-21): this waited for the Redis hash of the window to show sequence 7. The
+    // window is in memory now; the evaluator stores a message's samples BEFORE it updates the
+    // window and evaluates, so the 7th sample's row means the 4th to 6th are completely processed.
+    let samples_probe = connect_postgres(
+        built.app.metrics_db.as_ref().unwrap().url(),
+        "alerts-suite-window-probe",
+    )
+    .await
+    .unwrap();
+    super::alert_pipeline::wait_for("the evaluator to store the 7th sample", || async {
+        samples_probe
+            .query_one(
+                "SELECT count(*) FROM metric_samples WHERE metric_key = 'load.1m'",
+                &[],
+            )
+            .await
+            .map(|row| row.get::<_, i64>(0) >= 7)
+            .unwrap_or(false)
     })
     .await;
     assert_eq!(incidents().await, "1");
@@ -9819,15 +9832,25 @@ async fn an_alert_rule_group_incident_is_published_named_resolved_and_shown_on_t
     for seq in 4..=6u64 {
         pipeline.send(web, Some(cluster), "session-1", seq, &both_breach);
     }
-    super::alert_pipeline::wait_until("the window to take the 6th sample", || {
-        pipeline
-            .redis
-            .hash(&format!("win:{cluster}:{web}:load.1m:default"))
-            .is_some_and(|h| h["last_seq"] == "6")
-            && pipeline
-                .redis
-                .hash(&format!("win:{cluster}:{web}:mem.used_pct:default"))
-                .is_some_and(|h| h["last_seq"] == "6")
+    // FLIPPED (VEZHA-21): was a wait on the Redis hashes of both windows (sequence 6); see the
+    // single-rule test above for why the stored sample rows say the same
+    let samples_probe = connect_postgres(
+        built.app.metrics_db.as_ref().unwrap().url(),
+        "alerts-suite-window-probe",
+    )
+    .await
+    .unwrap();
+    super::alert_pipeline::wait_for("the evaluator to store the 6th samples", || async {
+        samples_probe
+            .query_one(
+                "SELECT count(*) FILTER (WHERE metric_key = 'load.1m') >= 6 \
+                        AND count(*) FILTER (WHERE metric_key = 'mem.used_pct') >= 6 \
+                 FROM metric_samples",
+                &[],
+            )
+            .await
+            .map(|row| row.get::<_, bool>(0))
+            .unwrap_or(false)
     })
     .await;
     assert_eq!(
