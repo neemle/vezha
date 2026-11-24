@@ -67,7 +67,7 @@ flowchart LR
 - **OIDC authentication** -- Keycloak integration with service account for user sync (every 5 minutes)
 - **Platform admin** -- real-time dashboard (WebSocket), user/customer/license/server governance, geo-blocking (per-user and global), metrics disk usage and vacuum
 - **Prometheus export** -- `/api/prometheus/user/{user_id}` and `/api/prometheus/server/{server_id}` endpoints
-- **Audit log** -- per-cluster audit trail in the business database. Rows older than `AUDIT_DB_RETENTION_DAYS` (default 30, `0` keeps them forever) are deleted by the backend, and a typed terminal command is stored at most 4096 characters long. There is no S3 export
+- **Audit log** -- per-cluster audit trail in the business database. Rows older than `AUDIT_DB_RETENTION_DAYS` (default 30 when unset; `0`, an empty or an invalid value keeps them forever; `AUDIT_DB_RETENTION_DRY_RUN=true` only logs what would be deleted) are deleted by the backend, and a typed terminal command is stored in rows of at most 4096 characters (a longer line becomes several rows, 16 at most per line). There is no S3 export
 - **Structured error codes** -- all API errors include hex codes `0x{MODULE}{ERROR}` (e.g., `0x00010014`) for debugging
 - **GeoIP-based access control** -- MaxMind GeoLite2 database for country-level blocking
 
@@ -125,6 +125,8 @@ KEYCLOAK_ADMIN=admin
 KEYCLOAK_ADMIN_PASSWORD=<password>
 OIDC_ISSUER_URL=http://keycloak:8080/realms/vezha
 OIDC_CLIENT_ID=vezha-api
+# The three S3_* values are read by the MinIO service of the compose file only. The backend does
+# not use them: no audit export to S3 is implemented (the audit-export mode exports nothing).
 S3_ACCESS_KEY=minioadmin
 S3_SECRET_KEY=minioadmin
 S3_AUDIT_BUCKET=vezha-audit

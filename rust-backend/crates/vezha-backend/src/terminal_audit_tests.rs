@@ -484,6 +484,18 @@ fn blanks_between_two_rows_of_a_cut_line_are_leading_blanks_of_the_next_row() {
 }
 
 #[test]
+fn blanks_before_a_command_do_not_use_the_budget_or_the_buffer() {
+    // padding in front is trimmed anyway: it is not kept, so it cannot push the command out of
+    // its rows, however much of it there is
+    let mut input = vec![b' '; 3 * BUDGET * CAP];
+    input.extend_from_slice(b"rm -rf /\r");
+    assert_eq!(ctx().ingest(&input), strings(&["rm -rf /"]));
+    let mut audit = ctx();
+    assert!(audit.ingest(&vec![b' '; 2 * CAP]).is_empty());
+    assert!(audit.cmd_buf.is_empty());
+}
+
+#[test]
 fn a_blank_row_does_not_use_the_budget_of_the_line() {
     // 3 rows' worth of blanks in the middle of a line stores no row and spends no budget
     let mut input = "a".repeat(CAP).into_bytes();
