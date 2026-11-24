@@ -66,6 +66,8 @@ mod auth_first_qa_tests;
 #[cfg(test)]
 mod auth_first_tests;
 #[cfg(test)]
+mod auth_qa64b_tests;
+#[cfg(test)]
 mod auth_qa_tests;
 #[cfg(test)]
 mod auth_tests;
@@ -108,6 +110,8 @@ mod enrolment_guard;
 mod enrolment_lockout_tests;
 #[cfg(test)]
 mod enrolment_otp_tests;
+#[cfg(test)]
+mod envelope_qa64b_tests;
 #[cfg(test)]
 mod fail_silent_tests;
 #[cfg(test)]
@@ -224,6 +228,8 @@ mod snapshot;
 mod socket_harness;
 #[cfg(test)]
 mod stub_net;
+#[cfg(test)]
+mod surface_qa64b_tests;
 #[cfg(test)]
 mod telegram_stub;
 mod telemetry_ingest;
@@ -4846,9 +4852,7 @@ impl AppConfig {
         // Production if ANY spelling says so: `first_present` would let a blank-looking or false
         // `production=0` next to `PRODUCTION=true` shadow the true one, and the dev flag would
         // then survive in a production deployment.
-        let production = PRODUCTION_KEYS
-            .iter()
-            .any(|key| lookup(key).as_deref().is_some_and(is_truthy_env_flag));
+        let production = production_by(lookup);
         let dev_upgrade_url_from_headers = !production
             && first_present(lookup, &["INSECURE_DEV_UPGRADE_URL_FROM_HEADERS"])
                 .as_deref()
@@ -5636,10 +5640,23 @@ async fn metrics_empty() -> (StatusCode, &'static str) {
 }
 
 fn should_expose_swagger_ui() -> bool {
-    // VEZHA-64 (9): the same four spellings as `AppConfig` (`PRODUCTION_KEYS`: the real key and
-    // the legacy `produnction` typo that `docker-compose.yml` still passes and tests pin).
-    let value = first_present_env(PRODUCTION_KEYS).unwrap_or_default();
-    !is_truthy_env_flag(&value)
+    swagger_exposed_by(&env_lookup)
+}
+
+/// VEZHA-64 (9): the swagger UI is exposed unless the deployment is production, by the same
+/// definition as `AppConfig` ([`production_by`]). (Stage 2 of run 2 FIXED a divergence: this read
+/// `first_present` over the four spellings, so a blank-looking or false `production=0` listed
+/// before `PRODUCTION=true` shadowed the true one and the UI stayed exposed in production.)
+fn swagger_exposed_by(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    !production_by(lookup)
+}
+
+/// Production if ANY spelling of the flag says so ([`PRODUCTION_KEYS`]: the real key and the
+/// legacy `produnction` typo that `docker-compose.yml` still passes and tests pin).
+fn production_by(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    PRODUCTION_KEYS
+        .iter()
+        .any(|key| lookup(key).as_deref().is_some_and(is_truthy_env_flag))
 }
 
 fn is_truthy_env_flag(value: &str) -> bool {
@@ -17040,10 +17057,22 @@ fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let now = Instant::now();
+    auth_rate_limit_check(&mut map, route, client, Instant::now())
+}
+
+/// The counting of [`enforce_auth_rate_limit`] on a map and a clock it is handed (a test seam of
+/// the BERSERK run 2 stage 2: the process-global map and `Instant::now()` made the burst, the
+/// window reset, the sweep and the entry cap untestable; the behaviour is unchanged, the
+/// production caller passes the global map and the real clock).
+fn auth_rate_limit_check(
+    map: &mut HashMap<(&'static str, String), AuthRateBucket>,
+    route: &'static str,
+    client: String,
+    now: Instant,
+) -> Result<(), ApiError> {
     // Periodic sweep: every 100th call drops anything older than 2×window.
     // Keeps the map bounded without paying eviction cost on every call.
-    if map.len() % 100 == 0 {
+    if map.len().is_multiple_of(100) {
         let stale = AUTH_RATE_LIMIT_WINDOW * 2;
         map.retain(|_, (opened, _)| now.duration_since(*opened) < stale);
         // Hard cap as a backstop against an attacker rotating IPs to

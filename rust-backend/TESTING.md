@@ -12450,6 +12450,106 @@ Untested (no test written, the behaviour is only exercised through the snapshots
 Not run: the whole DB tier (only `in_memory`/`database_cases_match_their_snapshots` of the five characterization suites, 4 threads) and the db_* tests of `client_ip_tests` / `auth_first_*` that use a database.
 
 Off-pattern or duplicated: the `unknown` bucket label is a literal beside `client_ip::throttle_key`; `is_text_refusal` in `auth_first_qa_tests` and the `leaks` helper both test for "an extractor's refusal" with different rules; the three codes `0x00FF000E/F/10` sit in the `0x00FF` family of "shared" codes, a spec registry is not updated.
+
+### BERSERK stage 2 (group B): coverage, owed tests, planted failures of items (5)-(10)
+
+Stage 2 of BERSERK RUN 2, group B, branch `berserk2-s2-B` from `2f50a0cd`. Tests: `auth_qa64b_tests.rs` (items 5, 7),
+`envelope_qa64b_tests.rs` (item 6), `surface_qa64b_tests.rs` (items 8, 9, 10): 65 plain tests, plain floor 1668 -> 1733
+(measured: `cargo llvm-cov` plain run 1733 passed, 0 failed, 1256 ignored). No DB test was added (the db floor stays 1256).
+
+**Production changes (small, said plainly).**
+* TEST SEAM (no behaviour change): `enforce_auth_rate_limit` keeps resolving the key and taking the global map, then calls
+  `auth_rate_limit_check(map, route, client, now)`, which holds the counting; tests hand it their own map and a synthetic
+  clock (`Instant + Duration`). Without it the burst, the window reset, the sweep and the entry cap could not be tested.
+* BUG FOUND AND FIXED (item 9): `should_expose_swagger_ui` read `first_present` over the four spellings, while `AppConfig`
+  reads "ANY spelling true" (its comment says why). With `produnction=false` (a value `docker-compose.yml` can pass) next to
+  `PRODUCTION=true` the first, false, spelling shadowed the true one and the Swagger UI stayed EXPOSED in production. Both now
+  share `production_by`; `should_expose_swagger_ui` = `!production_by(env)` through `swagger_exposed_by(lookup)` (a seam for the
+  tests). The earlier claim "a key that only adds spellings can only turn production ON (fail safe)" held only without a false
+  spelling next to a true one. A test per shadowing pair pins it.
+* DEFINED (item 7, left open by the ticket): a body with BOTH `refreshToken` and `refresh_token` is refused, neither wins: serde reads
+  the alias as the same field, so the second is a duplicate field, 422 envelope `0x00FF0013`, the identity provider is not called.
+
+**Coverage over the lines the run wrote for items (5)-(10)** (`cargo llvm-cov`, plain tier, stable: LLVM regions stand for
+branches; the lines are the functions the run added or changed: `RefreshRequest`, `build_aux_router`, the router layers,
+`serve_agent_download`, `should_expose_swagger_ui`/`production_by`, `refresh_cookie`, `logout`, `oidc_exchange`, the limiter
+(constants, `auth_rate_limit_allowance`, `enforce_auth_rate_limit`, `auth_rate_limit_check`) and `envelope_extractor_refusals`):
+
+| | lines | regions |
+|---|---|---|
+| before (tip `2f50a0cd`, 1668 plain tests) | 126 / 138 (91.3 %) | 107 / 123 (87.0 %) |
+| after (1733 plain tests) | 155 / 156 (99.4 %) | 134 / 135 (99.3 %) |
+
+Before, uncovered: `should_expose_swagger_ui` (0/4: it reads the process environment, nothing ran it), the poisoned-lock arm, the
+sweep and the entry cap of the limiter (8 lines), and the 429 `?` regions of the three cookie routes. After, ONE line is not
+covered and cannot be: `None => break` in the entry-cap loop of `auth_rate_limit_check` (a map at the cap is never empty; the arm is
+a guard against an infinite loop). Known artefacts: the tracing macro argument lines of the neighbours are not in these ranges;
+`#[serde(...)]` attribute lines carry no counters (`RefreshRequest` 0/0), so item (7) is measured by its mutants, not by lines.
+
+**Tests added (what they pin, every one goes red when its behaviour is removed; see the mutants).**
+* (5) limiter, on an injected map and clock: allowance table (20 for the three cookie routes, 1 for every other label); burst 20 then
+  the 21st refused (429, `0x00010013`, the fixed text) per route and per client; per-route and per-client buckets; the window resets at
+  exactly 5 s and not 1 ms before, runs from its OPENING (a refused request does not extend it), a burst route gets a whole new burst;
+  the sweep (every 100th call, stale = at least 2 windows, boundary to the nanosecond, none at a length of 101 or 110); the entry cap
+  (oldest evicted at 10 000, a map cut back from 10 100, nothing at 9 900). Wrapper on the global map with route labels no other
+  test uses: no address, an unparsable header value and a list are ONE shared `unknown` bucket per route; IPv4-mapped IPv6 = the IPv4
+  client, an IPv6 client is keyed on its /64; a poisoned lock keeps counting. Routes: `refresh-cookie`, `oidc-exchange`, `logout`
+  answer 429 on the 21st request of one address (not on another address; the refused request does not reach the IdP nor clear the cookies),
+  buckets are per route, `refresh` and `register` keep 1 per window, `logout` with no address ends up refused (loosely: the
+  `unknown` bucket is shared with parallel tests, the assertion holds for both outcomes).
+* (6) the layer alone on a one-route router (every branch): the three statuses to their code and FIXED text (the framework text is
+  dropped), prefix match of `text/plain`, 413 / 426 / 404 / 405 / 401 / 403 / 500 / 200 pass byte for byte, a JSON 400, an html 400 and
+  a bare 422 pass, the marked `0x00FF0006` is not wrapped again, the six upgrade texts stay text, an upgrade text with anything added is
+  converted, a body that fails to read is converted by status. On the real router: exact JSON of the three refusals for a valid caller,
+  query refusal, an anonymous caller (and a bad token) still gets the route's 401 (layer order), the public login route, the marked uuid
+  400 untouched, HEAD (status 400, `application/json`, no body), 413 stays text, upgrade refusals and the 426 stay text on `/terminal`.
+* (7) `refreshToken` sent to the IdP verbatim, `refresh_token` likewise, both in one body -> 422 and no IdP call (three orders), other
+  spellings (`RefreshToken`, `refreshtoken`, `refresh-token`, `token`) not read.
+* (8) `/api/downloads/{file}` through the router with a temp dir in the state: 200 with body, length, type, disposition; `.sfx` preferred
+  and named `.sh`; two apps with two dirs serve two files (not the literal `/app/downloads`); missing file, a directory in the way, an
+  existing file that is no agent binary, an unknown name, another case: 404 with an empty body; path traversal (percent-encoded `..`
+  with `/` and `\`, a binary name that exists OUTSIDE the dir, NUL, trailing `/`, the `.sfx` name, `..`, `.`) never reads outside or
+  leaks; the function refuses separators, NUL, leading and trailing blanks; the default directory of the configuration.
+* (9) every spelling x every true value (`true`, `TRUE`, `1`, `yes`, `on`, padded) is production; false/blank/garbage values and a
+  look-alike key are not; a false spelling never shadows a true one for every ordered pair (and the four-key case); the Swagger UI and
+  `AppConfig` agree for 4 x 4 x 6 x 6 combinations; the PROCESS-environment wrapper `should_expose_swagger_ui` is tested by running this
+  test binary again as a child with the environment under test (no `set_var` in a parallel test binary).
+* (10) every one of the six real aux modes (the state a mode starts with, minus the checks that need its env and databases: it is
+  `build_aux_mode_state` that reads the environment and connects, which is NOT run) serves its own name and description on `/`; the
+  two non-aux modes have no profile; HEAD on every route is 200 without a body; POST/PUT/DELETE/PATCH are 405 `Allow: GET,HEAD`; a REAL
+  socket (`axum::serve` + reqwest) answers the five routes without a credential and 404s the business routes, the SPA, Swagger and downloads.
+
+**Mutants** (a scratch copy of the tree in the container, every mutation a run-time switch in ONE test binary, none left in the tree;
+"red" = the tests of `qa64b_tests` that failed; the mutant binary was built before two test typos were fixed, those two failures
+are excluded). (5): limiter keyed on the raw first `X-Forwarded-For` entry (red), IPv6 not masked to /64 (red), missing address admitted
+(3 red), a per-request `unknown` bucket (3 red), poisoned lock admits (7 red), burst 1 (6 red), burst 21 (7 red), burst 19 (6 red), window
+never resets (3 red), window boundary `<=` (3 red), a refused request extends the window (3 red), sweep off (4 red), sweep every 10th (SURVIVED
+the first version; the test of 101 entries became 110 and it is red now), stale `<=` (1 red), stale kept (2 red), cap `>` (2 red), evict
+the newest (2 red), logout not counted (2 red), refresh-cookie not counted (1 red), oidc-exchange not counted (1 red). (6): layers swapped,
+envelope inside the 401 layer (`an_anonymous_caller_still_gets_the_401...` red), layer removed (5 red), codes swapped (5 red), 415 not
+converted (3 red), 422 text changed (3 red), 413 wrapped (2 red), 426 wrapped (1 red), the marked `0x00FF0006` re-wrapped (3 red), the
+upgrade exemption removed (2 red), the exemption by prefix (1 red). (7): the alias removed, a COMPILE-time mutant (2 red), the token
+altered before it reaches the IdP (2 red). (8): the literal `/app/downloads` instead of the state directory (2 red), the name whitelist
+removed (3 red: traversal reads outside), the raw file preferred over `.sfx` (1 red). (9): first-present (the old bug, 4 red), only
+`PRODUCTION` (5 red), no typo key (5 red), inverted (6 red), the wrapper constant `true` (2 red, through the child run). (10): `/readyz` missing
+(2 red), a fallback added (1 red), a POST route added (1 red). One mutant is EQUIVALENT and was dropped: rejecting names that contain
+`..` in `agent_download_response` (the whitelist already refuses every such name; it adds a check, removes none).
+
+**Gates.** `cargo fmt --check` clean. Clippy gate: 150 warnings in 23 (lint, file) groups, nothing new against the baseline (the seam
+first showed `manual_is_multiple_of` once; the sweep now uses `is_multiple_of`). Plain tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain`:
+1733 passed, 0 failed, 1256 ignored, floor 1733 (the script's last step, the snapshot-drift `git` call, cannot run inside the container of a git
+WORKTREE: `fatal: not a git repository`; `git status` on the host shows no snapshot file changed). DB filters `auth`, `health_auth`,
+`http_characterization_tests`, `route_inventory`, `agent_download` (`--ignored`, 4 threads, Postgres in a container): 44 passed, 0 failed;
+no whole DB tier, no DB test added (db floor stays 1256).
+
+**Still owes.** (a) the DB-backed half of the aux mode: `build_aux_mode_state` and `run_aux_mode` (env, migrations, bind, graceful
+shutdown) are not run; (b) the tracing line of `warn_if_no_peer` (VEZHA-209) is not in this group; (c) `http_characterization_tests::
+rate_limit_does_not_apply_to_refresh_cookie_oidc_exchange_or_logout` keeps its old NAME although the three routes ARE counted now (it
+passes inside the burst of 20); renaming it touches a snapshot-pinned list owned by another group; (d) the swagger spec still does not
+document 429 on the cookie routes nor the envelope codes; (e) an `Allow`/envelope case of HEAD on the streaming routes (axum answers a
+HEAD of a websocket route with the extractor text; only `/terminal` GET is pinned); (f) the frontend does not read the envelope;
+(g) the limiter map is still process-global, so a replica sees its own buckets (as before).
+
 ## VEZHA-151: read rules and failure answers of the agent-command routes (BERSERK run 2)
 
 Two decisions, both **orchestrator defaults pending owner veto** (ticket refined description; the stage
