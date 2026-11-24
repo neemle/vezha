@@ -15419,3 +15419,74 @@ Two statements are weaker than they read: the retention tests were all run again
 * Plain tier (`FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`): 1893 passed, 0 failed, 1350 ignored (the database tier), 27 s. The script's last step (snapshot drift) cannot run `git` in the container of a worktree (as on the developer's branch); no snapshot file changed.
 * Database tier (`scripts/ci/backend-tests.sh db`, 8 threads): 1350 tests. The first full run passed 1349 in 848 s and failed one, a timing bound of my own (`qa_140k_...` asserted that an insert never waited 2 s; it waited 2.02 s on a host that was also running the whole tier, a mutant build and a 1.2M-row seed). The bound is now 15 s and the test passed in the filter run below, so the floor is db 1350.
 * The filters run alone on the final tree (database tier): `audit_` 111 passed (the developer's 15 and my 13 among them), `terminal` 36, `tunnel_terminal` 26, `qa206` 4; 0 failed.
+
+## VEZHA-206 integration fixes
+
+Branch `run4-206-int` = `refactor/backend-hexagonal` (`02254453`) + `run4-206-fix` (`abfccb80`, which holds the dev branch `run4-206`) + `run4-206-qa` (`50b32130`, cut from the PRE-fix dev branch `c1de6fa7`).
+Merge conflicts: `rust-backend/TESTING.md` (both sections kept, the QA section after the fix section) and `ci/baselines/test-floor.txt` (set to the measured counts, below). The compiler
+found no merge damage: the QA files were additive and compiled unchanged against the fix branch; what broke was MEANING, listed next.
+
+### Flipped rows (QA tests that pinned the first design)
+
+The fix branch restored the VEZHA-156 cut-and-continue (rows of at most 4096 characters, a budget of `TERMINAL_AUDIT_LINE_ROWS` = 16 rows = 64 KiB per line, the 16th row ends with
+`…[truncated N chars]`), because ONE capped row hides a malicious tail behind a long benign prefix; the retention worker got a connection of its own with server-side `statement_timeout` /
+`lock_timeout`, batches of 500 and a dry-run switch. The QA tests, written against the pre-fix branch, were flipped to the restored behaviour with the same intent (a bounded number of rows per line,
+a bounded total stored, nothing hidden below the budget, a marker that names the dropped count, a bounded audit read). Nothing was weakened; where a bound grew it is derived from the constants.
+
+| QA test (file) | Before (single row) | After (cut-and-continue) | Why |
+|---|---|---|---|
+| `qa206_a_4_mib_line_is_one_capped_row` -> `qa206_a_4_mib_line_is_the_rows_of_its_budget` (`qa206.rs`) | 1 row: 4096 `z` + `…[truncated 4190208 chars]`; 64 frames of 64 KiB: the same row | 16 rows: 15 x (4096 + cut marker) and a 16th of 4096 + `…[truncated 4128768 chars]`; the same for 64 frames; the stored bytes of the paste < 70,000 | the line budget is 16 rows; total stored is now ~64 KiB, not 4 KiB |
+| `qa206_the_lines_at_the_edges_of_the_cap_through_the_terminal` | 4097 -> `a*4096` + marker(1); 4096 + 3 blanks -> `a*4096` + marker(3); 4097 + DEL -> 4096 whole; 4097 + 2 DEL -> 4095; 5000 + Ctrl+C -> `ok` only | 4097 -> a cut row + a row of 1 (no truncation marker below the budget); 4096 + 3 blanks -> `a*4096` (the blanks are held and trimmed, so QA's cosmetic F6a is GONE); 4097 + DEL -> the cut row (it is already on the record, the DEL takes the 4097th, the line ends empty); 4097 + 2 DEL -> the same; 5000 + Ctrl+C -> the cut row and `ok`. New edges: 17 x 4096 + Ctrl+C + `ok` -> 15 cut rows and `ok` (the counter is cleared); exactly 16 x 4096 -> 16 rows, no marker; 16 x 4096 + 1 -> the last row ends `…[truncated 1 chars]` | the cut row is written when the 4097th character arrives and a backspace cannot recall a row on the record (nothing typed is hidden) |
+| `qa206_non_ascii_and_control_bytes_in_a_long_line_do_not_reach_the_row` | one row: 4090 `x` + 6 `y` + marker(4) | two rows: 4090 `x` + 6 `y` + cut marker, and `yyyy` | same bytes dropped by the parser, same 4100 stored characters, now cut instead of counted |
+| `qa206_ten_399000_character_lines_in_one_frame_and_the_audit_read_stays_small` | 10 rows; the audit read 45 KB (< 60,000) | 10 x 16 = 160 rows (each line: 15 cut rows and a 16th that names 333,464 characters); stored bytes <= 160 x (4096 + cut marker + 64); the audit read < 1,000,000 bytes (about 700 KB; the old code ~4 MB, the paste 3.99 MB) | 160 rows of up to 4 KiB: the read is bounded by the budget (10 lines x 64 KiB), not by 4 KiB per line |
+| `qa_note_the_statement_bound_is_client_side_and_the_server_finishes_the_delete` -> `qa_the_statement_bound_is_enforced_by_the_server_and_a_timed_out_delete_deletes_nothing` (`audit_retention_qa_tests.rs`) | pinned QA's F2: the client dropped the future, the server finished the delete, the run reported 0 deleted | on the connection of a run (`connect_for_run`) a 60 ms `statement_timeout` makes the SERVER cancel the 400,000-row delete: failed, 0 deleted, all 400,000 rows still there after 3 s, a long enough bound then deletes them | the test itself said it should flip when the worker gained a server-side bound; F1 of the TL review is that bound |
+| `qa_a_blocked_statement_ends_the_run_as_a_failure_at_the_bound` (`audit_retention_survivor_tests.rs`) | plain connection, client bound 400 ms, end < 10 s | the connection of a run, end < 3 s (the 400 ms bound, not the 5 s `lock_timeout` behind it nor the client backstop, bound + 15 s, that a plain connection now ends at) | the bound moved to the database; the old form failed at 15.4 s (the backstop) |
+| `qa_140k_rows_batching_the_cap_and_concurrent_inserts_during_a_run` | `limits(1000, 100_000, 2)`: run 1 = 100,000 rows / 100 statements, run 2 = 20,000 / 21 | `RunLimits::default()` with a 2 ms pause, expectations from the constants: run 1 = 100,000 rows / 200 statements (500 per batch), run 2 = 20,000 / 41 (40 full + the empty one), run 3 = 0 / 1; the latency bound of an insert 15 s -> 5 s | QA assumed 1000 rows per batch; the worst insert wait measured 259 ms idle (see flake runs for the loaded figure) |
+| `qa_note_run_once_itself_does_not_floor_the_days_at_one` -> `qa_run_once_refuses_zero_days_and_deletes_nothing` | `run_once(.., 0, ..)` deleted every row older than NOW (F3) | `run_once(.., 0, ..)` and `count_due(.., 0)` REFUSE (failed outcome / Err, an ERROR line, nothing sent; proved by a table lock a sent statement would wait on), nothing is deleted | see fix 3 below; the orchestrator chose "refuse" over "floor at one day": 0 is OFF, so a 0 that reaches the statements is a bug of the caller, not a one-day retention |
+
+QA tests that did NOT change meaning and pass as written: the cap helper tests (`audit_command_qa_tests.rs`), the setting at its edges (blank `AUDIT_DB_RETENTION_DAYS` is invalid: no QA test relied on blank being the default), the
+cutoff within seconds, the cascade race, the plan tests, the schema script, the survivors for the cutoff, the clamp and the pause (these pass explicit `RunLimits`), `qa_one_start_is_one_worker_and_one_run_line` (the first-run line is
+`audit retention first run`, which does not contain `audit retention run`).
+
+### Integration fixes (TL re-review of `run4-206-fix`: PASS WITH NOTES, fixes 1-4 applied here, on the merged tree)
+
+1. **The writer's cap garbled a cut row shorter than 4096 characters** (medium). `take_buffer` trims the blanks at the end of the buffer before `cut_line` appends the cut marker, so a cut row is `X + CUT_MARKER` with
+   `X` of 4044..4095 characters when the buffer ended in blanks. `cap_audit_command` recognised a marker only after EXACTLY 4096 characters, cut such a row again and appended a false `…[truncated ~49 chars]`.
+   `audit_command::ends_in_marker_within_cap` now accepts `X + CUT_MARKER` and `X + truncation_marker(n)` whenever `X` has at most 4096 characters; a marker after 4097 or more characters stays text and is cut.
+   Tests: `audit_command_tests::a_row_cut_by_the_terminal_parser_...` (heads 1, 4041, 4042, 4044, 4090, 4095, 4096, for both markers; 4097 + marker, a tail behind it, a trimmed marker stay rejected),
+   `terminal_audit_tests::a_cut_row_trimmed_below_the_cap_survives_the_writers_own_cap_unchanged` (the parser to the writer's cap: 4090 characters + six blanks + `b`; every blank count 1..=60; 17 chunks of 4090 + 6 blanks past the budget).
+   The existing `every_row_of_a_long_line_survives_...` uses all `k` and could not see it.
+2. **The first-run report was lost when the first cycle failed** (medium-low). `run_loop` cleared `first` after any cycle. `run_cycle_reporting` returns `(wait, reported)`; `first_after(first, reported)` keeps `first` until the report is written;
+   a first cycle that cannot connect or cannot count deletes NOTHING (no report, no delete) and waits 5 minutes. `run_cycle` stays (test builds only) for the existing tests. Tests: `audit_integration_tests::` `the_first_cycle_stays_the_first_...` (plain),
+   `a_first_cycle_that_cannot_connect_does_not_use_up_the_report`, `a_first_cycle_that_cannot_count_deletes_nothing_and_reports_on_the_next` (the count fails behind a table lock and a 300 ms bound).
+3. **`run_once` / `count_due` refuse 0 days** (low-medium, also QA F3). They log an ERROR (`audit retention run refused`), return `failed: true` / `Err`, count a failure, and send NO statement; the module comment is true at that level.
+   Test: `qa_run_once_refuses_zero_days_and_deletes_nothing` (rows 5 s, 1 h old and 40 days old all stay; with the table locked neither call waits).
+4. **The first-run message and the count** (low). The line now reads "these rows are due; up to max_rows_per_run are deleted per run, the rest in the runs that follow" with the cap as a field (it said "deleted now" although a run deletes at most 100,000).
+   The count is bounded: `DUE_SQL` takes the oldest 1,000,001 due rows (`LIMIT 1000001`, an index scan that stops) and `Due::rows_text` says `over 1000000` beyond. The "one indexed aggregate" claim in the TL review section above was wrong:
+   it was a `count(*)` of every due row, which reads them all. Tests: `the_count_of_rows_due_is_bounded_...` (plain), `the_first_run_line_says_up_to_the_cap_per_run_and_the_rest_later`, `the_count_of_a_huge_backlog_stops_at_the_bound_...` (1,000,002 rows).
+5. Not changed, by decision: a tail behind more than 64 KiB of padding in ONE line stays hidden (owner note 4 of the TL review section).
+
+**Planted failures** (a one-line patch to the production code, the named tests, then restored; every one went red):
+
+| # | Plant | Red |
+|---|---|---|
+| P1 | the cap recognises a marker only after exactly 4096 characters (the old rule) | `terminal_audit_tests::a_cut_row_trimmed_below_the_cap_survives_the_writers_own_cap_unchanged`, `audit_command_tests::a_row_cut_by_the_terminal_parser_...` |
+| P1b | the cap accepts a marker after ANY number of characters (bypass) | `audit_command_tests::a_row_cut_by_the_terminal_parser_...`, `audit_command_qa_tests::qa_a_text_that_contains_the_marker_is_capped_by_its_length_not_by_what_it_says` |
+| P2a | `first_after` always false (any cycle uses up the report) | `the_first_cycle_stays_the_first_until_its_report_was_written` |
+| P2b | a failed connect counts as reported | `a_first_cycle_that_cannot_connect_does_not_use_up_the_report` |
+| P2c | a failed count goes on and deletes | `a_first_cycle_that_cannot_count_deletes_nothing_and_reports_on_the_next` |
+| P3 | 0 days reaches the statement | `qa_run_once_refuses_zero_days_and_deletes_nothing` |
+| P4a | the count is not bounded (`LIMIT 5000000`) | `the_count_of_rows_due_is_bounded_...`, `the_count_of_a_huge_backlog_stops_at_the_bound_...` |
+| P4b | the first-run line says "deleted now" | `the_first_run_line_says_up_to_the_cap_per_run_and_the_rest_later` |
+
+**Gates** (Docker `vezha165-live:1`, own target `/target/r4206int`, disposable `pg.lite` `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`), on the integration tip:
+* `cargo fmt --all --check`: clean. Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups, nothing new (baseline file still 171 / 26; not refreshed here).
+* Plain tier (`FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain`): 1912 passed, 0 failed (floor 1912, exact). The script's last step (snapshot drift) cannot run `git` in the container of a worktree; `git status` on the host shows no snapshot file changed.
+* Database tier (`FLOOR_SLACK=0 scripts/ci/backend-tests.sh db`, 8 threads, the whole tier once on the final tree): 1360 passed, 0 failed (floor 1360, exact), 567 s. The first whole run, before the survivor test below was flipped, had one failure
+  (`qa_a_blocked_statement_ends_the_run_as_a_failure_at_the_bound`, 15.4 s against its 10 s bound: the client backstop); it is in the flipped rows.
+* Agent (`scripts/ci/agent-tests.sh`): 147 passed (floor 147, unchanged); `fmt-gate.sh agent`, `clippy-gate.sh agent`, `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh`,
+  `test-unused-deps.sh`, `test-verify-action-pins.sh`: all exit 0. Not run locally: `audit-gate.sh` (cargo-audit, network), `unused-deps.sh`.
+* Flake runs: the racing and time-sensitive tests (`audit_integration_tests::` 6 DB tests without the 1,000,002-row one, `audit_retention_survivor_tests::` 9, `qa_140k`, `qa_a_run_racing`, `qa_the_statement_bound`, `qa_rows_within`; 14 tests) 12 times in a row,
+  8 test threads, 24 busy-loop processes in the container: 12 of 12 passed (50 to 97 s a run). The slowest insert behind a retention batch (`qa_140k`): 259 ms idle, 43 to 96 ms in the 12 loaded runs, so the 5 s bound (it was 15 s; QA saw 2.02 s with
+  batches of 1000 on a host running the whole tier and two builds) is about 50 times the measured worst and not looser than the slow-host case needs.
+* Floors: plain 1897 -> 1912, db 1339 -> 1360. The QA branch adds 12 plain and 17 DB tests (1909 / 1356); the integration adds 3 plain (`audit_integration_tests` 2, `terminal_audit_tests` 1) and 4 DB tests (`audit_integration_tests`). The flipped tests were renamed, not added.
