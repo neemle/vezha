@@ -14282,3 +14282,155 @@ routes, `400 InvalidPathId` on the ~70 path-id operations, the 429 of `login` / 
 From this settlement: the two literals `0x000D0034` / `0x00FF000D` (decision 5); the stage-3 text above ("the three cookie
 routes 429 `0x00010013`") describes the state before F9. Checks that need the live stack (verify before concluding, CLAUDE.md):
 the live Prometheus scrape config and `TRUSTED_PROXY_COUNT`.
+
+## BERSERK QA (independent) VEZHA-64
+
+Run 2 QA (rulebook 0.22), branch `berserk2-qa64` from the integrated run tip `9477e2b9` (stages 1-3 closed, the TL fix batch
+merged). The QA read the production code of the HTTP edge afresh and attacked the parts changed last (the TL fix batch F1, F3,
+F5, F6, F7, F9) and the decision surface (1)-(10). Tests are in `src/berserk2_qa64_tests.rs` (16 tests, plain tier, no database).
+Production code was NOT changed (no finding needed a fix; see Findings).
+
+### Method of the mutants
+
+A scratch copy of the tree in the container (the mutations are not in the branch: the switch function is absent from every source
+file) got a run-time switch (environment variable `QA_MUT=Mn`) at every mutation point, ONE test binary was built, and the whole plain
+tier (1804 tests, 25 s) was run once per mutant (`QA_MUT=Mn`, five at a time). A mutant is RED when at least one test fails,
+STAYED GREEN when the tier passes. 68 mutants in two batches; the table gives the first red test (and how many in all).
+
+| Mutant | Planted failure | Result |
+|---|---|---|
+| M1 | F1: the layer does not strip the caller's `x-vezha-client-indistinct` (a caller sets it to switch the limit off) | RED (1) `fix64::a_caller_cannot_plant_the_indistinct_marker`; also the new `qa64::a_spoofed_marker_changes_nothing...` (both counts, four spoof shapes) |
+| M2 | F1: the verdict inverted (marker on distinct callers, off on indistinct) | RED (7) `auth_qa64b::logout_is_counted_twenty_per_window_per_address` |
+| M3 | F1: the skip applies to login / register / refresh too | RED (4) `fix64::the_password_routes_keep_their_limit_behind_a_shared_proxy` |
+| M4 | F1: the skip warning is not bounded (one line per request) | RED (1) `fix64::the_skip_is_logged_once_per_interval` |
+| M5 | F1: N >= 1 with no client entry is "indistinct" even with no TCP peer | RED (1) `auth_qa64b::a_logout_without_any_address_is_counted_in_the_shared_bucket...` |
+| M5b | F1: the no-address case is stamped as a proxy | RED (1) `fix64::a_request_with_no_address_is_not_taken_for_a_proxy` |
+| M6 | (5): no address fails open again | RED (6) `auth_qa64b::a_header_that_is_no_address_is_the_unknown_bucket_too` |
+| M7 | F1: count 0 with `X-Forwarded-For` not stamped | RED (1) `fix64::behind_an_untrusted_proxy_the_cookie_routes_are_not_limited` |
+| M8 | F1: count N >= 1 with no client entry not stamped | RED (1) `fix64::a_missing_client_entry_behind_a_trusted_count_is_not_limited...` |
+| M9 / M10 / M10b | burst of the cookie routes 1 / 21 / one more than allowed | RED (9 / 9 / 29) `auth_qa64b::a_burst_route_lets_twenty_requests_in_per_window...` |
+| M11 | password routes allow 2 | RED (22) `auth_qa64b::a_password_route_lets_one_request_in_per_window` |
+| M12 / M12b | the window is `<=` / never resets | RED (3 / 3) `auth_qa64b::a_burst_route_gets_a_whole_new_burst_in_the_next_window` |
+| M13 / M13b | the sweep dropped / the entry cap dropped | RED (2 / 2) `auth_qa64b::every_hundredth_call_drops...` / `at_the_cap_the_oldest_bucket_is_evicted...` |
+| MR_register, MR_login, MR_refresh, MR_refresh-cookie, MR_logout, MR_oidc-exchange | the limiter call of ONE route removed (six mutants) | RED (3, 11, 3, 4, 4, 2); each by a test of that route |
+| M44 | `logout` not a cookie-flow route (burst 1) | RED (9) |
+| M52 | the layer does not strip the caller's `x-vezha-client-ip` (the resolved address) | **STAYED GREEN** against the earlier tests: with a TCP peer the layer overwrites it, so the survival is observable only for a request with no peer (in-process; a served connection always has a peer). New test `qa64::a_caller_cannot_choose_its_bucket_by_writing_the_resolved_address_header` kills it (RED 1) |
+| M14 / M15 / M15b | F3: `emailVerified` true again / `enabled` false / first and last name swapped | RED (1 each) `fix64::the_registered_keycloak_user_has_an_unverified_email` |
+| M16 | F5: `/metrics` takes the cookie too | RED (2) `fix64::metrics_ignores_the_cookie_and_takes_the_bearer_header` |
+| M17 | F5: only "an Authorization header is present" is checked (Basic + admin cookie) | RED (1) same test |
+| M18 | F5/F6: `bearer` / `BEARER` accepted | RED (3) `auth_first_qa::the_layer_reads_the_credential_as_the_handler_does` |
+| M19 | F6: `Bearer ` with an empty token is no Bearer (then the CSRF check applies) | **STAYED GREEN**; RED (1) by `qa64::the_csrf_skip_and_the_authentication_read_the_authorization_header_the_same_way` |
+| M20 | F6: `Bearer  token` (two blanks) is trimmed and accepted | **STAYED GREEN**; RED (2) by the same test and `qa64::metrics_takes_the_exact_bearer_spelling...` |
+| M20b / M20c | any text after `Bearer` trimmed / the LAST Authorization line read | RED (3 / 1) |
+| M21 | F6 reverted: any Authorization header skips CSRF | RED (1) `fix64::a_non_bearer_authorization_header_does_not_skip_the_csrf_check` |
+| M22 | divergence: the authentication prefers the cookie to the header (CSRF skipped for Bearer, the session taken from the cookie) | RED (2) `auth_first_qa::the_layer_reads_the_credential_as_the_handler_does`, `s2a::the_bearer_extraction_takes_the_header_first...`; also the new qa64 divergence test |
+| M23 / M23b | CSRF: cookie found by substring / first Cookie line only | RED (2 / 2) |
+| M24 | CSRF: `/api` by `starts_with` | RED (1) `s2a::the_csrf_guard_covers_api_on_a_segment_boundary` |
+| M25 / M26 / M27 / M27b / M28 | F7: first line only / last wins / empty value accepted / pairs not trimmed / name by substring | RED (3 / 2 / 3 / 8 / 5) |
+| M30 | CSRF: an EMPTY `X-CSRF-Token` equal to the cookie accepted | STAYED GREEN, **equivalent**: `extract_cookie_token` never returns an empty value, so an empty header cannot equal the cookie |
+| M30b | CSRF: header compared by length only | RED (2) `s2a::the_csrf_guard_wants_both_halves_of_the_synchroniser_equal` |
+| M46 / M47 | CSRF: `logout` no longer exempt / `/api/clusters` and `/api/auth/me` exempt | RED (2 / 4) |
+| M31 | F9: the limiter's 429 answers `0x00010013` again | RED (14) `auth_qa64b::...window...`, `fix64::the_limiter_answers_with_the_new_code`; the swagger text is pinned by the swagger pin (it carries `0x00010036`) |
+| M32 / M50 / M50b | the envelope codes mixed: 400 -> 0x00FF0013, 415 -> 0x00FF0013, 422 -> 0x00FF0011 | RED (10 / 6 / 12) |
+| M33 / M51 / M53 | the 413 wrapped / the marked JSON 400 of `ApiPath` wrapped again / the upgrade refusals wrapped | RED (4 / 46 / 7) |
+| M34 | (1): any signed-in user may scrape `/metrics` | RED (5) `s2a::metrics_is_for_a_platform_admin_and_head_is_gated_the_same` |
+| M35 | (1): an empty configured scrape token accepts an empty bearer | RED (3) `s2a::an_empty_static_scrape_token_gate...`, `fail_silent::the_static_scrape_token_is_compared_with_the_helper` |
+| M48 | (1): the static token is not an admin context | RED (2) `s2a::child_metrics_with_the_static_scrape_token` |
+| M36 / M38 / M38b / M39 | (2): the SPA answers POST / POST by a second path / refuses HEAD / `Allow: GET` | RED (2 / 2 / 1 / 2) |
+| M37 / M37b | (2): the internal guard by `starts_with` / by exact match only | RED (7 / 12) |
+| M45 / M45b | (2): `/healthz` / `/swagger` dropped from the internal roots | RED (5 / 4), by `s2a::the_internal_path_guard_names_the_four_roots...` and the new qa64 spelling test |
+| M40 / M41 / M41b | (3): the e-mail comparison off / `starts_with` / case-sensitive | RED (6 / 2 / 1) |
+
+Totals: 68 mutants, 64 RED against the tests of the run, 4 STAYED GREEN: M19 and M20 (a Bearer header with an empty token, and
+with two blanks before the token) and M52 (the caller-written resolved-address header), all killed by the new tests, and M30,
+which is equivalent. Not switchable at run time, checked by reading and by the pinning test: the `#[serde(alias = "refresh_token")]`
+of `RefreshRequest` (dropping it is red in `auth_qa64b::refresh_reads_the_snake_case_spelling...`), the `use` of `codes.rs`
+constants (`s3::the_answers_of_run_2_use_the_named_constants_not_literals`).
+
+### Exploratory results (the in-process router, the real layers, the OIDC stub)
+
+* **Login e-mail (3), Unicode.** `login_oidc` lower-cases the typed e-mail with Rust's Unicode `to_lowercase`, `fetch_oidc_profile`
+  lower-cases the IdP's the same way, and only then `vouched_email_is_submitted` compares with `eq_ignore_ascii_case` (on two
+  already lower-cased strings that is a byte comparison). The user is looked up by the same lower-cased text (`load_user_by_email`:
+  `email = $1`, exact, on a row that was stored lower-cased; the legacy path `LOWER(u.email) = LOWER($1)` lowers both sides by the
+  same SQL function). So the comparison and the lookup use ONE normalisation: no mismatch finding. 16 probes pass
+  (`the_login_comparison_agrees_with_the_normalisation_the_user_is_stored_under`): the Kelvin sign is the ASCII `k` (typed or
+  vouched), the capital dotted I is `i` + a combining dot (it does NOT match a plain `i`, it matches `i` + the dot), the capital
+  sharp S lowers to the sharp s, capital umlauts on either side match, a trailing dot, plus addressing and a blank-only IdP e-mail
+  are refused (a blank one is the 401 `0x00010021`), the typed case and the domain case do not matter. What the QA could not do:
+  ask the live Keycloak how it folds these (Java `toLowerCase(Locale.ENGLISH)` does the same for these characters; verify on the
+  live realm before relying on it, CLAUDE.md).
+* **CSRF.** A cookie name in another case is another cookie (no session, no guard: 401); quoted values are verbatim (the quoted
+  synchroniser never equals the header); the same cookie name in two lines: the FIRST line wins, for the session cookie and for the
+  synchroniser; an 8 KB cookie, empty lines, a line that is not text, `;` without blank, tabs are handled
+  (`the_cookie_reader_pins_which_line_wins_and_what_a_pair_is`). `Origin` and `Referer` are NOT consulted: a foreign origin with
+  a good pair passes the guard, a same-site origin without it is refused (pinned; the defence is the pair and `SameSite=Strict`).
+* **`/metrics`.** 11 credential shapes x GET and HEAD x with and without an admin cookie: every one that is not exactly
+  `Authorization: Bearer <token>` is 401 (`bearer`, `BEARER`, two blanks, tab, Basic, Digest, bare scheme, empty token, empty header,
+  junk first line then the admin token); with the admin token on the first Authorization line and junk on the second it is 200
+  (the first line counts, same as the authentication).
+* **SPA fallback and internal-path guard.** The path is matched as written (no percent-decoding): `/%68ealthz`, `/HEALTHZ`,
+  `/api%2Fx`, `/%61pi/x` are SPA routes (the shell, 200); `/healthz/`, `/healthz//`, `/api/../x`, `/api/./x`, `/metrics/` are the
+  internal 404; `/../secret.txt`, `/%2e%2e/secret.txt`, `/..%2fsecret.txt`, `/assets/../../secret.txt` never leave the web
+  root (the shell, or 404). None serves the exposition or a file outside the web root.
+* **Limiter.** Burst 20 and the window reset / cap / sweep are pinned with the injected clock by the earlier tests and every
+  mutant of them is red (M9-M13b). Key derivation: `X-Forwarded-For` entries with blanks, with a port (`1.2.3.4:5`), in brackets
+  (`[2001:db8::1]:80`), IPv4-mapped IPv6 and an entry that is no address (the peer is then the answer, never a forged left entry)
+  are pinned by `the_client_entry_may_carry_blanks_a_port_or_brackets...`; the IPv6 /64 key by `auth_qa64b`.
+* **Envelope (6).** For `POST /api/clusters` (JSON syntax, missing field, wrong type, wrong content type, no content type) and
+  `GET .../incidents?page=abc` (query): the anonymous caller always sees the route's 401 (never the envelope), a caller with a
+  token sees 400 `0x00FF0011`, 422 `0x00FF0013`, 415 `0x00FF0012`. The non-uuid path of a stream route is 400 `0x00FF0006` for a
+  caller and 401 for an anonymous one; a body of 8 MB is the framework's 413 (not wrapped) for a caller. (The websocket-upgrade
+  refusals need a socket: they stay pinned by the streaming snapshots of the DB tier and by `auth_first_tests`.)
+* **Refresh.** `{}`, `{"refreshToken":null}`, a number, an unknown or kebab spelling, and both spellings together are the
+  422 `0x00FF0013` and hand out nothing; an empty string is a client error. Observation: a one-element ARRAY `["token"]` is also
+  accepted (serde's derived positional form), harmless (same field, same IdP call).
+* **Leaks.** With canary values in `X-Forwarded-For`, the cookie, the Authorization header, the typed e-mail and password of a
+  refused login (and its 429), and the body of a rejected extractor, none reaches a warning
+  (`no_canary_a_caller_sends_reaches_a_warning`, global WARN capture); the limiter's skip warning names the route and the reason
+  only and is logged once per interval (`the_skip_warning_carries_nothing_the_caller_sent`). The capture is at WARN level: info and
+  debug lines of the new paths were read in the code (none carries a request value), not captured.
+
+### Tests added (16, plain tier; floor 1804 -> 1820)
+
+`a_spoofed_marker_changes_nothing_whatever_its_value_or_its_number_of_lines`, `a_spoofed_marker_does_not_unlimit_login_either`,
+`behind_an_untrusted_proxy_login_keeps_its_limit`, `a_caller_cannot_choose_its_bucket_by_writing_the_resolved_address_header`,
+`metrics_takes_the_exact_bearer_spelling_and_the_first_authorization_line`,
+`the_csrf_skip_and_the_authentication_read_the_authorization_header_the_same_way`,
+`the_cookie_reader_pins_which_line_wins_and_what_a_pair_is`,
+`the_csrf_guard_pins_duplicate_quoted_and_cased_cookies_and_ignores_origin`,
+`the_login_comparison_agrees_with_the_normalisation_the_user_is_stored_under`,
+`unusual_spellings_of_internal_paths_are_spa_routes_and_never_leave_the_web_root`,
+`every_rejection_kind_is_the_envelope_for_a_caller_and_the_routes_401_for_nobody`,
+`the_path_uuid_and_the_body_limit_are_not_turned_into_the_envelope`, `refresh_without_a_usable_token_field_is_a_422_and_hands_out_nothing`,
+`the_skip_warning_carries_nothing_the_caller_sent`, `no_canary_a_caller_sends_reaches_a_warning`,
+`the_client_entry_may_carry_blanks_a_port_or_brackets_and_nothing_else_is_an_address`.
+
+### Findings
+
+No finding needs a production fix; none is above LOW. Nothing was changed in the production code.
+
+| # | Severity | Scenario | Action |
+|---|---|---|---|
+| Q1 | low (decision, pinned) | The Authorization scheme is case-sensitive: `bearer x` / `BEARER x` are not credentials (RFC 7235 says the scheme is case-insensitive). The CSRF skip, the authentication and `/metrics` agree on it, so it is safe, but a client library that writes `bearer` gets a 401 (and, with a cookie, a CSRF 403). | pinned by `the_csrf_skip_and_the_authentication_read...` and the metrics matrix; owner decision whether to accept any case (one function: `authorization_bearer_token`, the mutant M18 is red so a change must flip those tests) |
+| Q2 | low (design, known) | The CSRF layer runs OUTSIDE the VEZHA-94 layer: an anonymous caller who carries ANY non-empty `auth_token` cookie on an unsafe `/api` request without the pair gets 403 `0x00010027`, not the route's 401. It is uniform for every `/api` path (it tells nothing of the shape of the API). | none; pinned (`the_csrf_guard_pins_duplicate...`: the 403 for a bare cookie) |
+| Q3 | info | The caller-written `x-vezha-client-ip` survives the layer when the request has no peer and no resolvable address (M52): only in-process; a served connection always has a peer which overwrites it. The new test pins that it never chooses a bucket. | test added |
+| Q4 | info | `POST /api/auth/refresh` accepts a one-element array (serde's positional form). | none |
+| Q5 | info | An Authorization token with a trailing blank is still validated by the userinfo call (the in-process router does not strip it; a wire parser does) and, its signature then not verifying, answers as a non-admin (403 on `/metrics`): fails safe. | none; pinned as "never the exposition" |
+| Q6 | known (F1 owner note) | A caller that reaches the backend directly (no proxy) with `TRUSTED_PROXY_COUNT` >= 1 and no `X-Forwarded-For` is "indistinct" and the cookie routes are not limited for it; with an `X-Forwarded-For` it chooses its own key. This is the trusted-proxy assumption of VEZHA-209 / the F1 deployment check: the backend must not be reachable around the proxy. | none |
+
+### Gates of the QA commit (container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres with `max_connections=100`)
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `scripts/ci/clippy-gate.sh backend` | 147 warnings in 23 (lint, file) groups (limits 155 / 24; baseline 171 / 26, NOT refreshed). The first run found one new group (`type_complexity` in the new test file); fixed with a type alias |
+| plain tier, `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` | 1820 passed, 0 failed, 1273 ignored (floor set to `plain 1820` = 1804 + 16 in `ci/baselines/test-floor.txt`). The script's last step (the snapshot drift check) needs a repository checkout and could not run in the container copy; replaced by a recursive diff of the `snapshots/` directory against the branch: identical |
+| DB tier | the whole tier NOT run (the new tests are plain: the DB floor stays 1273; the other QA agent's DB tests re-set it at the merge). Filters alone, 4 threads: `http_characterization_tests` 2, `auth_first` 2, `auth_db_outage_tests` 11, `vezha70` 17, `register` 10 passed, 0 failed (`health_auth` matches no ignored test) |
+
+### Verdict: PASS WITH NOTES
+
+The decision surface and the TL fix batch hold under 68 mutants: 64 were red against the tests of the run, 3 survivors were
+real gaps (a Bearer header with an empty token or with two blanks, and the caller-written resolved-address header), now covered, and
+one is equivalent. The notes are Q1 (the case-sensitive scheme, an owner decision) and the live checks the QA could not make
+(Keycloak's folding of Unicode e-mails, the live `TRUSTED_PROXY_COUNT`, the live Prometheus scrape header).
