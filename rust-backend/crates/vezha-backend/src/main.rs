@@ -55,6 +55,12 @@ mod alert_rule_reference_tests;
 mod alert_rule_validation_tests;
 #[cfg(test)]
 mod app_config_tests;
+mod audit_command;
+#[cfg(test)]
+mod audit_command_tests;
+mod audit_retention;
+#[cfg(test)]
+mod audit_retention_tests;
 #[cfg(test)]
 mod auth_admin_sync_tests;
 #[cfg(test)]
@@ -3933,6 +3939,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_cluster_created
     ON audit_log (cluster_id, created_at DESC);
+-- VEZHA-206: the retention worker deletes by created_at over ALL clusters; the index above leads
+-- with cluster_id and does not serve that cutoff (a sequential scan of the table per batch).
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at
+    ON audit_log (created_at);
 
 CREATE TABLE IF NOT EXISTS incident_metric_snapshots (
     id BIGSERIAL PRIMARY KEY,
@@ -4324,6 +4334,11 @@ async fn run_business_api() -> Result<()> {
         tokio::spawn(async move {
             sync_keycloak_users_loop(state).await;
         });
+    }
+    // VEZHA-206: the retention of audit_log rows (AUDIT_DB_RETENTION_DAYS; default 30, 0 = off).
+    // Several business-api replicas run it side by side harmlessly (SKIP LOCKED batches).
+    if let Some(ref pool) = state.business_db {
+        audit_retention::spawn_from_lookup(pool.clone(), &env_lookup);
     }
     let expose_swagger = should_expose_swagger_ui();
     let trusted_proxy_count = state.client_ip.trusted_proxy_count();
@@ -21700,6 +21715,7 @@ async fn ws_terminal(
                 ip: ip.clone(),
                 user_email: user_email.clone(),
                 cmd_buf: String::new(),
+                cmd_dropped: 0,
                 in_escape: false,
                 writer: None,
             };
@@ -21916,19 +21932,23 @@ struct TerminalAuditCtx {
     ip: Option<String>,
     user_email: String,
     cmd_buf: String,
+    /// Printable characters of the pending line that came after `cmd_buf` reached the cap: they
+    /// are counted for the truncation marker and not kept (VEZHA-206).
+    cmd_dropped: usize,
     in_escape: bool,
     /// The one writer task of this session (VEZHA-156 QA), started with the first audited line.
     writer: Option<TerminalAuditWriter>,
 }
 
-/// Hard cap of ONE audited line and of the pending `cmd_buf` (VEZHA-156 QA): memory safety only,
-/// not a secrets policy. A line longer than this is not truncated: it is CUT here, the part so
-/// far is audited with `TERMINAL_AUDIT_CUT_MARKER` appended and the rest goes on in the next
-/// row, so everything typed stays on the record (a destructive command behind a long benign
-/// prefix is still audited) while the buffer, and each row, stay bounded. A line of exactly the
-/// cap is not cut. The parser only keeps printable ASCII, so the cap is in bytes and in chars.
-const TERMINAL_AUDIT_LINE_CAP: usize = 8 * 1024;
-const TERMINAL_AUDIT_CUT_MARKER: &str = " [cut: line over 8192 bytes, continues in the next row]";
+/// The stored text of ONE audited line is capped at `AUDIT_COMMAND_MAX_CHARS` (4096, the canonical
+/// line limit of a Linux tty; VEZHA-206): the first 4096 characters are kept, the rest is counted
+/// and not stored, and the row ends with a visible `…[truncated N chars]` marker. The same cap
+/// keeps the pending `cmd_buf` bounded (memory safety, VEZHA-156 QA: it holds at most the cap and
+/// a counter, never the paste). It REPLACES the cut-and-continue of VEZHA-156 (a line over 8192
+/// bytes became several rows): one line is one row, whatever the size of the paste. The parser
+/// only keeps printable ASCII, so the cap is in bytes and in chars; the shared helper
+/// (`audit_command::cap_audit_command`) is char-boundary safe for any text.
+const TERMINAL_AUDIT_LINE_CAP: usize = audit_command::AUDIT_COMMAND_MAX_CHARS;
 
 /// How long the end of a session waits for its queued command rows (`TerminalAuditCtx::finish`).
 const TERMINAL_AUDIT_DRAIN_LIMIT: StdDuration = StdDuration::from_secs(30);
@@ -21942,20 +21962,20 @@ struct TerminalAuditWriter {
 }
 
 impl TerminalAuditCtx {
-    /// Take the buffered line: trimmed, `None` when it is empty (an empty line stores no row).
+    /// Take the buffered line: trimmed, `None` when it is empty (an empty line stores no row). A
+    /// line that went over the cap is its first `TERMINAL_AUDIT_LINE_CAP` characters and the
+    /// truncation marker (`audit_command::cap_audit_command_counted`); leading blanks are never
+    /// kept (see `ingest`), so padding in front of a command does not use the budget.
     fn take_line(&mut self) -> Option<String> {
-        let cmd = self.cmd_buf.trim().to_string();
-        self.cmd_buf.clear();
+        let dropped = std::mem::take(&mut self.cmd_dropped);
+        let kept = std::mem::take(&mut self.cmd_buf);
+        let cmd = if dropped == 0 {
+            audit_command::cap_audit_command(kept.trim()).into_owned()
+        } else {
+            // the end of the line was not kept: there is nothing to trim
+            audit_command::cap_audit_command_counted(&kept, dropped).into_owned()
+        };
         if cmd.is_empty() { None } else { Some(cmd) }
-    }
-
-    /// The buffer reached the cap and more printable input follows: the part so far is audited
-    /// with the cut marker and the line goes on in an empty buffer (`TERMINAL_AUDIT_LINE_CAP`).
-    fn cut_line(&mut self) -> Option<String> {
-        self.take_line().map(|mut cmd| {
-            cmd.push_str(TERMINAL_AUDIT_CUT_MARKER);
-            cmd
-        })
     }
 
     /// One frame of typed or pasted input: feed it to the line parser and queue one audit row per
@@ -21985,6 +22005,10 @@ impl TerminalAuditCtx {
             let done = tokio::spawn(async move {
                 while let Some(cmds) = rx.recv().await {
                     for cmd in cmds {
+                        // VEZHA-206: the stored text is capped HERE too, the one place every
+                        // typed line passes before its INSERT (the parser already caps it; the
+                        // helper leaves a capped line as it is)
+                        let cmd = audit_command::cap_audit_command(&cmd);
                         let metadata = serde_json::json!({
                             "command": cmd,
                             "user_email": email,
@@ -22085,17 +22109,29 @@ impl TerminalAuditCtx {
                 // Enter: the line so far is complete
                 lines.extend(self.take_line());
             } else if b == 0x7f || b == 0x08 {
-                self.cmd_buf.pop();
+                // the last character of the line: a counted one (past the cap) first
+                if self.cmd_dropped > 0 {
+                    self.cmd_dropped -= 1;
+                } else {
+                    self.cmd_buf.pop();
+                }
             } else if b == 0x03 {
                 // Ctrl+C
                 self.cmd_buf.clear();
+                self.cmd_dropped = 0;
             } else if b == 0x09 {
                 // Tab — ignore (completion)
             } else if b >= 0x20 && b < 0x7f {
-                if self.cmd_buf.len() >= TERMINAL_AUDIT_LINE_CAP {
-                    lines.extend(self.cut_line());
+                if b == b' ' && self.cmd_buf.is_empty() && self.cmd_dropped == 0 {
+                    // leading blanks are trimmed anyway: not kept, so a line of padding stores
+                    // nothing and does not use the budget of the line behind it
+                    continue;
                 }
-                self.cmd_buf.push(b as char);
+                if self.cmd_buf.len() >= TERMINAL_AUDIT_LINE_CAP {
+                    self.cmd_dropped = self.cmd_dropped.saturating_add(1);
+                } else {
+                    self.cmd_buf.push(b as char);
+                }
             }
             // else ignore control chars
         }

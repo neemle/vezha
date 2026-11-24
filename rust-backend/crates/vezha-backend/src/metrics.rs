@@ -28,6 +28,14 @@ pub fn audit_write_failures() -> &'static Counter<u64, AtomicU64> {
     FAILURES.get_or_init(Counter::default)
 }
 
+/// Audit rows deleted by the retention worker (VEZHA-206), summed over the runs of this process.
+/// Process-wide and NOT in the scrape registry, like `audit_write_failures` and for the same
+/// reason; the log line of every run carries its own count.
+pub fn audit_retention_deleted() -> &'static Counter<u64, AtomicU64> {
+    static DELETED: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
+    DELETED.get_or_init(Counter::default)
+}
+
 /// Why the hub dropped a telemetry sample of a stream whose ingest mode is not Active
 /// (VEZHA-160). The label values are this fixed set, so the series stay bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
