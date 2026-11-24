@@ -2,13 +2,15 @@
 //! against in-process stand-ins (VEZHA-47).
 //!
 //! In production the evaluator subscribes to `vezha.telemetry.accepted` on NATS,
-//! keeps its sliding window in Redis, reads the rules and writes incidents in the
+//! keeps its sliding window in memory (`alert_window`, VEZHA-21), reads the rules and writes
+//! incidents in the
 //! business database, copies samples to / from the metrics database, and
 //! publishes `vezha.incident.*` / `vezha.notification.request` back on NATS. Here
-//! `nats_stub` and `redis_stub` stand in for the two servers and the databases
+//! `nats_stub` stands in for the server and the databases
 //! are disposable Postgres databases, so a test can play "an agent reported
 //! telemetry" ([`Pipeline::send`]) and read what the production code did: the
-//! incident rows, the events, the published messages, the Redis window.
+//! incident rows, the events and the published messages (the in-memory windows are inside the
+//! evaluator task and cannot be read from here).
 //!
 //! The business database must already hold the schema and whatever rows the
 //! test needs; the metrics database must hold `metric_samples` (see
@@ -21,8 +23,7 @@ use uuid::Uuid;
 
 use crate::nats_stub::NatsStub;
 use crate::pg_test_harness::TestDb;
-use crate::redis_stub::RedisStub;
-use crate::{PgPool, alert_eval, connect_postgres, connect_redis_at};
+use crate::{PgPool, alert_eval, connect_postgres};
 
 /// The subject the evaluator listens on.
 pub(crate) const TELEMETRY_SUBJECT: &str = "vezha.telemetry.accepted";
@@ -79,7 +80,6 @@ where
 /// The running evaluator and the servers it talks to.
 pub(crate) struct Pipeline {
     pub(crate) nats: NatsStub,
-    pub(crate) redis: RedisStub,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -94,27 +94,23 @@ impl Pipeline {
     /// worker is subscribed.
     pub(crate) async fn start(business_url: &str, metrics_url: &str) -> Pipeline {
         let nats = NatsStub::start().await;
-        let redis = RedisStub::start().await;
         let business = PgPool::new(business_url, "pipeline-business")
             .await
             .expect("business pool");
         let metrics = PgPool::new(metrics_url, "pipeline-metrics")
             .await
             .expect("metrics pool");
-        let redis_conn = connect_redis_at(redis.url())
-            .await
-            .expect("connect to the Redis stub");
         let client = async_nats::connect(nats.url())
             .await
             .expect("connect to the NATS stub");
-        let task = tokio::spawn(alert_eval::run(business, metrics, redis_conn, client));
+        let task = tokio::spawn(alert_eval::run(business, metrics, client));
         wait_until("the evaluator to subscribe", || {
             nats.subscriptions()
                 .iter()
                 .any(|subject| subject == TELEMETRY_SUBJECT)
         })
         .await;
-        Pipeline { nats, redis, task }
+        Pipeline { nats, task }
     }
 
     /// Publishes one telemetry message as Ingress would: `metrics` are

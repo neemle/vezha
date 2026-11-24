@@ -8,16 +8,10 @@
 
 use super::*;
 
-async fn send(
-    w: &World,
-    redis: &mut redis::aio::ConnectionManager,
-    rules: &[AlertRule],
-    seq: &mut u64,
-    value: f64,
-) {
+async fn send(w: &World, windows: &ClusterWindows, rules: &[AlertRule], seq: &mut u64, value: f64) {
     *seq += 1;
     let telemetry = w.telemetry("server_id", *seq, &[("cpu.total", &[], value)]);
-    evaluate(&w.biz, &w.met, redis, &w.client, &telemetry, rules)
+    evaluate(&w.biz, &w.met, windows, &w.client, &telemetry, rules)
         .await
         .unwrap();
 }
@@ -90,18 +84,17 @@ async fn the_standard_lifecycle_leaves_these_exact_traces() {
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
     let rules = vec![rule.clone()];
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     let mut seq = 0;
     let mut out: Vec<String> = Vec::new();
 
     for _ in 0..3 {
-        send(&w, &mut redis, &rules, &mut seq, 99.0).await;
+        send(&w, &windows, &rules, &mut seq, 99.0).await;
     }
     trace(&w, &rule, "opened", &mut out).await;
 
     for _ in 0..2 {
-        send(&w, &mut redis, &rules, &mut seq, 99.0).await;
+        send(&w, &windows, &rules, &mut seq, 99.0).await;
     }
     trace(&w, &rule, "still breaching", &mut out).await;
 
@@ -114,7 +107,7 @@ async fn the_standard_lifecycle_leaves_these_exact_traces() {
         .await
         .unwrap();
     for _ in 0..2 {
-        send(&w, &mut redis, &rules, &mut seq, 0.0).await;
+        send(&w, &windows, &rules, &mut seq, 0.0).await;
     }
     trace(&w, &rule, "recovered, inside the cooldown", &mut out).await;
 
@@ -126,11 +119,11 @@ async fn the_standard_lifecycle_leaves_these_exact_traces() {
         )
         .await
         .unwrap();
-    send(&w, &mut redis, &rules, &mut seq, 0.0).await;
+    send(&w, &windows, &rules, &mut seq, 0.0).await;
     trace(&w, &rule, "resolved", &mut out).await;
 
     // nothing more once it is closed
-    send(&w, &mut redis, &rules, &mut seq, 0.0).await;
+    send(&w, &windows, &rules, &mut seq, 0.0).await;
     trace(&w, &rule, "after", &mut out).await;
 
     let actual = out.join("\n");

@@ -53,6 +53,7 @@ mod alert_rule_clear_tests;
 mod alert_rule_reference_tests;
 #[cfg(test)]
 mod alert_rule_validation_tests;
+mod alert_window;
 #[cfg(test)]
 mod app_config_tests;
 mod audit_command;
@@ -4141,13 +4142,6 @@ async fn spawn_aux_workers(mode: ServiceMode) {
                     return;
                 }
             };
-            let redis = match connect_redis().await {
-                Some(c) => c,
-                None => {
-                    error!("AlertEvaluator: failed to connect Redis");
-                    return;
-                }
-            };
             let nats = match connect_nats().await {
                 Some(c) => c,
                 None => {
@@ -4155,7 +4149,8 @@ async fn spawn_aux_workers(mode: ServiceMode) {
                     return;
                 }
             };
-            tokio::spawn(alert_eval::run(business_db, metrics_db, redis, nats));
+            // no Redis here since VEZHA-21: the sliding windows are in this process (alert_window)
+            tokio::spawn(alert_eval::run(business_db, metrics_db, nats));
             info!("AlertEvaluator worker spawned");
         }
         ServiceMode::Notifications => {
@@ -4286,7 +4281,9 @@ fn aux_mode_profile(mode: ServiceMode) -> Result<AuxModeProfile> {
             description: "Alert evaluation worker",
             requires_business_db: true,
             requires_metrics_db: true,
-            required_env: &["REDIS_CONNECTION", "NATS_URL"],
+            // no REDIS_CONNECTION since VEZHA-21: the windows are in this process. A stack that
+            // still passes it (`stack/stack.yml` does) is not refused; nothing reads it.
+            required_env: &["NATS_URL"],
         },
         ServiceMode::Notifications => AuxModeProfile {
             description: "Notification dispatch worker",
@@ -25532,7 +25529,28 @@ mod tests {
             .expect("alert-evaluator profile should exist");
         assert!(alert.requires_business_db);
         assert!(alert.requires_metrics_db);
-        assert_eq!(alert.required_env, &["REDIS_CONNECTION", "NATS_URL"]);
+        // FLIPPED (VEZHA-21 review, F2): it required REDIS_CONNECTION, but the evaluator keeps its
+        // windows in memory and does not connect to Redis; a deploy without that variable must
+        // start. The ingress and the live view still need Redis (asserted above and below).
+        assert_eq!(alert.required_env, &["NATS_URL"]);
+        let live_view =
+            aux_mode_profile(ServiceMode::LiveView).expect("live-view profile should exist");
+        assert_eq!(live_view.required_env, &["REDIS_CONNECTION"]);
+    }
+
+    /// The alert-evaluator profile start-up checks (`build_aux_mode_state` makes one `env:` check
+    /// per required variable) are exactly NATS; a `REDIS_CONNECTION` in the environment adds
+    /// nothing and is not refused.
+    #[test]
+    fn the_alert_evaluator_profile_neither_needs_nor_reads_redis() {
+        let profile = aux_mode_profile(ServiceMode::AlertEvaluator).expect("profile");
+        assert!(!profile.required_env.contains(&"REDIS_CONNECTION"));
+        assert_eq!(profile.required_env, &["NATS_URL"]);
+        let source = include_str!("alert_eval.rs");
+        assert!(
+            !source.contains("REDIS_CONNECTION") && !source.contains("connect_redis"),
+            "the evaluator does not touch Redis"
+        );
     }
 
     #[test]

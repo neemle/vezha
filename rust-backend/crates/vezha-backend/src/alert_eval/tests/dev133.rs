@@ -9,7 +9,7 @@
 //! `an_agent_reconnect_does_not_close_an_incident_that_still_breaches`; the other tests pin what
 //! is indeterminate, what stays as before, and the per-dimension resolution.
 //!
-//! A child module of the evaluator tests (shares `world()`, `labels`, `RedisStub`, `Verdicts`).
+//! A child module of the evaluator tests (shares `world()`, `labels`, `ClusterWindows`, `Verdicts`).
 
 use super::*;
 
@@ -24,12 +24,11 @@ pub(super) fn dim_of(mount: &str) -> String {
     compute_dim_hash(&labels(&[("mount", mount)]))
 }
 
-/// One agent: a session and a sequence number, sending messages to `evaluate` with one Redis
-/// stub (the windows) and one set of rules.
+/// One agent: a session and a sequence number, sending messages to `evaluate` with one in-memory
+/// set of windows and one set of rules.
 pub(super) struct Feed<'a> {
     w: &'a World,
-    _stub: RedisStub,
-    redis: redis::aio::ConnectionManager,
+    windows: ClusterWindows,
     rules: Vec<AlertRule>,
     session: u32,
     seq: u64,
@@ -39,12 +38,10 @@ pub(super) struct Feed<'a> {
 
 impl<'a> Feed<'a> {
     pub(super) async fn start(w: &'a World, rules: Vec<AlertRule>) -> Feed<'a> {
-        let stub = RedisStub::start().await;
-        let redis = redis_connection(&stub).await;
+        let windows = ClusterWindows::new();
         Feed {
             w,
-            _stub: stub,
-            redis,
+            windows,
             rules,
             session: 1,
             seq: 0,
@@ -76,7 +73,7 @@ impl<'a> Feed<'a> {
         evaluate(
             &self.w.biz,
             &self.w.met,
-            &mut self.redis,
+            &self.windows,
             &self.w.client,
             &telemetry,
             &self.rules,

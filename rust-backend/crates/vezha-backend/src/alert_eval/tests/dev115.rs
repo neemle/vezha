@@ -1,23 +1,17 @@
 //! VEZHA-115 (A): sequence 0 is a restart marker of the window, and a restart is INDETERMINATE
 //! (VEZHA-133): it never fires an incident on the stale samples and never closes one. The window
-//! logic itself is in `tests.rs` (`window_continues` and the Redis stub cases); these two cases run
+//! logic itself is in `tests.rs` (`window_continues` and the window cases); these two cases run
 //! the whole evaluation against a database.
 //!
-//! A child module of the evaluator tests (shares `world()`, `RedisStub`, `evaluate`).
+//! A child module of the evaluator tests (shares `world()`, `ClusterWindows`, `evaluate`).
 
 use super::dev133::{CPU, age, closed, nothing_was_resolved, open};
 use super::*;
 
 /// One message of the standalone `cpu.total` metric with sequence `seq`, session `session-1`.
-async fn send(
-    w: &World,
-    redis: &mut redis::aio::ConnectionManager,
-    rules: &[AlertRule],
-    seq: u64,
-    value: f64,
-) {
+async fn send(w: &World, windows: &ClusterWindows, rules: &[AlertRule], seq: u64, value: f64) {
     let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], value)]);
-    evaluate(&w.biz, &w.met, redis, &w.client, &telemetry, rules)
+    evaluate(&w.biz, &w.met, windows, &w.client, &telemetry, rules)
         .await
         .unwrap();
 }
@@ -34,19 +28,18 @@ async fn a_restart_of_the_counter_keeps_the_incident_open_until_the_new_window_i
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
     let rules = vec![rule];
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     for seq in 1..=3 {
-        send(&w, &mut redis, &rules, seq, CPU.2).await;
+        send(&w, &windows, &rules, seq, CPU.2).await;
     }
     assert_eq!(open(&w).await, 1, "the incident of the breaching rule");
     age(&w).await;
 
-    send(&w, &mut redis, &rules, 0, 5.0).await;
+    send(&w, &windows, &rules, 0, 5.0).await;
     nothing_was_resolved(&w, "seq 0: the window restarted").await;
-    send(&w, &mut redis, &rules, 1, 5.0).await;
+    send(&w, &windows, &rules, 1, 5.0).await;
     nothing_was_resolved(&w, "seq 1: two samples").await;
-    send(&w, &mut redis, &rules, 2, 5.0).await;
+    send(&w, &windows, &rules, 2, 5.0).await;
     assert_eq!(
         closed(&w).await,
         1,
@@ -67,10 +60,9 @@ async fn a_stream_that_keeps_sending_sequence_zero_is_never_evaluated() {
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
     let rules = vec![rule];
-    let stub = RedisStub::start().await;
-    let mut redis = redis_connection(&stub).await;
+    let windows = ClusterWindows::new();
     for _ in 0..6 {
-        send(&w, &mut redis, &rules, 0, CPU.2).await;
+        send(&w, &windows, &rules, 0, CPU.2).await;
     }
     assert_eq!(
         open(&w).await,

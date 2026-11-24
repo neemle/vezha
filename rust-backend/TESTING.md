@@ -515,7 +515,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
 | `src/agent_hub_tests.rs` | (VEZHA-153) the ownership rule of the agent hub's registrations, no database and no sockets, 79 tests in every `cargo test` (14 of VEZHA-153, 24 of VEZHA-175 (see "Evicting a replaced stream"), 7 of its TL review (the streams the breaker refused are told when the owner ends) and 6 of its QA (the viewer counts of a server survive an eviction and the next viewer reaches the new stream, a storm of 1000 registrations, 50 servers replaced at once, two servers swapping ids, three stalled agents evicted in a row, the breaker memory for 100 000 servers), 12 of VEZHA-199 on the tunnels of a stream, 5 of its QA and 11 of its TL review, see "Closing the tunnels of an ended stream"): `register` returns a generation, a stream's cleanup `deregister_if_current` removes the registration and the telemetry only while the registration is still that stream's (an old stream ending after the agent reconnected changes nothing; every order of three overlapping streams; every one of the 2520 interleavings of four streams checked against a reference model; the old stream ending before the new one registers; another server's generation), the replaced registration's sender is released, two tests that a send waiting for room in one agent's full channel (a command, a config update) does not stall the other servers of the hub, and three stress tests on a multi-thread runtime, no sleeps, each under one 60 s timeout so that a deadlock fails instead of hanging (stale cleanups against a newer registration, a cleanup racing the registration that replaces it, many streams registering and ending at once). The same scenario through the real ingress is `a_reconnecting_agent_stays_online_when_its_old_stream_ends` and its two neighbours in suite 5; they wait for `AgentHub::stream_cleanups` (a `cfg(test)` counter of finished stream cleanups), because the cleanup of a replaced stream changes nothing a test could otherwise observe |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
-| `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
+| `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS stub (no Redis since VEZHA-21), so a test can play "an agent reported telemetry" |
 | `src/telemetry_ingest.rs`, `src/telemetry_ingest/tests.rs`, `src/grpc_ingress_tests/telemetry_ingest_tests.rs` | (VEZHA-172) the ingress validation of agent telemetry and its tests: the pure rules (`filter_metrics`, `SequenceGuard`, `TokenBucket` with an injected clock) as plain unit tests, and the same rules through the real stream, hub, NATS stub, alert evaluator and metrics database (database tier); see "Telemetry validation at the ingress" |
 | `src/grpc_modes/agent_frames.rs`, `src/grpc_modes/agent_frames_tests.rs`, `src/grpc_ingress_tests/agent_frames_tests.rs`, `src/grpc_modes/agent_frames_tests/qa.rs`, `src/grpc_ingress_tests/agent_frames_tests/qa.rs`, `src/grpc_modes/policy_loop_bound_tests.rs` | (VEZHA-173) the frames of the agent stream that nothing consumes (counted), the bounded `last_seen_at` refresh of a stream and the status of an unreadable message: the rules against a pool on a fake database (plain tier) and the refresh through the real stream with a trigger counting the statements (database tier); see "What the agent stream does with each frame" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
@@ -1634,13 +1634,13 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   configured credentials.
 - **Evaluator and notification worker** (`src/alert_eval/tests.rs`,
   `src/notify/tests.rs`): the pure rules (`evaluate_threshold`, dimension filters,
-  the dimension hash, the Redis window against the Redis stub) run in every
+  the dimension hash, the in-memory window against the Redis window it replaced, VEZHA-21) run in every
   `cargo test`; `fire_incident`, groups, auto-resolve, the license metric, rule
   caching, the whole `evaluate`, the dispatcher and the Telegram poller run under
   `--ignored`. An end-to-end test in the suite file
   (`an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path`)
   creates a rule through the API, plays telemetry into the real `alert_eval::run`
-  (NATS and Redis stubs, metrics stand-in), reads the incident through the API,
+  (NATS stub, metrics stand-in), reads the incident through the API,
   acknowledges it, and lets the evaluator resolve it.
 - **Incident visibility (VEZHA-123).** The incident list and the three by-id reads (the incident,
   its events, its metric samples) apply ONE predicate (`src/incident_visibility.rs`: a Viewer sees
@@ -15490,3 +15490,336 @@ cutoff within seconds, the cascade race, the plan tests, the schema script, the 
   8 test threads, 24 busy-loop processes in the container: 12 of 12 passed (50 to 97 s a run). The slowest insert behind a retention batch (`qa_140k`): 259 ms idle, 43 to 96 ms in the 12 loaded runs, so the 5 s bound (it was 15 s; QA saw 2.02 s with
   batches of 1000 on a host running the whole tier and two builds) is about 50 times the measured worst and not looser than the slow-host case needs.
 * Floors: plain 1897 -> 1912, db 1339 -> 1360. The QA branch adds 12 plain and 17 DB tests (1909 / 1356); the integration adds 3 plain (`audit_integration_tests` 2, `terminal_audit_tests` 1) and 4 DB tests (`audit_integration_tests`). The flipped tests were renamed, not added.
+
+## VEZHA-21: the alert evaluator's sliding window in memory (per-cluster shards), no Redis round trip per sample
+
+> **Read the section `## VEZHA-21 TL review fixes` at the END of this file with this one.** The TL review of this first version (branch `run4-21`, tip `2a0cbf96`) changed the design
+> in five places, and the text below is the FIRST version: the horizon (decision 2, 3, known difference (c)) was removed, the memory cap REFUSES new series instead of evicting (decision 4),
+> only metrics that a rule names get a window, the ring stores values only (decision 1, receive times), the alert-evaluator profile no longer requires `REDIS_CONNECTION` (decision 5),
+> and the presence task is aborted on drop. Where the two disagree the later section is right; the sentences that were factually wrong (the Redis requirement, "unchanged in its
+> assertions", the deploy overlap) are corrected in place below.
+
+Branch `run4-21` (base `02254453`). Files: `src/alert_window.rs` (new: the structure, the horizon, the presence beat), `src/alert_window/legacy.rs` (TEST-ONLY: the old Redis window, verbatim, the
+oracle), `src/alert_window/harness.rs` (TEST-ONLY: both windows side by side, a seeded stream generator), `src/alert_window/tests.rs`, `src/alert_eval/tests/vezha21.rs`;
+`src/alert_eval.rs` (the evaluator switches to the structure; `judge_message` and `rules_horizon_secs` extracted), `src/main.rs` (`mod alert_window;`, the AlertEvaluator mode no longer
+connects to Redis; its profile STILL required `REDIS_CONNECTION` in this first version, which contradicted that: fixed by F2 below), `src/alert_pipeline.rs` (the harness drops the Redis stub), `src/redis_stub.rs` (a command log, `hash_keys` removed), the mechanical migration of the
+evaluator tests (`dev114`, `dev115`, `dev133`, `qa110_real_run`, `qa112`, `qa133_lifecycle`, `worst112`, `tests.rs`) and of two waits in `http_characterization_alerts_tests.rs`.
+
+**Finding that shaped the design (read before the decisions).** The ticket describes a TIME window of "cooldown x 2". The window the evaluator actually averaged is a COUNT window:
+the last 10 samples of ONE series `(cluster, server, metric, labels hash)` in a Redis hash (`HMGET`, `HSET`, `EXPIRE 600`: three commands, awaited one after the other, so three round trips,
+per metric of every telemetry message), reset whenever a sample is not the direct successor `(session, seq + 1)` of the stored one, reporting from the 3rd sample on. The cooldown (BR-005)
+and the auto-resolve lookback (BR-006) never read that window: they read `incidents` in the database and the CURRENT message's average. So "same decisions" means "same windowed average
+from the same samples", and that is what the tests prove; a ring that held "cooldown x 2 seconds" of samples would have changed every average and was NOT built.
+
+### Decisions
+
+1. **Ring per `(server_id, metric_key, labels_hash)` inside one shard per cluster** (`ClusterWindows`: `RwLock<HashMap<cluster, Arc<Mutex<Shard>>>>`; a push takes the read lock to find
+   the shard, then only that cluster's mutex; the evaluator loop is one task, so the locks are uncontended today, the per-cluster split is for the day it is not). Lookup is three nested
+   maps so a hit allocates nothing. A ring holds `(received_at_ms, value)` pairs, at most `window_size` (10); the telemetry carries no timestamp, so the receive time (monotonic clock,
+   injectable) is stored. The running sum is kept by the same add-new / subtract-evicted arithmetic as before, so the average is bit-identical (compared with `to_bits` in the tests).
+2. **Horizon** `= 2 x max(effective cooldown of the cluster's rules)`, effective = at least 60 s, capped at 3600 s, 120 s with no rules (`alert_window::horizon_secs`,
+   `alert_eval::rules_horizon_secs`). Because the window is by count, the horizon cannot trim samples (it would change the averages); it sizes how long an IDLE series is kept:
+   `retention = max(horizon, 600 s)`. The 600 s floor is the old Redis `EXPIRE`, so every cluster with cooldowns of 300 s or less keeps and drops series exactly as before.
+3. **Rule reload** (rules are cached 30 s; `evaluate` calls `set_horizon` with the rules it was given, a no-op while the horizon is unchanged): a LONGER horizon sweeps with the OLD
+   retention first, so a series that had already expired cannot come back to life, then applies the new one; a SHORTER horizon drops nothing at once (decided: "age out"), idle series
+   expire at their next sample or at a sweep. Sweeps: every push may sweep its shard once per 30 s; the run loop sweeps every shard once a minute (silent servers get no push).
+4. **Hard memory cap**: 20 000 series per cluster (a series is at most 10 x 16 bytes of samples plus its key, so this bounds a shard at a few MB; NOT measured here). A new series at the
+   cap first reclaims the idle ones, then evicts the least recently written 1 % (at least one). An evicted series merely restarts with a warm-up (indeterminate, fires and resolves
+   nothing: never a false alert). Counted (`ClusterWindows::cluster_stats`, test-only accessors) and logged at `warn` at most once a minute per shard.
+5. **No Redis in the AlertEvaluator mode** any more: `alert_eval::run(business, metrics, nats)`; the mode does not connect to Redis. `stack/stack.yml` still passes `REDIS_CONNECTION` to
+   the service (not edited; harmless, drop it at the next stack revision). Redis stays for the live view (BR-023) and the ingress layers. A Redis outage used to fail `evaluate` (and with
+   it every fire and resolve of that message); it no longer can.
+6. **One evaluator only** (written in the module documentation and here). The windows are per process. The subscription (`vezha.telemetry.accepted`) has NO queue group, so today every
+   evaluator process sees every sample. Before this change two evaluators shared the Redis keys and each sample, seen twice, was a "repeat" that restarted the window (the pair never
+   reported an average); now a second evaluator keeps complete windows of its own and incidents are still opened once (advisory lock of `lock_cooldown`), it is duplicate work. REPLICAS IN
+   A NATS QUEUE GROUP ARE NOT SUPPORTED: each would see a part of the series, every gap restarts a window, and alerts would silently stop firing. Detection (cheap, best effort):
+   each evaluator publishes a random instance id every 10 s on `vezha.alert-evaluator.presence` and logs an ERROR (first sighting, then once a minute) when it hears another id. The subject
+   is unauthenticated like the telemetry one (VEZHA-210): a forged beat can only make that log line.
+7. **Known differences** from the Redis window (module documentation, "Known differences"; each pinned or explained):
+   (a) the Redis sum was stored as `{:.17}` and the ring as JSON, so a sum below about 0.1 lost digits and a ring value could return one ulp off; the memory window is exact (pinned:
+   `a_sum_below_a_tenth_is_more_exact_than_the_redis_text_form`; the differential tests use values on a 1/1024 grid, which both windows hold exactly);
+   (b) a non-finite value restarts the window at the NEXT sample in both (Redis wrote `null`); identical, tested;
+   (c) a cluster with a cooldown above 300 s keeps an idle series for `2 x` the cooldown (up to an hour) instead of 600 s: only a stalled agent (same session, next sequence number,
+   after 600 s to the horizon of silence) sees the window go on instead of restarting (pinned: `a_longer_cooldown_keeps_an_idle_series_beyond_ten_minutes_a_decided_difference`; the
+   one-line way back is `retention_ms` returning the floor always);
+   (d) no `EXPIRE` of the Redis server is involved: idle expiry is by the evaluator's monotonic clock (`>=` retention, boundary tested at 599 999 / 600 000 ms).
+
+### What the tests prove (all in the plain tier except where marked)
+
+* `alert_window::tests::differential_*` replay seeded generated streams through the OLD Redis window (`legacy`, on the Redis stub, the code of 02254453 verbatim) and the memory window and
+  assert every answer equal (`Both::push`): single series (150 seeds x 100 steps), with NaN / infinities / 1e300 (100 x 100), 12 interleaved series of 3 servers x 2 metrics x label sets in one
+  shard (60 x ~480), windows of sizes 1, 2, 3, 4 and 10 changing per call (60 x 80), across rule reloads with cooldowns of 60 / 120 / 300 s (retention stays 600 s, so no answer may move), and under the memory cap (cap 5, 8
+  series, the model mirrors the LRU eviction on the Redis side and the counter must match). The generator produces: the direct successor, gaps, repeats (duplicate seq), steps back and
+  swapped neighbours (out of order), restarts at 0, new sessions, `u64::MAX` ends, same-instant samples, and pauses of 599 999 ms, 600 000 ms and longer (the idle expiry, cold start again).
+* `alert_eval::tests::vezha21::the_fire_and_resolve_inputs_of_every_message_are_the_same_from_either_window` feeds 4 800 generated messages (5 metrics, two label sets of one metric, six rules:
+  Above / Below / `above`, warn only / crit only / none enabled, a dimension filter, two rules of one group) through `judge_message` once with each window and compares the triggers
+  (worst breach per rule, severity, average bits, dimension) and every verdict (breaching / clear sets per rule): these are the only inputs of firing, group evaluation, cooldown and
+  auto-resolve. It also asserts the replay reached more than 1 000 breaches, 1 000 clear verdicts and 50 messages that evaluated nothing, so equality is not vacuous.
+* The existing characterization tests of the window (`the_window_needs_three_samples...`, `a_gap_a_repeat_or_a_step_back...`, the five `sequence_zero_*` / end-of-counter tests, `a_new_session...`,
+  `a_stored_ring_of_another_size...`) now run through `Both`: the same assertions on the old window (its Redis hash fields), PLUS the new window answering the same, bit for bit.
+* Structure tests (`alert_window::tests`): three-sample warm-up and the ten-sample ring; receive times; idle expiry at the exact millisecond; horizon table; retention; the decided
+  difference (c); a longer horizon sweeping first; a shorter one dropping nothing; the per-shard sweep interval; the cap evicting the oldest, in batches of 1 %, reclaiming idle series before
+  live ones, never exceeded (5 000 series into a cap of 100) and not touching another cluster; the same key in two clusters; window size changes and clamps; the non-finite restart;
+  eight clusters pushed from eight threads and eight series of one cluster from eight threads (exact averages, exact sample counts); the presence tracker (own beat ignored, first report,
+  once a minute, peers forgotten after 30 s, a flood of forged ids bounded) and two real watchers on the NATS stub (a lone one logs nothing, a second makes the ERROR).
+* DB tier: `vezha21::evaluate_resizes_the_windows_of_its_cluster_when_the_rules_it_is_given_change` (60 s rule: retention 600 s; a 1200 s rule: 2 400 s; back: 600 s, nothing trimmed). The
+  whole evaluator DB suite (119 tests of `alert_eval::`, the lifecycle golden `qa133_lifecycle`, `worst112`, `dev111`..`dev133`) runs on the memory window; the assertions that pinned the Redis STORAGE were flipped (see "Flipped rows"), and the others were not edited except that the sample-counting ones of the two production-path
+  tests of `http_characterization_alerts_tests` changed with the extra message of the review (F9 below).
+
+### Ops removed per sample (MEASURED, and what is not)
+
+`the_redis_window_issued_three_commands_per_metric_per_sample_the_memory_window_none` counts the commands the Redis stub receives: the old window issues exactly `HMGET`, `HSET`,
+`EXPIRE` per metric per message (20 samples: 60 commands, in that order), the new one none (its `push` has no Redis parameter; the stub saw nothing). At the ticket's example loads
+(3 servers x 30 metrics x 1 Hz) that is 3 x 90 = 270 commands per second (three round trips each); at 50 servers 3 x 1500 = 4 500. These are counts of removed commands, NOT latency or CPU.
+No CPU, latency or memory number was measured here and none is claimed.
+
+### Flipped rows (the old assertion pinned the Redis STORAGE, which is gone)
+
+1. `alert_eval::tests::the_window_state_is_a_redis_hash_that_expires_after_ten_minutes` -> `the_window_state_is_the_last_samples_of_the_series_and_it_expires_after_ten_minutes`: the hash fields
+   and `EXPIRE 600` are still asserted on the old window; the memory window is asserted to hold the same samples and to restart exactly ten minutes after the last one.
+2. `evaluate_keeps_a_window_of_ten_samples_per_series` (DB tier): reads the ring of the memory window (10 samples, 2..=11, sum 65) instead of the Redis hash `ring` / `count` / `sum`.
+3. `a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last` (DB tier): "one window per (cluster, server, metric, dimension hash)" counted as `windows.stats().series == 2`
+   instead of two Redis hash keys.
+4. `qa110_real_run::qa110_a_server_breaching_cpu_and_disk_...` (DB tier) and the two production-path tests of `http_characterization_alerts_tests` (a rule's incident through the API; a group
+   incident): they waited until the Redis hash showed the last sequence number. They now wait until the evaluator has stored the last sample row in `metric_samples` (the evaluator stores a
+   message's samples before it updates the window and evaluates, so the same ordering guarantee: the previous messages are completely processed; the existing 1.5 s pause after the wait is kept).
+5. `alert_pipeline::Pipeline` lost its `redis` field and the Redis stub; `RedisStub::hash_keys` was removed (no user left); `RedisStub::commands` added.
+   Nothing else was weakened: no assertion was deleted, no test is `#[ignore]`d beyond the DB-tier convention.
+
+### Planted failures (§701: each test was shown to fail on a mutated production file, then the file was restored; Docker, plain tier filter `alert_window:: vezha21::`)
+
+| # | mutation (production code) | tests that failed |
+|---|---|---|
+| 1 | `Series::push`: the evicted sample is not subtracted from the sum | the 6 `differential_*` tests, `vezha21::the_fire_and_resolve_inputs_...`, `the_window_reports_after_three_samples_and_keeps_the_last_ten`, both thread tests (9) |
+| 2 | warm-up `window_size.min(3)` -> `min(2)` | `vezha21::the_fire_and_resolve_inputs_...`, `a_non_finite_value_makes_the_next_sample_start_the_window_over`, 5 `differential_*`, `the_window_reports_after_three_samples_and_keeps_the_last_ten` (9) |
+| 3 | `is_expired`: `>=` retention -> `>` | `the_lookup_and_the_sweep_each_drop_a_series_at_the_exact_millisecond` (the first version of the suite did NOT catch this: a push after a long pause is decided by the sweep it triggers, so `is_expired` was shadowed; that test was added because of this run) |
+| 4 | `Shard::sweep`: `< retention` -> `<= retention` | the same test (sweep half) |
+| 5 | `set_horizon`: no sweep with the old retention before a longer horizon applies | `a_longer_horizon_sweeps_with_the_old_retention_first_so_an_expired_series_stays_gone` |
+| 6 | `make_room`: no reclaim of idle series before evicting | `at_the_cap_idle_series_are_reclaimed_before_a_live_one_is_evicted` |
+| 7 | `horizon_secs`: `max` -> `min` of the cooldowns | `horizon_is_twice_the_longest_cooldown...`, `vezha21::the_horizon_of_a_cluster_is_twice_the_longest_effective_cooldown_of_its_rules` |
+| 8 | eviction picks the NEWEST series (`-last_ms`) | `at_the_memory_cap_the_least_recently_written_series_goes_and_is_counted`, `the_memory_cap_evicts_in_batches_of_one_percent`, `differential_with_the_memory_cap_...` |
+| 9 | the non-finite restart is ignored (`last_was_finite = true`) | `a_non_finite_value_makes_the_next_sample_start_the_window_over`, `differential_streams_with_non_finite_values_answer_alike` |
+| 10 | `PresenceTracker::heard`: our own beat counts as a peer | `the_beat_of_another_instance_is_reported_at_once_then_once_a_minute`, `two_evaluators_on_one_nats_log_the_error_and_a_lone_one_does_not` |
+| 11 | the trim counter is not incremented | `a_shard_never_grows_past_its_cap_...`, `at_the_memory_cap_...`, `the_memory_cap_evicts_in_batches_...`, `differential_with_the_memory_cap_...` |
+| 12 | the ring is allowed one sample more than the window (`>=` -> `>`) | 9 tests, among them the differential ones and `a_window_of_another_size_starts_the_series_over` |
+| 13 | `window_continues` without the session comparison | `a_same_session_successor_is_the_only_continuation` and the existing `window_continues_only_for_...` table. NOT the differential tests: the oracle (`legacy`) calls the same `window_continues`, so a mutation of it moves both sides; the sequence rule is pinned by its table, not by the differential |
+| 14 | `set_horizon` is a no-op | `a_longer_cooldown_keeps_an_idle_series_beyond_ten_minutes_a_decided_difference`, `a_longer_horizon_sweeps_...`, `a_shorter_horizon_drops_nothing_at_once_...` |
+| 15 | `evaluate` does not call `set_horizon` (DB tier) | `vezha21::evaluate_resizes_the_windows_of_its_cluster_when_the_rules_it_is_given_change` ("twice 1200 s": left 600000, right 2400000) |
+
+Not a planted failure, an EQUIVALENT mutant: removing `&& seq != 0` from `window_continues` changes nothing (a successor `stored + 1` is never 0, `checked_add` returns `None` at the
+end of the counter), so the clause is redundant; it is kept as it was (VEZHA-115 documentation names it). Mutations 1 to 14 ran against the text of commit `5ef93d4d`; the `if` that
+mutation 12 changes was afterwards reshaped into a let-chain (clippy `collapsible_if`), same condition.
+
+### Gates (Docker `vezha165-live:1`, target `/target/r421`, disposable Postgres `pg.lite` `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`)
+
+* `cargo fmt --all --check`: clean.
+* Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups, "nothing new relative to the baseline" (baseline file not refreshed; two first-run findings of this change,
+  `collapsible_if` x3 and `cloned_ref_to_slice_refs` x2, were fixed, not baselined).
+* Plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 1889 passed, 0 failed, 1318 ignored (floor 1855 -> `plain 1889`: +34 tests: 32 in `alert_window::tests`, 2 plain ones in `vezha21`; the
+  existing window tests keep their count). The last step of the script (snapshot drift) cannot run `git` inside the container of a worktree ("not a git
+  repository"); `git status` on the host after the runs shows no snapshot file changed.
+* DB tier `scripts/ci/backend-tests.sh db` (`--ignored --test-threads 8`): 1318 passed, 0 failed (973 s; floor 1317 -> `db 1318`: +1, `vezha21::evaluate_resizes_...`). The 119 evaluator
+  tests (`alert_eval::`, run alone first: 119 passed in 82 s) and the three production-path tests of `http_characterization_alerts_tests` and `grpc_ingress_tests` that start the real
+  worker are in it.
+* Route inventory / swagger: untouched (no route changed), no snapshot re-recorded.
+
+### Owner notes
+
+1. **Run ONE `alert-evaluator`** (as `stack/stack.yml` does: one service, no replicas). Do not put replicas in a NATS queue group: each would see only a part of the samples of a series and
+   alerts would silently stop firing (decision 6). A second evaluator on the plain subscription is wasteful, not wrong; it is reported by an ERROR log line "another alert-evaluator is running"
+   (grep for it after any scale-out; `stack/stack.yml` has no `update_config`, so a normal service update uses Swarm's default `stop-first` and two evaluators do not overlap; an
+   overlap needs `order: start-first` or a second service, and then a few lines at the overlap are expected. Swarm's default is stated from its documentation, not checked on the live stack).
+2. **Production memory and CPU were NOT measured here.** What was measured: three Redis commands per metric per message removed (counted on the stub). To verify on production: before the
+   deploy note `redis-cli INFO commandstats` (`cmdstat_hmget`, `cmdstat_hset`, `cmdstat_expire` calls per second) and the evaluator's CPU and RSS; after it the three command rates should drop
+   by the evaluator's share and RSS should grow by about (series x 400 bytes) (an ESTIMATE from the structure, not measured; for 50 servers x 30 metrics, 1 500 series, under 1 MB). The
+   `alert window: the memory cap ... was reached` warning must not appear in normal operation; if it does, a cluster has more than 20 000 distinct (server, metric, label set) series
+   (a label with unbounded values) and `MAX_SERIES_PER_CLUSTER` or the labels are the question.
+3. After a deploy or restart the windows are empty: every series needs three samples before it reports (the cold start of VEZHA-133, same as an agent reconnect). The Redis hashes of the
+   old evaluator (`win:*`, 600 s TTL) are no longer read or written and expire by themselves.
+4. The `alert-evaluator` service no longer needs `REDIS_CONNECTION` or the Redis dependency; `stack/` was not edited (out of scope), drop it at the next stack revision.
+5. Decided difference (c) (cooldown above 300 s keeps an idle series longer than 600 s) is reversible in one line (`retention_ms` returning the floor); the owner may prefer exact parity.
+6. The oracle (`alert_window::legacy`) is the old code kept as test code; once the owner no longer wants the proof it can be deleted together with `harness.rs` and the `Both` users
+   (the `alert_eval::tests` window tests would then run on the memory window only).
+7. Observation, not changed: the ticket text (and the BR-006 wording "looks back over the same window") describes a time window; the code never had one. If a TIME-based window (for example
+   "average over the last cooldown seconds") is wanted, that is a new feature with new semantics, not this ticket.
+
+## VEZHA-21 TL review fixes
+
+Branch `run4-21-fix` (base `run4-21` `2a0cbf96`). Decisions of the orchestrator after the TL review (two majors, F1 and F2, and F3 to F12); the first version of this ticket is the section above.
+Files: `src/alert_window.rs`, `src/alert_window/{harness,legacy,tests}.rs`, `src/alert_eval.rs`, `src/alert_eval/tests.rs`, `src/alert_eval/tests/vezha21.rs`, `src/main.rs` (profile and its test),
+`src/http_characterization_alerts_tests.rs` (two waits). No Cargo change, no `stack/` change, no migration, no swagger change.
+
+### F1 (major, DoS): the cap refuses, it no longer evicts; only referenced metrics are windowed
+
+* **Which series get a window.** `alert_eval::judge_message` calls the window only for a metric that some rule of the cluster names (`metric_key`). The decisions are identical (a metric no rule names
+  was never judged: its window was computed and discarded), so the differential tests now compare ONLY the referenced metrics against the Redis oracle (`the_fire_and_resolve_inputs_...` interleaves two
+  unreferenced metrics, `net.rx` and `proc.count`, asks the oracle about the five referenced series only, and asserts that the memory window holds exactly those five). A metric that BECOMES
+  referenced (a rule is created or edited; rules are cached 30 s at most, dropped at once by the writers of this process) starts COLD: its series is created by its next sample and reports at the third
+  (`a_metric_that_becomes_referenced_starts_cold_and_reports_at_its_third_sample`). Not filter-aware on purpose: the decision is by metric key; a series whose labels match no rule's
+  `dimension_filter_json` is still windowed (a further narrowing is possible, see owner notes).
+* **The cap.** At `MAX_SERIES_PER_CLUSTER` (20 000) a new series is REFUSED: its sample is not windowed, the metric reports "warming up" (so it fires and resolves nothing, never a false alert),
+  the refusal is counted and logged, and no established series is touched. Idle series are reclaimed first (a sweep, at most once per `CAP_SWEEP_INTERVAL_MS` = 1 s, so a flood cannot make every
+  push scan the shard; the price is that for up to one second after a sweep a new series can be refused although expired ones exist, pinned by
+  `a_flood_at_the_cap_does_not_sweep_the_shard_on_every_push`). The eviction path (`make_room`, the 1 % batches, `trimmed_*`) is removed. What it costs others, honestly: while the cluster is at
+  the cap, THEIR new series (a new server, a new label set, a rule on a new metric) are refused until idle ones expire (600 s after the flooder stopped); established ones are never affected.
+* Tests: `a_flood_of_label_sets_from_server_a_leaves_server_b_established_series_intact_and_warming` (cap 1 000, A floods 50 000 label sets, B's 20 series keep their two samples and report at
+  the third; B's NEW series is refused until the flood expires, then admitted), `a_fleet_beyond_the_cap_degrades_by_refusing_new_series_never_by_resetting_live_ones` (150 servers into a cap of 100:
+  the first 100 report at samples 3, 4, 5, the other 50 never; 250 refusals counted), `at_the_memory_cap_a_new_series_is_refused_and_counted_and_no_established_one_is_touched`,
+  `the_refusal_counter_counts_every_refused_sample_and_only_those`, `at_the_cap_idle_series_are_reclaimed_before_a_new_one_is_refused`,
+  `a_shard_never_grows_past_its_cap_and_other_clusters_are_not_touched`, `differential_at_the_memory_cap_new_series_are_refused_and_the_established_ones_answer_alike` (the model mirrors the
+  refusal on the Redis side by not sending the refused sample; 60 seeds, more than 100 refusals), and in `vezha21`: `a_metric_no_rule_names_is_never_given_a_window`,
+  `a_flood_of_unreferenced_metrics_and_label_sets_costs_no_window_at_all` (40 000 invented keys and label sets from A through `judge_message`: zero windows, zero refusals, B warms normally),
+  `a_flood_of_label_sets_of_a_referenced_metric_fills_the_cap_but_never_evicts_server_b`, and the DB test
+  `evaluate_gives_windows_only_to_the_metrics_the_rules_of_its_cluster_name` (replaces `evaluate_resizes_...`: `evaluate` itself, with real rules).
+* Not claimed: no measurement of a real flood (CPU, latency); the per-push cost under the cap is one hash lookup and, for a refused series, one counter increment.
+
+### F2 (major): the alert-evaluator profile does not require `REDIS_CONNECTION`
+
+`aux_mode_profile(AlertEvaluator).required_env` is `["NATS_URL"]` (it was `["REDIS_CONNECTION", "NATS_URL"]`, so a deploy without the variable failed at start although the worker never
+connects to Redis). Flipped test: `aux_mode_profile_includes_expected_dependencies` (the old assertion pinned the Redis requirement; the ingress and live-view profiles still assert it) and the new
+`the_alert_evaluator_profile_neither_needs_nor_reads_redis` (the profile does not list it; `alert_eval.rs` contains neither `REDIS_CONNECTION` nor `connect_redis`). "Still accepts it if present":
+nothing reads the variable, so a stack that passes it (`stack/stack.yml` does, untouched) starts as before; that is by construction, not a test of `build_aux_mode_state` (it needs both databases).
+The lines of this file that said the mode needs no Redis while the code required the variable now agree with the code.
+
+### F3: idle retention is the old 600 s, the horizon is gone
+
+The horizon (`2 x max(cooldown)`, capped at an hour) had one use, the idle retention of a cluster with a long cooldown (known difference (c) of the first version). Nothing else could use it: the
+window is by count, and cooldown and auto-resolve never read it. The simpler honest code is NO horizon: `horizon_secs`, `retention_ms`, `ClusterWindows::set_horizon`,
+`alert_eval::rules_horizon_secs` and the per-shard retention are removed; `RETENTION_MS` (600 000) is the retention of every cluster. Known difference (c) disappears (a stalled agent's window
+dies after the same 600 s as the Redis key). The ticket's "resize on rule reload" has nothing to resize: documented in `alert_window.rs`. Tests removed with the code:
+`the_horizon_is_twice_the_longest_cooldown...`, `the_retention_is_the_redis_expire_or_the_horizon...`, `a_longer_cooldown_keeps_an_idle_series...`, `a_longer_horizon_sweeps...`,
+`a_shorter_horizon_drops_nothing...`, `differential_across_rule_reloads_...`, `vezha21::the_horizon_of_a_cluster...`, `vezha21::evaluate_resizes_...`; added:
+`the_retention_is_ten_minutes_whatever_the_cooldowns_are`.
+
+### F4: the ring stores values only
+
+`Series.ring` is `VecDeque<f64>` (was `(i64, f64)`: 16 bytes a sample); the series keeps one `last_ms` (the idle clock, needed for retention). `samples_of` returns the values. Pinned by
+`the_ring_holds_the_values_only_oldest_first`. **Memory estimate (still an ESTIMATE, not measured):** the ring is 80 bytes (10 x 8), plus about 100 bytes of `Series` fields (the `VecDeque` header,
+the sum, the sequence, the idle clock, the session `String` header), plus the session id (36 bytes) and allocator rounding, plus the three nested map entries (two `String` keys of the metric and the
+16-hex labels hash, hash table slack): about 350 to 450 bytes a series; at the cap about 8 MB a cluster. It was "about 400" before; the saving of the f64-only ring is about 80 bytes of that.
+
+### F5: the presence task is aborted on drop
+
+`spawn_presence_watch` returns `alert_eval::AbortOnDrop` (made `pub(crate)`; the rule-change watcher already used it) instead of a bare `JoinHandle`, which does not abort on drop: `run` held it as
+`_presence`, so the beat outlived a `run` that returned. Tests: `a_dropped_presence_watch_ends_its_task_and_its_subscription` (the NATS stub shows the subscription on
+`vezha.alert-evaluator.presence` while the handle lives and no subscription after the drop) and `the_guard_aborts_its_task_when_dropped_and_not_before` (a witness inside the task is dropped only
+after the guard is). `two_evaluators_on_one_nats_log_the_error_and_a_lone_one_does_not` now ends its watchers by dropping them.
+
+### F6: the refusal counter in a structured log line; there is no scrape metric
+
+The shard logs at `warn`, at most once a minute per cluster, `alert window: the series cap of the cluster is reached, new series are refused ...` with the fields `cluster_id`, `refused_total`
+(since the process started) and `max_series`. Test: `the_refusals_are_logged_once_a_minute_with_the_counter_as_a_structured_field` (50 refusals in one instant: one line with `refused_total=1`;
+a minute later one more with `refused_total=51`). **There is no Prometheus/scrape metric for this in the auxiliary modes**: their `/metrics` route is `metrics_empty`; the counter can only be
+alerted on from the log, or read from a test accessor. (Adding a metric to the aux router is a separate, small change.)
+
+### F7: the run loop sweeps idle series
+
+The sweep decision is extracted: `IdleSweeper::due(last_ms, now_ms)` (pure; once per `RUN_SWEEP_INTERVAL_MS` = 60 s) and `IdleSweeper::tick_at` / `tick`, which `alert_eval::run` calls for every
+message. Tests: `the_loop_sweep_is_due_once_a_minute_and_not_before` (boundary at 59 999 / 60 000 ms, a clock that went backwards), `the_loop_sweep_drops_the_series_of_servers_that_went_silent` (five
+expired series that no push touched are dropped by the tick; quiet again until the next interval). **Not covered:** that `run` really CALLS `tick` (the loop needs a database and NATS; the DB-tier
+pipeline tests start the real worker but none keeps it running ten minutes), so deleting that call is not caught by a test.
+
+### F8: wording of the oracle, strict expiry, decimal values, the oracle is the old code
+
+* Idle expiry is MODELLED, not run: the Redis stub never expires a key, so the harness (`Both`) expires its keys itself. The first version modelled `>=` (idle 600 000 ms expired); real Redis
+  treats a key as expired when `now > expire_at` (`keyIsExpired`; from the Redis source, not tested here against a live server), so a key idle for exactly 600 000 ms is still there. The harness
+  and the memory window are both STRICT now (`is_expired`: `idle > 600 000 ms`), so there is no boundary difference to document: the generator pauses 599 999, 600 000, 600 001 ms and longer, and the
+  differential tests compare at each. Remaining difference: Redis expires by the SERVER's clock at the time of its own commands, the memory window by the evaluator's clock at the time of the next
+  sample, so at the exact millisecond the two real systems can disagree by the latency of three commands (not measured, irrelevant to a 600 s retention).
+* Flipped for it: `alert_eval::tests::the_window_state_is_the_last_samples_of_the_series_and_it_expires_after_ten_minutes` (exactly 600 000 ms: the window goes on; 600 001: starts over),
+  `a_series_is_alive_for_exactly_the_retention_and_gone_one_millisecond_later`, `the_lookup_and_the_sweep_each_decide_expiry_at_the_exact_millisecond`.
+* Decimal differential: `differential_decimal_valued_streams_answer_alike` (120 seeds x 100 steps) feeds values such as 37.419 (not multiples of 1/1024) of ONE sign with a magnitude of at least
+  0.1 (`harness::decimal_stream`): `{:.17}` then has at least 17 significant digits and round-trips an `f64`, and a one-signed sum never cancels toward zero, so the Redis text form is exact
+  and the two windows must agree bit for bit. It catches an average recomputed from the ring instead of the running sum, which the 1/1024 grid cannot (planted failure c12).
+* **`legacy.rs` equals the pre-change window code (checked by reading and by `diff`, this run):** `git show 02254453:rust-backend/crates/vezha-backend/src/alert_eval.rs`, the function
+  `update_window_and_get_avg` (lines 1030 to 1115 there) against `alert_window/legacy.rs` lines 11 to 97: the ONLY differences are the visibility (`pub(crate) async fn`) and the closing brace of the
+  range; the body, the Redis commands (`HMGET`, `HSET` with `{sum:.17}`, `EXPIRE 600`), the reset rule, the ring arithmetic and the warm-up are byte for byte the same. `window_continues` is also
+  identical to the old one except `pub(crate)`.
+
+### F9: a restart is noisier for 3 to 9 samples; stronger waits
+
+* Documented (`alert_window.rs`, "Which series get a window"): a window of 3 to 9 samples is a shorter average than the steady 10, so it is noisier. The old windows lived in Redis and survived an
+  evaluator restart; the new ones do not, so for about the first 3 to 10 seconds after a deploy (one sample a second) every series reports a shorter average, and the same holds for a rule created
+  on a metric that no rule named before. The warm-up (3 samples) still stops an indeterminate window from firing or resolving.
+* The two production-path tests of `http_characterization_alerts_tests` that waited for "the last needed sample's row" now send ONE MORE message and wait for ITS row, so the evaluation of the
+  previous message is provably finished (the evaluator stores a message's rows before it evaluates it, one message at a time): `an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path`
+  (seq 4..=8, waits for 8 rows; its later counts are now 11 messages = 3 + 5 + 3) and `an_alert_rule_group_incident_is_published_named_resolved_and_shown_on_the_production_path` (seq 4..=7, waits for the 7th rows).
+
+### F10: the NATS subject, for the NATS-permissions scope (VEZHA-210)
+
+The evaluator publishes AND subscribes `vezha.alert-evaluator.presence` (a beat every 10 s, JSON `{"instance": "<uuid>"}`), besides `vezha.telemetry.accepted` (subscribe), the rule-change subject
+(publish and subscribe) and the incident / notification subjects it already used. A per-service NATS permission set (VEZHA-210) must allow the alert-evaluator that subject in both directions or the
+second-evaluator detection goes silent (nothing else breaks: the beat is best effort).
+
+### F11 and F12: the §802 baseline audit dispositions
+
+* SECURITY_AUDIT: (1) denial of service by a series flood, an unauthenticated-in-effect source (any enrolled agent can invent metric keys and label sets): FIXED by F1 (only referenced metrics are
+  windowed; the cap refuses new series, never evicts; a flood from one agent no longer resets other agents' windows); the residual is that at the cap other servers' NEW series are refused
+  until idle ones expire (logged, counted). (2) the presence subject is unauthenticated: a forged beat produces only a log line, the tracker is bounded (65 ids); accepted until VEZHA-210. (3) no
+  new input parsing, no SQL, no secret; the windows hold numbers and ids only.
+* MEMORY_LEAK_AUDIT: the shard map never shrinks (a cluster that stops reporting leaves an empty shard, about 150 bytes, until restart): ACCEPTED, because removing a shard races a push that holds
+  it (a cluster id comes from the database, so the number is bounded by the number of clusters). The cap is PER CLUSTER (20 000 series, about 8 MB by the estimate above), so the worst case is
+  clusters x 8 MB (100 clusters, every one flooded to the cap: about 800 MB, an estimate); a cap on the whole process was not added. Series idle for 600 s are swept (a push, the 60 s loop tick);
+  `PresenceTracker` is bounded; the task handles abort on drop. No unbounded structure was found.
+* DEPENDENCY_TREE_SECURITY_AUDIT: no `Cargo.toml` / `Cargo.lock` change (`tracing`, `uuid`, `serde_json`, `async-nats`, `futures-util`, `redis` are all used before this change), so the tree and
+  its audit result are those of `run4-21`'s base.
+
+### Flipped rows of this batch (the old assertion pinned a decision that was reversed)
+
+1. `main::tests::aux_mode_profile_includes_expected_dependencies`: the alert-evaluator profile no longer lists `REDIS_CONNECTION` (F2).
+2. `alert_eval::tests::the_window_state_is_the_last_samples_of_the_series_and_it_expires_after_ten_minutes`: exactly 600 000 ms keeps the window (strict expiry, F8).
+3. `alert_eval::tests::evaluate_keeps_a_window_of_ten_samples_per_series` (DB tier): its telemetry has a RULE on `any.metric` now, because a metric no rule names gets no window (F1); before it ran
+   `evaluate` with no rules and expected the windows to be updated anyway.
+4. The two production-path tests of `http_characterization_alerts_tests` (extra message, F9); the single-rule one counts 11 messages (was 10).
+5. The differential cap test (eviction model -> refusal model), the cap unit tests (eviction -> refusal), the horizon tests (removed with the horizon), `vezha21::evaluate_resizes_...` (replaced).
+
+### Planted failures of this batch (§701: each mutation was applied to the production file of a COPY of this tree, the plain tests `alert_window:: alert_eval::tests::vezha21:: aux_mode_profile alert_evaluator_profile` were run, the file restored; every mutation applied and was caught)
+
+| # | fix | mutation (production code) | tests that failed |
+|---|---|---|---|
+| c1 | F1 | `admit`: the cap check is always true (cap ignored) | 10: the three flood tests (`a_flood_of_label_sets_from_server_a_...`, `a_fleet_beyond_the_cap_...`, `vezha21::a_flood_of_label_sets_of_a_referenced_metric_...`), the cap unit tests, `differential_at_the_memory_cap_...`, the counter and log tests |
+| c2 | F1 | `judge_message`: the "some rule names the metric" check removed | `vezha21::a_metric_no_rule_names_is_never_given_a_window`, `..._a_flood_of_unreferenced_metrics_...`, `..._becomes_referenced_starts_cold_...`, `the_fire_and_resolve_inputs_...` (4) |
+| c3 | F8 | `is_expired`: `>` -> `>=` (strict expiry lost) | 8: `a_series_is_alive_for_exactly_the_retention_...`, `the_lookup_and_the_sweep_...`, `the_retention_is_ten_minutes_...`, four `differential_*`, `the_fire_and_resolve_inputs_...` |
+| c4 | F8 | `Shard::sweep`: strict expiry lost in the sweep | 7: the same boundary tests and the differential ones |
+| c5 | F1/F6 | the refusal is not counted | 9 (flood, cap, counter and log tests, `differential_at_the_memory_cap_...`) |
+| c6 | F1 | `admit`: no reclaim of idle series before refusing | `at_the_cap_idle_series_are_reclaimed_before_a_new_one_is_refused`, `a_flood_at_the_cap_does_not_sweep_the_shard_on_every_push` |
+| c7 | F1 | the cap sweep is not throttled (`>= 0`) | `a_flood_at_the_cap_does_not_sweep_the_shard_on_every_push` |
+| c8 | F6 | the refusal log is not throttled (`>= 0`) | `the_refusals_are_logged_once_a_minute_with_the_counter_as_a_structured_field` |
+| c9 | F5 | `AbortOnDrop::drop` does not abort | `a_dropped_presence_watch_ends_its_task_and_its_subscription`, `the_guard_aborts_its_task_when_dropped_and_not_before` |
+| c10 | F7 | `IdleSweeper::due`: `>=` -> `>` | `the_loop_sweep_is_due_once_a_minute_and_not_before`, `the_loop_sweep_drops_the_series_of_servers_that_went_silent` |
+| c11 | F7 | `IdleSweeper::tick_at` does not sweep | `the_loop_sweep_drops_the_series_of_servers_that_went_silent` |
+| c12 | F8 | the average is recomputed from the ring instead of the running sum | ONLY `differential_decimal_valued_streams_answer_alike` (the 1/1024-grid tests cannot see it: every sum is exact) |
+| c13 | F2 | the alert-evaluator profile requires `REDIS_CONNECTION` again | `aux_mode_profile_includes_expected_dependencies`, `the_alert_evaluator_profile_neither_needs_nor_reads_redis` |
+| o2 | old 1 | the evicted sample is not subtracted from the sum | 9 (the `differential_*` tests, `vezha21::the_fire_and_resolve_inputs_...`, the ring and the two thread tests) |
+| o3 | old 2 | warm-up `min(3)` -> `min(2)` | 12 |
+| o9 | old 9 | the non-finite restart is ignored | `a_non_finite_value_makes_the_next_sample_start_the_window_over`, `differential_streams_with_non_finite_values_answer_alike` |
+| o10 | old 10 | our own presence beat counts as a peer | `the_beat_of_another_instance_is_reported_at_once_then_once_a_minute`, `two_evaluators_on_one_nats_log_...` |
+| o12 | old 12 | the ring may hold one sample more than the window | 10 |
+
+**Which earlier planted failures were re-run.** The 15 of the first version (table above) ran on an EARLIER tip (mutations 1 to 14 on `5ef93d4d`, 15 on the then tip), not on `2a0cbf96`, and not on this one.
+On this tip only o2, o3, o9, o10 and o12 (their number in the first table: 1, 2, 9, 10, 12) were re-run. The others no longer apply (the horizon: 5, 7, 14, 15; the eviction: 6, 8, 11) or were not
+re-run (3 and 4, now covered by c3 and c4 on the strict rule; 13, `window_continues` without the session comparison: not re-run). The planted failures of the F3 (horizon removal), F4 (ring of
+values) and F9 (stronger waits, DB tier) changes are structural: F3 and F4 are removals checked by the compiler and by `the_ring_holds_the_values_only_oldest_first` /
+`the_retention_is_ten_minutes_whatever_the_cooldowns_are`; the F9 waits have no planted failure (a timing guarantee, not a behaviour).
+Not planted: deleting the `IdleSweeper::tick` call in `alert_eval::run` (see F7, not covered).
+
+### Gates (Docker `vezha165-live:1`, target `/target/r421fix`, disposable Postgres `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`)
+
+* `cargo fmt --all --check`: clean.
+* Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups, "nothing new relative to the baseline" (the baseline file was not refreshed).
+* Plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 1897 passed, 0 failed, 1318 ignored (floor 1889 -> `plain 1897`). As before, the last step of the script (snapshot drift) cannot run `git`
+  inside the container of a worktree ("not a git repository"); `git status` on the host after the runs shows no snapshot file changed.
+* DB tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh db`: 1318 passed, 0 failed (`--ignored --test-threads 8`, 1383 s, run while four mutation builds shared the machine; floor 1318 unchanged). The whole DB tier, including the alert evaluator,
+  alert pipeline and `http_characterization_alerts_tests` suites with the F9 waits, and the flipped `evaluate_keeps_a_window_of_ten_samples_per_series`.
+* The plain tier count is +8 against `run4-21` (1889): new tests minus removed (the horizon tests) in `alert_window::tests`, `vezha21` and `main`; the DB tier count is unchanged
+  (`evaluate_resizes_...` replaced by `evaluate_gives_windows_only_to_...`).
+
+### Owner notes of this batch
+
+1. The deploy statement of the first version ("rolling update that overlaps") was overstated: see the corrected note 1 above (Swarm's default `stop-first`, not verified on the live stack).
+2. After a deploy every series is cold for 3 to 10 samples (F9): expect no alert to fire or resolve from a metric in its first three seconds, and shorter, noisier averages up to ten.
+3. New log line to watch: `alert window: the series cap of the cluster is reached, new series are refused` (fields `cluster_id`, `refused_total`, `max_series`). It means one agent or one label set
+   is inventing series; there is no scrape metric (F6).
+4. `stack/stack.yml` keeps passing `REDIS_CONNECTION` to the alert-evaluator: harmless now, drop it at the next stack revision.
+5. Possible follow-ups (not done): a per-server series cap (so one server cannot take the whole cluster's cap); windowing only series whose labels match a rule's `dimension_filter_json`;
+   a cap over the whole process; a metric in the auxiliary router for the refusal counter; a test that `run` calls the idle sweep.

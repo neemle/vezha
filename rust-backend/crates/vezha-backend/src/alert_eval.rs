@@ -1,7 +1,8 @@
 //! Alert evaluation worker.
 //!
 //! Subscribes to `vezha.telemetry.accepted` on NATS, evaluates alert rules
-//! against windowed metric averages, and fires incidents when thresholds
+//! against windowed metric averages (the in-memory `alert_window`, VEZHA-21: ONE evaluator
+//! process only, see there), and fires incidents when thresholds
 //! are breached.
 //!
 //! Cooldown (VEZHA-110): an incident silences only the SAME thing for the cooldown, never the
@@ -40,6 +41,9 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::PgPool;
+use crate::alert_window::{
+    ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef, spawn_presence_watch,
+};
 
 /// Telemetry payload published by Ingress after accepting agent data.
 #[derive(Deserialize, Clone)]
@@ -172,7 +176,7 @@ fn keep_worst_breach(triggers: &mut HashMap<Uuid, RuleTrigger>, candidate: RuleT
 /// What one message established about the conditions of the rules (VEZHA-133): the input of
 /// auto-resolve. `triggers` only says which rules breached; a rule that is absent from it may be
 /// clear or may simply not have been evaluated (the window of a new agent session reports no
-/// average for its first two samples, `update_window_and_get_avg`), and auto-resolve must tell
+/// average for its first two samples, `alert_window::ClusterWindows::push`), and auto-resolve must tell
 /// the two apart.
 ///
 /// A series (rule, dimension) is
@@ -366,7 +370,7 @@ fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -
 }
 
 /// The shortest cooldown window the evaluator uses, in seconds (VEZHA-113: the one constant).
-const MIN_COOLDOWN_SECS: i32 = 60;
+pub(crate) const MIN_COOLDOWN_SECS: i32 = 60;
 
 /// How long an incident that has NO RULE to ask stays open before auto-resolve may close it, in
 /// seconds (VEZHA-113: the orphan grace, kept at the 300 s that was a literal in two places of the
@@ -488,13 +492,14 @@ async fn unlock_cooldown(db: &PgClient, name: &str) {
 }
 
 /// Main entry point — runs forever, processing telemetry from NATS.
-pub async fn run(
-    business_pool: PgPool,
-    metrics_pool: PgPool,
-    mut redis: redis::aio::ConnectionManager,
-    nats: async_nats::Client,
-) {
+pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: async_nats::Client) {
     info!("AlertEvaluator worker starting");
+
+    // The sliding windows live in this process (VEZHA-21); see `alert_window` for why exactly one
+    // evaluator may run, and the presence beat that logs when a second one is alive.
+    let windows = ClusterWindows::new();
+    let _presence = spawn_presence_watch(nats.clone());
+    let mut window_sweeper = IdleSweeper::new();
 
     // Another process (the API) announces its rule/group writes on NATS: drop that cluster's
     // cached rules at once (VEZHA-114). Ends with this function.
@@ -611,6 +616,9 @@ pub async fn run(
                 warn!(%e, "failed to write metrics");
             }
 
+            // Idle series of silent servers age out of the windows (also swept by pushes per shard)
+            window_sweeper.tick(&windows);
+
             // Load alert rules (per-cluster cache: invalidated by the rule/group writers of
             // this process, 30 s TTL as the upper bound; VEZHA-114)
             let rules = load_rules_cached(&business_db, cluster_id).await;
@@ -623,7 +631,7 @@ pub async fn run(
             if let Err(e) = evaluate(
                 &business_db,
                 &metrics_db,
-                &mut redis,
+                &windows,
                 &nats,
                 &telemetry,
                 &rules,
@@ -817,8 +825,9 @@ pub(crate) async fn announce_rules_changed(nats: Option<&async_nats::Client>, cl
     }
 }
 
-/// Aborts its task when dropped, so the watcher ends with the evaluator.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// Aborts its task when dropped, so the watcher ends with the evaluator (the rule-change watcher
+/// here, the presence beat of `alert_window`).
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -905,63 +914,29 @@ async fn load_rules(
 async fn evaluate(
     db: &PgClient,
     metrics_db: &PgClient,
-    redis: &mut redis::aio::ConnectionManager,
+    windows: &ClusterWindows,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
     rules: &[AlertRule],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut triggers: HashMap<Uuid, RuleTrigger> = HashMap::new();
-    let mut verdicts = Verdicts::default();
-    let default_window = 10;
-
-    for metric in &telemetry.metrics {
-        let dim_hash = compute_dim_hash(&metric.labels);
-        let win_key = format!(
-            "win:{}:{}:{}:{}",
-            telemetry.cluster_id.unwrap_or_default(),
-            telemetry.server_id,
-            metric.metric_key,
-            dim_hash
-        );
-
-        let avg = update_window_and_get_avg(
-            redis,
-            &win_key,
-            metric.value,
-            default_window,
-            &telemetry.session_id,
-            telemetry.seq,
+    let cluster_id = telemetry.cluster_id.unwrap_or_default();
+    // only the metrics that a rule of the cluster names get a window (see `judge_message`)
+    let (triggers, verdicts) = judge_message(rules, telemetry, |metric, dim_hash| {
+        windows.push(
+            cluster_id,
+            &SeriesRef {
+                server_id: telemetry.server_id,
+                metric_key: &metric.metric_key,
+                dim_hash,
+            },
+            &Sample {
+                value: metric.value,
+                session_id: &telemetry.session_id,
+                seq: telemetry.seq,
+            },
+            DEFAULT_WINDOW_SAMPLES,
         )
-        .await?;
-
-        let Some(avg) = avg else { continue };
-
-        for rule in rules {
-            if rule.metric_key != metric.metric_key {
-                continue;
-            }
-            if !matches_dimension_filter(
-                rule.id,
-                rule.dimension_filter_json.as_deref(),
-                &metric.labels,
-            ) {
-                continue;
-            }
-            let breach = evaluate_threshold(rule, avg);
-            verdicts.record(rule.id, &dim_hash, breach.is_some());
-            if let Some(severity) = breach {
-                keep_worst_breach(
-                    &mut triggers,
-                    RuleTrigger {
-                        rule: rule.clone(),
-                        severity,
-                        avg_value: avg,
-                        dim_hash: dim_hash.clone(),
-                    },
-                );
-            }
-        }
-    }
+    });
 
     // Fire standalone rule incidents
     for trigger in triggers.values() {
@@ -993,126 +968,61 @@ async fn evaluate(
     Ok(())
 }
 
-/// Whether the sample `(session_id, seq)` is the direct successor of the one the window of a key
-/// last stored (`stored_session`, `stored_seq`), so the window may go on; `false` means it starts
-/// over, and the warm-up of [`update_window_and_get_avg`] then makes the metric indeterminate for
-/// that message (VEZHA-133: an indeterminate evaluation fires and resolves nothing).
+/// What one telemetry message establishes about the rules, given the windowed average of each
+/// of its metrics: the breaches (`triggers`, the worst per rule) and the verdicts (breaching or
+/// clear, for auto-resolve). `average` is the window: it stores the sample of the metric and
+/// answers its average (`None` while warming up). Everything that follows (firing, cooldown, the
+/// groups, auto-resolve) works from these two values only, so two windows that answer alike
+/// decide alike (`alert_window/tests.rs` replays this function over both).
 ///
-/// The protocol (`TelemetrySample.seq`): a counter per session that goes up by one for every
-/// tick of the agent, so the successor of `n` is `n + 1` and nothing else. Anything else is a
-/// hole or a restart of the counter, and an average over the samples before it would mix two
-/// runs:
-///
-/// * another session id: the agent reconnected;
-/// * a gap (a sample lost on the way), a repeat or a step back;
-/// * `seq == 0` (VEZHA-115): the counter starting over. It used to be invisible while the STORED
-///   sequence was 0 (`stored_seq > 0 &&` guarded the comparison), so a stream that kept sending 0,
-///   or a window whose last sample was 0 followed by 5, was never reset. Now 0 is a restart marker
-///   in every position: the sample that carries it begins a window, the next one (1) continues
-///   it, and a second 0 begins it again. The mock agent numbers its samples from 0, so its stream
-///   (0, 1, 2, ...) keeps its window; the real agent starts at 1;
-/// * no stored sequence at all: there is no history to continue;
-/// * `stored_seq == u64::MAX`: the counter is a `u64` and does not wrap here (it would take
-///   hundreds of billions of years at one sample a second), so there is no successor and the
-///   window restarts. This is also what keeps the comparison from overflowing (`stored_seq + 1`
-///   panicked in a debug build and wrapped to 0 in a release one).
-fn window_continues(
-    stored_session: &str,
-    stored_seq: Option<u64>,
-    session_id: &str,
-    seq: u64,
-) -> bool {
-    stored_session == session_id
-        && seq != 0
-        && stored_seq.and_then(|stored| stored.checked_add(1)) == Some(seq)
-}
+/// `average` is called ONLY for a metric that some rule of `rules` names (`metric_key`): a metric
+/// no rule names is never judged, so its window would be computed and thrown away, and an agent
+/// that sends thousands of such metrics or label sets must not be able to fill the memory cap of
+/// the cluster (VEZHA-21 review, `alert_window`: "Which series get a window").
+fn judge_message(
+    rules: &[AlertRule],
+    telemetry: &TelemetryAccepted,
+    mut average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
+) -> (HashMap<Uuid, RuleTrigger>, Verdicts) {
+    let mut triggers: HashMap<Uuid, RuleTrigger> = HashMap::new();
+    let mut verdicts = Verdicts::default();
 
-async fn update_window_and_get_avg(
-    redis: &mut redis::aio::ConnectionManager,
-    key: &str,
-    value: f64,
-    window_size: usize,
-    session_id: &str,
-    seq: u64,
-) -> Result<Option<f64>, Box<dyn std::error::Error + Send + Sync>> {
-    // Read current state
-    let vals: Vec<Option<String>> = redis::cmd("HMGET")
-        .arg(key)
-        .arg("sum")
-        .arg("count")
-        .arg("idx")
-        .arg("ring")
-        .arg("last_session_id")
-        .arg("last_seq")
-        .query_async(redis)
-        .await?;
+    for metric in &telemetry.metrics {
+        if !rules.iter().any(|r| r.metric_key == metric.metric_key) {
+            continue;
+        }
+        let dim_hash = compute_dim_hash(&metric.labels);
+        let Some(avg) = average(metric, &dim_hash) else {
+            continue;
+        };
 
-    let stored_session = vals[4].as_deref().unwrap_or("");
-    // `None`: the hash never stored a sequence (no history to continue)
-    let stored_seq: Option<u64> = vals[5].as_deref().and_then(|s| s.parse().ok());
-
-    // Reset if session changed or sequence gap (see `window_continues`)
-    let mut sum: f64 = vals[0]
-        .as_deref()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.0);
-    let mut count: usize = vals[1].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let mut idx: usize = vals[2].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let mut ring: Vec<f64> = vals[3]
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
-
-    let need_reset = !window_continues(stored_session, stored_seq, session_id, seq);
-
-    if need_reset || ring.len() != window_size {
-        ring = vec![0.0; window_size];
-        idx = 0;
-        count = 0;
-        sum = 0.0;
+        for rule in rules {
+            if rule.metric_key != metric.metric_key {
+                continue;
+            }
+            if !matches_dimension_filter(
+                rule.id,
+                rule.dimension_filter_json.as_deref(),
+                &metric.labels,
+            ) {
+                continue;
+            }
+            let breach = evaluate_threshold(rule, avg);
+            verdicts.record(rule.id, &dim_hash, breach.is_some());
+            if let Some(severity) = breach {
+                keep_worst_breach(
+                    &mut triggers,
+                    RuleTrigger {
+                        rule: rule.clone(),
+                        severity,
+                        avg_value: avg,
+                        dim_hash: dim_hash.clone(),
+                    },
+                );
+            }
+        }
     }
-
-    // Update ring buffer
-    if count >= window_size {
-        sum -= ring[idx];
-    } else {
-        count += 1;
-    }
-    ring[idx] = value;
-    sum += value;
-    idx = (idx + 1) % window_size;
-
-    // Write back
-    let ring_json = serde_json::to_string(&ring)?;
-    redis::cmd("HSET")
-        .arg(key)
-        .arg("sum")
-        .arg(format!("{sum:.17}"))
-        .arg("count")
-        .arg(count.to_string())
-        .arg("idx")
-        .arg(idx.to_string())
-        .arg("ring")
-        .arg(&ring_json)
-        .arg("last_session_id")
-        .arg(session_id)
-        .arg("last_seq")
-        .arg(seq.to_string())
-        .query_async::<()>(redis)
-        .await?;
-    redis::cmd("EXPIRE")
-        .arg(key)
-        .arg(600_u32)
-        .query_async::<()>(redis)
-        .await?;
-
-    // Warmup: require at least 3 samples
-    let warmup = window_size.min(3);
-    if count < warmup {
-        return Ok(None);
-    }
-
-    Ok(Some(sum / count as f64))
+    (triggers, verdicts)
 }
 
 /// The spellings of the comparator that mean "fire when the average is at or above the
