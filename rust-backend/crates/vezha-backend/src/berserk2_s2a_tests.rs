@@ -132,8 +132,15 @@ async fn metrics_refuses_a_user_whose_token_arrives_in_the_cookie_too() {
             TestRequest::new("GET", "/metrics").cookie("auth_token", &user),
         ))
         .await;
-    assert_eq!(by_cookie.status, StatusCode::FORBIDDEN);
-    assert_eq!(code(&by_cookie), "0x000A0004");
+    // BERSERK fix batch F5: /metrics reads its credential from the Authorization header only, so a
+    // token in the cookie is a missing credential (401), not a refused user (403).
+    assert_eq!(by_cookie.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&by_cookie), "0x000A0001");
+    let user_by_header = app
+        .fetch(fresh(TestRequest::new("GET", "/metrics").bearer(&user)))
+        .await;
+    assert_eq!(user_by_header.status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&user_by_header), "0x000A0004");
     let expired = app
         .stub
         .mint(&TokenSpec::user("root@vezha.test").admin().expired());

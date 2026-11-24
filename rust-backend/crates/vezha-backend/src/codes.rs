@@ -157,3 +157,12 @@ pub(crate) fn code_of(name: &str) -> Option<u64> {
         .collect();
     u64::from_str_radix(&digits, 16).ok()
 }
+
+// ---------------------------------------------------------------------------------------------
+// BERSERK run 2, TL review fix batch for VEZHA-64: a separate block at the end of the file
+// ---------------------------------------------------------------------------------------------
+
+/// 429: the auth rate limit (`login`, `register`, `refresh`, and the cookie routes `refresh-cookie`,
+/// `oidc-exchange`, `logout`). It was `0x00010013`, the code `get_user` also answers "user not
+/// found" (404) with: a client could not tell the two apart by the code.
+pub(crate) const ERR_AUTH_RATE_LIMITED: u64 = 0x00010036;

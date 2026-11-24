@@ -5576,6 +5576,14 @@ async fn serve_metrics(
     // user/server/cluster counts and per-server gauges to anyone with
     // network reach.  Static `PROMETHEUS_BEARER_TOKEN` env var lets
     // the scraper authenticate without an OIDC round-trip.
+    // F5: the scrape or admin credential is read from the Authorization header ONLY. The cookie
+    // fallback of `extract_bearer_token` serves the browser endpoints; a scraper has no cookies,
+    // and an ambient cookie (a browser's) must not reach the global counts. Without a Bearer
+    // header the answer is the usual 401 `0x000A0001` (a cookie-only caller is "missing bearer
+    // token" here).
+    if authorization_bearer_token(&headers).is_none() {
+        return Err(ApiError::unauthorized(0x000A0001, "missing bearer token"));
+    }
     let ctx = require_prometheus_auth(&headers, &state).await?;
     // VEZHA-64 (1): the exposition carries global counts (users, servers, clusters, per-server
     // gauges), so it is for a platform admin or the static scrape token (which
@@ -17165,7 +17173,7 @@ fn auth_rate_limit_check(
         Some((opened, count)) if now.duration_since(*opened) < AUTH_RATE_LIMIT_WINDOW => {
             if *count >= allowance {
                 return Err(ApiError::too_many_requests(
-                    0x00010013,
+                    codes::ERR_AUTH_RATE_LIMITED,
                     "rate limit: try again in a few seconds",
                 ));
             }
@@ -17838,14 +17846,16 @@ fn escape_like(input: &str) -> String {
 /// path borrows from the Cookie header. Either way the caller's
 /// `&HeaderMap` lifetime bounds the result.
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(value) = headers.get(header::AUTHORIZATION) {
-        if let Ok(s) = value.to_str() {
-            if let Some(token) = s.strip_prefix("Bearer ") {
-                return Some(token);
-            }
-        }
-    }
-    extract_cookie_token(headers, "auth_token")
+    authorization_bearer_token(headers).or_else(|| extract_cookie_token(headers, "auth_token"))
+}
+
+/// The token of an `Authorization: Bearer <token>` header and nothing else: a header of another
+/// scheme (`Basic`, ...) is not taken, and neither is the cookie. This is the ONE place that says
+/// whether authentication takes the Authorization header (the CSRF guard skips its check only
+/// then, F6; `/metrics` reads its credential only from here, F5).
+fn authorization_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    value.strip_prefix("Bearer ")
 }
 
 /// Read a cookie by name from the Cookie header. Cookie syntax is a
@@ -17853,11 +17863,17 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 /// handle quoted-string values because Keycloak's bearer tokens are
 /// base64url-safe — no whitespace, semicolons, or quotes.
 fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for piece in raw.split(';') {
-        let piece = piece.trim();
-        if let Some(value) = piece.strip_prefix(&format!("{cookie_name}=")) {
-            if !value.is_empty() {
+    // Every Cookie header line is read: HTTP/2 clients may send the cookie pairs as several
+    // "crumb" lines, which the first-line-only read missed (F7). A line that is not text is skipped.
+    for raw in headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+    {
+        for piece in raw.split(';') {
+            if let Some(value) = piece.trim().strip_prefix(&format!("{cookie_name}="))
+                && !value.is_empty()
+            {
                 return Some(value);
             }
         }
@@ -17997,7 +18013,10 @@ async fn csrf_guard(
     // API consumer (CLI / curl / CI) that isn't subject to CSRF.
     // VEZHA-64 (4): the cookie is read by its exact name from the parsed `name=value` pairs
     // (`xauth_token=` is another cookie), as `extract_bearer_token` reads it.
-    let using_cookie = headers.get(header::AUTHORIZATION).is_none()
+    // F6: only a Bearer header exempts the request. Authentication ignores an Authorization
+    // header of another scheme and falls back to the cookie, so `Authorization: Basic x` plus the
+    // cookie is cookie auth and is checked.
+    let using_cookie = authorization_bearer_token(headers).is_none()
         && extract_cookie_token(headers, "auth_token").is_some();
     if !using_cookie {
         return next.run(request).await;

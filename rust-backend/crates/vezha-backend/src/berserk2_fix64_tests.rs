@@ -14,8 +14,9 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 
 use crate::characterization::assert_clean_environment;
 use crate::client_ip::{INDISTINCT_HEADER, IndistinctPeer, RESOLVED_HEADER};
-use crate::http_harness::{HttpResponse, TestApp, next_client_ip};
+use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use crate::log_gate::IntervalGate;
+use crate::oidc_stub::TokenSpec;
 
 /// A request as the server hands it to the router: the given header lines, and the peer as the
 /// `ConnectInfo` extension (none = a request that did not come over a socket).
@@ -136,7 +137,10 @@ async fn a_distinct_caller_is_still_limited_on_the_cookie_routes() {
             let client = next_client_ip();
             let (headers, peer): (Vec<(&str, &str)>, Option<&str>) = match headers_for {
                 None => (vec![], Some(client.as_str())),
-                Some(()) => (vec![("x-forwarded-for", client.as_str())], Some("10.254.0.1")),
+                Some(()) => (
+                    vec![("x-forwarded-for", client.as_str())],
+                    Some("10.254.0.1"),
+                ),
             };
             for n in 1..=20 {
                 let r = post(&app, path, body, &headers, peer).await;
@@ -153,7 +157,10 @@ async fn a_distinct_caller_is_still_limited_on_the_cookie_routes() {
             let other = next_client_ip();
             let (headers, peer): (Vec<(&str, &str)>, Option<&str>) = match headers_for {
                 None => (vec![], Some(other.as_str())),
-                Some(()) => (vec![("x-forwarded-for", other.as_str())], Some("10.254.0.1")),
+                Some(()) => (
+                    vec![("x-forwarded-for", other.as_str())],
+                    Some("10.254.0.1"),
+                ),
             };
             let r = post(&app, path, body, &headers, peer).await;
             assert_eq!(r.status, expected, "count {count} {path} (another caller)");
@@ -297,6 +304,247 @@ fn the_skip_is_logged_once_per_interval() {
     }
     assert!(note(t0 + Duration::from_secs(601)), "one per interval");
     assert_eq!(logged.load(Ordering::Relaxed), 2);
+}
+
+// ---------------------------------------------------------------------------
+// F9: the 429 of the auth limiter has a code of its own
+// ---------------------------------------------------------------------------
+
+/// The limiter's 429 is `0x00010036`, not `0x00010013` (which `get_user` answers "user not found"
+/// with), and no two constants of `codes.rs` share a value.
+#[test]
+fn the_auth_rate_limit_code_is_its_own() {
+    assert_eq!(crate::codes::ERR_AUTH_RATE_LIMITED, 0x00010036);
+    let source = include_str!("codes.rs");
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in source.lines() {
+        let Some(rest) = line.strip_prefix("pub(crate) const ERR_") else {
+            continue;
+        };
+        let (name, value) = rest.split_once(": u64 = ").expect("a u64 constant");
+        let value = value.trim_end_matches(';').to_string();
+        if let Some(other) = seen.insert(value.clone(), name.to_string()) {
+            panic!("ERR_{name} and ERR_{other} share the code {value}");
+        }
+    }
+    assert!(
+        !seen.contains_key("0x00010013"),
+        "0x00010013 is not named here"
+    );
+}
+
+/// The limiter's answer carries the new code; `get_user`'s 404 keeps the old one.
+#[tokio::test]
+async fn the_limiter_answers_with_the_new_code() {
+    assert_clean_environment();
+    let app = app_with_proxy_count("1").await;
+    let ip = next_client_ip();
+    let first = post(
+        &app,
+        "/api/auth/refresh",
+        r#"{"refreshToken":"x"}"#,
+        &[("x-forwarded-for", &ip)],
+        None,
+    )
+    .await;
+    assert_ne!(first.status, StatusCode::TOO_MANY_REQUESTS);
+    let second = post(
+        &app,
+        "/api/auth/refresh",
+        r#"{"refreshToken":"x"}"#,
+        &[("x-forwarded-for", &ip)],
+        None,
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(second.json()["code"], "0x00010036");
+}
+
+// ---------------------------------------------------------------------------
+// F6: only a Bearer Authorization header exempts a request from the CSRF check
+// ---------------------------------------------------------------------------
+
+const CSRF_REFUSED: &str = "0x00010027";
+
+/// `Authorization: Basic x` is ignored by authentication, which then falls back to the cookie:
+/// the request is cookie auth and must be CSRF-checked (it skipped the check before).
+#[tokio::test]
+async fn a_non_bearer_authorization_header_does_not_skip_the_csrf_check() {
+    assert_clean_environment();
+    let app = TestApp::in_memory().await;
+    for scheme in ["Basic eDp4", "Digest x", "bearer lower", "Bearer"] {
+        let r = app
+            .fetch(
+                TestRequest::new("POST", "/api/clusters")
+                    .header("authorization", scheme)
+                    .cookie("auth_token", "abc")
+                    .json_body(r#"{"name":"x"}"#),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{scheme}: {}", r.text());
+        assert_eq!(r.json()["code"], CSRF_REFUSED, "{scheme}");
+    }
+    // with the synchroniser the request goes on (to the authentication, which refuses the junk)
+    let r = app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .header("authorization", "Basic eDp4")
+                .cookie("auth_token", "abc")
+                .csrf("sync")
+                .json_body(r#"{"name":"x"}"#),
+        )
+        .await;
+    assert_ne!(r.json()["code"], CSRF_REFUSED, "{}", r.text());
+}
+
+/// A Bearer header IS the programmatic caller: no CSRF check, with or without a cookie.
+#[tokio::test]
+async fn a_bearer_authorization_header_still_skips_the_csrf_check() {
+    assert_clean_environment();
+    let app = TestApp::in_memory().await;
+    let r = app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .bearer("junk")
+                .cookie("auth_token", "abc")
+                .json_body(r#"{"name":"x"}"#),
+        )
+        .await;
+    assert_ne!(r.json()["code"], CSRF_REFUSED, "{}", r.text());
+}
+
+// ---------------------------------------------------------------------------
+// F7: every Cookie header line is read
+// ---------------------------------------------------------------------------
+
+fn two_cookie_lines(first: &str, second: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.append("cookie", HeaderValue::from_str(first).unwrap());
+    headers.append("cookie", HeaderValue::from_str(second).unwrap());
+    headers
+}
+
+#[test]
+fn a_cookie_in_a_later_cookie_line_is_found() {
+    let headers = two_cookie_lines("theme=dark", "auth_token=tok; csrf_token=sync");
+    assert_eq!(
+        crate::extract_cookie_token(&headers, "auth_token"),
+        Some("tok")
+    );
+    assert_eq!(
+        crate::extract_cookie_token(&headers, "csrf_token"),
+        Some("sync")
+    );
+    // crumbs, one pair per line
+    let crumbs = two_cookie_lines("auth_token=tok", "csrf_token=sync");
+    assert_eq!(
+        crate::extract_cookie_token(&crumbs, "csrf_token"),
+        Some("sync")
+    );
+    assert_eq!(
+        crate::extract_cookie_token(&crumbs, "auth_token"),
+        Some("tok")
+    );
+    // the first line still wins when both lines carry the name, and an empty value is not a value
+    let both = two_cookie_lines("auth_token=first", "auth_token=second");
+    assert_eq!(
+        crate::extract_cookie_token(&both, "auth_token"),
+        Some("first")
+    );
+    let empty_first = two_cookie_lines("auth_token=", "auth_token=second");
+    assert_eq!(
+        crate::extract_cookie_token(&empty_first, "auth_token"),
+        Some("second")
+    );
+    assert_eq!(crate::extract_cookie_token(&headers, "missing"), None);
+}
+
+/// The CSRF guard sees a cookie session sent as two lines: without the synchroniser it is refused
+/// (it was let through as "no cookie"), with both halves (one in each line) it goes on.
+#[tokio::test]
+async fn the_csrf_guard_reads_both_cookie_lines() {
+    assert_clean_environment();
+    let app = TestApp::in_memory().await;
+    let refused = app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .header("cookie", "theme=dark")
+                .header("cookie", "auth_token=abc")
+                .json_body(r#"{"name":"x"}"#),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    assert_eq!(refused.json()["code"], CSRF_REFUSED);
+    let passed = app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .header("cookie", "auth_token=abc")
+                .header("cookie", "csrf_token=sync")
+                .header("x-csrf-token", "sync")
+                .json_body(r#"{"name":"x"}"#),
+        )
+        .await;
+    assert_ne!(passed.json()["code"], CSRF_REFUSED, "{}", passed.text());
+}
+
+/// A browser session whose token is in the second Cookie line authenticates.
+#[tokio::test]
+async fn a_session_cookie_in_the_second_cookie_line_authenticates() {
+    assert_clean_environment();
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("crumbs@vezha.test"));
+    let r = app
+        .fetch(
+            TestRequest::new("GET", "/api/auth/me")
+                .header("cookie", "theme=dark")
+                .header("cookie", &format!("auth_token={token}")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+// ---------------------------------------------------------------------------
+// F5: /metrics reads its credential from the Authorization header only
+// ---------------------------------------------------------------------------
+
+/// An admin session in the cookie is refused on /metrics (401 `0x000A0001`, "missing bearer
+/// token": the structure of the route answers a missing credential with 401, not 403); the same
+/// token as a Bearer header is accepted; the browser endpoints still take the cookie.
+#[tokio::test]
+async fn metrics_ignores_the_cookie_and_takes_the_bearer_header() {
+    assert_clean_environment();
+    let app = TestApp::in_memory().await;
+    let admin = app
+        .stub
+        .mint(&TokenSpec::user("metrics-admin@vezha.test").admin());
+    let by_cookie = app
+        .fetch(TestRequest::new("GET", "/metrics").cookie("auth_token", &admin))
+        .await;
+    assert_eq!(
+        by_cookie.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        by_cookie.text()
+    );
+    assert_eq!(by_cookie.json()["code"], "0x000A0001");
+    // a non-Bearer Authorization header next to the cookie is the same refusal
+    let basic = app
+        .fetch(
+            TestRequest::new("GET", "/metrics")
+                .header("authorization", "Basic eDp4")
+                .cookie("auth_token", &admin),
+        )
+        .await;
+    assert_eq!(basic.status, StatusCode::UNAUTHORIZED, "{}", basic.text());
+    let by_header = app
+        .fetch(TestRequest::new("GET", "/metrics").bearer(&admin))
+        .await;
+    assert_eq!(by_header.status, StatusCode::OK, "{}", by_header.text());
+    // the browser endpoints are unchanged: the cookie authenticates there
+    let me = app
+        .fetch(TestRequest::new("GET", "/api/auth/me").cookie("auth_token", &admin))
+        .await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.text());
 }
 
 // ---------------------------------------------------------------------------
