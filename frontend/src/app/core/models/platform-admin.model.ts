@@ -112,7 +112,12 @@ export interface AdminServerRow {
   ownerId: string;
   ownerEmail: string;
   platformPaused: boolean;
+  /** `true` (default) = the server MAY change its address (not enforced); `false` = it must stay on `pinnedIp`. */
   ipStickMode: boolean;
+  /** The address the server is pinned to (`null` = nothing pinned yet). */
+  pinnedIp: string | null;
+  /** Live: the hub currently ignores this server's stream because it connects from another address than `pinnedIp`. */
+  ipMismatchIgnored: boolean;
   ingestMode: string;
   activeLicenseLevel: string | null;
   activeLicenseId: string | null;

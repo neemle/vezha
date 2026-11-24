@@ -4,7 +4,10 @@ import { provideAnimationsAsync } from '@angular/platform-browser/animations/asy
 import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
 import { ActivatedRoute, Params, provideRouter } from '@angular/router';
 import { BehaviorSubject, Subject, of, throwError } from 'rxjs';
-import { TranslateModule } from '@ngx-translate/core';
+import { By } from '@angular/platform-browser';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
+import { NzTooltipDirective } from 'ng-zorro-antd/tooltip';
+import en from '../../../../public/assets/i18n/en.json';
 import { AdminServersComponent } from './admin-servers.component';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
 import { AdminServerRow } from '../../core/models/platform-admin.model';
@@ -29,6 +32,8 @@ describe('AdminServersComponent sorting', () => {
     ownerEmail: `owner-${id}@test.com`,
     platformPaused: false,
     ipStickMode: true,
+    pinnedIp: null,
+    ipMismatchIgnored: false,
     ingestMode: 'Accept',
     activeLicenseLevel: null,
     activeLicenseId: null,
@@ -70,6 +75,9 @@ describe('AdminServersComponent sorting', () => {
         },
       ],
     }).compileComponents();
+    const translate = TestBed.inject(TranslateService);
+    translate.setTranslation('en', en);
+    translate.use('en');
     fixture = TestBed.createComponent(AdminServersComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();
@@ -249,6 +257,146 @@ describe('AdminServersComponent sorting', () => {
 
       expect(args()).toEqual([undefined, undefined, 'customer', 'desc']);
       expect(el().querySelector('.error-message')).toBeNull();
+    });
+  });
+
+  // VEZHA-1 TL review fixes. F2: `ipStickMode = true` means the server MAY change its address (the default, not
+  // enforced); false means data from another address is ignored, so the column must not read "IP Stick Mode: Yes".
+  // F1: the pinned address and the live "ignored" state are shown. F9: the first-column header names what is shown and
+  // sorted. F10: the in-flight list request is cancelled with the component.
+  describe('TL review fixes', () => {
+    const text = (node: Element | null | undefined): string => (node?.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const headers = (): string[] => Array.from(el().querySelectorAll('th')).map((h) => text(h));
+    const cellsOf = (cls: string): HTMLElement[] => Array.from(el().querySelectorAll(`td.${cls}`));
+    const tooltipOf = (host: Element): string | undefined =>
+      fixture.debugElement
+        .queryAll(By.directive(NzTooltipDirective))
+        .find((d) => d.nativeElement === host)
+        ?.injector.get(NzTooltipDirective).directiveTitle as string | undefined;
+
+    describe('F2: the IP column reads the right way round', () => {
+      it('is labelled "May change IP", not "IP Stick Mode"', async () => {
+        await create();
+
+        expect(headers()).toContain('May change IP');
+        expect(headers().join('|')).not.toContain('IP Stick');
+      });
+
+      it('explains Yes (default, not enforced) and No (data ignored if the address changes) in the tooltip', async () => {
+        await create();
+
+        const tip = tooltipOf(el().querySelector('th.ip-stick-th') as Element) ?? '';
+        expect(tip).toContain('Yes (default)');
+        expect(tip).toContain('may change its address');
+        expect(tip).toContain('No: the server must stay on its pinned address');
+        expect(tip).toContain('its data is ignored if the address changes');
+      });
+
+      it('the en wording lives under the keys the template uses', () => {
+        expect(en.admin.ipStick).toBe('May change IP');
+        expect(en.admin.ipStickHelp).toContain('data is ignored if the address changes');
+        expect(en.admin.server).toBe('Server');
+      });
+    });
+
+    describe('F9: the first column header is what is displayed and sorted', () => {
+      it('is "Server" (not "Alias"), still sorts by key name, and the cell shows alias, else name', async () => {
+        getAdminServers = vi.fn().mockReturnValue(of([row('1', { alias: 'My Alias' }), row('2')]));
+        await create();
+
+        expect(text(th('name'))).toBe('Server');
+        expect(headers()).not.toContain('Alias');
+        const firstCells = Array.from(el().querySelectorAll('tbody tr.ant-table-row')).map((tr) => text(tr.querySelector('td')));
+        expect(firstCells).toEqual(['My Alias', 'srv-2']);
+        await click('name');
+        expect(args()).toEqual([undefined, undefined, 'name', 'asc']);
+      });
+    });
+
+    describe('F1: the pinned address and the live ignored state', () => {
+      it('shows the pinned address, and a muted dash when nothing is pinned', async () => {
+        getAdminServers = vi.fn().mockReturnValue(of([row('1', { pinnedIp: '203.0.113.7' }), row('2', { pinnedIp: null })]));
+        await create();
+
+        expect(headers()).toContain('Pinned IP');
+        const [pinned, none] = cellsOf('pinned-ip-cell');
+        expect(text(pinned.querySelector('.pinned-ip'))).toBe('203.0.113.7');
+        expect(text(none.querySelector('.pinned-ip'))).toBe('—');
+        expect(none.querySelector('.pinned-ip')?.classList.contains('text-muted')).toBe(true);
+        expect(pinned.querySelector('.pinned-ip')?.classList.contains('text-muted')).toBe(false);
+      });
+
+      it('shows the "Ignored: address mismatch" badge only on the rows the hub ignores right now', async () => {
+        getAdminServers = vi.fn().mockReturnValue(of([
+          row('1', { ipStickMode: false, pinnedIp: '203.0.113.7', ipMismatchIgnored: true }),
+          row('2', { ipStickMode: false, pinnedIp: '203.0.113.8', ipMismatchIgnored: false }),
+          row('3', { ipStickMode: true, pinnedIp: '203.0.113.9', ipMismatchIgnored: false }),
+        ]));
+        await create();
+
+        const cells = cellsOf('pinned-ip-cell');
+        expect(cells.length).toBe(3);
+        const badges = cells.map((c) => c.querySelector('.ip-mismatch-badge'));
+        expect(badges.map((b) => b !== null)).toEqual([true, false, false]);
+        expect(text(badges[0])).toBe('Ignored: address mismatch');
+        expect(el().querySelectorAll('.ip-mismatch-badge').length).toBe(1);
+      });
+
+      it('the badge carries an explanatory tooltip', async () => {
+        getAdminServers = vi.fn().mockReturnValue(of([row('1', { pinnedIp: '203.0.113.7', ipMismatchIgnored: true })]));
+        await create();
+
+        const tip = tooltipOf(el().querySelector('.ip-mismatch-badge') as Element) ?? '';
+        expect(tip).toContain('pinned one');
+        expect(tip).toContain('data is being ignored right now');
+      });
+
+      it('renders a hostile pinned address as text, never as markup', async () => {
+        const HOSTILE = '<img src=x onerror=alert(1)>';
+        getAdminServers = vi.fn().mockReturnValue(of([row('1', { pinnedIp: HOSTILE })]));
+        await create();
+
+        expect(el().querySelector('img')).toBeNull();
+        expect(text(cellsOf('pinned-ip-cell')[0].querySelector('.pinned-ip'))).toBe(HOSTILE);
+      });
+
+      it('the badge follows the data: a reload that clears the mismatch removes it', async () => {
+        getAdminServers = vi
+          .fn()
+          .mockReturnValueOnce(of([row('1', { pinnedIp: '203.0.113.7', ipMismatchIgnored: true })]))
+          .mockReturnValue(of([row('1', { pinnedIp: '203.0.113.7', ipMismatchIgnored: false })]));
+        await create();
+        expect(el().querySelectorAll('.ip-mismatch-badge').length).toBe(1);
+
+        await click('customer');
+
+        expect(el().querySelectorAll('.ip-mismatch-badge').length).toBe(0);
+      });
+    });
+
+    describe('F10: the in-flight list request is cancelled with the component', () => {
+      it('unsubscribes the pending getAdminServers on destroy', async () => {
+        const pending = new Subject<AdminServerRow[]>();
+        getAdminServers = vi.fn().mockReturnValue(pending);
+        await create();
+        expect(pending.observed).toBe(true);
+
+        fixture.destroy();
+
+        expect(pending.observed).toBe(false);
+      });
+
+      it('an answer that arrives after the destroy does not touch the component', async () => {
+        const pending = new Subject<AdminServerRow[]>();
+        getAdminServers = vi.fn().mockReturnValue(pending);
+        await create();
+
+        fixture.destroy();
+        pending.next([row('late')]);
+
+        expect(component.servers()).toEqual([]);
+        expect(component.loading()).toBe(true);
+      });
     });
   });
 });

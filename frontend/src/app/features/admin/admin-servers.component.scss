@@ -22,6 +22,17 @@
   font-weight: 500;
 }
 
+.pinned-ip {
+  font-size: 12px;
+  font-family: monospace;
+  margin-right: 8px;
+}
+
+.ip-mismatch-badge {
+  cursor: help;
+  white-space: nowrap;
+}
+
 .session-active {
   color: #52c41a;
 }
