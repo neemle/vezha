@@ -6285,22 +6285,13 @@ async fn run_policy_loop(
             }
         }
 
-        // VEZHA-1: the address of the live stream is pinned as a hello's is (`ip_stick`: with
-        // `ip_stick_mode` on it follows the address, with it off it is kept). The refresh of a
-        // stream the policy above ignored for an address mismatch does not change it.
-        if within_db_bound_on(pool, db_call_limit, async {
-            pin_effective_address(&db, server_id, client_ip).await;
-            Ok(())
-        })
-        .await
-        .is_err()
-        {
-            continue;
-        }
-
         // Cache license days for live-view injection
-        // (bounded too; out of time the tick ends before anything is cached or sent)
+        // (bounded too; out of time the tick ends before anything is cached or sent).
+        // VEZHA-1: the address of the live stream is pinned in the same bounded step, as a hello's
+        // is (`ip_stick`: with `ip_stick_mode` on it follows the address, with it off it is
+        // kept; a stream the policy above ignored for an address mismatch does not change it).
         let Ok(days) = within_db_bound_on(pool, db_call_limit, async {
+            pin_effective_address(&db, server_id, client_ip).await;
             Ok(compute_license_days(&db, server_id).await)
         })
         .await
