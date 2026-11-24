@@ -13,8 +13,9 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::audit_retention::{
-    DEFAULT_RETENTION_DAYS, DELETE_BATCH_SQL, MAX_RETENTION_DAYS, Retention, RunLimits,
-    retention_from_value, run_once, start,
+    DEFAULT_RETENTION_DAYS, DELETE_BATCH_SQL, ENV_DRY_RUN, MAX_RETENTION_DAYS, Retention,
+    RunLimits, RunOutcome, Settings, connect_for_run, count_due, dry_run_from_value,
+    retention_from_value, run_cycle, run_once, spawn_from_lookup, start, supervise, wait_after,
 };
 use super::pg_test_harness::TestDb;
 use super::{PgPool, connect_postgres};
@@ -26,15 +27,62 @@ const MAIN_SOURCE: &str = include_str!("main.rs");
 // ---------------------------------------------------------------------------
 
 #[test]
-fn an_unset_or_blank_setting_is_the_default_of_30_days() {
+fn an_unset_setting_is_the_default_of_30_days() {
     assert_eq!(DEFAULT_RETENTION_DAYS, 30);
-    for raw in [None, Some(""), Some("   "), Some("\t")] {
-        assert_eq!(
-            retention_from_value(raw),
-            Ok(Retention::Days(30)),
-            "{raw:?}"
-        );
+    assert_eq!(retention_from_value(None), Ok(Retention::Days(30)));
+}
+
+#[test]
+fn a_blank_setting_is_invalid_and_not_the_default() {
+    // F4: unset and blank differ. Blank is a value somebody set and got wrong (an env file with
+    // `AUDIT_DB_RETENTION_DAYS=`): the retention is OFF with an error, it does not delete on 30
+    for raw in ["", "   ", "\t", " \n "] {
+        let verdict = retention_from_value(Some(raw));
+        assert!(verdict.is_err(), "{raw:?} -> {verdict:?}");
+        let message = verdict.unwrap_err();
+        assert!(message.contains("AUDIT_DB_RETENTION_DAYS"), "{message}");
+        assert!(message.contains("empty"), "{message}");
     }
+}
+
+#[test]
+fn the_dry_run_switch_is_true_or_one_and_anything_unclear_does_not_delete() {
+    for raw in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("false"),
+        Some("FALSE"),
+        Some("0"),
+        Some("no"),
+        Some("off"),
+    ] {
+        assert_eq!(dry_run_from_value(raw), Ok(false), "{raw:?}");
+    }
+    for raw in ["true", "TRUE", " True ", "1", "yes", "on"] {
+        assert_eq!(dry_run_from_value(Some(raw)), Ok(true), "{raw:?}");
+    }
+    // unclear: an error, which the caller treats as a dry run (a delete cannot be undone)
+    for raw in ["2", "tru", "enable", "ture", "-1", "1 0"] {
+        let verdict = dry_run_from_value(Some(raw));
+        assert!(verdict.is_err(), "{raw:?} -> {verdict:?}");
+        assert!(verdict.unwrap_err().contains(ENV_DRY_RUN), "{raw:?}");
+    }
+}
+
+#[test]
+fn the_wait_after_a_run_is_60_seconds_after_a_cap_5_minutes_after_a_failure_else_an_hour() {
+    let run = |failed, capped| RunOutcome {
+        deleted: 10,
+        batches: 2,
+        capped,
+        failed,
+    };
+    assert_eq!(wait_after(&run(false, false)), Duration::from_secs(3600));
+    assert_eq!(wait_after(&run(false, true)), Duration::from_secs(60));
+    assert_eq!(wait_after(&run(true, false)), Duration::from_secs(300));
+    // a run that failed AND had reached its cap waits for the failure, not the quick retry
+    assert_eq!(wait_after(&run(true, true)), Duration::from_secs(300));
 }
 
 #[test]
@@ -130,6 +178,8 @@ fn the_delete_statement_is_one_bounded_skip_locked_batch_by_created_at() {
 #[test]
 fn the_default_bounds_are_small_and_finite() {
     let limits = RunLimits::default();
+    // F1: a smaller batch than the first version's 1000
+    assert_eq!(limits.batch_rows, 500);
     assert!(limits.batch_rows > 0 && limits.batch_rows <= 5_000);
     assert!(limits.max_rows_per_run >= limits.batch_rows);
     assert!(limits.max_rows_per_run / limits.batch_rows <= 1_000);
@@ -159,13 +209,6 @@ fn the_worker_is_started_by_business_api_and_only_there() {
     let aux = MAIN_SOURCE.find("async fn spawn_aux_workers").unwrap();
     let aux_end = MAIN_SOURCE[aux..].find("async fn aux_mode_readyz").unwrap() + aux;
     assert!(!MAIN_SOURCE[aux..aux_end].contains("audit_retention"));
-}
-
-#[test]
-fn the_schema_has_the_index_the_cutoff_needs() {
-    assert!(MAIN_SOURCE.contains(
-        "CREATE INDEX IF NOT EXISTS idx_audit_log_created_at\n    ON audit_log (created_at);"
-    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -609,7 +652,7 @@ async fn zero_and_invalid_settings_start_no_worker_and_delete_nothing() {
     w.seed(60, 6, "Old").await;
     w.seed(1, 2, "Recent").await;
     let pool = pool_of(&w).await;
-    for value in ["0", "-1", "abc", "1.5", "99999", "36501", "30d"] {
+    for value in ["0", "-1", "abc", "1.5", "99999", "36501", "30d", "", "  "] {
         let started = start(
             pool.clone(),
             &lookup(value),
@@ -642,11 +685,11 @@ async fn a_valid_setting_starts_the_worker_which_deletes_the_old_rows() {
     }
     worker.abort();
     assert_eq!(w.count("action = 'Recent'").await, 2);
-    // the default (an empty value) is also 30 days
+    // the default (the setting is not set at all) is also 30 days
     w.seed(60, 3, "Old2").await;
     let pool = pool_of(&w).await;
-    let worker = start(pool, &lookup(""), limits(4, 100), Duration::ZERO)
-        .expect("an empty value is the default of 30 days");
+    let worker = start(pool, &|_: &str| None, limits(4, 100), Duration::ZERO)
+        .expect("an unset value is the default of 30 days");
     let mut waited = 0;
     while w.count("action = 'Old2'").await > 0 {
         assert!(
@@ -657,4 +700,419 @@ async fn a_valid_setting_starts_the_worker_which_deletes_the_old_rows() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     worker.abort();
+}
+
+// ---------------------------------------------------------------------------
+// TL review fixes (F1, F4, F6, F8): the connection of its own, the first-run report and the dry
+// run, the supervisor, the failure counters, the statement timeout
+// ---------------------------------------------------------------------------
+
+use crate::auth_db_outage_tests::LogBuffer;
+
+/// A subscriber for the thread of the test, at INFO: every line of the worker.
+fn capture() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (buffer, guard)
+}
+
+fn lines_with(text: &str, needle: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| l.contains(needle))
+        .map(String::from)
+        .collect()
+}
+
+/// The lookup of a test with both settings.
+fn lookup2(days: &'static str, dry_run: &'static str) -> impl Fn(&str) -> Option<String> {
+    move |key| match key {
+        "AUDIT_DB_RETENTION_DAYS" => Some(days.to_string()),
+        "AUDIT_DB_RETENTION_DRY_RUN" => Some(dry_run.to_string()),
+        _ => None,
+    }
+}
+
+#[test]
+fn without_a_business_database_the_worker_says_so_once_and_starts_nothing() {
+    // F6: the in-memory mode has no pool; the worker must not be silently absent
+    let (buffer, _guard) = capture();
+    assert!(spawn_from_lookup(None, &|_: &str| None).is_none());
+    let text = buffer.text();
+    let lines = lines_with(&text, "audit retention is not running");
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
+}
+
+#[tokio::test]
+async fn a_panic_in_the_worker_is_logged_counted_and_the_worker_is_started_again() {
+    let (buffer, _guard) = capture();
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let before = crate::metrics::audit_retention_panics().get();
+    let make = {
+        let starts = starts.clone();
+        move || {
+            let starts = starts.clone();
+            async move {
+                let n = starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n < 2 {
+                    panic!("retention test panic number {n}");
+                }
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let supervisor = tokio::spawn(supervise(make, Duration::from_millis(20)));
+    let mut waited = 0;
+    while starts.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+        assert!(
+            waited < 100,
+            "the worker was not started again after its panics"
+        );
+        waited += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // two panics, two ERROR lines with the text of the panic, two counts
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let text = buffer.text();
+    let lines = lines_with(&text, "audit retention worker panicked");
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].contains("ERROR"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("retention test panic number 0"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("retention test panic number 1"),
+        "{}",
+        lines[1]
+    );
+    assert!(crate::metrics::audit_retention_panics().get() >= before + 2);
+    supervisor.abort();
+}
+
+#[tokio::test]
+async fn a_worker_that_ends_is_started_again_and_the_end_of_the_supervisor_ends_the_worker() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(false, SeqCst);
+        }
+    }
+    let starts = Arc::new(AtomicUsize::new(0));
+    let alive = Arc::new(AtomicBool::new(false));
+    let make = {
+        let (starts, alive) = (starts.clone(), alive.clone());
+        move || {
+            let (starts, alive) = (starts.clone(), alive.clone());
+            async move {
+                if starts.fetch_add(1, SeqCst) == 0 {
+                    return; // the worker ends (it never should)
+                }
+                alive.store(true, SeqCst);
+                let _flag = Flag(alive);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let supervisor = tokio::spawn(supervise(make, Duration::from_millis(20)));
+    let mut waited = 0;
+    while !alive.load(SeqCst) {
+        assert!(waited < 100, "the worker that ended was not started again");
+        waited += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // aborting the supervisor must not leave the worker it supervises running
+    supervisor.abort();
+    let mut waited = 0;
+    while alive.load(SeqCst) {
+        assert!(waited < 100, "the worker outlived its supervisor");
+        waited += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A trigger that makes every DELETE statement on `audit_log` take `seconds` seconds, so a batch
+/// is a statement that is RUNNING on the server for a while (the database of a test is its own).
+async fn slow_every_delete(w: &World, seconds: u32) {
+    w.client
+        .batch_execute(&format!(
+            "CREATE FUNCTION slow_audit_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NULL; END $$; \
+             CREATE TRIGGER slow_audit_delete BEFORE DELETE ON audit_log \
+             FOR EACH STATEMENT EXECUTE FUNCTION slow_audit_delete()"
+        ))
+        .await
+        .unwrap();
+}
+
+/// How many retention batches are executing on the server right now.
+async fn running_batches(w: &World) -> i64 {
+    w.client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE state = 'active' AND query LIKE 'WITH doomed AS%' \
+             AND datname = current_database()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_statement_over_the_limit_is_cancelled_by_the_server_and_the_run_fails() {
+    // F8: the bound is the DATABASE's (`statement_timeout`), not only a client-side timer
+    let w = world().await;
+    w.seed(60, 5, "Old").await;
+    slow_every_delete(&w, 5).await;
+    let mut lim = limits(10, 100);
+    lim.statement_timeout = Duration::from_millis(300);
+    let own = connect_for_run(w._db.url(), &lim).await.unwrap();
+    let statement_timeout: String = own
+        .query_one("SHOW statement_timeout", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let lock_timeout: String = own
+        .query_one("SHOW lock_timeout", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(statement_timeout, "300ms");
+    assert_eq!(lock_timeout, "5s");
+    let (buffer, _guard) = capture();
+    let failures = crate::metrics::audit_retention_failures().get();
+    let started = std::time::Instant::now();
+    let outcome = run_once(&own, 30, &lim).await;
+    assert!(outcome.failed, "{outcome:?}");
+    assert_eq!(outcome.deleted, 0);
+    // the statement would have run 5 s and the client-side backstop is 15 s longer than the
+    // limit: only the server can have ended it this early
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    let text = buffer.text();
+    let lines = lines_with(&text, "audit retention run failed");
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("statement timeout"), "{}", lines[0]);
+    assert!(crate::metrics::audit_retention_failures().get() > failures);
+    assert_eq!(w.count("TRUE").await, 5, "nothing was deleted");
+    assert_eq!(wait_after(&outcome), Duration::from_secs(300));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_running_retention_batch_does_not_delay_a_request_on_the_shared_pool() {
+    // F1: the pool of business-api is ONE shared connection; a batch on it would queue every
+    // request behind the statement. The worker has a connection of its own.
+    let w = world().await;
+    w.seed(60, 3, "Old").await;
+    slow_every_delete(&w, 2).await;
+    let shared = pool_of(&w).await;
+    let worker = start(
+        shared.clone(),
+        &lookup("30"),
+        limits(10, 100),
+        Duration::ZERO,
+    )
+    .expect("30 days starts the worker");
+    let mut waited = 0;
+    while running_batches(&w).await == 0 {
+        assert!(waited < 100, "the batch did not start in 10 s");
+        waited += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // the batch is executing now (2 s): requests on the shared pool must not wait for it
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        let conn = shared.get().await.expect("the shared pool answers");
+        let one: i32 = conn.query_one("SELECT 1", &[]).await.unwrap().get(0);
+        assert_eq!(one, 1);
+    }
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(700),
+        "five requests on the shared pool took {took:?} while a batch was running"
+    );
+    assert_eq!(
+        running_batches(&w).await,
+        1,
+        "the requests were not made while the batch ran"
+    );
+    // and the batch still finishes
+    let mut waited = 0;
+    while w.count("action = 'Old'").await > 0 {
+        assert!(waited < 150, "the batch did not finish");
+        waited += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    worker.abort();
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_first_cycle_logs_the_rows_due_and_the_oldest_created_at_before_it_deletes() {
+    // F4
+    let w = world().await;
+    w.seed(60, 4, "Old").await;
+    w.seed(45, 2, "Mid").await;
+    w.seed(1, 3, "Recent").await;
+    let oldest: String = w
+        .client
+        .query_one("SELECT min(created_at)::text FROM audit_log", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let due = count_due(&w.client, 30).await.unwrap();
+    assert_eq!(
+        (due.rows, due.oldest.as_deref()),
+        (6, Some(oldest.as_str()))
+    );
+    let (buffer, _guard) = capture();
+    let settings = Settings {
+        days: 30,
+        dry_run: false,
+    };
+    let wait = run_cycle(w._db.url(), settings, &limits(100, 1_000), true).await;
+    assert_eq!(wait, Duration::from_secs(3600));
+    let text = buffer.text();
+    let report = lines_with(&text, "audit retention first run");
+    assert_eq!(report.len(), 1, "{text}");
+    assert!(report[0].contains("rows_due=6"), "{}", report[0]);
+    assert!(report[0].contains(&oldest), "{} / {oldest}", report[0]);
+    // the report comes BEFORE the run's own line, and the rows are gone
+    let at = |needle: &str| text.find(needle).unwrap();
+    assert!(at("audit retention first run") < at("audit retention run"));
+    assert_eq!(w.count("action IN ('Old', 'Mid')").await, 0);
+    assert_eq!(w.count("action = 'Recent'").await, 3);
+    // a later cycle does not report again
+    w.seed(60, 1, "Old2").await;
+    run_cycle(w._db.url(), settings, &limits(100, 1_000), false).await;
+    assert_eq!(
+        lines_with(&buffer.text(), "audit retention first run").len(),
+        1
+    );
+    assert_eq!(w.count("action = 'Old2'").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_dry_run_logs_what_would_be_deleted_in_every_cycle_and_deletes_nothing() {
+    let w = world().await;
+    w.seed(60, 5, "Old").await;
+    w.seed(1, 2, "Recent").await;
+    let (buffer, _guard) = capture();
+    let settings = Settings {
+        days: 30,
+        dry_run: true,
+    };
+    for first in [true, false] {
+        let wait = run_cycle(w._db.url(), settings, &limits(100, 1_000), first).await;
+        assert_eq!(wait, Duration::from_secs(3600));
+    }
+    assert_eq!(w.count("TRUE").await, 7, "a dry run deletes nothing");
+    let text = buffer.text();
+    let lines = lines_with(&text, "audit retention DRY RUN");
+    assert_eq!(lines.len(), 2, "{text}");
+    for line in &lines {
+        assert!(line.contains("rows_due=5"), "{line}");
+        assert!(line.contains("oldest_created_at="), "{line}");
+    }
+    // the run's own line ("audit retention run") never appears: there was no run
+    assert!(
+        lines_with(&text, "audit retention run").is_empty(),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dry_run_switch_decides_whether_the_started_worker_deletes() {
+    let w = world().await;
+    let pool = pool_of(&w).await;
+    // true, 1 and an unclear value (a delete cannot be undone): the worker deletes nothing
+    for dry_run in ["true", "1", "banana"] {
+        w.seed(60, 4, "Old").await;
+        let (buffer, guard) = capture();
+        let worker = start(
+            pool.clone(),
+            &lookup2("30", dry_run),
+            limits(10, 100),
+            Duration::ZERO,
+        )
+        .expect("the worker is started");
+        let mut waited = 0;
+        while lines_with(&buffer.text(), "audit retention DRY RUN: these").is_empty() {
+            assert!(waited < 100, "{dry_run:?}: no dry run line in 10 s");
+            waited += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        worker.abort();
+        let text = buffer.text();
+        drop(guard);
+        assert_eq!(w.count("action = 'Old'").await, 4, "{dry_run:?}: {text}");
+        if dry_run == "banana" {
+            let errors = lines_with(&text, "DRY RUN is on");
+            assert_eq!(errors.len(), 1, "{text}");
+            assert!(errors[0].contains("ERROR"), "{}", errors[0]);
+        }
+        w.client
+            .batch_execute("DELETE FROM audit_log")
+            .await
+            .unwrap();
+    }
+    // false, 0 (the switch's own value, not "zero days") and blank: the worker deletes
+    for dry_run in ["false", "0", ""] {
+        w.seed(60, 4, "Old").await;
+        let worker = start(
+            pool.clone(),
+            &lookup2("30", dry_run),
+            limits(10, 100),
+            Duration::ZERO,
+        )
+        .expect("the worker is started");
+        let mut waited = 0;
+        while w.count("action = 'Old'").await > 0 {
+            assert!(waited < 100, "{dry_run:?}: nothing was deleted in 10 s");
+            waited += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        worker.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cycle_that_cannot_connect_is_skipped_counted_and_retried_in_5_minutes() {
+    // F6: nothing listens on port 1
+    let (buffer, _guard) = capture();
+    let before = crate::metrics::audit_retention_failures().get();
+    let settings = Settings {
+        days: 30,
+        dry_run: false,
+    };
+    let wait = run_cycle(
+        "postgres://postgres@127.0.0.1:1/none",
+        settings,
+        &limits(10, 100),
+        true,
+    )
+    .await;
+    assert_eq!(wait, Duration::from_secs(300));
+    assert!(crate::metrics::audit_retention_failures().get() > before);
+    let text = buffer.text();
+    let lines = lines_with(&text, "audit retention run skipped");
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
 }

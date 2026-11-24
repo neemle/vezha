@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 
 use super::audit_command::{
-    AUDIT_COMMAND_MAX_CHARS, cap_audit_command, cap_audit_command_counted, truncation_marker,
+    AUDIT_COMMAND_MAX_CHARS, CUT_MARKER, cap_audit_command, cap_audit_command_counted,
+    truncation_marker,
 };
 
 const CAP: usize = AUDIT_COMMAND_MAX_CHARS;
@@ -120,6 +121,27 @@ fn capping_twice_is_the_same_as_capping_once() {
 }
 
 #[test]
+fn a_row_cut_by_the_terminal_parser_is_left_as_it_is_and_a_fake_cut_marker_is_not() {
+    // the cut row of the VEZHA-156 cut-and-continue: 4096 characters and the exact cut marker
+    let cut = format!("{}{CUT_MARKER}", "a".repeat(CAP));
+    assert!(CUT_MARKER.contains(&CAP.to_string()));
+    assert_eq!(cap_audit_command(&cut), cut.as_str());
+    assert!(matches!(cap_audit_command(&cut), Cow::Borrowed(_)));
+    // the marker after any other number of characters, or with a tail behind it, is just text
+    for fake in [
+        format!("{}{CUT_MARKER}", "a".repeat(CAP + 1)),
+        format!("{}{CUT_MARKER}tail", "a".repeat(CAP)),
+        format!("{}{}", "a".repeat(CAP), CUT_MARKER.trim_start()),
+    ] {
+        let stored = cap_audit_command(&fake).into_owned();
+        assert!(
+            stored.ends_with(&truncation_marker(chars(&fake) - CAP)),
+            "{stored:?}"
+        );
+    }
+}
+
+#[test]
 fn a_text_that_only_looks_like_a_marker_is_still_cut() {
     // the recognition is of the exact shape after exactly 4096 characters: an attacker's text
     // cannot smuggle a long tail past the cap by ending in something marker-like
@@ -220,7 +242,7 @@ async fn the_writer_caps_a_line_that_reaches_it_uncapped() {
         ip: None,
         user_email: "op@command.test".to_string(),
         cmd_buf: String::new(),
-        cmd_dropped: 0,
+        cmd_over: Default::default(),
         in_escape: false,
         writer: None,
     };

@@ -28,12 +28,29 @@ pub fn audit_write_failures() -> &'static Counter<u64, AtomicU64> {
     FAILURES.get_or_init(Counter::default)
 }
 
-/// Audit rows deleted by the retention worker (VEZHA-206), summed over the runs of this process.
-/// Process-wide and NOT in the scrape registry, like `audit_write_failures` and for the same
-/// reason; the log line of every run carries its own count.
+// The three counters of the audit retention worker (VEZHA-206). Process-wide and NOT in the scrape
+// registry, like `audit_write_failures` and for the same reason (a registry series changes the
+// recorded `/metrics` snapshots, and the only per-instance pattern, `IngestModeDrops`, needs a
+// handle that the worker has no use for): every log line of the worker carries its own count and
+// the running total of its failures and panics.
+
+/// Audit rows deleted by the retention worker, summed over the runs of this process.
 pub fn audit_retention_deleted() -> &'static Counter<u64, AtomicU64> {
     static DELETED: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
     DELETED.get_or_init(Counter::default)
+}
+
+/// Runs of the retention worker that failed (a statement error or timeout, no connection of its
+/// own, the due-count failing).
+pub fn audit_retention_failures() -> &'static Counter<u64, AtomicU64> {
+    static FAILURES: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
+    FAILURES.get_or_init(Counter::default)
+}
+
+/// Panics of the retention worker (its supervisor logged each and started the worker again).
+pub fn audit_retention_panics() -> &'static Counter<u64, AtomicU64> {
+    static PANICS: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
+    PANICS.get_or_init(Counter::default)
 }
 
 /// Why the hub dropped a telemetry sample of a stream whose ingest mode is not Active
