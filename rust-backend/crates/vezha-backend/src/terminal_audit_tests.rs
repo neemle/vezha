@@ -9,8 +9,10 @@
 //! `tunnel_terminal_audit_stores_one_row_per_line_of_a_pasted_block`).
 //!
 //! What is NOT here: a redaction rule (a typed secret is the open VEZHA-138 policy question).
-//! The parser has a memory cap only (QA of VEZHA-156): a line over `TERMINAL_AUDIT_LINE_CAP` is
-//! cut there, with a marker, and goes on in the next row; the tests of the cap are at the end.
+//! The parser has a memory cap only (QA of VEZHA-156): a line over `TERMINAL_AUDIT_LINE_CAP`
+//! (4096 characters since VEZHA-206) is cut there, with a marker, and goes on in the next row;
+//! VEZHA-206 adds a budget of `TERMINAL_AUDIT_LINE_ROWS` rows per line, the last of which names
+//! what was not stored; the tests of the cap and the budget are at the end.
 
 use super::*;
 
@@ -23,6 +25,7 @@ fn ctx() -> TerminalAuditCtx {
         ip: None,
         user_email: String::new(),
         cmd_buf: String::new(),
+        cmd_over: Default::default(),
         in_escape: false,
         writer: None,
     }
@@ -207,12 +210,14 @@ fn non_ascii_bytes_inside_a_block_are_dropped_per_line() {
 fn a_very_long_line_in_a_block_is_cut_at_the_cap_and_its_neighbours_are_untouched() {
     // a line over the cap is cut into rows of at most the cap (each but the last one marked), no
     // byte is lost and nothing spills into the line before or after it
-    let long = "x".repeat(100_000);
+    // (60,000 characters: 15 rows, inside the 16-row budget of a line, VEZHA-206)
+    let long = "x".repeat(60_000);
     let mut block = b"first\r".to_vec();
     block.extend_from_slice(long.as_bytes());
     block.extend_from_slice(b"\nlast\r\n");
     let lines = ctx().ingest(&block);
-    let parts = 100_000usize.div_ceil(TERMINAL_AUDIT_LINE_CAP);
+    let parts = 60_000usize.div_ceil(TERMINAL_AUDIT_LINE_CAP);
+    assert!(parts < TERMINAL_AUDIT_LINE_ROWS);
     assert_eq!(lines.len(), parts + 2);
     assert_eq!(lines[0], "first");
     assert_eq!(lines[parts + 1], "last");
@@ -252,8 +257,8 @@ fn unmarked(lines: &[String]) -> String {
 }
 
 #[test]
-fn the_cap_is_8_kib_and_the_marker_names_it() {
-    assert_eq!(TERMINAL_AUDIT_LINE_CAP, 8192);
+fn the_cap_is_4096_and_the_marker_names_it() {
+    assert_eq!(TERMINAL_AUDIT_LINE_CAP, 4096);
     assert!(TERMINAL_AUDIT_CUT_MARKER.contains(&TERMINAL_AUDIT_LINE_CAP.to_string()));
 }
 
@@ -286,7 +291,8 @@ fn a_line_one_byte_over_the_cap_is_cut_once_with_the_marker() {
 #[test]
 fn a_paste_without_a_newline_keeps_the_pending_buffer_at_the_cap() {
     // 4 MB in 1000-byte frames and no terminator: the buffer never grows past the cap and the
-    // rows are the cut parts, every byte accounted for
+    // rows are the cut parts, every byte accounted for (VEZHA-206: the parts of the budget, and
+    // the characters beyond it counted in the marker of the last row)
     let mut audit = ctx();
     let frame = [b'z'; 1000];
     let mut rows = Vec::new();
@@ -295,7 +301,21 @@ fn a_paste_without_a_newline_keeps_the_pending_buffer_at_the_cap() {
         assert!(audit.cmd_buf.len() <= TERMINAL_AUDIT_LINE_CAP);
     }
     rows.extend(audit.ingest(b"\r"));
-    assert_eq!(unmarked(&rows).len(), 4096 * 1000);
+    assert_eq!(rows.len(), TERMINAL_AUDIT_LINE_ROWS);
+    let last = rows.pop().unwrap();
+    let dropped_text = last
+        .strip_prefix(&"z".repeat(TERMINAL_AUDIT_LINE_CAP))
+        .unwrap();
+    let dropped: usize = dropped_text
+        .strip_prefix("…[truncated ")
+        .and_then(|t| t.strip_suffix(" chars]"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unmarked(&rows).len() + TERMINAL_AUDIT_LINE_CAP + dropped,
+        4096 * 1000
+    );
     assert!(
         rows.iter()
             .all(|r| r.len() <= TERMINAL_AUDIT_LINE_CAP + TERMINAL_AUDIT_CUT_MARKER.len())
@@ -332,6 +352,214 @@ fn backspace_and_ctrl_c_still_edit_the_tail_after_a_cut() {
     assert_eq!(audit.cmd_buf, "qq");
     assert!(audit.ingest(b"\x03").is_empty());
     assert!(audit.cmd_buf.is_empty());
+}
+
+// ---- the budget of a line, the trailing blanks (VEZHA-206) -------------------------------------
+
+const CAP: usize = TERMINAL_AUDIT_LINE_CAP;
+const BUDGET: usize = TERMINAL_AUDIT_LINE_ROWS;
+
+fn cut_row(letter: char) -> String {
+    format!(
+        "{}{TERMINAL_AUDIT_CUT_MARKER}",
+        letter.to_string().repeat(CAP)
+    )
+}
+
+/// The last row of a line that went beyond the budget: a full row and the count.
+fn truncated_row(letter: char, dropped: usize) -> String {
+    format!(
+        "{}…[truncated {dropped} chars]",
+        letter.to_string().repeat(CAP)
+    )
+}
+
+#[test]
+fn the_budget_is_16_rows_of_4096_characters() {
+    assert_eq!(BUDGET, 16);
+    assert_eq!(BUDGET * CAP, 64 * 1024);
+}
+
+#[test]
+fn a_line_of_exactly_the_budget_is_16_rows_and_the_last_has_no_marker() {
+    let mut input = "e".repeat(BUDGET * CAP).into_bytes();
+    input.push(b'\r');
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET);
+    for row in &rows[..BUDGET - 1] {
+        assert_eq!(row, &cut_row('e'));
+    }
+    assert_eq!(rows[BUDGET - 1], "e".repeat(CAP));
+}
+
+#[test]
+fn a_line_one_character_over_the_budget_ends_with_the_truncation_marker_for_one() {
+    let mut input = "e".repeat(BUDGET * CAP + 1).into_bytes();
+    input.push(b'\r');
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET);
+    for row in &rows[..BUDGET - 1] {
+        assert_eq!(row, &cut_row('e'));
+    }
+    assert_eq!(rows[BUDGET - 1], truncated_row('e', 1));
+}
+
+#[test]
+fn a_399000_character_line_is_the_budget_in_rows_and_the_rest_is_counted() {
+    // the row of the VEZHA-138 QA: 15 cut rows and one that names the 333,464 characters not stored
+    let mut input = "c".repeat(399_000).into_bytes();
+    input.push(b'\r');
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET);
+    assert_eq!(rows[BUDGET - 1], truncated_row('c', 399_000 - BUDGET * CAP));
+    assert!(rows[BUDGET - 1].ends_with("…[truncated 333464 chars]"));
+    // every row is at most the cap and a marker, the whole paste is bounded
+    let widest = CAP + TERMINAL_AUDIT_CUT_MARKER.len();
+    assert!(rows.iter().all(|r| r.chars().count() <= widest));
+    assert!(rows.iter().map(|r| r.len()).sum::<usize>() <= BUDGET * widest);
+}
+
+#[test]
+fn a_command_behind_more_padding_than_the_budget_is_not_stored_but_the_marker_says_so() {
+    // the limit of the hiding place, stated: 70,000 characters of padding exhaust the 64 KiB
+    // budget and the command behind them is counted, not stored; the last row names how many
+    let mut input = "#".repeat(70_000).into_bytes();
+    input.extend_from_slice(b" ; rm -rf /\r");
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET);
+    assert!(!rows.iter().any(|r| r.contains("rm -rf")));
+    assert_eq!(
+        rows[BUDGET - 1],
+        truncated_row('#', 70_000 + " ; rm -rf /".len() - BUDGET * CAP)
+    );
+    // ... while the same command behind padding INSIDE the budget is on the record
+    let mut input = "#".repeat(BUDGET * CAP - 20).into_bytes();
+    input.extend_from_slice(b" ; rm -rf /\r");
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET);
+    assert!(rows.last().unwrap().ends_with("; rm -rf /"));
+}
+
+#[test]
+fn a_paste_without_a_newline_is_at_most_the_budget_in_rows_and_keeps_the_buffer_at_the_cap() {
+    let mut audit = ctx();
+    let frame = [b'z'; 1000];
+    let mut written = 0;
+    for _ in 0..4096 {
+        written += audit.ingest(&frame).len();
+        assert!(audit.cmd_buf.len() <= CAP);
+        assert!(audit.cmd_over.rows < BUDGET);
+    }
+    // 15 rows were cut while the paste came; the 16th is the buffer and the count
+    assert_eq!(written, BUDGET - 1);
+    assert_eq!(audit.cmd_over.dropped, 4096 * 1000 - BUDGET * CAP);
+    assert_eq!(audit.ingest(b"\r").len(), 1);
+    assert_eq!(audit.cmd_over, LineOverflow::default());
+}
+
+#[test]
+fn trailing_blanks_at_the_cap_do_not_cut_the_line_nor_mark_it() {
+    // F11: a line of exactly the cap and blanks behind it is the line, not a cut one
+    let mut input = "a".repeat(CAP).into_bytes();
+    input.extend_from_slice(b"   \r");
+    assert_eq!(ctx().ingest(&input), vec!["a".repeat(CAP)]);
+    // the same at the end of the budget: no truncation marker for blanks
+    let mut input = "b".repeat(BUDGET * CAP).into_bytes();
+    input.extend_from_slice(b"          \r");
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET);
+    assert_eq!(rows[BUDGET - 1], "b".repeat(CAP));
+}
+
+#[test]
+fn blanks_between_two_rows_of_a_cut_line_are_leading_blanks_of_the_next_row() {
+    let mut input = "a".repeat(CAP).into_bytes();
+    input.extend_from_slice(b"     tail\r");
+    assert_eq!(ctx().ingest(&input), vec![cut_row('a'), "tail".to_string()]);
+    // and past the budget they count with what follows them
+    let mut input = "a".repeat(BUDGET * CAP).into_bytes();
+    input.extend_from_slice(b"   x\r");
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows[BUDGET - 1], truncated_row('a', 4));
+}
+
+#[test]
+fn blanks_before_a_command_do_not_use_the_budget_or_the_buffer() {
+    // padding in front is trimmed anyway: it is not kept, so it cannot push the command out of
+    // its rows, however much of it there is
+    let mut input = vec![b' '; 3 * BUDGET * CAP];
+    input.extend_from_slice(b"rm -rf /\r");
+    assert_eq!(ctx().ingest(&input), strings(&["rm -rf /"]));
+    let mut audit = ctx();
+    assert!(audit.ingest(&vec![b' '; 2 * CAP]).is_empty());
+    assert!(audit.cmd_buf.is_empty());
+}
+
+#[test]
+fn a_blank_row_does_not_use_the_budget_of_the_line() {
+    // 3 rows' worth of blanks in the middle of a line stores no row and spends no budget
+    let mut input = "a".repeat(CAP).into_bytes();
+    input.extend_from_slice(&vec![b' '; 3 * CAP]);
+    input.extend_from_slice(b"b\r");
+    assert_eq!(ctx().ingest(&input), vec![cut_row('a'), "b".to_string()]);
+}
+
+#[test]
+fn backspace_edits_held_blanks_then_counted_characters_then_the_buffer() {
+    let mut audit = ctx();
+    // a full buffer of the last row of the budget, then 2 counted characters
+    let mut input = "q".repeat(BUDGET * CAP + 2).into_bytes();
+    assert!(audit.ingest(&input).len() == BUDGET - 1);
+    assert_eq!(audit.cmd_over.dropped, 2);
+    // two blanks are held; backspace takes them first
+    assert!(audit.ingest(b"  ").is_empty());
+    assert_eq!(audit.cmd_over.blanks, 2);
+    assert!(audit.ingest(b"\x7f\x7f").is_empty());
+    assert_eq!(audit.cmd_over.blanks, 0);
+    // then the counted characters
+    assert!(audit.ingest(b"\x7f\x7f").is_empty());
+    assert_eq!(audit.cmd_over.dropped, 0);
+    // the line is the 16 rows with no marker now; one more backspace eats the buffer
+    assert!(audit.ingest(b"\x7f").is_empty());
+    assert_eq!(audit.cmd_buf.len(), CAP - 1);
+    // Ctrl+C clears everything, the count and the rows too
+    input = "w".repeat(BUDGET * CAP).into_bytes();
+    let _ = audit.ingest(&input);
+    assert!(audit.ingest(b"\x03").is_empty());
+    assert_eq!(audit.cmd_over, LineOverflow::default());
+    assert_eq!(audit.ingest(b"ok\r"), strings(&["ok"]));
+}
+
+#[test]
+fn the_state_of_a_long_line_does_not_leak_into_the_next_line() {
+    let mut input = "q".repeat(BUDGET * CAP + 50).into_bytes();
+    input.extend_from_slice(b"\rls\r");
+    let rows = ctx().ingest(&input);
+    assert_eq!(rows.len(), BUDGET + 1);
+    assert_eq!(rows[BUDGET - 1], truncated_row('q', 50));
+    assert_eq!(rows[BUDGET], "ls");
+    // a second long line gets a full budget of its own
+    let mut audit = ctx();
+    let mut twice = "m".repeat(2 * CAP).into_bytes();
+    twice.extend_from_slice(b"\r");
+    twice.extend_from_slice("n".repeat(2 * CAP).as_bytes());
+    twice.extend_from_slice(b"\r");
+    assert_eq!(
+        audit.ingest(&twice),
+        vec![cut_row('m'), "m".repeat(CAP), cut_row('n'), "n".repeat(CAP)]
+    );
+}
+
+#[test]
+fn every_row_of_a_long_line_survives_the_writers_own_cap_unchanged() {
+    // the writer task applies `cap_audit_command` again right before the INSERT: a cut row and
+    // the last row of the budget are both recognised as already capped, so none of them is cut
+    // a second time
+    let mut input = "k".repeat(BUDGET * CAP + 10).into_bytes();
+    input.push(b'\r');
+    for row in ctx().ingest(&input) {
+        assert_eq!(audit_command::cap_audit_command(&row), row.as_str());
+    }
 }
 
 // ---- an escape sequence cut by a line terminator (QA of VEZHA-156) -----------------------------

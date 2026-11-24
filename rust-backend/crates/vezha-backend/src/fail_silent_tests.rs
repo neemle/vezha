@@ -141,6 +141,7 @@ async fn a_typed_line_that_cannot_be_audited_does_not_touch_the_session() {
         ip: None,
         user_email: "op@vezha.test".to_string(),
         cmd_buf: String::new(),
+        cmd_over: Default::default(),
         in_escape: false,
         writer: None,
     };
@@ -194,6 +195,7 @@ async fn the_end_of_a_session_does_not_wait_for_ever_for_a_stalled_audit_writer(
         ip: None,
         user_email: "op@vezha.test".to_string(),
         cmd_buf: String::new(),
+        cmd_over: Default::default(),
         in_escape: false,
         writer: None,
     };

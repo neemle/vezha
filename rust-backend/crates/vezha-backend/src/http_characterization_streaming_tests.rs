@@ -1198,7 +1198,7 @@ use super::socket_harness::{
     NO_PROGRESS, Observed, PROGRESS_CAP, STEP, SseStream, WsClient, WsEvent, WsOutcome,
     http_request, sse_open, until_progress, within, ws_connect,
 };
-use super::{TERMINAL_AUDIT_CUT_MARKER, TERMINAL_AUDIT_LINE_CAP};
+use super::{TERMINAL_AUDIT_CUT_MARKER, TERMINAL_AUDIT_LINE_CAP, TERMINAL_AUDIT_LINE_ROWS};
 
 /// A database app with the fake agent of web-01 connected (see `Env::Agent`).
 async fn agent_app(script: AgentScript) -> (Built, TestDirs) {
@@ -9926,9 +9926,11 @@ async fn send_and_wait(ws: &mut WsClient, built: &Built, frame: &[u8], expected:
     .await;
 }
 
-/// VEZHA-156 QA: a line over the hard cap (memory safety, 8 KiB) is cut into rows of at most the
-/// cap, each but the last one marked, the pending tail of a frame without a newline never grows
-/// past the cap, and no typed byte is lost.
+/// VEZHA-156 QA: a line over the hard cap (memory safety, 4096 since VEZHA-206; it was 8 KiB) is
+/// cut into rows of at most the cap, each but the last one marked, the pending tail of a frame
+/// without a newline never grows past the cap, and no typed byte is lost. VEZHA-206: the line has
+/// a budget of `TERMINAL_AUDIT_LINE_ROWS` rows, so the paste of 1 MB ends at 15 cut rows (the
+/// rest of the line, past the budget, is dropped by the Ctrl+C here).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn tunnel_terminal_audit_cuts_a_line_over_the_cap_and_keeps_every_byte() {
@@ -9936,25 +9938,43 @@ async fn tunnel_terminal_audit_cuts_a_line_over_the_cap_and_keeps_every_byte() {
     let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     let cap = TERMINAL_AUDIT_LINE_CAP;
     let marker = TERMINAL_AUDIT_CUT_MARKER;
+    // the rows of a line of `text` within the budget: cap-sized parts, each but the last marked
+    let cut_rows = |text: &str| -> Vec<String> {
+        let parts: Vec<&str> = text
+            .as_bytes()
+            .chunks(cap)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let last = parts.len() - 1;
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i < last {
+                    format!("{p}{marker}")
+                } else {
+                    p.to_string()
+                }
+            })
+            .collect()
+    };
     // 20000 bytes in ONE frame, then the same line in 3 frames, around two normal lines
     let long = "x".repeat(20_000);
+    let line_rows = cut_rows(&long).len();
+    assert_eq!(line_rows, 5, "20000 / 4096");
     let mut frame = b"before\r".to_vec();
     frame.extend_from_slice(long.as_bytes());
     frame.extend_from_slice(b"\rafter\r");
-    send_and_wait(&mut ws, &built, &frame, 5).await;
+    send_and_wait(&mut ws, &built, &frame, 2 + line_rows).await;
     let mut expected: Vec<String> = vec!["before".into()];
-    expected.push(format!("{}{marker}", &long[..cap]));
-    expected.push(format!("{}{marker}", &long[cap..2 * cap]));
-    expected.push(long[2 * cap..].to_string());
+    expected.extend(cut_rows(&long));
     expected.push("after".into());
     assert_eq!(typed_rows(&built).await, expected);
     for chunk in [&long[..7000], &long[7000..14_000], &long[14_000..]] {
         ws.send_binary(chunk.as_bytes()).await;
     }
     ws.send_binary(b"\r").await;
-    expected.push(format!("{}{marker}", &long[..cap]));
-    expected.push(format!("{}{marker}", &long[cap..2 * cap]));
-    expected.push(long[2 * cap..].to_string());
+    expected.extend(cut_rows(&long));
     wait_for_count(
         &built,
         "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
@@ -9962,12 +9982,13 @@ async fn tunnel_terminal_audit_cuts_a_line_over_the_cap_and_keeps_every_byte() {
     )
     .await;
     assert_eq!(typed_rows(&built).await, expected);
-    // a paste of 1 MB without any newline: 1_000_000 / 8192 = 122 cut rows (the buffer is cut, not
-    // grown), the 576-byte tail is dropped by Ctrl+C
+    // a paste of 1 MB without any newline: the budget of the line is 16 rows, so 15 cut rows are
+    // written (the buffer is cut, not grown) and the 16th row, and the rest of the line, are
+    // dropped by Ctrl+C
     let before = expected.len();
     ws.send_binary(&vec![b'z'; 1_000_000]).await;
     ws.send_binary(b"\x03done\r").await;
-    let rows = 1_000_000 / cap;
+    let rows = TERMINAL_AUDIT_LINE_ROWS - 1;
     wait_for_count(&built, COMMAND_ROWS, &(before + rows + 1).to_string()).await;
     let all = typed_rows(&built).await;
     assert_eq!(all.len(), before + rows + 1);
@@ -9977,6 +9998,72 @@ async fn tunnel_terminal_audit_cuts_a_line_over_the_cap_and_keeps_every_byte() {
             .all(|r| r.len() == cap + marker.len())
     );
     assert_eq!(all[before + rows], "done");
+}
+
+/// VEZHA-206: the 399,000-character line of the VEZHA-138 QA is stored as the 16 rows of its
+/// budget (15 cut rows and a last row that names the 333,464 characters not stored), every row at
+/// most 4096 characters and a marker, nothing of the first 64 KiB is hidden, the stored bytes of
+/// the whole paste are bounded, and the audit READ of the cluster stays small (the QA's
+/// Viewer-sized read of the old rows was a 403 KB body).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_stores_a_399000_character_line_in_its_budget_and_the_read_stays_small()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let cap = TERMINAL_AUDIT_LINE_CAP;
+    let mut frame = "c".repeat(399_000).into_bytes();
+    frame.push(b'\r');
+    ws.send_binary(&frame).await;
+    wait_for_count(&built, COMMAND_ROWS, &TERMINAL_AUDIT_LINE_ROWS.to_string()).await;
+    let stored = typed_rows(&built).await;
+    assert_eq!(stored.len(), TERMINAL_AUDIT_LINE_ROWS);
+    let last = TERMINAL_AUDIT_LINE_ROWS - 1;
+    for row in &stored[..last] {
+        assert_eq!(
+            row,
+            &format!("{}{TERMINAL_AUDIT_CUT_MARKER}", "c".repeat(cap))
+        );
+    }
+    assert_eq!(
+        stored[last],
+        format!(
+            "{}…[truncated {} chars]",
+            "c".repeat(cap),
+            399_000 - TERMINAL_AUDIT_LINE_ROWS * cap
+        )
+    );
+    assert!(stored[last].ends_with("…[truncated 333464 chars]"));
+    let bytes: i64 = scalar(
+        &built,
+        "SELECT max(length(metadata::text))::text FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await
+    .parse()
+    .unwrap();
+    assert!(bytes < 4_300, "the biggest stored row is {bytes} bytes");
+    let total: i64 = scalar(
+        &built,
+        "SELECT sum(length(metadata::text))::text FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await
+    .parse()
+    .unwrap();
+    assert!(total < 70_000, "the paste is {total} bytes in all");
+    let read = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/audit?pageSize=200",
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert!(
+        read.body.len() < 100_000,
+        "the audit read is {} bytes",
+        read.body.len()
+    );
 }
 
 /// VEZHA-156 QA: a bare ESC followed by CR or LF (Alt+Enter) ends the escape AND the line; the

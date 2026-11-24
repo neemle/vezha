@@ -55,6 +55,12 @@ mod alert_rule_reference_tests;
 mod alert_rule_validation_tests;
 #[cfg(test)]
 mod app_config_tests;
+mod audit_command;
+#[cfg(test)]
+mod audit_command_tests;
+mod audit_retention;
+#[cfg(test)]
+mod audit_retention_tests;
 #[cfg(test)]
 mod auth_admin_sync_tests;
 #[cfg(test)]
@@ -3933,6 +3939,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_cluster_created
     ON audit_log (cluster_id, created_at DESC);
+-- VEZHA-206: the retention worker deletes by created_at over ALL clusters; the index above leads
+-- with cluster_id and does not serve that cutoff (a sequential scan of the table per batch).
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at
+    ON audit_log (created_at);
 
 CREATE TABLE IF NOT EXISTS incident_metric_snapshots (
     id BIGSERIAL PRIMARY KEY,
@@ -4325,6 +4335,9 @@ async fn run_business_api() -> Result<()> {
             sync_keycloak_users_loop(state).await;
         });
     }
+    // VEZHA-206: the retention of audit_log rows (AUDIT_DB_RETENTION_DAYS; default 30, 0 = off).
+    // Several business-api replicas run it side by side harmlessly (SKIP LOCKED batches).
+    audit_retention::spawn_from_lookup(state.business_db.clone(), &env_lookup);
     let expose_swagger = should_expose_swagger_ui();
     let trusted_proxy_count = state.client_ip.trusted_proxy_count();
     // PRODUCTION unset exposes the swagger UI, so `!expose_swagger` is "PRODUCTION is set".
@@ -21700,6 +21713,7 @@ async fn ws_terminal(
                 ip: ip.clone(),
                 user_email: user_email.clone(),
                 cmd_buf: String::new(),
+                cmd_over: Default::default(),
                 in_escape: false,
                 writer: None,
             };
@@ -21916,19 +21930,41 @@ struct TerminalAuditCtx {
     ip: Option<String>,
     user_email: String,
     cmd_buf: String,
+    /// What the pending line did past the cap of `cmd_buf` (VEZHA-206): rows already cut, blanks
+    /// held back, characters dropped past the budget.
+    cmd_over: LineOverflow,
     in_escape: bool,
     /// The one writer task of this session (VEZHA-156 QA), started with the first audited line.
     writer: Option<TerminalAuditWriter>,
 }
 
-/// Hard cap of ONE audited line and of the pending `cmd_buf` (VEZHA-156 QA): memory safety only,
-/// not a secrets policy. A line longer than this is not truncated: it is CUT here, the part so
-/// far is audited with `TERMINAL_AUDIT_CUT_MARKER` appended and the rest goes on in the next
-/// row, so everything typed stays on the record (a destructive command behind a long benign
-/// prefix is still audited) while the buffer, and each row, stay bounded. A line of exactly the
-/// cap is not cut. The parser only keeps printable ASCII, so the cap is in bytes and in chars.
-const TERMINAL_AUDIT_LINE_CAP: usize = 8 * 1024;
-const TERMINAL_AUDIT_CUT_MARKER: &str = " [cut: line over 8192 bytes, continues in the next row]";
+/// Hard cap of ONE stored row of a typed line and of the pending `cmd_buf` (VEZHA-156 QA): memory
+/// safety only, not a secrets policy. It is `AUDIT_COMMAND_MAX_CHARS`, 4096 (the canonical line
+/// limit of a Linux tty; VEZHA-206 set it, it was 8 KiB). A line longer than this is not truncated
+/// to one row: it is CUT here, the part so far is audited with `TERMINAL_AUDIT_CUT_MARKER`
+/// appended and the rest goes on in the next row, so everything typed stays on the record (a
+/// destructive command behind a long benign prefix is still audited) while the buffer, and each
+/// row, stay bounded. A line of exactly the cap is not cut. The parser only keeps printable
+/// ASCII, so the cap is in bytes and in chars.
+const TERMINAL_AUDIT_LINE_CAP: usize = audit_command::AUDIT_COMMAND_MAX_CHARS;
+const TERMINAL_AUDIT_CUT_MARKER: &str = audit_command::CUT_MARKER;
+/// The budget of ONE line (VEZHA-206): at most this many rows (16 x 4096 = 64 KiB). The last of
+/// them ends with the truncation marker (`audit_command::truncation_marker`) instead of the cut
+/// marker and names how many characters of the line were not stored, so a paste beyond the budget
+/// is never silent and the row count of one paste is bounded.
+const TERMINAL_AUDIT_LINE_ROWS: usize = 16;
+
+/// What the pending line has done past the cap of `cmd_buf` (VEZHA-206).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LineOverflow {
+    /// Rows of this line already cut and queued (at most `TERMINAL_AUDIT_LINE_ROWS - 1`).
+    rows: usize,
+    /// Blanks that came while `cmd_buf` was full, not yet known to be inside the line: held back
+    /// so a line that ends in blanks right at the cap is not cut (nor marked) for nothing.
+    blanks: usize,
+    /// Characters of the line beyond the last row of the budget: counted, not kept.
+    dropped: usize,
+}
 
 /// How long the end of a session waits for its queued command rows (`TerminalAuditCtx::finish`).
 const TERMINAL_AUDIT_DRAIN_LIMIT: StdDuration = StdDuration::from_secs(30);
@@ -21942,17 +21978,31 @@ struct TerminalAuditWriter {
 }
 
 impl TerminalAuditCtx {
-    /// Take the buffered line: trimmed, `None` when it is empty (an empty line stores no row).
-    fn take_line(&mut self) -> Option<String> {
+    /// The buffer as a row: trimmed, `None` when it is empty (an empty row stores nothing).
+    fn take_buffer(&mut self) -> Option<String> {
         let cmd = self.cmd_buf.trim().to_string();
         self.cmd_buf.clear();
         if cmd.is_empty() { None } else { Some(cmd) }
     }
 
+    /// The end of the line (Enter): its last row, `None` when it is empty (an empty line stores
+    /// no row). A line that went beyond the budget ends with the truncation marker that names
+    /// the characters not stored (`audit_command::cap_audit_command_counted`).
+    fn take_line(&mut self) -> Option<String> {
+        let over = std::mem::take(&mut self.cmd_over);
+        if over.dropped == 0 {
+            return self.take_buffer();
+        }
+        let kept = std::mem::take(&mut self.cmd_buf);
+        Some(audit_command::cap_audit_command_counted(&kept, over.dropped).into_owned())
+    }
+
     /// The buffer reached the cap and more printable input follows: the part so far is audited
-    /// with the cut marker and the line goes on in an empty buffer (`TERMINAL_AUDIT_LINE_CAP`).
+    /// with the cut marker and the line goes on in an empty buffer (`TERMINAL_AUDIT_LINE_CAP`). A
+    /// row of blanks only stores nothing and does not count against the budget of the line.
     fn cut_line(&mut self) -> Option<String> {
-        self.take_line().map(|mut cmd| {
+        self.take_buffer().map(|mut cmd| {
+            self.cmd_over.rows += 1;
             cmd.push_str(TERMINAL_AUDIT_CUT_MARKER);
             cmd
         })
@@ -21985,6 +22035,10 @@ impl TerminalAuditCtx {
             let done = tokio::spawn(async move {
                 while let Some(cmds) = rx.recv().await {
                     for cmd in cmds {
+                        // VEZHA-206: the stored text is capped HERE too, the one place every
+                        // typed line passes before its INSERT (the parser already caps it; the
+                        // helper leaves a capped line as it is)
+                        let cmd = audit_command::cap_audit_command(&cmd);
                         let metadata = serde_json::json!({
                             "command": cmd,
                             "user_email": email,
@@ -22085,15 +22139,44 @@ impl TerminalAuditCtx {
                 // Enter: the line so far is complete
                 lines.extend(self.take_line());
             } else if b == 0x7f || b == 0x08 {
-                self.cmd_buf.pop();
+                // the last character of the line: a held blank first, then a counted one (past
+                // the budget), then the buffer's
+                if self.cmd_over.blanks > 0 {
+                    self.cmd_over.blanks -= 1;
+                } else if self.cmd_over.dropped > 0 {
+                    self.cmd_over.dropped -= 1;
+                } else {
+                    self.cmd_buf.pop();
+                }
             } else if b == 0x03 {
                 // Ctrl+C
                 self.cmd_buf.clear();
+                self.cmd_over = LineOverflow::default();
             } else if b == 0x09 {
                 // Tab — ignore (completion)
             } else if b >= 0x20 && b < 0x7f {
+                if b == b' ' && self.cmd_buf.is_empty() {
+                    // leading blanks are trimmed anyway: not kept, so padding in front of a
+                    // command (or of the rest of a cut line) uses neither the buffer nor the
+                    // budget, and a full buffer always holds something that is not a blank
+                    continue;
+                }
                 if self.cmd_buf.len() >= TERMINAL_AUDIT_LINE_CAP {
+                    if b == b' ' {
+                        // maybe trailing: held until something that is not a blank follows
+                        self.cmd_over.blanks = self.cmd_over.blanks.saturating_add(1);
+                        continue;
+                    }
+                    if self.cmd_over.rows + 1 >= TERMINAL_AUDIT_LINE_ROWS {
+                        // the last row of the budget is full: the rest is counted, not kept
+                        let held = std::mem::take(&mut self.cmd_over.blanks);
+                        self.cmd_over.dropped =
+                            self.cmd_over.dropped.saturating_add(held).saturating_add(1);
+                        continue;
+                    }
                     lines.extend(self.cut_line());
+                    // blanks held between two rows are the leading blanks of the next: trimmed
+                    self.cmd_over.blanks = 0;
                 }
                 self.cmd_buf.push(b as char);
             }

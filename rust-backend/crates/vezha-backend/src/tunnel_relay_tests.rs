@@ -67,6 +67,7 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             ip: None,
             user_email: String::new(),
             cmd_buf: String::new(),
+            cmd_over: Default::default(),
             in_escape: false,
             writer: None,
         };

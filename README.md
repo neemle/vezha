@@ -17,7 +17,6 @@ flowchart LR
         LV[Live View]
         AE[Alert Evaluator]
         NOT[Notifications]
-        AEX[Audit Export]
         BA[Business API<br/>REST + WS]
     end
 
@@ -27,7 +26,7 @@ flowchart LR
         RD[(Redis 7)]
         NATS[NATS JetStream]
         KC[Keycloak 26.1]
-        S3[MinIO / S3]
+        S3[MinIO / S3<br/>not used by the backend]
     end
 
     subgraph Frontend
@@ -48,7 +47,6 @@ flowchart LR
     AE --> PG
     AE --> TS
     AE --> RD
-    AEX --> S3
     KC -- OIDC --> BA
     BR -- Traefik --> BA
 ```
@@ -69,7 +67,7 @@ flowchart LR
 - **OIDC authentication** -- Keycloak integration with service account for user sync (every 5 minutes)
 - **Platform admin** -- real-time dashboard (WebSocket), user/customer/license/server governance, geo-blocking (per-user and global), metrics disk usage and vacuum
 - **Prometheus export** -- `/api/prometheus/user/{user_id}` and `/api/prometheus/server/{server_id}` endpoints
-- **Audit log** -- per-cluster audit trail with S3 export
+- **Audit log** -- per-cluster audit trail in the business database. Rows older than `AUDIT_DB_RETENTION_DAYS` (default 30 when unset; `0`, an empty or an invalid value keeps them forever; `AUDIT_DB_RETENTION_DRY_RUN=true` only logs what would be deleted) are deleted by the backend, and a typed terminal command is stored in rows of at most 4096 characters (a longer line becomes several rows, 16 at most per line). There is no S3 export
 - **Structured error codes** -- all API errors include hex codes `0x{MODULE}{ERROR}` (e.g., `0x00010014`) for debugging
 - **GeoIP-based access control** -- MaxMind GeoLite2 database for country-level blocking
 
@@ -84,7 +82,7 @@ flowchart LR
 | Cache | Redis 7 |
 | Message bus | NATS with JetStream |
 | Auth | Keycloak 26.1 (OIDC) |
-| Object storage | MinIO (S3-compatible) |
+| Object storage | MinIO (S3-compatible), provisioned but not used by the backend yet |
 | Reverse proxy | Traefik (production) |
 | Orchestration | Docker Swarm (production), Docker Compose (development) |
 | Agent | Rust (sysinfo, tonic TLS, portable-pty, enigo/scrap for VNC) |
@@ -110,7 +108,7 @@ docker compose up --build
 #   Live View:       http://localhost:5103
 #   Alert Evaluator: http://localhost:5104
 #   Notifications:   http://localhost:5105
-#   Audit Export:    http://localhost:5106
+#   Audit Export:    http://localhost:5106 (health checks only; exports nothing)
 #   Keycloak:        http://localhost:5180
 ```
 
@@ -127,6 +125,8 @@ KEYCLOAK_ADMIN=admin
 KEYCLOAK_ADMIN_PASSWORD=<password>
 OIDC_ISSUER_URL=http://keycloak:8080/realms/vezha
 OIDC_CLIENT_ID=vezha-api
+# The three S3_* values are read by the MinIO service of the compose file only. The backend does
+# not use them: no audit export to S3 is implemented (the audit-export mode exports nothing).
 S3_ACCESS_KEY=minioadmin
 S3_SECRET_KEY=minioadmin
 S3_AUDIT_BUCKET=vezha-audit
@@ -190,7 +190,7 @@ The single `vezha-backend` binary runs in different modes controlled by the `MOD
 | `live-view` | Real-time telemetry relay from NATS to browser SSE streams |
 | `alert-evaluator` | Subscribes to telemetry via NATS, evaluates rules, creates/resolves incidents |
 | `notifications` | Dispatches email (SMTP) and Telegram notifications from NATS |
-| `audit-export` | Exports audit logs to S3 (MinIO) |
+| `audit-export` | Placeholder: starts and answers health checks, exports nothing (no S3 export is implemented) |
 | `db-migrator` | Runs database schema migrations |
 
 ## CI/CD
