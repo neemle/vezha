@@ -14697,3 +14697,121 @@ Planted failures (scratch mutations of the working tree, restored after each, ne
   `client_ip`, `route_inventory`, `health_auth`, `http_characterization_tests`: 397 passed, 0 failed (includes the 14 new). Not run: the whole
   database tier (a gate agent does it). Re-recorded snapshots (the only ones changed): `grpc/handshake_matrix` (the flipped row),
   `grpc/handshake_licence_matrix` (header text), `health_auth/swagger_spec` (the pin above).
+
+### TL review fixes (run 3, branch `run3-v1-fix-be`, base be972ef4)
+
+The TL review of the epic found nine points; F1, F3, F5, F6/F8, F7 and F9 are fixed here (F2, F4 and the frontend half are not this
+branch). Nothing in the table of section B changed except where a row below says so.
+
+**F1 (major): the admin can see that a server is being ignored for IP_MISMATCH.**
+* `AdminServerRow` (`GET /api/platform-admin/servers`) gains `pinnedIp` (`string | null`: `servers.pinned_ip`; an empty stored text reads `null`, as
+  the policy treats it) and `ipMismatchIgnored` (`bool`, LIVE). The live flag is merged by `mark_live_sessions` exactly like `activeSshSession` /
+  `activeVncSession` (VEZHA-93): the hub keeps it in the `IngestGate` of the stream it holds for the server (`IngestGate::ip_mismatch_ignored`, set by the
+  same `set` that records the mode, whatever the position of IP_MISMATCH among the reasons), `AgentHub::ip_mismatch_ignored_of(server)` reads it. It is
+  cleared by the next policy that is not Ignore / IP_MISMATCH (the 30 s refresh) and gone when the stream's gate is unbound (stream closed or
+  replaced). Like the session flags it is the view of THIS node (a multi-node deployment shows the node that answers). `ingestMode` (the stored
+  column) is unchanged and is asserted unchanged while the flag is on.
+* `IP_MISMATCH_LOG` is now a `log_gate::KeyedGate<Uuid>`: one line per interval PER SERVER, each with the count it held back itself, at most 1024 servers
+  remembered (expired windows are dropped when the map is full; beyond that the servers that did not fit share ONE overflow window). The hello's
+  and the refresh's mismatch, and the F7 re-decision, all log through `note_ip_mismatch`.
+* Swagger: `AdminServerRowResponse` gains both fields (both in `required`: the keys are always emitted), `PUT /api/platform-admin/servers/{server_id}/ip-stick-mode`
+  is documented with `SetIpStickModeRequest {enabled}` and the semantics (true = the server MAY change its address and is not enforced; false = data
+  from a different address is ignored), 204 (no body), 400 `0x00FF0006`, 401 (before the body is looked at), 403 `0x00080038`, 404 `0x00080005`
+  (`0x00080006` in-memory), 422 `0x00FF0013` (an authenticated caller with a body that has no boolean `enabled`): all read from the route and its
+  snapshots. Pin `snapshots/health_auth/swagger_spec.snap` re-recorded, DELIBERATELY, from the real file (`tr -d '\r' < src/swagger.json | wc -c` /
+  `sha256sum`): BEFORE 107022 bytes, sha256 `0af1b8dd2072240c9a60ad627b67bba007e63ba8358951d0f364e2af6f3e34ac`; AFTER 111083 bytes, sha256
+  `30d16f9224819fae9929f1d599e630d9e4b8f5deb29f503e6bc41a11245fe052`. The three `platform_admin/list_servers_*` snapshots gain the two keys.
+
+**F3 (minor): a geo-blocked address is never pinned.** `ip_stick::pin_wanted` refuses the write when the policy's ignore reasons include GeoBlocked,
+in both modes (a hello admitted but ignored for geo used to pin: with the mode FALSE the blocked address became the one the server is held to).
+DECISION for the other reasons: PlatformPaused and LicenseExpired DO pin. A paused or unlicensed server is admitted and authenticated like any other
+(the address is the agent's real one), the pin records where the server was first seen (what an admin who later unpauses it relies on; without it the
+first address after the unpause, whoever it is, would win), and the ban is only for the one reason that says the ADDRESS is unwelcome. IP_MISMATCH never
+reaches the write (mode FALSE and a pin: the SQL would not write). Revert of the decision: add the reason to the `contains` check in `pin_wanted`.
+
+**F5 (minor): no useless round trip.** The policy statement already reads `pinned_ip` and `ip_stick_mode`; `pin_wanted` applies the SQL's own condition to
+that reading (mode TRUE: the canonical text differs from the stored pin; mode FALSE: the pin is empty) and the statement is skipped otherwise, at the
+hello and at every refresh (a steady stream now asks nothing at all; before, it ran the statement every 30 s). The SQL (`PIN_SQL`) is unchanged in its
+condition and stays the race-safe authority whenever it does run. Test-only counter `grpc_modes::pin_writes_tried(server)` proves the skip.
+
+**F7 (minor): racing first hellos.** `PIN_SQL` now `RETURNING`s the pin and mode of the row it wrote; when it wrote nothing (another hello won, or the mode
+moved) `READ_PIN_SQL` reads what stands in a statement of its own (its snapshot is after the winner's commit, which the losing UPDATE waited for).
+`settle_hello_pin` (split out of `resolve_admission`) re-decides with it: `ip_stick::mismatch_after_pin` on a server that must stick and whose pin is
+another address turns the hello into Ignore / IP_MISMATCH with the winner's pin in the Welcome. Only the first address is Active; a hello that already was
+a mismatch, or fits what stands, is untouched. The refresh does not re-decide (its next tick reads the pin).
+
+**F9 (minor): `sort=name` orders by what the column shows.** The fixed SQL constants and the in-memory comparator order the `name` key by
+`COALESCE(s.alias, s.name)` (`alias ?? name`). Tie breakers: for `customer` / `cluster` the displayed name now comes right after the primary key, then
+`s.name`, then `s.id` (all ascending whatever the direction; for `name` the displayed name is the primary key, then `s.name`, `s.id`). The default (no
+parameter) is `name` ascending, so for a list with aliased servers the DEFAULT ORDER changed too (servers without an alias come in the order the
+route always had). The existing `vezha1_sort` fixture cleared the fixture's `primary db` alias so its expectations stand as recorded.
+
+**F6 / F8: the pin cannot starve the PolicyUpdate.** Moving the pin AFTER `send_policy_update` was NOT done: it needs a database statement after the send,
+i.e. a third `within_db_bound_on` step, and `policy_loop_bound_tests::the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit` counts
+exactly two (the previous dev hit it too). Instead the pin is the LAST statement of the licence-days step and has a bound of its own inside the step's
+(`PIN_REFRESH_BOUND`, 5 s, never above half of `db_call_limit`; 1 s in a test process): a row lock held on the server (an admin's long transaction, which
+the pin's UPDATE waits for) makes the pin give up, the step ends with the licence days it already read, and the tick sends the PolicyUpdate. The abandoned
+statement is already on the wire: it lands when the lock goes (or the next refresh writes it). A pin that never answers on a dead connection is still ended by the
+step's own bound as before. Source check `the_pin_of_a_refresh_comes_last_in_its_step_and_has_a_bound_of_its_own`.
+
+**Flipped / changed rows.** (1) The three `list_servers_*` snapshots (the two keys). (2) `health_auth/swagger_spec` (pin above). (3) The helpers of
+`ip_stick_tests` are `pub(super)` (shared with the new `ip_stick_review_tests`); `live_session_count_tests::admin_row` is `pub(crate)`; `ServerPolicy`
+(two fields), `resolve_hello_policy` and `settle_hello_pin` are `pub(crate)` for the deterministic race test. (4) The text of the VEZHA-1 section above
+that says the pin is written "from the hello and every refresh", "one warning per 10 s for the whole process" and "sort by the server's name" is superseded
+by this subsection. No other existing expectation changed.
+
+**New tests.** Plain (+11): `ip_stick::tests` +4 (`the_pin_is_written_only_when_the_row_would_change`, `a_geo_blocked_address_is_never_pinned_the_other_reasons_pin`,
+`the_hello_re_decides_against_what_stands_after_the_pin`, `the_pin_statement_returns_what_stands_and_the_read_asks_the_same`), `ingest_gate::tests::the_ip_mismatch_flag_follows_the_policy_both_ways`,
+`log_gate_tests` +2 (`a_keyed_gate_gives_each_key_its_own_window_and_count`, `a_keyed_gate_is_bounded_and_forgets_the_keys_whose_window_is_over`),
+`ingest_gate_binding_tests::the_hub_tells_which_servers_stream_is_ignored_for_its_address` (hub + `mark_live_sessions` merge), `admin_server_sort::tests` +2
+(`sort_by_name_orders_by_the_displayed_alias_or_name`, `the_sql_orders_by_the_displayed_name_too`), `policy_loop_bound_tests::the_pin_of_a_refresh_comes_last_in_its_step_and_has_a_bound_of_its_own`.
+Database tier: `grpc_ingress_tests::ip_stick_review_tests` (10: the admin list pin and live flag through stream open / refresh / close; the flag when the
+mismatch is not the first reason; each ignored server named once in the log; a geo-blocked address never pinned (first hello with mode FALSE and no pin
+leaves NULL, the legitimate address then pins and is Active; mode TRUE keeps the pin); paused / unlicensed still pin; the pin statement skipped (hello and
+live refresh); the deterministic race; 16 real concurrent rounds; the locked row), `vezha1_sort` +2 (alias ordering in both directions and the other keys;
+`pinnedIp` / `ipMismatchIgnored` on every row).
+The F7 race is proved TWICE: with a fixed interleaving (both policies are read before either pin is written; both addresses win in turn), which does not depend
+on timing, and with two real concurrent hellos in 16 rounds whose assertion (EXACTLY one Active, the pin's address; the other Ignore / IP_MISMATCH) holds on
+every interleaving. Under load: run 8 times in a loop beside the rest of the `ip_stick` filter and a 24-thread CPU spin, no failure (see Gates).
+
+**Planted failures** (scratch mutations, reverted by hand, never committed). The mutations of A were planted TOGETHER in one build (they touch different
+code) and each failure is attributed by the tests that went red; B was planted alone because it edits the same function as the geo mutation.
+* F1 flag: `ignored_for_ip_mismatch` made false: fails `ingest_gate::tests::the_ip_mismatch_flag_follows_the_policy_both_ways`,
+  `ingest_gate_binding_tests::the_hub_tells_which_servers_stream_is_ignored_for_its_address`, `the_admin_list_shows_the_pin_and_the_live_ip_mismatch_flag`,
+  `the_flag_is_on_when_the_mismatch_is_not_the_first_reason`.
+* F1 `pinnedIp` on the list row made `null` for every server: fails `vezha1_sort::every_row_carries_the_pin_and_the_live_mismatch_flag` and the admin list test above.
+* F1 log: the gate keyed by `Uuid::nil()` (one line for all servers): fails `each_ignored_server_is_named_in_the_log_once_per_interval`.
+* F3: the GeoBlocked refusal removed from `pin_wanted`: fails `ip_stick::tests::a_geo_blocked_address_is_never_pinned_the_other_reasons_pin` and
+  `ip_stick_review_tests::a_geo_blocked_address_is_never_pinned`.
+* F5 (alone): `pin_wanted` always true after the geo check: fails `ip_stick::tests::the_pin_is_written_only_when_the_row_would_change`,
+  `the_pin_statement_is_skipped_when_nothing_can_change` and `a_steady_live_stream_runs_no_pin_statement_at_its_refreshes`.
+* F7: `redecide_after_pin` returns at once: fails `of_two_hellos_that_read_no_pin_only_the_one_that_pins_first_is_active` and
+  `racing_hellos_of_one_server_leave_exactly_one_active_address`.
+* F9: the SQL of `sort=name` back to `ORDER BY s.name ASC, s.id ASC`: fails `admin_server_sort::tests::the_sql_orders_by_the_displayed_name_too`, `the_default_is_the_server_name_ascending_with_the_id_for_ties`,
+  `the_sql_is_one_of_six_constants_and_agrees_with_the_enums` and `vezha1_sort::sort_by_name_orders_by_the_displayed_alias_or_name`.
+* F6 / F8: the test-process bound of the pin raised from 1 s to 3600 s: fails `a_locked_server_row_does_not_hold_the_policy_update_back` (the PolicyUpdate does
+  not arrive while the row is locked).
+
+**Owner notes (unresolved owner decisions, nothing decided here).**
+1. PAUSE / LICENCE SEMANTICS vs IGNORE. The original request said "the license should be paused" when data comes from another address; the epic realises it
+   as "the stream is ignored, the licence is untouched". Whether a mismatch should ALSO pause (or later cancel) the licence, with the billing and
+   audit consequences, is the owner's. The F3 decision (paused / unlicensed servers still pin) follows from the same reading: those states are orthogonal to the address.
+2. TOFU / LEGACY HELLOS. The first address seen is trusted (trust on first use) and kept under mode FALSE, and a legacy agent with no identity secret is
+   admitted unverified once it has been seen before (VEZHA-158): anyone who can send such a hello from an address before the real agent does (a server already set to
+   FALSE with `pinned_ip = ''` after the deploy, or a freshly joined one) pins THEIR address and the real agent is then the one ignored. An admin can repair it
+   (mode on, let the real agent say hello, mode off). Whether to require a proven identity for the first pin, or to let an admin set the pin by hand, is the owner's.
+3. UNIFIED `ip_mismatch_policy`. The OWNER's `app_users.ip_mismatch_policy` (Allow / Reject / Ignore) is still only TOLD to the agent and IP_MISMATCH_REJECTED is
+   never produced, while the SERVER's `ip_stick_mode` is now enforced: two settings for one idea with different scopes and different effects. Whether
+   they should be unified (and what Reject should do to a stream) is the owner's.
+4. The live flag and the pin are per node (a multi-node deployment shows what the answering node holds); showing the cluster-wide state would need the state in Redis / the database.
+
+**Gates (branch `run3-v1-fix-be`).**
+* `cargo fmt --all --check` clean. Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups, nothing new against the baseline
+  (the same 147 / 23 as before this fix; baselines not refreshed or committed).
+* Plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 1849 passed, 0 failed, 1300 ignored (floor 1838 + 11 new). The script's last step (snapshot
+  drift) cannot run `git` in the container of a worktree (as before): `git status` on the host was read instead: no snapshot file changed by the run.
+  `ci/baselines/test-floor.txt`: plain 1838 -> 1849, db 1288 -> 1300 (the 1300 ignored tests of the binary: the 12 new database tests; the integrator re-sets the
+  floors at the merge).
+* Database tests, 4 threads, `--ignored`, filters `grpc_ingress_tests`, `http_characterization_admin_tests`, `http_characterization_tests`, `grpc_modes::`,
+  `live_session`: 405 passed, 0 failed (includes the 12 new and the re-recorded `database_cases_match_their_snapshots`). Not run: the whole database tier. The
+  F7 / F1 database tests (`ip_stick_review_tests`, 10) were run 8 times in a row, 8 test threads, beside 24 busy-looping processes in the same container: 8 / 8 green.
