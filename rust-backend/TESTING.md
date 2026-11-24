@@ -14697,3 +14697,35 @@ Planted failures (scratch mutations of the working tree, restored after each, ne
   `client_ip`, `route_inventory`, `health_auth`, `http_characterization_tests`: 397 passed, 0 failed (includes the 14 new). Not run: the whole
   database tier (a gate agent does it). Re-recorded snapshots (the only ones changed): `grpc/handshake_matrix` (the flipped row),
   `grpc/handshake_licence_matrix` (header text), `health_auth/swagger_spec` (the pin above).
+
+### TL review fixes (frontend: F1, F2, F9, F10)
+
+`frontend/src/app/features/admin/admin-servers.component.spec.ts`, `describe('TL review fixes')`, +11 tests (frontend 1158 -> 1169, 82 files).
+The component spec now loads `public/assets/i18n/en.json` into the `TranslateService`, so the rendered header, cell and tooltip text is asserted.
+
+* F2 (the column read backwards): `admin.ipStick` is "May change IP" (Yes = the default, not enforced), the header tooltip is the new
+  `admin.ipStickHelp` ("... No: the server must stay on its pinned address, and its data is ignored if the address changes"). Tests: the label is not
+  "IP Stick Mode"; the tooltip (read from the `NzTooltipDirective` of the header) explains Yes and No; the en keys. Only `en.json` carries the `admin.*`
+  table keys (the other 58 locale files have a partial `admin` block without them and fall back to English, as for every other key of this table), so no
+  other locale file changed; there is no i18n key-parity script in the repo.
+* F1 (the pin and the live state): `AdminServerRow` gains `pinnedIp: string | null` and `ipMismatchIgnored: boolean`; a "Pinned IP" column (small
+  monospace address, muted dash when null) and a warning badge "Ignored: address mismatch" with an explanatory tooltip when `ipMismatchIgnored`. All text
+  interpolation, no `[innerHTML]`. Tests: pinned address / dash; badge only on the ignored rows of a three-row mix (stick off + ignored, stick off + not
+  ignored, stick on); badge tooltip; hostile pinned address rendered as text; a reload that clears the mismatch removes the badge.
+* F9 (label vs sort key): the first column header is "Server" (`admin.server`) for what is displayed (`alias ?? name`) and sorted (key `name`, which the
+  backend now orders by `COALESCE(alias, name)`). Test: header text, no "Alias" header, first-column cells (alias, else name), `sort=name&order=asc` still sent.
+* F10 (subscription leak): `ngOnDestroy` unsubscribes the in-flight `loadSub`. Tests: the pending request has no observer after destroy; an answer after
+  destroy changes nothing.
+
+Planted failures (scratch edits, restored after each, never committed), each run on this spec file alone:
+
+* `admin.ipStick` back to "IP Stick Mode": fails "is labelled 'May change IP'" and "the en wording lives under the keys the template uses".
+* header tooltip bound to `admin.ipStick` instead of `admin.ipStickHelp`: fails the Yes / No tooltip test.
+* badge condition `ipMismatchIgnored` -> `pinnedIp`: fails "badge only on the rows the hub ignores" and "a reload that clears the mismatch removes it".
+* the pinned address never rendered (`@if (server.pinnedIp && false)`): fails the pinned-address / dash test and the hostile-pinned-address test.
+* header key `admin.server` -> `admin.alias`: fails the F9 header test.
+* the `loadSub?.unsubscribe()` line removed from `ngOnDestroy`: fails both F10 tests.
+* the badge tooltip bound to the short label instead of `ipMismatchIgnoredHelp`: fails "the badge carries an explanatory tooltip".
+
+Gates (node:24, volume `b2d198-nm`, `npm ci`): `npm run test:ci` 82 files / 1169 tests passed (exit 0); `npm run build` (production) succeeded
+(only the existing canvg / html2canvas CommonJS warnings). No lint config exists (`ng lint` has no target), nothing to run.
