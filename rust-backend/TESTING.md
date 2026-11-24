@@ -12758,6 +12758,66 @@ The Swagger pin (100751 B) is unchanged: the routes document no 500 / 502 split.
   existing tests that reach them, not by a unit test of their own.
 * The DB tier was run only for the suites of the changed routes (see the gates in the report), not the whole tier.
 
+### BERSERK stage 2 (group C): VEZHA-151 debt repaid
+
+Files: `src/http_characterization_streaming_tests/qa151.rs` (the matrix, database tier + two plain tests),
+`src/nats_command_error_tests/transport_helpers.rs` (unit tests, plain). Two small test seams, no production change:
+`NatsStub::start_with_max_payload` (the stub announces a limit, the real client refuses a larger publish itself) and
+`Env::NatsPayloadCap` (the app with that stub and an installed agent binary); `AUDITED` / `ALLOWED_WITHOUT_ROW` /
+`Writer` of `remote_action_audit_tests.rs` are `pub(crate)` so the matrix reads them.
+
+**The route list is derived.** The handlers that reach an agent are the two tables of `remote_action_audit_tests` (a new
+handler that reaches an agent is red there until it is in one of them); method and path of each row are looked up in
+`route_inventory.snap` (the router as built). `the_matrix_covers_every_handler_that_reaches_an_agent` fails when the
+matrix and those tables name different handlers, so a new agent-command route is a red test, not a silent gap. Rows (20):
+container control, container logs, prune, upgrade, the 9 integrity / forensic writes, the 7 reads (`INTEGRITY_WRITES` /
+`INTEGRITY_READS`). Service control is not a row (it reaches no agent: 501, see VEZHA-198); the three sockets are below.
+
+| Test | Cell, on EVERY row (owner as caller) |
+|---|---|
+| `no_agent_anywhere_is_the_same_502_...` | 502 `0x000D0011` "Agent not connected", no audit row |
+| `a_hub_that_cannot_send_is_the_same_502_...` | agent listed, channel closed: 502 `0x000D0008` "Send to agent failed" (the upgrade too: it was a 500 `0x000D000F`), no row |
+| `an_agent_that_stopped_reading_is_the_same_502_...` | full channel, bounded wait: 502 `0x000D0012` (hub "not connected"), registration dropped, no row |
+| `a_relay_that_cannot_publish_is_the_same_502_...` | NATS refuses the publish (16 byte `max_payload`): 502 `0x000D000B` (the upgrade's own publish too: it was a 500 `0x000D0007`), nothing published, no row |
+| `a_silent_local_agent_is_the_same_504_...` | 30 s on the local stream: 504 `0x000D0013`, the 9 audited writes leave one `unknown` / `timeout` row, the rest none; the upgrade (fire and forget) answers 202 |
+| `a_silent_relay_is_the_same_504_...` | the same over the relay: 504 `0x000D0015`; the upgrade publishes one command with no inbox |
+| `the_upgrade_dispatch_goes_to_the_hub_...` | the two successful ends of the upgrade (command 19 on the stream / one publish) |
+| `the_three_remote_sockets_with_no_agent_...` | terminal, VNC, docker exec: 101 and the socket ends at once; no VNC / exec row; the terminal records its own open and close |
+| `transport_helpers::*` (plain) | `agent_transport_error` (502, code and text of the call site) and `hub_command_error` (not connected / stuck -> 502 `0x000D0012`, timed out -> 504 `0x000D0013`, send failed / waiter dropped / unknown text -> 502 `0x000D0008`, text untouched) and the VEZHA-211 classifier reading them (waiter dropped -> `reply_lost`, timeout, a failed send and a failed publish -> no row) |
+
+Mutants (a switch read from the environment in a scratch copy of `main.rs`, reverted; every one turned at least one test
+red): agent_transport_error 502 -> 500 (3 matrix cells, 2 unit tests, `nats_command_error_tests` x2); upgrade publish code
+`0x000D000B` -> `0x000D0007` (relay cell); hub else-branch code `0x000D0008` -> `0x000D000F` (hub cell + 2 unit tests);
+upgrade hub send failure back to a 500 `0x000D000F` (hub cell and stuck cell); hub timeout 504 -> 502 (local 504 cell +
+unit test); upgrade "no agent" back to `0x000D0010` (offline cell). No survivor.
+
+What STILL owes: the relay's flush failure `0x000D000A` (the real client's `flush` completes when the bytes are written
+locally: not reachable, see `nats_command_error_tests`); a NATS SUBSCRIBE failure through a route (the app's client
+reconnects: only the function-level test with a closed client drives it); the dropped waiter on EVERY route (one route is
+driven by `an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_502`; the arm is the hub's and
+shared).
+
+Coverage (`cargo llvm-cov`, per-line `DA` counts of `main.rs`; stable has no branch counters, so lines stand in; 'before'
+= the existing tests selected by the filters `nats_command_error_tests` (plain) and `upgrade control_service integrity
+forensic container prune a_command_to_an_agent a_silent_agent an_agent_that_disconnects` (63 DB tests), NOT the whole
+tier: the snapshot case runners were not in it, so 'before' understates the old coverage; 'after' = before + the new
+tests):
+
+| Function (lines of the hunk) | before | after | Uncovered after |
+|---|---|---|---|
+| `agent_transport_error` | 8/8 | 8/8 | none |
+| `hub_command_error` | 17/17 | 17/17 | none |
+| `execute_agent_command` / `_local` | 14/14, 19/19 | same | none |
+| `execute_command_via_nats` | 44/46 | 44/46 | 21236 = the flush failure `0x000D000A` (untestable, above); 21256 = the forged-reply `continue` of VEZHA-210 (not this ticket) |
+| `upgrade_agent`, transport hunk (the dispatch) | 14/16 | **16/16** | none (the publish failure and the no-agent line were the two uncovered) |
+| `upgrade_agent`, whole function | 64/117 | 66/117 | the in-memory-store branch (never used by the DB tier) and the signature read error: not this ticket |
+
+The helpers were already reached by the existing tests; what the stage added is the proof that each arm is asserted (the
+unit tests and the matrix), which the mutants below measure. VEZHA-198's `control_service`: 34/51 lines with the new
+tests (0/51 in the 'before' set only because it contains no service-control test); the 17 uncovered lines are the DORMANT
+agent round trip and audit write behind `SERVICE_CONTROL_NOT_IMPLEMENTED` (decision above): not executed while the switch
+is on, named here instead of padded.
+
 ## VEZHA-198 BERSERK (run 2): role gating in the UI, the service-control 501, swagger and spec, the VEZHA-104 route table
 
 Decisions are the orchestrator's defaults, pending the owner's veto; each says how to revert it.
@@ -12875,6 +12935,62 @@ changed for this item.
   gates.
 * Not run: the whole DB tier (only the streaming characterization suite and `health_auth`, 4 threads) and the frontend
   e2e.
+
+### BERSERK stage 2 (group C): VEZHA-198 debt repaid
+
+**Backend** (`src/http_characterization_streaming_tests/qa198.rs`; no production change):
+
+| Test | What it pins |
+|---|---|
+| `the_501_comes_after_every_gate_and_before_the_agent_and_the_audit_row` (DB) | 13 cells on a connected fake agent: 401, Viewer (valid / bad name / agent service / bad action: always the 403 `0x000B000A`, never the 501), unknown server 404, name 400 `0x00030028`, the agent's own service 403 `0x0003001F`, action 400 `0x00030020`, then Manager / cluster Admin / Owner / platform admin: 501 `0x00030030` with the fixed text; no audit row at all (total unchanged) and no command on the agent's stream |
+| `the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_it` (DB) | the relay variant: 3 actions x 4 allowed callers = 501 and `vezha.cmd.*` stays empty; Viewer, outsider, blocked, deleted never get the 501; no audit row |
+| `head_and_options_on_the_service_control_route_are_not_the_501_and_send_nothing` (DB) | HEAD, OPTIONS, GET, PUT, DELETE on the POST route: a client error, never the 501, nothing sent or written |
+| `the_501_is_one_switch_placed_after_the_gates_and_before_the_agent_call_and_the_audit_write` (plain) | the order of `require_user`, path check, `verify_server_manager_access`, `validate_service_name`, `is_agent_service`, the action check, the one `if SERVICE_CONTROL_NOT_IMPLEMENTED`, the 501, then the dormant `execute_agent_command` and `audit_server_write`; the constant is `true` |
+| `each_of_the_16_integrity_and_forensic_handlers_uses_the_gate_of_the_vezha_104_table` (plain) | the VEZHA-104 table of this file as a test: each handler calls exactly its gate (`..._forensics_write_access` / `..._read_access` / `..._integrity_admin_access`) before any agent call, and each gate asks for its rank and answers its code (`0x000B000B` / `0x000B000D` / `0x000B000E`) |
+| `the_role_matrix_over_the_16_integrity_and_forensic_routes_is_the_vezha_104_table` (DB) | 16 routes x {Viewer, Manager, cluster Admin, Owner, outsider, platform admin}: 200 or the 403 of the table (the outsider's `0x00030022`); the route list comes from `INTEGRITY_WRITES` / `INTEGRITY_READS` through the route inventory and must equal the table |
+
+**The VEZHA-142 service-control audit code is intentionally dormant** (decision of this stage). It is unreachable while
+`SERVICE_CONTROL_NOT_IMPLEMENTED` is `true`; a test cannot flip a `const` of the binary, and a run-time switch would race
+every other service-control test of the process (they all expect the 501). It stays in the code, its three actions and its
+place behind the one switch are pinned by the plain source test above, and the old assertions (one metadata-only row per
+success, the whole name, no row for a refusal or a failing agent) are in `git log -p` for the five audit tests named in
+this section. The day the agent implements service control: set the constant to `false`, restore those tests from the
+log, re-record the snapshots (the sentence under "Owner work"). Swagger: `swagger_documents_the_gated_server_routes_...`
+(`server_role_gate_tests.rs`) was checked and is meaningful: it asserts the 403 code AND text of the service-control route
+against the source and the 501 code and text against `codes.rs` and `main.rs`; the 501 is also asserted live by the tests
+above, so the document and the answer cannot drift apart unnoticed.
+
+Rust coverage of `control_service` (lines, `cargo llvm-cov`, see the table under VEZHA-151): 34/51 with the new tests;
+the 17 uncovered lines are exactly the dormant round trip and audit write behind the switch.
+
+**Frontend** (`frontend/src/app/features/services/service-list.roles.spec.ts`, 31 tests; one case added to
+`container-list.roles.spec.ts`): `canControl` for Owner / Admin / Manager / Viewer / platform admin / legacy grant holder
+(`getMyRole` 403) / an unknown role / `getMyRole` failing with 500, 404, a network error, a non-HTTP error, each with the
+flag off and on; with `SERVICE_CONTROL_AVAILABLE = false` no start / stop / restart button and no actions header for ANY
+role (Owner included), the list still renders; with the flag on the column shows for the allowed roles only, running
+services get Stop and Restart, stopped ones Start and Restart, a Viewer and the failure cases nothing; the control call's
+403 / 501 server text is shown escaped (the blanket "Service start failed" without server text), the agent-reported
+failure is escaped, stop / restart confirm first and the agent's own service is never stopped; the prune 403 role message
+was already covered by `container-list.roles.spec.ts` (checked), the added case is that a failed prune's server text is
+HTML-escaped. Production seam (behaviour unchanged): `SERVICE_CONTROL_AVAILABLE_TOKEN` in `core/utils/server-roles.ts`, an
+`InjectionToken` that defaults to the constant, read by the Services page: the unit-test builder refuses `vi.mock` of a
+relative module, so the constant could not be flipped; a default-value test pins constant `false` and token = constant.
+Frontend coverage (v8, scoped to the VEZHA-198 lines; `@vitest/coverage-v8` installed with `--no-save`):
+`service-list.component.ts` statements 10/13 -> 14/14, branches 5/6 -> 6/6, functions 3/5 -> 5/5; the prune hunk of
+`container-list.component.ts` 1/1 and 2/2; the `SERVICE_CONTROL_AVAILABLE` constant 1/1; the template is not
+instrumented per line, its gating is asserted through the DOM.
+
+Mutants. Backend (switch in a scratch `main.rs`, reverted): 501 placed before the role gate (a Viewer reaches it: the two
+501 DB tests); an audit row written on the 501 (both 501 tests); the agent sent a command before the 501 (both 501 tests);
+a Viewer allowed on the Manager-level write gate (the role matrix); also see VEZHA-151 for the shared ones. Frontend
+(each applied and reverted): `roleAllows` admits a Viewer (5 red), `SERVICE_CONTROL_AVAILABLE` true (6), the column
+ignores the role (6), ignores the flag (5), a failed `getMyRole` treated as Owner (9), any HTTP error counted as a grant
+holder (7), service error text not escaped (1), blanket message (3), prune text not escaped (1), the grant flag not reset
+on a good answer (survived once, the test order was rewritten, now 1 red).
+
+What STILL owes: the dormant audit code is proven by reading and by the git history only, not by a running test (above);
+the component template is not instrumented per line; the frontend e2e suite was not run; `frontend/coverage/` is an
+untracked leftover of the coverage run.
 
 ### VEZHA-161: geo and IP checks use the address the ingress resolves, never the agent's claim, and fail closed
 

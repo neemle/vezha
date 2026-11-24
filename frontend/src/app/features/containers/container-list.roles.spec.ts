@@ -218,6 +218,24 @@ describe('ContainerListComponent role gating (VEZHA-217)', { timeout: CASE_TIMEO
     expect(messages.error).not.toHaveBeenCalledWith('Prune failed');
   });
 
+  it('escapes the server text of a failed prune (VEZHA-198: a message renders a string as HTML) and keeps "Prune failed" for a non-HTTP error', async () => {
+    await openAs(of({ role: 'Manager', isPlatformAdmin: false }));
+    const modal = TestBed.inject(NzModalService) as unknown as { confirm: ReturnType<typeof vi.fn> };
+    const prune = () => {
+      fixture.componentInstance.onPruneImages();
+      const options = modal.confirm.mock.calls.at(-1)![0] as { nzOnOk: () => void };
+      options.nzOnOk();
+    };
+    serverService.pruneDockerImages.mockReturnValue(
+      throwError(() => new HttpErrorResponse({ status: 403, error: { error: '<img src=x onerror=alert(1)>' } })),
+    );
+    prune();
+    expect(messages.error).toHaveBeenLastCalledWith('&lt;img src=x onerror=alert(1)&gt;');
+    serverService.pruneDockerImages.mockReturnValue(throwError(() => new Error('offline')));
+    prune();
+    expect(messages.error).toHaveBeenLastCalledWith('Prune failed');
+  });
+
   it('shows the Start button only on a stopped container and Stop and Exec only on a running one, for an allowed role', async () => {
     await openAs(of({ role: 'Owner', isPlatformAdmin: false }));
     const rows = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('tr'));

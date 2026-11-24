@@ -15,6 +15,8 @@
 //! larger than the server's `max_payload`) and the timeout use the ordinary stub; the 30 s of the
 //! timeout run on tokio's paused clock (the client is connected before the clock stops).
 
+mod transport_helpers;
+
 use crate::nats_stub::NatsStub;
 use std::collections::HashMap;
 use std::time::Duration;
