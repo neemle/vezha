@@ -311,26 +311,24 @@ async fn through_the_timeout(
     row: &Row,
     command_is_out: impl Future<Output = ()>,
 ) -> HttpResponse {
-    let request = ask(built, row);
-    tokio::pin!(request);
-    tokio::select! {
-        response = &mut request => panic!(
-            "{}: the route answered before the command was sent: {}",
-            row.path,
-            response.status
-        ),
-        _ = command_is_out => {}
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(29)).await;
-    assert!(
-        futures_util::poll!(&mut request).is_pending(),
-        "{}: the wait ended after 29 s",
-        row.path
-    );
-    tokio::time::advance(Duration::from_secs(2)).await;
-    tokio::time::resume();
-    request.await
+    through_the_command_wait(row.path, ask(built, row), command_is_out).await
+}
+
+/// The route waits for the agent, the 30 s end, and the answer is the 504 `code` with the fixed
+/// text and the audit row of [`assert_timeout_audit`] (written out twice, once per transport).
+async fn assert_the_wait_ends_in_a_504(
+    built: &Built,
+    row: &Row,
+    before: usize,
+    command_is_out: impl Future<Output = ()>,
+    code: &str,
+) {
+    let response = through_the_timeout(built, row, command_is_out).await;
+    let (status, got_code, text) = status_code_text(&response);
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}: {text}", row.path);
+    assert_eq!(got_code, code, "{}: {text}", row.path);
+    assert_eq!(text, "Command timed out", "{}", row.path);
+    assert_timeout_audit(built, row, before).await;
 }
 
 /// The nine audited writes leave one `unknown` / `timeout` row on a timeout, the rest none.
@@ -380,12 +378,7 @@ async fn a_silent_local_agent_is_the_same_504_on_every_waiting_route_and_the_upg
                 }
             }
         });
-        let response = through_the_timeout(&built, &row, command_is_out).await;
-        let (status, code, text) = status_code_text(&response);
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}: {text}", row.path);
-        assert_eq!(code, "0x000D0013", "{}: {text}", row.path);
-        assert_eq!(text, "Command timed out", "{}", row.path);
-        assert_timeout_audit(&built, &row, before).await;
+        assert_the_wait_ends_in_a_504(&built, &row, before, command_is_out, "0x000D0013").await;
     }
 }
 
@@ -415,12 +408,7 @@ async fn a_silent_relay_is_the_same_504_on_every_waiting_route_and_the_upgrade_p
         let command_is_out = eventually("the command on the relay", || {
             nats.published_on("vezha.cmd.").len() > published
         });
-        let response = through_the_timeout(&built, &row, command_is_out).await;
-        let (status, code, text) = status_code_text(&response);
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}: {text}", row.path);
-        assert_eq!(code, "0x000D0015", "{}: {text}", row.path);
-        assert_eq!(text, "Command timed out", "{}", row.path);
-        assert_timeout_audit(&built, &row, before).await;
+        assert_the_wait_ends_in_a_504(&built, &row, before, command_is_out, "0x000D0015").await;
     }
 }
 

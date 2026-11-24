@@ -13056,11 +13056,21 @@ async fn call_through_the_command_timeout(
         route.path,
         route.body,
     );
+    through_the_command_wait(route.path, request, command_is_out).await
+}
+
+/// The clock work of [`call_through_the_command_timeout`] for any request (BERSERK run 2 stage 3:
+/// it was written out twice, here and in `qa151`): the request must not answer before the command
+/// is out, must be still pending after 29 s and is awaited after 31 s, with the clock resumed.
+async fn through_the_command_wait(
+    label: &str,
+    request: impl std::future::Future<Output = super::http_harness::HttpResponse>,
+    command_is_out: impl std::future::Future<Output = ()>,
+) -> super::http_harness::HttpResponse {
     tokio::pin!(request);
     tokio::select! {
         response = &mut request => panic!(
-            "{}: the route answered before the command was sent: {}",
-            route.path,
+            "{label}: the route answered before the command was sent: {}",
             response.status
         ),
         _ = command_is_out => {}
@@ -13069,8 +13079,7 @@ async fn call_through_the_command_timeout(
     tokio::time::advance(Duration::from_secs(29)).await;
     assert!(
         futures_util::poll!(&mut request).is_pending(),
-        "{}: the command timed out after 29 s",
-        route.path
+        "{label}: the wait ended after 29 s"
     );
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::time::resume();

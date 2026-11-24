@@ -13822,3 +13822,152 @@ VEZHA-198: they were written without tests; this stage only repaired the tests t
 test). Stage 3 (drift and duplicates): the `is_text_refusal` helper of `auth_first_qa_tests` and the `leaks` helper both test for an
 extractor's text and are copies of the definition that now lives in `auth_first.rs`; the swagger document does not describe VEZHA-193's
 `0x00080096` 400 of the customer list nor VEZHA-189's 400 `invalid uuid` on the converted routes (it was re-recorded for VEZHA-198 only).
+
+## BERSERK run 2 stage 3: architectural drift (§201.1/§201.2) and duplicate detection (§302.4) over the run's diff
+
+Run 2 (VEZHA-64, VEZHA-151, VEZHA-198), stage 3, worker branch `berserk2-s3` (from `599c9634`: stages 1 and 2 closed). The
+surface is the run's own diff, `git diff 23e2cfef 599c9634` (94 files, +6 319 / -450; production: `main.rs` +264 / -96,
+`auth_first.rs` +62 / -8, `codes.rs` +23, `nats_stub.rs`, `swagger.json`; the rest is the stage-2 tests). This section is a
+REPORT plus the fixes that were safe. Findings are not filed here (§302.4 asks for tracked consolidation items; this worker
+does not create tickets, the orchestrator files them from the plan below).
+
+### Method and threshold of the duplicate detection
+
+The token detector of the run-1 stage 3 was written again (Python 3 in the `vezha165-live:1` image, ~110 lines, kept out of
+the repo):
+
+* Input: every `*.rs` under `rust-backend/crates` (248 files, 1 289 232 tokens before this stage, 249 files / 1 290 582 after).
+  Comments and whitespace are dropped; strings, chars, numbers, identifiers and punctuation are the tokens.
+* A rolling hash of N tokens, equal windows joined into maximal clones along their diagonal; a bucket holds at most 12
+  positions. Two passes: type-1 (exact tokens) N = 50, at least 5 source lines; type-2 (every non-keyword identifier is `ID`,
+  every literal `LIT`) N = 80, at least 8 lines.
+* The run filter: a clone is kept only when at least 50 % of the lines of at least one side were added by the run's diff
+  (`git diff -U0 23e2cfef`, the working tree for the "after" pass). "run 100 % <> run 0 %" is a copy of PRE-RUN code written
+  inside the run: it counts (the run could have called the existing one).
+* Result before the fixes: 8 type-1 clones and 20 type-2 clones; after: 7 and 15. The run added little production code, so
+  the production half of §302.4 is read by hand (behaviour, not text): the questions "is this the production flag", "who is
+  an extractor refusal", "which transport reaches an agent", "which key does the throttle use", "what are the 0x00FF / 0x000D
+  codes" were each asked by grep over `main.rs`, `auth_first.rs`, `path_rejection.rs`, the tests and `codes.rs`.
+* Known false positives (not findings): the assertion tables of `berserk2_s2a_tests.rs` 835-893 (the cookie reader, one
+  `assert_eq!(read(...))` per case) and 852-870; the one-line `scalar(built, "SELECT ...")` probes (`invitations_of`,
+  `users_named`, `table_counts` against `cancellation_of` of `http_characterization_admin_tests.rs` 5945-5970).
+
+### Duplicate clusters (§302.4)
+
+Production code (behavioural; the detector found none in production text):
+
+| # | Cluster | Where (file:line, tip `599c9634`) | Status |
+|---|---|---|---|
+| P1 | "is this an extractor refusal" asked three ways | `auth_first.rs` 196-222 (`is_framework_text_refusal` / `is_extractor_refusal`) against the test helpers `leaks` and `is_text_refusal` (`auth_first_qa_tests.rs` 73-92) | FIXED: one pure `is_framework_text_refusal_of(status, content_type)`; `HttpResponse::is_framework_text_refusal` and `is_rejection_envelope` ask it; the three codes come from `rejection_envelope` |
+| P2 | the upgrade-extractor texts (`UPGRADE_REFUSALS`) written three times | `auth_first.rs` 63, `auth_first_qa_tests.rs` 29, `envelope_qa64b_tests.rs` 26-33 | FIXED: the tests use `auth_first::UPGRADE_REFUSALS` |
+| P3 | the "unknown" bucket label beside `client_ip::throttle_key` | `main.rs` 17026 (`AUTH_RATE_UNKNOWN_CLIENT`) and `client_ip.rs` 319 | FIXED: `client_ip::UNKNOWN_THROTTLE_KEY` beside `throttle_key`, the test follows |
+| P4 | codes spelled as literals at call sites | `main.rs` 18548 and `path_rejection.rs` 83 (`0x00FF0006`), 21069-21292 (`0x000D0008`..`0x000D0015`), 5873 / 6217 (`0x00010019`), 17098 (`0x00010013`) | FIXED: `ERR_INVALID_UUID`, `ERR_AGENT_*` (9), `ERR_INVALID_CREDENTIALS`, `ERR_AUTH_RATE_LIMITED` in `codes.rs`, one doc line each; a source scan pins that `main.rs` holds no literal of the run's answers |
+| P5 | dead codes of the upgrade route | `main.rs` 21072 (prose only: `0x000D0007`, `0x000D000F`, `0x000D0010`) | no constant ever existed; `codes.rs` says "retired", a test pins that none is registered |
+| P6 | the transport answer written as a struct literal five times | `main.rs` 21224-21232, 21288-21299 | FIXED: `ApiError::bad_gateway` / `gateway_timeout` beside the other constructors |
+| P7 | the upgrade route chooses hub, then NATS, then "not connected" on its own (21060-21093), as `execute_agent_command` does (21170-21180, 21254-21300) | `main.rs` | NOT fixed (the upgrade fires and forgets, the others wait; the choice must become one function, see the plan) |
+| P8 | two homes for named codes: `codes.rs` and local `const ERR_*` in `main.rs` (19902 `ERR_INVALID_SERVICE_NAME`, 19980 `ERR_INVALID_LOG_TAIL`, 5988, 21335, 24286 `use codes::...` beside them) | `main.rs` | NOT fixed (pre-run); plan: move the locals into `codes.rs` |
+| P9 | `0x00010013` is both the 404 "user not found" of `auth_me` (5829) and the 429 of the auth throttle (17098) | `main.rs` | NOT fixed (a wire value: a new code is a decision of the owner); documented in `codes.rs` |
+
+Test code:
+
+| # | Cluster | Where (file:line) | Status |
+|---|---|---|---|
+| T1 | `answer` (qa151 192) = `text_of` (qa198 40): `(status, code, error)` of an envelope | `http_characterization_streaming_tests/qa151.rs`, `qa198.rs` | FIXED: `characterization::status_code_text` |
+| T2 | `audit_rows` (qa151 201) = `total_rows` (qa198 33), and the same helper in `vezha82.rs` 39, `http_characterization_admin_tests.rs` 5970, `vezha106.rs` 56 | idem | FIXED for the two files of the run: `characterization::audit_log_rows`; the three older copies return `String` / `i64` and stay (plan) |
+| T3 | `code` (berserk2_s2a 30) against `characterization::code_of` and 4 older `code_of` / `code` copies | `berserk2_s2a_tests.rs` 30; `role_refusal_qa_tests.rs` 395, `alert_rule_clear_tests.rs` 45, `alert_rule_reference_tests.rs` 29, `http_characterization_tests.rs` 762 | FIXED for the run's copy (it delegates to `code_of`); the older four stay (plan) |
+| T4 | the pair `.bearer(&token).client_ip(&next_client_ip())`, 35 times in 12 files | `envelope_qa64b_tests.rs` (6), `path_rejection_qa_tests.rs` (7), `auth_first_qa_tests.rs` (4), `auth_first_tests.rs` (3), 8 others | FIXED in those four files: `TestRequest::bearer_fresh`; the other 15 sites stay (plan) |
+| T5 | `call_through_the_command_timeout` (streaming 13042) = `through_the_timeout` (qa151 309): the paused-clock walk through the 30 s wait (134 tokens) | `http_characterization_streaming_tests.rs` 13058-13087, `qa151.rs` 314-337 | FIXED: `through_the_command_wait` once |
+| T6 | the three "a framework 400 / 415 / 422 becomes the envelope" tests (105 tokens each) | `envelope_qa64b_tests.rs` 83-140 | FIXED: `assert_becomes_envelope`; the three tests keep their names |
+| T7 | the 504 tail of the two silent-agent tests (121 tokens) | `qa151.rs` 398-412 / 433-450 | FIXED: `assert_the_wait_ends_in_a_504`; the two loops differ in how they see the command leave and stay |
+| T8 | the `#[ignore]` child-process helpers: `in_child` / `run_child` (`berserk2_s2a_tests.rs` 43-75) and `child_reads_the_process_environment` (`surface_qa64b_tests.rs` 356) | | NOT fixed (two users; the three-copies threshold is not met) |
+| T9 | the marked-path-400 test written in `auth_first_tests.rs` 429-446 and in `path_rejection_qa_tests.rs` 632-650 (81-90 tokens) | | NOT fixed: they pin the same answer from two suites on purpose; plan: one `assert_invalid_uuid_answer(app, token, uri)` |
+| T10 | `envelope_qa64b_tests.rs` 346-358 / 370-382 / 378-394 / 474-490, `auth_qa64b_tests.rs` 331-358, `qa198.rs` 43-60, `berserk2_s2a_tests.rs` 370-422, 1002-1062 | | NOT fixed: case-level repetition inside one suite (table candidates) |
+
+### Drift (§201.1 / §201.2)
+
+There is no frozen §201.2 artefact for Vezha (no module-identity / allowed-edge list in an Architecture Decision that the lint
+consumes), so the drift is judged against VEZHA-37 ("no SQL or infrastructure calls in handlers") and the ports that exist
+(`AppState`, `ApiError`, `codes`, `client_ip`, `auth_first`, `path_rejection`, `nats_auth`, `agent_hub`). The binary is still one
+25 000-line `main.rs` in which handlers, services and stores share a module, so every edge below is "inside `main.rs`" and the
+direction rule can only be read from what the run's code CALLS, not from imports.
+
+| # | Where (file:line, approximate, +-30 lines against `599c9634`) | Rule | Severity | Proposed fix | Status |
+|---|---|---|---|---|---|
+| D1 | `main.rs` 5850-5885 `login_oidc` calls the identity provider (`exchange_oidc_token`, `fetch_oidc_profile`) and `ensure_oidc_user_for_profile` (6270-6300: `pool.get()`, `ensure_oidc_user_db`) | VEZHA-37 / IN-LAYER DATA ACCESS: provider HTTP and SQL reached from the sign-in service in the presentation module | medium (pre-run shape, the run added one more provider call and one more split) | an `IdentityProvider` port (`password_grant`, `profile`) and a `UserDirectory` port (`ensure_user`); the handler keeps only the decision | the DECISION (e-mail compare) is a pure function now: `vouched_email_is_submitted`, 3 unit tests |
+| D2 | `auth_first.rs` 40-48 `use crate::{ApiError, AppState, extract_bearer_token, require_user, ...}` and `path_rejection.rs` 9 `use crate::ApiError` against `main.rs` `mod auth_first` / `mod path_rejection` | §201.1 acyclicity: the module graph has a cycle (main -> auth_first -> main, main -> path_rejection -> main; the run added `auth_first -> path_rejection`) | medium | `ApiError` and the credential checks move to leaf modules (`api_error`, `credentials`) that main, `auth_first` and `path_rejection` all depend on | NOT fixed (needs the move of `ApiError`; plan) |
+| D3 | `main.rs` 17000-17110 `AUTH_RATE_LIMIT`: a process-global `static` holding the throttle state, used by the handlers `login`, `register`, `refresh`, `refresh_cookie`, `oidc_exchange`, `logout` | a store-like state in the presentation module; rate limiting is not one of the §201.1 horizontals | low | an `auth_rate_limit` module owning the map (the pure seam `auth_rate_limit_check` already exists) | NOT fixed; the unknown key now lives with its sibling in `client_ip` |
+| D4 | `main.rs` 5508-5552 `agent_download_response`: path decision and file IO in one function (and `serve_agent_download` read the literal of the image until VEZHA-64) | VEZHA-37: filesystem in a handler; the path logic untested apart from the IO | low | the path logic is pure, the IO stays; later an `AgentBinaries` port | FIXED (pure part): `agent_download_candidates`, 2 unit tests incl. 14 traversal spellings |
+| D5 | `auth_first.rs` 270-310 `envelope_extractor_refusals`: the status -> `(code, text)` decision inside the layer | error-handling horizontal, but the table was untestable without a router | low | a pure table | FIXED: `rejection_envelope`, 3 unit tests |
+| D6 | `main.rs` 21060-21093 `upgrade_agent` (and 21170-21300): the handler picks the transport (hub, NATS, none) and calls `nats_auth::publish` itself | VEZHA-37: infrastructure call in a handler; also the duplicate P7 | medium | `AgentRoute::resolve(state, server_id)` returning `Hub | Relay | None`, one dispatch used by the waiting and the firing paths | NOT fixed (the answers are pinned by `qa151`; the change touches the three transports) |
+| D7 | `main.rs` 5554-5600 `serve_metrics`: the run added `ctx.is_admin` (a pure decision, fine); the handler still reads the counts through `state` and `agent_hub` | VEZHA-37 | low (pre-run) | a `MetricsSnapshot` port | NOT fixed |
+| D8 | `main.rs` 20018-20075 `control_service`: after the 501 return the old path stays compiled (`let _ = (cmd_type, audit_action);` and the agent round trip) behind the constant `SERVICE_CONTROL_NOT_IMPLEMENTED` | dead code in a handler (unreachable by construction) | low | delete the dead lines when the agent has service control or at the next release; the constant says how to restore | NOT fixed (the owner asked to keep the lines, VEZHA-198) |
+| D9 | `main.rs` 18548 `parse_uuid`, 19902 / 19980 local `const ERR_*` beside `codes.rs`: two registries | conventions | low | move the locals into `codes.rs` | the run's own codes are registered; the locals stay |
+| D10 | `main.rs` 24402-24470 `spa_fallback` / `is_internal_path` / `path_is_at_or_under`: pure helpers, no IO besides the static file read that was already there | none | none | | clean |
+
+### What this stage fixed
+
+* The two test helpers (`is_text_refusal`, `leaks`) no longer hold a definition of "extractor refusal": they ask the production
+  predicate (`auth_first::is_framework_text_refusal_of`) and the production envelope table (`rejection_envelope`) through two
+  methods of `HttpResponse`. Behaviour of the layers is unchanged (the existing tests of both layers are the proof).
+* The named codes: `ERR_INVALID_UUID` (`0x00FF0006`), the nine `ERR_AGENT_*` of the transport (`0x000D0008`..`0x000D0015`),
+  `ERR_INVALID_CREDENTIALS`, `ERR_AUTH_RATE_LIMITED`; the three retired codes are documented; `main.rs`, `auth_first.rs`
+  and `path_rejection.rs` use the constants (the source-scan tests of `main.rs` were run before and after: all green).
+* `client_ip::UNKNOWN_THROTTLE_KEY`; `ApiError::bad_gateway` / `gateway_timeout`; `vouched_email_is_submitted`;
+  `agent_download_candidates`; `rejection_envelope`; `is_framework_text_refusal_of`.
+* Test helpers shared: `characterization::{status_code_text, audit_log_rows}`, `HttpResponse::{is_plain_text,
+  is_framework_text_refusal, is_rejection_envelope}`, `TestRequest::bearer_fresh`, `through_the_command_wait`,
+  `assert_becomes_envelope`, `assert_the_wait_ends_in_a_504`; `UPGRADE_REFUSALS` is read from production by the tests.
+* New tests: `berserk2_s3_tests.rs`, 11 plain tests (e-mail compare 3, envelope table 3, agent download 2, code registry 3).
+  The plain floor moves by +11 (provisional 1761 -> 1772); the db floor is untouched (no DB test added or removed).
+
+### What remains, with the plan
+
+1. **D2 (cycle)**: extract `ApiError` + `IntoResponse` + `ApiError::*` constructors into `api_error.rs`, the credential
+   functions (`require_user`, `extract_bearer_token`, `require_prometheus_auth`) into `credentials.rs`; `auth_first` and
+   `path_rejection` import only those. One agent, mechanical, `main.rs` shrinks by ~1 500 lines; the gate is the route
+   inventory and the source-scan tests (they read `main.rs` text: each scan names the function it reads and must follow it).
+2. **D1 / D6 / D7 (ports)**: `IdentityProvider`, `UserDirectory`, `AgentRoute`, `MetricsSnapshot`; the order is D6 (the three
+   transports under one chooser, pinned by `qa151`), then D1.
+3. **P8 / D9**: move every local `const ERR_*` of `main.rs` into `codes.rs`; decide the owner question of P9 (a new code for
+   the 429 of the throttle: a wire change, so a ticket, not a refactor).
+4. **T2 / T3 / T4 leftovers**: the four older `code_of` copies, the three older `audit_rows` copies and the 15 remaining
+   `.bearer(..).client_ip(..)` sites call the shared helpers (mechanical, no behaviour change).
+5. **T9 / T10**: one `assert_invalid_uuid_answer`, and the four table candidates of `envelope_qa64b_tests.rs`.
+6. **§201.2**: freeze the artefact (modules, layers, allowed edges) in an Architecture Decision before step 1: today there is
+   nothing the lint could consume, and "single module; no cross-module edges" is not true of a `main.rs` whose handlers call
+   provider HTTP and SQL.
+
+### Swagger and the owner notes
+
+The document lists per-route errors for some routes only (the two `Auth` routes, the clusters, the services and the integrity
+routes): `GET /metrics`, the three cookie routes, the customer list and most routes with a path id have no responses block at
+all. So the cross-cutting answers went where every route reads them (the `info.description`, the same place that says "any
+route that reads the database answers 503"), and the per-route entry was added for the routes the run changed:
+
+* `info.description` now says: the 401 of the route comes first for a caller without a credential; the extractor envelope
+  (400 `0x00FF0011`, 415 `0x00FF0012`, 422 `0x00FF0013`, fixed texts, never the framework's); a path id that is no uuid is
+  400 `0x00FF0006` `invalid uuid` (VEZHA-189); `GET /metrics` 403 `0x000A0004` for a signed-in non-admin (VEZHA-64); the
+  three cookie routes 429 `0x00010013` over 20 requests per 5 s per address (login, register and refresh: one per 5 s);
+  `GET /api/platform-admin/customers` 400 `0x00080096` for a `from` / `to` that is no RFC 3339 date-time (VEZHA-193).
+* `components.responses.InvalidPathId` (new) and a `400` on `GET .../services` and on `POST .../services/{service_name}/{action}`
+  (the latter also names `0x00030028` and `0x00030020`); `RefreshRequest` accepts `refresh_token` as well (VEZHA-64 (7)).
+* Pin: `snapshots/health_auth/swagger_spec.snap` (the digest line is the pin; the plain test
+  `in_memory_cases_match_their_snapshots` reads it). Before (`599c9634`): 101686 bytes after LF normalisation, sha256
+  `397ccd2f1b8f69c2b16d2cd3616427e462e8636028c8cdba6ed24117fdaf79f9`. After: 103626 bytes, sha256
+  `a9d7e4c0ea63347cfc82e4594ae3b7064f876021bdf69676f701f34b27b48095` (recorded on purpose: the document grew by the six
+  statements above).
+* Owner notes (not done, a bigger edit): give `GET /metrics`, `POST /api/auth/refresh-cookie`, `/oidc-exchange`, `/logout` and
+  `GET /api/platform-admin/customers` their own path entries with the answers named above; add `400 InvalidPathId` to the ~70
+  operations with a path id (a mechanical `$ref` edit, and a test that every `{id}` operation lists it would keep it true);
+  document the 429 of `login`, `register` and `refresh` (pre-run gap).
+
+### Gates of this stage
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `scripts/ci/clippy-gate.sh backend` | 150 warnings in 23 (lint, file) groups (limits 155 / 24; baseline file not refreshed); nothing new |
+| plain tier, `cargo test --workspace --locked` | 1772 passed, 0 failed, 1271 ignored (= the provisional 1761 + 11 new tests of `berserk2_s3_tests`); `ci/baselines/test-floor.txt` plain line set to 1772, db line unchanged (1271): the integration gate sets the exact numbers |
+| DB tier of the touched suites, 4 threads (`http_characterization_tests::` incl. the database snapshot cases, `qa151`, `qa198`, `auth_first`, `path_rejection`, `berserk2_s2a`, `envelope_qa64b`, `auth_qa64b`, `surface_qa64b`, `client_ip_tests`, `route_inventory`, `nats_command_error`, `remote_action_audit`, `server_role_gate`; plus the three integrity / remote-action timeout tests that use `through_the_command_wait`) | 25 passed + 3 passed, 0 failed |
+| swagger pin | `in_memory_cases_match_their_snapshots` green in the plain tier with the new digest |
+| frontend | untouched, not run |

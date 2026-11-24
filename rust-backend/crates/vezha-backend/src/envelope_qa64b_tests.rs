@@ -82,22 +82,34 @@ fn envelope(code: &str, error: &str) -> String {
     serde_json::json!({"code": code, "error": error}).to_string()
 }
 
-#[tokio::test]
-async fn a_framework_400_becomes_the_envelope_with_its_own_code_and_a_fixed_text() {
-    let (status, content_type, body) = through_the_layer(|| {
-        text(
-            StatusCode::BAD_REQUEST,
-            "text/plain; charset=utf-8",
-            "Failed to deserialize the JSON body into the target type: missing field `secretColumn`",
-        )
-    })
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+/// A framework text refusal of `status` goes through the layer and comes out as the JSON envelope
+/// `{code, error}` with the same status; returns the body for the caller's own checks.
+async fn assert_becomes_envelope(
+    status: StatusCode,
+    framework_text: &'static str,
+    code: &str,
+    error: &str,
+) -> String {
+    let (got, content_type, body) =
+        through_the_layer(move || text(status, "text/plain; charset=utf-8", framework_text)).await;
+    assert_eq!(got, status);
     assert_eq!(content_type.as_deref(), Some("application/json"));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"code": "0x00FF0011", "error": "the request could not be read"})
+        serde_json::json!({"code": code, "error": error})
     );
+    body
+}
+
+#[tokio::test]
+async fn a_framework_400_becomes_the_envelope_with_its_own_code_and_a_fixed_text() {
+    let body = assert_becomes_envelope(
+        StatusCode::BAD_REQUEST,
+        "Failed to deserialize the JSON body into the target type: missing field `secretColumn`",
+        "0x00FF0011",
+        "the request could not be read",
+    )
+    .await;
     assert!(
         !body.contains("secretColumn"),
         "the framework text is dropped: {body}"
@@ -106,38 +118,24 @@ async fn a_framework_400_becomes_the_envelope_with_its_own_code_and_a_fixed_text
 
 #[tokio::test]
 async fn a_framework_415_becomes_the_envelope_with_its_own_code_and_a_fixed_text() {
-    let (status, content_type, body) = through_the_layer(|| {
-        text(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "text/plain; charset=utf-8",
-            "Expected request with `Content-Type: application/json`",
-        )
-    })
+    assert_becomes_envelope(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "Expected request with `Content-Type: application/json`",
+        "0x00FF0012",
+        "unsupported content type",
+    )
     .await;
-    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    assert_eq!(content_type.as_deref(), Some("application/json"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"code": "0x00FF0012", "error": "unsupported content type"})
-    );
 }
 
 #[tokio::test]
 async fn a_framework_422_becomes_the_envelope_with_its_own_code_and_a_fixed_text() {
-    let (status, content_type, body) = through_the_layer(|| {
-        text(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "text/plain; charset=utf-8",
-            "Failed to deserialize the JSON body: missing field `name` at line 1 column 2",
-        )
-    })
+    assert_becomes_envelope(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Failed to deserialize the JSON body: missing field `name` at line 1 column 2",
+        "0x00FF0013",
+        "the request body does not fit the route",
+    )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(content_type.as_deref(), Some("application/json"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"code": "0x00FF0013", "error": "the request body does not fit the route"})
-    );
 }
 
 #[tokio::test]
