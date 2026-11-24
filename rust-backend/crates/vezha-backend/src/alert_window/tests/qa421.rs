@@ -90,7 +90,9 @@ impl Model {
         }
     }
     fn push(&mut self, now: i64, value: f64, session: &str, seq: u64) -> Option<f64> {
-        let expired = self.last.is_some() && now - self.last_ms >= 600_000;
+        // strict, as Redis' `keyIsExpired` (`now > expire_at`): idle for EXACTLY 600 000 ms is
+        // still alive (integration: this model said `>=` before the fix branch made it strict)
+        let expired = self.last.is_some() && now - self.last_ms > 600_000;
         let continues = !expired
             && match &self.last {
                 Some((s, prev)) => s == session && seq != 0 && prev.checked_add(1) == Some(seq),
@@ -243,11 +245,18 @@ fn qa_a_clock_that_goes_backwards_never_expires_a_series_and_never_panics() {
     // a push is stored with the (smaller) time of the new clock: idle time counts from there
     t.store(10_000_000 - 3_600_000 + 599_999, Ordering::SeqCst);
     assert_eq!(push(&w, 1, 1, 1.0, "s", 7), Some(1.0));
+    // idle for exactly the retention is still alive (the expiry is strict, as Redis' is) ...
     t.store(10_000_000 - 3_600_000 + 599_999 + 600_000, Ordering::SeqCst);
+    assert_eq!(push(&w, 1, 1, 1.0, "s", 8), Some(1.0));
+    // ... and one millisecond more restarts it (warm-up)
+    t.store(
+        10_000_000 - 3_600_000 + 599_999 + 600_000 + 600_001,
+        Ordering::SeqCst,
+    );
     assert_eq!(
-        push(&w, 1, 1, 1.0, "s", 8),
+        push(&w, 1, 1, 1.0, "s", 9),
         None,
-        "ten minutes after the last write the series restarts (warm-up)"
+        "ten minutes and a millisecond after the last write the series restarts (warm-up)"
     );
 }
 
@@ -269,8 +278,7 @@ fn qa_extreme_clock_values_do_not_overflow() {
         t.store(now, Ordering::SeqCst);
         seq += 1;
         push(&w, 7, 1, 2.0, "s", seq);
-        w.set_horizon(Uuid::from_u128(7), 3600);
-        w.set_horizon(Uuid::from_u128(7), 120);
+        w.sweep();
         w.sweep();
     }
     assert_eq!(w.cluster_stats(Uuid::from_u128(7)).0, 1);
@@ -352,30 +360,32 @@ fn qa_after_a_restart_a_series_needs_three_samples_and_the_old_ones_are_not_in_t
 
 #[test]
 fn qa_a_panic_while_a_shard_is_locked_does_not_stop_the_windows() {
-    // the clock runs under the shard lock in `set_horizon` (longer horizon): a clock that
-    // panics once poisons the shard's mutex from there
-    let armed = Arc::new(AtomicBool::new(false));
-    let a = armed.clone();
-    let clk: Clock = Arc::new(move || {
-        if a.swap(false, Ordering::SeqCst) {
-            panic!("qa: clock panics once, under the shard lock");
-        }
-        5_000_000
-    });
-    let w = ClusterWindows::with_clock_and_cap(clk, 100);
+    // FLIPPED (integration): the QA version poisoned the shard through the clock, which ran under
+    // the shard lock in `set_horizon`. `set_horizon` is gone and the clock is no longer called
+    // under a lock, so the poisoning is done directly: a thread panics while it holds the lock of
+    // the shard, and another one while it holds the write lock of the shard map.
+    let (clk, _t) = fixed_clock(5_000_000);
+    let w = Arc::new(ClusterWindows::with_clock_and_cap(clk, 100));
     for seq in 1..=4u64 {
         push(&w, 1, 1, 2.0, "s", seq);
     }
-    armed.store(true, Ordering::SeqCst);
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        w.set_horizon(Uuid::from_u128(1), 3_600);
-    }));
-    assert!(caught.is_err(), "the clock panicked inside set_horizon");
-    // the mutex of the shard is poisoned now: the windows must go on (a poisoned lock is not a
-    // reason to stop alerting for a whole cluster)
+    let shard = w.shard(Uuid::from_u128(1));
+    let poisoner = std::thread::spawn(move || {
+        let _held = shard.lock().unwrap();
+        panic!("qa: a thread panics while it holds the shard lock");
+    });
+    assert!(poisoner.join().is_err());
+    let map = w.clone();
+    let poisoner = std::thread::spawn(move || {
+        let _held = map.shards.write().unwrap();
+        panic!("qa: a thread panics while it holds the write lock of the shard map");
+    });
+    assert!(poisoner.join().is_err());
+    // both locks are poisoned now: the windows must go on (a poisoned lock is not a reason to
+    // stop alerting for a whole cluster)
     assert_eq!(push(&w, 1, 1, 2.0, "s", 5), Some(2.0));
+    assert_eq!(push(&w, 2, 1, 2.0, "s", 1), None, "a new cluster too");
     assert_eq!(w.sweep(), 0);
-    w.set_horizon(Uuid::from_u128(1), 120);
     assert_eq!(w.cluster_stats(Uuid::from_u128(1)).0, 1);
 }
 
@@ -383,8 +393,12 @@ fn qa_a_panic_while_a_shard_is_locked_does_not_stop_the_windows() {
 // 5. memory: 100 000 distinct series over time, the cap, fairness, counters
 // ---------------------------------------------------------------------------------------------
 
+/// FLIPPED (integration). QA pinned the eviction model: 100 000 distinct series into a cap of
+/// 20 000 left the NEWEST ~20 000 and counted the evicted ones. The decided behaviour is REFUSAL:
+/// the first 20 000 (the established ones) stay untouched, every later new series is refused and
+/// counted once, and the shard never exceeds the cap.
 #[test]
-fn qa_100_000_distinct_series_hold_at_the_cap_and_the_newest_survive() {
+fn qa_100_000_distinct_series_hold_at_the_cap_the_established_stay_and_the_rest_are_refused() {
     let (clk, t) = fixed_clock(1_000_000);
     let w = ClusterWindows::with_clock_and_cap(clk, MAX_SERIES_PER_CLUSTER);
     let cluster = Uuid::from_u128(1);
@@ -398,51 +412,52 @@ fn qa_100_000_distinct_series_hold_at_the_cap_and_the_newest_survive() {
             peak = peak.max(w.cluster_stats(cluster).0);
         }
     }
-    let (count, trimmed) = w.cluster_stats(cluster);
+    let (count, refused) = w.cluster_stats(cluster);
     peak = peak.max(count);
     assert!(peak <= MAX_SERIES_PER_CLUSTER, "peak {peak}");
-    assert!(
-        (MAX_SERIES_PER_CLUSTER - MAX_SERIES_PER_CLUSTER / 100..=MAX_SERIES_PER_CLUSTER)
-            .contains(&count),
-        "a batch of 1 % is evicted at a time: {count}"
+    assert_eq!(
+        count, MAX_SERIES_PER_CLUSTER,
+        "the shard fills to the cap and stops there"
     );
     assert_eq!(
-        trimmed,
+        refused,
         total as u64 - count as u64,
-        "every evicted series is counted once"
+        "every refused series is counted once"
     );
     // the counter, the map and the rings agree (one sample per series here)
     let stats = w.stats();
     assert_eq!((stats.series, stats.samples), (count, count));
-    // fairness: with strictly growing write times the survivors are exactly the newest `count`
-    let first_survivor = total - count as u128 + 1;
-    for n in (1..first_survivor).step_by(113) {
-        assert!(
-            w.samples_of(cluster, &series(n)).is_empty(),
-            "series {n} should be gone"
-        );
-    }
-    for n in first_survivor..=total {
+    // the established series are exactly the FIRST `count` and every one of them is intact; the
+    // later ones were refused and hold nothing
+    let last_established = count as u128;
+    for n in 1..=last_established {
         assert_eq!(
             w.samples_of(cluster, &series(n)).len(),
             1,
-            "series {n} should be alive"
+            "established series {n} should be alive"
+        );
+    }
+    for n in (last_established + 1..=total).step_by(113) {
+        assert!(
+            w.samples_of(cluster, &series(n)).is_empty(),
+            "series {n} was refused"
         );
     }
     eprintln!(
-        "qa421 memory: 100000 distinct series into a cap of {MAX_SERIES_PER_CLUSTER}: {count} held, {trimmed} trimmed, peak {peak}, {:?} (debug build)",
+        "qa421 memory: 100000 distinct series into a cap of {MAX_SERIES_PER_CLUSTER}: {count} held, {refused} refused, peak {peak}, {:?} (debug build)",
         started.elapsed()
     );
 }
 
-/// KNOWN LIMITATION (finding F-3 in TESTING.md, not a regression: the cap is the design). The
-/// eviction is least-recently-written, and a cluster whose live series are written round robin
-/// (an agent reports every series every tick) is the worst case of that policy: with ONE series
-/// more than the cap every series is evicted before its next sample, so NO series of the cluster
-/// ever reaches its three-sample warm-up and the whole cluster stops alerting (silently, apart
-/// from one warning a minute).
+/// FLIPPED (integration), was `..._makes_the_whole_cluster_silent_lru_thrash`: QA characterised the
+/// WORST CASE OF EVICTION (finding F-3): with the least-recently-written eviction and ONE series
+/// more than the cap, a round-robin cluster evicted every series before its next sample, so NO
+/// series ever reached its warm-up and the whole cluster went silent. The decided behaviour is
+/// REFUSAL, and this is its characterisation: with one series more than the cap, the established
+/// series keep their windows and report from their third round, and only the NEWCOMER is refused
+/// (it never reports, and each of its samples is counted).
 #[test]
-fn qa_one_series_more_than_the_cap_makes_the_whole_cluster_silent_lru_thrash() {
+fn qa_one_series_more_than_the_cap_costs_only_the_newcomer_refusal_model() {
     let cap = 1_000usize;
     let (clk, t) = fixed_clock(1_000_000);
     let w = ClusterWindows::with_clock_and_cap(clk, cap);
@@ -459,23 +474,36 @@ fn qa_one_series_more_than_the_cap_makes_the_whole_cluster_silent_lru_thrash() {
         3 * cap,
         "rounds 3, 4 and 5 report for every series"
     );
-    // one more series than the cap, in another cluster
+    assert_eq!(w.cluster_stats(Uuid::from_u128(1)), (cap, 0));
+    // one more series than the cap, in another cluster. The newcomer is the LAST of each round
     let mut reports = 0;
+    let mut newcomer_reports = 0;
     for round in 1..=8u64 {
         for n in 1..=(cap as u128 + 1) {
             t.fetch_add(1, Ordering::SeqCst);
-            reports += usize::from(push(&w, 2, n, 1.0, "s", round).is_some());
+            let got = push(&w, 2, n, 1.0, "s", round).is_some();
+            if n == cap as u128 + 1 {
+                newcomer_reports += usize::from(got);
+            } else {
+                reports += usize::from(got);
+            }
         }
     }
     assert_eq!(
-        reports, 0,
-        "documented limitation: past the cap NOTHING reports (round robin against LRU)"
+        reports,
+        6 * cap,
+        "the established series report in rounds 3 to 8: nothing is silenced"
     );
-    assert!(w.cluster_stats(Uuid::from_u128(2)).1 > 0);
+    assert_eq!(newcomer_reports, 0, "the newcomer is never windowed");
+    assert_eq!(
+        w.cluster_stats(Uuid::from_u128(2)),
+        (cap, 8),
+        "the cap holds, and each of the newcomer's 8 samples is counted as refused"
+    );
 }
 
 #[test]
-fn qa_the_trim_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster() {
+fn qa_the_refusal_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let (clk, t) = fixed_clock(1_000_000);
     let cluster = Uuid::new_v4();
@@ -483,7 +511,7 @@ fn qa_the_trim_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster()
     let lines = || {
         log.text()
             .lines()
-            .filter(|l| l.contains(&cluster.to_string()) && l.contains("memory cap"))
+            .filter(|l| l.contains(&cluster.to_string()) && l.contains("series cap"))
             .count()
     };
     let key = |n: u128| SeriesRef {
@@ -507,16 +535,17 @@ fn qa_the_trim_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster()
         t.fetch_add(1, Ordering::SeqCst);
         put(n);
     }
-    assert_eq!(lines(), 0, "no trimming yet");
+    assert_eq!(lines(), 0, "nothing refused yet");
     for n in 101..=400u128 {
         t.fetch_add(1, Ordering::SeqCst);
         put(n);
     }
-    assert!(
-        w.cluster_stats(cluster).1 > 1,
-        "several batches were trimmed"
+    assert_eq!(
+        w.cluster_stats(cluster).1,
+        300,
+        "every one of the 300 new series was refused"
     );
-    assert_eq!(lines(), 1, "many batches within a minute: one warning");
+    assert_eq!(lines(), 1, "300 refusals within a minute: one warning");
     t.fetch_add(59_000, Ordering::SeqCst);
     for n in 401..=600u128 {
         put(n);
@@ -530,11 +559,11 @@ fn qa_the_trim_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster()
 }
 
 // ---------------------------------------------------------------------------------------------
-// 6. concurrency: many clusters x threads, a burst on one cluster, rule reloads, no deadlock
+// 6. concurrency: many clusters x threads, a burst on one cluster, sweeps, no deadlock
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exact() {
+fn qa_stress_many_clusters_a_burst_on_one_and_sweeps_finish_and_stay_exact() {
     let cap = 3_000usize;
     let w = Arc::new(ClusterWindows::with_clock_and_cap(monotonic_clock(), cap));
     let stop = Arc::new(AtomicBool::new(false));
@@ -580,7 +609,9 @@ fn qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exa
             n - 1_000_000 * (b + 1)
         }));
     }
-    // rule reloads and sweeps on every cluster, and reads of the statistics, all the while
+    // FLIPPED (integration): the reloader called `set_horizon` (a rule reload resized the
+    // horizon), which no longer exists: rule reloads do not touch the windows now. It keeps what
+    // still contends for the shard locks: sweeps of every cluster and reads of the statistics.
     let reload = {
         let w = w.clone();
         let stop = stop.clone();
@@ -588,15 +619,12 @@ fn qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exa
             let mut i = 0u64;
             while !stop.load(Ordering::SeqCst) {
                 i += 1;
-                for c in (1..=12u128).chain([0xB0B]) {
-                    w.set_horizon(
-                        Uuid::from_u128(c),
-                        if i.is_multiple_of(2) { 120 } else { 2_400 },
-                    );
-                }
+                w.sweep();
                 if i.is_multiple_of(5) {
-                    w.sweep();
                     let _ = w.stats();
+                    for c in (1..=12u128).chain([0xB0B]) {
+                        let _ = w.cluster_stats(Uuid::from_u128(c));
+                    }
                 }
             }
         })
@@ -638,7 +666,7 @@ fn qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exa
         assert_eq!(
             w.cluster_stats(Uuid::from_u128(c)),
             (80, 0),
-            "quiet cluster {c} keeps its 80 series and trimmed none"
+            "quiet cluster {c} keeps its 80 series and refused none"
         );
     }
     let (hot_count, hot_trimmed) = w.cluster_stats(hot);
@@ -648,7 +676,7 @@ fn qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exa
     );
     assert!(
         hot_trimmed > 0,
-        "the burst reached the cap ({bursts} pushes)"
+        "the burst reached the cap and its new series were refused ({bursts} pushes)"
     );
     let stats = w.stats();
     assert_eq!(
@@ -657,7 +685,7 @@ fn qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exa
         "the counter and the maps agree"
     );
     eprintln!(
-        "qa421 stress: slowest single push on a quiet cluster during the burst: {worst:?}; hot cluster: {hot_count} held, {hot_trimmed} trimmed after {bursts} new series (debug build)"
+        "qa421 stress: slowest single push on a quiet cluster during the burst: {worst:?}; hot cluster: {hot_count} held, {hot_trimmed} refused after {bursts} new series (debug build)"
     );
     assert!(
         worst < std::time::Duration::from_secs(5),
@@ -665,30 +693,28 @@ fn qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exa
     );
 }
 
-/// A rule reload (`set_horizon`, longer then shorter, again and again) while a series is written
-/// without a pause must never cost it its window: no `None` after the warm-up. The windows are
-/// swept by the longer horizon with the OLD retention first, which is right only for series that
-/// are really idle.
+/// FLIPPED (integration), was `qa_set_horizon_during_pushes_never_drops_a_live_series`: QA raced
+/// rule reloads (`set_horizon`, longer then shorter, again and again) against a series that is
+/// written without a pause. The horizon and its setter are gone (the idle retention is the fixed
+/// 600 s and a rule reload no longer touches the windows), so the race that remains is the
+/// sweeps (the evaluator loop's and the shard's) against the pushes: a live series must never
+/// lose its window, no `None` after the warm-up. The sweeper thread does not move the clock (the
+/// pusher moves it 5 ms per sample), so a slow pusher thread cannot make the series idle.
 #[test]
-fn qa_set_horizon_during_pushes_never_drops_a_live_series() {
+fn qa_sweeps_racing_the_pushes_never_drop_a_live_series() {
     let (clk, t) = fixed_clock(1_000_000);
     let w = Arc::new(ClusterWindows::with_clock_and_cap(clk, 1_000));
     let stop = Arc::new(AtomicBool::new(false));
-    let reloader = {
+    let sweeper = {
         let w = w.clone();
         let stop = stop.clone();
-        let t = t.clone();
         std::thread::spawn(move || {
-            let mut i = 0i64;
+            let mut sweeps = 0u64;
             while !stop.load(Ordering::SeqCst) {
-                i += 1;
-                w.set_horizon(Uuid::from_u128(1), if i % 2 == 0 { 120 } else { 3_600 });
-                // the clock moves between reloads, and sweeps happen
-                t.fetch_add(7, Ordering::SeqCst);
-                if i % 3 == 0 {
-                    w.sweep();
-                }
+                w.sweep();
+                sweeps += 1;
             }
+            sweeps
         })
     };
     let mut gaps = 0;
@@ -700,8 +726,9 @@ fn qa_set_horizon_during_pushes_never_drops_a_live_series() {
         }
     }
     stop.store(true, Ordering::SeqCst);
-    reloader.join().unwrap();
-    assert_eq!(gaps, 0, "a live series lost its window to a rule reload");
+    let sweeps = sweeper.join().unwrap();
+    assert!(sweeps > 0, "the sweeper ran");
+    assert_eq!(gaps, 0, "a live series lost its window to a sweep");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -730,7 +757,7 @@ async fn qa_a_watcher_beats_again_every_interval_not_only_once() {
         started.elapsed() >= PRESENCE_INTERVAL / 2,
         "the beats are an interval apart"
     );
-    watch.abort();
+    drop(watch); // the handle is an `AbortOnDrop` (it had `.abort()` as a bare JoinHandle)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -757,10 +784,12 @@ fn qa_a_peer_is_alive_for_less_than_three_beats_exactly() {
 
 #[test]
 fn qa_a_push_sweeps_the_shard_exactly_when_the_interval_has_passed() {
-    let (clk, t) = fixed_clock(1_000_000);
+    // FLIPPED (integration): the expiry is strict (idle EXACTLY 600 000 ms is still alive), so A
+    // is written at 999_999: at 1_600_000 it is idle 600_001 ms, the first moment it is gone.
+    let (clk, t) = fixed_clock(999_999);
     let w = ClusterWindows::with_clock_and_cap(clk, 100);
     let cluster = Uuid::from_u128(1);
-    push(&w, 1, 1, 1.0, "s", 1); // A, written at 1_000_000; the shard's last sweep is that time
+    push(&w, 1, 1, 1.0, "s", 1); // A, written at 999_999; the shard's last sweep is that time
     t.store(1_570_000, Ordering::SeqCst);
     push(&w, 1, 2, 1.0, "s", 1); // B: a sweep (570 s since the last), A is 570 s idle: alive
     assert_eq!(w.cluster_stats(cluster).0, 2);
@@ -768,7 +797,7 @@ fn qa_a_push_sweeps_the_shard_exactly_when_the_interval_has_passed() {
     push(&w, 1, 3, 1.0, "s", 1); // C: 29 999 ms since the sweep: none
     assert_eq!(w.cluster_stats(cluster).0, 3, "no sweep 29 999 ms after");
     t.store(1_600_000, Ordering::SeqCst);
-    push(&w, 1, 4, 1.0, "s", 1); // D: exactly 30 000 ms since the sweep, A is idle 600 000 ms
+    push(&w, 1, 4, 1.0, "s", 1); // D: exactly 30 000 ms since the sweep, A is idle 600 001 ms
     assert!(
         w.samples_of(cluster, &series(1)).is_empty(),
         "the sweep is due at exactly the interval and dropped A"
