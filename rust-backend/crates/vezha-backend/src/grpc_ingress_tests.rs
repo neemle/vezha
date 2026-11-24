@@ -69,6 +69,7 @@ mod enrolment_audit_tests;
 mod geo_fail_closed_tests;
 mod geo_refresh_tests;
 mod ingest_mode_tests;
+mod ip_stick_tests;
 mod message_limits_tests;
 mod policy_refresh_tests;
 mod qa_vezha161;
@@ -173,7 +174,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "handshake_matrix / handshake_licence_matrix / handshake_geo_matrix / telemetry_acceptance / handshake_policy_refresh",
-        "SEVERITY MEDIUM (was HIGH: VEZHA-160 enforces the INGEST MODE at the hub, see `ingest_mode_tests`: the hub records the mode it tells at the hello and at every 30 s refresh, and while it is not Active the stream's telemetry is neither stored nor published to Redis / NATS, so not written to the metrics database either, and is counted in `vezha_telemetry_ingest_mode_dropped_total{reason}`; heartbeats, events and command results still pass, and the same stream is stored again at the refresh that says Active. What is left is listed here). (a) Admission, registration and commands are NOT gated: a paused, unlicensed, ignored or geo-blocked agent is admitted, registered and still receives commands; only its telemetry is dropped. (b) The owner's IP mismatch policy Reject / Ignore, the server's pinned IP and `ip_stick_mode` are only TOLD to the agent: a pinned server reached from another IP is admitted and `last_ip` follows it, `ip_stick_mode` is never read, and RejectionReason IP_MISMATCH_REJECTED and IgnoreReason IP_MISMATCH are never produced (owner policy semantics, not decided; INVALID_CERT was delivered by VEZHA-176 and CLUSTER_DISABLED by VEZHA-163). (c) The enforcement follows the 30 s refresh: a change in the database takes effect on a live stream at its next refresh (up to 30 s), the hello's value before that. (d) The telemetry of a server whose licence expired or that is ignored is no longer stored server-side (BR-013 / BR-014), and the last sample the hub held before the mode changed stays as the server's latest until the stream ends. Proof: snapshots and test (VEZHA-160)",
+        "SEVERITY MEDIUM (was HIGH: VEZHA-160 enforces the INGEST MODE at the hub, see `ingest_mode_tests`: the hub records the mode it tells at the hello and at every 30 s refresh, and while it is not Active the stream's telemetry is neither stored nor published to Redis / NATS, so not written to the metrics database either, and is counted in `vezha_telemetry_ingest_mode_dropped_total{reason}`; heartbeats, events and command results still pass, and the same stream is stored again at the refresh that says Active. What is left is listed here). (a) Admission, registration and commands are NOT gated: a paused, unlicensed, ignored or geo-blocked agent is admitted, registered and still receives commands; only its telemetry is dropped. (b) The OWNER's IP mismatch policy Reject / Ignore (`app_users.ip_mismatch_policy`) is only TOLD to the agent, and RejectionReason IP_MISMATCH_REJECTED is never produced (owner policy semantics, not decided). FLIPPED by VEZHA-1 (an orchestrator default pending the owner's veto, TESTING.md section VEZHA-1): the SERVER's `ip_stick_mode` is read. With it off and a pinned address, a hello and a 30 s refresh from another effective address are told and held to Ignore with IgnoreReason IP_MISMATCH (the licence untouched, `ip_stick_tests`); with it on (the default) the new address is accepted and pinned, which is also the way an admin re-accepts a server that moved (INVALID_CERT was delivered by VEZHA-176 and CLUSTER_DISABLED by VEZHA-163). (c) The enforcement follows the 30 s refresh: a change in the database takes effect on a live stream at its next refresh (up to 30 s), the hello's value before that. (d) The telemetry of a server whose licence expired or that is ignored is no longer stored server-side (BR-013 / BR-014), and the last sample the hub held before the mode changed stays as the server's latest until the stream ends. Proof: snapshots and test (VEZHA-160)",
     ),
     (
         "handshake_geo_matrix / handshake_matrix",
@@ -5182,11 +5183,15 @@ async fn render_hello_effects(world: &World, server: Uuid) -> String {
 /// Puts the row back to the state before a hello: `last_seen_at` is reset to a long-past marker
 /// (not NULL: since VEZHA-158 a server without a secret that was NEVER seen is refused, and the
 /// legacy rows of these tests must stay admissible). The render of the effects and `said` count a
-/// row as stamped only when `last_seen_at` is after 2001.
+/// row as stamped only when `last_seen_at` is after 2001. Since VEZHA-1 a hello of a server whose
+/// `ip_stick_mode` is on pins the address it came from, so the pinned address goes back to its seed
+/// too (`203.0.113.50` for the `s_pinned*` servers, none for the others): the rows of a matrix
+/// that share a server do not see each other's address in their Welcome.
 async fn reset_server_row(world: &World, server: Uuid) {
     world
         .exec(&format!(
-            "UPDATE servers SET agent_version = NULL, arch = 'seed-arch', last_ip = NULL, has_gui = NULL, last_seen_at = TIMESTAMPTZ '2000-01-01' WHERE id = '{server}'"
+            "UPDATE servers SET agent_version = NULL, arch = 'seed-arch', last_ip = NULL, has_gui = NULL, last_seen_at = TIMESTAMPTZ '2000-01-01', \
+             pinned_ip = CASE WHEN name LIKE 's\\_pinned%' THEN '203.0.113.50' ELSE '' END WHERE id = '{server}'"
         ))
         .await;
 }
@@ -5452,7 +5457,7 @@ async fn handshake_matrix() {
             hello_row(
                 w,
                 &ingress,
-                "same, ip_stick_mode = false on the server (the column is not read by the ingress)",
+                "same, ip_stick_mode = false on the server (VEZHA-1: the column is read: the pinned address is not the effective one, so the hello is told Ignore with IP_MISMATCH)",
                 "s_pinned_reject",
                 with_ip("s_pinned_reject", "198.51.100.9"),
                 &[],
@@ -5631,9 +5636,9 @@ async fn handshake_licence_matrix() {
         "gRPC AgentControl: the policy in the Welcome for every licence and server state\n\
          (hello of a legacy agent, loopback, no GeoIP). `ingest` Ignore tells the agent to\n\
          stop sending telemetry; the ingress itself keeps accepting it (see telemetry_acceptance).\n\
-         The proto also declares IgnoreReason IP_MISMATCH and RejectionReason\n\
-         IP_MISMATCH_REJECTED / CLUSTER_DISABLED: none of them is ever produced (INVALID_CERT is,\n\
-         for every identity refusal: see handshake_identity_matrix).\n\n{}",
+         The proto also declares RejectionReason IP_MISMATCH_REJECTED, which is never produced\n\
+         (INVALID_CERT is, for every identity refusal: see handshake_identity_matrix; CLUSTER_DISABLED\n\
+         since VEZHA-163; IgnoreReason IP_MISMATCH since VEZHA-1, see ip_stick_tests).\n\n{}",
         rows.join("\n\n")
     );
     record("handshake_licence_matrix", &world.norm().text(&text));

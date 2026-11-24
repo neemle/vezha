@@ -541,6 +541,30 @@
           "activeLicenseId": {"type": "string", "format": "uuid", "nullable": true, "description": "The id of that licence; null when none is in force."}
         }
       },
+      "AdminServerRowResponse": {
+        "type": "object",
+        "required": ["id", "name", "clusterId", "clusterName", "ownerId", "ownerEmail", "platformPaused", "ipStickMode", "ingestMode", "activeSshSession", "activeVncSession", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "alias": {"type": "string", "nullable": true},
+          "hostname": {"type": "string", "nullable": true},
+          "os": {"type": "string", "nullable": true},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "clusterName": {"type": "string"},
+          "ownerId": {"type": "string", "format": "uuid"},
+          "ownerEmail": {"type": "string"},
+          "platformPaused": {"type": "boolean"},
+          "ipStickMode": {"type": "boolean", "description": "true (the default): the server may change its address and the new one is accepted and pinned. false: once an address is pinned, a hello or a policy refresh from another address is ignored (IGNORE_REASON_IP_MISMATCH) and the licence is untouched; turning it back to true accepts the new address."},
+          "ingestMode": {"type": "string"},
+          "activeLicenseLevel": {"type": "string", "nullable": true},
+          "activeLicenseId": {"type": "string", "format": "uuid", "nullable": true},
+          "licenseDaysRemaining": {"type": "integer", "format": "int64", "nullable": true},
+          "activeSshSession": {"type": "boolean"},
+          "activeVncSession": {"type": "boolean"},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
       "AdminDashboardSnapshotResponse": {
         "type": "object",
         "required": ["totalUsers", "totalCustomers", "totalClusters", "totalServers", "onlineServers", "serversByLicense", "activeTerminalSessions", "activeVncSessions"],
@@ -1403,6 +1427,23 @@
         "tags": ["Platform Admin"],
         "responses": {
           "200": {"description": "Cluster list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AdminClusterDetailResponse"}}}}}
+        }
+      }
+    },
+    "/api/platform-admin/servers": {
+      "get": {
+        "summary": "List all servers with cluster, customer and licence (admin only)",
+        "description": "Sorted by server name ascending unless `sort` / `order` say otherwise. The sort is a whitelist; ties are broken by the server name and then the server id (ascending), so the order is stable.",
+        "tags": ["Platform Admin"],
+        "parameters": [
+          {"name": "ownerId", "in": "query", "required": false, "schema": {"type": "string", "format": "uuid"}, "description": "Only the servers of the clusters this customer owns"},
+          {"name": "clusterId", "in": "query", "required": false, "schema": {"type": "string", "format": "uuid"}, "description": "Only the servers of this cluster"},
+          {"name": "sort", "in": "query", "required": false, "schema": {"type": "string", "enum": ["customer", "cluster", "name"], "default": "name"}, "description": "What the list is sorted by: the customer (the owner's e-mail), the cluster's name or the server's name"},
+          {"name": "order", "in": "query", "required": false, "schema": {"type": "string", "enum": ["asc", "desc"], "default": "asc"}, "description": "The direction of the sort"}
+        ],
+        "responses": {
+          "200": {"description": "Server list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AdminServerRowResponse"}}}}},
+          "400": {"description": "Code 0x00080097: sort is not customer, cluster or name, or order is not asc or desc (the text names the parameter, never the value). An ownerId or clusterId that is not a UUID is also a 400", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },

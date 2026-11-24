@@ -96,6 +96,9 @@ pub(crate) const ERR_PEER_PLATFORM_ADMIN: u64 = 0x00080042;
 pub(crate) const ERR_ROLE_CHANGE_TASK_FAILED: u64 = 0x00080043;
 /// 400: the customer list's `from` or `to` is not an RFC 3339 date-time (strict; empty = no filter; VEZHA-193).
 pub(crate) const ERR_CUSTOMER_LIST_BOUND_INVALID: u64 = 0x00080096;
+/// 400: the admin servers list's `sort` is not customer / cluster / name, or its `order` is not
+/// asc / desc (VEZHA-1); the text names the parameter and never echoes the value.
+pub(crate) const ERR_ADMIN_SERVER_SORT_INVALID: u64 = 0x00080097;
 
 // ---------------------------------------------------------------------------------------------
 // 0x000B: remote-control sessions (VEZHA-146)

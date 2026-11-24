@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 #[cfg(test)]
 mod admin_server_licence_tests;
+mod admin_server_sort;
 #[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
@@ -155,6 +156,7 @@ mod ingress_guard_tests;
 mod integrity_input;
 #[cfg(test)]
 mod integrity_input_tests;
+mod ip_stick;
 mod licence_resolver;
 #[cfg(test)]
 mod licence_resolver_tests;
@@ -2001,6 +2003,10 @@ struct AdminClusterQuery {
 struct AdminServerQuery {
     owner_id: Option<String>,
     cluster_id: Option<String>,
+    /// `customer` | `cluster` | `name` (VEZHA-1); absent = by name
+    sort: Option<String>,
+    /// `asc` | `desc` (VEZHA-1); absent = ascending
+    order: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -11837,13 +11843,16 @@ async fn list_admin_servers(
 
     let owner_id = query.owner_id.as_deref();
     let cluster_id = query.cluster_id.as_deref();
+    // the whitelist (VEZHA-1): the raw values go no further than this call
+    let sort =
+        admin_server_sort::AdminServerSort::parse(query.sort.as_deref(), query.order.as_deref())?;
 
     let Json(mut rows) = if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
-        list_admin_servers_db(client, owner_id, cluster_id).await?
+        list_admin_servers_db(client, owner_id, cluster_id, sort).await?
     } else {
-        list_admin_servers_in_memory(state.clone(), owner_id, cluster_id).await?
+        list_admin_servers_in_memory(state.clone(), owner_id, cluster_id, sort).await?
     };
 
     // The live sessions come from the hub of THIS node, whatever the store (VEZHA-93).
@@ -11872,6 +11881,7 @@ async fn list_admin_servers_db(
     client: &tokio_postgres::Client,
     owner_id: Option<&str>,
     cluster_id: Option<&str>,
+    sort: admin_server_sort::AdminServerSort,
 ) -> Result<Json<Vec<AdminServerRow>>, ApiError> {
     let owner_uuid = parse_optional_uuid(owner_id)?;
     let cluster_uuid = parse_optional_uuid(cluster_id)?;
@@ -11889,8 +11899,9 @@ async fn list_admin_servers_db(
          JOIN clusters c ON c.id = s.cluster_id \
          JOIN app_users u ON u.id = c.owner_id \
          {} \
-         ORDER BY s.name ASC",
-        where_clause
+         {}",
+        where_clause,
+        sort.order_by_sql()
     );
 
     let rows = client
@@ -12056,6 +12067,7 @@ async fn list_admin_servers_in_memory(
     state: Arc<AppState>,
     owner_id: Option<&str>,
     cluster_id: Option<&str>,
+    sort: admin_server_sort::AdminServerSort,
 ) -> Result<Json<Vec<AdminServerRow>>, ApiError> {
     let owner_uuid = parse_optional_uuid(owner_id)?;
     let cluster_uuid = parse_optional_uuid(cluster_id)?;
@@ -12106,7 +12118,7 @@ async fn list_admin_servers_in_memory(
         });
     }
 
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows.sort_by(|a, b| sort.compare(a, b));
     Ok(Json(rows))
 }
 

@@ -104,10 +104,14 @@ impl World {
     /// The licence fields of `server`'s row in the list the route builds (all servers, no filter
     /// but the cluster).
     async fn shown(&self, server: Uuid) -> Shown {
-        let Json(rows) =
-            list_admin_servers_db(&self.client, None, Some(&self.cluster_id.to_string()))
-                .await
-                .unwrap_or_else(|_| panic!("the server list failed"));
+        let Json(rows) = list_admin_servers_db(
+            &self.client,
+            None,
+            Some(&self.cluster_id.to_string()),
+            Default::default(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the server list failed"));
         let row = rows
             .iter()
             .find(|r| r.id == server.to_string())
@@ -381,9 +385,14 @@ async fn a_server_with_licences_in_force_is_listed_as_it_was_the_newest_assignme
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_server_without_any_assignment_and_the_empty_list_are_unchanged() {
     let w = World::new().await;
-    let Json(empty) = list_admin_servers_db(&w.client, None, Some(&w.cluster_id.to_string()))
-        .await
-        .unwrap_or_else(|_| panic!("the server list failed"));
+    let Json(empty) = list_admin_servers_db(
+        &w.client,
+        None,
+        Some(&w.cluster_id.to_string()),
+        Default::default(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the server list failed"));
     assert!(empty.is_empty());
     let bare = w.server("bare").await;
     assert!(is_none(&w.shown(bare).await));

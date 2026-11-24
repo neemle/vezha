@@ -4,4 +4,4 @@ GET /swagger/v1/swagger.json
 200 OK
 content-type: application/json; charset=utf-8
 
-<body not recorded: 103626 bytes after LF normalisation, sha256 b68643bc27b51e0bbc9987aa0f35b66866922858b5898470b8256ff9e6f3bdcb>
+<body not recorded: 107022 bytes after LF normalisation, sha256 0af1b8dd2072240c9a60ad627b67bba007e63ba8358951d0f364e2af6f3e34ac>

@@ -112,6 +112,7 @@ mod s2_vezha80;
 mod s2_vezha84;
 mod s2_vezha88;
 mod s2_vezha91;
+mod vezha1_sort;
 mod vezha82;
 
 const SUITE_NAME: &str = "platform_admin";
