@@ -332,7 +332,7 @@ async fn a_hello_proof_is_no_mint_proof_a_mint_proof_is_no_hello_proof_and_odd_s
 
     // shapes: signed correctly over the odd text, refused for the text alone
     let upper = "AB".repeat(16);
-    let separator = format!("{}|{}", &"cd".repeat(7), "cd".repeat(8));
+    let separator = format!("{}|{}", "cd".repeat(7), "cd".repeat(8));
     for (label, odd_nonce) in [
         ("an upper case nonce", upper.clone()),
         ("a nonce of 31 characters", "a".repeat(31)),

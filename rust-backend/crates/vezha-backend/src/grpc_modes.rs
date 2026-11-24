@@ -5066,18 +5066,17 @@ async fn resolve_admission(
     // secret becomes the current one and the old one is retired. A promotion that finds nothing to
     // promote (the pending secret expired or was replaced since the proof was checked) refuses
     // the hello like a wrong proof; the agent's old secret, if it was not retired, is still good.
-    if let HelloIdentity::ProvenPending(secret) = &identity {
-        if !identity_rotation::promote(db, server_id, secret, identity_rotation::Via::Hello).await?
-        {
-            log_identity_refusal(
-                &UNKNOWN_SERVER_HELLO_WARN,
-                std::time::Instant::now(),
-                UNKNOWN_SERVER_HELLO_WARN_WINDOW,
-                server_id,
-                IdentityCause::ProofMismatch,
-            );
-            return Ok((None, identity_refusal()));
-        }
+    if let HelloIdentity::ProvenPending(secret) = &identity
+        && !identity_rotation::promote(db, server_id, secret, identity_rotation::Via::Hello).await?
+    {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            IdentityCause::ProofMismatch,
+        );
+        return Ok((None, identity_refusal()));
     }
     // The policy (licence, pause, geo blocks) is decided BEFORE the hello is written to the
     // server row: a hello refused because its geo check cannot be made (VEZHA-161) leaves no
