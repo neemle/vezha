@@ -388,6 +388,10 @@ pub(crate) enum Env {
     /// connected to the hub) with `NATS_URL` pointing at an in-process NATS server that answers
     /// nothing: the upgrade route hands the command to NATS, and the test reads what was published.
     NatsAgentBinary,
+    /// (VEZHA-151 stage 2) As `NatsAgentBinary`, but the NATS server announces a `max_payload` of
+    /// 16 bytes: the real client refuses every publish, so the relay (`0x000D000B`) and the
+    /// upgrade's own publish fail on every route.
+    NatsPayloadCap,
     /// (VEZHA-48) The agent of the fixture's `server_id` is connected to the hub
     /// THROUGH THE REAL INGRESS gRPC SERVER (`fake_agent`: hello / welcome, then
     /// commands answered by the script, tunnel bytes and telemetry both ways),
@@ -1038,6 +1042,9 @@ async fn start_stubs(env: Env) -> Stubs {
         Env::NatsAgentBinary => {
             stubs.nats = Some(NatsStub::start().await);
         }
+        Env::NatsPayloadCap => {
+            stubs.nats = Some(NatsStub::start_with_max_payload(16).await);
+        }
         _ => {}
     }
     stubs
@@ -1072,7 +1079,7 @@ fn builder_for(env: Env, dirs: &TestDirs, stubs: &Stubs) -> crate::http_harness:
             let nats = stubs.nats.as_ref().expect("the NATS stub was started");
             builder.config_value("NATS_URL", &nats.url())
         }
-        Env::NatsAgentBinary => {
+        Env::NatsAgentBinary | Env::NatsPayloadCap => {
             let nats = stubs.nats.as_ref().expect("the NATS stub was started");
             builder
                 .agent_binary_dir(&dirs.agents)
@@ -1394,6 +1401,9 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 MailMode::Hang => "accepts the connection and never answers",
             }
         )],
+        Env::NatsPayloadCap => vec![
+            "agent relay: the agent binary is installed, NATS_URL points at an in-process NATS server that announces a max_payload of 16 bytes (every publish is refused by the client), no agent is connected to the hub".to_string(),
+        ],
         Env::NatsAgentBinary => vec![
             "agent relay: the agent binary is installed, NATS_URL points at an in-process NATS server that answers nothing, no agent is connected to the hub".to_string(),
         ],

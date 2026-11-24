@@ -64,6 +64,8 @@ struct Shared {
     responders: Mutex<Vec<(String, Responder)>>,
     next_conn: AtomicU64,
     port: u16,
+    /// The `max_payload` the INFO line announces (a client refuses a larger publish itself).
+    max_payload: usize,
 }
 
 pub(crate) struct NatsStub {
@@ -142,8 +144,8 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream) {
     let info = format!(
         "INFO {{\"server_id\":\"STUB\",\"server_name\":\"stub\",\"version\":\"2.10.20\",\
          \"proto\":1,\"go\":\"go1.22\",\"host\":\"127.0.0.1\",\"port\":{},\"headers\":true,\
-         \"max_payload\":1048576,\"client_id\":{conn},\"client_ip\":\"127.0.0.1\"}}\r\n",
-        shared.port
+         \"max_payload\":{},\"client_id\":{conn},\"client_ip\":\"127.0.0.1\"}}\r\n",
+        shared.port, shared.max_payload
     );
     let _ = tx.send(info.into_bytes());
 
@@ -210,6 +212,12 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream) {
 
 impl NatsStub {
     pub(crate) async fn start() -> NatsStub {
+        Self::start_with_max_payload(1_048_576).await
+    }
+
+    /// A stub that announces `max_payload` bytes as the largest publish it takes: the real client
+    /// refuses a bigger one itself (the publish failure `0x000D000B`, VEZHA-151 stage 2).
+    pub(crate) async fn start_with_max_payload(max_payload: usize) -> NatsStub {
         let (listener, addr) = bind_loopback("NATS").await;
         let port = addr.port();
         let shared = Arc::new(Shared {
@@ -218,6 +226,7 @@ impl NatsStub {
             responders: Mutex::new(Vec::new()),
             next_conn: AtomicU64::new(1),
             port,
+            max_payload,
         });
         let accept_shared = shared.clone();
         let task = accept_loop(listener, move |stream| {

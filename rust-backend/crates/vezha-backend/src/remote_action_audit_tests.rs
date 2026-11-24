@@ -11,7 +11,7 @@
 
 /// How a handler leaves its row.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Writer {
+pub(crate) enum Writer {
     /// `audit_server_write` after `if result.0.success`: the agent ACCEPTED (`success: true`).
     AfterAccepted,
     /// `run_agent_json_command_audited`: accepted, no-op and unknown-outcome rules of VEZHA-211.
@@ -23,7 +23,7 @@ enum Writer {
 }
 
 /// (handler, how it writes, the audit actions it writes).
-const AUDITED: &[(&str, Writer, &[&str])] = &[
+pub(crate) const AUDITED: &[(&str, Writer, &[&str])] = &[
     // service control (VEZHA-142)
     (
         "control_service",
@@ -108,7 +108,7 @@ const AUDITED: &[(&str, Writer, &[&str])] = &[
 
 /// Handlers that reach an agent and write no audit row, each with the reason. A change of a
 /// reason is an owner decision (TESTING.md, VEZHA-142), not an edit of this table.
-const ALLOWED_WITHOUT_ROW: &[(&str, &str)] = &[
+pub(crate) const ALLOWED_WITHOUT_ROW: &[(&str, &str)] = &[
     // reads: they change nothing on the host
     ("forensic_status", "read: report progress"),
     ("forensic_fetch", "read: a chunk of the finished report"),
