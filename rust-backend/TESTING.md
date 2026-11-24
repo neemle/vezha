@@ -12578,7 +12578,28 @@ What STILL owes: the relay's flush failure `0x000D000A` (the real client's `flus
 locally: not reachable, see `nats_command_error_tests`); a NATS SUBSCRIBE failure through a route (the app's client
 reconnects: only the function-level test with a closed client drives it); the dropped waiter on EVERY route (one route is
 driven by `an_agent_that_disconnects_mid_command_answers_at_once_with_the_waiter_dropped_502`; the arm is the hub's and
-shared). Coverage (`cargo llvm-cov`, LLVM regions stand for branches): see the numbers in the report of the stage.
+shared).
+
+Coverage (`cargo llvm-cov`, per-line `DA` counts of `main.rs`; stable has no branch counters, so lines stand in; 'before'
+= the existing tests selected by the filters `nats_command_error_tests` (plain) and `upgrade control_service integrity
+forensic container prune a_command_to_an_agent a_silent_agent an_agent_that_disconnects` (63 DB tests), NOT the whole
+tier: the snapshot case runners were not in it, so 'before' understates the old coverage; 'after' = before + the new
+tests):
+
+| Function (lines of the hunk) | before | after | Uncovered after |
+|---|---|---|---|
+| `agent_transport_error` | 8/8 | 8/8 | none |
+| `hub_command_error` | 17/17 | 17/17 | none |
+| `execute_agent_command` / `_local` | 14/14, 19/19 | same | none |
+| `execute_command_via_nats` | 44/46 | 44/46 | 21236 = the flush failure `0x000D000A` (untestable, above); 21256 = the forged-reply `continue` of VEZHA-210 (not this ticket) |
+| `upgrade_agent`, transport hunk (the dispatch) | 14/16 | **16/16** | none (the publish failure and the no-agent line were the two uncovered) |
+| `upgrade_agent`, whole function | 64/117 | 66/117 | the in-memory-store branch (never used by the DB tier) and the signature read error: not this ticket |
+
+The helpers were already reached by the existing tests; what the stage added is the proof that each arm is asserted (the
+unit tests and the matrix), which the mutants below measure. VEZHA-198's `control_service`: 34/51 lines with the new
+tests (0/51 in the 'before' set only because it contains no service-control test); the 17 uncovered lines are the DORMANT
+agent round trip and audit write behind `SERVICE_CONTROL_NOT_IMPLEMENTED` (decision above): not executed while the switch
+is on, named here instead of padded.
 
 ## VEZHA-198 BERSERK (run 2): role gating in the UI, the service-control 501, swagger and spec, the VEZHA-104 route table
 
@@ -12721,6 +12742,9 @@ log, re-record the snapshots (the sentence under "Owner work"). Swagger: `swagge
 (`server_role_gate_tests.rs`) was checked and is meaningful: it asserts the 403 code AND text of the service-control route
 against the source and the 501 code and text against `codes.rs` and `main.rs`; the 501 is also asserted live by the tests
 above, so the document and the answer cannot drift apart unnoticed.
+
+Rust coverage of `control_service` (lines, `cargo llvm-cov`, see the table under VEZHA-151): 34/51 with the new tests;
+the 17 uncovered lines are exactly the dormant round trip and audit write behind the switch.
 
 **Frontend** (`frontend/src/app/features/services/service-list.roles.spec.ts`, 31 tests; one case added to
 `container-list.roles.spec.ts`): `canControl` for Owner / Admin / Manager / Viewer / platform admin / legacy grant holder
