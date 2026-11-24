@@ -123,4 +123,48 @@ describe('PlatformAdminService', () => {
       req.flush(null);
     });
   });
+
+  describe('getAdminServers', () => {
+    const paramsOf = (url: string, ...keys: string[]) => {
+      const req = httpTesting.expectOne((r) => r.url === url);
+      expect(req.request.method).toBe('GET');
+      const p = req.request.params;
+      req.flush([]);
+      return Object.fromEntries(keys.map((k) => [k, p.get(k)])) as Record<string, string | null>;
+    };
+    const url = '/api/platform-admin/servers';
+    const KEYS = ['ownerId', 'clusterId', 'sort', 'order'];
+
+    it('sends no query params without arguments (existing callers unchanged)', () => {
+      service.getAdminServers().subscribe();
+
+      const req = httpTesting.expectOne(url);
+      expect(req.request.params.keys()).toEqual([]);
+      req.flush([]);
+    });
+
+    it('keeps the ownerId and clusterId filters', () => {
+      service.getAdminServers('o1', 'c1').subscribe();
+
+      expect(paramsOf(url, ...KEYS)).toEqual({
+        ownerId: 'o1', clusterId: 'c1', sort: null, order: null,
+      });
+    });
+
+    it('sends sort and order exactly as given', () => {
+      service.getAdminServers(undefined, undefined, 'customer', 'desc').subscribe();
+
+      expect(paramsOf(url, ...KEYS)).toEqual({
+        ownerId: null, clusterId: null, sort: 'customer', order: 'desc',
+      });
+    });
+
+    it('sends the filters together with a sort', () => {
+      service.getAdminServers('o1', 'c1', 'cluster', 'asc').subscribe();
+
+      expect(paramsOf(url, ...KEYS)).toEqual({
+        ownerId: 'o1', clusterId: 'c1', sort: 'cluster', order: 'asc',
+      });
+    });
+  });
 });

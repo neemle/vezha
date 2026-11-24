@@ -11,6 +11,8 @@ import {
   IssueLicenseToServerDto,
   CustomerListResponse,
   AdminServerRow,
+  AdminServerSortKey,
+  AdminServerSortOrder,
   ServerLicenseAssignment,
   CancelLicenseDto,
   ServerDiskUsage,
@@ -207,10 +209,15 @@ export class PlatformAdminService {
   getAdminServers(
     ownerId?: string,
     clusterId?: string,
+    sort?: AdminServerSortKey,
+    order?: AdminServerSortOrder,
   ): Observable<AdminServerRow[]> {
     let params = new HttpParams();
     if (ownerId) params = params.set('ownerId', ownerId);
     if (clusterId) params = params.set('clusterId', clusterId);
+    // no sort => no params: the backend default (by server name) applies
+    if (sort) params = params.set('sort', sort);
+    if (order) params = params.set('order', order);
     return this.api.get<AdminServerRow[]>(
       `${this.basePath}/servers`,
       params,

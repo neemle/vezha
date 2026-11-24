@@ -34,9 +34,21 @@
         [nzScroll]="{ x: '1500px' }">
         <thead>
           <tr>
-            <th>{{ 'admin.alias' | translate }}</th>
-            <th>{{ 'admin.cluster' | translate }}</th>
-            <th>{{ 'admin.customer' | translate }}</th>
+            <th nzColumnKey="name"
+                [nzSortOrder]="sortOrderOf('name')"
+                (nzSortOrderChange)="onSortChange('name', $event)">
+              {{ 'admin.alias' | translate }}
+            </th>
+            <th nzColumnKey="cluster"
+                [nzSortOrder]="sortOrderOf('cluster')"
+                (nzSortOrderChange)="onSortChange('cluster', $event)">
+              {{ 'admin.cluster' | translate }}
+            </th>
+            <th nzColumnKey="customer"
+                [nzSortOrder]="sortOrderOf('customer')"
+                (nzSortOrderChange)="onSortChange('customer', $event)">
+              {{ 'admin.customer' | translate }}
+            </th>
             <th>{{ 'admin.status' | translate }}</th>
             <th>{{ 'admin.activeLicense' | translate }}</th>
             <th>{{ 'admin.daysLeft' | translate }}</th>
