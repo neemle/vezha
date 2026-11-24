@@ -3670,3 +3670,6 @@ mod tl111;
 // VEZHA-21: the in-memory window: the decisions are the same from either window; the horizon
 // follows the rules
 mod vezha21;
+
+// VEZHA-21 independent QA: the real run, telemetry -> incident -> restart of the evaluator
+mod qa421_pipeline;

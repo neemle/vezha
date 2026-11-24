@@ -15203,3 +15203,140 @@ mutation 12 changes was afterwards reshaped into a let-chain (clippy `collapsibl
    (the `alert_eval::tests` window tests would then run on the memory window only).
 7. Observation, not changed: the ticket text (and the BR-006 wording "looks back over the same window") describes a time window; the code never had one. If a TIME-based window (for example
    "average over the last cooldown seconds") is wanted, that is a new feature with new semantics, not this ticket.
+
+## VEZHA-21 QA (independent)
+
+Branch `run4-21-qa` (cut from `run4-21` at `2a0cbf96`). Verdict: **PASS WITH NOTES** (details and severities in "Findings"). No production code was changed: the 52 mutants below (numbered up to 58) were applied to
+the production files with a runtime switch (`VZ_MUT=n`, one build, the test binary run once per mutant) and the files were restored from copies afterwards (`git status`: only test files differ). New tests are in
+NEW files: `src/alert_window/tests/qa421.rs` (16 plain tests, wired by one `mod qa421;` line at the end of `alert_window/tests.rs`) and `src/alert_eval/tests/qa421_pipeline.rs` (1 DB test, one `mod` line in
+`alert_eval/tests.rs`). No existing test was changed, weakened or deleted.
+
+### The oracle was checked, not trusted
+
+`alert_window/legacy.rs::update_window_and_get_avg` was diffed against `git show 02254453:.../alert_eval.rs` (function body extracted from both and compared with `diff`): **identical, byte for byte**.
+`window_continues` (shared by the oracle and the new window, so the dev's differential tests cannot see a mutation of it) was diffed the same way against the pre-change function: **identical**. The rest of the old
+`evaluate` (the metric loop) was compared with `judge_message` by reading the diff: the loop body moved verbatim, only `update_window_and_get_avg(redis, ...)` became the `average` closure. One more oracle limitation
+found, not a drift: see F-2 (the old window itself read its ring back inexactly).
+
+### Mutants (production code; plain tier `alert_window:: vezha21:: alert_eval::` per mutant, 119 DB-tier evaluator tests for the DB rows)
+
+K = killed, E = equivalent (proved), S = survivor (a test was added that kills it, or the reason it cannot be killed is given). "dev" = killed by the dev's tests, "qa" = by a test added here.
+
+| # | mutation | result |
+|---|---|---|
+| 1 | `evaluate` passes a window size of 9 (`DEFAULT_WINDOW_SAMPLES - 1`) | K, DB tier only (see the DB row below) |
+| 2 | continuity: any larger `seq` continues (gap tolerated) | K dev (4 tests: gap / repeat / step back) |
+| 3 | continuity: the session is not compared | K dev (the `window_continues` tables) |
+| 4 | continuity: the `seq != 0` clause removed | E: a successor `stored + 1` is never 0 and `checked_add` is `None` at `u64::MAX` (the dev said so too) |
+| 5 | warm-up 3 -> 4 | K dev (20 tests) |
+| 6 | warm-up `min(3)` -> `max(3)` (windows of 1 and 2 never report) | K dev (25 tests) |
+| 7 | running sum: add the new sample, THEN subtract the evicted | **S in the dev's suite** (their values are on a 1/1024 grid, where any order is exact); K qa `qa_the_running_sum_is_bit_identical_to_an_independent_model_for_arbitrary_floats` |
+| 8 | running sum recomputed from the ring (`iter().sum()`) each push | **S in the dev's suite** (same reason); K qa (same test) |
+| 9 | full window: evict the NEWEST (`pop_back`) | K dev (8 tests) |
+| 10 | idle expiry at lookup `>=` -> `>` | K dev (`the_lookup_and_the_sweep_each_drop_a_series_at_the_exact_millisecond`) |
+| 11 | sweep keeps `<=` retention instead of `<` | K dev (same test) |
+| 12 | retention floor 600 s -> 60 s | K dev (11 tests) |
+| 13 | horizon `x 2` -> `x 3` | K dev (4) |
+| 14 | horizon minimum cooldown 60 -> 30 | K dev (2) |
+| 15 | horizon cap 3600 -> 7200 | K dev (2) |
+| 16 | horizon `x 2` -> `x 1` | K dev (3) |
+| 17 | `set_horizon` grow: apply the new retention, THEN sweep (an expired series comes back) | K dev (2) |
+| 18 | `set_horizon` shrink sweeps eagerly with the new retention | K dev (`a_shorter_horizon_drops_nothing_at_once_...`) |
+| 19 | push sweep interval `>=` -> `>` | **S in the dev's suite**; K qa `qa_a_push_sweeps_the_shard_exactly_when_the_interval_has_passed` |
+| 20 | a push never sweeps its shard | K dev (`a_push_sweeps_the_idle_series_of_its_shard_at_most_once_per_interval`) |
+| 21 | cap: `make_room` never makes room (`<` -> `<=`: the cap is exceeded) | K dev (5) |
+| 22 | eviction batch 1 % -> 2 % | K dev (2) |
+| 23 | no idle reclaim before evicting live series | K dev |
+| 24 | trim counter adds 1 instead of the batch | K dev |
+| 25 | trim warning not throttled (once a minute per shard) | **S in the dev's suite** (no test read the log); K qa `qa_the_trim_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster` |
+| 26 | all clusters share one shard (shared lock, shared map, shared cap) | K dev (3) |
+| 28 | poisoned mutex: `lock().unwrap()` instead of recovering | **S in the dev's suite**; K qa `qa_a_panic_while_a_shard_is_locked_does_not_stop_the_windows` (a clock that panics inside `set_horizon`, which calls it under the shard lock) |
+| 30 | non-finite: only NaN restarts the window, infinities do not | K dev (`differential_streams_with_non_finite_values_answer_alike`) |
+| 31 | `checked_add(1)` -> `wrapping_add(1)` | E: `u64::MAX + 1` wraps to 0 and the `seq != 0` clause (mutant 4 off) still refuses it; the two clauses guard each other (mutants 4 and 31 together would not be equivalent) |
+| 32 | receive timestamp is 0 instead of the clock | K dev (13) |
+| 33/34/35 | the series key ignores the server / the metric / the labels hash | K dev (23 / 18 / 17) |
+| 36 | window size clamp minimum 1 -> 2 | K dev (2) |
+| 37 | lookup never treats a series as expired (only sweeps do) | K dev (2) |
+| 38 | `is_expired` uses `abs()`: a clock that went back counts as idle | **S in the dev's suite**; K qa `qa_a_clock_that_goes_backwards_...` and `qa_extreme_clock_values_do_not_overflow` |
+| 39 | `set_horizon` equal-retention early return removed | E: with an equal retention the grow and shrink branches are not taken and the assignment writes the same value |
+| 40 | a changed `window_size` does not restart the series | K dev (3) |
+| 41 | presence: our own beat counts as a peer | K dev (2) |
+| 42 | presence log throttle `>=` -> `>` | K dev |
+| 43 | peer liveness `<` -> `<=` 30 s | **S in the dev's suite**; K qa `qa_a_peer_is_alive_for_less_than_three_beats_exactly` |
+| 44 | peer table bound 64 -> 100 000 | K dev |
+| 45 | presence interval 10 s -> 3600 s (the tick fires at once, so one beat still goes out) | **S in the dev's suite**; K qa `qa_a_watcher_beats_again_every_interval_not_only_once` (waits for the second beat, about 10 s) |
+| 46 | beat published on another subject | K dev |
+| 47 | presence log throttle removed (log on every beat) | K dev |
+| 48 | the run loop never calls `windows.sweep()` | **S, not killable from outside**: the call is inside `alert_eval::run` on a real 60 s `Instant`, and the windows are private to the task. Effect if it is lost: series of totally silent servers are reclaimed only by the next push into their cluster or by the cap; alerts are unaffected (lookups expire by themselves). Accepted, Low (F-5) |
+| 49 | `evaluate` does not call `set_horizon` | DB tier (see the DB row below); the dev killed it with `vezha21::evaluate_resizes_...` |
+| 50 | `judge_message`: the verdict is inverted (`breach.is_none()`) | **S in the plain tier**: the dev's replay test calls the SAME `judge_message` on both sides, so a mutation of it moves both; K in the DB tier (17 of the 119 evaluator tests: `dev115::a_restart_of_the_counter_keeps_the_incident_open_...`, `dev133::...`) |
+| 51 | `judge_message`: the dimension filter is ignored | **S in the plain tier**, same reason; see the DB row |
+| 52 | `judge_message`: a window that reports nothing is evaluated as 0.0 | K dev (`vezha21::the_fire_and_resolve_inputs_...`) |
+| 54 | `rules_horizon_secs` uses the raw cooldown instead of the effective one | E: `horizon_secs` applies the same 60 s minimum afterwards |
+| 58 | `Series::push`: an empty ring may "continue" | E: continuing an empty ring is starting it |
+
+DB tier mutants (119 `alert_eval::tests::` tests with `--ignored`, a second disposable Postgres, the same mutated binary): mutant 1 (window 9): K by `evaluate_keeps_a_window_of_ten_samples_per_series`; 49 (no `set_horizon` in
+`evaluate`): K by `vezha21::evaluate_resizes_the_windows_of_its_cluster_when_the_rules_it_is_given_change`; 50 (verdict inverted): K by 17 tests (`dev115::a_restart_of_the_counter_keeps_the_incident_open_until_the_new_window_is_warm`,
+`dev133::...`); 51 (dimension filter ignored): K by 4 tests (`a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_none`, `a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until_fixed`,
+`qa133::a_dimension_filter_that_does_not_parse_selects_nothing_and_resolves_nothing`, `qa133::a_label_set_the_dimension_filter_does_not_select_has_no_verdict`).
+
+**Tally: 52 distinct mutants** (numbered up to 58; 27, 29, 53, 55-57 were never defined): 38 killed by the dev's suite or the DB tier, 8 survived the dev's suite and were killed by the tests added here (7, 8, 19, 25, 28, 38, 43, 45),
+5 equivalent (4, 31, 39, 54, 58), 1 survivor that cannot be killed from outside (48). The qa tests were re-run against the survivors (one rebuild of the mutated source, `VZ_MUT=n`): every one of the 8 fails the named test and
+the equivalent ones still pass, the unmutated build passes all 16.
+
+"Redis is no longer touched" (the mutant that would put a Redis call back) is a compile-time property: `alert_eval::run` and `evaluate` have no Redis parameter; `grep -n redis alert_eval.rs` finds only
+comments. Counted: no mutation is possible without changing signatures.
+
+### Exploratory results
+
+* **Differential with my own generator** (splitmix64, per-series session and counter, gaps / repeats / steps back / session changes / zero / pauses of 599 999, 600 000 ms): see F-2. Against an independent MODEL
+  of the specification (not the code) the memory window is bit identical over 13 500 answers with values of full mantissa (1 to 1e9); against the Redis oracle the answers differ by ulps for such values,
+  because the OLD window is the inexact one (relative difference seen: 8.7e-14 over 13 500 answers; `qa_with_twelve_decades_of_range_the_windows_differ_by_ulps_of_the_large_value`).
+* **Concurrency** (`qa_stress_...`): 12 quiet clusters x 2 threads x 40 series x 300 samples, 4 threads bursting new series into one more cluster far past its cap (3 000), a thread calling `set_horizon` on all of
+  them and sweeping and reading the statistics all the while. Finishes (deadlock free, watchdog 240 s), every quiet cluster keeps its 80 series with 0 trimmed, exact averages, the hot shard stays within the cap, the
+  counter equals the maps. Slowest single push on a quiet cluster during the burst: 8.0 ms (debug build, 24 shared cores). Lock order: only `stats()` holds the `RwLock` while taking shard mutexes; no path takes the
+  `RwLock` while holding a shard mutex, so there is no cycle. A push at the cap scans its whole shard under its own lock (a batch of 1 % at a time), never another cluster's.
+* **Memory** (`qa_100_000_distinct_series_...`): 100 000 distinct series into a cap of 20 000 with strictly growing write times: peak 20 000, 20 000 held at the end, 80 000 trimmed (counter exact), the survivors are exactly
+  the newest ones (eviction is fair), counter / map / ring counts agree; 6.5 s for the 100 000 pushes in a debug build (the scan of 20 000 entries every 200 inserts). The warning is throttled (qa test, 1 per minute per shard,
+  names the cluster). The cap and the sweep interact correctly (idle series are reclaimed before a live one is evicted; dev test + mutant 23).
+* **Clock**: a clock that goes back an hour never expires or drops anything and does not panic; values at `i64::MIN` / `i64::MAX` do not overflow in a debug build (`saturating_sub` everywhere); `Instant` is monotonic in
+  production, so this is defence only.
+* **Sequence wrap / session change** (`qa_the_counter_end_...`, `qa_a_new_session_...`): `u64::MAX` has no successor, `0` and `1` after it start a new window; a new session in a full window leaves none of the old samples.
+* **Two evaluators**: the presence beat repeats every 10 s (`qa_a_watcher_beats_again_...`), the peer is forgotten after 30 s (exact boundary pinned), the dev's tests cover the own-beat filter, the once-a-minute throttle and the
+  ERROR on a second watcher.
+* **Evaluator restart / cold start** (DB tier `qa421_a_breach_fires_and_snapshots_then_a_restarted_evaluator_is_blind_for_two_samples`, the real worker on the NATS stub and Postgres): telemetry -> incident row -> incident
+  metric snapshot -> `vezha.incident.started`; then the worker is replaced by a new one (windows gone) and the agent's session and sequence go on with a memory value of 2 000: nothing fires on the first TWO samples after the
+  restart, the incident opens on the third. With the Redis window (which survived a restart for 600 s) the same stream would have fired on the FIRST message. So a deploy or restart now costs every series two blind ticks;
+  an open incident is not resolved or re-fired in that time (indeterminate evaluations do neither), and the cooldown is read from the database so it is not affected. The dev documents this (owner note 3).
+* **Rule reload race** (`qa_set_horizon_during_pushes_never_drops_a_live_series`): a reloader flips the horizon between 120 s and 3 600 s, advances the clock and sweeps while a series is written 20 000 times; not one
+  answer after the warm-up was lost.
+* **In-memory fallback modes (no DB)**: `alert_eval::run` needs both Postgres pools, as before; the memory window is independent of the database (the plain tier exercises it with no database at all: 1 889 + 16 tests).
+  The evaluator itself has no in-memory-store fallback in this change.
+* **What else reads `win:` keys**: nothing. `grep` over `rust-backend`, `frontend/src`, `agent`, `stack`: the only hits are the test oracle (`alert_window/harness.rs`) and TESTING.md prose. The live view reads other keys
+  (`read_telemetry_from_redis`, `GET`), the ingress/gRPC layers keep their own Redis use (`build_grpc_runtime_state`, `connect_redis` only there and in the API); no dashboard depends on the old window.
+* **`main.rs` in alert-evaluator mode**: `spawn_aux_workers` no longer calls `connect_redis`; nothing else in `alert_eval::run` uses Redis (no rate limit, no live view buffer): its inputs are NATS, the two Postgres pools and
+  the in-process windows. BUT see F-1: the mode's startup profile still REQUIRES `REDIS_CONNECTION`.
+
+### Findings
+
+| id | severity | finding |
+|---|---|---|
+| F-1 | **Medium** (wrong owner note, would cause an outage on a stack revision; nothing breaks today) | Owner note 4 (and decision 5) say the `alert-evaluator` service "no longer needs `REDIS_CONNECTION`" and that it can be dropped at the next stack revision. It cannot: `aux_mode_profile(ServiceMode::AlertEvaluator).required_env == ["REDIS_CONNECTION", "NATS_URL"]` (`main.rs` ~4266) and `build_aux_mode_state` calls `required_env_var` for each, so the process would exit at startup with "missing required environment variable REDIS_CONNECTION". The existing test `main.rs` ~25439 pins that profile. Fix: drop `REDIS_CONNECTION` from that profile (and its test) in the same change that drops it from `stack/stack.yml`. Not changed here (production code; `stack/` is out of bounds). |
+| F-2 | Low (documentation) | The module documentation bounds the difference to the Redis window by "about 1e-17" for sums below 0.1 and says "a ring value could come back one ulp off". For large values the old window was off by ulps of the LARGE value: `serde_json`'s default float parser is not correctly rounded, so a ring value written as `924572024.5031756` came back as `...757` and the running sum lost 1.1e-7 on 1.3e8 (relative 1e-15). This is the OLD window's inexactness, the memory window is the exact one, and the effect on a threshold comparison is nil. It means the oracle cannot prove bit identity for non-grid values (the dev's grid was a necessary choice, not only a convenience); the arithmetic is therefore pinned here against an independent model. |
+| F-3 | **Medium** (design limit, silent failure mode) | The cap evicts the least recently written series, which is the worst policy for round-robin writers. With ONE live series more than the cap (20 000 in a cluster; tested at a cap of 1 000 with 1 001 series, 8 rounds) NO series of the cluster ever reaches its three-sample warm-up: every window is evicted before its next sample, so the whole cluster stops alerting, and the only signals are one `warn` a minute per shard (the trim counter is read by test-only accessors; nothing exports it). A single agent with an unbounded label (a per-process or per-connection metric) can therefore silence the alerts of every server in its cluster. Before this change the same cluster would have kept all its windows in Redis. Suggested: evict per server (or per metric) rather than globally, or fail by refusing NEW series at the cap instead of evicting live ones, and export the counter. `qa_one_series_more_than_the_cap_makes_the_whole_cluster_silent_lru_thrash` pins the current behaviour as a known limitation. |
+| F-4 | Info | Cold start after a deploy or restart: two blind samples per series (see "Evaluator restart"). Documented by the dev as the same as an agent reconnect; it is slightly stronger than that, because it hits EVERY series at once and the Redis window used to survive the restart. Also a cluster with no rules does not feed its windows (the `rules.is_empty()` return is before `evaluate`), so a first rule starts cold, as before. |
+| F-5 | Low | The run-loop sweep (`windows.sweep()` in `alert_eval::run`, mutant 48) cannot be tested from outside: the windows are private to the task and the interval is a real 60 s. Memory of silent clusters is otherwise bounded by the cap only. |
+| F-6 | Info | `vezha21::the_fire_and_resolve_inputs_...` replays the same `judge_message` on both windows, so it proves "equal windows decide alike", not that `judge_message` is right; mutants 50 and 51 are caught only in the DB tier. Fine as long as the DB tier is run (it is in CI). |
+| F-7 | Info | The dev's TESTING.md account of the old behaviour is CORRECT: a count window of ten samples of one series, reset unless `(session, seq + 1)`, reported from the third sample, three Redis commands per metric per message, cooldown and auto-resolve read the database and the current average only. Checked against `git show 02254453:.../alert_eval.rs`. The "two evaluators shared the Redis keys and each sample, seen twice, restarted the window" statement is also right (a repeat of the stored `seq` is a reset). |
+
+### Gates (Docker `vezha165-live:1`, target `/target/q421`, disposable Postgres `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`)
+
+* `cargo fmt --all --check`: clean.
+* Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups, "nothing new relative to the baseline" (the first run flagged 3 findings in my new test file, `manual_is_multiple_of` x2 and
+  `manual_range_contains`; fixed, not baselined).
+* Plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: **1905 passed**, 0 failed, 1319 ignored (1889 + the 16 `qa421` tests; floor 1889 -> `plain 1905`). The last step (snapshot drift) cannot run `git` in the
+  container of a worktree (same as the dev's run); `git status` on the host shows no snapshot file changed.
+* DB tier, filtered (`--ignored --test-threads 8`, filters `alert_eval::`, `alert_pipeline`, `http_characterization_alerts`, `qa421`): **284 passed, 0 failed** (384 s), among them the new
+  `qa421_a_breach_fires_and_snapshots_then_a_restarted_evaluator_is_blind_for_two_samples`. A full DB-tier run was NOT repeated here: the floor is `db 1319` = the dev's measured 1318 + 1 new DB test, which agrees with the
+  1319 ignored tests counted by the plain run.
+* Production files are byte-identical to `run4-21` (`git diff run4-21 -- src/alert_window.rs src/alert_eval.rs src/main.rs` is empty); the mutation switch existed only in the working tree during the runs.

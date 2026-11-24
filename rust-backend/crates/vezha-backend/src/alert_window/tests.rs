@@ -734,3 +734,5 @@ fn a_same_session_successor_is_the_only_continuation() {
     assert!(!window_continues("s", Some(0), "s", 0));
     assert!(!window_continues("s", Some(u64::MAX), "s", 0));
 }
+
+mod qa421;
