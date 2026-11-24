@@ -12535,8 +12535,12 @@ removed (3 red: traversal reads outside), the raw file preferred over `.sfx` (1 
 (2 red), a fallback added (1 red), a POST route added (1 red). One mutant is EQUIVALENT and was dropped: rejecting names that contain
 `..` in `agent_download_response` (the whitelist already refuses every such name; it adds a check, removes none).
 
-**Gates.** `cargo fmt --check` clean. Plain tier 1733 passed (`FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain`, see the commit for the
-clippy and DB-filter results).
+**Gates.** `cargo fmt --check` clean. Clippy gate: 150 warnings in 23 (lint, file) groups, nothing new against the baseline (the seam
+first showed `manual_is_multiple_of` once; the sweep now uses `is_multiple_of`). Plain tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain`:
+1733 passed, 0 failed, 1256 ignored, floor 1733 (the script's last step, the snapshot-drift `git` call, cannot run inside the container of a git
+WORKTREE: `fatal: not a git repository`; `git status` on the host shows no snapshot file changed). DB filters `auth`, `health_auth`,
+`http_characterization_tests`, `route_inventory`, `agent_download` (`--ignored`, 4 threads, Postgres in a container): 44 passed, 0 failed;
+no whole DB tier, no DB test added (db floor stays 1256).
 
 **Still owes.** (a) the DB-backed half of the aux mode: `build_aux_mode_state` and `run_aux_mode` (env, migrations, bind, graceful
 shutdown) are not run; (b) the tracing line of `warn_if_no_peer` (VEZHA-209) is not in this group; (c) `http_characterization_tests::
