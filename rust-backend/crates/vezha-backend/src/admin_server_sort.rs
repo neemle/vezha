@@ -9,11 +9,15 @@
 //! tie breakers.
 //!
 //! * `customer` is the owner of the server's cluster, by e-mail (the only name of a customer the
-//!   row carries, `ownerEmail`); `cluster` is the cluster's name; `name` is the server's name.
-//! * Ties are broken by the server name and then by the server id (ascending whatever the
-//!   direction), so two requests for the same data and the same sort give the same list, which a
-//!   table that re-sorts on a click needs. With neither parameter the order is the one the route
-//!   always had: by server name ascending (the id only breaks ties of equal names).
+//!   row carries, `ownerEmail`); `cluster` is the cluster's name; `name` is the name the table
+//!   SHOWS in its first column, `alias ?? name` (`COALESCE(s.alias, s.name)`; VEZHA-1 TL review
+//!   F9: it used to order by `s.name` while the column displayed the alias, so an aliased server
+//!   sat out of order).
+//! * Ties are broken by the displayed name (for `customer` and `cluster`), then the server name
+//!   and then the server id (ascending whatever the direction), so two requests for the same
+//!   data and the same sort give the same list, which a table that re-sorts on a click needs.
+//!   With neither parameter the order is `name` ascending (for a server with no alias that is
+//!   the order the route always had; the id only breaks ties of equal names).
 //! * Text compares as the database compares it (`ORDER BY` of the column); the in-memory store
 //!   compares bytes, as it always did for the name.
 
@@ -80,19 +84,31 @@ impl AdminServerSort {
     /// owner `app_users u`. One of six constants: nothing the caller sent is part of it.
     pub(crate) fn order_by_sql(self) -> &'static str {
         match (self.key, self.order) {
-            (SortKey::Name, SortOrder::Asc) => "ORDER BY s.name ASC, s.id ASC",
-            (SortKey::Name, SortOrder::Desc) => "ORDER BY s.name DESC, s.id ASC",
-            (SortKey::Customer, SortOrder::Asc) => "ORDER BY u.email ASC, s.name ASC, s.id ASC",
-            (SortKey::Customer, SortOrder::Desc) => "ORDER BY u.email DESC, s.name ASC, s.id ASC",
-            (SortKey::Cluster, SortOrder::Asc) => "ORDER BY c.name ASC, s.name ASC, s.id ASC",
-            (SortKey::Cluster, SortOrder::Desc) => "ORDER BY c.name DESC, s.name ASC, s.id ASC",
+            (SortKey::Name, SortOrder::Asc) => {
+                "ORDER BY COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
+            }
+            (SortKey::Name, SortOrder::Desc) => {
+                "ORDER BY COALESCE(s.alias, s.name) DESC, s.name ASC, s.id ASC"
+            }
+            (SortKey::Customer, SortOrder::Asc) => {
+                "ORDER BY u.email ASC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
+            }
+            (SortKey::Customer, SortOrder::Desc) => {
+                "ORDER BY u.email DESC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
+            }
+            (SortKey::Cluster, SortOrder::Asc) => {
+                "ORDER BY c.name ASC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
+            }
+            (SortKey::Cluster, SortOrder::Desc) => {
+                "ORDER BY c.name DESC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
+            }
         }
     }
 
     /// The same order for the in-memory store.
     pub(crate) fn compare(self, a: &AdminServerRow, b: &AdminServerRow) -> Ordering {
         let primary = match self.key {
-            SortKey::Name => Ordering::Equal,
+            SortKey::Name => display_name(a).cmp(display_name(b)),
             SortKey::Customer => a.owner_email.cmp(&b.owner_email),
             SortKey::Cluster => a.cluster_name.cmp(&b.cluster_name),
         };
@@ -100,14 +116,23 @@ impl AdminServerSort {
             SortOrder::Asc => primary,
             SortOrder::Desc => primary.reverse(),
         };
-        // the name is the primary key of `sort=name` (in its own direction), a tie breaker of the
-        // other two (ascending)
-        let name = match (self.key, self.order) {
-            (SortKey::Name, SortOrder::Desc) => b.name.cmp(&a.name),
-            _ => a.name.cmp(&b.name),
+        // tie breakers, ascending whatever the direction: the displayed name (for the two other
+        // keys; for `name` it is the primary key), the server name, the id
+        let displayed = match self.key {
+            SortKey::Name => Ordering::Equal,
+            _ => display_name(a).cmp(display_name(b)),
         };
-        primary.then(name).then_with(|| a.id.cmp(&b.id))
+        primary
+            .then(displayed)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
     }
+}
+
+/// The name the table shows in its first column, `alias ?? name` (VEZHA-1 TL review F9): what
+/// `sort=name` orders by, `COALESCE(s.alias, s.name)` in the SQL.
+fn display_name(row: &AdminServerRow) -> &str {
+    row.alias.as_deref().unwrap_or(&row.name)
 }
 
 #[cfg(test)]
@@ -133,6 +158,8 @@ mod tests {
             license_days_remaining: None,
             active_ssh_session: false,
             active_vnc_session: false,
+            pinned_ip: None,
+            ip_mismatch_ignored: false,
             created_at: String::new(),
         }
     }
@@ -164,7 +191,72 @@ mod tests {
         assert_eq!(default, parsed(None, None));
         assert_eq!(default, parsed(Some("name"), Some("asc")));
         assert_eq!(sorted(default, &sample()), ["1", "0", "2", "3", "4"]);
-        assert_eq!(default.order_by_sql(), "ORDER BY s.name ASC, s.id ASC");
+        assert_eq!(
+            default.order_by_sql(),
+            "ORDER BY COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
+        );
+    }
+
+    fn aliased(id: &str, name: &str, alias: Option<&str>) -> AdminServerRow {
+        let mut r = row(id, name, "north", "a@x.test");
+        r.alias = alias.map(str::to_string);
+        r
+    }
+
+    /// F9: the first column shows `alias ?? name`, so `sort=name` orders by that: a server whose
+    /// alias sorts before its name sits where the table shows it, and the name still breaks ties.
+    #[test]
+    fn sort_by_name_orders_by_the_displayed_alias_or_name() {
+        let rows = vec![
+            // shown as "alpha" although its name is "zulu"
+            aliased("1", "zulu", Some("alpha")),
+            // shown as "bravo" (no alias)
+            aliased("2", "bravo", None),
+            // shown as "charlie" although its name is "alpha"
+            aliased("3", "alpha", Some("charlie")),
+            // shown as "bravo" too: a tie of the displayed name, the server name decides ("aaa")
+            aliased("4", "aaa", Some("bravo")),
+        ];
+        assert_eq!(
+            sorted(parsed(Some("name"), Some("asc")), &rows),
+            ["1", "4", "2", "3"]
+        );
+        assert_eq!(sorted(parsed(None, None), &rows), ["1", "4", "2", "3"]);
+        // descending: the primary key flips, the tie breakers stay ascending
+        assert_eq!(
+            sorted(parsed(Some("name"), Some("desc")), &rows),
+            ["3", "4", "2", "1"]
+        );
+        // an empty alias is shown (as empty): `COALESCE` and `??` agree, it sorts first
+        let with_empty = vec![aliased("1", "bravo", None), aliased("2", "zulu", Some(""))];
+        assert_eq!(sorted(parsed(None, None), &with_empty), ["2", "1"]);
+        // within one customer / cluster the servers come in displayed order too
+        let one_cluster = vec![
+            aliased("1", "zulu", Some("alpha")),
+            aliased("2", "bravo", None),
+        ];
+        for key in ["customer", "cluster"] {
+            assert_eq!(
+                sorted(parsed(Some(key), None), &one_cluster),
+                ["1", "2"],
+                "{key}"
+            );
+        }
+    }
+
+    /// The SQL constants name the displayed name wherever the comparator does.
+    #[test]
+    fn the_sql_orders_by_the_displayed_name_too() {
+        for key in ["name", "customer", "cluster"] {
+            for order in ["asc", "desc"] {
+                let sql = parsed(Some(key), Some(order)).order_by_sql();
+                assert!(sql.contains("COALESCE(s.alias, s.name)"), "{sql}");
+            }
+        }
+        assert_eq!(
+            parsed(Some("name"), Some("desc")).order_by_sql(),
+            "ORDER BY COALESCE(s.alias, s.name) DESC, s.name ASC, s.id ASC"
+        );
     }
 
     #[test]
@@ -253,7 +345,7 @@ mod tests {
                 let primary = match key {
                     SortKey::Customer => "u.email",
                     SortKey::Cluster => "c.name",
-                    SortKey::Name => "s.name",
+                    SortKey::Name => "COALESCE(s.alias, s.name)",
                 };
                 let dir = match order {
                     SortOrder::Asc => "ASC",

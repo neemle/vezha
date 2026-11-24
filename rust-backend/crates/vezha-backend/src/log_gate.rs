@@ -111,6 +111,76 @@ impl IntervalGate {
     }
 }
 
+/// One window per KEY (a server, an owner): each key gets its own line per interval, so several
+/// keys that go wrong at once are each named, and the number of keys remembered is bounded.
+///
+/// When the map is full the windows that are over are dropped first (a key whose window is over
+/// would open a fresh one anyway; only the count it still carried is lost); when every key is
+/// still inside its window, a NEW key shares ONE overflow window (one line per interval for all
+/// the keys that did not fit) instead of growing the map. The map is created on first use, so a
+/// gate has a `const` constructor and can be a `static`.
+pub(crate) struct KeyedGate<K> {
+    interval: Duration,
+    max_keys: usize,
+    state: Mutex<Option<KeyedWindows<K>>>,
+}
+
+struct KeyedWindows<K> {
+    windows: std::collections::HashMap<K, Window>,
+    overflow: Window,
+}
+
+impl<K: std::hash::Hash + Eq> KeyedGate<K> {
+    pub(crate) const fn new(interval: Duration, max_keys: usize) -> Self {
+        Self {
+            interval,
+            max_keys,
+            state: Mutex::new(None),
+        }
+    }
+
+    /// `Some(lines held back for this key since its last line)` when a line for `key` may be
+    /// written now, `None` when it is held back.
+    pub(crate) fn due(&self, key: K, now: Instant) -> Option<u64> {
+        let interval = self.interval;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.get_or_insert_with(|| KeyedWindows {
+            windows: std::collections::HashMap::new(),
+            overflow: Window::default(),
+        });
+        if let Some(window) = state.windows.get_mut(&key) {
+            return window.admit(now, interval, 1);
+        }
+        if state.windows.len() >= self.max_keys {
+            state.windows.retain(|_, w| {
+                w.started
+                    .is_some_and(|start| now.saturating_duration_since(start) < interval)
+            });
+        }
+        if state.windows.len() >= self.max_keys {
+            return state.overflow.admit(now, interval, 1);
+        }
+        state
+            .windows
+            .entry(key)
+            .or_default()
+            .admit(now, interval, 1)
+    }
+
+    /// How many keys are remembered.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |s| s.windows.len())
+    }
+}
+
 /// [`LogGate`] without a lock: the time is a number of milliseconds on a clock the caller
 /// chooses, `0` means "no line yet" (a clock that can read 0 adds 1), and the slot of the next
 /// line is CLAIMED with a `compare_exchange`, so of two threads that find the window over only

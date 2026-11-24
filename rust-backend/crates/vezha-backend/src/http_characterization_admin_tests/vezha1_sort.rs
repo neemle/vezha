@@ -33,13 +33,17 @@ async fn database_app() -> Built {
 /// `zzz`. servers: a-srv, c-srv, e-srv (A; the fixture's own third server is renamed e-srv), b-srv
 /// (B), and two servers named `dup` (A) whose ids are the smallest and the next smallest possible.
 ///
+/// No server has an alias here (the fixture's `primary db` is cleared): `sort=name` orders by the
+/// DISPLAYED name, `alias ?? name` (VEZHA-1 TL review F9), and the alias test sets its own.
+///
 /// by name:     a-srv, b-srv, c-srv, dup(1), dup(2), e-srv
 /// by customer: amy: b-srv | zed: a-srv, c-srv, dup(1), dup(2), e-srv
 /// by cluster:  mid (A): a-srv, c-srv, dup(1), dup(2), e-srv | zzz (B): b-srv
 async fn arrange(built: &Built) {
     sql(
         built,
-        "UPDATE app_users SET email = 'zed-owner@sort.test' WHERE id = '{owner_user_id}';
+        "UPDATE servers SET alias = NULL;
+         UPDATE app_users SET email = 'zed-owner@sort.test' WHERE id = '{owner_user_id}';
          UPDATE app_users SET email = 'amy-owner@sort.test' WHERE id = '{other_owner_user_id}';
          UPDATE clusters SET name = 'mid' WHERE id = '{cluster_id}';
          UPDATE clusters SET name = 'zzz' WHERE id = '{other_cluster_id}';
@@ -117,6 +121,97 @@ async fn every_key_and_direction_sorts_with_stable_tie_breakers() {
         listed(&built, "sort=cluster&order=desc").await,
         listed(&built, "sort=cluster&order=desc").await
     );
+}
+
+/// VEZHA-1 TL review (F9): the first column shows `alias ?? name`, so `sort=name` orders by that,
+/// not by `s.name`. Over the database store: a server whose alias sorts before its name sits
+/// where the table shows it, in both directions, the server name still breaks ties of the
+/// displayed name, and the other two keys list the servers of one customer / cluster in
+/// displayed order.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sort_by_name_orders_by_the_displayed_alias_or_name() {
+    let built = database_app().await;
+    arrange(&built).await;
+    // displayed: c-srv -> "aa-first", e-srv -> "zz-last", a-srv -> "dup" (ties with the two dup
+    // servers: the server name breaks it: a-srv < dup, then the ids), b-srv has no alias
+    sql(
+        &built,
+        "UPDATE servers SET alias = 'aa-first' WHERE name = 'c-srv';
+         UPDATE servers SET alias = 'zz-last' WHERE name = 'e-srv';
+         UPDATE servers SET alias = 'dup' WHERE name = 'a-srv';",
+    )
+    .await;
+    // by displayed name: aa-first(c), b-srv, dup(a-srv), dup(1), dup(2), zz-last(e)
+    assert_eq!(
+        listed(&built, "sort=name").await,
+        ["c-srv", "b-srv", "a-srv", "dup(1)", "dup(2)", "e-srv"],
+    );
+    assert_eq!(
+        listed(&built, "").await,
+        listed(&built, "sort=name&order=asc").await
+    );
+    // descending flips the primary key; the tie breakers stay ascending
+    assert_eq!(
+        listed(&built, "sort=name&order=desc").await,
+        ["e-srv", "a-srv", "dup(1)", "dup(2)", "b-srv", "c-srv"],
+    );
+    // within one customer / cluster the displayed name orders the servers (zed owns cluster A)
+    assert_eq!(
+        listed(&built, "sort=customer").await,
+        ["b-srv", "c-srv", "a-srv", "dup(1)", "dup(2)", "e-srv"],
+    );
+    assert_eq!(
+        listed(&built, "sort=cluster").await,
+        ["c-srv", "a-srv", "dup(1)", "dup(2)", "e-srv", "b-srv"],
+    );
+}
+
+/// VEZHA-1 TL review (F1): every row carries `pinnedIp` (the stored pin, `null` for none or an
+/// empty text) and `ipMismatchIgnored` (live; false with no ingress stream).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_row_carries_the_pin_and_the_live_mismatch_flag() {
+    let built = database_app().await;
+    arrange(&built).await;
+    sql(
+        &built,
+        "UPDATE servers SET pinned_ip = '203.0.113.50' WHERE name = 'a-srv';
+         UPDATE servers SET pinned_ip = '2001:db8::1' WHERE name = 'b-srv';
+         UPDATE servers SET pinned_ip = NULL WHERE name = 'c-srv';
+         UPDATE servers SET pinned_ip = '' WHERE name = 'e-srv';",
+    )
+    .await;
+    let response = call(&built, Some(Who::Admin), "GET", SERVERS, None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let rows = response.json();
+    let by_name = |name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["name"] == name && r["id"].as_str().is_some_and(|id| !id.starts_with("0000"))
+            })
+            .unwrap_or_else(|| panic!("{name}"))
+            .clone()
+    };
+    assert_eq!(by_name("a-srv")["pinnedIp"], "203.0.113.50");
+    assert_eq!(by_name("b-srv")["pinnedIp"], "2001:db8::1");
+    assert!(by_name("c-srv")["pinnedIp"].is_null());
+    assert!(
+        by_name("e-srv")["pinnedIp"].is_null(),
+        "an empty text is no pin"
+    );
+    for row in rows.as_array().unwrap() {
+        assert_eq!(
+            row["ipMismatchIgnored"], false,
+            "no ingress stream here: {row}"
+        );
+        assert!(
+            row.get("pinnedIp").is_some(),
+            "the key is always there: {row}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -447,7 +447,7 @@ fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() 
 }
 
 /// A row of the platform-admin server list for `server`, both flags off.
-fn admin_row(server: Uuid) -> crate::AdminServerRow {
+pub(crate) fn admin_row(server: Uuid) -> crate::AdminServerRow {
     crate::AdminServerRow {
         id: server.to_string(),
         name: "web-01".to_string(),
@@ -466,6 +466,8 @@ fn admin_row(server: Uuid) -> crate::AdminServerRow {
         license_days_remaining: None,
         active_ssh_session: false,
         active_vnc_session: false,
+        pinned_ip: None,
+        ip_mismatch_ignored: false,
         created_at: "2025-01-01T00:00:00+00:00".to_string(),
     }
 }

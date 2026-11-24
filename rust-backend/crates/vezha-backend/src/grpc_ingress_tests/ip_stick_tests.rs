@@ -483,6 +483,8 @@ async fn the_hub_drops_the_telemetry_of_an_ignored_stream_and_recovers_when_the_
         "{policy:?}"
     );
     assert!(policy.ignore_reasons.is_empty(), "{policy:?}");
+    // (the pin is the last statement of the refresh's licence-days step, which runs BEFORE the
+    // PolicyUpdate is sent: it has landed by the time the update is read)
     assert_eq!(
         pinned_of(&world, "s_total").await.as_deref(),
         Some(NEW),

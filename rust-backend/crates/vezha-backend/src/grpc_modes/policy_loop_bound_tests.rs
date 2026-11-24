@@ -144,3 +144,38 @@ fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit() {
         "the loop is started with the runtime's limit"
     );
 }
+
+/// VEZHA-1 TL review (F6 / F8), a source check like the one above: the pin of a live stream's
+/// address (`write_pin`) is the LAST statement of the licence-days step (after
+/// `compute_license_days`), runs only when the policy says a write can change something
+/// (`pin_wanted`), and has a bound of its own inside the step's (`PIN_REFRESH_BOUND`), so a row
+/// lock on the server makes the pin give up and the tick go on to send the PolicyUpdate.
+#[test]
+fn the_pin_of_a_refresh_comes_last_in_its_step_and_has_a_bound_of_its_own() {
+    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let start = grpc.find("async fn run_policy_loop(").expect("the loop");
+    let end = grpc[start..]
+        .find("pub(crate) async fn compute_license_days(")
+        .expect("the end of the loop")
+        + start;
+    let body = &grpc[start..end];
+    let days = body
+        .find("compute_license_days(")
+        .expect("the licence days");
+    let pin = body.find("write_pin(").expect("the pin");
+    assert!(days < pin, "the pin is the last statement of the step");
+    assert!(
+        body.contains("crate::ip_stick::pin_wanted("),
+        "no statement when nothing can change"
+    );
+    assert!(
+        body.contains("tokio::time::timeout(bound, write_pin("),
+        "the pin has its own bound"
+    );
+    assert!(
+        body.contains("PIN_REFRESH_BOUND.min(db_call_limit / 2)"),
+        "inside the step's bound, never above half of it"
+    );
+    // and the update is sent after the step
+    assert!(pin < body.find("send_policy_update(").expect("the send"));
+}
