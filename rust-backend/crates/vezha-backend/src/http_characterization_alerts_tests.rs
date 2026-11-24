@@ -9463,9 +9463,10 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     assert_eq!(kinds, ["Email", "Telegram"]);
 
     // 5. more breaching samples do not open a second incident (cooldown); the
-    //    evaluator handles messages one at a time, so once the window has taken
-    //    the 7th sample the 4th to 6th are completely processed
-    for seq in 4..=7u64 {
+    //    evaluator handles messages one at a time and stores a message's sample row BEFORE it
+    //    evaluates it, so once the row of the 8th (an extra message) exists the 4th to 7th are
+    //    completely processed
+    for seq in 4..=8u64 {
         pipeline.send(
             web,
             Some(cluster),
@@ -9476,21 +9477,22 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     }
     // FLIPPED (VEZHA-21): this waited for the Redis hash of the window to show sequence 7. The
     // window is in memory now; the evaluator stores a message's samples BEFORE it updates the
-    // window and evaluates, so the 7th sample's row means the 4th to 6th are completely processed.
+    // window and evaluates, so the 8th sample's row (one message more than the test needs) proves
+    // that the evaluation of the 7th is finished.
     let samples_probe = connect_postgres(
         built.app.metrics_db.as_ref().unwrap().url(),
         "alerts-suite-window-probe",
     )
     .await
     .unwrap();
-    super::alert_pipeline::wait_for("the evaluator to store the 7th sample", || async {
+    super::alert_pipeline::wait_for("the evaluator to store the 8th sample", || async {
         samples_probe
             .query_one(
                 "SELECT count(*) FROM metric_samples WHERE metric_key = 'load.1m'",
                 &[],
             )
             .await
-            .map(|row| row.get::<_, i64>(0) >= 7)
+            .map(|row| row.get::<_, i64>(0) >= 8)
             .unwrap_or(false)
     })
     .await;
@@ -9556,14 +9558,14 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     // be resolved by the first of the three messages (it is older than the rule's cooldown by
     // now), so when the resolution is seen the rows of the other two may still be unwritten
     // (VEZHA-228: 8 of the 10 samples under load). Everything below counts samples, so wait
-    // until the evaluator has written all ten messages.
+    // until the evaluator has written all eleven messages (3 + 5 + 3).
     let metrics_client = connect_postgres(
         built.app.metrics_db.as_ref().unwrap().url(),
         "alerts-suite-metrics-probe",
     )
     .await
     .unwrap();
-    wait_for("the evaluator to write all ten messages", || async {
+    wait_for("the evaluator to write all eleven messages", || async {
         let written: i64 = metrics_client
             .query_one(
                 "SELECT count(*) FROM metric_samples WHERE metric_key = 'load.1m'",
@@ -9573,7 +9575,7 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
             .unwrap()
             .get(0);
         // at least: more than ten rows is a defect the counts below report, not a wait to time out
-        written >= 10
+        written >= 11
     })
     .await;
 
@@ -9612,7 +9614,7 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         .collect();
     assert_eq!(resolved_requests.len(), 2, "one per verified channel");
     // closing it still leaves the metrics endpoint working, now over the longer
-    // range: all ten load samples the evaluator wrote (3 + 4 + 3 messages)
+    // range: all eleven load samples the evaluator wrote (3 + 5 + 3 messages)
     let metrics = call(
         &built,
         Some(Who::Owner),
@@ -9622,7 +9624,7 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
     )
     .await
     .json();
-    assert_eq!(metrics.as_array().unwrap().len(), 10, "{metrics}");
+    assert_eq!(metrics.as_array().unwrap().len(), 11, "{metrics}");
     // every message also wrote the synthetic licence metric
     let license_samples: i64 = metrics_client
         .query_one(
@@ -9632,7 +9634,7 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         .await
         .unwrap()
         .get(0);
-    assert_eq!(license_samples, 10);
+    assert_eq!(license_samples, 11);
     // the audit log recorded the acknowledgement and (VEZHA-106) the creation of the rule;
     // starting and resolving the incident are not audited
     assert_eq!(
@@ -9829,22 +9831,23 @@ async fn an_alert_rule_group_incident_is_published_named_resolved_and_shown_on_t
         "UPDATE incidents SET started_at = NOW() - interval '301 seconds' WHERE server_id = '{server_id}'",
     )
     .await;
-    for seq in 4..=6u64 {
+    for seq in 4..=7u64 {
         pipeline.send(web, Some(cluster), "session-1", seq, &both_breach);
     }
-    // FLIPPED (VEZHA-21): was a wait on the Redis hashes of both windows (sequence 6); see the
-    // single-rule test above for why the stored sample rows say the same
+    // FLIPPED (VEZHA-21): was a wait on the Redis hashes of both windows (sequence 6); the rows of
+    // the 7th message (one more than the test needs) prove that the evaluation of the 6th is
+    // finished, see the single-rule test above
     let samples_probe = connect_postgres(
         built.app.metrics_db.as_ref().unwrap().url(),
         "alerts-suite-window-probe",
     )
     .await
     .unwrap();
-    super::alert_pipeline::wait_for("the evaluator to store the 6th samples", || async {
+    super::alert_pipeline::wait_for("the evaluator to store the 7th samples", || async {
         samples_probe
             .query_one(
-                "SELECT count(*) FILTER (WHERE metric_key = 'load.1m') >= 6 \
-                        AND count(*) FILTER (WHERE metric_key = 'mem.used_pct') >= 6 \
+                "SELECT count(*) FILTER (WHERE metric_key = 'load.1m') >= 7 \
+                        AND count(*) FILTER (WHERE metric_key = 'mem.used_pct') >= 7 \
                  FROM metric_samples",
                 &[],
             )

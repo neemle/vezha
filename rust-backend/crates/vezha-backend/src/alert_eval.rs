@@ -42,8 +42,7 @@ use uuid::Uuid;
 
 use crate::PgPool;
 use crate::alert_window::{
-    ClusterWindows, DEFAULT_WINDOW_SAMPLES, RUN_SWEEP_INTERVAL, Sample, SeriesRef, horizon_secs,
-    spawn_presence_watch,
+    ClusterWindows, DEFAULT_WINDOW_SAMPLES, IdleSweeper, Sample, SeriesRef, spawn_presence_watch,
 };
 
 /// Telemetry payload published by Ingress after accepting agent data.
@@ -500,7 +499,7 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: async_nats::
     // evaluator may run, and the presence beat that logs when a second one is alive.
     let windows = ClusterWindows::new();
     let _presence = spawn_presence_watch(nats.clone());
-    let mut last_window_sweep = std::time::Instant::now();
+    let mut window_sweeper = IdleSweeper::new();
 
     // Another process (the API) announces its rule/group writes on NATS: drop that cluster's
     // cached rules at once (VEZHA-114). Ends with this function.
@@ -618,10 +617,7 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: async_nats::
             }
 
             // Idle series of silent servers age out of the windows (also swept by pushes per shard)
-            if last_window_sweep.elapsed() > RUN_SWEEP_INTERVAL {
-                windows.sweep();
-                last_window_sweep = std::time::Instant::now();
-            }
+            window_sweeper.tick(&windows);
 
             // Load alert rules (per-cluster cache: invalidated by the rule/group writers of
             // this process, 30 s TTL as the upper bound; VEZHA-114)
@@ -829,8 +825,9 @@ pub(crate) async fn announce_rules_changed(nats: Option<&async_nats::Client>, cl
     }
 }
 
-/// Aborts its task when dropped, so the watcher ends with the evaluator.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// Aborts its task when dropped, so the watcher ends with the evaluator (the rule-change watcher
+/// here, the presence beat of `alert_window`).
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -923,9 +920,7 @@ async fn evaluate(
     rules: &[AlertRule],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cluster_id = telemetry.cluster_id.unwrap_or_default();
-    // The rules were just loaded (cached for 30 s): this is the reload that sizes the windows of
-    // the cluster by the longest cooldown (`alert_window::horizon_secs`), a no-op when unchanged.
-    windows.set_horizon(cluster_id, rules_horizon_secs(rules));
+    // only the metrics that a rule of the cluster names get a window (see `judge_message`)
     let (triggers, verdicts) = judge_message(rules, telemetry, |metric, dim_hash| {
         windows.push(
             cluster_id,
@@ -973,23 +968,17 @@ async fn evaluate(
     Ok(())
 }
 
-/// The horizon of a cluster's windows from its rules: twice the longest EFFECTIVE cooldown
-/// (`effective_cooldown_secs`, at least 60 s), at most an hour (`alert_window::horizon_secs`).
-/// Group cooldowns do not enter: no window is read for a group, only the averages of its rules.
-fn rules_horizon_secs(rules: &[AlertRule]) -> i64 {
-    horizon_secs(
-        rules
-            .iter()
-            .map(|r| effective_cooldown_secs(r.cooldown_seconds)),
-    )
-}
-
 /// What one telemetry message establishes about the rules, given the windowed average of each
 /// of its metrics: the breaches (`triggers`, the worst per rule) and the verdicts (breaching or
 /// clear, for auto-resolve). `average` is the window: it stores the sample of the metric and
 /// answers its average (`None` while warming up). Everything that follows (firing, cooldown, the
 /// groups, auto-resolve) works from these two values only, so two windows that answer alike
 /// decide alike (`alert_window/tests.rs` replays this function over both).
+///
+/// `average` is called ONLY for a metric that some rule of `rules` names (`metric_key`): a metric
+/// no rule names is never judged, so its window would be computed and thrown away, and an agent
+/// that sends thousands of such metrics or label sets must not be able to fill the memory cap of
+/// the cluster (VEZHA-21 review, `alert_window`: "Which series get a window").
 fn judge_message(
     rules: &[AlertRule],
     telemetry: &TelemetryAccepted,
@@ -999,6 +988,9 @@ fn judge_message(
     let mut verdicts = Verdicts::default();
 
     for metric in &telemetry.metrics {
+        if !rules.iter().any(|r| r.metric_key == metric.metric_key) {
+            continue;
+        }
         let dim_hash = compute_dim_hash(&metric.labels);
         let Some(avg) = average(metric, &dim_hash) else {
             continue;

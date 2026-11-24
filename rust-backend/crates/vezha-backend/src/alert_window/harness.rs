@@ -3,7 +3,7 @@
 //! generator of sample streams.
 
 use super::legacy::update_window_and_get_avg;
-use super::{ClusterWindows, RETENTION_FLOOR_SECS, Sample, SeriesRef};
+use super::{ClusterWindows, RETENTION_MS, RETENTION_SECS, Sample, SeriesRef};
 use crate::redis_stub::RedisStub;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,11 +80,13 @@ pub(crate) fn stream(rng: &mut Rng, steps: usize, specials: bool) -> Vec<Step> {
             }
             93..=94 => seq = u64::MAX - rng.below(2),
             95..=96 => {
-                // a pause: just under, exactly at, or well over the 600 s retention
-                dt = match rng.below(3) {
-                    0 => RETENTION_FLOOR_SECS * 1000 - 1,
-                    1 => RETENTION_FLOOR_SECS * 1000,
-                    _ => RETENTION_FLOOR_SECS * 1000 + 1 + rng.below(100_000) as i64,
+                // a pause: just under, exactly at, one past, or well over the 600 s retention
+                // (a Redis key is alive at exactly the retention and gone one ms later)
+                dt = match rng.below(4) {
+                    0 => RETENTION_SECS * 1000 - 1,
+                    1 => RETENTION_SECS * 1000,
+                    2 => RETENTION_SECS * 1000 + 1,
+                    _ => RETENTION_SECS * 1000 + 2 + rng.below(100_000) as i64,
                 };
                 seq = seq.saturating_add(1);
             }
@@ -109,6 +111,22 @@ pub(crate) fn stream(rng: &mut Rng, steps: usize, specials: bool) -> Vec<Step> {
             out[i].session = a.session;
             out[i].value = a.value;
         }
+    }
+    out
+}
+
+/// A stream like [`stream`] whose values are DECIMAL numbers (two or three decimal places, such as
+/// 37.419) of ONE sign with a magnitude of at least 0.1. The Redis text form of the sum
+/// (`{:.17}`) round-trips an `f64` only when it has at least 17 significant digits, which holds
+/// for every magnitude of 0.1 or more; a sum of values of one sign never cancels towards zero, so
+/// it stays that large. (Mixed signs could cancel to something like 1e-17 and the old window would
+/// legitimately lose digits: that is the decided difference 1, pinned on its own.)
+pub(crate) fn decimal_stream(rng: &mut Rng, steps: usize) -> Vec<Step> {
+    let sign = if rng.chance(50) { 1.0 } else { -1.0 };
+    let mut out = stream(rng, steps, false);
+    for step in &mut out {
+        // 0.100 ..= 999.999
+        step.value = sign * (100 + rng.below(999_900)) as f64 / 1000.0;
     }
     out
 }
@@ -157,21 +175,13 @@ impl Both {
             clock,
             cluster: Uuid::from_u128(0xC1),
             state: HashMap::new(),
-            retention_ms: RETENTION_FLOOR_SECS * 1000,
+            retention_ms: RETENTION_MS,
         }
     }
 
     /// Another handle of the same Redis connection.
     pub(crate) fn redis_for_tests(&self) -> redis::aio::ConnectionManager {
         self.redis.clone()
-    }
-
-    /// The memory window dropped series `idx` (the memory cap): its Redis key is dropped too, so
-    /// the next sample starts a new hash.
-    pub(crate) fn forget(&mut self, idx: usize) {
-        if let Some((generation, _)) = self.state.get_mut(&idx) {
-            *generation += 1;
-        }
     }
 
     pub(crate) fn stub(&self) -> &RedisStub {
@@ -221,9 +231,11 @@ impl Both {
         seq: u64,
     ) -> Option<f64> {
         let now = self.now();
-        // Redis: a key not written for the retention has expired
+        // Redis: a key not written for MORE than the retention has expired (EXPIRE is modelled
+        // here, the stub never expires anything; Redis treats a key as expired when
+        // `now > expire_at`, so one idle for exactly 600 000 ms is still there)
         if let Some((generation, last)) = self.state.get_mut(&idx)
-            && now - *last >= self.retention_ms
+            && now - *last > self.retention_ms
         {
             *generation += 1;
         }

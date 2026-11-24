@@ -1190,9 +1190,7 @@ async fn the_window_state_is_the_last_samples_of_the_series_and_it_expires_after
                 dim_hash: &Both::dim(0),
             },
         )
-        .iter()
-        .map(|(_, v)| *v)
-        .collect();
+        .to_vec();
     assert_eq!(samples, [1.5, 2.5, 3.5]);
     // the Redis hash it replaces held the same state, and expired after 600 s
     let hash = both.legacy_hash(0).expect("the hash exists");
@@ -1201,9 +1199,14 @@ async fn the_window_state_is_the_last_samples_of_the_series_and_it_expires_after
     assert_eq!(hash["last_session_id"], "sess");
     assert_eq!(hash["ring"], "[1.5,2.5,3.5,0.0]");
     assert_eq!(hash["sum"], format!("{:.17}", 7.5), "17 decimals");
-    // ten minutes without a sample: the successor of the last one starts a new window
+    // ten minutes without a sample: the successor of the last one still continues the window
+    // (Redis: a key is expired only when `now > expire_at`, so exactly 600 000 ms is alive) ...
     both.advance(600_000);
-    assert_eq!(both.push(0, 9.0, 4, "sess", 4).await, None);
+    assert_eq!(both.push(0, 9.0, 4, "sess", 4).await, Some(4.125));
+    assert_eq!(both.count(0), 4);
+    // ... and one millisecond past ten minutes the next successor starts a new window
+    both.advance(600_001);
+    assert_eq!(both.push(0, 9.0, 4, "sess", 5).await, None);
     assert_eq!(both.count(0), 1);
 }
 
@@ -2943,12 +2946,23 @@ async fn a_rule_that_has_no_enabled_level_or_no_matching_metric_creates_nothing(
 async fn evaluate_keeps_a_window_of_ten_samples_per_series() {
     let w = world().await;
     let windows = ClusterWindows::new();
-    // no rules: the windows are updated anyway
+    // a rule names the metric (a metric no rule names gets no window since the VEZHA-21 review;
+    // the threshold is far above the values, so nothing fires)
+    let rule = w
+        .rule("any.metric", "Above", Some(1_000_000), None, 300, None)
+        .await;
     for seq in 1..=11u64 {
         let telemetry = w.telemetry("server_id", seq, &[("any.metric", &[], seq as f64)]);
-        evaluate(&w.biz, &w.met, &windows, &w.client, &telemetry, &[])
-            .await
-            .unwrap();
+        evaluate(
+            &w.biz,
+            &w.met,
+            &windows,
+            &w.client,
+            &telemetry,
+            std::slice::from_ref(&rule),
+        )
+        .await
+        .unwrap();
     }
     let ring: Vec<f64> = windows
         .samples_of(
@@ -2959,9 +2973,7 @@ async fn evaluate_keeps_a_window_of_ten_samples_per_series() {
                 dim_hash: "default",
             },
         )
-        .iter()
-        .map(|(_, value)| *value)
-        .collect();
+        .to_vec();
     assert_eq!(ring.len(), 10, "the default window is ten samples");
     // 2..=11 are in the ring (the 11th replaced the 1st): mean 6.5
     assert_eq!(ring.iter().sum::<f64>(), 65.0);

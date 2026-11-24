@@ -1,9 +1,9 @@
 //! VEZHA-21: the in-memory window against the Redis window it replaces (differential tests on
-//! generated sample streams), and the behaviour of the structure itself (retention, horizon,
-//! memory cap, shards, presence). Every test here is also in every plain `cargo test` (the
-//! Redis stub is in process).
+//! generated sample streams), and the behaviour of the structure itself (retention, the memory
+//! cap and its refusal policy, shards, the idle sweep, presence). Every test here is also in
+//! every plain `cargo test` (the Redis stub is in process).
 
-use super::harness::{Both, Rng, stream};
+use super::harness::{Both, Rng, decimal_stream, stream};
 use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -39,6 +39,30 @@ fn put(
     )
 }
 
+/// One sample of the metric `m` of `server` with the label set `dim`.
+fn put_dim(
+    windows: &ClusterWindows,
+    cluster: Uuid,
+    server: u128,
+    dim: &str,
+    seq: u64,
+) -> Option<f64> {
+    windows.push(
+        cluster,
+        &SeriesRef {
+            server_id: Uuid::from_u128(server),
+            metric_key: "m",
+            dim_hash: dim,
+        },
+        &Sample {
+            value: 1.0,
+            session_id: "s",
+            seq,
+        },
+        WINDOW,
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
 // the differential tests: every answer of the Redis window, from the memory window
 // ---------------------------------------------------------------------------------------------
@@ -57,6 +81,30 @@ async fn differential_single_series_streams_answer_alike() {
         }
     }
     assert_eq!(pushes, 15_000);
+}
+
+#[tokio::test]
+async fn differential_decimal_valued_streams_answer_alike() {
+    // values such as 37.419, not multiples of 1/1024: the running sum of the memory window and the
+    // `{:.17}` text of the Redis one still agree bit for bit while the magnitude is 0.1 or more
+    // (see `harness::decimal_stream`); the average is NOT recomputed from the ring in either
+    let mut pushes = 0;
+    let mut reported = 0;
+    for seed in 1..=120u64 {
+        let mut both = Both::new().await;
+        let mut rng = Rng(seed.wrapping_mul(0xB492_B66F_BE98_F273) | 1);
+        for step in decimal_stream(&mut rng, 100) {
+            both.advance(step.dt_ms);
+            let answer = both
+                .push(0, step.value, WINDOW, &step.session, step.seq)
+                .await;
+            pushes += 1;
+            reported += usize::from(answer.is_some());
+        }
+    }
+    assert_eq!(pushes, 12_000);
+    // (the generated gaps restart the window often, so most answers are still warming up)
+    assert!(reported > 3_000, "{reported} reported averages");
 }
 
 #[tokio::test]
@@ -125,71 +173,61 @@ async fn differential_windows_of_other_sizes_answer_alike() {
 }
 
 #[tokio::test]
-async fn differential_across_rule_reloads_while_the_cooldown_grows_and_shrinks() {
-    // cooldowns of 60, 120 and 300 s all give a retention of 600 s (the floor), so the rule
-    // reload (`set_horizon` on every evaluation) must not change one answer
-    for seed in 1..=60u64 {
-        let mut both = Both::new().await;
-        let mut rng = Rng(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1);
-        for step in stream(&mut rng, 100, false) {
-            if rng.chance(15) {
-                let cooldown = [60, 120, 300][rng.below(3) as usize];
-                both.windows
-                    .set_horizon(both.cluster, horizon_secs([cooldown]));
-                assert_eq!(both.windows.retention_ms_of(both.cluster), 600_000);
-            }
-            both.advance(step.dt_ms);
-            both.push(0, step.value, WINDOW, &step.session, step.seq)
-                .await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn differential_with_the_memory_cap_trimming_the_least_recently_written_series() {
-    // cap 5, eight series: the memory window evicts the least recently written series that is
-    // alive when a new one needs room (a batch of 1); the model mirrors that on the Redis side
-    // by dropping the key. Everything else must answer alike, and the counter must match.
+async fn differential_at_the_memory_cap_new_series_are_refused_and_the_established_ones_answer_alike()
+ {
+    // cap 5, eight series. The memory window REFUSES a series that is new (or expired and
+    // returning) while 5 live ones exist: it answers `None`, counts it, and keeps every
+    // established series untouched. The model mirrors that on the Redis side by not sending the
+    // refused sample at all (the old window has no notion of a cap); everything the two windows
+    // both hold must answer alike, and the counter must match the model.
     const CAP: usize = 5;
-    let mut evictions_total = 0u64;
+    let mut refusals_total = 0u64;
+    let mut seen_established_after_refusal = false;
     for seed in 1..=60u64 {
         let mut both = Both::with_cap(CAP).await;
         let mut rng = Rng(seed.wrapping_mul(0xE703_7ED1_A0B4_28DB) | 1);
         let mut streams: Vec<Vec<_>> = (0..8).map(|_| stream(&mut rng, 30, false)).collect();
         let mut live: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
-        let mut evicted = 0u64;
+        let mut refused = 0u64;
         for round in 0..240 {
             let idx = rng.below(8) as usize;
             let Some(step) = streams[idx].pop() else {
                 continue;
             };
-            // time moves strictly forward so that "least recently written" has no ties
             both.advance(1 + (step.dt_ms % 3_000));
             let now = both.now();
-            live.retain(|_, last| now - *last < both.retention_ms);
+            // a series idle for MORE than the retention is gone (strict, as the Redis key)
+            live.retain(|_, last| now - *last <= both.retention_ms);
             if !live.contains_key(&idx) && live.len() >= CAP {
-                let (&victim, _) = live.iter().min_by_key(|(_, last)| **last).unwrap();
-                live.remove(&victim);
-                both.forget(victim);
-                evicted += 1;
+                // the cap refuses it: nothing is stored on either side
+                let answer = both.fresh_push(idx, step.value, WINDOW, &step.session, step.seq);
+                assert_eq!(
+                    answer, None,
+                    "round {round}: a refused series reports nothing"
+                );
+                refused += 1;
+                seen_established_after_refusal |= !live.is_empty();
+            } else {
+                live.insert(idx, now);
+                both.push(idx, step.value, WINDOW, &step.session, step.seq)
+                    .await;
             }
-            live.insert(idx, now);
-            both.push(idx, step.value, WINDOW, &step.session, step.seq)
-                .await;
-            let (count, trimmed) = both.windows.cluster_stats(both.cluster);
+            let (count, counted) = both.windows.cluster_stats(both.cluster);
             assert!(count <= CAP, "round {round}: {count} series, cap {CAP}");
-            assert_eq!(trimmed, evicted, "round {round}");
+            assert_eq!(count, live.len(), "round {round}");
+            assert_eq!(counted, refused, "round {round}");
         }
-        evictions_total += evicted;
+        refusals_total += refused;
     }
     assert!(
-        evictions_total > 100,
-        "the scenario really trims ({evictions_total})"
+        refusals_total > 100,
+        "the scenario really refuses ({refusals_total})"
     );
+    assert!(seen_established_after_refusal);
 }
 
 // ---------------------------------------------------------------------------------------------
-// the structure: window arithmetic, retention, horizon, cap
+// the structure: window arithmetic, retention, the cap
 // ---------------------------------------------------------------------------------------------
 
 #[test]
@@ -210,11 +248,12 @@ fn the_window_reports_after_three_samples_and_keeps_the_last_ten() {
 }
 
 #[test]
-fn the_ring_keeps_the_time_each_sample_was_received() {
+fn the_ring_holds_the_values_only_oldest_first() {
+    // the ring has no timestamps (the idle clock is a field of the series, not of the samples)
     let (clk, t) = clock();
     let w = ClusterWindows::with_clock_and_cap(clk, 100);
     let c = Uuid::from_u128(1);
-    for n in 1..=3u64 {
+    for n in 1..=12u64 {
         t.fetch_add(250, Ordering::SeqCst);
         put(&w, c, 1, n as f64, "s", n);
     }
@@ -225,29 +264,38 @@ fn the_ring_keeps_the_time_each_sample_was_received() {
     };
     assert_eq!(
         w.samples_of(c, &key),
-        [(1_000_250, 1.0), (1_000_500, 2.0), (1_000_750, 3.0)]
+        [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    );
+    assert_eq!(
+        std::mem::size_of::<f64>(),
+        8,
+        "8 bytes a sample, not 16 (value and receive time)"
     );
 }
 
 #[test]
-fn a_series_is_gone_exactly_when_it_has_been_idle_for_the_retention() {
+fn a_series_is_alive_for_exactly_the_retention_and_gone_one_millisecond_later() {
+    // Redis: a key is expired when `now > expire_at`, so a key idle for exactly 600 s is there
     let (clk, t) = clock();
     let w = ClusterWindows::with_clock_and_cap(clk, 100);
     let c = Uuid::from_u128(1);
     for n in 1..=3u64 {
         put(&w, c, 1, 100.0, "s", n);
     }
-    // 599 999 ms later the series is alive: the successor continues it, a 4th sample reports
     t.fetch_add(599_999, Ordering::SeqCst);
     assert_eq!(put(&w, c, 1, 100.0, "s", 4), Some(100.0));
-    // exactly 600 000 ms after that write it has expired: the same successor starts over
+    // exactly 600 000 ms after that write it is alive: the successor goes on
     t.fetch_add(600_000, Ordering::SeqCst);
-    assert_eq!(put(&w, c, 1, 100.0, "s", 5), None);
+    assert_eq!(put(&w, c, 1, 100.0, "s", 5), Some(100.0));
+    assert_eq!(w.stats().samples, 5);
+    // one ms past the retention it has expired: the same successor starts over
+    t.fetch_add(600_001, Ordering::SeqCst);
+    assert_eq!(put(&w, c, 1, 100.0, "s", 6), None);
     assert_eq!(w.stats().samples, 1);
 }
 
 #[test]
-fn the_lookup_and_the_sweep_each_drop_a_series_at_the_exact_millisecond() {
+fn the_lookup_and_the_sweep_each_decide_expiry_at_the_exact_millisecond() {
     // the lookup alone: a sweep ran 1 ms before, so the push below does not sweep and it is
     // `is_expired` that decides (a push after a long pause is decided by the sweep it triggers)
     let (clk, t) = clock();
@@ -256,107 +304,45 @@ fn the_lookup_and_the_sweep_each_drop_a_series_at_the_exact_millisecond() {
     for n in 1..=3u64 {
         put(&w, c, 1, 100.0, "s", n);
     }
-    t.fetch_add(599_999, Ordering::SeqCst);
-    assert_eq!(w.sweep(), 0, "idle 599 999 ms: alive");
+    t.fetch_add(600_000, Ordering::SeqCst);
+    assert_eq!(w.sweep(), 0, "idle 600 000 ms: alive");
     t.fetch_add(1, Ordering::SeqCst);
-    assert_eq!(put(&w, c, 1, 100.0, "s", 4), None, "idle 600 000 ms: gone");
+    assert_eq!(put(&w, c, 1, 100.0, "s", 4), None, "idle 600 001 ms: gone");
+    // and one that is still alive at the exact boundary of the lookup
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 100);
+    for n in 1..=3u64 {
+        put(&w, c, 1, 100.0, "s", n);
+    }
+    t.fetch_add(599_999, Ordering::SeqCst);
+    assert_eq!(w.sweep(), 0);
+    t.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(put(&w, c, 1, 100.0, "s", 4), Some(100.0), "idle 600 000 ms");
     // the sweep alone
     let (clk, t) = clock();
     let w = ClusterWindows::with_clock_and_cap(clk, 100);
     for n in 1..=3u64 {
         put(&w, c, 1, 100.0, "s", n);
     }
-    t.fetch_add(599_999, Ordering::SeqCst);
+    t.fetch_add(600_000, Ordering::SeqCst);
     assert_eq!(w.sweep(), 0);
     t.fetch_add(1, Ordering::SeqCst);
     assert_eq!(w.sweep(), 1);
 }
 
 #[test]
-fn the_horizon_is_twice_the_longest_cooldown_at_most_an_hour_and_at_least_the_shortest() {
-    assert_eq!(
-        horizon_secs([]),
-        120,
-        "no rules: twice the shortest cooldown"
+fn the_retention_is_ten_minutes_whatever_the_cooldowns_are() {
+    // the ticket's `2 x cooldown` horizon has no consumer (the window is by count, cooldown and
+    // auto-resolve never read it), so there is no horizon: every cluster keeps an idle series
+    // for exactly what the Redis EXPIRE did
+    assert_eq!(RETENTION_SECS, 600);
+    assert_eq!(RETENTION_MS, 600_000);
+    assert!(!is_expired(0, 600_000));
+    assert!(is_expired(0, 600_001));
+    assert!(
+        !is_expired(100, 50),
+        "a clock that went backwards expires nothing"
     );
-    assert_eq!(horizon_secs([60, 90]), 180);
-    assert_eq!(horizon_secs([300, 60, 120]), 600, "the LONGEST decides");
-    assert_eq!(horizon_secs([1800]), 3600);
-    assert_eq!(horizon_secs([3600]), 3600, "capped at one hour");
-    assert_eq!(horizon_secs([864_000]), 3600);
-    assert_eq!(
-        horizon_secs([10]),
-        120,
-        "a cooldown under the 60 s minimum counts as 60 s"
-    );
-}
-
-#[test]
-fn the_retention_is_the_redis_expire_or_the_horizon_when_that_is_longer() {
-    assert_eq!(retention_ms(120), 600_000);
-    assert_eq!(retention_ms(600), 600_000);
-    assert_eq!(retention_ms(601), 601_000);
-    assert_eq!(retention_ms(3600), 3_600_000);
-}
-
-#[test]
-fn a_longer_cooldown_keeps_an_idle_series_beyond_ten_minutes_a_decided_difference() {
-    // DECISION (module documentation, "Known differences", 3): with a cooldown of 1200 s the
-    // series of a stalled agent survives 20 minutes; the Redis key expired after 10
-    let (clk, t) = clock();
-    let w = ClusterWindows::with_clock_and_cap(clk, 100);
-    let c = Uuid::from_u128(1);
-    w.set_horizon(c, horizon_secs([1200]));
-    assert_eq!(w.retention_ms_of(c), 2_400_000);
-    for n in 1..=3u64 {
-        put(&w, c, 1, 100.0, "s", n);
-    }
-    t.fetch_add(700_000, Ordering::SeqCst);
-    assert_eq!(
-        put(&w, c, 1, 100.0, "s", 4),
-        Some(100.0),
-        "after 700 s the window goes on (Redis: it had expired and the window restarted)"
-    );
-}
-
-#[test]
-fn a_longer_horizon_sweeps_with_the_old_retention_first_so_an_expired_series_stays_gone() {
-    let (clk, t) = clock();
-    let w = ClusterWindows::with_clock_and_cap(clk, 100);
-    let c = Uuid::from_u128(1);
-    for n in 1..=3u64 {
-        put(&w, c, 1, 100.0, "s", n);
-    }
-    // idle for 700 s: past the 600 s retention but nothing has swept it yet
-    t.fetch_add(700_000, Ordering::SeqCst);
-    assert_eq!(w.stats().series, 1);
-    // the rules reload with a longer cooldown: the old retention applies to what is idle NOW
-    w.set_horizon(c, horizon_secs([1800]));
-    assert_eq!(w.stats().series, 0, "swept with the old retention");
-    assert_eq!(put(&w, c, 1, 100.0, "s", 4), None, "it starts over");
-}
-
-#[test]
-fn a_shorter_horizon_drops_nothing_at_once_and_the_idle_series_age_out_later() {
-    let (clk, t) = clock();
-    let w = ClusterWindows::with_clock_and_cap(clk, 100);
-    let c = Uuid::from_u128(1);
-    w.set_horizon(c, horizon_secs([1800]));
-    for series in 1..=2u128 {
-        for n in 1..=3u64 {
-            put(&w, c, series, 100.0, "s", n);
-        }
-    }
-    t.fetch_add(1_000_000, Ordering::SeqCst); // idle 1000 s: alive under 3600 s
-    assert_eq!(w.sweep(), 0);
-    w.set_horizon(c, horizon_secs([60]));
-    assert_eq!(w.retention_ms_of(c), 600_000);
-    assert_eq!(w.stats().series, 2, "no eager drop");
-    // the next sample of series 1 finds it expired (idle 1000 s > 600 s): it starts over
-    assert_eq!(put(&w, c, 1, 100.0, "s", 4), None);
-    // series 2 is swept at the next sweep
-    assert_eq!(w.sweep(), 1);
-    assert_eq!(w.stats().series, 1);
 }
 
 #[test]
@@ -367,7 +353,7 @@ fn a_push_sweeps_the_idle_series_of_its_shard_at_most_once_per_interval() {
     for series in 1..=3u128 {
         put(&w, c, series, 1.0, "s", 1);
     }
-    t.fetch_add(RETENTION_FLOOR_SECS * 1000 - 1_000, Ordering::SeqCst);
+    t.fetch_add(RETENTION_MS - 1_000, Ordering::SeqCst);
     // this push is past the sweep interval, so the shard is swept (nothing is expired yet)
     put(&w, c, 4, 1.0, "s", 1);
     assert_eq!(w.stats().series, 4);
@@ -390,70 +376,94 @@ fn series_key(n: u128) -> SeriesRef<'static> {
 }
 
 #[test]
-fn at_the_memory_cap_the_least_recently_written_series_goes_and_is_counted() {
+fn at_the_memory_cap_a_new_series_is_refused_and_counted_and_no_established_one_is_touched() {
     let (clk, t) = clock();
     let w = ClusterWindows::with_clock_and_cap(clk, 100);
     let c = Uuid::from_u128(1);
     for series in 1..=100u128 {
         t.fetch_add(10, Ordering::SeqCst);
-        for n in 1..=3u64 {
+        for n in 1..=2u64 {
             put(&w, c, series, 5.0, "s", n);
         }
     }
     assert_eq!(w.cluster_stats(c), (100, 0));
-    // series 1 is the oldest: a 101st series evicts it (a batch of 1 % of the cap, 1)
+    // a 101st series is refused: no window, no answer, a count; series 1, the oldest, stays
     t.fetch_add(10, Ordering::SeqCst);
-    put(&w, c, 101, 5.0, "s", 1);
+    assert_eq!(put(&w, c, 101, 5.0, "s", 1), None);
     assert_eq!(w.cluster_stats(c), (100, 1));
-    assert!(w.samples_of(c, &series_key(1)).is_empty());
+    assert!(w.samples_of(c, &series_key(101)).is_empty());
+    for kept in [1u128, 2, 50, 100] {
+        assert_eq!(
+            w.samples_of(c, &series_key(kept)).len(),
+            2,
+            "series {kept} was not touched"
+        );
+    }
+    // the refused one is refused again by its next samples (each is counted), while every
+    // established series goes on warming: the third sample reports
+    for n in 2..=3u64 {
+        assert_eq!(put(&w, c, 101, 5.0, "s", n), None);
+    }
+    assert_eq!(w.cluster_stats(c), (100, 3));
+    for series in 1..=100u128 {
+        assert_eq!(
+            put(&w, c, series, 5.0, "s", 3),
+            Some(5.0),
+            "series {series}"
+        );
+    }
     assert_eq!(
-        w.samples_of(c, &series_key(2)).len(),
-        3,
-        "the next oldest stays"
+        w.cluster_stats(c),
+        (100, 3),
+        "established series are never refused"
     );
-    // the evicted one merely starts over: warming up, never a false average
-    assert_eq!(put(&w, c, 1, 5.0, "s", 4), None);
-    assert_eq!(w.cluster_stats(c).1, 2, "that restart evicted series 2");
 }
 
 #[test]
-fn the_memory_cap_evicts_in_batches_of_one_percent() {
-    let (clk, t) = clock();
-    let w = ClusterWindows::with_clock_and_cap(clk, 1000);
-    let c = Uuid::from_u128(1);
-    for series in 1..=1000u128 {
-        t.fetch_add(1, Ordering::SeqCst);
-        put(&w, c, series, 5.0, "s", 1);
-    }
-    t.fetch_add(1, Ordering::SeqCst);
-    put(&w, c, 5000, 5.0, "s", 1);
-    // 10 evicted (1 % of 1000), one added
-    assert_eq!(w.cluster_stats(c), (991, 10));
-    for gone in 1..=10u128 {
-        assert!(w.samples_of(c, &series_key(gone)).is_empty(), "{gone}");
-    }
-    assert_eq!(w.samples_of(c, &series_key(11)).len(), 1);
-}
-
-#[test]
-fn at_the_cap_idle_series_are_reclaimed_before_a_live_one_is_evicted() {
+fn at_the_cap_idle_series_are_reclaimed_before_a_new_one_is_refused() {
     let (clk, t) = clock();
     let w = ClusterWindows::with_clock_and_cap(clk, 10);
     let c = Uuid::from_u128(1);
     for series in 1..=10u128 {
         put(&w, c, series, 5.0, "s", 1);
     }
-    // all ten idle for the retention, but the sweep interval is not what frees them: the cap is
-    t.fetch_add(RETENTION_FLOOR_SECS * 1000 - 1, Ordering::SeqCst);
+    // all ten idle past the retention except series 3: the cap, not the sweep interval, frees
+    // them (a cap sweep needs CAP_SWEEP_INTERVAL_MS since the last sweep, which the push of
+    // series 3 was)
+    t.fetch_add(RETENTION_MS - 1, Ordering::SeqCst);
     put(&w, c, 3, 5.0, "s", 2); // keeps series 3 alive
-    t.fetch_add(2, Ordering::SeqCst);
+    t.fetch_add(CAP_SWEEP_INTERVAL_MS + 1, Ordering::SeqCst);
     put(&w, c, 11, 5.0, "s", 1);
-    let (count, trimmed) = w.cluster_stats(c);
+    let (count, refused) = w.cluster_stats(c);
     assert_eq!(
-        trimmed, 0,
-        "expired series made the room, nothing live was trimmed"
+        refused, 0,
+        "expired series made the room, nothing was refused"
     );
     assert_eq!(count, 2, "series 3 and the new one");
+}
+
+#[test]
+fn a_flood_at_the_cap_does_not_sweep_the_shard_on_every_push() {
+    // the cap sweep that makes room for a new series runs at most once per
+    // CAP_SWEEP_INTERVAL_MS, so a flood of refused series cannot make every push scan the shard
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 10);
+    let c = Uuid::from_u128(1);
+    for series in 1..=10u128 {
+        put(&w, c, series, 5.0, "s", 1);
+    }
+    // 599 900 ms on the ten are idle but alive: a new series is refused, after a sweep that
+    // dropped nothing
+    t.fetch_add(RETENTION_MS - 100, Ordering::SeqCst);
+    assert_eq!(put(&w, c, 11, 5.0, "s", 1), None);
+    // 101 ms later the ten have expired, but that sweep was 101 ms ago: no sweep, still refused
+    t.fetch_add(101, Ordering::SeqCst);
+    assert_eq!(put(&w, c, 12, 5.0, "s", 1), None);
+    assert_eq!(w.cluster_stats(c), (10, 2));
+    // a full interval after the sweep it runs again, reclaims the ten and admits the series
+    t.fetch_add(CAP_SWEEP_INTERVAL_MS, Ordering::SeqCst);
+    assert_eq!(put(&w, c, 12, 5.0, "s", 1), None, "admitted, warming up");
+    assert_eq!(w.cluster_stats(c), (1, 2));
 }
 
 #[test]
@@ -469,15 +479,168 @@ fn a_shard_never_grows_past_its_cap_and_other_clusters_are_not_touched() {
         put(&w, busy, series, 1.0, "s", 1);
         assert!(w.cluster_stats(busy).0 <= 100);
     }
-    let (count, trimmed) = w.cluster_stats(busy);
+    let (count, refused) = w.cluster_stats(busy);
+    assert_eq!(count, 100);
     assert_eq!(
-        count + trimmed as usize,
+        count + refused as usize,
         5_000,
-        "every series is live or counted"
+        "every series is held or counted as refused"
     );
     assert_eq!(w.samples_of(quiet, &series_key(7)).len(), 3);
     assert_eq!(put(&w, quiet, 7, 9.0, "s", 4), Some(9.0));
     assert_eq!(w.stats().clusters, 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// F1: a flood from one server must not cost the others their windows
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_flood_of_label_sets_from_server_a_leaves_server_b_established_series_intact_and_warming() {
+    let (clk, t) = clock();
+    let cap = 1_000;
+    let w = ClusterWindows::with_clock_and_cap(clk, cap);
+    let c = Uuid::from_u128(1);
+    let (a, b) = (0xA_u128, 0xB_u128);
+    // server B: 20 series (its dimensions), two samples each: warming up
+    for dim in 0..20 {
+        for seq in 1..=2u64 {
+            assert_eq!(put_dim(&w, c, b, &format!("b{dim}"), seq), None);
+        }
+    }
+    // server A floods 50 000 distinct label sets, one sample each (the agent can invent them)
+    for flood in 0..50_000u64 {
+        t.fetch_add(1, Ordering::SeqCst);
+        put_dim(&w, c, a, &format!("a{flood}"), 1);
+    }
+    let (series, refused) = w.cluster_stats(c);
+    assert_eq!(series, cap, "the shard stops at its cap");
+    assert_eq!(
+        w.series_of_server(c, Uuid::from_u128(b)),
+        20,
+        "B lost nothing"
+    );
+    assert_eq!(w.series_of_server(c, Uuid::from_u128(a)), cap - 20);
+    assert_eq!(refused, 50_000 - (cap as u64 - 20), "the rest was refused");
+    // B's established windows were not reset by the flood: the third sample reports, over THREE
+    // samples (the two before the flood and this one)
+    for dim in 0..20 {
+        assert_eq!(
+            put_dim(&w, c, b, &format!("b{dim}"), 3),
+            Some(1.0),
+            "B series {dim} warmed up normally"
+        );
+        let key = SeriesRef {
+            server_id: Uuid::from_u128(b),
+            metric_key: "m",
+            dim_hash: &format!("b{dim}"),
+        };
+        assert_eq!(w.samples_of(c, &key).len(), 3);
+    }
+    assert_eq!(
+        w.cluster_stats(c).1,
+        refused,
+        "established series are never refused"
+    );
+    // the honest cost to B: a NEW series of B is refused until the flooder's idle series expire
+    assert_eq!(put_dim(&w, c, b, "brand-new", 1), None);
+    assert_eq!(w.cluster_stats(c).1, refused + 1);
+    // ... which they do, 600 s after the flood stopped: B's new series is admitted then
+    t.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
+    for dim in 0..20 {
+        put_dim(&w, c, b, &format!("b{dim}"), 4); // B keeps reporting
+    }
+    for seq in 1..=3u64 {
+        let got = put_dim(&w, c, b, "brand-new", seq);
+        assert_eq!(got.is_some(), seq == 3, "seq {seq}");
+    }
+}
+
+#[test]
+fn a_fleet_beyond_the_cap_degrades_by_refusing_new_series_never_by_resetting_live_ones() {
+    let (clk, _) = clock();
+    let cap = 100;
+    let w = ClusterWindows::with_clock_and_cap(clk, cap);
+    let c = Uuid::from_u128(1);
+    // 150 servers, one series each, 5 samples each in lockstep (a fleet that outgrew the cap)
+    let mut reported = vec![0usize; 150];
+    for seq in 1..=5u64 {
+        for server in 0..150u128 {
+            if put(&w, c, 1000 + server, 7.0, "s", seq).is_some() {
+                reported[server as usize] += 1;
+            }
+        }
+    }
+    // the first 100 servers got their windows and kept them: reports at samples 3, 4 and 5
+    assert!(reported[..cap].iter().all(|&n| n == 3), "{reported:?}");
+    // the other 50 never got one: nothing reported, and each of their 5 samples is counted
+    assert!(reported[cap..].iter().all(|&n| n == 0));
+    assert_eq!(w.cluster_stats(c), (cap, 50 * 5));
+    for server in 0..cap as u128 {
+        assert_eq!(w.samples_of(c, &series_key(1000 + server)).len(), 5);
+    }
+}
+
+#[test]
+fn the_refusal_counter_counts_every_refused_sample_and_only_those() {
+    let (clk, _) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 3);
+    let c = Uuid::from_u128(1);
+    for series in 1..=3u128 {
+        put(&w, c, series, 1.0, "s", 1);
+    }
+    assert_eq!(
+        w.stats().refused,
+        0,
+        "below and at the cap nothing is refused"
+    );
+    for n in 1..=7u64 {
+        put(&w, c, 99, 1.0, "s", n);
+    }
+    put(&w, c, 1, 1.0, "s", 2); // an established series is not a refusal
+    assert_eq!(w.stats().refused, 7);
+    assert_eq!(w.stats().series, 3);
+    // another cluster has its own cap and its own counter
+    let other = Uuid::from_u128(2);
+    put(&w, other, 99, 1.0, "s", 1);
+    assert_eq!(w.cluster_stats(other), (1, 0));
+    assert_eq!(w.stats().refused, 7);
+}
+
+#[test]
+fn the_refusals_are_logged_once_a_minute_with_the_counter_as_a_structured_field() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 2);
+    let c = Uuid::new_v4(); // no other test logs this id
+    let lines = || -> Vec<String> {
+        log.text()
+            .lines()
+            .filter(|l| l.contains(&c.to_string()) && l.contains("series cap"))
+            .map(str::to_owned)
+            .collect()
+    };
+    for series in 1..=2u128 {
+        put(&w, c, series, 1.0, "s", 1);
+    }
+    assert!(lines().is_empty(), "nothing is logged below the cap");
+    for n in 1..=50u64 {
+        put(&w, c, 99, 1.0, "s", n);
+    }
+    let first = lines();
+    assert_eq!(
+        first.len(),
+        1,
+        "50 refusals in one instant, one line: {first:?}"
+    );
+    assert!(first[0].contains("refused_total=1 "), "{first:?}");
+    assert!(first[0].contains("max_series=2"), "{first:?}");
+    // a minute later the next refusal is logged again, with the running total
+    t.fetch_add(60_000, Ordering::SeqCst);
+    put(&w, c, 99, 1.0, "s", 51);
+    let second = lines();
+    assert_eq!(second.len(), 2, "{second:?}");
+    assert!(second[1].contains("refused_total=51 "), "{second:?}");
 }
 
 #[test]
@@ -650,6 +813,47 @@ fn threads_pushing_different_series_of_one_cluster_do_not_lose_samples() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// the idle sweep of the evaluator loop
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_loop_sweep_is_due_once_a_minute_and_not_before() {
+    assert!(!IdleSweeper::due(0, 0));
+    assert!(!IdleSweeper::due(0, RUN_SWEEP_INTERVAL_MS - 1));
+    assert!(IdleSweeper::due(0, RUN_SWEEP_INTERVAL_MS));
+    assert!(IdleSweeper::due(5_000, 5_000 + RUN_SWEEP_INTERVAL_MS));
+    assert!(!IdleSweeper::due(5_000, 5_000 + RUN_SWEEP_INTERVAL_MS - 1));
+    assert!(
+        !IdleSweeper::due(100, 50),
+        "a clock that went backwards sweeps nothing"
+    );
+}
+
+#[test]
+fn the_loop_sweep_drops_the_series_of_servers_that_went_silent() {
+    // the evaluator loop calls `IdleSweeper::tick` for every message: windows of servers that
+    // sent nothing since the retention are dropped by the messages of the OTHER servers
+    let (clk, t) = clock();
+    let w = ClusterWindows::with_clock_and_cap(clk, 100);
+    let c = Uuid::from_u128(1);
+    for series in 1..=5u128 {
+        put(&w, c, series, 1.0, "s", 1);
+    }
+    let mut sweeper = IdleSweeper::new();
+    // not yet due (the first sweep is due a minute after the loop started)
+    assert_eq!(sweeper.tick_at(10_000, &w), None);
+    // ten minutes and a millisecond later the five are expired, but no push touched the shard,
+    // so nothing has swept them: they are still held
+    t.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
+    assert_eq!(w.stats().series, 5);
+    assert_eq!(sweeper.tick_at(RUN_SWEEP_INTERVAL_MS, &w), Some(5));
+    assert_eq!(w.stats().series, 0);
+    // quiet again until the next interval
+    assert_eq!(sweeper.tick_at(RUN_SWEEP_INTERVAL_MS + 1, &w), None);
+    assert_eq!(sweeper.tick_at(2 * RUN_SWEEP_INTERVAL_MS, &w), Some(0));
+}
+
+// ---------------------------------------------------------------------------------------------
 // the presence beat (one evaluator only)
 // ---------------------------------------------------------------------------------------------
 
@@ -721,8 +925,53 @@ async fn two_evaluators_on_one_nats_log_the_error_and_a_lone_one_does_not() {
         log.text().contains("another alert-evaluator is running")
     })
     .await;
-    alone.abort();
-    second.abort();
+    drop(alone);
+    drop(second);
+}
+
+#[tokio::test]
+async fn a_dropped_presence_watch_ends_its_task_and_its_subscription() {
+    // the handle is an `AbortOnDrop` like the rule watcher's: when the evaluator ends (its
+    // `run` returns and drops it) the beat stops and the task lets go of NATS. (A detached
+    // `JoinHandle` keeps the task, its client and its subscription alive after a drop.)
+    let nats = crate::nats_stub::NatsStub::start().await;
+    let subscribed = || nats.subscriptions().iter().any(|s| s == PRESENCE_SUBJECT);
+    let client = async_nats::connect(nats.url()).await.unwrap();
+    let watch = spawn_presence_watch(client);
+    crate::alert_pipeline::wait_until("the watch to subscribe", subscribed).await;
+    crate::alert_pipeline::wait_until("the watch to beat", || {
+        !nats.published_on(PRESENCE_SUBJECT).is_empty()
+    })
+    .await;
+    drop(watch);
+    crate::alert_pipeline::wait_until("the dropped watch to let go of its subscription", || {
+        !subscribed()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_guard_aborts_its_task_when_dropped_and_not_before() {
+    struct Witness(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let witness = Witness(ended.clone());
+    let guard = AbortOnDrop(tokio::spawn(async move {
+        let _witness = witness;
+        std::future::pending::<()>().await;
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !ended.load(Ordering::SeqCst),
+        "the task runs while the guard lives"
+    );
+    drop(guard);
+    crate::alert_pipeline::wait_until("the task to be aborted", || ended.load(Ordering::SeqCst))
+        .await;
 }
 
 #[test]

@@ -20,8 +20,10 @@
 //!   that sample alone;
 //! * the average is reported once the window holds `min(window_size, 3)` samples (the warm-up of
 //!   the cold start, VEZHA-133: an indeterminate evaluation fires and resolves nothing);
-//! * a series that has not been written for the retention time is gone, as the Redis key was
-//!   (its `EXPIRE` of 600 s).
+//! * a series that has not been written for [`RETENTION_MS`] is gone, as the Redis key was (its
+//!   `EXPIRE` of 600 s). Expiry is MODELLED, not run: the Redis stub of the tests never expires
+//!   anything, so the test harness expires its keys itself, by the same rule as this module (see
+//!   below).
 //!
 //! Cooldown (BR-005) and auto-resolution (BR-006) never read the window: they read the database
 //! (`incidents`) and the CURRENT message's average, so they are decided by the same code on the
@@ -29,27 +31,64 @@
 //! old Redis logic (kept verbatim in `legacy`, test-only, run on the Redis stub) and through this
 //! structure and compares every answer, and then the fire / resolve decisions made from them.
 //!
-//! # Horizon, retention, memory
+//! # Which series get a window
 //!
-//! The ticket sized the buffer `2 x max(cooldown)` of the cluster, capped at one hour: that is
-//! the HORIZON, [`horizon_secs`]. The window the evaluator averages is by count, so the horizon
-//! cannot trim samples (that would change the averages); it decides how long an idle series is
-//! kept: `retention = max(horizon, 600 s)`. The floor is the old Redis `EXPIRE`, so a cluster whose
-//! cooldowns are 300 s or less (horizon 600 s or less) keeps a series for exactly as long as before;
-//! only a cluster with a longer cooldown keeps an idle series longer (see "Known differences").
+//! Only the metrics that some rule of the cluster names (`alert_eval::judge_message` asks for an
+//! average only for those). The decisions are identical: the evaluator only ever judges a metric
+//! against the rules that name it, so the window of any other metric was computed and thrown
+//! away. What it buys is memory and cap pressure: a message of 30 metrics, of which three are
+//! alerted on, now creates and maintains three series, and an agent that sends thousands of
+//! unreferenced metrics or label sets costs nothing here.
 //!
-//! * a series idle for the retention is dropped at its next sample (the same as the key expiring)
-//!   and by a sweep of the shard, at most once per [`SWEEP_INTERVAL_MS`], triggered by a push;
-//! * [`ClusterWindows::set_horizon`] is called on every evaluation with the horizon of the rules
-//!   just loaded (rules are cached for 30 s, so this is the rule reload): a LONGER horizon
-//!   sweeps with the old retention first (so a series that had already expired cannot come back
-//!   to life) and then applies the new one; a SHORTER horizon is not applied eagerly, idle
-//!   series age out under the new retention at their next sample or sweep;
-//! * the hard memory cap is `max_series` per cluster ([`MAX_SERIES_PER_CLUSTER`], 20 000). A
-//!   series holds at most `window_size` samples of 16 bytes, so the cap bounds the shard. At the
-//!   cap a new series evicts the least recently written ones (a batch of 1 %), which merely
-//!   restarts their windows (a warm-up, indeterminate, never a false alert), counts them in
-//!   [`ClusterWindows::trimmed_series`] and logs a warning (at most one per minute per shard).
+//! A metric that BECOMES referenced (a rule is created or edited; the rule cache lasts 30 s at
+//! most and is dropped at once by the writers of this process) starts cold: its series is created
+//! by its next sample and reports after three. That is the same cold start as after an evaluator
+//! restart or an agent reconnect (VEZHA-133). Note that a window of 3 to 9 samples is a shorter
+//! average than the steady one of 10, so it is NOISIER: a single spike weighs a third of a
+//! 3-sample window and a tenth of a full one. This is a CHANGE for an evaluator restart: the old
+//! windows lived in Redis and survived it (only an agent reconnect or a gap started cold), the
+//! new ones do not, so for the first 3 to 10 seconds after a deploy (one sample a second) every
+//! series reports a shorter, noisier average than before. The same goes for a rule created on a
+//! metric that no rule named before (the old evaluator had windowed it all along).
+//! The warm-up still keeps a series that has fewer than three samples from firing or resolving.
+//!
+//! # Retention, memory, the cap
+//!
+//! The ticket sized the buffer `2 x max(cooldown)` of the cluster, capped at one hour. The window
+//! the evaluator averages is by count, so a horizon cannot trim samples (that would change the
+//! averages), and nothing else could use it: cooldown and auto-resolution do not read the window.
+//! It is therefore NOT implemented (it was, as an idle-retention length, before the review of the
+//! first version; that made a cluster with a long cooldown keep a stalled agent's window longer
+//! than the Redis hash lived, a difference with no benefit). The retention is the old `EXPIRE`:
+//! 600 s, for every cluster.
+//!
+//! * Expiry is strict, as in Redis (`keyIsExpired` is `now > expire_at`): a series idle for
+//!   exactly 600 000 ms is still alive, one idle for 600 001 ms is gone. It is dropped at its next
+//!   sample (the same as the key expiring) and by a sweep of the shard, at most once per
+//!   [`SWEEP_INTERVAL_MS`], triggered by a push, and by [`IdleSweeper`] once a minute from the
+//!   evaluator loop (windows of servers that went silent get no push of their own).
+//! * the hard memory cap is `max_series` per cluster ([`MAX_SERIES_PER_CLUSTER`], 20 000). AT THE
+//!   CAP A NEW SERIES IS REFUSED: its sample is not windowed (the metric reports "warming up", so
+//!   it fires and resolves nothing, never a false alert), the refusal is counted and logged, and
+//!   every series that is already established goes on untouched. (The first version evicted the
+//!   least recently written series to make room; one noisy agent could then evict the whole
+//!   cluster's live windows and keep them cold. Refusing means the flood only costs the flooder:
+//!   the cost to others is that THEIR new series are refused until idle ones expire.) Before
+//!   refusing, idle series are reclaimed (a sweep, at most once per [`CAP_SWEEP_INTERVAL_MS`],
+//!   so a flood cannot make every push scan the shard).
+//! * the refusals are visible in ONE place: a `warn` log line from the shard, at most once per
+//!   minute per cluster, with the structured fields `cluster_id`, `refused_total` (since the
+//!   process started) and `max_series`. There is NO scrape metric: the auxiliary modes serve an
+//!   empty `/metrics` (`metrics_empty`), so the counter cannot be scraped; it can be alerted on
+//!   from the log.
+//! * memory is an ESTIMATE, not a measurement: a series is its three map entries (the keys are
+//!   `String`s, the labels hash is 16 hex characters), a `Series` of about 100 bytes, a ring of
+//!   `window_size` `f64` (80 bytes) and the session id (36 bytes) plus allocator and hash table
+//!   overhead: about 350 to 450 bytes. At the cap that is about 8 MB per cluster, and the cap is
+//!   PER CLUSTER, so the worst case is `clusters x 8 MB` (100 clusters, all flooded: 800 MB).
+//!   The shard map itself never shrinks: a cluster that stops reporting leaves an empty shard
+//!   (about 150 bytes) behind until the process restarts. Both are accepted; nothing here
+//!   removes a shard because a push could be holding it.
 //!
 //! # One evaluator only
 //!
@@ -62,7 +101,10 @@
 //!   windows of its own (before this change both shared the Redis keys, and each sample, seen
 //!   twice, restarted the window as a "repeat": the pair never reported an average). Incidents
 //!   are still opened once, by the advisory lock of `lock_cooldown`; the second process is
-//!   duplicate work;
+//!   duplicate work. The stack file has no `update_config`, so a normal service update uses
+//!   Swarm's default (`stop-first`: the old task stops before the new one starts) and the two do
+//!   not overlap; an overlap needs `order: start-first` or a second service (not checked on the
+//!   live stack);
 //! * replicas put in a NATS QUEUE GROUP would each see only a part of the samples of a series.
 //!   Its sequence numbers would then have gaps, every gap restarts the window, and the window
 //!   would almost never reach its warm-up: alerts would silently stop firing. A queue group is
@@ -72,24 +114,29 @@
 //! A second evaluator is detected with a presence beat on NATS ([`PresenceTracker`]): each
 //! process publishes a random instance id every [`PRESENCE_INTERVAL`] on [`PRESENCE_SUBJECT`] and
 //! logs an error when it hears another id. The subject is unauthenticated (VEZHA-210): a forged
-//! beat can only produce that log line.
+//! beat can only produce that log line. Anyone who puts NATS permissions per service (VEZHA-210)
+//! must allow the evaluator to publish AND subscribe `vezha.alert-evaluator.presence`.
 //!
 //! # Known differences from the Redis window
 //!
 //! 1. The Redis sum was written as `{sum:.17}` and the ring as JSON, so a sum below about 0.1
 //!    lost digits below the 17th decimal and a ring value could come back one ulp off. The memory
 //!    window keeps the exact `f64`. The averages differ by at most about 1e-17 for such small
-//!    values; `a_sum_below_a_tenth_is_more_exact_than_the_redis_text_form` pins it.
+//!    values; `a_sum_below_a_tenth_is_more_exact_than_the_redis_text_form` pins it. The
+//!    differential tests use two kinds of value that both windows hold exactly: multiples of
+//!    1/1024, and decimal values of one sign with a magnitude of at least 0.1 (17 decimals are
+//!    then at least 17 significant digits, which round-trips an `f64`).
 //! 2. A non-finite value (`NaN`, infinity) was written to the ring as JSON `null`, which could
 //!    not be read back, so the NEXT sample restarted the window. The same is done here
 //!    (`last_was_finite`).
-//! 3. A cluster whose largest cooldown exceeds 300 s keeps an idle series for `2 x` that cooldown
-//!    (up to an hour) instead of 600 s. It matters only to a series whose agent stalls for
-//!    between 600 s and the horizon and then resumes with the next sequence number of the same
-//!    session; before, that window restarted, now it continues.
-//! 4. Samples have no timestamp in the telemetry, so the ring stores the time the evaluator
-//!    RECEIVED each one (a monotonic clock, injectable for tests).
+//! 3. Samples have no timestamp in the telemetry; the ring stores values only. The time a series
+//!    was last written (its idle clock) is the time the evaluator RECEIVED the sample, on a
+//!    monotonic clock (injectable for tests).
+//! 4. A series whose agent stalls for exactly the retention: Redis expires its key by the
+//!    SERVER's clock at millisecond resolution, the memory window by the evaluator's; they agree
+//!    to within the latency of the three Redis commands (not measured).
 
+use crate::alert_eval::AbortOnDrop;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -99,11 +146,12 @@ use uuid::Uuid;
 /// The number of samples the evaluator averages (its `default_window`).
 pub(crate) const DEFAULT_WINDOW_SAMPLES: usize = 10;
 
-/// The shortest time an idle series is kept: the `EXPIRE` of the Redis hash it replaces.
-pub(crate) const RETENTION_FLOOR_SECS: i64 = 600;
+/// How long an idle series is kept: the `EXPIRE` of the Redis hash it replaces, in seconds.
+pub(crate) const RETENTION_SECS: i64 = 600;
 
-/// The longest horizon, whatever the cooldowns say (one hour).
-pub(crate) const HORIZON_CAP_SECS: i64 = 3600;
+/// [`RETENTION_SECS`] in milliseconds. A series idle for MORE than this is gone (strict, as in
+/// Redis).
+pub(crate) const RETENTION_MS: i64 = RETENTION_SECS * 1000;
 
 /// The hard memory cap of one cluster shard: the most series it holds.
 pub(crate) const MAX_SERIES_PER_CLUSTER: usize = 20_000;
@@ -114,26 +162,19 @@ pub(crate) const MAX_WINDOW_SAMPLES: usize = 1024;
 /// How often a push may sweep the idle series of its shard, in milliseconds.
 pub(crate) const SWEEP_INTERVAL_MS: i64 = 30_000;
 
-/// How often the evaluator loop sweeps the idle series of every shard (windows of servers that
-/// went silent get no push of their own to sweep them).
-pub(crate) const RUN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// How often a push at the memory cap may sweep the idle series to make room, in milliseconds.
+pub(crate) const CAP_SWEEP_INTERVAL_MS: i64 = 1_000;
 
-/// How often a shard may log that the memory cap trimmed series, in milliseconds.
-const TRIM_LOG_INTERVAL_MS: i64 = 60_000;
+/// How often the evaluator loop sweeps the idle series of every shard, in milliseconds.
+pub(crate) const RUN_SWEEP_INTERVAL_MS: i64 = 60_000;
 
-/// The horizon of a cluster, in seconds: `2 x` the largest cooldown of its rules (each at least
-/// the 60 s the evaluator enforces, `effective_cooldown_secs`), at most [`HORIZON_CAP_SECS`].
-/// `cooldowns` empty: the horizon of the shortest cooldown.
-pub(crate) fn horizon_secs(effective_cooldowns: impl IntoIterator<Item = i32>) -> i64 {
-    let largest = effective_cooldowns.into_iter().max().unwrap_or(0);
-    // the evaluator's shortest cooldown, so that no rules means the shortest horizon
-    let largest = i64::from(largest).max(i64::from(crate::alert_eval::MIN_COOLDOWN_SECS));
-    (largest * 2).min(HORIZON_CAP_SECS)
-}
+/// How often a shard may log that the memory cap refused series, in milliseconds.
+const REFUSAL_LOG_INTERVAL_MS: i64 = 60_000;
 
-/// How long an idle series is kept for a horizon, in milliseconds.
-pub(crate) fn retention_ms(horizon_secs: i64) -> i64 {
-    horizon_secs.max(RETENTION_FLOOR_SECS).saturating_mul(1000)
+/// Whether a series last written at `last_ms` is gone at `now_ms` (a clock that went backwards
+/// never expires anything). Strict: idle exactly [`RETENTION_MS`] is still alive.
+pub(crate) fn is_expired(last_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(last_ms) > RETENTION_MS
 }
 
 /// Whether the sample `(session_id, seq)` is the direct successor of the one a window last stored
@@ -170,20 +211,20 @@ pub(crate) fn window_continues(
         && stored_seq.and_then(|stored| stored.checked_add(1)) == Some(seq)
 }
 
-/// The ring of one series: the last samples, their running sum and the sample that was stored
+/// The ring of one series: the last values, their running sum and the sample that was stored
 /// last (`session`, `seq`).
 struct Series {
     /// The size the ring was built for; a different `window_size` starts the window over (as a
     /// stored Redis ring of another size was discarded).
     window_size: usize,
-    /// `(received at in ms on the window clock, value)`, oldest first, at most `window_size`.
-    ring: VecDeque<(i64, f64)>,
+    /// The values, oldest first, at most `window_size`.
+    ring: VecDeque<f64>,
     sum: f64,
     last_session: String,
     last_seq: u64,
     /// Whether the newest value is a finite number (see "Known differences", 2).
     last_was_finite: bool,
-    /// When the series was last written, in ms on the window clock.
+    /// When the series was last written, in ms on the window clock (the idle clock).
     last_ms: i64,
 }
 
@@ -212,11 +253,11 @@ impl Series {
         }
         // the window is full: the oldest sample leaves the sum before the new one joins it
         if self.ring.len() >= self.window_size
-            && let Some((_, oldest)) = self.ring.pop_front()
+            && let Some(oldest) = self.ring.pop_front()
         {
             self.sum -= oldest;
         }
-        self.ring.push_back((now_ms, value));
+        self.ring.push_back(value);
         self.sum += value;
         if self.last_session != session_id {
             self.last_session.clear();
@@ -244,39 +285,30 @@ struct Shard {
     series: SeriesMap,
     series_count: usize,
     max_series: usize,
-    retention_ms: i64,
     last_sweep_ms: i64,
-    trimmed_total: u64,
-    last_trim_log_ms: Option<i64>,
+    refused_total: u64,
+    last_refusal_log_ms: Option<i64>,
 }
 
 impl Shard {
-    fn new(max_series: usize, retention_ms: i64, now_ms: i64) -> Self {
+    fn new(max_series: usize, now_ms: i64) -> Self {
         Shard {
             series: HashMap::new(),
             series_count: 0,
             max_series: max_series.max(1),
-            retention_ms,
             last_sweep_ms: now_ms,
-            trimmed_total: 0,
-            last_trim_log_ms: None,
+            refused_total: 0,
+            last_refusal_log_ms: None,
         }
-    }
-
-    /// Whether a series last written at `last_ms` is gone at `now_ms` (a clock that went
-    /// backwards never expires anything).
-    fn is_expired(&self, last_ms: i64, now_ms: i64) -> bool {
-        now_ms.saturating_sub(last_ms) >= self.retention_ms
     }
 
     /// Drops the series idle for the retention; returns how many.
     fn sweep(&mut self, now_ms: i64) -> usize {
-        let retention = self.retention_ms;
         let mut dropped = 0;
         self.series.retain(|_, by_metric| {
             by_metric.retain(|_, by_dim| {
                 let before = by_dim.len();
-                by_dim.retain(|_, s| now_ms.saturating_sub(s.last_ms) < retention);
+                by_dim.retain(|_, s| !is_expired(s.last_ms, now_ms));
                 dropped += before - by_dim.len();
                 !by_dim.is_empty()
             });
@@ -287,62 +319,34 @@ impl Shard {
         dropped
     }
 
-    /// Makes room for one new series at the memory cap: the idle ones go first, then the least
-    /// recently written ones, a batch of 1 % of the cap so the scan is not repeated for every
-    /// new series. Counts and logs what it trims.
-    fn make_room(&mut self, now_ms: i64, cluster_id: Uuid) {
+    /// Whether a NEW series may be added now. Below the cap: yes. At the cap the idle series are
+    /// reclaimed first (a sweep, at most once per [`CAP_SWEEP_INTERVAL_MS`]); when that frees no
+    /// room the series is REFUSED: counted, and logged at most once a minute. An established
+    /// series is never evicted.
+    fn admit(&mut self, now_ms: i64, cluster_id: Uuid) -> bool {
         if self.series_count < self.max_series {
-            return;
+            return true;
         }
-        self.sweep(now_ms);
-        if self.series_count < self.max_series {
-            return;
-        }
-        let batch = (self.max_series / 100).max(1);
-        // the oldest `batch` series by write time (ties: the key, so the choice is repeatable)
-        let mut all: Vec<(i64, Uuid, &str, &str)> = Vec::with_capacity(self.series_count);
-        for (server, by_metric) in &self.series {
-            for (metric, by_dim) in by_metric {
-                for (dim, s) in by_dim {
-                    all.push((s.last_ms, *server, metric.as_str(), dim.as_str()));
-                }
+        if now_ms.saturating_sub(self.last_sweep_ms) >= CAP_SWEEP_INTERVAL_MS {
+            self.sweep(now_ms);
+            if self.series_count < self.max_series {
+                return true;
             }
         }
-        let k = batch.min(all.len());
-        all.select_nth_unstable(k - 1);
-        let victims: Vec<(Uuid, String, String)> = all[..k]
-            .iter()
-            .map(|(_, srv, m, d)| (*srv, (*m).to_owned(), (*d).to_owned()))
-            .collect();
-        for (srv, metric, dim) in victims {
-            if let Some(by_metric) = self.series.get_mut(&srv) {
-                if let Some(by_dim) = by_metric.get_mut(&metric) {
-                    if by_dim.remove(&dim).is_some() {
-                        self.series_count -= 1;
-                    }
-                    if by_dim.is_empty() {
-                        by_metric.remove(&metric);
-                    }
-                }
-                if by_metric.is_empty() {
-                    self.series.remove(&srv);
-                }
-            }
-        }
-        self.trimmed_total += k as u64;
+        self.refused_total += 1;
         let due = self
-            .last_trim_log_ms
-            .is_none_or(|at| now_ms.saturating_sub(at) >= TRIM_LOG_INTERVAL_MS);
+            .last_refusal_log_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= REFUSAL_LOG_INTERVAL_MS);
         if due {
-            self.last_trim_log_ms = Some(now_ms);
+            self.last_refusal_log_ms = Some(now_ms);
             warn!(
                 %cluster_id,
-                trimmed = k,
-                trimmed_total = self.trimmed_total,
+                refused_total = self.refused_total,
                 max_series = self.max_series,
-                "alert window: the memory cap of the cluster was reached, the least recently written series were dropped (their windows restart with a warm-up)"
+                "alert window: the series cap of the cluster is reached, new series are refused (the established ones are kept; a refused series is not windowed, so the rules on it evaluate nothing until idle series expire)"
             );
         }
+        false
     }
 
     fn push(
@@ -362,11 +366,13 @@ impl Shard {
             .get(&key.server_id)
             .and_then(|m| m.get(key.metric_key))
             .and_then(|d| d.get(key.dim_hash))
-            .is_some_and(|s| !self.is_expired(s.last_ms, now_ms));
+            .is_some_and(|s| !is_expired(s.last_ms, now_ms));
         if !alive {
             // an expired one is dropped (the Redis key had vanished), a missing one is new
             self.remove(key);
-            self.make_room(now_ms, cluster_id);
+            if !self.admit(now_ms, cluster_id) {
+                return None;
+            }
             self.series
                 .entry(key.server_id)
                 .or_default()
@@ -433,7 +439,7 @@ pub(crate) struct WindowStats {
     pub(crate) clusters: usize,
     pub(crate) series: usize,
     pub(crate) samples: usize,
-    pub(crate) trimmed_series: u64,
+    pub(crate) refused: u64,
 }
 
 /// The windows of every cluster: one shard (and one lock) per cluster, so a burst in one cluster
@@ -477,34 +483,12 @@ impl ClusterWindows {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(cluster_id)
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(Shard::new(
-                    self.max_series,
-                    retention_ms(horizon_secs([])),
-                    now,
-                )))
-            })
+            .or_insert_with(|| Arc::new(Mutex::new(Shard::new(self.max_series, now))))
             .clone()
     }
 
-    /// Applies the horizon of the cluster's rules (called with every evaluation; a no-op while
-    /// it does not change). Longer: the idle series are swept with the OLD retention first, so
-    /// none that had expired comes back. Shorter: nothing is dropped now, the series age out.
-    pub(crate) fn set_horizon(&self, cluster_id: Uuid, horizon_secs: i64) {
-        let shard = self.shard(cluster_id);
-        let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = retention_ms(horizon_secs);
-        if new == shard.retention_ms {
-            return;
-        }
-        if new > shard.retention_ms {
-            let now = (self.clock)();
-            shard.sweep(now);
-        }
-        shard.retention_ms = new;
-    }
-
-    /// Stores one sample of a series and answers its windowed average (`None` while warming up).
+    /// Stores one sample of a series and answers its windowed average (`None` while warming up,
+    /// and `None` for a NEW series the cluster's memory cap refuses).
     pub(crate) fn push(
         &self,
         cluster_id: Uuid,
@@ -535,14 +519,6 @@ impl ClusterWindows {
             .sum()
     }
 
-    /// The retention of a cluster in milliseconds (its shard is created if need be).
-    #[cfg(test)]
-    pub(crate) fn retention_ms_of(&self, cluster_id: Uuid) -> i64 {
-        let shard = self.shard(cluster_id);
-        let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        shard.retention_ms
-    }
-
     #[cfg(test)]
     pub(crate) fn stats(&self) -> WindowStats {
         let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
@@ -550,12 +526,12 @@ impl ClusterWindows {
             clusters: shards.len(),
             series: 0,
             samples: 0,
-            trimmed_series: 0,
+            refused: 0,
         };
         for shard in shards.values() {
             let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
             stats.series += shard.series_count;
-            stats.trimmed_series += shard.trimmed_total;
+            stats.refused += shard.refused_total;
             for by_metric in shard.series.values() {
                 for by_dim in by_metric.values() {
                     stats.samples += by_dim.values().map(|s| s.ring.len()).sum::<usize>();
@@ -565,17 +541,28 @@ impl ClusterWindows {
         stats
     }
 
-    /// The series of one cluster as `(count, trimmed)`.
+    /// The series of one cluster as `(count, refused)`.
     #[cfg(test)]
     pub(crate) fn cluster_stats(&self, cluster_id: Uuid) -> (usize, u64) {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        (shard.series_count, shard.trimmed_total)
+        (shard.series_count, shard.refused_total)
     }
 
-    /// The samples `(received at ms, value)` a series holds, oldest first; empty when it has none.
+    /// How many series of one server a cluster holds.
     #[cfg(test)]
-    pub(crate) fn samples_of(&self, cluster_id: Uuid, key: &SeriesRef<'_>) -> Vec<(i64, f64)> {
+    pub(crate) fn series_of_server(&self, cluster_id: Uuid, server_id: Uuid) -> usize {
+        let shard = self.shard(cluster_id);
+        let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+        shard
+            .series
+            .get(&server_id)
+            .map_or(0, |m| m.values().map(HashMap::len).sum())
+    }
+
+    /// The values a series holds, oldest first; empty when it has none.
+    #[cfg(test)]
+    pub(crate) fn samples_of(&self, cluster_id: Uuid, key: &SeriesRef<'_>) -> Vec<f64> {
         let shard = self.shard(cluster_id);
         let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
         shard
@@ -585,6 +572,44 @@ impl ClusterWindows {
             .and_then(|d| d.get(key.dim_hash))
             .map(|s| s.ring.iter().copied().collect())
             .unwrap_or_default()
+    }
+}
+
+/// Sweeps the idle series of every shard from the evaluator loop, at most once per
+/// [`RUN_SWEEP_INTERVAL_MS`]: a server that went silent gets no push of its own to sweep its
+/// series, so the loop does it when ANY message arrives. The decision is pure ([`Self::due`]) so
+/// that a test can pin it without a clock or a NATS connection.
+pub(crate) struct IdleSweeper {
+    started: Instant,
+    last_ms: i64,
+}
+
+impl IdleSweeper {
+    pub(crate) fn new() -> Self {
+        IdleSweeper {
+            started: Instant::now(),
+            last_ms: 0,
+        }
+    }
+
+    /// Whether a sweep is due `now_ms`, the last one having run at `last_ms`.
+    pub(crate) fn due(last_ms: i64, now_ms: i64) -> bool {
+        now_ms.saturating_sub(last_ms) >= RUN_SWEEP_INTERVAL_MS
+    }
+
+    /// Sweeps `windows` when [`Self::due`] at `now_ms`; returns how many series went.
+    pub(crate) fn tick_at(&mut self, now_ms: i64, windows: &ClusterWindows) -> Option<usize> {
+        if !Self::due(self.last_ms, now_ms) {
+            return None;
+        }
+        self.last_ms = now_ms;
+        Some(windows.sweep())
+    }
+
+    /// [`Self::tick_at`] on the real clock: called for every message of the evaluator loop.
+    pub(crate) fn tick(&mut self, windows: &ClusterWindows) -> Option<usize> {
+        let now_ms = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        self.tick_at(now_ms, windows)
     }
 }
 
@@ -664,11 +689,12 @@ pub(crate) fn parse_presence_beat(payload: &[u8]) -> Option<Uuid> {
 }
 
 /// Announces this evaluator on NATS and listens for others: logs an error when another one is
-/// alive. Runs until the returned task is aborted. Best effort: a NATS error only skips a beat.
-pub(crate) fn spawn_presence_watch(nats: async_nats::Client) -> tokio::task::JoinHandle<()> {
+/// alive. Runs until the returned handle is dropped (it aborts the task, as the rule-change
+/// watcher's does: the beat ends with the evaluator). Best effort: a NATS error only skips a beat.
+pub(crate) fn spawn_presence_watch(nats: async_nats::Client) -> AbortOnDrop {
     use futures_util::StreamExt;
     let own = Uuid::new_v4();
-    tokio::spawn(async move {
+    AbortOnDrop(tokio::spawn(async move {
         let started = Instant::now();
         let mut tracker = PresenceTracker::new(own);
         let mut sub = nats.subscribe(PRESENCE_SUBJECT).await.ok();
@@ -699,7 +725,7 @@ pub(crate) fn spawn_presence_watch(nats: async_nats::Client) -> tokio::task::Joi
                 }
             }
         }
-    })
+    }))
 }
 
 #[cfg(test)]
