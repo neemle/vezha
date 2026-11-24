@@ -16529,3 +16529,88 @@ Desktop could not start (see "What is not verified"). Do not read any number in 
    Hello.
 7. **F7 deployments without Redis.** With no shared layer configured the renewal and acknowledgement replay memory is the local cache
    alone (as the Hello's was); fail-closed only protects a deployment that has Redis and loses it.
+
+## VEZHA-178 / VEZHA-181 QA (independent)
+
+Branch `run5-identity-qa` (cut from `run5-identity` 0f64a232). **STATUS: INCOMPLETE. The verification environment failed, so
+nothing below under "Tests added" has been compiled or run, and no mutant, gate or clippy comparison was executed.** What exists is
+(a) a code-reading review with findings, (b) tests written but NOT compiled, (c) the mutation plan and the two mutation scripts,
+ready to run. Do not read this section as a pass.
+
+### What went wrong (environment, not the code under test)
+
+The Windows host disk (C:) reached 0 bytes free. Docker Desktop's data disk (a 437 GB VHDX) then could not grow; the engine crashed
+and restarted three times in this session (`Docker Desktop is unable to start`, `I/O error, dev sde` in the VM log), corrupting the
+files that were being written at the time: two agent target copies (`/target/q5id-ag`, `/target/q5id-agm`: `E0786 invalid metadata
+files for crate ...`) and a source copy (`/srcmuta/agent/Cargo.toml` is 0 bytes). My own `cp -a` of three warm target directories
+(about 17 GB) and the builds that followed contributed to the pressure; other sessions' containers were running too. Free space on C:
+was 6 MB at the last check, `docker desktop restart` hung, and the app's storage report shows nothing it can release
+(`get_storage_usage`: 0 B free, 0 worktrees). Freeing space needs the owner (compacting or pruning the Docker data disk, or removing
+other data); I did not delete or compact anything that is not mine. Containers `q5id-work` and `q5id-pg` are left behind.
+
+### Findings (code reading only; severity is my estimate; none was reproduced by a test that ran)
+
+| # | severity | finding |
+|---|---|---|
+| F1 | MEDIUM (design) | **A stolen identity secret is not healed by the rotation, and now buys a lock-out.** A renewal is authorised by the CURRENT secret and its answer carries the NEW secret in clear (`identity_secret_hex`). A holder of S1 therefore calls MintCert (gets S2 and a certificate), acknowledges with S2 (promotes it; S1 retired), and can repeat the cycle (S3...). The legitimate agent, which never saw S2/S3 (or is one step behind), is retired without any admin reconnect OTP; recovery is an OTP. Before this change an S1 holder could impersonate the agent but not retire it. The spec sentence "a stolen old secret stops working after promotion" holds only if the thief did not also renew. Mitigation options (owner): bind renewal to the live TLS identity once VEZHA-177 exists, alert on a promotion that follows a renewal from a new address, or cap renewals per server per day. |
+| F2 | MEDIUM-LOW (agent) | **The agent drops its pending secret on ANY `Unauthenticated` answer to the acknowledgement** (`renewal.rs`, `Err(status) if Unauthenticated => discard_pending_in`). The server uses the same `Unauthenticated [0x000C001A]` for a throttled peer (the per-address failure limit, 20 per 10 min, shared by everything behind one NAT or an untrusted proxy), a skewed clock and a transient failure. If the server had ALREADY promoted S2 (a first acknowledgement whose ANSWER was lost) and retired S1, the retry's refusal makes the agent delete S2 and keep only S1: locked out until an admin OTP. Needs two unlikely events together (a lost answer, then a refusal for a reason unrelated to the secret), but an attacker who can raise the failure count of the agent's address (20 bad proofs) can supply the second. Pinned by the agent test `pinned_defect_a_throttled_acknowledgement_after_a_lost_answer_locks_the_agent_out` (asserts today's behaviour; flip it with the fix). Fix: keep the pending file on an `Unauthenticated` answer until a second consecutive one, or retry the Hello with the pending secret first. |
+| F3 | LOW-MEDIUM | **A replayed MintCert proof returns the LIVE pending secret.** The replay memory is per process (and lost at a restart) unless Redis is wired (owner note 7 says so), but the consequence is worse than "one more certificate": a second use of a captured renewal proof inside its 120 s window against a restarted or second enrollment replica is answered with the same live pending secret S2 plus a fresh key pair. Whoever can capture a proof (a TLS-terminating proxy's request log, a debugging dump) and replay it quickly gets S2 and can acknowledge it. The memory also keys `(server, nonce)` only (not purpose, not timestamp). |
+| F4 | LOW | **A refusal for a KNOWN server logs on every request; for an unknown or legacy one it goes through a throttle** (`log_refusal(.., outsider)`). The answer is byte-identical, but log volume and per-request cost differ: a weak oracle for "this id exists" and a log-amplification path for someone who already knows an id (bounded by the peer limit). Same pattern as the Hello's refusal log. |
+| F5 | LOW (an estimate, not a measurement) | **Pending-rotation timing oracle** (owner note 2): a Hello with a wrong proof for a server with a live pending secret does ONE extra HMAC-SHA256 over about 120 bytes: about 1 microsecond of CPU, against network jitter of 50 to 500 microseconds on a LAN and milliseconds across the internet. Telling the two cases apart needs on the order of 10^5 to 10^6 samples per server from a LAN-adjacent attacker; from the internet it is not practical. It reveals one bit (a rotation is pending, at most 24 h), no id enumeration. I could not run the measurement; to measure it, send 5 000 wrong-proof Hellos to a server with and without a pending secret, interleaved, and compare medians. |
+| F6 | LOW now, MEDIUM with VEZHA-177 | `client.crt`, `client.key`, `ca.crt` are each written atomically but not as a SET: a crash between the certificate and the key leaves a mismatched pair, and `cert_meta.json` (written last) still says the old certificate is near expiry, so the next renewal repairs it (15 min backoff). No effect until a certificate is checked. |
+| F7 | LOW | The agent never signs a Hello with its pending secret (the server accepts one). If the answer to an acknowledgement was lost AFTER promotion and the enrollment endpoint is then unreachable while the ingress is reachable, the agent signs Hellos with the retired S1 until it can reach the enrollment endpoint. It recovers when it can (the acknowledgement is retried at every connection attempt, before the Hello). |
+| F8 | INFO | **Field-boundary ambiguity**: the MAC payload `identity_v1 \| server_id \| purpose \| nonce \| ts` has no length prefixes and the nonce and the Hello's session id are free strings, so (session "a\|b", nonce "c") and (session "a", nonce "b\|c") give the same MAC. Not exploitable from captured proofs: a legitimate agent's fields never contain a pipe (UUID session id, 32 hex nonce) and the reserved-label check is on the whole session id, so a mint proof cannot be replayed as a Hello; it matters only to a holder of the secret. The server id is canonicalised by `parse_uuid` before the MAC and the replay key, so spellings of one UUID do not bypass either (tests written, not run). |
+| F9 | INFO | Clippy 148/24 vs 147/23: NOT determined (needs `clippy-gate.sh backend` on e7558ba5 and on 0f64a232 in one container and a diff of the two warning lists). The dev's claim (owner note 8) is that no warning is in a changed line. |
+
+Review points that held up (read, not run): the two-phase state machine matches the dev's table; every statement that accepts a
+pending secret has the expiry (`load`, the Hello select, `PROMOTE_SQL`; `STAGE_PENDING_SQL` re-checks it for re-issue); the stage
+and the promotion are single statements with their audit rows and a compare-and-set; the owner gate runs after the proof; the
+refusal text is one constant; `check` computes the MAC and the comparison for an unknown key too; secrets never reach a `format!`,
+a `tracing` field or audit metadata in `identity_rotation.rs`, the Hello changes or the agent (the audit SQL carries ids and flags
+only); the old request shape takes the unchanged path; S2 == S1 has probability 2^-256 (32 random bytes).
+Upgrade paths (read): old agent + new backend: the token path is unchanged and never touched. New agent + old backend: the renewal
+is answered `[0x000C0004]` (empty token), nothing stored, 15 minute backoff, no loop; the acknowledgement is only sent when a
+pending file exists, which an old backend never causes. A legacy NULL-secret agent: no network call at all, one warning per 15
+minutes once its certificate is within 7 days of expiry; it does not spam. 15 minutes of backoff against a 7 day window leaves 672
+attempts: ample.
+Not covered at all (needs the environment): DB restore and clock jumps, the sweeper's actual 10 minute tick, the real timing
+measurement, interleavings against the real server.
+
+### Tests added (written, NOT compiled, NOT run)
+
+`rust-backend/crates/vezha-backend/src/grpc_ingress_tests/identity_rotation_qa_tests.rs` (database tier, wired by one `mod` line in
+`grpc_ingress_tests.rs`; `identity_rotation_tests.rs` only had its helpers made `pub(super)`: no test body changed):
+`a_proof_that_does_not_bind_this_servers_id_is_refused_by_both_calls` (mutant b2),
+`the_proof_window_is_120_seconds_each_way_and_extreme_timestamps_are_refused` (b3 b4),
+`the_replay_memory_is_per_server_and_per_uuid_not_per_spelling` (b7b),
+`only_a_hello_with_the_pending_secret_promotes_it` (h1 s4b),
+`purposes_are_not_interchangeable_in_either_direction_with_either_secret` (b1 s4),
+`a_legacy_server_never_gains_a_secret_from_a_renewal_or_an_acknowledgement` (l1),
+`nothing_in_a_refusal_tells_the_kinds_of_server_apart`,
+`odd_proof_fields_are_judged_by_the_mac_and_never_crash_the_handler`,
+`a_pending_secret_stops_working_at_its_expiry_second_and_the_next_renewal_audits_it` (s5a s5b s5c i1; the 24 h boundary made 2 s),
+`a_renewal_that_loses_a_race_with_a_change_of_the_current_secret_stages_nothing` (s8; deterministic with a row lock),
+`a_hello_that_loses_a_race_with_a_replacement_of_the_pending_secret_promotes_nothing` (s11),
+`promote_and_expire_called_directly_respect_the_expiry_and_the_secret_asked_about` (p2),
+`random_interleavings_never_leave_a_secret_nobody_was_given` (6 workers over renew, acknowledge, Hello and an admin replacement).
+Agent: `agent/src/grpc/renewal/qa_tests.rs` (wired by one `#[cfg(test)] mod qa_tests;` line in `renewal.rs`), 13 tests: the error-code
+matrix of the acknowledgement (g3), the proofs' secret and label and "nothing promoted before the answer" (g1 g9 g10 g16),
+`promoted: false` (g8), only-the-pending-file-dropped (g12), the pinned defect F2, a storage failure after the pending write, a
+promotion that cannot replace the current file (g11), undecodable pending files, a legacy agent, pending versus enrolment files
+(g2 g13), `write_atomic` through a temporary file (g5), the 0600 modes (g5b), the 15 minute backoff (g6).
+Likely compile-time risks if they fail to build: `Instant` / `Duration` reached through `use super::*` in the agent file;
+`Status::metadata().len()` and `details()` in the enumeration test; the tests with many refusals assume `Enrollment::start` has no
+per-peer limit (it does not: `peer_failure_limit: 0`).
+
+### The mutation plan (not run)
+
+Runtime-switched mutants (one build, `VMUT=<name>` per run). Scripts: `mutate_backend.py` (about 45 mutants over
+`identity_rotation.rs` and `grpc_modes.rs`: proof purpose, server id, window, constant-time compare, replay keys; stage / promote /
+expire SQL (old secret invalidated at stage, two pendings, compare-and-set removed, expiry ignored in each of four statements,
+expiry extended on retry, audit rows dropped or carrying the secret); Hello promotion on S1 or garbage; reserved labels; a legacy
+secret; token+proof and empty request as renewals; refusal text and code per cause; the work done for an unknown key; the peer
+throttle; the owner gate; lazy expiry; the sweeper) and `mutate_agent.py` (16 mutants over `renewal.rs` and `tls/mod.rs`). They
+apply to a COPY of the tree and fail loudly if a pattern is missing; they are in the author's scratchpad
+(`C:\Users\pavel\AppData\Local\Temp\claude\b30146e3d4c543fb\c83bae05-aded-4ba2-8995-a79dbd2234be\scratchpad\mutate_backend.py` and
+`mutate_agent.py`). Expected equivalents: b5 (constant-time compare replaced by `==`: not observable by a test, pinned only by the
+Hello's call-count guard), s5d (masked by `expire_server` running first), g5c.

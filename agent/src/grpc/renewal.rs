@@ -349,4 +349,6 @@ pub static ACK_BACKOFF: Mutex<Backoff> =
     Mutex::new(Backoff::with_delay(RETRY_ACK_AFTER_FAILURE));
 
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod tests;
