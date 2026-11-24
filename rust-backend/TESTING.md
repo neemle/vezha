@@ -14706,7 +14706,7 @@ The component spec now loads `public/assets/i18n/en.json` into the `TranslateSer
 * F2 (the column read backwards): `admin.ipStick` is "May change IP" (Yes = the default, not enforced), the header tooltip is the new
   `admin.ipStickHelp` ("... No: the server must stay on its pinned address, and its data is ignored if the address changes"). Tests: the label is not
   "IP Stick Mode"; the tooltip (read from the `NzTooltipDirective` of the header) explains Yes and No; the en keys. Only `en.json` carries the `admin.*`
-  table keys (the other 58 locale files have a partial `admin` block without them and fall back to English, as for every other key of this table), so no
+  table keys (the other 59 locale files have a partial `admin` block without them and fall back to English, as for every other key of this table), so no
   other locale file changed; there is no i18n key-parity script in the repo.
 * F1 (the pin and the live state): `AdminServerRow` gains `pinnedIp: string | null` and `ipMismatchIgnored: boolean`; a "Pinned IP" column (small
   monospace address, muted dash when null) and a warning badge "Ignored: address mismatch" with an explanatory tooltip when `ipMismatchIgnored`. All text
