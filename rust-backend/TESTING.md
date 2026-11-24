@@ -14697,3 +14697,180 @@ Planted failures (scratch mutations of the working tree, restored after each, ne
   `client_ip`, `route_inventory`, `health_auth`, `http_characterization_tests`: 397 passed, 0 failed (includes the 14 new). Not run: the whole
   database tier (a gate agent does it). Re-recorded snapshots (the only ones changed): `grpc/handshake_matrix` (the flipped row),
   `grpc/handshake_licence_matrix` (header text), `health_auth/swagger_spec` (the pin above).
+
+## VEZHA-1 QA (independent)
+
+Independent QA of the epic VEZHA-1 remainder: branch `run3-v1-qa` (tip `be972ef4` = main `937c10d4` + backend half `7d62af3f` + frontend half
+`a9d50649`; the QA commits sit on top of it). Scope: the sort of `GET /api/platform-admin/servers` (`admin_server_sort.rs`, the six fixed
+`ORDER BY` clauses, code `0x00080097`), `ip_stick_mode` at the ingress (`ip_stick.rs`, `PIN_SQL`, `resolve_server_policy`, the pin of the hello and of
+the 30 s refresh) and the sortable table of the frontend. Method: the epic's refined description and acceptance criteria, the VEZHA-161 section
+(effective address, hello / refresh split), then (1) MUTATION of the production code in a scratch copy (run-time switches read from one
+environment variable in ONE test binary; nothing was ever left in the tree), (2) exploratory tests through the real ingress and the real admin
+route (database tier), (3) the frontend suite and mutants of its sorting wiring.
+
+### Mutants of the backend (55 in one switchable binary)
+
+Filters run per mutant: `ip_stick`, `admin_server_sort`, `vezha1_sort`, `sorts_the_same`, `handshake_matrix`, `handshake_licence_matrix`,
+`qa_vezha1` (57 tests of the branch tip, 79 with the QA tests; the switchable binary without a switch is green in both).
+"dev" = killed by the dev's suite alone (the tip's tests); "QA" = a survivor of the dev's suite, killed by a test added here.
+
+| mutant | killed by |
+|---|---|
+| S1 sort=customer orders by the cluster name (SQL) | dev: `the_sql_is_one_of_six_constants...`, `vezha1_sort::every_key_and_direction...` |
+| S2 sort=cluster orders by the owner e-mail | dev, same two |
+| S3 sort=name orders by the cluster name | dev (4 tests) |
+| S4 customer ascending / descending inverted | dev (2) |
+| S5 cluster descending ignored (ASC) | dev (2) |
+| S6 name descending ignored | dev (3) |
+| S7 `NULLS FIRST` on a descending key | QA only (`the_six_order_by_clauses_are_identifiers_commas_and_two_keywords_only`). Behaviourally EQUIVALENT: `app_users.email`, `clusters.name`, `servers.name` are `NOT NULL`, so no row has a NULL key; the QA test pins the clause text instead |
+| S8 tie break without the server name | dev (2) |
+| S9 tie break by the server name descending | dev (2) |
+| S10 tie break by the id descending | dev (4) |
+| S11 no id tie breaker | dev (2) |
+| S12 id before the name as tie breaker | dev (3) |
+| S13 customer ordered by `lower(u.email)` (collation / case) | dev: only the plain constants test (1); QA adds the database proof `qa_vezha1::the_database_orders_case_and_accents_like_the_in_memory_comparator` |
+| S14 name descending with the id descending | dev (3) |
+| P1 the values are read case-insensitively | dev (2) |
+| P2 an empty `sort=` is the default | dev (2) |
+| P3 the 400 echoes the value | dev (2) |
+| P4 an unknown `order` is ascending | dev (2) |
+| P5 an unknown `sort` is the name | dev (2) |
+| P6 the values are trimmed | dev (2) |
+| P7 a prefix of `customer` is accepted | dev (2) |
+| M1 in-memory customer compares the cluster name | dev (2) |
+| M2 in-memory customer compares case-insensitively | QA (`the_in_memory_customer_order_is_bytewise`, the database-vs-memory test) |
+| M3 in-memory tie break by the id descending | dev (3) |
+| M4 in-memory without the name tie breaker | dev (1) |
+| M5 in-memory cluster compares the owner | dev (2) |
+| M6 in-memory direction ignored | dev (3) |
+| A1 the sort is validated BEFORE the auth gates (400 instead of 401 / 403) | dev (`the_auth_gates_answer_before_the_sort_is_validated`) |
+| I1 addresses compared as text | dev (3) |
+| I2 no canonical form (IPv4-mapped) | dev (1, plain) |
+| I3 an unresolved effective address is a mismatch | dev (1, plain only) |
+| I4 a pinned text that is no address is a mismatch | dev (2) |
+| I5 an empty pin is a mismatch | dev (2) |
+| I6 the mode is ignored (TRUE enforced too) | dev (a matrix row and 4 more) |
+| I7 the mode is inverted | dev (many) |
+| I8 IPv6 compared by /64 prefix | dev (2) |
+| K1 FALSE pins every address (replaces the first one) | dev (many) |
+| K2 TRUE does not pin | dev (many) |
+| K3 FALSE does not pin the first address | dev (1) |
+| K4 the pin is not written in the canonical form | dev (1, plain); QA adds `the_pinned_text_reads_back_as_the_same_address_and_is_a_fixed_point` |
+| K5 TRUE pins only while the pin is empty | dev (5) |
+| K6 only the TRUE branch exists (FALSE never pins, no `DISTINCT`) | dev (1) |
+| H1 the pin is written before the owner gate | dev (`a_refused_hello_pins_nothing`, matrices) |
+| H2 the pin is written before the policy decision | dev (the matrices, 2); QA adds the geo fail-closed and Welcome checks |
+| H3 the pin is written before the identity proof (an unauthenticated hello pins) | dev: only by chance through the snapshot matrices (3); QA adds `a_hello_refused_for_the_geo_check_or_the_identity_proof_pins_nothing` |
+| H4 the hello does not pin | dev (5) |
+| H5 the refresh does not pin | dev (1) |
+| R1 the refresh does not enforce (only the hello does) | dev (3) |
+| R2 the hello does not enforce (only the refresh does) | dev (8) |
+| G1 the mismatch adds its reason but not `Ignore` | dev (8) |
+| O1 the reason is put first instead of last | dev (1) |
+| O2 the reason replaces the pause reason | dev (1) |
+| T1 a mismatch pauses the licence (an UPDATE) | dev (8, through the licence rows) |
+| L1 the mismatch warning is not bounded | QA only (`the_mismatch_warning_is_bounded_and_carries_no_claim_or_secret`) |
+| U1 the agent's own claim decides the address | dev (2) |
+
+Outcome: 55 mutants, 54 killed, 1 equivalent (S7, pinned structurally). Survivors of the dev's suite that needed a new test: S7, S13 (the database
+side), M2, L1, and H3 (killed only by chance of the snapshot matrices). No backend mutant was invalid.
+
+### Exploratory results (database tier, real ingress and real admin route)
+
+New tests: `grpc_ingress_tests/ip_stick_qa_tests.rs` (13 database tests), `http_characterization_admin_tests/qa_vezha1.rs` (4 database tests),
+`ip_stick_qa_tests.rs` (6 plain tests). The helpers of `ip_stick_tests.rs` became `pub(super)` (no other change to an existing file but one `mod` line each).
+
+* A server connected BEFORE this deploy (`pinned_ip` NULL, `last_ip` set): trust on first use. The first hello after the deploy is accepted from
+  any address, its Welcome says nothing was pinned, the address is pinned, and `last_ip` is no pin (the old `last_ip` is a stranger afterwards).
+  Pinned by a test.
+* A never-connected server with the stick off: the first hello is kept as the pin, the second address is ignored with IP_MISMATCH (also in the dev's suite).
+* The Welcome: `effective_ip` is the resolved address, `pinned_ip` is the pin the decision was made against (not the one this hello writes; a
+  hello with the stick on from a new address is told the OLD pin, the next one the new).
+* Refused hellos pin nothing: geo fail closed (three pin states), a server with an identity secret and no proof, an unknown server id. An
+  ADMITTED hello that is told Ignore for another reason DOES pin (finding 1).
+* Concurrent first hellos of one server from six addresses (stick off, no pin), three rounds: every Welcome is an admission, the pin is exactly one
+  of the six addresses and its own Welcome is Active, at least one hello is Active, afterwards exactly the pinned address is accepted and the other
+  five are IP_MISMATCH. More than one hello may be Active in one round (all read "no pin" before the first write; the pin statement itself is
+  atomic: the first write wins, the others are ignored at their next refresh, at most 30 s): finding 2. With the stick on all concurrent
+  hellos are Active and the pin is one of them.
+* Two live streams of one server, one per address (stick off, pin OLD), both orders: the stream at the pinned address is stored, the stream at the
+  other address is told IP_MISMATCH and its telemetry is dropped (counted under `ignore_mode`, not under `geo_blocked`), the pin never moves.
+* A live stream with the stick on whose pin another writer moved: still Active at the next refresh, and the refresh writes its own address back.
+* Behind a trusted proxy (`X-Forwarded-For`): the right-most untrusted entry decides; a client that writes the pinned address on the LEFT does not
+  pass; a forwarded address that changes per request is accepted with the stick on (the pin follows) and ignored, request by request, with it off;
+  an unreadable right-most entry resolves no address and is accepted with nothing pinned (the documented rule; the proxy writes that entry).
+* IPv6 privacy-address rotation inside one /64: with the stick off the rotated address of the same host is a different address and is IGNORED
+  (whole addresses are compared, not prefixes); with the stick on the host is followed. That is the setting's intent but a trap for hosts on
+  SLAAC privacy addresses (a new temporary address every few hours): an admin must leave those servers on TRUE (finding 3, owner note).
+* The real route `PUT /api/platform-admin/servers/{id}/ip-stick-mode` (platform admin token): off -> a hello from another address is ignored, on
+  again -> accepted and pinned; one audit row `ServerIpStickModeSet` per toggle whose metadata is the flag only; the licence rows are unchanged.
+* Metrics: an ignored stream's telemetry is counted under `ignore_mode` only (the `geo_blocked` counter did not move).
+* Log: 12 ignored hellos give at most 2 mismatch warnings (one per 10 s for the process); a line names the pinned and the effective address,
+  never the agent's claim or a secret, and is short.
+* A geo block together with a mismatch: both reasons, the geo reason first, the pin kept.
+* SORT route: 25 hostile values (invalid UTF-8, NUL, an overlong encoding, an 8000-character value, an injected `pg_sleep`, quotes, comments,
+  `NULLS FIRST`, column names, repeated keys, `order=ascending`) are all 400, none a 500, fast, and nothing of the value is echoed; other
+  spellings of the parameter names (`SORT`, `sort_by`, `sort[]`) are other parameters, not read (default order, 200). 600 servers of ONE name in
+  three clusters: all six sorts give every server exactly once, in an order no adjacent pair of which contradicts the comparator, identical on
+  every call; the route has no paging (`limit`, `offset`, `page` are ignored and the whole list is returned, as before). Every kind of caller
+  (no token 401; user, owner, cluster admin, manager, viewer 403) gets its auth answer before the sort is looked at; a blocked or deleted
+  administrator is not served.
+* Collation: in the CI database (`pg.lite`, `datcollate = C`) the database order of the customer (owner e-mail) and of the cluster name equals the
+  in-memory comparator's byte order on `B@`, `a@`, `Ä@`, `_x@`, `b@` (and `Zeta`, `alpha`, `Ärger`, `_under`, `beta`): `B < a < b < Ä`. A database
+  with a linguistic collation (glibc `en_US.utf8`, ICU) orders those case-insensitively while the in-memory store would still compare bytes. The
+  production image is `postgres:18-alpine` (musl: codepoint order whatever the locale name), so the two agree, and the in-memory store is the
+  development fallback; if the database image is ever changed to a glibc one, the customer / cluster sort follows the database's collation. The
+  QA test fails loudly if the two ever disagree on a database it is run against.
+
+### Frontend (Docker `node:24`, volume `b2d198-nm`, `ng test --no-watch`)
+
+Baseline of the branch tip: 82 files, 1158 tests, all passed (the new specs are in `admin-servers.component.spec.ts` and
+`platform-admin.service.spec.ts`). Mutants of the sorting wiring, run against those two files (25 tests): F1 the order mapping of the header
+inverted (5 failed), F2 the direction inverted when a header is clicked (8), F3b the `order` param always `asc` (1), F4 the page not reset on a
+sort click (1), F5b a newer request does not supersede the one in flight (1), F6 a cleared sort keeps the key (killed), F7 the cluster header
+wired to `customer` (killed), F8 the `sort` param renamed (killed), F9 `order` sent without a key (killed): 9 of 9 valid mutants killed. Two first
+attempts (F3, F5) did not compile (TS6133, an unused parameter / member): invalid mutants, not counted, redone as F3b / F5b. The sources were
+restored after each run (the work was done on a copy in the container).
+
+### Findings
+
+1. LOW, not fixed (owner decision): a hello that is ADMITTED but told Ignore because the geo check DECIDED the address is blocked still pins
+   that address (`pin_effective_address` runs for every admitted hello and every refresh). With the stick on the blocked address becomes the
+   pinned one; an admin who then turns the stick off finds the blocked address as the one that sticks and the server's real address as a
+   stranger. Scenario: the owner blocks US, an agent is reached once from a US address with the stick on. Pinned by
+   `qa_note_an_admitted_hello_told_ignore_for_a_geo_block_still_pins_its_address` (flip it with the decision). Not obviously right to change
+   (an unlicensed or paused server is also admitted and pinned on purpose: trust on first use), so left to the owner.
+2. LOW / INFO, not fixed: two concurrent FIRST hellos (no pin, stick off) from different addresses can both be told Active (the decision reads the
+   pin, the write comes later); the pin is the first write and the loser is ignored at its next refresh (at most 30 s). Telemetry of the loser
+   may be stored in that window. Pinned by `concurrent_first_hellos_from_several_addresses_keep_exactly_one_pin` (it asserts the invariants,
+   not the count).
+3. INFO (owner note): IPv6 privacy-address rotation is ignored with the stick off (above). A /64 prefix comparison would be a design change.
+4. INFO: the in-memory store orders customer / cluster by bytes and a database with a non-C collation orders them by its collation (above); the
+   mismatch warning is one line per 10 s for the WHOLE process (the first server to trip it names itself, the others are only counted in
+   `held_back`).
+5. INFO: the route has no paging parameters and unknown query parameters are silently ignored (`limit=5` returns every server).
+
+No production code was changed by this QA (nothing small and obviously right needed a fix).
+
+### Verdict
+
+PASS WITH NOTES. The sort is a whitelist over six constants, the order is total and stable, invalid values and every hostile value are the fixed
+400 (never echoed, never a 500), the auth gates answer first; `ip_stick_mode` is enforced at the hello and at the refresh with one resolver, the
+address is compared as an address in every spelling, a refused hello pins nothing, the licence is never touched, the toggle (route and column) takes
+effect at the next hello and refresh, and the log, the metrics and the Welcome are as documented. Notes: findings 1 and 2 (owner decisions), 3
+(privacy addresses), 4 and 5 (information).
+
+### Gates
+
+Container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres 18 (`pg.lite`, `max_connections=100`), branch `run3-v1-qa` after the QA commits.
+
+* `cargo fmt --all --check` clean (`scripts/ci/fmt-gate.sh backend`).
+* Clippy gate: 147 warnings in 23 (lint, file) groups (limits 155 / 24; baselines not refreshed), run again on the final tree.
+* Plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 1844 passed, 0 failed, 1305 ignored (floor 1844). The script's last step (snapshot
+  drift) cannot run `git` in the container of a worktree (the `.git` file points at a host path), as the dev's note says: `git status` on the host
+  was read instead, no snapshot file changed. `ci/baselines/test-floor.txt`: plain 1838 -> 1844 (+6), db 1288 -> 1305 (+17); the orchestrator sets
+  the exact floors at the merge.
+* Database tests, 4 threads, `--ignored`: `http_characterization_admin_tests` 136, `grpc_ingress_tests` 250, `grpc_modes::` 21, `client_ip` 5,
+  `ip_stick` 24 passed, 0 failed; `route_inventory` (plain tests, no ignored ones) 9 passed. The new database tests alone (`ip_stick_qa_tests::`,
+  `qa_vezha1::`): 17 passed. Not run: the whole database tier.
+* Frontend: `npm run test:ci` equivalent (`ng test --no-watch`): 82 files, 1158 tests passed.
