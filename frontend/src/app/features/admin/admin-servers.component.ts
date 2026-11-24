@@ -3,11 +3,11 @@ import {
 } from '@angular/core';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
-import { Subject, takeUntil } from 'rxjs';
+import { Subject, Subscription, takeUntil } from 'rxjs';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzInputModule } from 'ng-zorro-antd/input';
-import { NzTableModule } from 'ng-zorro-antd/table';
+import { NzTableModule, NzTableSortOrder } from 'ng-zorro-antd/table';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzSwitchModule } from 'ng-zorro-antd/switch';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -20,7 +20,12 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { PaginatorComponent, PageEvent } from '../../shared/components';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
-import { AdminServerRow, ServerDiskUsage } from '../../core/models/platform-admin.model';
+import {
+  AdminServerRow,
+  AdminServerSortKey,
+  AdminServerSortOrder,
+  ServerDiskUsage,
+} from '../../core/models/platform-admin.model';
 
 @Component({
   selector: 'app-admin-servers',
@@ -62,6 +67,10 @@ export class AdminServersComponent implements OnInit, OnDestroy {
   readonly clusterId = signal<string | null>(null);
   readonly pageIndex = signal(0);
   readonly pageSize = signal(50);
+  /** Server-driven sort (`sort=`/`order=`); `null` = no sort, the backend default (by name). Not persisted. */
+  readonly sortKey = signal<AdminServerSortKey | null>(null);
+  readonly sortDirection = signal<AdminServerSortOrder>('asc');
+  private loadSub: Subscription | null = null;
 
   readonly filteredServers = computed(() => {
     const term = this.searchTerm().toLowerCase().trim();
@@ -112,6 +121,26 @@ export class AdminServersComponent implements OnInit, OnDestroy {
   onSearchInput(value: string): void {
     this.searchTerm.set(value);
     this.pageIndex.set(0);
+  }
+
+  /** The nz-table header of a sortable column (ascend -> descend -> none) as the `nzSortOrder` of that column. */
+  sortOrderOf(key: AdminServerSortKey): NzTableSortOrder {
+    if (this.sortKey() !== key) return null;
+    return this.sortDirection() === 'asc' ? 'ascend' : 'descend';
+  }
+
+  onSortChange(key: AdminServerSortKey, order: NzTableSortOrder): void {
+    if (order === 'ascend' || order === 'descend') {
+      this.sortKey.set(key);
+      this.sortDirection.set(order === 'ascend' ? 'asc' : 'desc');
+    } else if (this.sortKey() === key) {
+      this.sortKey.set(null);
+    } else {
+      // a "no sort" of a column that is not the sorted one changes nothing
+      return;
+    }
+    this.pageIndex.set(0);
+    this.loadServers();
   }
 
   onPageChange(event: PageEvent): void {
@@ -251,10 +280,15 @@ export class AdminServersComponent implements OnInit, OnDestroy {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.adminService
+    // a newer request (another sort click, a filter change) supersedes the one in flight
+    this.loadSub?.unsubscribe();
+    const key = this.sortKey();
+    this.loadSub = this.adminService
       .getAdminServers(
         this.ownerId() ?? undefined,
         this.clusterId() ?? undefined,
+        key ?? undefined,
+        key ? this.sortDirection() : undefined,
       )
       .subscribe({
         next: (servers) => {

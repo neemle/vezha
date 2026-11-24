@@ -96,6 +96,11 @@ export interface DailyLicenseLog {
   level: string;
 }
 
+/** Server-side sort keys of GET /api/platform-admin/servers (`sort=`); the default order is by name. */
+export type AdminServerSortKey = 'customer' | 'cluster' | 'name';
+/** Direction of GET /api/platform-admin/servers (`order=`). */
+export type AdminServerSortOrder = 'asc' | 'desc';
+
 export interface AdminServerRow {
   id: string;
   name: string;
