@@ -17072,7 +17072,7 @@ fn auth_rate_limit_check(
 ) -> Result<(), ApiError> {
     // Periodic sweep: every 100th call drops anything older than 2×window.
     // Keeps the map bounded without paying eviction cost on every call.
-    if map.len() % 100 == 0 {
+    if map.len().is_multiple_of(100) {
         let stale = AUTH_RATE_LIMIT_WINDOW * 2;
         map.retain(|_, (opened, _)| now.duration_since(*opened) < stale);
         // Hard cap as a backstop against an attacker rotating IPs to
