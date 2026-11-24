@@ -65,6 +65,7 @@ use super::fake_agent::AgentScript;
 use super::pg_test_harness::TestDb;
 
 mod berserk_s2_g1;
+mod berserk2_qa151;
 mod berserk_s2g2b;
 mod qa151;
 mod qa198;
