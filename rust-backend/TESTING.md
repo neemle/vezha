@@ -15024,3 +15024,38 @@ Planted failures (scratch edits, restored after each, never committed), each run
 
 Gates (node:24, volume `b2d198-nm`, `npm ci`): `npm run test:ci` 82 files / 1169 tests passed (exit 0); `npm run build` (production) succeeded
 (only the existing canvg / html2canvas CommonJS warnings). No lint config exists (`ng lint` has no target), nothing to run.
+
+### Integration and gate (run 3, branch `run3-v1-int`)
+
+`run3-v1-int` = `refactor/backend-hexagonal` at `0fd6451c` (dev halves + independent QA) + `run3-v1-fix-be` (`cb17286a`) + `run3-v1-fix-fe` (`70bff124`), two
+`--no-ff` merges. Conflicts (all additive on both sides, both sides kept): `ci/baselines/test-floor.txt` (floors set by the gate to the measured counts below),
+`rust-backend/TESTING.md` (the QA section and the two fix sections), `grpc_ingress_tests.rs` (`mod ip_stick_qa_tests;` and `mod ip_stick_review_tests;`). Merge damage found by the
+compiler, not by reading: two `AdminServerRow` initialisers of the QA tests (`ip_stick_qa_tests::row`, `qa_vezha1::rows_of`) lacked the two new fields `pinned_ip` and
+`ip_mismatch_ignored` (set to `None` / `false`: only the sort reads them).
+
+**Flipped rows** (the QA run pinned the OLD behaviour that the fix branch decided to change deliberately; the tests keep their intent and assert the decided behaviour):
+1. F3, `grpc_ingress_tests::ip_stick_qa_tests::qa_note_an_admitted_hello_told_ignore_for_a_geo_block_still_pins_its_address` is now
+   `..._for_a_geo_block_never_pins_its_address`: a geo-blocked admitted hello leaves the OLD pin standing with the stick on, and pins nothing with the stick off and no pin
+   (before: the blocked address became the pin; finding 1 of the QA section is closed by F3). Header comment of the file updated.
+2. F7, `ip_stick_qa_tests::concurrent_first_hellos_from_several_addresses_keep_exactly_one_pin`: the QA run pinned "at least one hello is Active, more than one may be Active in a
+   round". Now: AT MOST one hello is Active, the Active one is the pin winner, and when every Welcome was read EXACTLY one is Active (the losers are told Ignore / IP_MISMATCH
+   at hello time). The rest (every Welcome an admission, afterwards only the pin accepted) is unchanged. The text of the QA section (finding 2, "more than one hello may be
+   Active in one round, at most 30 s") is superseded by F7. `concurrent_hellos_with_the_stick_on_...` is unchanged (with the stick on every hello is Active, still true).
+3. F9, `ip_stick_qa_tests::the_six_order_by_clauses_are_identifiers_commas_and_two_keywords_only`: the clauses now hold ONE function call, `COALESCE(s.alias, s.name)`. The test
+   allows exactly that literal at most once per clause (removed before the character and forbidden-token checks), so a parenthesis anywhere else (a second call, a cast, a
+   sub-select) still fails; the id-last and six-distinct-clauses checks are unchanged. The in-memory vs database order test
+   (`qa_vezha1::the_database_orders_case_and_accents_like_the_in_memory_comparator`; `alias` is `None` in its fixture, so `COALESCE` equals the name) passed unchanged.
+4. Snapshots touched by both sides: none beyond what the fix branch recorded (the three `list_servers_*` with `pinnedIp` / `ipMismatchIgnored`, `swagger_spec`); nothing was re-recorded in
+   the merge. Swagger pin (`tr -d '\r' < src/swagger.json | wc -c` / `sha256sum`): BEFORE (`0fd6451c`) 107022 bytes, sha256 `0af1b8dd2072240c9a60ad627b67bba007e63ba8358951d0f364e2af6f3e34ac`;
+   AFTER (this branch, unchanged by the merge) 111083 bytes, sha256 `30d16f9224819fae9929f1d599e630d9e4b8f5deb29f503e6bc41a11245fe052`.
+
+**Gates on the merged tree** (Docker `vezha165-live:1`, disposable Postgres `pg.lite` with `max_connections=100`):
+* `cargo fmt --all --check`: clean. Clippy gate (`scripts/ci/clippy-gate.sh backend`): 147 warnings in 23 (lint, file) groups against the committed baseline 171 / 26 (8 groups improved, nothing
+  new; baseline not refreshed).
+* Plain tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain`: 1855 passed, 0 failed, 1317 ignored; floor `plain 1855` (strict check holds). The last step (snapshot drift) cannot run `git` in the
+  container of a worktree; `git status` on the host after the run shows no snapshot file changed.
+* Database tier `scripts/ci/backend-tests.sh db` (`--ignored --test-threads 8`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`): 1317 passed, 0 failed (final tree, 502 s); floor `db 1317`. The first full run (before the flips) had exactly the one expected red, the old geo-pin QA test.
+* Agent: `scripts/ci/agent-tests.sh`: 147 passed (floor 147, unchanged).
+* Frontend (`node:24`, volume `b2d198-nm`): `npm ci`, `npm run test:ci` 82 files / 1169 tests passed, `npm run build` succeeded.
+* CI helper scripts run locally and green: `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh`, `test-unused-deps.sh`, `test-verify-action-pins.sh`.
+* Flake runs: `ip_stick_review_tests` (10 tests) and `ip_stick_qa_tests` (13 tests) run 12 times each in a row, 8 test threads, beside 24 busy-looping processes: 24 / 24 green.

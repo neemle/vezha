@@ -5,8 +5,8 @@
 //!   use, `last_ip` is no pin;
 //! * what the Welcome shows: the effective address and the pin the decision was made against;
 //! * refused hellos (geo fail closed, a failed identity proof) write no pin;
-//! * a hello that is admitted but told Ignore for another reason (geo blocked) DOES pin (pinned
-//!   as the code behaves today, listed as a finding);
+//! * a hello that is admitted but told Ignore because its address is geo-blocked NEVER pins
+//!   (flipped in run 3, F3: the first QA run pinned the old behaviour as a finding);
 //! * concurrent first hellos of one server from several addresses: the pin is ONE of them, the
 //!   first write, and an address is accepted afterwards iff it is the pin;
 //! * two live streams of one server (one per address);
@@ -170,13 +170,15 @@ async fn a_hello_refused_for_the_geo_check_or_the_identity_proof_pins_nothing() 
     assert!(refused(&outcome), "unknown server");
 }
 
-/// FINDING (LOW), pinned as the code behaves: a hello that is ADMITTED but told Ignore because
-/// the geo check DECIDED it is blocked still pins its address (the pin is written for every
-/// admitted hello). With the stick on, the blocked address becomes the pinned one; an admin who
-/// then turns the stick off finds the blocked address as the one that sticks.
+/// FLIPPED ROW (run 3, F3). The first QA run found (LOW) that a hello ADMITTED but told Ignore
+/// because the geo check DECIDED it is blocked still pinned its address: with the stick on the
+/// blocked address became the pinned one, and an admin who then turned the stick off found the
+/// blocked address as the one that sticks. The decision of the TL review is that a geo-blocked
+/// address is NEVER pinned, in either mode; this test keeps its intent (what happens to the pin
+/// of a geo-blocked admitted hello) and asserts the new behaviour: the old pin stands.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_note_an_admitted_hello_told_ignore_for_a_geo_block_still_pins_its_address() {
+async fn qa_note_an_admitted_hello_told_ignore_for_a_geo_block_never_pins_its_address() {
     let world = World::create().await;
     world.seed_geo_rules().await;
     let ingress = Ingress::start_with(
@@ -196,8 +198,18 @@ async fn qa_note_an_admitted_hello_told_ignore_for_a_geo_block_still_pins_its_ad
     assert_eq!(w.ignore_reasons, [grpc::IgnoreReason::GeoBlocked as i32]);
     assert_eq!(
         pinned_of(&world, "s_geo").await.as_deref(),
-        Some("203.0.113.9"),
-        "the blocked address is pinned (the finding)"
+        Some(OLD),
+        "the blocked address is never pinned: the old pin stands (stick on)"
+    );
+    // the same with the stick off and no pin: nothing is pinned either
+    set_stick(&world, "s_geo", false, None).await;
+    let w = hello_from(&world, &ingress, "s_geo", "203.0.113.9", "").await;
+    assert_eq!(w.admission, ADMITTED);
+    assert_eq!(w.ignore_reasons, [grpc::IgnoreReason::GeoBlocked as i32]);
+    assert_eq!(
+        pinned_of(&world, "s_geo").await,
+        None,
+        "the blocked address is never pinned (stick off, no pin)"
     );
 }
 
@@ -257,6 +269,10 @@ async fn concurrent_first_hellos_from_several_addresses_keep_exactly_one_pin() {
         assert!(addresses.contains(&pin.as_str()), "{pin}");
         // the stream that wrote the pin was admitted Active (nothing was pinned when it decided);
         // every Welcome that arrived is an admission, Active or the mismatch, nothing else
+        // FLIPPED ROW (run 3, F7): the first QA run saw that more than one hello could be Active in
+        // one round (all read "no pin" before the first write). Since the hello re-decides after
+        // its pin attempt, EXACTLY ONE address is Active: the pin winner; the losers are told
+        // Ignore / IP_MISMATCH at hello time.
         let mut active = 0;
         for (address, welcome) in &welcomes {
             let Some(w) = welcome else { continue };
@@ -264,6 +280,7 @@ async fn concurrent_first_hellos_from_several_addresses_keep_exactly_one_pin() {
             if w.ignore_reasons.is_empty() {
                 active += 1;
                 assert_eq!(w.ingest_mode, grpc::IngestMode::Active as i32, "{w:?}");
+                assert_eq!(address, &pin, "the Active hello is the pin winner's: {w:?}");
             } else {
                 assert_eq!(w.ignore_reasons, [IP_MISMATCH], "{address}: {w:?}");
                 assert_ne!(
@@ -273,9 +290,15 @@ async fn concurrent_first_hellos_from_several_addresses_keep_exactly_one_pin() {
             }
         }
         assert!(
-            active >= 1,
-            "round {round}: nobody was accepted: {welcomes:?}"
+            active <= 1,
+            "round {round}: more than one hello is Active: {welcomes:?}"
         );
+        if welcomes.iter().all(|(_, w)| w.is_some()) {
+            assert_eq!(
+                active, 1,
+                "round {round}: every Welcome was read, exactly one is Active: {welcomes:?}"
+            );
+        }
         // the winner's own Welcome (when it was read) is Active
         for (address, welcome) in &welcomes {
             if address == &pin

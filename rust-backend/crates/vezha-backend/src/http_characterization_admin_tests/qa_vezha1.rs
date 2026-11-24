@@ -55,6 +55,8 @@ fn rows_of(response: &crate::http_harness::HttpResponse) -> Vec<AdminServerRow> 
                 license_days_remaining: None,
                 active_ssh_session: false,
                 active_vnc_session: false,
+                pinned_ip: None,
+                ip_mismatch_ignored: false,
                 created_at: String::new(),
             }
         })

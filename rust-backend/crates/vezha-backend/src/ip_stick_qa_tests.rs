@@ -149,6 +149,8 @@ fn row(id: u32, name: &str, cluster: &str, owner: &str) -> AdminServerRow {
         license_days_remaining: None,
         active_ssh_session: false,
         active_vnc_session: false,
+        pinned_ip: None,
+        ip_mismatch_ignored: false,
         created_at: String::new(),
     }
 }
@@ -255,21 +257,32 @@ fn the_in_memory_customer_order_is_bytewise() {
 }
 
 /// The six clauses are fixed text built from identifiers only: nothing in them can carry a value.
+///
+/// FLIPPED ROW (run 3, F9): `sort=name` orders by what the column shows, so the clauses now hold
+/// ONE function call, the exact literal expression `COALESCE(s.alias, s.name)` (identifiers
+/// only, no value). The test removes that one literal and holds the rest to the former rules, so
+/// parentheses stay forbidden everywhere else (a second call, a cast, a sub-select).
 #[test]
 fn the_six_order_by_clauses_are_identifiers_commas_and_two_keywords_only() {
+    const DISPLAYED_NAME: &str = "COALESCE(s.alias, s.name)";
     let mut seen = std::collections::BTreeSet::new();
     for sort in every_sort() {
         let sql = sort.order_by_sql();
         seen.insert(sql);
         assert!(
-            sql.chars()
+            sql.matches(DISPLAYED_NAME).count() <= 1,
+            "{sql}: the displayed name appears at most once"
+        );
+        let rest = sql.replace(DISPLAYED_NAME, "s.displayed");
+        assert!(
+            rest.chars()
                 .all(|c| c.is_ascii_alphanumeric() || " ,._".contains(c)),
             "{sql}"
         );
         for forbidden in [
             "$", "'", "\"", ";", "--", "/*", "(", ")", "NULLS", "LIMIT", "COLLATE",
         ] {
-            assert!(!sql.contains(forbidden), "{sql}: {forbidden}");
+            assert!(!rest.contains(forbidden), "{sql}: {forbidden}");
         }
         // the id comes last and ascending: the order is total
         assert!(sql.ends_with("s.id ASC"), "{sql}");
