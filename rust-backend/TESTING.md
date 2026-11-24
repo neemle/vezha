@@ -15697,6 +15697,8 @@ dies after the same 600 s as the Redis key). The ticket's "resize on rule reload
 `the_ring_holds_the_values_only_oldest_first`. **Memory estimate (still an ESTIMATE, not measured):** the ring is 80 bytes (10 x 8), plus about 100 bytes of `Series` fields (the `VecDeque` header,
 the sum, the sequence, the idle clock, the session `String` header), plus the session id (36 bytes) and allocator rounding, plus the three nested map entries (two `String` keys of the metric and the
 16-hex labels hash, hash table slack): about 350 to 450 bytes a series; at the cap about 8 MB a cluster. It was "about 400" before; the saving of the f64-only ring is about 80 bytes of that.
+**CORRECTED in `## VEZHA-21 integration`:** that estimate assumes the 36-byte session id of the real agent; the ingress accepts one of up to `MAX_SESSION_ID_BYTES` (256) bytes and every series keeps
+its own copy, so up to about 220 bytes MORE a series: 570 to 670 bytes, about 13 MB a cluster at the cap in the worst case.
 
 ### F5: the presence task is aborted on drop
 
@@ -15759,7 +15761,8 @@ second-evaluator detection goes silent (nothing else breaks: the beat is best ef
   new input parsing, no SQL, no secret; the windows hold numbers and ids only.
 * MEMORY_LEAK_AUDIT: the shard map never shrinks (a cluster that stops reporting leaves an empty shard, about 150 bytes, until restart): ACCEPTED, because removing a shard races a push that holds
   it (a cluster id comes from the database, so the number is bounded by the number of clusters). The cap is PER CLUSTER (20 000 series, about 8 MB by the estimate above), so the worst case is
-  clusters x 8 MB (100 clusters, every one flooded to the cap: about 800 MB, an estimate); a cap on the whole process was not added. Series idle for 600 s are swept (a push, the 60 s loop tick);
+  clusters x 8 MB (100 clusters, every one flooded to the cap: about 800 MB, an estimate; CORRECTED in `## VEZHA-21 integration`: up to about 1.3 GB with 256-byte session ids, about 0.9 GB with real
+  ones); a cap on the whole process was not added. Series idle for 600 s are swept (a push, the 60 s loop tick);
   `PresenceTracker` is bounded; the task handles abort on drop. No unbounded structure was found.
 * DEPENDENCY_TREE_SECURITY_AUDIT: no `Cargo.toml` / `Cargo.lock` change (`tracing`, `uuid`, `serde_json`, `async-nats`, `futures-util`, `redis` are all used before this change), so the tree and
   its audit result are those of `run4-21`'s base.
@@ -15942,7 +15945,7 @@ comments. Counted: no mutation is possible without changing signatures.
 | id | severity | finding |
 |---|---|---|
 | F-1 | **Medium** (wrong owner note, would cause an outage on a stack revision; nothing breaks today) | Owner note 4 (and decision 5) say the `alert-evaluator` service "no longer needs `REDIS_CONNECTION`" and that it can be dropped at the next stack revision. It cannot: `aux_mode_profile(ServiceMode::AlertEvaluator).required_env == ["REDIS_CONNECTION", "NATS_URL"]` (`main.rs` ~4266) and `build_aux_mode_state` calls `required_env_var` for each, so the process would exit at startup with "missing required environment variable REDIS_CONNECTION". The existing test `main.rs` ~25439 pins that profile. Fix: drop `REDIS_CONNECTION` from that profile (and its test) in the same change that drops it from `stack/stack.yml`. Not changed here (production code; `stack/` is out of bounds). |
-| F-2 | Low (documentation) | The module documentation bounds the difference to the Redis window by "about 1e-17" for sums below 0.1 and says "a ring value could come back one ulp off". For large values the old window was off by ulps of the LARGE value: `serde_json`'s default float parser is not correctly rounded, so a ring value written as `924572024.5031756` came back as `...757` and the running sum lost 1.1e-7 on 1.3e8 (relative 1e-15). This is the OLD window's inexactness, the memory window is the exact one, and the effect on a threshold comparison is nil. It means the oracle cannot prove bit identity for non-grid values (the dev's grid was a necessary choice, not only a convenience); the arithmetic is therefore pinned here against an independent model. |
+| F-2 | Low (documentation; CORRECTED on the integration branch: the module documentation and `## VEZHA-21 integration` now say that 1e-17 is the ABSOLUTE bound for sums below 0.1 only, that for large values the difference is relative, up to 8.7e-14 seen over 13 500 answers (asserted below 1e-9), and that the memory window is the more exact one) | The module documentation bounded the difference to the Redis window by "about 1e-17" for sums below 0.1 and says "a ring value could come back one ulp off". For large values the old window was off by ulps of the LARGE value: `serde_json`'s default float parser is not correctly rounded, so a ring value written as `924572024.5031756` came back as `...757` and the running sum lost 1.1e-7 on 1.3e8 (relative 1e-15). This is the OLD window's inexactness, the memory window is the exact one, and the effect on a threshold comparison is nil. It means the oracle cannot prove bit identity for non-grid values (the dev's grid was a necessary choice, not only a convenience); the arithmetic is therefore pinned here against an independent model. |
 | F-3 | **Medium** (design limit, silent failure mode) | The cap evicts the least recently written series, which is the worst policy for round-robin writers. With ONE live series more than the cap (20 000 in a cluster; tested at a cap of 1 000 with 1 001 series, 8 rounds) NO series of the cluster ever reaches its three-sample warm-up: every window is evicted before its next sample, so the whole cluster stops alerting, and the only signals are one `warn` a minute per shard (the trim counter is read by test-only accessors; nothing exports it). A single agent with an unbounded label (a per-process or per-connection metric) can therefore silence the alerts of every server in its cluster. Before this change the same cluster would have kept all its windows in Redis. Suggested: evict per server (or per metric) rather than globally, or fail by refusing NEW series at the cap instead of evicting live ones, and export the counter. `qa_one_series_more_than_the_cap_makes_the_whole_cluster_silent_lru_thrash` pins the current behaviour as a known limitation. |
 | F-4 | Info | Cold start after a deploy or restart: two blind samples per series (see "Evaluator restart"). Documented by the dev as the same as an agent reconnect; it is slightly stronger than that, because it hits EVERY series at once and the Redis window used to survive the restart. Also a cluster with no rules does not feed its windows (the `rules.is_empty()` return is before `evaluate`), so a first rule starts cold, as before. |
 | F-5 | Low | The run-loop sweep (`windows.sweep()` in `alert_eval::run`, mutant 48) cannot be tested from outside: the windows are private to the task and the interval is a real 60 s. Memory of silent clusters is otherwise bounded by the cap only. |
@@ -15960,3 +15963,133 @@ comments. Counted: no mutation is possible without changing signatures.
   `qa421_a_breach_fires_and_snapshots_then_a_restarted_evaluator_is_blind_for_two_samples`. A full DB-tier run was NOT repeated here: the floor is `db 1319` = the dev's measured 1318 + 1 new DB test, which agrees with the
   1319 ignored tests counted by the plain run.
 * Production files are byte-identical to `run4-21` (`git diff run4-21 -- src/alert_window.rs src/alert_eval.rs src/main.rs` is empty); the mutation switch existed only in the working tree during the runs.
+
+## VEZHA-21 integration
+
+Branch `run4-21-int` = `refactor/backend-hexagonal` at `ff6d5492` (which already holds VEZHA-206) + `run4-21-fix` (`1588eaa2`, which holds the dev branch `run4-21`, `2a0cbf96`) + `run4-21-qa`
+(`de46b0d5`, independent QA tests cut from `run4-21`), merged with `--no-ff` in that order. No Cargo file changed (`git diff ff6d5492 --stat -- '*Cargo*'` is empty).
+
+### Merge conflicts and their resolution
+
+* `rust-backend/TESTING.md`: both merges conflicted at the end of the file (the VEZHA-206 sections, then the fix branch's, then the QA branch's); every side was kept, only the markers were removed.
+* `ci/baselines/test-floor.txt`: both sides changed the `plain` and `db` lines; set at the end of the work to the EXACT measured counts (below), `agent 147` untouched.
+* No source file conflicted. The compiler found the merge damage: only `alert_window/tests/qa421.rs` failed to compile (seven errors: `set_horizon` six times, `AbortOnDrop::abort` once); the
+  semantic collisions below were found by running the QA tests against the fix branch's decided behaviour.
+* `git grep -nE '^(<<<<<<<|=======|>>>>>>>)'` was empty before each merge commit.
+
+### Flipped QA tests (the QA test was written against the PRE-fix dev code; each keeps its intent)
+
+| QA test (before) | After | Why |
+|---|---|---|
+| `qa_the_running_sum_is_bit_identical_to_an_independent_model_for_arbitrary_floats` (its `Model`) | same test, the model's expiry is strict: `now - last > 600 000` (was `>=`) | the fix branch made the expiry strict, as Redis' `keyIsExpired` (F8): a series idle for EXACTLY 600 000 ms is alive. The generator still draws `dt = 600_000` and `599_999` |
+| `qa_a_clock_that_goes_backwards_never_expires_a_series_and_never_panics` | idle for exactly the retention: `Some(1.0)` (alive); one more millisecond (600 001): `None` | strict expiry (above); both sides of the boundary are pinned now |
+| `qa_a_push_sweeps_the_shard_exactly_when_the_interval_has_passed` | series A written at 999 999 (was 1 000 000) so that at the `SWEEP_INTERVAL_MS` boundary it is idle 600 001 ms, the first moment it is gone | strict expiry: at 600 000 exactly the sweep would (rightly) keep it, and the boundary of the INTERVAL could not be told apart |
+| `qa_extreme_clock_values_do_not_overflow` | the two `set_horizon` calls per round are two more `sweep()` calls | `set_horizon` and the horizon are gone (F3); the intent (no overflow at `i64::MIN` / `MAX` in a push, a sweep and the idle test) is unchanged |
+| `qa_a_panic_while_a_shard_is_locked_does_not_stop_the_windows` | the poisoning is done by two threads that panic while holding the shard's lock and the shard map's write lock (the windows must go on, also for a NEW cluster) | the QA test poisoned the shard through the clock, which ran under the shard lock inside `set_horizon`; nothing calls the clock under a lock any more |
+| `qa_100_000_distinct_series_hold_at_the_cap_and_the_newest_survive` -> `qa_100_000_distinct_series_hold_at_the_cap_the_established_stay_and_the_rest_are_refused` | 100 000 new series into a cap of 20 000: the FIRST 20 000 (established) are all alive, the other 80 000 are refused and counted once each (`refused == 100 000 - 20 000`), the counter, map and rings agree, no later series holds a sample | cap eviction was removed (F1): at the cap new series are REFUSED |
+| `qa_one_series_more_than_the_cap_makes_the_whole_cluster_silent_lru_thrash` -> `qa_one_series_more_than_the_cap_costs_only_the_newcomer_refusal_model` | with one series more than the cap, round robin, 8 rounds: the established `cap` series report in rounds 3 to 8 (`6 * cap` reports), the newcomer never does, and its 8 samples are counted (`(cap, 8)`) | QA finding F-3 characterised the worst case of EVICTION (every window evicted before its next sample, the whole cluster silent). Its refusal-model characterisation: the established series are never silenced, only the newcomer is |
+| `qa_the_trim_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster` -> `qa_the_refusal_warning_is_logged_once_a_minute_per_shard_and_names_the_cluster` | filters the log on `series cap` (was `memory cap`), 300 new series past the cap = exactly 300 refusals (was "several batches trimmed"), the same one-line-per-minute timing | the message and the counter changed with the eviction |
+| `qa_stress_many_clusters_a_burst_on_one_reloads_and_sweeps_finish_and_stay_exact` -> `..._a_burst_on_one_and_sweeps_finish_and_stay_exact` | the reloader thread sweeps every cluster and reads the statistics (no `set_horizon`); the hot cluster is asserted at its cap with `> 0` REFUSALS (was trims); quiet clusters keep their 80 series and refuse none | no horizon; the contention that remains is the sweeps and statistics against the pushes |
+| `qa_set_horizon_during_pushes_never_drops_a_live_series` -> `qa_sweeps_racing_the_pushes_never_drop_a_live_series` | a sweeper thread (does not move the clock) races 20 000 pushes of one series: no `None` after the warm-up | rule reloads no longer touch the windows; the race that remains is the sweep against the push. The sweeper does not advance the clock (the old reloader did, 7 ms a loop, unbounded: under load it could have aged the series past the retention) |
+| `qa_a_watcher_beats_again_every_interval_not_only_once` | `watch.abort()` is `drop(watch)` | the handle is an `AbortOnDrop` (F5), which has no `abort` |
+| `alert_eval::tests::qa421_pipeline::qa421_a_breach_fires_...` (DB tier) | unchanged | compiles and passes on the fix branch (the pipeline harness no longer needs Redis) |
+
+Dev tests that had to change because of the per-server quota (below), not because of QA:
+`vezha21::a_flood_of_label_sets_of_a_referenced_metric_fills_the_cap_but_never_evicts_server_b` -> `..._stops_at_the_servers_quota_and_never_touches_server_b` (cap 50, quota 12: A holds 12 series, not 45, and never reaches the cap);
+`alert_window::tests::a_flood_of_label_sets_from_server_a_leaves_server_b_established_series_intact_and_warming` -> `several_flooding_servers_fill_the_cap_but_server_b_established_series_stay_intact_and_warming`
+(four flooding servers are needed to reach the cap now; A1 to A3 stop at the quota of 250, A4 at the cap with 230; B is intact and its new series is refused only at the CLUSTER cap, and admitted
+after the flooders expire); `differential_at_the_memory_cap_...` now runs the cap AND a quota of 2 against the Redis-side model (`Both::with_cap_and_quota`).
+
+### Extra fixes from the TL re-review of the fix branch (each with a test and a planted failure)
+
+1. **Per-server series quota (MEDIUM).** `alert_window::server_quota(cap) = max(cap / 4, 1)` (5 000 at the default cap of 20 000). `Shard` keeps a per-server counter (`per_server`), raised when a series is
+   admitted, lowered by `remove` (an expired series that returns) and by `sweep` (the push-level sweep, the cap sweep, the loop's `IdleSweeper`). A NEW series of a server at its quota is refused like one
+   at the cap (the idle series are reclaimed first, at most once per `CAP_SWEEP_INTERVAL_MS`), counted (`refused_total`, and `quota_refused_total` for the quota's share) and logged: a `warn`
+   once a minute per cluster and per REASON, with the structured fields `cluster_id`, `server_id` (the server whose series was refused), `refused_total`, `quota_refused_total`,
+   `max_series_per_server` (the quota line) or `cluster_id`, `server_id`, `refused_total`, `max_series` (the cap line). Tests (`alert_window::tests`):
+   `one_server_cannot_take_more_than_its_quota_and_the_others_new_series_still_get_windows` (50 000 invented label sets from A: A holds exactly 250 of cap 1 000, every refusal is the quota's, B's new series and a third server's
+   get windows at once, B's 20 established series and A's own warm up and report, A's next new series is refused again, and 600 s later the quota is free),
+   `several_flooding_servers_fill_the_cap_but_server_b_established_series_stay_intact_and_warming`, `the_quota_is_freed_by_the_sweep_of_the_evaluator_loop_too`,
+   `an_expired_series_that_returns_gives_back_its_own_quota_slot_before_it_is_admitted_again`, `the_quota_counts_every_metric_and_label_set_of_the_server_not_each_metric_alone`,
+   `the_quota_of_a_tiny_cap_is_at_least_one_series_and_the_default_is_a_quarter`, `a_quota_refusal_is_logged_with_the_server_once_a_minute_per_reason`, and `the_refusals_are_logged_once_a_minute_...`
+   (now also pins `server_id` in the cap line). `ClusterWindows::assert_consistent` (test-only) checks after every scenario that each server's counter equals the series it really holds, that no counter
+   outlives its server and that the cap and the quota hold; it is also called in every round of the differential cap test.
+2. **Documentation overclaims.** (a) `alert_window.rs`: "an agent that sends thousands of unreferenced metrics or label sets costs nothing" was only true of UNREFERENCED metrics; the label sets of a REFERENCED metric are
+   windowed (the hash covers all the labels, not only those a rule's dimension filter reads), so a flood of them costs series, bounded by the quota and the cap, not prevented: the comment now says so. (b) The
+   per-series memory estimate assumed the 36-byte session id; `MAX_SESSION_ID_BYTES` is 256 and each series keeps a copy: 350 to 450 bytes with real agents, up to 570 to 670 bytes with 256-byte ones, i.e. about 7 to 9 MB a cluster at the cap
+   (up to about 13 MB), and `clusters x 13 MB` worst case (100 clusters: 1.3 GB; with real session ids 0.9 GB); the two estimates in the sections above carry a CORRECTED note. (c) QA's F-2: "about 1e-17" is the ABSOLUTE
+   bound for sums below 0.1 only; for large values the difference is relative and was seen up to 8.7e-14 (QA, 13 500 answers; asserted below 1e-9) because the OLD window's JSON round trip is inexact; the memory
+   window is the more exact one (bit identical to an independent model). Corrected in the module documentation, in F-2 of the QA section and here. (d) `telemetry_ingest.rs`: `MAX_SESSION_ID_BYTES` and `MAX_METRIC_KEY_BYTES`
+   still said "the evaluator's Redis keys"; they now say what the evaluator keeps in memory.
+3. **Import cycle.** `alert_window.rs` imported `alert_eval::AbortOnDrop` while `alert_eval` imports `alert_window`. `AbortOnDrop` now lives in `alert_window` and `alert_eval` imports it from there. Guard:
+   `alert_window::tests::the_alert_window_module_does_not_import_the_evaluator` (reads `alert_window.rs` with `include_str!` and fails on any code line that names `crate::alert_eval` / `super::alert_eval`).
+4. **Performance.** `judge_message` builds a `HashSet<&str>` of the metric keys of the rules once per message instead of `rules.iter().any(..)` for each metric (decisions unchanged: the 6 differential tests, the
+   4 800-message decision test and the DB tier `evaluate_gives_windows_only_to_the_metrics_the_rules_of_its_cluster_name` stay green).
+5. **Test nits.** (a) The flood test said B "keeps reporting" while its series idled past 600 s with the flooders' (so the test restarted them and proved nothing about B): B is now refreshed every 100 s during the
+   wait and every refresh must answer `Some(1.0)`. (b) `the_cap_sweep_is_due_at_exactly_its_interval_not_a_millisecond_before` pins `CAP_SWEEP_INTERVAL_MS` (999 ms after the last sweep: no sweep; 1 000 ms: swept and admitted).
+   (c) The stale "evaluator's Redis keys" comments of `telemetry_ingest.rs` (above). (d) `the_evaluator_loop_still_sweeps_the_windows_and_keeps_the_presence_watch` (`include_str!` of `alert_eval.rs`: `run` still calls
+   `window_sweeper.tick(&windows)` and `spawn_presence_watch(nats.clone())`); a source guard, the same kind as the repo's other `include_str!` guards: it proves the call is there, not that the loop reaches it.
+
+### Planted failures of the integration batch
+
+Each was applied with a `sed` to a copy of the tree, the plain `alert_` tests were run (`cargo test -p vezha-backend --locked alert_`), the failing tests were recorded and the file restored. All 13 were caught.
+
+| # | Planted failure | Caught by |
+|---|---|---|
+| P1 | the per-server quota is never checked (`refusal_for` skips it) | `one_server_cannot_take_more_than_its_quota_and_the_others_new_series_still_get_windows`, `several_flooding_servers_fill_the_cap_but_server_b_established_series_stay_intact_and_warming`, `the_quota_counts_every_metric_and_label_set_of_the_server_not_each_metric_alone`, `the_quota_is_freed_by_the_sweep_of_the_evaluator_loop_too`, `a_quota_refusal_is_logged_with_the_server_once_a_minute_per_reason`, `differential_at_the_memory_cap_...`, `vezha21::a_flood_of_label_sets_of_a_referenced_metric_stops_at_the_servers_quota_...` |
+| P2 | `Shard::sweep` does not give the quota back (`release` removed) | `the_quota_is_freed_by_the_sweep_of_the_evaluator_loop_too`, `one_server_cannot_take_more_than_its_quota_...`, `several_flooding_servers_...`, `the_cap_sweep_is_due_at_exactly_its_interval_...` (its `assert_consistent`) |
+| P3 | `Shard::remove` (an expired series that returns) does not give its slot back | `an_expired_series_that_returns_gives_back_its_own_quota_slot_before_it_is_admitted_again` (and only it: no other test reaches that path) |
+| P4 | the quota is off by one (`>` for `>=`) | the seven tests of P1 |
+| P5 | `judge_message` windows every metric (the rule-key set no longer filters) | `vezha21::a_metric_no_rule_names_is_never_given_a_window`, `vezha21::a_flood_of_unreferenced_metrics_and_label_sets_costs_no_window_at_all`, `vezha21::a_metric_that_becomes_referenced_starts_cold_and_reports_at_its_third_sample`, `vezha21::the_fire_and_resolve_inputs_of_every_message_are_the_same_from_either_window` |
+| P6 | `alert_window.rs` imports `alert_eval` again | `the_alert_window_module_does_not_import_the_evaluator` |
+| P7 | `alert_eval::run` no longer ticks the idle sweeper | `the_evaluator_loop_still_sweeps_the_windows_and_keeps_the_presence_watch` |
+| P8 | the cap sweep interval is `>` instead of `>=` | `the_cap_sweep_is_due_at_exactly_its_interval_not_a_millisecond_before` |
+| P9 | the quota log line does not name the server | `a_quota_refusal_is_logged_with_the_server_once_a_minute_per_reason` |
+| P10 | `run` no longer starts the presence watch | `the_evaluator_loop_still_sweeps_the_windows_and_keeps_the_presence_watch` |
+| P11 | the cap never refuses (`admit` always says yes) | the refusal-model QA flips `qa_100_000_distinct_series_hold_at_the_cap_the_established_stay_and_the_rest_are_refused`, `qa_one_series_more_than_the_cap_costs_only_the_newcomer_refusal_model`, `qa_the_refusal_warning_is_logged_once_a_minute_...`, `qa_stress_...` and 12 dev tests |
+| P12 | the expiry is loose again (`>=` for `>`) | the strict-expiry QA flips `qa_a_clock_that_goes_backwards_...`, `qa_the_running_sum_is_bit_identical_...`, `qa_with_twelve_decades_of_range_...`, the exact-millisecond dev tests and the differential tests |
+| P13 | the idle retention is 3 ms (a sweep drops live series) | `qa_sweeps_racing_the_pushes_never_drop_a_live_series`, `qa_a_push_sweeps_the_shard_exactly_when_the_interval_has_passed`, `qa_stress_...`, `qa_100_000_...`, `qa_one_series_more_than_the_cap_...` and the dev tests |
+
+Not planted (said plainly): the `qa_a_panic_while_a_shard_is_locked_...` flip (its recovery from a poisoned lock is `unwrap_or_else(PoisonError::into_inner)`; QA's own mutant for it, 28 in the QA table, is `lock().unwrap()`, and the flip keeps the
+same assertions), and `qa_extreme_clock_values_do_not_overflow` (the QA table's own mutants cover the arithmetic it exercises).
+
+### §802 baseline audit disposition (VEZHA-21, on the integration tip)
+
+* **SECURITY_AUDIT: PASS with residuals** (scan depth: the whole new surface read line by line, `alert_window.rs` and the evaluator's use of it; the flood scenarios run as tests; NOT a fuzz run, NOT a penetration test).
+  (1) Series-flood denial of service (an enrolled agent can invent label sets of any metric a rule names): **MITIGATED with the per-server quota** (fix 1) on top of F1 (only referenced metrics are windowed, the cap refuses, never evicts).
+  Residual: ONE server can still fill its own quota (5 000 series, about 3 MB) with invented label sets, which refuses that server's own new series; four such servers fill the cluster cap and the
+  new series of every other server of that cluster are refused until the idle ones expire (the established ones are never touched). Follow-ups, owner notes only (no ticket was created): windowing only the label sets
+  a rule's `dimension_filter_json` can match (closes the flood at the source), a cap over the whole process, a scrape metric for the refusal counters (the auxiliary modes serve an empty `/metrics`; today the
+  `warn` line is the only signal). (2) The presence subject is unauthenticated: a forged beat can only produce a log line; the tracker holds at most 65 ids. Accepted until VEZHA-210 puts NATS permissions per
+  service. (3) No new input parsing, no SQL, no secret, no new network surface beyond the presence subject; the windows hold numbers and ids.
+* **MEMORY_LEAK_AUDIT: PASS with accepted residuals** (scan depth: every collection of the module read; the cap, the quota, the sweep and the presence tracker exercised by tests; no heap profile was taken, the byte figures are estimates).
+  Series: bounded by the quota and the cap, swept after 600 s idle by a push, by the cap path and by the loop tick, and the quota counters go down with them (`assert_consistent`). The shard map never shrinks (an empty
+  shard, about 150 bytes, per cluster that went silent, bounded by the number of clusters): accepted. The cap is per cluster: worst case `clusters x 13 MB` (see fix 2). The presence tracker is bounded; both
+  background tasks are `AbortOnDrop`.
+* **DEPENDENCY_TREE_SECURITY_AUDIT: PASS** (scan depth: the diff of manifests only; no tree walk or advisory scan was needed). No Cargo change on the integration branch: `git diff ff6d5492 --stat -- '*Cargo*'` is
+  empty, so the dependency tree, `Cargo.lock` and the advisory result are those of `ff6d5492`.
+
+### Owner notes of the integration
+
+1. New log lines to watch (both `warn`, at most once a minute per cluster and per reason; there is no scrape metric): `alert window: the series cap of the cluster is reached, new series are refused`
+   (fields `cluster_id`, `server_id`, `refused_total`, `max_series`) and `alert window: a server holds its series quota, its new series are refused` (fields `cluster_id`, `server_id`, `refused_total`,
+   `quota_refused_total`, `max_series_per_server`). The second one names the agent that is inventing label sets of a metric a rule names; the first means several servers (or one very large cluster) reached the cap.
+2. Follow-ups, NOT done and NOT ticketed (per the brief): window only the label sets a rule's `dimension_filter_json` can match (closes the flood at its source and makes the quota almost moot), a cap over the whole
+   process (the worst case is still `clusters x 13 MB`), a scrape metric for the refusal counters. The first version's follow-up "a per-server series cap" is DONE here.
+3. The quota is a quarter of the cap per server (5 000 of 20 000): a legitimate server with more than 5 000 series of REFERENCED metrics would have its new series refused. The agent's real metrics are a few hundred at most;
+   if a deployment ever needs more, `SERVER_QUOTA_DIVISOR` is the one constant.
+
+### Gates of the integration tip (Docker `vezha165-live:1`, target `/target/r421int`, disposable Postgres `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`)
+
+* `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` and `agent`: clean.
+* Clippy gate `scripts/ci/clippy-gate.sh backend`: 147 warnings in 23 (lint, file) groups, "nothing new relative to the baseline" (the main baseline holds 171 in 26, so the tree is below it; the baseline file was not
+  refreshed). `clippy-gate.sh agent`: 27 in 21, baseline 28 in 22, nothing new. No new warning from the quota, the `HashSet` or the moved guard (`with_clock_and_cap` is `#[cfg(test)]` now: only tests use it).
+* Plain tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain`: 1979 passed, 0 failed, 1362 ignored in 3 test binaries ("1979 passed (floor 1979)"). Floor `plain 1912` -> `plain 1979` (+67 over the main floor: the tests of the dev, fix and QA branches, and the 10 new tests of this batch, net of the tests the flips replaced; the DB-tier tests are in the ignored column).
+  As in the earlier runs, the last step of the script (snapshot drift, `git diff` inside the container of a worktree) cannot run; `git status` on the host after the runs shows no snapshot file changed.
+* DB tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh db` (the whole tier, once, `--ignored --test-threads 8`): 1362 passed, 0 failed, 776 s. Floor `db 1360` -> `db 1362` (+2: the dev's
+  `evaluate_gives_windows_only_to_the_metrics_the_rules_of_its_cluster_name` and the QA's `qa421_a_breach_fires_and_snapshots_then_a_restarted_evaluator_is_blind_for_two_samples`).
+* Agent tests `scripts/ci/agent-tests.sh`: 147 passed (floor 147).
+* CI helper scripts that run locally: `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh` (it reads `plain 1979`, `db 1362`), `test-unused-deps.sh`, `test-verify-action-pins.sh`: all exit 0.
+  Not run: `audit-gate.sh` and `unused-deps.sh` (they need network or tools outside the image; no Cargo file changed), `test-db-capacity.sh` (not part of `ci.yml`, needs its own low-capacity Postgres).
+* Flake runs: 12 runs of `alert_window::` and `vezha21::` (66 tests each: the stress test, the thread bursts, the sweeps racing the pushes, the presence tests, the flood and quota tests, the 100 000-series test) under
+  load: 24 busy-loop processes and `--test-threads 8` on a 24-core container: 12 of 12 green, each 29 to 34 s, none failed.
