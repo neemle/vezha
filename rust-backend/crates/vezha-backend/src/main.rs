@@ -157,6 +157,8 @@ mod integrity_input;
 #[cfg(test)]
 mod integrity_input_tests;
 mod ip_stick;
+#[cfg(test)]
+mod ip_stick_qa_tests;
 mod licence_resolver;
 #[cfg(test)]
 mod licence_resolver_tests;
