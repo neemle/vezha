@@ -16380,3 +16380,152 @@ Container `vezha165-live:1`, Postgres `scripts/ci/start-postgres.sh -c max_conne
 9. The mutation of a MAC comparison to a non-constant-time one is not planted: the comparison is `check_identity_proof`'s, the Hello's
    own, and its constant-time property is pinned by the Hello's structural guard in `hello_refusal_tests` (the call count of
    `identity_compare` per branch).
+
+## VEZHA-178 / VEZHA-181 TL review fixes
+
+Branch `run5-identity-fix` (from `run5-identity` 0f64a232). The TL review of `run5-identity` was FAIL (three majors); the decisions
+below are the orchestrator's and are final. **STATUS OF THIS SECTION: the code and the tests below are written and committed, but
+the gates, the planted-failure runs and the measured floors are NOT recorded here yet: the host disk (C:) was full and Docker
+Desktop could not start (see "What is not verified"). Do not read any number in this section as measured.**
+
+### Decisions implemented, by finding
+
+* **F1 (agent lockout).** `Unauthenticated` is the answer of EVERY refusal (throttle, clock skew, replay, unknown secret), so the agent
+  no longer reads it as "the server does not know my pending secret". `identity.pending` now holds the secret AND the server's
+  `identity_pending_expires_at` (new MintCert field 9; 24 h from the agent's clock when an answer carries none; one atomic write).
+  It is deleted only after a successful promotion, or after the expiry plus a 10 minute grace for the clocks has passed (then
+  without asking the server). A Hello refused for identity (rejection reason `InvalidCert`) is tried once more signed with the
+  pending secret while the server can still accept it (`with_pending_fallback`, `HelloSecret::Pending`), and an admitted Hello with
+  it makes it the current secret on disk (`note_admitted_with_pending`). The acknowledgement is retried at most every 5 minutes
+  (`ACK_BACKOFF`) so a refused one is not repeated at every reconnect. Model tests (`grpc::renewal::tests`, a lossy model backend
+  that also has a Hello): `ack_applied_answer_lost_and_the_retry_refused_the_hello_fallback_authenticates`,
+  `promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_the_hello_fallback_authenticates`,
+  `a_refusal_never_deletes_the_pending_secret_only_its_expiry_does`,
+  `the_hello_fallback_is_for_an_identity_refusal_with_an_unexpired_pending_secret_only`,
+  `whatever_is_lost_and_whatever_the_retries_meet_the_agent_still_authenticates` (every combination of a lost mint answer, a lost
+  acknowledgement answer and, afterwards, nothing / the one refusal / the enrolment endpoint down),
+  `the_pending_file_holds_the_secret_and_the_expiry_in_one_atomic_write`, `the_acknowledgement_is_retried_after_five_minutes_...`.
+* **F2 (compare-and-set tests).** A test seam (`identity_rotation::race_hook`, `#[cfg(test)]`) lets a test change the database between
+  a call's proof and the statement that stores its consequence: `a_proof_verified_against_a_secret_that_changed_before_the_stage_does_not_stage_over_the_new_one`,
+  `a_pending_secret_replaced_between_the_proof_and_the_promotion_is_not_promoted` (an acknowledgement and a Hello), plus the two
+  statements run directly (`the_stage_statement_stages_only_for_the_current_secret_it_is_given`,
+  `the_promote_statement_promotes_only_the_pending_secret_it_is_given`). `STAGE_PENDING_SQL` and `PROMOTE_SQL` are `pub(crate)` for it.
+* **F3.** `a_hello_under_a_purpose_label_signed_with_the_pending_secret_is_refused_and_promotes_nothing` (both labels; the proof is
+  a valid Hello proof under the pending secret, so the label is the only reason it is refused).
+* **F4 (nonce, separator, own prefix).** `check_identity_proof` is now `check_proof_kind(ProofKind::{Hello, Enrolment}, ..)` (the
+  structural guard of `hello_refusal_tests` follows the name). The two enrolment calls sign
+  `identity_mint_v1|{server_id}|{purpose}|{nonce}|{ts}`; the Hello keeps `identity_v1|...`. Backend verifier, agent signer
+  (`stream::sign_enrolment_with_secret`) and every test helper changed together. In BOTH kinds a nonce must be exactly 32 lowercase
+  hex characters and a session id must not contain `|` (cause `ProofMalformed`, refused like any wrong proof, after the same single
+  MAC and comparison). Why the strict nonce also applies to the Hello: every deployed agent sends 16 random bytes as `{b:02x}` (the
+  only agent in this repository, unchanged since TASK-039-A), and every Hello in the existing tests does too, so no Hello is
+  refused that was accepted before; the nonce is the replay memory's key, so `AB..` and `ab..` must not be two nonces. Tests:
+  `a_hello_proof_is_no_enrolment_proof_and_an_enrolment_proof_is_no_hello_proof`,
+  `a_nonce_that_is_not_32_lowercase_hex_or_a_session_id_with_a_separator_is_refused` (plain), and
+  `a_hello_proof_is_no_mint_proof_a_mint_proof_is_no_hello_proof_and_odd_shapes_are_refused` (DB tier, real servers); agent side
+  in `the_proof_is_the_hello_scheme_with_a_purpose_label_and_a_fresh_nonce_every_time`.
+* **F5 (sweeper).** Each tick runs in `within_db_bound_on(&state.business_db, state.db_call_limit, ..)` (`sweep_tick`; the limit is
+  `ENROLMENT_DB_CALL_TIMEOUT` in production) and is ONE statement: `UPDATE .. WHERE id IN (SELECT .. LIMIT $1 FOR UPDATE OF s SKIP
+  LOCKED)` with the `AgentIdentityExpire` rows written by the same statement (CTE). The cluster row is locked first (`FOR KEY SHARE
+  SKIP LOCKED` in the filter, which runs before the row lock above it), as every statement of this file does, so the audit insert never
+  waits behind a cluster deletion. Tests: `a_sweep_tick_on_a_database_that_never_answers_ends_at_the_bound_and_the_sweeper_goes_on`
+  (plain, the fault-injecting fake database), `the_sweeper_is_bounded_set_based_and_logs_the_counters_in_production_builds` (plain,
+  source guard), `the_sweep_is_a_bounded_set_based_batch_with_one_audit_row_per_server`,
+  `two_replicas_sweeping_at_once_expire_every_server_exactly_once`,
+  `a_row_another_replica_holds_is_skipped_and_cleared_by_the_next_sweep` (DB tier).
+* **F7 (fail closed).** `ReplayGuard::admit_closed` (new) is used by the renewal and the acknowledgement: an error, a timeout or a
+  pause of the shared (Redis) layer REFUSES the call with `Unavailable [0x000C001B]` (only a caller whose proof verified ever sees it),
+  nothing is stored; the pause that a failing Hello started is not honoured by it. `admit` (the Hello's) is unchanged and still fails
+  open. No shared layer configured = the local cache only, as before. The agent treats `Unavailable` like any failure (the renewal
+  backs off 15 minutes, the acknowledgement 5). Tests: `a_redis_error_or_hang_refuses_a_call_that_fails_closed_and_still_admits_a_hello`,
+  `a_healthy_shared_layer_admits_once_for_a_call_that_fails_closed` (plain, the Redis stub),
+  `a_failing_shared_replay_layer_refuses_a_renewal_and_an_acknowledgement_but_not_a_hello` (DB tier: the Hello still passes on the
+  same failing layer, a healthy layer works and holds both keys).
+* **F15 (counters).** `identity_rotation::Counters` and `counters()` are compiled in production builds (no `cfg(test)`) and
+  `log_counters` writes them as structured fields (`staged`, `reissued`, `promoted_by_ack`, `promoted_by_hello`, `already_current`,
+  `expired`, `refused_renewals`, `refused_acknowledgements`, `sweep_cleared`, `sweep_failed`; numbers only, no secret) with every
+  sweeper tick. **No scrape metric is added**: neither the enrollment nor the ingress mode serves `/metrics` (the registry lives in the
+  business API), so the log line is how an operator sees them. Tests read the counters only as lower bounds (`>`), never an equality or
+  a delta, in the DB tier.
+
+### The two inaccuracies the reviewer named
+
+* **"Never locked out" was only modelled for the cases the fake backend could express.** It could lose either answer after applying
+  it and make an endpoint unreachable, but it had no Hello, no refusal other than "wrong proof", and the agent treated every
+  `Unauthenticated` as "forgotten": ack applied + answer lost + a refused retry locked the agent out and no test could show it. The
+  model now also has the Hello (current, pending, the promotion by Hello), a server that refuses every enrolment call with the one
+  `Unauthenticated` before any effect, and the enrolment endpoint down; `whatever_is_lost_and_whatever_the_retries_meet_...` runs
+  the 12 combinations of (lost mint answer) x (lost acknowledgement answer) x (nothing, refused, unreachable afterwards) and asserts
+  the agent authenticates and ends with the server's current secret. What is still NOT modelled: a clock that is off by more than
+  the +-120 s window for the Hello itself (the agent cannot authenticate then by design), and a server-side expiry that the agent's
+  clock disagrees with by more than the 10 minute grace.
+* **Refinement 7 ("every refusal is ONE answer, `Unauthenticated`") against the agent's reading of `Unauthenticated`.** Refinement 7
+  is right and is why the agent's old reading was wrong: a uniform answer cannot be read as one cause. The agent now never reads it
+  as "the server does not know the secret" (see F1); the only thing that deletes a pending secret is its expiry or a promotion.
+
+### Flipped rows (before / after)
+
+| what | before | after |
+|---|---|---|
+| payload of the renewal and acknowledgement proofs | `identity_v1\|...` (the Hello's) | `identity_mint_v1\|...` |
+| `check_identity_proof` | the one function | a wrapper over `check_proof_kind(ProofKind::Hello, ..)`; `hello_refusal_tests` structural guard reads `check_proof_kind` |
+| a Hello with a nonce that is not 32 lowercase hex, or a `\|` in its session id | verified like any other (and admitted when the MAC matched) | refused (`ProofMalformed`) |
+| the agent on `Unauthenticated` to the acknowledgement | deleted `identity.pending` | keeps it until its expiry (+ grace) |
+| `identity.pending` | the hex secret | the hex secret, a newline, the expiry in Unix seconds (a file without an expiry gets its mtime + 24 h) |
+| the sweeper | one SELECT, then one statement per server, unbounded connection | one bounded statement per tick, `SKIP LOCKED`, audit rows in the same statement |
+| the replay memory of the renewal and the acknowledgement | the Hello's, fail OPEN | `admit_closed`, fail CLOSED |
+| rotation counters | `#[cfg(test)]` | always compiled, logged with every sweeper tick |
+
+### Planted failures (to be run; none is recorded as run)
+
+| # | planted failure | must be killed by |
+|---|---|---|
+| F1a | the agent deletes `identity.pending` on `Unauthenticated` (the old behaviour) | `a_refusal_never_deletes_the_pending_secret_only_its_expiry_does`, `ack_applied_answer_lost_and_the_retry_refused_...` |
+| F1b | the Hello fallback is removed (`with_pending_fallback` runs one attempt) | `ack_applied_answer_lost_...`, `promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_...`, the matrix test |
+| F1c | an admitted Hello with the pending secret does not promote it locally | the same three |
+| F2a | delete `AND identity_secret = $2` from `STAGE_PENDING_SQL` | `a_proof_verified_against_a_secret_that_changed_...`, `the_stage_statement_stages_only_...` |
+| F2b | delete `AND pending_identity_secret = $2` from `PROMOTE_SQL` | `a_pending_secret_replaced_between_the_proof_and_the_promotion_...`, `the_promote_statement_promotes_only_...` |
+| F3 | remove `&& !reserved` from the pending branch of `verify_hello_identity` | `a_hello_under_a_purpose_label_signed_with_the_pending_secret_...` |
+| F4a | the enrolment check uses the Hello's prefix | `a_hello_proof_is_no_enrolment_proof_...`, the DB cross-use test |
+| F4b | `identity_proof_shape_ok` always true | `a_nonce_that_is_not_32_lowercase_hex_...`, the DB shapes test |
+| F5a | `sweep_tick` without `within_db_bound_on` | `a_sweep_tick_on_a_database_that_never_answers_...` |
+| F5b | remove `SKIP LOCKED` from `SWEEP_SQL` | `a_row_another_replica_holds_is_skipped_...` |
+| F5c | the sweep ignores its limit (`LIMIT $1` removed) | `the_sweep_is_a_bounded_set_based_batch_...` |
+| F7 | `remember_proof` calls `admit` (fail open) | `a_failing_shared_replay_layer_refuses_...`, `a_redis_error_or_hang_refuses_a_call_that_fails_closed_...` (the latter on `admit_closed` itself) |
+| F15 | `Counters` / `counters()` under `cfg(test)` again | `the_sweeper_is_bounded_set_based_and_logs_the_counters_in_production_builds` (and the build: `log_counters` needs them) |
+
+### What is not verified
+
+* Nothing below the agent unit tests (167 passed in a Linux container before the disk filled: 161 + 6 new) was run on the final tree.
+  The backend compiled once (`cargo test --workspace --no-run`) before the last test files were added; those files, the plain tests and the
+  DB-tier tests have never been compiled or run. `cargo fmt`, both clippy gates, `backend-tests.sh plain`, the DB tier, the planted
+  failures, the flake runs and the floors (`ci/baselines/test-floor.txt` is still 1982 / 1378 / 161) are all outstanding.
+* **F14 (clippy 148 / 24 against 147 / 23) is NOT investigated.** The plan: run `scripts/ci/clippy-gate.sh backend` on the base tree
+  e7558ba5 and on this branch in the same container, diff the warning lists by file INCLUDING the generated `OUT_DIR` prost docs (the
+  proto comment edits of `agent_control.proto` flow into prost doc comments and are the first suspect), and fix the new warning if it
+  is ours. Nothing is concluded here.
+* The host's C: drive was full (0 to 5 MB free) and Docker Desktop's data disk (436 GB `docker_data.vhdx` on C:) could not grow:
+  the daemon went read-only twice and then would not start.
+
+### Owner notes of this batch (no ticket was filed)
+
+1. **F6 (a stolen current secret can now evict, not only impersonate).** A holder of the current secret could always impersonate the
+   agent; with rotation it can also stage a pending secret and, by a Hello signed with it, promote it, which retires the real agent's
+   secret. The audit rows `AgentCertRenew` and `AgentIdentityPromote` (actor `Agent`, with the server id and `via`) are the alert source:
+   an `AgentIdentityPromote` that is not preceded by an `AgentCertRenew` from the agent's own address is the signal.
+2. **F8: `stack/stack.yml` has `ENROLMENT_PEER_FAILURE_*` and `TRUSTED_PROXY_COUNT` commented out.** The per-peer throttle that counts
+   refused renewal and acknowledgement proofs is therefore off in production, and behind a proxy every caller would share one address
+   if it were on without the proxy count. Owner-only (`stack/` is not edited here).
+3. **F9: timing oracle.** A Hello that fails the current-secret check does a second MAC only for a server with a live pending secret, so
+   a caller who knows a server id can tell by timing (about one HMAC) that a rotation is pending. Left as is (it learns nothing else).
+4. **F10: raw secret storage.** Identity secrets (current and pending) are stored raw; that was already true of `identity_secret` and is
+   inconsistent with the key-custody guidance. Follow-up: per-server keys derived from a master key held outside the database, and a
+   rotation-procedure decision record for that key.
+5. **F11: legacy NULL-secret agents cannot self-heal** (a renewal needs a secret to prove with). Schedule a bulk admin reconnect (reconnect
+   OTPs for every NULL-secret server) BEFORE VEZHA-177 enforces mTLS, or those agents lose their certificate after 30 days.
+6. **Deploy the backend before the agents.** A new agent against an old backend gets `[0x000C0004]` for a renewal and `Unimplemented` for an
+   acknowledgement and stores nothing; the new Hello fallback does not change a deployed agent. A backend that has this change
+   accepts the old agents unchanged. The nonce and separator rule is the only change a Hello meets, and no deployed agent sends such a
+   Hello.
+7. **F7 deployments without Redis.** With no shared layer configured the renewal and acknowledgement replay memory is the local cache
+   alone (as the Hello's was); fail-closed only protects a deployment that has Redis and loses it.
