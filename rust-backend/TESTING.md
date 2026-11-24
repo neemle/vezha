@@ -5657,8 +5657,9 @@ as the server's latest until the stream ends. Enforcement follows the 30 s refre
 until the first one).
 
 Out of scope, recorded and left to the owner's policy decision: `IP_MISMATCH_REJECTED` is still never produced
-(the owner's IP mismatch policy Reject / Ignore, and the server's pinned IP, are only told to the agent), and
-`ip_stick_mode` is still never read; `IgnoreReason IP_MISMATCH` stays unused. Admission and commands are not
+(the owner's IP mismatch policy Reject / Ignore is only told to the agent). (`ip_stick_mode` was never read and
+`IgnoreReason IP_MISMATCH` unused when this was written; both changed in VEZHA-1, see the section "VEZHA-1"
+below: the server's `ip_stick_mode` is now read and IP_MISMATCH produced.) Admission and commands are not
 gated by the ingest mode. Tests: `src/grpc_ingress_tests/ingest_mode_tests.rs` (database tier: an Ignore stream
 stores and publishes nothing and counts, the control Active stream moves no counter, one stream dropped under
 two reasons and stored again after the refresh that says Active), `src/ingest_gate.rs` (plain: the mode and
@@ -14554,3 +14555,144 @@ for the first time here (container `vezha165-live:1`, toolchain 1.100.0, disposa
   After the fix: 81 files, 1140 tests, no errors; `npm run build` green. (A PDF the spec run writes into `frontend/` is not committed.)
 * The script's last step, the snapshot drift check, cannot run `git` inside a container of a worktree; `git status` on the host was read instead: no snapshot
   file changed. `git diff 23e2cfef HEAD -- stack proto agent .claude ci/baselines` shows only `ci/baselines/test-floor.txt` (the provisional floors of the merge).
+
+## VEZHA-1: admin servers table, the remainder (server-side sort, `ip_stick_mode` enforced at the ingress)
+
+Epic VEZHA-1 (TASK-035). The list, the block / unblock and `ip-stick-mode` toggle, the licence stack page and the licence cancel were
+done by VEZHA-3..6; this is the backend half of the rest: (A) sort, (B) the enforcement of `ip_stick_mode`, (C) the swagger entry.
+
+### A. `GET /api/platform-admin/servers?sort=customer|cluster|name&order=asc|desc`
+
+* `src/admin_server_sort.rs`: the two values are parsed into enums and map to one of SIX fixed `ORDER BY` clauses (`order_by_sql`); nothing the
+  caller sent is part of the SQL. `customer` is the cluster owner's e-mail (the row's `ownerEmail`), `cluster` the cluster's name, `name` the
+  server's name. Ties are broken by the server name and then the server id, both ascending whatever the direction (DECISION of the dev: the
+  brief asked for the id; the name sits before it so that a sort by customer or cluster shows the servers of one customer / cluster in name
+  order, not in random-uuid order; the id still makes the order total). No parameter = by server name ascending, as before (the old statement
+  had no tie breaker; equal names now come in id order). Text compares as the database compares it; the in-memory store compares bytes
+  (as it always did for the name).
+* An unknown value (case, padding, an empty value, an injection attempt) is the 400 `0x00080097` (`codes::ERR_ADMIN_SERVER_SORT_INVALID`,
+  new): the text is the fixed `invalid sort parameter: use customer, cluster or name` / `invalid order parameter: use asc or desc`, it names the
+  parameter and echoes nothing; a bad sort is reported before a bad order; the auth gates answer first (401 / 403); `ownerId` / `clusterId` keep
+  working and keep their own 400. The in-memory fallback sorts with the same comparator (`AdminServerSort::compare`).
+* Tests: plain `admin_server_sort::tests` (5: default, every key and direction, defaults of a missing parameter, the whitelist and the fixed
+  text, the SQL constants agree with the enums); `the_in_memory_store_sorts_the_same_way` (plain); database tier
+  `http_characterization_admin_tests::vezha1_sort` (4: every key and direction with the tie breakers including two servers of one name,
+  the filters next to the sort, 44 refused requests (22 values, each alone and next to a good parameter) with the fixed text and nothing dropped, the auth
+  gates before the validation).
+
+### B. `ip_stick_mode` enforcement (DECISION: orchestrator default, REVERSIBLE, pending the owner's veto)
+
+The decision (epic VEZHA-1, refined description): `servers.ip_stick_mode` (default TRUE = the server may change its address, the original
+request's "if allowed to change ip: yes, no. default yes") is read by the ingress.
+
+| `ip_stick_mode` | pinned address | effective client address | hello and 30 s refresh |
+|---|---|---|---|
+| TRUE (default) | any | any | accepted; the address becomes the pinned one when it differs |
+| FALSE | none (`NULL`, `''`) | any | accepted; the address is pinned (the first one is kept) |
+| FALSE | an address | the same address | accepted |
+| FALSE | an address | ANOTHER address | admitted, told `Ignore` with `IGNORE_REASON_IP_MISMATCH`; the pin is kept; the licence assignment is NOT touched |
+| FALSE | text that is no address | any | accepted (never written by the hub; only a direct database edit makes one) |
+| any | any | none could be resolved | accepted, nothing pinned (nothing to compare) |
+
+* THE ADDRESS is the effective one of VEZHA-161 (`client_ip`: the gRPC peer, or the right-most untrusted `x-forwarded-for` entry behind a trusted
+  proxy), never the agent's `agent_public_ip` claim; addresses are compared as addresses (`ip_stick::is_mismatch`: IPv6 in any spelling, an
+  IPv4-mapped IPv6 address is the IPv4 one, a port or brackets as a proxy writes them). `last_ip` is untouched (still the display value).
+* PINNED-ADDRESS SEMANTICS. The column `servers.pinned_ip` existed (`''` after the join, nothing ever wrote it; the epic text's "pin as
+  today" had nothing behind it), so no schema change. It now means "the address the hub last accepted the server from". It is written by
+  ONE statement (`ip_stick::PIN_SQL`) from two places: the hello once it is admitted (after every refusal, so a refused hello pins nothing:
+  the geo fail-closed refusal and the owner gate return before it) and every 30 s refresh of a live stream. With the mode TRUE it sets the
+  address whenever it differs; with FALSE it sets it only while none is known and never replaces one. The statement reads the mode itself,
+  so a toggle between the decision and the write cannot pin a refused address under FALSE, and it writes only when the row has to change
+  (a steady stream writes nothing). The Welcome's `pinned_ip` is the pin the decision was made against (before this hello's own write).
+* TOGGLE BACK. An admin switching the mode back to TRUE: the next hello from the new address is accepted and pins it; a LIVE stream that was
+  Ignore is Active at its next refresh (<= 30 s, same stream, no reconnect) and the refresh pins its address. Switching to FALSE again keeps
+  that address as the pinned one. To make a server that really moved stick to its NEW address the admin turns the mode on, lets it say hello (or
+  refresh), and turns it off.
+* THE LICENCE is not read, written or paused by this: "the license should be paused" of the original request is realised as "the stream's data
+  is ignored, the server keeps its licence" (the epic's decision). The server shows `Ignore` and the hub drops its telemetry through the
+  existing gate (`ingest_gate`, VEZHA-160; the drop is counted under the existing `ignore_mode` label: IP_MISMATCH has no label of its own,
+  adding one would change three `/metrics` snapshots; a follow-up if the owner wants to tell them apart). Heartbeats, events and command
+  results still pass (VEZHA-160), admission and commands are not gated (unchanged).
+* HELLO AND REFRESH AGREE because both come through `resolve_server_policy`; the reason is appended after the licence / pause / geo reasons
+  (`[PlatformPaused, IpMismatch]` for a paused server that is also elsewhere; the hub labels the drop by the FIRST reason as before). The
+  VEZHA-161 fail-closed paths and the geo logic are not touched (their suites are green).
+* LOG: one warning per 10 s for the whole process (`IP_MISMATCH_LOG`, an `IntervalGate`) counting what it held back; a failed pin write is one
+  warning per 30 s (`PIN_FAILED_LOG`).
+
+### Flipped tests (deliberate, each reverts with the decision)
+
+1. `PINNED_QUESTIONABLE` entry `handshake_matrix / handshake_licence_matrix / ...` in `grpc_ingress_tests.rs` (~176): item (b) said "`ip_stick_mode` is
+   never read ... IgnoreReason IP_MISMATCH never produced"; rewritten: the OWNER's `ip_mismatch_policy` and `IP_MISMATCH_REJECTED` stay told-only, the
+   server's `ip_stick_mode` is enforced.
+2. Snapshot `grpc/handshake_matrix`, row `same, ip_stick_mode = false on the server (the column is not read by the ingress)` (`grpc_ingress_tests.rs`
+   ~5447-5455): was `ADMITTED ingest=Active ignore=[]`, now `ingest=Ignore ignore=[IpMismatch]` (pinned 203.0.113.50, the peer is another address);
+   the label says why. The only row whose outcome changed.
+3. Snapshot `grpc/handshake_licence_matrix`: the header text said IP_MISMATCH was never produced; now says since VEZHA-1 (text only, no row changed).
+4. Helper `reset_server_row` (`grpc_ingress_tests.rs`): puts `pinned_ip` back to its seed (203.0.113.50 for the `s_pinned*` servers, `''` for the rest). Without
+   it a stick-on hello pins its address and the next row of a matrix that shares the server shows it in its Welcome (two matrices would have changed
+   for that reason alone); with it only item 2 changed. No other existing test changed its expectation.
+5. This file: the VEZHA-160 note (~5659) that said `ip_stick_mode` is never read now points here.
+
+### How to revert (one decision, one place)
+
+Remove the block `if crate::ip_stick::is_mismatch(...) { ... }` in `grpc_modes::resolve_server_policy` and the two `pin_effective_address` calls
+(`resolve_admission`, `run_policy_loop`); `ip_stick_mode` is then stored and shown again but not read by the ingress, as before. Revert flips 1-4 (the
+`handshake_matrix` row goes back to `ingest=Active ignore=[]`), delete `ip_stick.rs` and `grpc_ingress_tests/ip_stick_tests.rs`, lower the floors. The
+sort (A) and the swagger (C) are independent of it.
+
+### Owner notes
+
+* An agent behind NAT / DHCP / a mobile link whose server is set to `ip_stick_mode = FALSE` is IGNORED after an address change: that is the
+  intent of the setting; the admin turns it back to TRUE (the server shows Ignore with the reason IP_MISMATCH on the next hello or refresh) and, if
+  it should stick to the new address, turns it off again after the agent has said hello from it.
+* Servers that connected before this deploy have `pinned_ip = ''` (the hub never wrote it): a server already set to FALSE is accepted at its
+  first hello after the deploy and that address is pinned (trust on first use); it is enforced from the next different one.
+* The pinned address behind a proxy is the one the trusted-proxy rules resolve (`TRUSTED_PROXY_CIDRS`): with the proxy set wrong every agent looks
+  like one address (the proxy's) and sticking means nothing; that is the VEZHA-161 deployment concern, not new.
+* The decision is the epic's orchestrator default; the owner may veto it (see "How to revert").
+
+### C. Swagger
+
+`GET /api/platform-admin/servers` was not in `swagger.json` at all (the schema `AdminServerSummaryResponse` only mentions it). The path is added with
+`ownerId`, `clusterId`, `sort`, `order` (enums and defaults), the 200 (new schema `AdminServerRowResponse`, the fields of the row) and the 400 with the
+new code `0x00080097`. Pin `snapshots/health_auth/swagger_spec.snap` re-recorded consciously: BEFORE 103626 bytes, sha256
+`b68643bc27b51e0bbc9987aa0f35b66866922858b5898470b8256ff9e6f3bdcb`; AFTER 107022 bytes, sha256
+`0af1b8dd2072240c9a60ad627b67bba007e63ba8358951d0f364e2af6f3e34ac`.
+
+### Tests of B and planted failures
+
+Database tier `grpc_ingress_tests::ip_stick_tests` (10): mismatch + licence untouched + pin kept; the mismatch next to a pause reason;
+stick on accepts and pins (empty, `NULL`, another address); stick off with no pinned address accepts and keeps the first one (`NULL` and `''`);
+toggle back at the next hello and off again; the resolved address, not the claim or the text (claims both ways, an ingress that trusts no proxy,
+IPv6 spellings, brackets and port, IPv4-mapped, canonical storage); a refused hello pins nothing; the refresh agrees with the hello; the hub
+drops an ignored stream's telemetry (counted under `ignore_mode`) and stores it again after the toggle on the same stream, the refresh pins, and
+the stream stays Active after the toggle off; a stream ignored at its hello is held to it and accepted when the admin moves the pin. Plain
+`ip_stick::tests` (3) and `admin_server_sort::tests` (5) + `the_in_memory_store_sorts_the_same_way` (1): +9 plain, +14 database in all.
+Nothing here races: every assertion is about one stream at a time (the refresh is driven by the paused clock as in `policy_refresh_tests`).
+
+Planted failures (scratch mutations of the working tree, restored after each, never committed):
+
+* A, the sort by customer orders by the cluster name (`ORDER BY u.email ASC` -> `c.name ASC`): fails
+  `admin_server_sort::tests::the_sql_is_one_of_six_constants_and_agrees_with_the_enums` and
+  `vezha1_sort::every_key_and_direction_sorts_with_stable_tie_breakers` (2 of the 10 tests of the two filters).
+* B, the 30 s refresh does not pin (`pin_effective_address` in `run_policy_loop` removed): fails
+  `ip_stick_tests::the_hub_drops_the_telemetry_of_an_ignored_stream_and_recovers_when_the_stick_is_back_on` (the toggle-back of a live stream).
+* C, the hello does not pin (the call in `resolve_admission` removed): fails 5 of the 10 `ip_stick_tests` (toggle back at the next hello, no pinned
+  address yet, stick on pins, the resolved address, the refresh agrees with the hello).
+* D, no mismatch is ever decided (`is_mismatch` returns false at once): fails 10 of the 14 tests of the `ip_stick` filter, among them both plain
+  `ip_stick::tests` that name the mismatch.
+
+### Gates
+
+* `cargo fmt --all --check` clean (`scripts/ci/fmt-gate.sh backend`). Clippy gate: 147 warnings in 23 (lint, file) groups (limits 155 / 24;
+  baselines not refreshed; the first run showed 148 / 24: a nested `if let` in `pin_effective_address`, collapsed).
+* Plain tier `FLOOR_SLACK=25 scripts/ci/backend-tests.sh plain`: 1838 passed, 0 failed, 1288 ignored (floor 1838 = 1829 + 9). The first run
+  failed once, truthfully: `policy_loop_bound_tests::the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit` counts the loop's
+  bounded steps (exactly two) and the refresh pin had been a third; the pin now runs inside the licence-days bounded step (same bound, same
+  skip-the-tick behaviour), the test is unchanged. The script's last step (snapshot drift) cannot run `git` in the container of a worktree: `git
+  status` on the host was read instead: no snapshot file changed by the run. `ci/baselines/test-floor.txt`: plain 1829 -> 1838, db 1274 -> 1288
+  (the integrator sets the exact floors at the merge; slack 25 on a branch, 0 on main).
+* Database tests of the touched suites, 4 threads, `--ignored`, filters `http_characterization_admin_tests`, `grpc_ingress_tests`, `grpc_modes::`,
+  `client_ip`, `route_inventory`, `health_auth`, `http_characterization_tests`: 397 passed, 0 failed (includes the 14 new). Not run: the whole
+  database tier (a gate agent does it). Re-recorded snapshots (the only ones changed): `grpc/handshake_matrix` (the flipped row),
+  `grpc/handshake_licence_matrix` (header text), `health_auth/swagger_spec` (the pin above).

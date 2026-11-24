@@ -4823,10 +4823,9 @@ async fn pin_effective_address(db: &Client, server_id: Uuid, client_ip: Option<I
     if let Err(e) = db
         .execute(crate::ip_stick::PIN_SQL, &[&server_id, &text])
         .await
+        && let Some(held_back) = PIN_FAILED_LOG.due(std::time::Instant::now())
     {
-        if let Some(held_back) = PIN_FAILED_LOG.due(std::time::Instant::now()) {
-            warn!(%server_id, ?e, held_back, "the effective address of a server could not be pinned. Logged at most once every 30 seconds");
-        }
+        warn!(%server_id, ?e, held_back, "the effective address of a server could not be pinned. Logged at most once every 30 seconds");
     }
 }
 
