@@ -18,10 +18,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The proof, computed here from the documented format and not by the agent's own function.
+/// The proof of an ENROLMENT call, computed here from the documented format and not by the
+/// agent's own function.
 fn mac(secret: &[u8], server: &str, purpose: &str, nonce: &str, ts: i64) -> String {
+    prefixed_mac("identity_mint_v1", secret, server, purpose, nonce, ts)
+}
+
+/// The proof of a HELLO over the same fields (the other prefix).
+fn hello_mac(secret: &[u8], server: &str, session: &str, nonce: &str, ts: i64) -> String {
+    prefixed_mac("identity_v1", secret, server, session, nonce, ts)
+}
+
+fn prefixed_mac(
+    prefix: &str,
+    secret: &[u8],
+    server: &str,
+    purpose: &str,
+    nonce: &str,
+    ts: i64,
+) -> String {
     let mut m = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
-    m.update(format!("identity_v1|{server}|{purpose}|{nonce}|{ts}").as_bytes());
+    m.update(format!("{prefix}|{server}|{purpose}|{nonce}|{ts}").as_bytes());
     hex(&m.finalize().into_bytes())
 }
 
@@ -41,6 +58,11 @@ struct Model {
     /// the call fails before any effect
     mint_unreachable: bool,
     ack_unreachable: bool,
+    /// the server refuses every enrolment call with the one `Unauthenticated` answer BEFORE any
+    /// effect (a throttled peer, a clock that is off, a replay: the backend answers all alike)
+    refuse_enrolment: bool,
+    /// Hellos the model has seen, as (the secret it was signed with, admitted)
+    hellos: Vec<(Vec<u8>, bool)>,
 }
 
 #[derive(Clone, Default)]
@@ -61,15 +83,38 @@ impl FakeBackend {
     /// is promoted, as the backend does).
     fn hello_admitted(&self, secret: &[u8]) -> bool {
         let mut m = self.model();
-        if m.current == secret {
-            return true;
-        }
-        if m.pending.as_deref() == Some(secret) {
+        let admitted = if m.current == secret {
+            true
+        } else if m.pending.as_deref() == Some(secret) {
             m.current = secret.to_vec();
             m.pending = None;
-            return true;
+            true
+        } else {
+            false
+        };
+        m.hellos.push((secret.to_vec(), admitted));
+        admitted
+    }
+
+    /// One connection attempt the way `run_stream` makes it: the Hello is signed with the secret
+    /// the plan says (the current one on disk, or the pending one), the server's identity refusal
+    /// is `IdentityRefused`, and an admission with the pending secret is noted on disk.
+    fn connect(
+        &self,
+        dir: &tempfile::TempDir,
+        secret: HelloSecret,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = match &secret {
+            HelloSecret::Current => local_current(dir),
+            HelloSecret::Pending(bytes) => bytes.clone(),
+        };
+        if !self.hello_admitted(&bytes) {
+            return Err(Box::new(IdentityRefused));
         }
-        false
+        if matches!(secret, HelloSecret::Pending(_)) {
+            note_admitted_with_pending(dir.path());
+        }
+        Ok(())
     }
 
     fn verify(
@@ -123,6 +168,11 @@ impl RenewalApi for FakeBackend {
         if m.mint_unreachable {
             return Err(Status::unavailable("connection refused"));
         }
+        if m.refuse_enrolment {
+            return Err(Status::unauthenticated(
+                "[0x000C001A] identity verification failed",
+            ));
+        }
         let key = m.current.clone();
         if !request.bootstrap_token.is_empty()
             || !Self::verify(
@@ -164,6 +214,11 @@ impl RenewalApi for FakeBackend {
         m.ack_requests.push(request.clone());
         if m.ack_unreachable {
             return Err(Status::unavailable("connection refused"));
+        }
+        if m.refuse_enrolment {
+            return Err(Status::unauthenticated(
+                "[0x000C001A] identity verification failed",
+            ));
         }
         let refusal = || Status::unauthenticated("[0x000C001A] identity verification failed");
         let (hmac, nonce, ts) = (
@@ -222,6 +277,15 @@ fn local_current(dir: &tempfile::TempDir) -> Vec<u8> {
 
 fn local_pending(dir: &tempfile::TempDir) -> Option<Vec<u8>> {
     crate::tls::load_pending_identity_secret_from(dir.path())
+}
+
+/// A pending secret on disk, with its expiry, in the format the agent writes.
+fn write_pending(dir: &tempfile::TempDir, secret: &[u8], expires_at: i64) {
+    std::fs::write(
+        dir.path().join("identity.pending"),
+        format!("{}\n{expires_at}\n", hex(secret)),
+    )
+    .unwrap();
 }
 
 const S1: [u8; 32] = [0xA1; 32];
@@ -356,32 +420,308 @@ async fn an_acknowledgement_that_cannot_reach_the_server_keeps_the_pending_secre
     assert_eq!(local_current(&dir), vec![1u8; 32]);
 }
 
+/// VEZHA-178 TL F1: `Unauthenticated` is the answer of EVERY refusal (a throttle, a clock that is
+/// off, a replay, and a secret the server does not know alike), so it never deletes the pending
+/// secret. The secret is forgotten only after its expiry (the server's, plus the grace) has passed,
+/// and then without asking the server anything.
 #[tokio::test]
-async fn a_pending_secret_the_server_no_longer_knows_is_dropped_and_the_current_one_stands() {
+async fn a_refusal_never_deletes_the_pending_secret_only_its_expiry_does() {
     let backend = FakeBackend::with(&S1);
     let dir = agent_dir(&S1);
     backend.model().ack_unreachable = true;
     renew(&backend, dir.path(), SERVER, NOW).await.unwrap();
     backend.model().ack_unreachable = false;
-    // 24 h pass: the server expired the pending secret
-    backend.model().pending = None;
+    let expires = NOW + 86_400;
+    assert_eq!(
+        crate::tls::load_pending_identity_from(dir.path())
+            .unwrap()
+            .expires_at,
+        expires,
+        "the server's expiry is stored beside the secret"
+    );
 
-    let outcome = acknowledge_pending(&backend, dir.path(), SERVER, NOW + 60)
-        .await
-        .unwrap();
+    // the server refuses (the one answer of every refusal): the secret stays, at every moment up
+    // to the end of the grace
+    backend.model().refuse_enrolment = true;
+    for at in [
+        NOW + 60,
+        expires - 1,
+        expires,
+        expires + crate::tls::PENDING_FORGET_GRACE_SECS,
+    ] {
+        let err = acknowledge_pending(&backend, dir.path(), SERVER, at)
+            .await
+            .expect_err("refused");
+        assert!(matches!(
+            err,
+            RenewalError::Server(Code::Unauthenticated, _)
+        ));
+        assert_eq!(local_pending(&dir), Some(vec![1u8; 32]), "kept at {at}");
+    }
+    // past the expiry and the grace the secret is forgotten, with no call to the server
+    let calls = backend.model().ack_calls;
+    let outcome = acknowledge_pending(
+        &backend,
+        dir.path(),
+        SERVER,
+        expires + crate::tls::PENDING_FORGET_GRACE_SECS + 1,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, AckOutcome::Discarded);
+    assert_eq!(backend.model().ack_calls, calls, "no call was made");
     assert_eq!(local_pending(&dir), None);
     assert_eq!(
         local_current(&dir),
         S1,
         "the current secret was never touched"
     );
-    assert!(backend.hello_admitted(&S1));
     // and the next renewal starts clean
-    renew(&backend, dir.path(), SERVER, NOW + 120)
+    backend.model().refuse_enrolment = false;
+    backend.model().pending = None;
+    renew(&backend, dir.path(), SERVER, NOW + 100)
         .await
         .unwrap();
     assert_eq!(local_current(&dir), vec![2u8; 32]);
+}
+
+/// THE LOCKOUT OF THE TL REVIEW (F1): the acknowledgement was applied (the server promoted the new
+/// secret), its answer was lost, and every retry is refused by the throttle. The agent's current
+/// secret on disk is the retired one, so its Hello is refused: it must still authenticate, with the
+/// pending secret it kept, and end with the new secret current on both sides.
+#[tokio::test]
+async fn ack_applied_answer_lost_and_the_retry_refused_the_hello_fallback_authenticates() {
+    let backend = FakeBackend::with(&S1);
+    let dir = agent_dir(&S1);
+    backend.model().lose_ack_answer = true;
+    renew(&backend, dir.path(), SERVER, NOW).await.unwrap();
+    let new = vec![1u8; 32];
+    assert_eq!(backend.model().current, new, "the server promoted");
+    assert_eq!(local_current(&dir), S1, "the agent has not heard");
+
+    // the retry is refused (throttle / skew / replay: the one answer), the pending secret stays
+    backend.model().refuse_enrolment = true;
+    acknowledge_pending(&backend, dir.path(), SERVER, NOW + 5)
+        .await
+        .expect_err("refused");
+    assert_eq!(local_pending(&dir), Some(new.clone()));
+
+    // the Hello with the retired secret is refused; the fallback signs with the pending one
+    let mut attempts = 0;
+    with_pending_fallback(dir.path(), NOW + 6, |secret| {
+        attempts += 1;
+        let result = backend.connect(&dir, secret);
+        async move { result }
+    })
+    .await
+    .expect("the agent authenticates");
+    assert_eq!(attempts, 2, "the current secret first, then the pending one");
+    assert_eq!(
+        backend.model().hellos,
+        vec![(S1.to_vec(), false), (new.clone(), true)]
+    );
+    // the new secret is the current one here too, nothing pending
+    assert_eq!(local_current(&dir), new);
+    assert_eq!(local_pending(&dir), None);
+    // and the next connection needs no fallback
+    let mut attempts = 0;
+    with_pending_fallback(dir.path(), NOW + 60, |secret| {
+        attempts += 1;
+        let result = backend.connect(&dir, secret);
+        async move { result }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 1);
+}
+
+/// The same lockout with the enrolment endpoint not reachable at all after the promotion whose
+/// answer was lost (the Hello goes to the ingress, a different endpoint).
+#[tokio::test]
+async fn promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_the_hello_fallback_authenticates()
+{
+    let backend = FakeBackend::with(&S1);
+    let dir = agent_dir(&S1);
+    backend.model().lose_ack_answer = true;
+    renew(&backend, dir.path(), SERVER, NOW).await.unwrap();
+    {
+        let mut m = backend.model();
+        m.mint_unreachable = true;
+        m.ack_unreachable = true;
+    }
+    let err = acknowledge_pending(&backend, dir.path(), SERVER, NOW + 5)
+        .await
+        .expect_err("unreachable");
+    assert!(matches!(err, RenewalError::Server(Code::Unavailable, _)));
+    assert_eq!(local_pending(&dir), Some(vec![1u8; 32]));
+
+    with_pending_fallback(dir.path(), NOW + 6, |secret| {
+        let result = backend.connect(&dir, secret);
+        async move { result }
+    })
+    .await
+    .expect("the agent authenticates through the Hello");
+    assert_eq!(local_current(&dir), vec![1u8; 32]);
+    assert_eq!(local_pending(&dir), None);
+}
+
+/// The fallback is for a Hello refused for IDENTITY only, and only with a pending secret that the
+/// server can still accept: another failure is returned as it is, a refusal with nothing pending
+/// (or with an expired secret) makes no second attempt.
+#[tokio::test]
+async fn the_hello_fallback_is_for_an_identity_refusal_with_an_unexpired_pending_secret_only() {
+    let backend = FakeBackend::with(&[0x77; 32]);
+    let dir = agent_dir(&S1);
+
+    // nothing pending: one attempt, the refusal is returned
+    let mut attempts = 0;
+    let err = with_pending_fallback(dir.path(), NOW, |secret| {
+        attempts += 1;
+        let result = backend.connect(&dir, secret);
+        async move { result }
+    })
+    .await
+    .expect_err("refused");
+    assert!(err.is::<IdentityRefused>());
+    assert_eq!(attempts, 1);
+
+    // an expired pending secret is not offered to the server
+    write_pending(&dir, &[0x88; 32], NOW - 1);
+    let mut attempts = 0;
+    let _ = with_pending_fallback(dir.path(), NOW, |secret| {
+        attempts += 1;
+        let result = backend.connect(&dir, secret);
+        async move { result }
+    })
+    .await
+    .expect_err("refused");
+    assert_eq!(attempts, 1);
+
+    // a failure that is not an identity refusal (the network) is returned as it is, no second try
+    write_pending(&dir, &[0x88; 32], NOW + 100);
+    let mut attempts = 0;
+    let err = with_pending_fallback(dir.path(), NOW, |_secret| {
+        attempts += 1;
+        async move { Err::<(), Box<dyn std::error::Error>>("connection reset".into()) }
+    })
+    .await
+    .expect_err("a network failure");
+    assert_eq!(err.to_string(), "connection reset");
+    assert_eq!(attempts, 1);
+
+    // an admitted first attempt leaves the pending secret alone (the server never promoted it)
+    let backend = FakeBackend::with(&S1);
+    let mut attempts = 0;
+    with_pending_fallback(dir.path(), NOW, |secret| {
+        attempts += 1;
+        let result = backend.connect(&dir, secret);
+        async move { result }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 1);
+    assert_eq!(local_pending(&dir), Some(vec![0x88; 32]));
+    assert_eq!(local_current(&dir), S1);
+}
+
+/// What the TL review asked the model to cover, in one place: whatever single message of the
+/// exchange is lost AFTER it was applied, and whatever the retries then meet (the one refusal, the
+/// endpoint down), the agent authenticates on its next connection attempt.
+#[tokio::test]
+async fn whatever_is_lost_and_whatever_the_retries_meet_the_agent_still_authenticates() {
+    for lose_mint in [false, true] {
+        for lose_ack in [false, true] {
+            for later in ["nothing", "refused", "unreachable"] {
+                let backend = FakeBackend::with(&S1);
+                let dir = agent_dir(&S1);
+                {
+                    let mut m = backend.model();
+                    m.lose_mint_answer = lose_mint;
+                    m.lose_ack_answer = lose_ack;
+                }
+                let first = renew(&backend, dir.path(), SERVER, NOW).await;
+                assert_eq!(first.is_err(), lose_mint);
+                match later {
+                    "refused" => backend.model().refuse_enrolment = true,
+                    "unreachable" => {
+                        let mut m = backend.model();
+                        m.mint_unreachable = true;
+                        m.ack_unreachable = true;
+                    }
+                    _ => {}
+                }
+                let _ = acknowledge_pending(&backend, dir.path(), SERVER, NOW + 5).await;
+                with_pending_fallback(dir.path(), NOW + 6, |secret| {
+                    let result = backend.connect(&dir, secret);
+                    async move { result }
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("locked out (lose_mint {lose_mint}, lose_ack {lose_ack}, {later}): {e}")
+                });
+                // the secret the agent signs with next time is the server's current one
+                assert!(
+                    backend.hello_admitted(&local_current(&dir)),
+                    "lose_mint {lose_mint}, lose_ack {lose_ack}, {later}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_pending_file_holds_the_secret_and_the_expiry_in_one_atomic_write() {
+    let dir = tempfile::tempdir().unwrap();
+    // the server's expiry is stored
+    let answer = certificate(&[1u8; 32]);
+    crate::tls::store_credentials_in(dir.path(), SERVER, &answer).unwrap();
+    let pending = crate::tls::load_pending_identity_from(dir.path()).unwrap();
+    assert_eq!(pending.secret, vec![1u8; 32]);
+    assert_eq!(pending.expires_at, NOW + 86_400);
+    // an answer with no expiry gets the default lifetime from the clock of the agent
+    let mut no_expiry = certificate(&[2u8; 32]);
+    no_expiry.identity_pending_expires_at = None;
+    let before = crate::clock::unix_now();
+    crate::tls::store_credentials_in(dir.path(), SERVER, &no_expiry).unwrap();
+    let pending = crate::tls::load_pending_identity_from(dir.path()).unwrap();
+    assert!(
+        (before + 86_400..=before + 86_400 + 60).contains(&pending.expires_at),
+        "{}",
+        pending.expires_at
+    );
+    // a file without an expiry (the first format) is given its modification time plus a day
+    std::fs::write(dir.path().join("identity.pending"), hex(&[3u8; 32])).unwrap();
+    let pending = crate::tls::load_pending_identity_from(dir.path()).unwrap();
+    assert!(
+        (before + 86_400 - 5..=before + 86_400 + 60).contains(&pending.expires_at),
+        "{}",
+        pending.expires_at
+    );
+    // usable until the expiry, forgettable only after expiry + grace
+    let p = crate::tls::PendingIdentity {
+        secret: vec![1],
+        expires_at: 1_000,
+    };
+    assert!(p.usable_at(1_000) && !p.usable_at(1_001));
+    assert!(!p.forgettable_at(1_000 + crate::tls::PENDING_FORGET_GRACE_SECS));
+    assert!(p.forgettable_at(1_001 + crate::tls::PENDING_FORGET_GRACE_SECS));
+    // promotion keeps only the secret
+    let dir = agent_dir(&S1);
+    write_pending(&dir, &[4u8; 32], NOW + 1);
+    crate::tls::promote_pending_in(dir.path()).unwrap();
+    assert_eq!(local_current(&dir), vec![4u8; 32]);
+    assert_eq!(local_pending(&dir), None);
+}
+
+#[test]
+fn the_acknowledgement_is_retried_after_five_minutes_not_at_every_reconnect() {
+    let start = Instant::now();
+    let mut backoff = Backoff::with_delay(RETRY_ACK_AFTER_FAILURE);
+    assert!(backoff.allows(start));
+    backoff.failed(start);
+    assert!(!backoff.allows(start + Duration::from_secs(5)));
+    assert!(backoff.allows(start + RETRY_ACK_AFTER_FAILURE));
+    assert!(RETRY_ACK_AFTER_FAILURE < RETRY_AFTER_FAILURE);
 }
 
 #[tokio::test]
@@ -432,6 +772,30 @@ async fn the_proof_is_the_hello_scheme_with_a_purpose_label_and_a_fresh_nonce_ev
         mac(&new, SERVER, "mint_cert_v1", &ack.identity_nonce_hex, NOW),
         "a proof for one call is no proof for the other"
     );
+    // VEZHA-178 TL F4: an enrolment proof is not a Hello's proof over the same fields, and a
+    // Hello's proof is not an enrolment proof
+    for request in &m.mint_requests {
+        assert_ne!(
+            request.identity_hmac_hex,
+            hello_mac(
+                &S1,
+                SERVER,
+                "mint_cert_v1",
+                &request.identity_nonce_hex,
+                request.identity_timestamp
+            ),
+            "the renewal's payload has its own prefix"
+        );
+    }
+    assert_ne!(
+        ack.identity_hmac_hex,
+        hello_mac(&new, SERVER, "mint_ack_v1", &ack.identity_nonce_hex, NOW)
+    );
+    // and the Hello's own signer still signs the Hello's payload (`identity_v1|...`)
+    let (hmac, nonce, ts) =
+        crate::grpc::stream::sign_hello_with_secret(&S1, SERVER, "a-session", NOW);
+    assert_eq!(hmac, hello_mac(&S1, SERVER, "a-session", &nonce, ts));
+    assert_ne!(hmac, mac(&S1, SERVER, "a-session", &nonce, ts));
 }
 
 #[tokio::test]
@@ -474,7 +838,7 @@ async fn a_crash_between_the_secret_swap_and_the_pending_removal_is_finished_by_
     // after the swap both files hold the new secret, and the server already promoted it
     let backend = FakeBackend::with(&[0x55; 32]);
     let dir = agent_dir(&[0x55; 32]);
-    std::fs::write(dir.path().join("identity.pending"), hex(&[0x55; 32])).unwrap();
+    write_pending(&dir, &[0x55; 32], NOW + 86_400);
 
     let outcome = acknowledge_pending(&backend, dir.path(), SERVER, NOW)
         .await
@@ -611,7 +975,7 @@ async fn no_secret_proof_or_nonce_reaches_a_log_line_on_any_path() {
     let _ = renew(&backend, dir.path(), SERVER, NOW + 1).await;
     let _ = acknowledge_pending(&backend, dir.path(), SERVER, NOW + 2).await;
     let _ = renew(&FakeBackend::with(&[0x02; 32]), dir.path(), SERVER, NOW + 3).await;
-    std::fs::write(dir.path().join("identity.pending"), hex(&[0x33; 32])).unwrap();
+    write_pending(&dir, &[0x33; 32], NOW + 86_400);
     let _ = acknowledge_pending(&backend, dir.path(), SERVER, NOW + 4).await;
 
     let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();

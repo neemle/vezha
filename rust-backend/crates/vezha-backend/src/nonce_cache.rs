@@ -287,7 +287,8 @@ pub(crate) const REDIS_PAUSE: Duration = Duration::from_secs(5);
 /// ingress has a Redis connection, a shared layer in front of other replicas' replays
 /// (`SET key 1 NX EX <seconds the nonce is remembered>`). The shared layer FAILS OPEN: an error, a
 /// timeout or a paused layer admits the hello on the strength of the local cache alone, counted
-/// in `redis_fail_open` and logged.
+/// in `redis_fail_open` and logged. The renewal and the acknowledgement of an identity rotation
+/// use [`ReplayGuard::admit_closed`] instead, which fails CLOSED (VEZHA-178 TL F7).
 pub(crate) struct ReplayGuard {
     local: NonceCache,
     redis: Option<redis::aio::ConnectionManager>,
@@ -295,6 +296,17 @@ pub(crate) struct ReplayGuard {
     redis_paused_until: Mutex<Option<tokio::time::Instant>>,
     redis_replays: AtomicU64,
     redis_fail_open: AtomicU64,
+    redis_fail_closed: AtomicU64,
+}
+
+/// Why [`ReplayGuard::admit_closed`] did not admit a proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The pair was remembered (here or by another replica): the proof is a replay.
+    Replayed,
+    /// The shared layer errored, timed out or could not be reached: nothing is admitted on the
+    /// strength of the local cache alone.
+    SharedLayerUnavailable,
 }
 
 impl ReplayGuard {
@@ -315,23 +327,61 @@ impl ReplayGuard {
             redis_paused_until: Mutex::new(None),
             redis_replays: AtomicU64::new(0),
             redis_fail_open: AtomicU64::new(0),
+            redis_fail_closed: AtomicU64::new(0),
         }
     }
 
     /// Admits the hello of `server` with `nonce` and `hello_timestamp` ONCE: the caller has
-    /// verified the proof, and this is the step that makes the proof single use.
+    /// verified the proof, and this is the step that makes the proof single use. The shared layer
+    /// FAILS OPEN (see the type's documentation): this is the hello's admission.
     pub(crate) async fn admit(
         &self,
         server: Uuid,
         nonce: &str,
         hello_timestamp: i64,
     ) -> Result<(), Replayed> {
-        self.local.remember(server, nonce, hello_timestamp)?;
+        match self
+            .admit_inner(server, nonce, hello_timestamp, false)
+            .await
+        {
+            Err(Refused::Replayed) => Err(Replayed),
+            // (open mode never answers this: a failing shared layer admits)
+            Ok(()) | Err(Refused::SharedLayerUnavailable) => Ok(()),
+        }
+    }
+
+    /// [`ReplayGuard::admit`] for the calls whose replay hands out a secret (the renewal and the
+    /// acknowledgement of an identity rotation, VEZHA-178 TL F7): the shared layer FAILS CLOSED.
+    /// An error, a timeout or a pause of the shared layer refuses the call
+    /// ([`Refused::SharedLayerUnavailable`]) instead of admitting it on the local cache alone: a
+    /// replayed renewal proof returns a private key and the live pending secret, and a renewal
+    /// can wait for the shared layer to come back. The pause that a failing Hello started is NOT
+    /// honoured here (the layer is asked, within its bound, so that a recovered layer is used at
+    /// once). A deployment with no shared layer configured has only the local cache, as before.
+    pub(crate) async fn admit_closed(
+        &self,
+        server: Uuid,
+        nonce: &str,
+        hello_timestamp: i64,
+    ) -> Result<(), Refused> {
+        self.admit_inner(server, nonce, hello_timestamp, true).await
+    }
+
+    async fn admit_inner(
+        &self,
+        server: Uuid,
+        nonce: &str,
+        hello_timestamp: i64,
+        closed: bool,
+    ) -> Result<(), Refused> {
+        self.local
+            .remember(server, nonce, hello_timestamp)
+            .map_err(|Replayed| Refused::Replayed)?;
         let Some(conn) = &self.redis else {
             return Ok(());
         };
         let now = self.local.now();
-        {
+        if !closed {
             let paused = self
                 .redis_paused_until
                 .lock()
@@ -366,21 +416,49 @@ impl ReplayGuard {
             // nil: another replica (or a past life of this one) already used this nonce
             Ok(Ok(None)) => {
                 self.redis_replays.fetch_add(1, Ordering::Relaxed);
-                Err(Replayed)
+                Err(Refused::Replayed)
             }
             Ok(Err(error)) => {
-                self.redis_failed(&format!("answered with an error: {error}"));
-                Ok(())
+                self.redis_failed(
+                    &format!("answered with an error: {error}"),
+                    closed,
+                );
+                Self::failed_verdict(closed)
             }
             Err(_) => {
-                self.redis_failed("did not answer within its bound");
-                Ok(())
+                self.redis_failed("did not answer within its bound", closed);
+                Self::failed_verdict(closed)
             }
         }
     }
 
-    /// The Redis step failed: fail open, count it, pause the layer.
-    fn redis_failed(&self, what: &str) {
+    /// What a failed Redis step means for the call: open admits, closed refuses.
+    fn failed_verdict(closed: bool) -> Result<(), Refused> {
+        if closed {
+            Err(Refused::SharedLayerUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The Redis step failed: count it and pause the layer (a call that fails closed counts in
+    /// `redis_fail_closed`, one that fails open in `redis_fail_open`).
+    fn redis_failed(&self, what: &str, closed: bool) {
+        if closed {
+            let total = self.redis_fail_closed.fetch_add(1, Ordering::Relaxed) + 1;
+            *self
+                .redis_paused_until
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                Some(tokio::time::Instant::now() + REDIS_PAUSE);
+            if total.is_power_of_two() {
+                tracing::warn!(
+                    redis_fail_closed = total,
+                    "replay memory: Redis {what}; the renewal or acknowledgement is refused (it fails closed)"
+                );
+            }
+            return;
+        }
         let total = self.redis_fail_open.fetch_add(1, Ordering::Relaxed) + 1;
         *self
             .redis_paused_until
@@ -418,5 +496,11 @@ impl ReplayGuard {
             self.redis_replays.load(Ordering::Relaxed),
             self.redis_fail_open.load(Ordering::Relaxed),
         )
+    }
+
+    /// TEST ONLY: calls refused because the shared layer failed (`admit_closed`).
+    #[cfg(test)]
+    pub(crate) fn redis_fail_closed(&self) -> u64 {
+        self.redis_fail_closed.load(Ordering::Relaxed)
     }
 }

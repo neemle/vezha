@@ -24,7 +24,14 @@ pub async fn run_agent_loop(config: AgentConfig) -> Result<(), Box<dyn std::erro
     let config = &config;
     let attempt = || async move {
         check_cert_renewal(config).await;
-        run_stream(config).await
+        // a Hello refused for identity is tried once more with the pending secret of an
+        // unacknowledged rotation, when there is one (VEZHA-178 TL F1)
+        super::renewal::with_pending_fallback(
+            &AgentConfig::data_dir(),
+            crate::clock::unix_now(),
+            |secret| run_stream(config, secret),
+        )
+        .await
     };
     let jitter = || rand::Rng::random::<f64>(&mut rand::rng());
     match super::reconnect::reconnect_loop(attempt, jitter).await {}
@@ -44,13 +51,33 @@ async fn check_cert_renewal(config: &AgentConfig) {
 async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = AgentConfig::data_dir();
     let api = super::client::EnrollmentApi { config };
-    super::renewal::acknowledge_pending(
-        &api,
-        &data_dir,
-        &config.server_id,
-        crate::clock::unix_now(),
-    )
-    .await?;
+    // A pending secret is acknowledged at most every `RETRY_ACK_AFTER_FAILURE`: a failure of any
+    // kind (the server's refusal included) is not repeated at every reconnect, the Hello fallback
+    // authenticates the agent in the meantime (VEZHA-178 TL F1). A failed acknowledgement does
+    // not stop the renewal check below.
+    let ack_allowed = super::renewal::ACK_BACKOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allows(std::time::Instant::now());
+    if ack_allowed {
+        let ack = super::renewal::acknowledge_pending(
+            &api,
+            &data_dir,
+            &config.server_id,
+            crate::clock::unix_now(),
+        )
+        .await;
+        let mut ack_backoff = super::renewal::ACK_BACKOFF
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match ack {
+            Ok(_) => ack_backoff.succeeded(),
+            Err(e) => {
+                ack_backoff.failed(std::time::Instant::now());
+                tracing::warn!("Identity secret not acknowledged: {e}");
+            }
+        }
+    }
     let meta = crate::tls::load_cert_meta()?;
     let not_after = prost_types::Timestamp {
         seconds: meta.not_after_seconds,
@@ -78,7 +105,17 @@ async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     match result {
-        Ok(()) => backoff.succeeded(),
+        Ok(()) => {
+            backoff.succeeded();
+            // the renewal's own acknowledgement failed (its answer may be lost): the next try is
+            // paced like any failed acknowledgement, the Hello fallback covers the time between
+            if crate::tls::load_pending_identity_from(&data_dir).is_some() {
+                super::renewal::ACK_BACKOFF
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failed(std::time::Instant::now());
+            }
+        }
         Err(e) => {
             backoff.failed(std::time::Instant::now());
             return Err(e.into());
@@ -155,6 +192,7 @@ const MAX_PROCESS_ENTRIES: u32 = 2000;
 
 async fn run_stream(
     config: &AgentConfig,
+    hello_secret: super::renewal::HelloSecret,
 ) -> Result<super::reconnect::StreamEnd, Box<dyn std::error::Error>> {
     let ingress_url = if config.ingress_endpoint.is_empty() {
         &config.endpoint
@@ -196,7 +234,7 @@ async fn run_stream(
     // leave these fields empty and the backend's admission falls
     // through to the legacy unproven path.
     let (identity_hmac_hex, identity_nonce_hex, identity_timestamp) =
-        sign_hello_identity(&config.server_id, &session_id);
+        sign_hello_identity(&config.server_id, &session_id, &hello_secret);
 
     tx.send(AgentToServer {
         payload: Some(agent_to_server::Payload::Hello(Hello {
@@ -241,7 +279,17 @@ async fn run_stream(
             welcome.rejection_reason(),
             welcome.rejection_message
         );
+        // the identity refusal (the one answer for an unknown id, a stale secret, a bad clock...):
+        // the caller may try once more with the pending secret of an unacknowledged rotation
+        if welcome.rejection_reason() == super::proto::RejectionReason::InvalidCert {
+            return Err(Box::new(super::renewal::IdentityRefused));
+        }
         return Err("Connection rejected".into());
+    }
+    // VEZHA-178 TL F1: admitted with the PENDING secret: the server has promoted it (a Hello
+    // signed with it is its acknowledgement), so it becomes the current secret here too
+    if matches!(hello_secret, super::renewal::HelloSecret::Pending(_)) {
+        super::renewal::note_admitted_with_pending(&AgentConfig::data_dir());
     }
 
     let initial_ingest = welcome.ingest_mode();
@@ -931,8 +979,18 @@ fn get_local_ips() -> Vec<String> {
 ///   identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}
 ///
 /// Backend mirrors this exactly in `verify_hello_identity`.
-fn sign_hello_identity(server_id: &str, session_id: &str) -> (String, String, i64) {
-    let Some(secret) = crate::tls::load_identity_secret() else {
+fn sign_hello_identity(
+    server_id: &str,
+    session_id: &str,
+    hello_secret: &super::renewal::HelloSecret,
+) -> (String, String, i64) {
+    // VEZHA-178 TL F1: a Hello that was refused for identity is tried once more with the PENDING
+    // secret of an unacknowledged rotation (the server accepts it and promotes it)
+    let secret = match hello_secret {
+        super::renewal::HelloSecret::Pending(secret) => Some(secret.clone()),
+        super::renewal::HelloSecret::Current => crate::tls::load_identity_secret(),
+    };
+    let Some(secret) = secret else {
         return (String::new(), String::new(), 0);
     };
     sign_hello_with_secret(&secret, server_id, session_id, crate::clock::unix_now())
@@ -941,6 +999,29 @@ fn sign_hello_identity(server_id: &str, session_id: &str) -> (String, String, i6
 /// [`sign_hello_identity`] with the secret and the clock given (the body is unchanged: a seam
 /// for the test that every signing draws a fresh nonce, VEZHA-159 QA).
 pub(crate) fn sign_hello_with_secret(
+    secret: &[u8],
+    server_id: &str,
+    session_id: &str,
+    timestamp: i64,
+) -> (String, String, i64) {
+    sign_with_prefix("identity_v1", secret, server_id, session_id, timestamp)
+}
+
+/// The proof of an ENROLMENT call (the renewal's `MintCert`, `AcknowledgeIdentityRotation`):
+/// the Hello's scheme under its own payload prefix, `identity_mint_v1|{server_id}|{purpose}|
+/// {nonce}|{timestamp}` (VEZHA-178 TL F4), so that a Hello is no enrolment proof and the other
+/// way round.
+pub(crate) fn sign_enrolment_with_secret(
+    secret: &[u8],
+    server_id: &str,
+    purpose: &str,
+    timestamp: i64,
+) -> (String, String, i64) {
+    sign_with_prefix("identity_mint_v1", secret, server_id, purpose, timestamp)
+}
+
+fn sign_with_prefix(
+    prefix: &str,
     secret: &[u8],
     server_id: &str,
     session_id: &str,
@@ -956,8 +1037,7 @@ pub(crate) fn sign_hello_with_secret(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let payload =
-        format!("identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}");
+    let payload = format!("{prefix}|{server_id}|{session_id}|{nonce_hex}|{timestamp}");
     use hmac::{Hmac, Mac};
     let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(secret) {
         Ok(m) => m,

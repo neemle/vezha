@@ -7300,6 +7300,9 @@ pub(crate) enum IdentityCause {
     ProofMissing,
     TimestampOutsideWindow,
     ProofNotHex,
+    /// The session id has a `|` or the nonce is not exactly 32 lowercase hex characters
+    /// (VEZHA-178 TL F4), whatever the MAC says.
+    ProofMalformed,
     ProofMismatch,
 }
 
@@ -7316,6 +7319,7 @@ impl IdentityCause {
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",
             Self::ProofNotHex => "proof is not hex",
+            Self::ProofMalformed => "session id has a separator or the nonce is not 32 hex characters",
             Self::ProofMismatch => "proof does not match",
         }
     }
@@ -7334,14 +7338,65 @@ fn check_identity_proof(
     hello: &grpc::Hello,
     now_unix: i64,
 ) -> Result<(), IdentityCause> {
+    check_proof_kind(ProofKind::Hello, key, known, server_id, hello, now_unix)
+}
+
+/// Which call a proof was made for. The payload of the two differs in its FIRST field (VEZHA-178
+/// TL F4), so a proof made for one is no proof for the other whatever its other fields say: no
+/// Hello can ever form the payload of a renewal or an acknowledgement, and the other way round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProofKind {
+    /// The agent's Hello: `identity_v1|{server_id}|{session_id}|{nonce}|{timestamp}`.
+    Hello,
+    /// The enrolment calls of a rotation (`MintCert` renewal, `AcknowledgeIdentityRotation`):
+    /// `identity_mint_v1|{server_id}|{purpose}|{nonce}|{timestamp}`.
+    Enrolment,
+}
+
+impl ProofKind {
+    pub(crate) const fn prefix(self) -> &'static str {
+        match self {
+            Self::Hello => "identity_v1",
+            Self::Enrolment => "identity_mint_v1",
+        }
+    }
+}
+
+/// Whether the text of a proof's `session_id` slot and its nonce have the shape that makes the
+/// payload unambiguous and the nonce one value (VEZHA-178 TL F4): no `|` in the session id (the
+/// payload's separator: `a|b` + nonce `c` and `a` + nonce `b|c` would be one payload), and a nonce
+/// of exactly 32 LOWERCASE hex characters (what the agent sends: 16 random bytes as `{b:02x}`).
+/// The nonce is the replay memory's key, so `AB..` and `ab..` must not be two nonces.
+fn identity_proof_shape_ok(hello: &grpc::Hello) -> bool {
+    let nonce = hello.identity_nonce_hex.as_bytes();
+    !hello.session_id.contains('|')
+        && nonce.len() == 32
+        && nonce
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// [`check_identity_proof`] for a kind of call (see [`ProofKind`]); the work is the same for both.
+fn check_proof_kind(
+    kind: ProofKind,
+    key: &[u8],
+    known: bool,
+    server_id: Uuid,
+    hello: &grpc::Hello,
+    now_unix: i64,
+) -> Result<(), IdentityCause> {
     let fields_present = !hello.identity_hmac_hex.is_empty()
         && !hello.identity_nonce_hex.is_empty()
         && hello.identity_timestamp != 0;
     let in_window = now_unix.abs_diff(hello.identity_timestamp) <= IDENTITY_PROOF_WINDOW_SECS;
+    let shape_ok = identity_proof_shape_ok(hello);
 
     let payload = format!(
-        "identity_v1|{server_id}|{}|{}|{}",
-        hello.session_id, hello.identity_nonce_hex, hello.identity_timestamp,
+        "{}|{server_id}|{}|{}|{}",
+        kind.prefix(),
+        hello.session_id,
+        hello.identity_nonce_hex,
+        hello.identity_timestamp,
     );
     let expected = identity_mac(key, payload.as_bytes());
     let provided = hex::decode(&hello.identity_hmac_hex);
@@ -7362,6 +7417,8 @@ fn check_identity_proof(
         Err(IdentityCause::TimestampOutsideWindow)
     } else if provided.is_err() {
         Err(IdentityCause::ProofNotHex)
+    } else if !shape_ok {
+        Err(IdentityCause::ProofMalformed)
     } else if !matches {
         Err(IdentityCause::ProofMismatch)
     } else {
@@ -7640,6 +7697,9 @@ mod hello_refusal_tests;
 
 #[cfg(test)]
 mod policy_loop_bound_tests;
+
+#[cfg(test)]
+mod identity_rotation_sweep_tests;
 
 #[cfg(test)]
 mod message_limits_tests;

@@ -15,13 +15,16 @@
 //!
 //! * A RENEWAL is a `MintCert` with no bootstrap token and the fields of a proof (additive
 //!   fields of `MintCertRequest`, `proto/vezha/v1/enrollment.proto`). The proof is the Hello's
-//!   proof, not a second scheme: `HMAC-SHA256(identity_secret, "identity_v1|{server_id}|{purpose}|
-//!   {nonce}|{timestamp}")`, checked by the very function the Hello uses
-//!   (`check_identity_proof`: constant-time comparison, the +-120 s window, the same work for an
-//!   unknown server as for a wrong proof). The Hello's `session_id` slot holds a fixed PURPOSE
-//!   label ([`MINT_PURPOSE`], [`ACK_PURPOSE`]) so a proof made for one call cannot be played in
-//!   another (a Hello with such a `session_id` is refused: [`is_reserved_purpose`]). A verified
-//!   proof's nonce is remembered (the Hello's `ReplayGuard`): a proof is good once.
+//!   scheme with its own payload prefix (VEZHA-178 TL F4): `HMAC-SHA256(identity_secret,
+//!   "identity_mint_v1|{server_id}|{purpose}|{nonce}|{timestamp}")` (the Hello's is
+//!   `identity_v1|...`), checked by the very function the Hello uses (`check_proof_kind`:
+//!   constant-time comparison, the +-120 s window, the same work for an unknown server as for a
+//!   wrong proof; the nonce must be 32 lowercase hex characters). The `session_id` slot holds a
+//!   fixed PURPOSE label ([`MINT_PURPOSE`], [`ACK_PURPOSE`]) so a proof made for one call cannot
+//!   be played in the other; no Hello can form a payload of these calls (another prefix), and a
+//!   Hello with such a `session_id` is refused as well ([`is_reserved_purpose`], belt and
+//!   braces). A verified proof's nonce is remembered (the Hello's `ReplayGuard`, which for these
+//!   two calls FAILS CLOSED when its shared layer errors, VEZHA-178 TL F7): a proof is good once.
 //! * The new secret is stored as PENDING (`servers.pending_identity_secret`, with its expiry:
 //!   24 h): the current secret stays valid beside it. ONE pending secret per server (one column):
 //!   a second renewal while a pending secret is live is answered with the SAME pending secret
@@ -82,9 +85,10 @@ pub(crate) fn is_renewal_request(request: &grpc::MintCertRequest) -> bool {
             || request.identity_timestamp != 0)
 }
 
-/// What the process has done with rotations, for tests and for the log (this process only: the
-/// enrollment and the ingress are separate processes, and neither exposes `/metrics`).
-#[cfg(test)]
+/// What the process has done with rotations (VEZHA-178 TL F15: compiled in production builds).
+/// The counters of THIS process only: the enrollment and the ingress are separate processes, and
+/// neither of those modes serves `/metrics`, so the enrollment's sweeper logs them with every
+/// tick ([`log_counters`], structured fields, no secrets) and a test reads them as lower bounds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counters {
     /// A pending secret was issued (the renewal's first answer).
@@ -131,7 +135,6 @@ pub(crate) mod counters_impl {
 }
 
 /// The counters now.
-#[cfg(test)]
 pub(crate) fn counters() -> Counters {
     use std::sync::atomic::Ordering::Relaxed;
     Counters {
@@ -224,7 +227,9 @@ fn refuse(
     fixed(Code::Unauthenticated, REFUSAL)
 }
 
-/// The proof check of one call: the fields' size cap, then the Hello's own checker against `key`.
+/// The proof check of one call: the fields' size cap, then the shared checker against `key`, with
+/// the payload of the ENROLMENT calls (`identity_mint_v1|...`: a Hello's proof is no proof here,
+/// VEZHA-178 TL F4).
 fn check(key: Option<&[u8]>, server_id: Uuid, hello: &grpc::Hello) -> Result<(), IdentityCause> {
     if identity_fields_too_long(hello) {
         return Err(IdentityCause::FieldTooLong);
@@ -233,7 +238,52 @@ fn check(key: Option<&[u8]>, server_id: Uuid, hello: &grpc::Hello) -> Result<(),
         Some(key) => (key.to_vec(), true),
         None => (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false),
     };
-    check_identity_proof(&key, known, server_id, hello, datetime::unix_now())
+    check_proof_kind(
+        ProofKind::Enrolment,
+        &key,
+        known,
+        server_id,
+        hello,
+        datetime::unix_now(),
+    )
+}
+
+/// The text of the answer when the shared replay layer cannot be asked (VEZHA-178 TL F7). Only a
+/// caller whose proof VERIFIED gets it (the replay memory is asked after the proof), so it tells
+/// an outsider nothing.
+const REPLAY_LAYER_DOWN: &str =
+    "[0x000C001B] replay protection is unavailable, try again later";
+
+/// Remembers the verified proof of a call (a proof is good once) and FAILS CLOSED when the shared
+/// replay layer cannot say (VEZHA-178 TL F7): a replayed renewal proof returns a private key and
+/// the live pending secret, so unlike the Hello it is not admitted on the local cache alone.
+async fn remember_proof(
+    state: &GrpcRuntimeState,
+    peer: Option<&str>,
+    call: &'static str,
+    server_id: Uuid,
+    nonce: &str,
+    timestamp: i64,
+) -> Result<(), Status> {
+    match state
+        .hello_replay
+        .admit_closed(server_id, nonce, timestamp)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(crate::nonce_cache::Refused::Replayed) => Err(refuse(
+            state,
+            peer,
+            call,
+            server_id,
+            IdentityCause::Replayed.as_log(),
+            false,
+        )),
+        Err(crate::nonce_cache::Refused::SharedLayerUnavailable) => {
+            warn!(%server_id, call, "an identity-authorised enrolment call is refused: the shared replay layer is unavailable (it fails closed)");
+            Err(fixed(Code::Unavailable, REPLAY_LAYER_DOWN))
+        }
+    }
 }
 
 /// A renewal: `MintCert` authorised by the proof of the CURRENT identity secret. See the module
@@ -271,26 +321,17 @@ pub(super) async fn renew(
         };
         return Err(refuse(state, peer, CALL, server_id, word, outsider));
     }
-    // a proof is good once (the Hello's memory of nonces; only a VERIFIED proof is remembered)
-    if state
-        .hello_replay
-        .admit(
-            server_id,
-            &request.identity_nonce_hex,
-            request.identity_timestamp,
-        )
-        .await
-        .is_err()
-    {
-        return Err(refuse(
-            state,
-            peer,
-            CALL,
-            server_id,
-            IdentityCause::Replayed.as_log(),
-            false,
-        ));
-    }
+    // a proof is good once (the Hello's memory of nonces; only a VERIFIED proof is remembered;
+    // the shared layer fails CLOSED here)
+    remember_proof(
+        state,
+        peer,
+        CALL,
+        server_id,
+        &request.identity_nonce_hex,
+        request.identity_timestamp,
+    )
+    .await?;
     // the owner gate (VEZHA-163), after the proof: an owner that may not run agents gets the
     // answer of a wrong proof
     if !server_owner_may_run_agents(&db, server_id).await? {
@@ -322,6 +363,8 @@ pub(super) async fn renew(
         rand::rng().fill_bytes(&mut buf);
         buf
     };
+    #[cfg(test)]
+    race_hook::pass(server_id, race_hook::BEFORE_STAGE).await;
     let db = state.db().await?;
     let row = db
         .query_opt(
@@ -392,7 +435,7 @@ pub(super) async fn renew(
 /// statement: the stage and its `AgentCertRenew` audit row exist together (the audit insert needs
 /// the server's cluster row, which a cluster deletion holds while its cascade waits for the
 /// server: the update locks the cluster FIRST, as the enrolment mint does, VEZHA-167 QA).
-const STAGE_PENDING_SQL: &str = "\
+pub(crate) const STAGE_PENDING_SQL: &str = "\
 WITH upd AS ( \
   UPDATE servers SET \
     pending_identity_secret = CASE WHEN pending_identity_secret IS NOT NULL \
@@ -424,7 +467,7 @@ FROM upd, (SELECT count(*) FROM audit) AS written";
 
 /// Promotes the pending secret (`$2`, compare-and-set) of server `$1` to the current one, retiring
 /// the old one, and writes the `AgentIdentityPromote` row (`$3`: how it was proven).
-const PROMOTE_SQL: &str = "\
+pub(crate) const PROMOTE_SQL: &str = "\
 WITH upd AS ( \
   UPDATE servers SET identity_secret = pending_identity_secret, \
                      pending_identity_secret = NULL, \
@@ -493,6 +536,8 @@ pub(crate) async fn promote(
     secret: &[u8],
     via: Via,
 ) -> Result<bool, Status> {
+    #[cfg(test)]
+    race_hook::pass(server_id, race_hook::BEFORE_PROMOTE).await;
     let row = db
         .query_one(PROMOTE_SQL, &[&server_id, &secret, &via.word()])
         .await
@@ -530,42 +575,102 @@ pub(crate) async fn expire_server(db: &Client, server_id: Uuid) -> Result<bool, 
     Ok(cleared)
 }
 
-/// Expires every pending secret whose time has passed (at most [`SWEEP_BATCH`] per call). The
-/// number cleared.
-pub(crate) async fn sweep_expired(db: &Client) -> Result<u64, Status> {
-    let rows = db
-        .query(
-            "SELECT id FROM servers WHERE pending_identity_secret IS NOT NULL \
-             AND (pending_identity_expires_at IS NULL OR pending_identity_expires_at <= now()) \
-             LIMIT $1",
-            &[&SWEEP_BATCH],
-        )
+/// Clears up to `$1` expired pending secrets in ONE statement and writes their
+/// `AgentIdentityExpire` rows in the same statement (VEZHA-178 TL F5). `FOR UPDATE SKIP LOCKED`:
+/// two replicas of the enrollment mode never take the same row (the second skips what the first
+/// holds and does the rest), so a server is expired, and audited, once. The cluster row is locked
+/// FIRST (`FOR KEY SHARE SKIP LOCKED` in the filter, before the row lock above it), as every
+/// statement of this file does, so that the audit insert's foreign-key check never waits behind a
+/// cluster deletion that waits for the server (a server whose cluster is being deleted is
+/// skipped: it is going). No `ORDER BY`: the plan stops locking at the batch size.
+const SWEEP_SQL: &str = "\
+WITH due AS ( \
+  SELECT s.id FROM servers s \
+  WHERE s.pending_identity_secret IS NOT NULL \
+    AND (s.pending_identity_expires_at IS NULL OR s.pending_identity_expires_at <= now()) \
+    AND (SELECT c.id FROM clusters c WHERE c.id = s.cluster_id FOR KEY SHARE SKIP LOCKED) \
+        IS NOT NULL \
+  LIMIT $1 \
+  FOR UPDATE OF s SKIP LOCKED \
+), upd AS ( \
+  UPDATE servers SET pending_identity_secret = NULL, pending_identity_expires_at = NULL \
+  WHERE id IN (SELECT id FROM due) \
+  RETURNING id, cluster_id \
+), audit AS ( \
+  INSERT INTO audit_log \
+    (id, cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata) \
+  SELECT gen_random_uuid(), upd.cluster_id, 'Agent', upd.id, 'AgentIdentityExpire', 'Server', \
+         upd.id, \
+         jsonb_build_object('serverId', upd.id::text, 'clusterId', upd.cluster_id::text) \
+  FROM upd \
+  RETURNING id \
+) \
+SELECT count(*)::bigint AS written FROM audit";
+
+/// Expires up to `limit` pending secrets whose time has passed, in one statement ([`SWEEP_SQL`]).
+/// The number cleared.
+pub(crate) async fn sweep_expired(db: &Client, limit: i64) -> Result<u64, Status> {
+    let row = db
+        .query_one(SWEEP_SQL, &[&limit])
         .await
         .map_err(db_status)?;
-    let mut cleared = 0;
-    for row in rows {
-        if expire_server(db, row.get("id")).await? {
-            cleared += 1;
-        }
+    let cleared = u64::try_from(row.get::<_, i64>("written")).unwrap_or(0);
+    if cleared > 0 {
+        COUNTERS
+            .expired
+            .fetch_add(cleared, std::sync::atomic::Ordering::Relaxed);
+        info!(cleared, "unacknowledged pending identity secrets expired (sweep)");
     }
     Ok(cleared)
 }
 
+/// One tick of the sweeper: [`sweep_expired`] for [`SWEEP_BATCH`] servers, the connection and the
+/// statement under the same bound as every other database step of the enrollment mode
+/// (`within_db_bound_on`, `ENROLMENT_DB_CALL_TIMEOUT`: a database that never answers ends the
+/// tick, condemns the connection and leaves the sweeper alive for the next one; VEZHA-178 TL F5).
+pub(crate) async fn sweep_tick(state: &GrpcRuntimeState) -> Result<u64, Status> {
+    within_db_bound_on(&state.business_db, state.db_call_limit, async {
+        let db = state.db().await?;
+        sweep_expired(&db, SWEEP_BATCH).await
+    })
+    .await
+}
+
+/// The rotation counters of this process as structured fields, one line (no secret, proof or
+/// nonce: only numbers). Logged with every tick of the sweeper: neither the enrollment nor the
+/// ingress mode serves `/metrics`, so this line is how an operator sees how rotations go.
+pub(crate) fn log_counters(swept: Option<u64>, failed: bool) {
+    let c = counters();
+    info!(
+        sweep_cleared = swept.unwrap_or(0),
+        sweep_failed = failed,
+        staged = c.staged,
+        reissued = c.reissued,
+        promoted_by_ack = c.promoted_by_ack,
+        promoted_by_hello = c.promoted_by_hello,
+        already_current = c.already_current,
+        expired = c.expired,
+        refused_renewals = c.refused_renewals,
+        refused_acknowledgements = c.refused_acknowledgements,
+        "identity rotation counters (this process, since its start)"
+    );
+}
+
 /// The sweeper of the enrollment server: every [`SWEEP_INTERVAL`] it expires the pending secrets
-/// that passed their time. It ends with the guard.
+/// that passed their time ([`sweep_tick`]) and logs the counters ([`log_counters`]). It ends with
+/// the guard.
 pub(crate) fn spawn_sweeper(state: Arc<GrpcRuntimeState>) -> crate::alert_window::AbortOnDrop {
     crate::alert_window::AbortOnDrop(tokio::spawn(async move {
         let start = tokio::time::Instant::now() + SWEEP_INTERVAL;
         let mut tick = tokio::time::interval_at(start, SWEEP_INTERVAL);
         loop {
             tick.tick().await;
-            let result = async {
-                let db = state.db().await?;
-                sweep_expired(&db).await
-            }
-            .await;
-            if let Err(status) = result {
-                debug!(code = ?status.code(), "identity rotation sweep failed; tried again at the next tick");
+            match sweep_tick(&state).await {
+                Ok(cleared) => log_counters(Some(cleared), false),
+                Err(status) => {
+                    debug!(code = ?status.code(), "identity rotation sweep failed; tried again at the next tick");
+                    log_counters(None, true);
+                }
             }
         }
     }))
@@ -618,25 +723,15 @@ pub(super) async fn acknowledge(
         };
         return Err(refuse(state, peer, CALL, server_id, word, outsider));
     }
-    if state
-        .hello_replay
-        .admit(
-            server_id,
-            &request.identity_nonce_hex,
-            request.identity_timestamp,
-        )
-        .await
-        .is_err()
-    {
-        return Err(refuse(
-            state,
-            peer,
-            CALL,
-            server_id,
-            IdentityCause::Replayed.as_log(),
-            false,
-        ));
-    }
+    remember_proof(
+        state,
+        peer,
+        CALL,
+        server_id,
+        &request.identity_nonce_hex,
+        request.identity_timestamp,
+    )
+    .await?;
     if !server_owner_may_run_agents(&db, server_id).await? {
         return Err(refuse(
             state,
@@ -663,6 +758,68 @@ pub(super) async fn acknowledge(
         ));
     }
     Ok(grpc::AcknowledgeIdentityRotationResponse { promoted: true })
+}
+
+/// TEST SEAM (VEZHA-178 TL F2): lets a test change the database BETWEEN the proof and the
+/// statement that stores its consequence, to show that the compare-and-set of the statement (not
+/// the order of two calls) is what refuses. A gate is armed for one server at one point; the call
+/// of that server that reaches the point tells the test and waits for it to be released. No gate
+/// armed (every other call, and every production build) passes at once.
+#[cfg(test)]
+pub(crate) mod race_hook {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Notify;
+    use uuid::Uuid;
+
+    /// Between the checked proof of a renewal and the statement that stages its pending secret.
+    pub(crate) const BEFORE_STAGE: &str = "before_stage";
+    /// Between the checked proof of a pending secret and the statement that promotes it
+    /// (an acknowledgement, or a Hello signed with the pending secret).
+    pub(crate) const BEFORE_PROMOTE: &str = "before_promote";
+
+    struct Gate {
+        reached: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    static GATES: Mutex<Option<HashMap<(Uuid, &'static str), Gate>>> = Mutex::new(None);
+
+    /// The test's two ends of the gate: `reached` is notified when a call arrives at the point,
+    /// `release` lets it go on.
+    pub(crate) struct Armed {
+        pub(crate) reached: Arc<Notify>,
+        pub(crate) release: Arc<Notify>,
+    }
+
+    pub(crate) fn arm(server: Uuid, point: &'static str) -> Armed {
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                (server, point),
+                Gate {
+                    reached: reached.clone(),
+                    release: release.clone(),
+                },
+            );
+        Armed { reached, release }
+    }
+
+    pub(crate) async fn pass(server: Uuid, point: &'static str) {
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|gates| gates.remove(&(server, point)));
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -713,13 +870,166 @@ mod tests {
         assert!(Uuid::parse_str(MINT_PURPOSE).is_err() && Uuid::parse_str(ACK_PURPOSE).is_err());
     }
 
+    const KEY: &[u8] = b"a-secret-the-server-has-recorded";
+    const NONCE: &str = "00112233445566778899aabbccddeeff";
+
+    /// The proof of `prefix` over the fields, computed here from the documented format.
+    fn mac_of(prefix: &str, server: Uuid, slot: &str, nonce: &str, ts: i64) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(KEY).unwrap();
+        mac.update(format!("{prefix}|{server}|{slot}|{nonce}|{ts}").as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    fn proof_call(server: Uuid, slot: &str, nonce: &str, ts: i64, hmac: String) -> grpc::Hello {
+        as_hello(server, slot, &hmac, nonce, ts)
+    }
+
+    /// VEZHA-178 TL F4: a Hello's proof (`identity_v1|...`) is no proof of an enrolment call
+    /// (`identity_mint_v1|...`) and the other way round, over the same fields, key and purpose.
+    /// Planted failure: the enrolment check that uses the Hello's prefix accepts the Hello's proof.
+    #[test]
+    fn a_hello_proof_is_no_enrolment_proof_and_an_enrolment_proof_is_no_hello_proof() {
+        let server = Uuid::new_v4();
+        let now = datetime::unix_now();
+        for purpose in [MINT_PURPOSE, ACK_PURPOSE] {
+            let mint = proof_call(
+                server,
+                purpose,
+                NONCE,
+                now,
+                mac_of("identity_mint_v1", server, purpose, NONCE, now),
+            );
+            let hello = proof_call(
+                server,
+                purpose,
+                NONCE,
+                now,
+                mac_of("identity_v1", server, purpose, NONCE, now),
+            );
+            assert_eq!(check(Some(KEY), server, &mint), Ok(()), "{purpose}");
+            assert_eq!(
+                check(Some(KEY), server, &hello),
+                Err(IdentityCause::ProofMismatch),
+                "a Hello's proof as {purpose}"
+            );
+            assert_eq!(
+                check_identity_proof(KEY, true, server, &hello, now),
+                Ok(()),
+                "the Hello check still accepts a Hello's proof"
+            );
+            assert_eq!(
+                check_identity_proof(KEY, true, server, &mint, now),
+                Err(IdentityCause::ProofMismatch),
+                "an enrolment proof as a Hello ({purpose})"
+            );
+        }
+        // the two prefixes are what the documentation says
+        assert_eq!(ProofKind::Hello.prefix(), "identity_v1");
+        assert_eq!(ProofKind::Enrolment.prefix(), "identity_mint_v1");
+    }
+
+    /// VEZHA-178 TL F4: whatever the MAC says, a nonce that is not exactly 32 lowercase hex
+    /// characters and a session id with the payload's separator are refused, in both kinds of call
+    /// (the nonce is the replay memory's key: `AB..` and `ab..` must not be two nonces, and
+    /// `a|b` + `c` must not be `a` + `b|c`).
+    #[test]
+    fn a_nonce_that_is_not_32_lowercase_hex_or_a_session_id_with_a_separator_is_refused() {
+        let server = Uuid::new_v4();
+        let now = datetime::unix_now();
+        let signed = |prefix: &str, slot: &str, nonce: &str| {
+            proof_call(
+                server,
+                slot,
+                nonce,
+                now,
+                mac_of(prefix, server, slot, nonce, now),
+            )
+        };
+        // the good shapes pass in both kinds
+        assert_eq!(
+            check_identity_proof(
+                KEY,
+                true,
+                server,
+                &signed("identity_v1", "a-session", NONCE),
+                now
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                Some(KEY),
+                server,
+                &signed("identity_mint_v1", MINT_PURPOSE, NONCE)
+            ),
+            Ok(())
+        );
+        for (label, nonce) in [
+            ("upper case", "00112233445566778899AABBCCDDEEFF"),
+            ("31 characters", "00112233445566778899aabbccddeef"),
+            ("33 characters", "00112233445566778899aabbccddeeff0"),
+            ("not hex", "0011223344556677889zaabbccddeeff"),
+            ("empty-ish", "                                "),
+            ("a separator", "00112233445566778899aabbccdd|eff"),
+        ] {
+            assert_eq!(
+                check_identity_proof(
+                    KEY,
+                    true,
+                    server,
+                    &signed("identity_v1", "a-session", nonce),
+                    now
+                ),
+                Err(IdentityCause::ProofMalformed),
+                "a Hello with a nonce that is {label}"
+            );
+            assert_eq!(
+                check(
+                    Some(KEY),
+                    server,
+                    &signed("identity_mint_v1", MINT_PURPOSE, nonce)
+                ),
+                Err(IdentityCause::ProofMalformed),
+                "an enrolment call with a nonce that is {label}"
+            );
+        }
+        // a separator in the session id of a Hello (an enrolment call's purpose is a constant)
+        for session in ["a|b", "|", &format!("{}|x", Uuid::new_v4())] {
+            assert_eq!(
+                check_identity_proof(
+                    KEY,
+                    true,
+                    server,
+                    &signed("identity_v1", session, NONCE),
+                    now
+                ),
+                Err(IdentityCause::ProofMalformed),
+                "session id {session:?}"
+            );
+        }
+        // an ordinary session id (a UUID, or any text without the separator) is untouched
+        for session in [Uuid::new_v4().to_string(), "fake-agent-session".to_string()] {
+            assert_eq!(
+                check_identity_proof(
+                    KEY,
+                    true,
+                    server,
+                    &signed("identity_v1", &session, NONCE),
+                    now
+                ),
+                Ok(())
+            );
+        }
+    }
+
     /// The answer to every refusal is one fixed text with its own code, a pending secret lives 24
     /// hours, and no statement writes a secret into an audit row.
     #[test]
     fn the_refusal_is_one_fixed_text_and_a_pending_secret_lives_a_day() {
         assert!(REFUSAL.starts_with("[0x000C001A] "));
         assert_eq!(PENDING_TTL_SECS, 86_400);
-        for sql in [STAGE_PENDING_SQL, PROMOTE_SQL, EXPIRE_SQL] {
+        for sql in [STAGE_PENDING_SQL, PROMOTE_SQL, EXPIRE_SQL, SWEEP_SQL] {
             let metadata = sql
                 .split("jsonb_build_object")
                 .nth(1)

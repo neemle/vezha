@@ -742,3 +742,90 @@ async fn a_redis_error_fails_open_pauses_the_layer_and_asks_again_after_the_paus
     assert_eq!(stub.set_count(&redis_key(server(1), &nonce(9))), 1);
     assert_eq!(guard.redis_counters(), (0, 6));
 }
+
+// ---- the calls that fail CLOSED (VEZHA-178 TL F7) -----------------------------------------------
+
+use super::nonce_cache::Refused;
+
+/// The renewal and the acknowledgement of an identity rotation hand out a private key and the live
+/// pending secret, so their replay memory is `admit_closed`: a shared layer that answers with an
+/// error, or never answers, REFUSES the call (the Hello's `admit` admits it on the local cache
+/// alone, unchanged). Planted failure: `admit_closed` that admits on a Redis error makes the first
+/// assertion fail.
+#[tokio::test]
+async fn a_redis_error_or_hang_refuses_a_call_that_fails_closed_and_still_admits_a_hello() {
+    // an error
+    let stub = RedisStub::start().await;
+    let (guard, _) = guard_on(&stub, T0).await;
+    stub.error_sets();
+    assert_eq!(
+        guard.admit_closed(server(1), &nonce(1), T0).await,
+        Err(Refused::SharedLayerUnavailable)
+    );
+    assert_eq!(guard.redis_fail_closed(), 1);
+    assert_eq!(
+        guard.redis_counters(),
+        (0, 0),
+        "not counted as a hello that failed open"
+    );
+    assert_eq!(stub.set_count(&redis_key(server(1), &nonce(1))), 1);
+    // the pause a failed step starts is not honoured by a call that fails closed: Redis is asked
+    // again at once (so a recovered layer is used at once), and still refuses
+    assert_eq!(
+        guard.admit_closed(server(1), &nonce(2), T0).await,
+        Err(Refused::SharedLayerUnavailable)
+    );
+    assert_eq!(stub.set_count(&redis_key(server(1), &nonce(2))), 1);
+    assert_eq!(guard.redis_fail_closed(), 2);
+    // the hello is unchanged: during the pause it is admitted on the local cache
+    assert_eq!(guard.admit(server(1), &nonce(3), T0).await, Ok(()));
+    assert_eq!(guard.redis_counters(), (0, 1));
+    // a proof the local cache holds is a replay, whatever the shared layer says
+    assert_eq!(
+        guard.admit_closed(server(1), &nonce(3), T0).await,
+        Err(Refused::Replayed)
+    );
+
+    // a Redis that accepts the command and never answers: refused at the bound
+    let stalled = RedisStub::start().await;
+    let (guard, _) = guard_on(&stalled, T0).await;
+    stalled.stall_sets();
+    guard.set_redis_bound(Duration::from_millis(300));
+    assert_eq!(
+        guard.admit_closed(server(2), &nonce(1), T0).await,
+        Err(Refused::SharedLayerUnavailable)
+    );
+    assert_eq!(guard.redis_fail_closed(), 1);
+}
+
+/// A healthy shared layer: the first use is admitted, a use on another replica is a replay, and a
+/// guard with no shared layer at all (a deployment without Redis) keeps the local cache alone.
+#[tokio::test]
+async fn a_healthy_shared_layer_admits_once_for_a_call_that_fails_closed() {
+    let stub = RedisStub::start().await;
+    let (replica_a, _) = guard_on(&stub, T0).await;
+    let (replica_b, _) = guard_on(&stub, T0).await;
+    assert_eq!(
+        replica_a.admit_closed(server(1), &nonce(1), T0).await,
+        Ok(())
+    );
+    assert_eq!(
+        replica_b.admit_closed(server(1), &nonce(1), T0).await,
+        Err(Refused::Replayed)
+    );
+    assert_eq!(
+        replica_a.redis_fail_closed() + replica_b.redis_fail_closed(),
+        0
+    );
+
+    let (cache, _) = cache_at(T0);
+    let local_only = super::nonce_cache::ReplayGuard::with_cache(cache, None);
+    assert_eq!(
+        local_only.admit_closed(server(1), &nonce(1), T0).await,
+        Ok(())
+    );
+    assert_eq!(
+        local_only.admit_closed(server(1), &nonce(1), T0).await,
+        Err(Refused::Replayed)
+    );
+}

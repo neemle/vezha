@@ -13,33 +13,62 @@ use super::*;
 use crate::grpc_modes::identity_rotation as rotation;
 
 /// The refusal every unauthorised renewal or acknowledgement gets, byte for byte.
-const REFUSAL: &str = "Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
+pub(super) const REFUSAL: &str = "Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
 /// What an enrolment `MintCert` says of a token that cannot be used (unchanged).
 const OLD_REFUSAL: &str = "Unauthenticated [0x000C0004] Invalid bootstrap token";
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     datetime::unix_now()
 }
 
-fn fresh_nonce() -> String {
+pub(super) fn fresh_nonce() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
-/// The proof of the Hello's scheme, computed here from the documented format (not by the
-/// backend's code), with `purpose` in the session slot.
-fn proof(secret_hex: &str, server: impl ToString, purpose: &str, nonce: &str, ts: i64) -> String {
+/// The proof of an ENROLMENT call (`identity_mint_v1|...`, VEZHA-178 TL F4), computed here from
+/// the documented format (not by the backend's code), with `purpose` in the session slot.
+pub(super) fn proof(
+    secret_hex: &str,
+    server: impl ToString,
+    purpose: &str,
+    nonce: &str,
+    ts: i64,
+) -> String {
+    prefixed_proof("identity_mint_v1", secret_hex, server, purpose, nonce, ts)
+}
+
+/// The proof of a HELLO (`identity_v1|...`) over the same fields: what a Hello with `session`
+/// in its session slot carries. It is no proof of an enrolment call, and the other way round.
+pub(super) fn hello_proof(
+    secret_hex: &str,
+    server: impl ToString,
+    session: &str,
+    nonce: &str,
+    ts: i64,
+) -> String {
+    prefixed_proof("identity_v1", secret_hex, server, session, nonce, ts)
+}
+
+fn prefixed_proof(
+    prefix: &str,
+    secret_hex: &str,
+    server: impl ToString,
+    slot: &str,
+    nonce: &str,
+    ts: i64,
+) -> String {
     use hmac::{Hmac, Mac};
     let key = hex::decode(secret_hex).expect("a hex secret");
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&key).expect("an HMAC key");
-    mac.update(format!("identity_v1|{}|{purpose}|{nonce}|{ts}", server.to_string()).as_bytes());
+    mac.update(format!("{prefix}|{}|{slot}|{nonce}|{ts}", server.to_string()).as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
 
-fn renewal(server: impl ToString, secret_hex: &str) -> grpc::MintCertRequest {
+pub(super) fn renewal(server: impl ToString, secret_hex: &str) -> grpc::MintCertRequest {
     renewal_at(server, secret_hex, &fresh_nonce(), now())
 }
 
-fn renewal_at(
+pub(super) fn renewal_at(
     server: impl ToString,
     secret_hex: &str,
     nonce: &str,
@@ -60,11 +89,11 @@ fn renewal_at(
     }
 }
 
-fn ack(server: impl ToString, secret_hex: &str) -> grpc::AcknowledgeIdentityRotationRequest {
+pub(super) fn ack(server: impl ToString, secret_hex: &str) -> grpc::AcknowledgeIdentityRotationRequest {
     ack_at(server, secret_hex, &fresh_nonce(), now())
 }
 
-fn ack_at(
+pub(super) fn ack_at(
     server: impl ToString,
     secret_hex: &str,
     nonce: &str,
@@ -85,7 +114,7 @@ fn ack_at(
 }
 
 /// `(current, pending, pending is live)` of a server row, as hex ("" for NULL).
-async fn secrets(world: &World, server: Uuid) -> (String, String, bool) {
+pub(super) async fn secrets(world: &World, server: Uuid) -> (String, String, bool) {
     let row = world
         .db
         .query_one(
@@ -101,7 +130,7 @@ async fn secrets(world: &World, server: Uuid) -> (String, String, bool) {
 }
 
 /// Ages the pending secret of `server` so that it has expired.
-async fn expire_pending(world: &World, server: Uuid) {
+pub(super) async fn expire_pending(world: &World, server: Uuid) {
     world
         .exec(&format!(
             "UPDATE servers SET pending_identity_expires_at = now() - interval '1 second' \
@@ -111,7 +140,7 @@ async fn expire_pending(world: &World, server: Uuid) {
 }
 
 /// `action|metadata` of the audit rows of the rotation, oldest first.
-async fn rotation_rows(world: &World, server: Uuid) -> Vec<(String, String)> {
+pub(super) async fn rotation_rows(world: &World, server: Uuid) -> Vec<(String, String)> {
     world
         .db
         .query(
@@ -128,12 +157,12 @@ async fn rotation_rows(world: &World, server: Uuid) -> Vec<(String, String)> {
         .collect()
 }
 
-fn actions(rows: &[(String, String)]) -> Vec<&str> {
+pub(super) fn actions(rows: &[(String, String)]) -> Vec<&str> {
     rows.iter().map(|(a, _)| a.as_str()).collect()
 }
 
 /// Whether a Hello signed with `secret_hex` is admitted (and then ends the stream).
-async fn hello_admitted(world: &World, ingress: &Ingress, server: Uuid, secret_hex: &str) -> bool {
+pub(super) async fn hello_admitted(world: &World, ingress: &Ingress, server: Uuid, secret_hex: &str) -> bool {
     let mut stream = ingress
         .open_stream(
             Some(hello_message(sign_hello(
@@ -156,14 +185,14 @@ async fn hello_admitted(world: &World, ingress: &Ingress, server: Uuid, secret_h
     admitted
 }
 
-struct Rig {
-    world: World,
-    _enrollment: Enrollment,
-    client: EnrollmentClient,
-    ingress: Ingress,
+pub(super) struct Rig {
+    pub(super) world: World,
+    pub(super) _enrollment: Enrollment,
+    pub(super) client: EnrollmentClient,
+    pub(super) ingress: Ingress,
 }
 
-async fn rig() -> Rig {
+pub(super) async fn rig() -> Rig {
     let world = World::create().await;
     let enrollment = Enrollment::start(&world.app.state).await;
     let client = enrollment.client().await;
@@ -178,18 +207,18 @@ async fn rig() -> Rig {
 
 impl Rig {
     /// The server `s_secret` (identity secret `SECRET_HEX`, as if it had been minted).
-    fn server(&self) -> Uuid {
+    pub(super) fn server(&self) -> Uuid {
         self.world.id("s_secret")
     }
 
-    async fn renew(&self, secret_hex: &str) -> grpc::MintCertResponse {
+    pub(super) async fn renew(&self, secret_hex: &str) -> grpc::MintCertResponse {
         self.client
             .mint_cert(renewal(self.server(), secret_hex))
             .await
             .expect("a renewal")
     }
 
-    async fn admitted(&self, secret_hex: &str) -> bool {
+    pub(super) async fn admitted(&self, secret_hex: &str) -> bool {
         hello_admitted(&self.world, &self.ingress, self.server(), secret_hex).await
     }
 }
@@ -380,7 +409,7 @@ async fn the_sweep_expires_the_expired_pending_secrets_and_only_those() {
         .await;
     let before = rotation::counters();
 
-    let cleared = rotation::sweep_expired(&rig.world.db)
+    let cleared = rotation::sweep_expired(&rig.world.db, 200)
         .await
         .expect("the sweep");
     assert!(cleared >= 1);
@@ -448,7 +477,7 @@ async fn wrong_secret_wrong_server_cross_server_stale_and_foreign_purpose_proofs
     let stale = now() - 3600;
     let nonce = fresh_nonce();
     let ts = now();
-    let hello_proof = proof(SECRET_HEX, server, &Uuid::new_v4().to_string(), &nonce, ts);
+    let hello_proof = hello_proof(SECRET_HEX, server, &Uuid::new_v4().to_string(), &nonce, ts);
 
     let mut cross = renewal(server, SECRET_HEX);
     cross.identity_hmac_hex = proof(
@@ -971,7 +1000,7 @@ async fn no_secret_proof_or_nonce_reaches_a_log_line_or_an_audit_row() {
     let third = rig.renew(&again).await.identity_secret_hex;
     needles.push(third);
     expire_pending(&rig.world, server).await;
-    let _ = rotation::sweep_expired(&rig.world.db).await;
+    let _ = rotation::sweep_expired(&rig.world.db, 200).await;
 
     let log = warnings.text();
     let mine = log

@@ -95,10 +95,19 @@ pub fn store_credentials_in(
     // backend's admission will fall through to the legacy path.
     if !cert.identity_secret_hex.is_empty() {
         if cert.identity_secret_pending {
-            // VEZHA-181: a renewal's secret is pending until the server acknowledges it
+            // VEZHA-181: a renewal's secret is pending until the server acknowledges it. Its
+            // expiry (the server's, `identity_pending_expires_at`; 24 h from now when the answer
+            // carries none) is stored in the SAME file, so that one atomic write holds the secret
+            // and the time after which it may be forgotten (VEZHA-178 TL F1).
+            let expires_at = cert
+                .identity_pending_expires_at
+                .as_ref()
+                .map(|t| t.seconds)
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or_else(|| crate::clock::unix_now() + PENDING_DEFAULT_TTL_SECS);
             write_atomic(
                 &data_dir.join(IDENTITY_PENDING_FILE),
-                cert.identity_secret_hex.as_bytes(),
+                pending_file_content(&cert.identity_secret_hex, expires_at).as_bytes(),
             )?;
         } else {
             // an enrolment: the secret is current at once, and a pending one of an earlier
@@ -185,9 +194,68 @@ pub fn load_identity_secret_from(data_dir: &Path) -> Option<Vec<u8>> {
 }
 
 /// The PENDING identity secret in `data_dir`, if a renewal issued one that the server has not
-/// acknowledged yet (VEZHA-181).
+/// acknowledged yet (VEZHA-181). (The tests read it; the agent reads [`load_pending_identity_from`].)
+#[cfg(test)]
 pub fn load_pending_identity_secret_from(data_dir: &Path) -> Option<Vec<u8>> {
-    read_secret_file(&data_dir.join(IDENTITY_PENDING_FILE))
+    load_pending_identity_from(data_dir).map(|pending| pending.secret)
+}
+
+/// How long a pending secret lives when the server's answer did not say (the backend's own
+/// lifetime of an unacknowledged secret).
+const PENDING_DEFAULT_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// How long after the server's expiry the agent still keeps the pending secret before it forgets
+/// it: the agent's clock may be behind the server's, and a secret that is kept too long costs
+/// nothing (it is never used to sign after the expiry, [`PendingIdentity::usable_at`]).
+pub const PENDING_FORGET_GRACE_SECS: i64 = 10 * 60;
+
+/// The content of `identity.pending`: the hex secret, a newline, the expiry in Unix seconds.
+fn pending_file_content(secret_hex: &str, expires_at: i64) -> String {
+    format!("{secret_hex}\n{expires_at}\n")
+}
+
+/// A pending identity secret and the time (Unix seconds, the SERVER's clock as it told it) at
+/// which the server stops accepting it (VEZHA-178 TL F1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingIdentity {
+    pub secret: Vec<u8>,
+    pub expires_at: i64,
+}
+
+impl PendingIdentity {
+    /// Whether the server may still accept this secret at `now_unix`: the secret signs a Hello
+    /// (the fallback of a refused one) only while this holds.
+    pub fn usable_at(&self, now_unix: i64) -> bool {
+        now_unix <= self.expires_at
+    }
+
+    /// Whether the agent may forget this secret at `now_unix`: only after the server's expiry has
+    /// passed (and the grace for the clocks). Never because the server refused a call: the
+    /// refusal of a throttle, a clock skew or a replay looks the same as an unknown secret.
+    pub fn forgettable_at(&self, now_unix: i64) -> bool {
+        now_unix > self.expires_at.saturating_add(PENDING_FORGET_GRACE_SECS)
+    }
+}
+
+/// The pending identity of `data_dir` with its expiry. A file with no expiry (the first format of
+/// this file, never deployed) is given its modification time plus the default lifetime.
+pub fn load_pending_identity_from(data_dir: &Path) -> Option<PendingIdentity> {
+    let path = data_dir.join(IDENTITY_PENDING_FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut lines = text.lines();
+    let secret = decode_hex(lines.next()?.trim()).filter(|s| !s.is_empty())?;
+    let expires_at = lines
+        .next()
+        .and_then(|line| line.trim().parse::<i64>().ok())
+        .or_else(|| {
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            let seconds = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            Some(i64::try_from(seconds).ok()? + PENDING_DEFAULT_TTL_SECS)
+        })?;
+    Some(PendingIdentity { secret, expires_at })
 }
 
 fn read_secret_file(path: &Path) -> Option<Vec<u8>> {
@@ -205,19 +273,20 @@ fn read_secret_file(path: &Path) -> Option<Vec<u8>> {
 /// idempotently) finishes the cleanup.
 pub fn promote_pending_in(data_dir: &Path) -> std::io::Result<bool> {
     let pending_path = data_dir.join(IDENTITY_PENDING_FILE);
-    let Ok(hex_str) = std::fs::read_to_string(&pending_path) else {
+    let Ok(text) = std::fs::read_to_string(&pending_path) else {
         return Ok(false);
     };
-    write_atomic(
-        &data_dir.join(IDENTITY_SECRET_FILE),
-        hex_str.trim().as_bytes(),
-    )?;
+    // the first line is the secret (the expiry, if any, follows and is dropped with the file)
+    let hex_str = text.lines().next().unwrap_or_default().trim();
+    write_atomic(&data_dir.join(IDENTITY_SECRET_FILE), hex_str.as_bytes())?;
     std::fs::remove_file(&pending_path)?;
     Ok(true)
 }
 
-/// The server does not know the pending secret (it expired, or was replaced): forget it. The
-/// current secret was never touched.
+/// Forgets the pending secret. ONLY for a secret whose expiry has passed
+/// ([`PendingIdentity::forgettable_at`]) or that is void because an enrolment replaced the
+/// credentials; never because a server answered `Unauthenticated` (VEZHA-178 TL F1: every refusal
+/// of the server is that one answer). The current secret was never touched.
 pub fn discard_pending_in(data_dir: &Path) {
     let _ = std::fs::remove_file(data_dir.join(IDENTITY_PENDING_FILE));
 }
