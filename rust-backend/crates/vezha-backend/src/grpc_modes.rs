@@ -4811,6 +4811,25 @@ fn effective_ip_for_record(hello: &grpc::Hello, client_ip: Option<IpAddr>) -> Op
     client_ip.map(|ip| ip.to_string())
 }
 
+/// Pins the effective client address of an admitted hello or a live stream's refresh (VEZHA-1,
+/// `ip_stick`): with `ip_stick_mode` on the address becomes the pinned one, with it off it is
+/// pinned only while none is known. Best effort: a failed write is logged (bounded) and the
+/// next hello or refresh tries again; no address resolved, nothing to pin.
+async fn pin_effective_address(db: &Client, server_id: Uuid, client_ip: Option<IpAddr>) {
+    let Some(ip) = client_ip else {
+        return;
+    };
+    let text = crate::ip_stick::pinned_text(ip);
+    if let Err(e) = db
+        .execute(crate::ip_stick::PIN_SQL, &[&server_id, &text])
+        .await
+    {
+        if let Some(held_back) = PIN_FAILED_LOG.due(std::time::Instant::now()) {
+            warn!(%server_id, ?e, held_back, "the effective address of a server could not be pinned. Logged at most once every 30 seconds");
+        }
+    }
+}
+
 async fn resolve_admission(
     db: &Client,
     hello: &grpc::Hello,
@@ -4902,6 +4921,8 @@ async fn resolve_admission(
             &[&agent_ver, &arch, &record_ip, &has_gui, &server_id],
         )
         .await;
+    // VEZHA-1: the hello is admitted (any refusal returned above): its address is pinned
+    pin_effective_address(db, server_id, client_ip).await;
     let welcome = grpc::Welcome {
         admission: 1,
         rejection_reason: 0,
@@ -5739,7 +5760,7 @@ async fn resolve_server_policy(
         .query_opt(
             &format!(
                 "SELECT s.cluster_id, s.platform_paused, \
-                        COALESCE(s.pinned_ip, '') AS pinned_ip, \
+                        COALESCE(s.pinned_ip, '') AS pinned_ip, s.ip_stick_mode, \
                         s.ingest_mode, c.owner_id, \
                         c.enabled_collectors_json, {} \
                  FROM servers s \
@@ -5758,6 +5779,7 @@ async fn resolve_server_policy(
     let owner_id: Uuid = row.get("owner_id");
     let platform_paused: bool = row.get("platform_paused");
     let pinned_ip: String = row.get("pinned_ip");
+    let ip_stick_mode: bool = row.get("ip_stick_mode");
     let db_ingest: String = row.get("ingest_mode");
     let enabled_collectors_raw: Option<String> =
         row.try_get("enabled_collectors_json").ok().flatten();
@@ -5795,6 +5817,24 @@ async fn resolve_server_policy(
 
     let geo_undecided =
         check_geo_blocks(db, geoip, client_ip, owner_id, &mut mode, &mut reasons).await;
+
+    // VEZHA-1: a server that must stick to its address (`ip_stick_mode` off) and is now reached
+    // from another one is ignored, with the reason the proto has for it. The licence is not read
+    // or changed here: the server keeps it, only its stream is held back. The hello and the 30 s
+    // refresh both come through this function, so they agree (see `ip_stick`).
+    if crate::ip_stick::is_mismatch(ip_stick_mode, &pinned_ip, client_ip) {
+        mode = 2;
+        reasons.push(grpc::IgnoreReason::IpMismatch as i32);
+        if let Some(held_back) = IP_MISMATCH_LOG.due(std::time::Instant::now()) {
+            warn!(
+                %server_id,
+                effective_ip = %effective_ip,
+                pinned_ip = %pinned_ip,
+                held_back,
+                "ip_stick_mode is off and the server is reached from an address other than the pinned one: its stream is ignored (IP_MISMATCH). Logged at most once every 10 seconds"
+            );
+        }
+    }
 
     let ip_policy = resolve_ip_policy(db, owner_id).await;
 
@@ -6002,6 +6042,17 @@ impl GeoUndecided {
         fixed(Code::Unavailable, GEO_UNDECIDED_TEXT)
     }
 }
+
+/// At most one warning in this long about streams ignored for an address other than the pinned
+/// one (VEZHA-1): one gate for every server, the refresh runs every 30 s per stream.
+const IP_MISMATCH_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
+static IP_MISMATCH_LOG: crate::log_gate::IntervalGate =
+    crate::log_gate::IntervalGate::new(IP_MISMATCH_LOG_INTERVAL);
+
+/// At most one warning in this long about a pin that could not be written (VEZHA-1).
+const PIN_FAILED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
+static PIN_FAILED_LOG: crate::log_gate::IntervalGate =
+    crate::log_gate::IntervalGate::new(PIN_FAILED_LOG_INTERVAL);
 
 /// At most one warning in this long about hellos refused because a geo check could not be made.
 const GEO_UNDECIDED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
@@ -6232,6 +6283,19 @@ async fn run_policy_loop(
                     policy.ignore_reasons.push(3);
                 }
             }
+        }
+
+        // VEZHA-1: the address of the live stream is pinned as a hello's is (`ip_stick`: with
+        // `ip_stick_mode` on it follows the address, with it off it is kept). The refresh of a
+        // stream the policy above ignored for an address mismatch does not change it.
+        if within_db_bound_on(pool, db_call_limit, async {
+            pin_effective_address(&db, server_id, client_ip).await;
+            Ok(())
+        })
+        .await
+        .is_err()
+        {
+            continue;
         }
 
         // Cache license days for live-view injection
