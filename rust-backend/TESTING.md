@@ -16614,3 +16614,154 @@ apply to a COPY of the tree and fail loudly if a pattern is missing; they are in
 (`C:\Users\pavel\AppData\Local\Temp\claude\b30146e3d4c543fb\c83bae05-aded-4ba2-8995-a79dbd2234be\scratchpad\mutate_backend.py` and
 `mutate_agent.py`). Expected equivalents: b5 (constant-time compare replaced by `==`: not observable by a test, pinned only by the
 Hello's call-count guard), s5d (masked by `expire_server` running first), g5c.
+
+## VEZHA-178 / VEZHA-181 integration
+
+Branch `run5-identity-int`, cut from `refactor/backend-hexagonal` e7558ba5: `git merge --no-ff run5-identity-fix` (which carries the dev
+branch `run5-identity`), then `git merge --no-ff run5-identity-qa`. Everything below was built and run in the Docker image
+`vezha165-live:1` (Rust 1.100.0, one target directory per tree, a disposable Postgres `pg.lite` with `max_connections=100`,
+`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`). This section replaces the "STATUS: INCOMPLETE / not compiled / not run" notes of the two sections
+above: the numbers here are measured on the integration tip.
+
+### Merge conflicts and their resolution
+
+* `run5-identity-fix`: no conflict. The merged tree compiled at the first attempt (`cargo test --workspace --no-run`, no error, no warning).
+* `run5-identity-qa`: two conflicts.
+  * `rust-backend/TESTING.md`: both sides kept (the fix section, then the QA section).
+  * `grpc_ingress_tests/identity_rotation_tests.rs`, the test helper `proof(..)`: the QA branch had made the dev's helper `pub(super)`;
+    the fix branch had split it (`proof` = the enrolment proof under `identity_mint_v1`, `hello_proof` = the Hello's, one `prefixed_proof`).
+    The fix side was kept (it is a superset; every QA test calls `proof` for an ENROLMENT call and none builds a Hello with it).
+
+### Compile and test fixes (nothing in production code was needed to make the merge compile or pass; the only production edit is the clippy collapse)
+
+| file | what | why |
+|---|---|---|
+| `agent/src/grpc/renewal/qa_tests.rs` | helper `mac` signs under `identity_mint_v1`; `certificate()` carries `identity_pending_expires_at`; `dir_with` writes `identity.pending` in the new format (secret, newline, expiry) | the QA tests were written against the dev's agent: the proof prefix (F4) and the pending file (F1) changed. Without the expiry a pending file gets its mtime + 24 h, which is BEFORE the tests' fixed clock (2027), so two tests passed for the wrong reason (the secret counted as expired and was forgotten without a call) and two failed |
+| `grpc_ingress_tests.rs` (a VEZHA-159 test) and `identity_rotation_qa_tests.rs` | two tests flipped to the F4 decision | see "Flipped tests" |
+| `grpc_modes.rs` (Hello promotion) | `if let ProvenPending(..) { if !promote(..)? {..} }` collapsed into one `if let .. && !promote(..)?` | clippy `collapsible_if` (see "The clippy anomaly"); behaviour unchanged |
+| `identity_rotation_fix_tests.rs` | `&"cd".repeat(7)` in a `format!` argument | clippy `useless_borrows_in_formatting` |
+| `cargo fmt --all` (backend), `rustfmt` of the three new agent files | formatting | the fix and QA code had never been formatted (`fmt-gate.sh backend` failed, and `agent` for the three new files) |
+
+### Flipped tests (name, before, after, why)
+
+The F4 decision (the nonce of EVERY proof, the Hello's included, is exactly 32 lowercase hex and a session id has no `|`) and the F1
+decision (the agent keeps `identity.pending` on `Unauthenticated` and falls back to a Hello signed with it) reverse behaviour that
+earlier tests pinned. Each keeps its intent; none was weakened and none is `#[ignore]`d.
+
+| test | before | after | why |
+|---|---|---|---|
+| agent `no_failure_other_than_unauthenticated_discards_the_pending_secret` (QA g3), now `no_failure_discards_the_pending_secret_not_even_unauthenticated` | every code but `Unauthenticated` kept both files; `Unauthenticated` dropped the pending one | all codes, `Unauthenticated` first in the list, return the error and keep both files | TL F1 / QA F2: `Unauthenticated` is the answer of every refusal (throttle, skew, replay) |
+| agent `an_unauthenticated_answer_drops_only_the_pending_file` (QA g12), now `only_the_expiry_drops_the_pending_file_and_never_the_current_one` | `Unauthenticated` removed `identity.pending` and nothing else | an `Unauthenticated` answer inside the grace keeps the pending secret; past the server's expiry plus the 10 minute grace it is dropped WITHOUT a call; `identity.secret` is never touched | the same: only the expiry forgets a pending secret |
+| agent `pinned_defect_a_throttled_acknowledgement_after_a_lost_answer_locks_the_agent_out` (QA F2 / F7), now `a_throttled_acknowledgement_after_a_lost_answer_no_longer_locks_the_agent_out` | asserted the defect: after the refused retry the agent held only the retired S1 | the pending S2 is kept; a Hello refused with S1 is tried again signed with S2 (`with_pending_fallback`, which the server accepts), and an admitted Hello makes S2 the current secret (`note_admitted_with_pending`) | QA F2 and F7 are one defect seen from two sides: the agent never signed a Hello with the pending secret |
+| agent `proofs_use_the_right_secret_and_label_and_nothing_is_promoted_before_the_answer` | the expected MAC used `identity_v1` | `identity_mint_v1` | F4: the enrolment calls have their own payload prefix |
+| DB `a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_trace` (VEZHA-159) | a signed NONCE of exactly 256 bytes was admitted once and remembered once | a signed nonce of 256 bytes is refused like a wrong proof and leaves no trace (it is not 32 lowercase hex); the exactly-at-the-cap case moves to the SESSION id (256 bytes, signed: admitted once, remembered once, replay refused) | F4 applies to the Hello too; the cap itself is unchanged for the session id and the proof. No deployed agent is affected: the agent's Hello nonce is 16 random bytes as 32 lowercase hex and its session id is a UUID (`sign_with_prefix`, `Uuid::new_v4()`); every other Hello test (the fake agent, `mock-agent`, the load tests included) passed unchanged |
+| DB QA `odd_proof_fields_are_judged_by_the_mac_and_never_crash_the_handler` | a nonce with `\|`, non-hex text, a NUL and a newline, or a multi-byte character, signed with the RIGHT key, was accepted (the nonce was an opaque string) | the same four are refused with the one answer even when properly keyed; a well-formed nonce signed with the right key is accepted | F4 (QA F8, the field-boundary ambiguity, is closed by the shape rule instead of being accepted) |
+
+### Planted failures against the integrated tree
+
+Each mutation was applied to the production file of this tree (a script outside the repository, exact-text replacement, the file restored
+afterwards; `git status` clean after the run), the named tests run (the plain tests with their filter, then the `--ignored` tier with the
+filter). KILLED = at least one of the named tests went red. **Result: 24 backend and 11 agent mutations, 0 survived.**
+
+Backend (the dev's P1 to P14, the fix branch's planned F2a F2b F3 F4a F4b F5a F5b F5c F7 F15):
+
+| # | killed by (a named test went red) |
+|---|---|
+| P1 | `a_replayed_proof_is_refused_for_a_renewal_and_for_an_acknowledgement` |
+| P2 | `a_legacy_server_without_a_secret_cannot_renew_and_gains_its_first_secret_only_from_a_reconnect_otp` |
+| P3 | `a_lost_renewal_answer_promotes_nothing_...`, `a_renewal_by_proof_of_the_current_secret_stages_a_pending_secret_...` |
+| P4 | `the_first_hello_signed_with_the_pending_secret_promotes_it_and_retires_the_old_one` |
+| P5 | `an_unacknowledged_pending_secret_expires_and_the_old_secret_stays_valid` |
+| P6 | `a_hello_whose_session_id_is_a_purpose_label_is_refused_even_with_a_valid_proof` |
+| P7 | `a_lost_renewal_answer_promotes_nothing_...`, `concurrent_renewals_leave_one_pending_secret_...` |
+| P8 | `enrollment_mint_matrix`, `the_old_request_shape_is_answered_as_before_...` |
+| P9 | `no_secret_proof_or_nonce_reaches_a_log_line_or_an_audit_row` |
+| P10 | `the_old_request_shape_is_answered_as_before_and_an_enrolment_clears_a_pending_rotation` |
+| P11 | `enrollment_mint_renewal_matrix` |
+| P12 | `an_owner_that_may_not_run_agents_cannot_renew_or_acknowledge` |
+| P13 | `a_peer_that_keeps_sending_bad_proofs_is_throttled_with_the_same_answer` |
+| P14 | `an_acknowledged_rotation_retires_the_old_secret_and_the_new_one_authenticates`, `concurrent_renewals_...` |
+| F2a | `a_proof_verified_against_a_secret_that_changed_...`, `the_stage_statement_stages_only_for_the_current_secret_it_is_given` |
+| F2b | `a_pending_secret_replaced_between_the_proof_and_the_promotion_is_not_promoted`, `the_promote_statement_promotes_only_the_pending_secret_it_is_given` |
+| F3 | `a_hello_under_a_purpose_label_signed_with_the_pending_secret_is_refused_and_promotes_nothing` |
+| F4a | `a_hello_proof_is_no_enrolment_proof_and_an_enrolment_proof_is_no_hello_proof` (and 26 more of the rotation tier) |
+| F4b | `a_nonce_that_is_not_32_lowercase_hex_or_a_session_id_with_a_separator_is_refused`, `a_hello_proof_is_no_mint_proof_...`, the QA odd-fields test |
+| F5a | `a_sweep_tick_on_a_database_that_never_answers_ends_at_the_bound_and_the_sweeper_goes_on`, `the_sweeper_is_bounded_set_based_and_logs_the_counters_in_production_builds` |
+| F5b | `a_row_another_replica_holds_is_skipped_and_cleared_by_the_next_sweep` |
+| F5c | `the_sweep_is_a_bounded_set_based_batch_with_one_audit_row_per_server` |
+| F7 | `a_failing_shared_replay_layer_refuses_a_renewal_and_an_acknowledgement_but_not_a_hello`, `a_redis_error_or_hang_refuses_a_call_that_fails_closed_and_still_admits_a_hello` |
+| F15 | the PRODUCTION BUILD breaks (`E0425: cannot find function counters`: the bin target that `cargo test` also builds); with a stand-in that keeps the build compiling (a `#[cfg(test)]` fn whose name starts with `counters`) the structural test `the_sweeper_is_bounded_set_based_and_logs_the_counters_in_production_builds` goes red |
+
+The dev's scripts could not be reused as they were (the fix rewrote the lines they match: the replay memory is `admit_closed`, the stage
+SQL, the sweeper, the formatting); every mutation was re-expressed for the current text. F2a and F2b keep the statement's parameter used
+(`OR true`) so that they test the missing compare-and-set and not a Postgres type error. F4b is `true ||` in front of the shape test. F7 is
+`admit_closed` running `admit_inner(.., closed = false)` (fail open): the same behaviour as `remember_proof` calling `admit`, which cannot be
+written without changing the match arms. (A first pass of the runner reported "did not compile" for a mutation whose tests had failed, because
+it read cargo's `error: test failed` line as a compile error; F3, F4b, F5a and F15 were fixed and re-run, the others were read from the failed-test lists.)
+
+Agent (`cargo test grpc::renewal`; A1 to A8 of the dev, F1a to F1c of the fix):
+
+| # | planted failure | killed by (among others) |
+|---|---|---|
+| A1 | the agent sends a made-up bootstrap token again | `the_proof_is_the_hello_scheme_with_a_purpose_label_and_a_fresh_nonce_every_time`, `a_lost_mint_answer_changes_nothing_and_the_retry_converges` (11 red) |
+| A2 | the pending secret is promoted locally before the server answers | `an_acknowledgement_that_cannot_reach_the_server_keeps_the_pending_secret_for_the_retry`, `a_lost_acknowledgement_is_resolved_by_the_next_attempt_and_never_locks_the_agent_out` (10) |
+| A3 | a pending answer overwrites the current secret | `a_renewal_answer_never_overwrites_the_current_secret_and_an_enrolment_answer_clears_a_pending_one` (13) |
+| A4 | the pending file is dropped on any error | `an_acknowledgement_that_cannot_reach_the_server_keeps_the_pending_secret_for_the_retry` (10) |
+| A5 | the credential write is not atomic | `an_atomic_write_leaves_the_old_content_until_the_rename_and_ignores_a_leftover_temporary_file`, `the_secret_files_are_private_from_the_first_byte` (3) |
+| A6 | no backoff after a failed renewal | `a_failed_renewal_is_not_tried_again_for_fifteen_minutes` (3) |
+| A7 | an agent with no identity secret calls `MintCert` anyway | `an_agent_with_no_identity_secret_does_not_invent_a_token_and_writes_nothing` (2) |
+| A8 | the pending secret is logged | `no_secret_proof_or_nonce_reaches_a_log_line_on_any_path` (1) |
+| F1a | `Unauthenticated` deletes `identity.pending` (the old behaviour) | `a_refusal_never_deletes_the_pending_secret_only_its_expiry_does`, `ack_applied_answer_lost_and_the_retry_refused_the_hello_fallback_authenticates` (6) |
+| F1b | no Hello fallback with the pending secret | `ack_applied_answer_lost_...`, `promotion_with_a_lost_answer_and_the_enrolment_endpoint_down_...`, `whatever_is_lost_and_whatever_the_retries_meet_...` (4) |
+| F1c | an admitted Hello with the pending secret does not promote it locally | the same three (4) |
+
+### The clippy anomaly (F14: 148 / 24 against 147 / 23)
+
+`scripts/ci/clippy-gate.sh backend` was run on the exported base tree e7558ba5 and on this branch in the same container (separate target
+directories), and the raw `cargo clippy --message-format=json` lists were diffed by (lint, file, line), the generated `OUT_DIR` files
+included (path normalised to `OUT_DIR/..`). The base tree gives **147 warnings in 23 (lint, file) groups**.
+
+* **Cause: ours, not the toolchain and not the generated proto documentation.** The dev's tree had one new warning, `clippy::collapsible_if`
+  in `grpc_modes.rs` (`if let HelloIdentity::ProvenPending(..) = &identity { if !identity_rotation::promote(..).await? { .. } }`), in a line the
+  dev ADDED. The file already has a `collapsible_if` entry in the committed baseline (which is looser than the base tree), so the gate did
+  not fail, but on the base tree that (lint, file) group had 0 warnings: +1 warning, +1 group. The dev's owner note that no warning is in a
+  changed line was wrong. No warning of any generated `OUT_DIR` file exists in either tree: the proto comment edits make no clippy difference.
+* The integration merge added one more: `clippy::useless_borrows_in_formatting` in the new `identity_rotation_fix_tests.rs` (149 / 25 before
+  the fix; this one DID fail the gate: a new group).
+* Fixed: the `if let .. && !promote(..)` collapse and the borrow removed. **Backend 147 / 23 again (equal to the base tree); agent 27 / 21 on
+  both trees.** `clippy-gate.sh backend` and `agent` report OK (nothing new against the baselines); both baselines are improved by the merge
+  and were NOT refreshed (the owner's call).
+
+### Gates of the integration tip
+
+Docker `vezha165-live:1`, target `/target/r5int` (backend) and `/target/r5int-agent`, Postgres `pg.lite` `max_connections=100`,
+`FLOOR_SLACK=0`, `PROTOC_INCLUDE` set to the vendored protobuf include directory of the cargo registry (the image's `protoc` ships no
+`google/protobuf/*.proto`; CI's `protobuf-compiler` package does).
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK (`cargo fmt --all --check`) |
+| `fmt-gate.sh agent` (baseline) | OK: 1950 in 30 groups against the baseline 2017 in 30 (the three new agent files have 0; improved, not refreshed) |
+| `clippy-gate.sh backend` | OK: **147 in 23** groups (the base tree e7558ba5: 147 in 23) |
+| `clippy-gate.sh agent` | OK: **27 in 21** groups (the base tree: 27 in 21) |
+| `backend-tests.sh plain` (`FLOOR_SLACK=0`) | **1988 passed**, 0 failed, 1401 ignored, floor 1988 (1982 on the dev branch: +6 plain tests of the fix branch; the QA branch added none to this tier) |
+| `backend-tests.sh db` (`FLOOR_SLACK=0`) | **1401 passed**, 0 failed, floor 1401 (1378 on the dev branch: +23, of which the QA branch's 13 DB tests; the rest are the fix branch's) |
+| `agent-tests.sh` | **180 passed**, 0 failed, floor 180 (was 161: +6 fix, +13 QA) |
+| snapshot drift | the script's own check needs `git` and the container's checkout is a Windows worktree (`fatal: not a git repository`), so the last step of the script fails IN THIS CONTAINER only; checked on the host instead: `git diff --stat -- '*.snap'` empty and no untracked `.snap` file after the run |
+
+`ci/baselines/test-floor.txt` is set to `plain 1988`, `db 1401`, `agent 180` (the measured counts). The two clippy baselines and the agent
+rustfmt baseline were not touched (improvements are tolerated; refreshing them is the owner's call).
+
+### Flake runs of the new racy DB tests
+
+`cargo test -p vezha-backend -- --ignored --test-threads 8 identity_rotation` (the 37 DB tests of the identity rotation: renewal,
+acknowledgement, the concurrency tests, the `race_hook` compare-and-set tests, the sweep tests, the QA random-interleaving test), 12 runs
+in a row, each beside 24 busy-loop processes on the 24-core container (so the tests fight for CPU): **12 of 12 green, 37 passed each time**
+(8.7 to 11.3 s per run). A first attempt ran without the database URL in its environment and failed in 0.02 s (a mistake of the run, not
+of the tests); it was discarded and repeated.
+
+Audit of the counters (the CI flake class of a recent run: an equality or a delta on a process-global counter in a DB test): the rotation
+counters are process-global (`rotation::counters()`), and every DB test reads them only as a LOWER BOUND (`>` against a snapshot taken
+by the same test, or `>=`: `identity_rotation_tests.rs`, `identity_rotation_fix_tests.rs`), never `==` or an exact delta. The
+`hello_replay().local().counters()` and `redis_counters()` assertions of `grpc_ingress_tests.rs` and `nonce_cache_tests.rs` are
+per-instance (each test builds its own cache), not process-global.
