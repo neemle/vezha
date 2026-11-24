@@ -14531,3 +14531,26 @@ host was read instead: no snapshot file changed); the database filters `http_cha
 `the_501_is_the_answer_for_a_server_with_no_agent_...` included); frontend `npm run test:ci` 81 files, 1140 tests passed (77 / 1123 at the tip: +4 files,
 +17 tests), `npm run build` green. `ci/baselines/test-floor.txt`: plain 1804 -> 1813 (+9: `berserk2_qa151_tests`), db 1273 -> 1274 (+1); the other QA
 agent (VEZHA-64) adds tests too: the orchestrator re-sets the exact numbers at the merge. The whole database tier was not run (by instruction).
+
+## BERSERK run 2 final gate
+
+The textual merge of the two QA branches (VEZHA-64: `berserk2_qa64_tests`, +16 plain; VEZHA-151 / 198: `berserk2_qa151_tests`, +9 plain +1 database, the
+`parse_nats_command_reply` serde fix, the four frontend escaping fixes and 4 new xss specs) onto the integration tip `9477e2b9` was compiled and run whole
+for the first time here (container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres 18 with `max_connections=100`).
+
+* Merge result: `cargo build --tests --workspace --locked` clean at the first try (the conflicts were textual only: the two `mod` lines of `main.rs`,
+  `TESTING.md` and the floor file). `cargo fmt --all --check` asked for one thing: the two merged `mod` lines in `main.rs` sorted (`berserk2_qa151_tests`
+  before `berserk2_qa64_tests`), committed on its own as formatting only.
+* Floors: the provisional numbers were right and stay: `ci/baselines/test-floor.txt` plain 1829 (= 1804 + 16 + 9), db 1274 (= 1273 + 1). Measured with
+  `FLOOR_SLACK=0`: plain 1829 passed, 0 failed, 1274 ignored; the WHOLE database tier once, no rebuild during it: 1274 passed, 0 failed, 0 ignored.
+  The plain tier failed once on the known load flake `notify::tests::smtp_connections_open_at_once_never_exceed_the_limit` (right after a clippy run) and
+  passed alone with `--test-threads 2` (31 passed) and on the whole re-run. The `berserk2_s3_tests` source scans (named constants, not `0x` literals)
+  pass: the QA branches added no literal of the run's answer codes to non-test code (the one `0x00FF000D` of `parse_nats_command_reply` was there before).
+* Clippy gate: 147 warnings in 23 (lint, file) groups (limits 155 / 24; baselines not refreshed). Swagger pin test green (103626 bytes, sha256
+  `b68643bc...cdb3` unchanged). Agent tests 147 passed (floor 147). The six CI script self-tests and guards are green.
+* One real defect, found by the merged frontend run: `integrity.xss.spec.ts` (VEZHA-151 / 198 QA) passed all 1140 tests but vitest caught 3 unhandled
+  errors, so `npm run test:ci` exited 1. The poisoned diff of the PDF-export test has a `hash.slice` that throws the hostile text; the table of the open
+  diff calls the same `slice` while Angular renders it, outside any `try`. The spec now throws only when the call comes from `exportPdf` (stack check).
+  After the fix: 81 files, 1140 tests, no errors; `npm run build` green. (A PDF the spec run writes into `frontend/` is not committed.)
+* The script's last step, the snapshot drift check, cannot run `git` inside a container of a worktree; `git status` on the host was read instead: no snapshot
+  file changed. `git diff 23e2cfef HEAD -- stack proto agent .claude ci/baselines` shows only `ci/baselines/test-floor.txt` (the provisional floors of the merge).
