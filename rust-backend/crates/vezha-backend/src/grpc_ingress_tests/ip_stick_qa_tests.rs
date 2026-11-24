@@ -201,6 +201,38 @@ async fn qa_note_an_admitted_hello_told_ignore_for_a_geo_block_still_pins_its_ad
     );
 }
 
+/// A geo block and an address mismatch together: both reasons, the geo reason first (the hub
+/// labels the dropped telemetry by the first one), the pin kept, the licence told as it is.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_geo_block_and_a_mismatch_together_give_both_reasons_geo_first_and_keep_the_pin() {
+    let world = World::create().await;
+    world.seed_geo_rules().await;
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: Some(Arc::new(build_geoip(&geo_entries()))),
+            nats: None,
+            redis: None,
+        },
+    )
+    .await;
+    set_stick(&world, "s_geo", false, Some(OLD)).await;
+    let w = hello_from(&world, &ingress, "s_geo", "203.0.113.9", "").await;
+    assert_eq!(w.admission, ADMITTED);
+    assert_eq!(w.ingest_mode, grpc::IngestMode::Ignore as i32);
+    assert_eq!(
+        w.ignore_reasons,
+        [grpc::IgnoreReason::GeoBlocked as i32, IP_MISMATCH],
+        "{w:?}"
+    );
+    assert_eq!(pinned_of(&world, "s_geo").await.as_deref(), Some(OLD));
+    // from the pinned address (US as well: still blocked) only the geo reason is left
+    set_stick(&world, "s_geo", false, Some("203.0.113.9")).await;
+    let w = hello_from(&world, &ingress, "s_geo", "203.0.113.9", "").await;
+    assert_eq!(w.ignore_reasons, [grpc::IgnoreReason::GeoBlocked as i32]);
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn concurrent_first_hellos_from_several_addresses_keep_exactly_one_pin() {
