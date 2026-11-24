@@ -12667,6 +12667,47 @@ at the tip of the last test commit):
 | `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` | 1689 passed, 0 failed, 1259 ignored (floor 1689; the script's snapshot-drift step cannot run `git` in the container: checked on the host, no snapshot changed) |
 | the new database tests alone (`berserk2_s2a`, `--ignored --test-threads 4`) | 3 passed (floor `db 1259` = 1256 + 3; the whole DB tier was NOT run) |
 | DB filters `health_auth`, `http_characterization_tests`, `auth_first`, `auth_db_outage_tests`, `vezha70` (`--ignored`, 4 threads) | 32 passed, 0 failed |
+
+### BERSERK fix batch (TL review)
+
+Branch `berserk2-fix64` from the run tip `599c9634`. A TL review of VEZHA-64 found the items below; the code fixes
+each have a regression test in `berserk2_fix64_tests.rs` (plain tier; 17 tests added, the DB floor does not change).
+
+| Finding | Fix | Regression test | Revert |
+|---|---|---|---|
+| F1 (major) | The auth limiter keyed the three cookie routes (`refresh-cookie`, `oidc-exchange`, `logout`, burst 20 per 5 s) on the TCP peer. Behind Traefik with `TRUSTED_PROXY_COUNT` unset (it is commented out in the committed stack) every caller is the proxy: one anonymous client posting 21 requests per 5 s to `/api/auth/refresh-cookie` made every user's silent refresh a 429, and the frontend turns a 429 on `oidc-exchange` into a navigation to `/auth/login` (a redirect loop). Now the client-ip layer asks `ClientIpPolicy::limit_key` (the verdict the enrolment and ingress limiters already use) and stamps the internal header `x-vezha-client-indistinct` (callers cannot set it: the layer strips theirs) when the peer is indistinct: `TRUSTED_PROXY_COUNT` 0 with an `X-Forwarded-For`, or N >= 1 with no client entry while a TCP peer exists. The cookie routes are then NOT limited, with one `warn!` per 10 minutes (`note_cookie_route_unlimited`, `IntervalGate`). `login`, `register` and `refresh` keep their one request per window and their key. A request with no address at all (no peer, no entry) is not a proxy: it stays in the shared `unknown` bucket (VEZHA-64 (5), fail closed). | `behind_an_untrusted_proxy_the_cookie_routes_are_not_limited`, `a_missing_client_entry_behind_a_trusted_count_is_not_limited_on_the_cookie_routes`, `a_distinct_caller_is_still_limited_on_the_cookie_routes` (count 0 + direct peer, count 1 + entry), `the_password_routes_keep_their_limit_behind_a_shared_proxy`, `a_caller_cannot_plant_the_indistinct_marker`, `a_request_with_no_address_is_not_taken_for_a_proxy`, `the_wrapper_skips_only_the_cookie_routes_when_the_marker_is_stamped`, `the_skip_is_logged_once_per_interval` | drop the marker in `stamp_client_ip` and the early return in `enforce_auth_rate_limit` |
+| F3 (major, conditional, pre-existing) | Self-serve registration (only with `ALLOW_SELF_SERVE_REGISTRATION`) created the Keycloak user with `emailVerified: true` for an address the registrant never proved. It is `false` now (`keycloak_registration_payload`). This closes the registrant -> invitation takeover path: the VEZHA-70 gate accepts an invitation only for a token whose `email_verified` claim is true, so a registrant who typed somebody else's address no longer claims that person's invitation. `stack/vezha-realm.json` does not set `verifyEmail`, so the login that follows the registration still works; a realm that turns `verifyEmail` on would make the direct grant answer "account not fully set up" for a self-registered user (the owner's call, with F2). | `the_registered_keycloak_user_has_an_unverified_email` | `"emailVerified": true` |
+| F6 (minor) | `csrf_guard` skipped the check for ANY `Authorization` header although authentication ignores a non-`Bearer` header and falls back to the cookie. It skips only when `authorization_bearer_token` (the same function `extract_bearer_token` uses) took the header. | `a_non_bearer_authorization_header_does_not_skip_the_csrf_check` (Basic, Digest, `bearer` lower case, a bare `Bearer`), `a_bearer_authorization_header_still_skips_the_csrf_check` | `headers.get(AUTHORIZATION).is_none()` |
+| F7 (minor) | `extract_cookie_token` read only the first `Cookie` header line; an HTTP/2 client may send the pairs as several crumb lines (the session cookie in the second line was invisible to authentication AND to the CSRF guard, which then let the request through as "no cookie"). It reads every line (a line that is not text is skipped; the first line still wins when two carry the name). | `a_cookie_in_a_later_cookie_line_is_found`, `the_csrf_guard_reads_both_cookie_lines`, `a_session_cookie_in_the_second_cookie_line_authenticates` | `headers.get(COOKIE)` |
+| F5 (minor) | `/metrics` takes the scrape / admin credential from the `Authorization: Bearer` header ONLY (the cookie fallback of `extract_bearer_token` is for the browser endpoints). A cookie-only request (the static token or an admin session as `auth_token`) is a 401 `0x000A0001` "missing bearer token" (the route's existing answer for a missing credential; not 403: the credential is absent, not insufficient). The per-user Prometheus endpoints and every other route are unchanged. | `metrics_ignores_the_cookie_and_takes_the_bearer_header` | drop the check in `serve_metrics` |
+| F9 (partial) | The limiter's 429 answered `0x00010013`, the code `get_user` answers "user not found" (404) with. New `codes::ERR_AUTH_RATE_LIMITED = 0x00010036` (a separate block at the end of `codes.rs`). `get_user` keeps `0x00010013`. | `the_auth_rate_limit_code_is_its_own` (also: no two constants of `codes.rs` share a value), `the_limiter_answers_with_the_new_code` | restore the literal |
+
+Flipped snapshots / pinned values (F9 only): `snapshots/health_auth/login_rate_limited.snap` (`0x00010013` ->
+`0x00010036`); `http_characterization_tests` rows pinning the 429 code (two assertions: the cookie-route burst and the
+window reset); `auth_qa64b_tests::RATE_LIMITED_CODE` and the envelope assertion. No other snapshot changed. The
+swagger pin is untouched (the document does not list the 429 code). The frontend does not read `0x00010013`.
+
+Owner notes (NOT fixed here):
+
+* F2: existing sessions map users by e-mail, not by `sub`. A self-registered Keycloak account that carries an app
+  user's e-mail is mapped to that app user. Needs a `sub` mapping, or `email_verified` required for sessions; also
+  brute-force protection on the realm and `directAccessGrantsEnabled` in `stack/vezha-realm.json`. Belongs with VEZHA-55.
+* F4: `PROMETHEUS_BEARER_TOKEN` is not wired in `stack/`: it needs a long random value in `stack.yml` / `stack.env` and a
+  minimum-length check at start; verify the live Prometheus scrape config (it must send `Authorization: Bearer`, which
+  F5 now requires; a scrape that relied on a cookie would get 401).
+* F8: the limiter map is process-global per replica (N replicas allow N times the burst), and an IPv6 caller who
+  rotates /64 prefixes gets a fresh bucket per prefix.
+* F10: a login whose e-mail does not match the IdP identity (VEZHA-64 (3)) has already created a Keycloak session when
+  it is refused; the refusal does not end that session.
+* F11: the swagger document does not list the new 403 / 429 / envelope answers: the stage-3 dev's.
+* F1 DEPLOYMENT CHECK: verify the live `TRUSTED_PROXY_COUNT` of the business-API service (it is commented out in
+  `stack/stack.yml`; with the fix the cookie routes are unlimited behind the proxy until it is set to the number of
+  hops, and the password routes stay at one request per 5 s for the whole site: `stack/DEPLOY.md`).
+
+Test changed because it pinned the old behaviour: `berserk2_s2a_tests::metrics_refuses_a_user_whose_token_arrives_in_the_cookie_too` (a user token in the cookie was 403 `0x000A0004`; now 401 `0x000A0001`, and the same token as a Bearer header is still the 403).
+
+Gates of the batch (tip of `berserk2-fix64`): `cargo fmt --check` clean; clippy 147 warnings in 23 (lint, file) groups (baseline 171 / 26, not refreshed); `cargo test --workspace --locked` plain 1778 passed, 0 failed (1761 + 17 added), 1271 ignored; plain floor set to 1778, db floor stays 1271 (no DB test added); DB filters alone, 4 threads: `http_characterization_tests` 2, `auth_first` 2, `auth_db_outage_tests` 11, `vezha70` 17, `register` 10 passed, 0 failed (`health_auth`, `vezha_register` and `berserk2_fix64` match no ignored test). The floors are provisional until the integration gate.
+
 ## VEZHA-151: read rules and failure answers of the agent-command routes (BERSERK run 2)
 
 Two decisions, both **orchestrator defaults pending owner veto** (ticket refined description; the stage
