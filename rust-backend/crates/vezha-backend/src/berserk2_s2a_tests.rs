@@ -13,8 +13,8 @@
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::characterization::{
-    Built, Env, TestDirs, Who, assert_clean_environment, build_database_app, build_memory_app,
-    call, scalar,
+    Built, Env, TestDirs, Who, assert_clean_environment, build_database_app,
+    build_database_app_behind_faults, build_memory_app, call, scalar,
 };
 use crate::http_characterization_clusters_tests::SUITE;
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
@@ -767,6 +767,47 @@ async fn a_mismatched_login_stores_nothing_and_accepts_no_invitation() {
         .await,
         "Admin"
     );
+}
+
+/// The comparison needs no database: with the database gone (every connection cut) a mismatched
+/// login is still the plain 401 `0x00010019` (it is decided before the user is synced; a sync
+/// before the comparison would be a server error here), while the MATCHING login cannot sync its
+/// user: it answers a server error and hands out no token and no cookie (the error branch of the
+/// sync inside the login). Once the database is back the same matching login signs in.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mismatched_login_is_refused_without_the_database_and_a_failed_sync_issues_nothing() {
+    assert_clean_environment();
+    let dirs = TestDirs::create();
+    let (built, faults) = build_database_app_behind_faults(&SUITE, Env::Plain, &dirs).await;
+    let outsider = "outsider@vezha.test";
+    faults.cut();
+
+    let refused = login_with(
+        &built,
+        "attacker@vezha.test",
+        &TokenSpec::verified(outsider),
+    )
+    .await;
+    assert_invalid_credentials(&refused, "a mismatch with no database");
+
+    let failed = login_with(&built, outsider, &TokenSpec::user(outsider)).await;
+    assert!(
+        failed.status.is_server_error(),
+        "the sync cannot run: {} {}",
+        failed.status,
+        failed.text()
+    );
+    assert!(failed.header_all("set-cookie").is_empty());
+    assert!(
+        !failed.text().contains("accessToken") && !failed.text().contains("access_token"),
+        "no token: {}",
+        failed.text()
+    );
+
+    faults.restore();
+    let accepted = login_with(&built, outsider, &TokenSpec::user(outsider)).await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
 }
 
 // ---------------------------------------------------------------------------------------------
