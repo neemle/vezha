@@ -28,7 +28,7 @@ fn fresh(request: TestRequest) -> TestRequest {
 }
 
 fn code(response: &HttpResponse) -> String {
-    response.json()["code"].as_str().unwrap_or("").to_string()
+    crate::characterization::code_of(response).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------

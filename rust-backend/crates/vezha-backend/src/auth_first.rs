@@ -60,7 +60,7 @@ const EXTRACTOR_REFUSALS: [StatusCode; 5] = [
 ];
 
 /// The bodies of `WebSocketUpgradeRejection` (axum 0.8): a request that is not a handshake.
-const UPGRADE_REFUSALS: [&str; 6] = [
+pub(crate) const UPGRADE_REFUSALS: [&str; 6] = [
     "Request method must be `GET`",
     "Connection header did not include 'upgrade'",
     "`Upgrade` header did not include 'websocket'",
@@ -197,12 +197,20 @@ fn credentials_of(headers: &HeaderMap) -> HeaderMap {
 /// the framework. Together with the mark below it is the ONE definition of "an extractor
 /// refusal".
 fn is_framework_text_refusal(response: &Response) -> bool {
-    EXTRACTOR_REFUSALS.contains(&response.status())
-        && response
+    is_framework_text_refusal_of(
+        response.status(),
+        response
             .headers()
             .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/plain"))
+            .and_then(|value| value.to_str().ok()),
+    )
+}
+
+/// [`is_framework_text_refusal`] as a pure function of the two facts it reads, so that the tests
+/// ask the same question of an `HttpResponse` as the layers ask of a `Response`.
+pub(crate) fn is_framework_text_refusal_of(status: StatusCode, content_type: Option<&str>) -> bool {
+    EXTRACTOR_REFUSALS.contains(&status)
+        && content_type.is_some_and(|value| value.starts_with("text/plain"))
 }
 
 /// An extractor refusal: the framework text (above), or (VEZHA-189) the 400 of `ApiPath` (a path
@@ -263,6 +271,27 @@ pub(crate) async fn authenticate_before_extractor_errors(
     }
 }
 
+/// The envelope a framework rejection of `status` is given, as `(code, fixed text)`: a pure table
+/// (VEZHA-64 (6)); `None` for a status the layer leaves alone (a 413 and a 426 keep the
+/// framework's text). The tests read the same table, never a copy of the three codes.
+pub(crate) const fn rejection_envelope(status: StatusCode) -> Option<(u64, &'static str)> {
+    match status {
+        StatusCode::BAD_REQUEST => Some((
+            crate::codes::ERR_REQUEST_REJECTED_BAD_REQUEST,
+            "the request could not be read",
+        )),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => Some((
+            crate::codes::ERR_REQUEST_REJECTED_MEDIA_TYPE,
+            "unsupported content type",
+        )),
+        StatusCode::UNPROCESSABLE_ENTITY => Some((
+            crate::codes::ERR_REQUEST_REJECTED_UNPROCESSABLE,
+            "the request body does not fit the route",
+        )),
+        _ => None,
+    }
+}
+
 /// VEZHA-64 (6): the ONE place that gives a framework rejection (a `text/plain` 400, 415 or 422
 /// of the `Json`, `Query` or `Path` extractor, left as it is by the layer above for a caller who
 /// has a credential) the JSON `{code, error}` envelope of every other answer, with a fixed code
@@ -272,20 +301,8 @@ pub(crate) async fn authenticate_before_extractor_errors(
 /// revert: remove this layer from `build_router`.
 pub(crate) async fn envelope_extractor_refusals(request: Request, next: Next) -> Response {
     let response = next.run(request).await;
-    let (code, message) = match response.status() {
-        StatusCode::BAD_REQUEST => (
-            crate::codes::ERR_REQUEST_REJECTED_BAD_REQUEST,
-            "the request could not be read",
-        ),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => (
-            crate::codes::ERR_REQUEST_REJECTED_MEDIA_TYPE,
-            "unsupported content type",
-        ),
-        StatusCode::UNPROCESSABLE_ENTITY => (
-            crate::codes::ERR_REQUEST_REJECTED_UNPROCESSABLE,
-            "the request body does not fit the route",
-        ),
-        _ => return response,
+    let Some((code, message)) = rejection_envelope(response.status()) else {
+        return response;
     };
     // The framework text only: the marked JSON 400 of `ApiPath` (VEZHA-189) is already the
     // envelope of `parse_uuid` (`0x00FF0006`) and passes through untouched.

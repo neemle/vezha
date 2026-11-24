@@ -15,23 +15,23 @@ use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Response};
 use tower::ServiceExt;
 
-use crate::auth_first::envelope_extractor_refusals;
+use crate::auth_first::{UPGRADE_REFUSALS, envelope_extractor_refusals};
 use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use crate::oidc_stub::TokenSpec;
 use crate::path_rejection::ExtractorRefusal;
 
 const VALID_ID: &str = "00000000-0000-4000-8000-0000000000aa";
 
-/// The five upgrade-extractor texts that go with a 400, and the one that goes with a 426.
+/// The five upgrade-extractor texts that go with a 400, and the one that goes with a 426: the
+/// production table (`auth_first::UPGRADE_REFUSALS`, whose last entry is the 426's), not a copy.
 const UPGRADE_400: [&str; 5] = [
-    "Request method must be `GET`",
-    "Connection header did not include 'upgrade'",
-    "`Upgrade` header did not include 'websocket'",
-    "`Sec-WebSocket-Version` header did not include '13'",
-    "`Sec-WebSocket-Key` header missing",
+    UPGRADE_REFUSALS[0],
+    UPGRADE_REFUSALS[1],
+    UPGRADE_REFUSALS[2],
+    UPGRADE_REFUSALS[3],
+    UPGRADE_REFUSALS[4],
 ];
-const UPGRADE_426: &str =
-    "WebSocket request couldn't be upgraded since no upgrade state was present";
+const UPGRADE_426: &str = UPGRADE_REFUSALS[5];
 
 // ---------------------------------------------------------------------------
 // The layer alone
@@ -340,8 +340,7 @@ fn json_of(answer: &HttpResponse) -> serde_json::Value {
 
 async fn as_user(app: &TestApp, request: TestRequest) -> HttpResponse {
     let user = app.stub.mint(&TokenSpec::user("user@vezha.test"));
-    app.fetch(request.bearer(&user).client_ip(&next_client_ip()))
-        .await
+    app.fetch(request.bearer_fresh(&user)).await
 }
 
 #[tokio::test]
@@ -391,9 +390,7 @@ async fn the_envelope_is_given_to_query_refusals_too() {
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let r = app
         .fetch(
-            TestRequest::new("GET", "/api/platform-admin/customers?page=-1")
-                .bearer(&admin)
-                .client_ip(&next_client_ip()),
+            TestRequest::new("GET", "/api/platform-admin/customers?page=-1").bearer_fresh(&admin),
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
@@ -489,9 +486,7 @@ async fn a_head_request_gets_the_envelope_status_and_type_and_no_body() {
     let admin = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let r = app
         .fetch(
-            TestRequest::new("HEAD", "/api/platform-admin/customers?page=-1")
-                .bearer(&admin)
-                .client_ip(&next_client_ip()),
+            TestRequest::new("HEAD", "/api/platform-admin/customers?page=-1").bearer_fresh(&admin),
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
@@ -545,11 +540,7 @@ async fn the_upgrade_refusals_on_a_streaming_route_stay_text_for_a_valid_caller(
     let path = format!("/api/clusters/{VALID_ID}/servers/{VALID_ID}/terminal");
     // not a handshake at all: 400 with the upgrade extractor's text
     let r = app
-        .fetch(
-            TestRequest::new("GET", &path)
-                .bearer(&admin)
-                .client_ip(&next_client_ip()),
-        )
+        .fetch(TestRequest::new("GET", &path).bearer_fresh(&admin))
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(
@@ -561,23 +552,13 @@ async fn the_upgrade_refusals_on_a_streaming_route_stay_text_for_a_valid_caller(
     assert_eq!(r.text(), "Connection header did not include 'upgrade'");
     // a handshake missing its key: 400 with that text
     let r = app
-        .fetch(
-            handshake(&path, Some("sec-websocket-key"))
-                .bearer(&admin)
-                .client_ip(&next_client_ip()),
-        )
+        .fetch(handshake(&path, Some("sec-websocket-key")).bearer_fresh(&admin))
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.text(), "`Sec-WebSocket-Key` header missing");
     // a whole handshake that no connection can be upgraded for (the in-process router has no
     // upgrade state): 426, the 426 is no converted status
-    let r = app
-        .fetch(
-            handshake(&path, None)
-                .bearer(&admin)
-                .client_ip(&next_client_ip()),
-        )
-        .await;
+    let r = app.fetch(handshake(&path, None).bearer_fresh(&admin)).await;
     assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{}", r.text());
     assert_eq!(r.text(), UPGRADE_426);
 }

@@ -18,22 +18,13 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 
+use crate::auth_first::UPGRADE_REFUSALS;
 use crate::characterization::inventory_routes;
 use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use crate::oidc_stub::{JwksMode, TokenSpec, UserinfoMode};
 
 const ID: &str = "00000000-0000-4000-8000-0000000000aa";
 const BAD_ID: &str = "not-a-uuid";
-
-/// The refusals of the upgrade extractor (axum 0.8): protocol answers that name nothing.
-const UPGRADE_TEXTS: [&str; 6] = [
-    "Request method must be `GET`",
-    "Connection header did not include 'upgrade'",
-    "`Upgrade` header did not include 'websocket'",
-    "`Sec-WebSocket-Version` header did not include '13'",
-    "`Sec-WebSocket-Key` header missing",
-    "WebSocket request couldn't be upgraded since no upgrade state was present",
-];
 
 fn is_public(method: &str, path: &str) -> bool {
     method == "FALLBACK"
@@ -73,23 +64,15 @@ fn authenticated_paths() -> Vec<String> {
 fn leaks(answer: &HttpResponse) -> bool {
     (answer.status.is_client_error() || answer.status.is_server_error())
         && !answer.body.is_empty()
-        && answer
-            .header("content-type")
-            .is_some_and(|value| value.starts_with("text/plain"))
-        && !UPGRADE_TEXTS.contains(&answer.text().as_str())
+        && answer.is_plain_text()
+        && !UPGRADE_REFUSALS.contains(&answer.text().as_str())
 }
 
 /// An extractor's refusal as a caller with a credential sees it: the framework's text (the 413
 /// and the upgrade refusals stay as they are) or, since VEZHA-64 (6), the JSON envelope with
-/// one of the three fixed codes.
+/// one of the three fixed codes. Both halves are the production definitions (`auth_first`).
 fn is_text_refusal(answer: &HttpResponse) -> bool {
-    answer.status.is_client_error()
-        && (answer
-            .header("content-type")
-            .is_some_and(|value| value.starts_with("text/plain"))
-            || ["0x00FF0011", "0x00FF0012", "0x00FF0013"]
-                .iter()
-                .any(|code| answer.text().contains(code)))
+    answer.is_framework_text_refusal() || answer.is_rejection_envelope()
 }
 
 /// (VEZHA-189) The refusal of a path parameter that is no uuid, for a valid caller: the fixed JSON
@@ -506,11 +489,7 @@ async fn the_query_refusal_of_the_streaming_routes_is_answered_first_too() {
         }
 
         let authenticated = app
-            .fetch(
-                TestRequest::new("GET", &uri)
-                    .bearer(&token)
-                    .client_ip(&next_client_ip()),
-            )
+            .fetch(TestRequest::new("GET", &uri).bearer_fresh(&token))
             .await;
         assert!(
             is_text_refusal(&authenticated),
@@ -755,11 +734,7 @@ async fn a_long_extractor_text_on_an_upgrade_route_is_not_cut_for_a_valid_token(
         ),
     ] {
         let answer = app
-            .fetch(
-                TestRequest::new("GET", &path)
-                    .bearer(&token)
-                    .client_ip(&next_client_ip()),
-            )
+            .fetch(TestRequest::new("GET", &path).bearer_fresh(&token))
             .await;
         // whatever the extractor said, a valid caller gets all of it
         if path.contains(&format!("/servers/{long}/")) {
@@ -873,9 +848,7 @@ async fn a_same_origin_upgrade_is_not_taken_for_a_foreign_one_by_the_layer() {
         assert_eq!(anonymous.json()["code"], code, "{route}");
         let valid = app
             .fetch(same_origin(
-                TestRequest::new("GET", &path)
-                    .bearer(&token)
-                    .client_ip(&next_client_ip()),
+                TestRequest::new("GET", &path).bearer_fresh(&token),
             ))
             .await;
         assert!(
@@ -937,8 +910,7 @@ async fn db_a_blocked_or_deleted_account_keeps_the_text_of_the_extractor() {
         let query = app
             .fetch(
                 TestRequest::new("GET", "/api/platform-admin/customers?page=-1")
-                    .bearer(&token)
-                    .client_ip(&next_client_ip()),
+                    .bearer_fresh(&token),
             )
             .await;
         assert!(is_text_refusal(&query), "{} {}", query.status, query.text());

@@ -327,6 +327,11 @@ pub(crate) fn throttle_key(address: &str) -> String {
     }
 }
 
+/// The bucket a request without a resolved address is counted in: every such request shares it
+/// (VEZHA-64 (5): the login throttle fails CLOSED, a caller that cannot be told apart is not
+/// exempt). The sibling of [`throttle_key`]: the two are the only keys the throttle uses.
+pub(crate) const UNKNOWN_THROTTLE_KEY: &str = "unknown";
+
 /// The value of `TRUSTED_PROXY_COUNT`: unset or blank is 0; otherwise a whole number from 0 to
 /// [`MAX_TRUSTED_PROXY_COUNT`]. Anything else is an error: a typo that silently became 0 (or a
 /// huge hop count) would change who is trusted without anyone noticing.

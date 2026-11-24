@@ -121,11 +121,7 @@ async fn a_valid_caller_gets_the_fixed_400_on_every_converted_route() {
         ] {
             let path = concrete(&template, bad);
             let answer = app
-                .fetch(
-                    TestRequest::new(&method, &path)
-                        .bearer(&token)
-                        .client_ip(&next_client_ip()),
-                )
+                .fetch(TestRequest::new(&method, &path).bearer_fresh(&token))
                 .await;
             assert!(
                 is_fixed_400(&answer),
@@ -203,11 +199,7 @@ async fn an_unknown_valid_id_is_not_taken_for_a_malformed_one() {
     for (method, template) in converted_routes() {
         let path = concrete(&template, "00000000-0000-4000-8000-00000000dead");
         let answer = app
-            .fetch(
-                TestRequest::new(&method, &path)
-                    .bearer(&token)
-                    .client_ip(&next_client_ip()),
-            )
+            .fetch(TestRequest::new(&method, &path).bearer_fresh(&token))
             .await;
         assert!(!is_fixed_400(&answer), "{method} {path}: {}", answer.text());
         assert_ne!(
@@ -281,9 +273,7 @@ async fn apipath_and_parse_uuid_agree_on_every_spelling_of_an_id() {
             .as_deref()
             .is_some_and(|text| Uuid::parse_str(text).is_ok());
         let fetch = |path: String| {
-            let request = TestRequest::new("GET", &path)
-                .bearer(&token)
-                .client_ip(&next_client_ip());
+            let request = TestRequest::new("GET", &path).bearer_fresh(&token);
             app.fetch(request)
         };
         let api_path = fetch(format!("/api/clusters/{ID}/servers/{spelling}/services")).await;
@@ -357,11 +347,7 @@ async fn odd_segments_are_the_fixed_400_or_a_route_miss_and_never_a_parser_text(
     ] {
         let path = format!("/api/clusters/{ID}/servers/{server}/services");
         let answer = app
-            .fetch(
-                TestRequest::new("GET", &path)
-                    .bearer(&token)
-                    .client_ip(&next_client_ip()),
-            )
+            .fetch(TestRequest::new("GET", &path).bearer_fresh(&token))
             .await;
         assert!(
             is_fixed_400(&answer) || answer.status == StatusCode::NOT_FOUND,
@@ -455,11 +441,7 @@ async fn invalid_utf8_in_a_string_segment_of_a_converted_route_is_the_same_fixed
                 .collect::<Vec<_>>()
                 .join("/");
             let valid = app
-                .fetch(
-                    TestRequest::new(&method, &path)
-                        .bearer(&token)
-                        .client_ip(&next_client_ip()),
-                )
+                .fetch(TestRequest::new(&method, &path).bearer_fresh(&token))
                 .await;
             assert!(
                 is_fixed_400(&valid),
@@ -598,11 +580,7 @@ async fn text_refusals_of_the_other_routes(bad: &str) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join("/");
             let answer = app
-                .fetch(
-                    TestRequest::new(&method, &path)
-                        .bearer(&token)
-                        .client_ip(&next_client_ip()),
-                )
+                .fetch(TestRequest::new(&method, &path).bearer_fresh(&token))
                 .await;
             driven += 1;
             // a 400 of the path extractor (a missing or ill-typed JSON body is 415 / 422, the
@@ -651,11 +629,7 @@ async fn the_routes_that_parse_the_id_themselves_answer_json_to_invalid_utf8() {
     let app = TestApp::in_memory().await;
     let token = app.stub.mint(&TokenSpec::user("qa189g@vezha.test"));
     let answer = app
-        .fetch(
-            TestRequest::new("GET", "/api/clusters/%FF/members")
-                .bearer(&token)
-                .client_ip(&next_client_ip()),
-        )
+        .fetch(TestRequest::new("GET", "/api/clusters/%FF/members").bearer_fresh(&token))
         .await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
     assert_eq!(answer.header("content-type"), Some("application/json"));

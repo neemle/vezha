@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 
 use crate::characterization::assert_clean_environment;
-use crate::client_ip::RESOLVED_HEADER;
+use crate::client_ip::{RESOLVED_HEADER, UNKNOWN_THROTTLE_KEY};
 use crate::http_harness::{TestApp, TestRequest, next_client_ip};
 use crate::oidc_stub::{TokenMode, TokenSpec};
 use crate::{
-    AUTH_RATE_LIMIT_MAX_ENTRIES, AUTH_RATE_LIMIT_WINDOW, AUTH_RATE_UNKNOWN_CLIENT, ApiError,
-    AuthRateBucket, auth_rate_limit_allowance, auth_rate_limit_check, enforce_auth_rate_limit,
+    AUTH_RATE_LIMIT_MAX_ENTRIES, AUTH_RATE_LIMIT_WINDOW, ApiError, AuthRateBucket,
+    auth_rate_limit_allowance, auth_rate_limit_check, enforce_auth_rate_limit,
 };
 
 type Map = HashMap<(&'static str, String), AuthRateBucket>;
@@ -78,7 +78,7 @@ fn the_window_is_five_seconds_and_the_unknown_bucket_is_named_unknown() {
     // the numbers the tests below are built on (a change of either is a conscious decision)
     assert_eq!(AUTH_RATE_LIMIT_WINDOW, Duration::from_secs(5));
     assert_eq!(AUTH_RATE_LIMIT_MAX_ENTRIES, 10_000);
-    assert_eq!(AUTH_RATE_UNKNOWN_CLIENT, "unknown");
+    assert_eq!(UNKNOWN_THROTTLE_KEY, "unknown");
 }
 
 // ---------------------------------------------------------------------------
@@ -381,7 +381,7 @@ fn a_request_without_an_address_is_counted_in_one_shared_bucket_not_let_through(
     let map = crate::auth_rate_limit_map()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    assert!(map.contains_key(&("qa64b-no-address", AUTH_RATE_UNKNOWN_CLIENT.to_string())));
+    assert!(map.contains_key(&("qa64b-no-address", UNKNOWN_THROTTLE_KEY.to_string())));
 }
 
 #[test]

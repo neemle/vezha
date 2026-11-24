@@ -394,11 +394,7 @@ async fn an_expired_token_is_no_credential_for_a_malformed_request_either() {
         .stub
         .mint(&TokenSpec::user("expired@vezha.test").expired());
     let me = app
-        .fetch(
-            TestRequest::new("GET", "/api/auth/me")
-                .bearer(&expired)
-                .client_ip(&next_client_ip()),
-        )
+        .fetch(TestRequest::new("GET", "/api/auth/me").bearer_fresh(&expired))
         .await;
     let answer = app
         .fetch(
@@ -430,11 +426,7 @@ async fn the_marked_path_400_passes_the_envelope_layer_untouched() {
     let user = app.stub.mint(&TokenSpec::user("user@vezha.test"));
     let uri = format!("/api/clusters/{VALID_ID}/servers/{BAD_ID}/services");
     let answer = app
-        .fetch(
-            TestRequest::new("GET", &uri)
-                .bearer(&user)
-                .client_ip(&next_client_ip()),
-        )
+        .fetch(TestRequest::new("GET", &uri).bearer_fresh(&user))
         .await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text());
     assert_eq!(answer.header("content-type"), Some("application/json"));
@@ -497,9 +489,7 @@ async fn an_authenticated_caller_keeps_the_answer_of_the_extractor() {
     );
     let answer = app
         .fetch(
-            TestRequest::new("GET", "/api/platform-admin/customers?page=-1")
-                .bearer(&admin)
-                .client_ip(&next_client_ip()),
+            TestRequest::new("GET", "/api/platform-admin/customers?page=-1").bearer_fresh(&admin),
         )
         .await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);

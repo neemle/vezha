@@ -80,7 +80,7 @@ pub(crate) fn path_rejection_error(rejection: &PathRejection) -> ApiError {
     if rejection.status() == StatusCode::BAD_REQUEST {
         // the parser's wording is for the log only (VEZHA-189 TL), never for the response
         debug!(rejection = %rejection.body_text(), "a path parameter was refused");
-        ApiError::bad_request(0x00FF0006, INVALID_PATH_PARAMETER_TEXT)
+        ApiError::bad_request(crate::codes::ERR_INVALID_UUID, INVALID_PATH_PARAMETER_TEXT)
     } else {
         error!(rejection = %rejection.body_text(), "the path extractor does not fit its route");
         ApiError::internal(

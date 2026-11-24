@@ -2694,6 +2694,27 @@ pub(crate) fn code_of(response: &HttpResponse) -> Option<String> {
     response.json()["code"].as_str().map(str::to_string)
 }
 
+/// `(status, code, error text)` of an error envelope; `-` for a field the body does not have
+/// (BERSERK run 2 stage 3: written once here, it was `answer` in `qa151` and `text_of` in `qa198`).
+pub(crate) fn status_code_text(
+    response: &HttpResponse,
+) -> (axum::http::StatusCode, String, String) {
+    let json = response.json();
+    (
+        response.status,
+        json["code"].as_str().unwrap_or("-").to_string(),
+        json["error"].as_str().unwrap_or("-").to_string(),
+    )
+}
+
+/// The number of rows of `audit_log` (a probe connection): what a refusal must leave unchanged.
+pub(crate) async fn audit_log_rows(built: &Built) -> usize {
+    scalar(built, "SELECT count(*)::text FROM audit_log")
+        .await
+        .parse()
+        .expect("a count")
+}
+
 // ---------------------------------------------------------------------------
 // The route inventory adapter and the shared guards
 // ---------------------------------------------------------------------------

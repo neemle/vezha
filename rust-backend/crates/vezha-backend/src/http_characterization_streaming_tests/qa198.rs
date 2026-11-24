@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use axum::http::StatusCode;
 
 use super::*;
+use crate::characterization::{audit_log_rows, status_code_text};
 use crate::http_harness::TestRequest;
 
 const BASE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/services";
@@ -28,22 +29,6 @@ const SERVICE_AUDIT_ACTIONS: &str = "SELECT count(*)::text FROM audit_log WHERE 
 
 fn service(name: &str, action: &str) -> String {
     format!("{BASE}/{name}/{action}")
-}
-
-async fn total_rows(built: &Built) -> usize {
-    scalar(built, "SELECT count(*)::text FROM audit_log")
-        .await
-        .parse()
-        .unwrap()
-}
-
-fn text_of(response: &crate::http_harness::HttpResponse) -> (StatusCode, String, String) {
-    let json = response.json();
-    (
-        response.status,
-        json["code"].as_str().unwrap_or("-").to_string(),
-        json["error"].as_str().unwrap_or("-").to_string(),
-    )
 }
 
 /// What every call below must answer, as `(who, path, status, code)`; `None` is anonymous.
@@ -85,10 +70,10 @@ async fn the_501_comes_after_every_gate_and_before_the_agent_and_the_audit_row()
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let agent = built.agent.as_ref().unwrap();
     let mark = agent.mark();
-    let seeded = total_rows(&built).await;
+    let seeded = audit_log_rows(&built).await;
     for (label, who, path, status, code) in gate_cells() {
         let response = call(&built, who, "POST", &path, None).await;
-        let (got, got_code, text) = text_of(&response);
+        let (got, got_code, text) = status_code_text(&response);
         assert_eq!(got, status, "{label}: {path}: {text}");
         if code != "*" {
             assert_eq!(got_code, code, "{label}: {text}");
@@ -103,7 +88,7 @@ async fn the_501_comes_after_every_gate_and_before_the_agent_and_the_audit_row()
     }
     // nothing was written, by any cell, and nothing reached the agent's stream
     assert_eq!(scalar(&built, SERVICE_AUDIT_ACTIONS).await, "0");
-    assert_eq!(total_rows(&built).await, seeded, "no audit row at all");
+    assert_eq!(audit_log_rows(&built).await, seeded, "no audit row at all");
     let commands: Vec<_> = sent_since(agent, mark)
         .into_iter()
         .filter(|received| matches!(received, Received::Command { .. }))
@@ -122,7 +107,7 @@ async fn the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_
     )
     .await;
     let nats = built.nats.as_ref().unwrap();
-    let seeded = total_rows(&built).await;
+    let seeded = audit_log_rows(&built).await;
     for action in ["start", "stop", "restart"] {
         for who in [Who::Manager, Who::ClusterAdmin, Who::Owner, Who::Admin] {
             let response = call(
@@ -166,7 +151,7 @@ async fn the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_
         "nothing was published to the relay: {:?}",
         nats.published_on("vezha.cmd.")
     );
-    assert_eq!(total_rows(&built).await, seeded, "no audit row at all");
+    assert_eq!(audit_log_rows(&built).await, seeded, "no audit row at all");
 }
 
 #[tokio::test]
@@ -175,7 +160,7 @@ async fn head_and_options_on_the_service_control_route_are_not_the_501_and_send_
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let agent = built.agent.as_ref().unwrap();
     let mark = agent.mark();
-    let seeded = total_rows(&built).await;
+    let seeded = audit_log_rows(&built).await;
     let path = built
         .fixture
         .as_ref()
@@ -205,7 +190,7 @@ async fn head_and_options_on_the_service_control_route_are_not_the_501_and_send_
             response.status
         );
     }
-    assert_eq!(total_rows(&built).await, seeded);
+    assert_eq!(audit_log_rows(&built).await, seeded);
     assert!(
         sent_since(agent, mark)
             .iter()

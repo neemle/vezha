@@ -35,6 +35,7 @@ use axum::http::StatusCode;
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::characterization::{audit_log_rows, status_code_text};
 use crate::grpc_modes::AGENT_STUCK_ERROR;
 use crate::http_harness::HttpResponse;
 use crate::remote_action_audit_tests::{ALLOWED_WITHOUT_ROW, AUDITED, Writer};
@@ -188,23 +189,6 @@ fn the_service_control_route_is_not_in_the_matrix_because_it_reaches_no_agent() 
     assert!(!command_handlers().contains("control_service"));
 }
 
-/// `(status, code, error text)` of an answer.
-fn answer(response: &HttpResponse) -> (StatusCode, String, String) {
-    let json = response.json();
-    (
-        response.status,
-        json["code"].as_str().unwrap_or("-").to_string(),
-        json["error"].as_str().unwrap_or("-").to_string(),
-    )
-}
-
-async fn audit_rows(built: &Built) -> usize {
-    scalar(built, "SELECT count(*)::text FROM audit_log")
-        .await
-        .parse()
-        .unwrap()
-}
-
 async fn ask(built: &Built, row: &Row) -> HttpResponse {
     call(built, Some(Who::Owner), row.method, row.path, row.body).await
 }
@@ -212,9 +196,9 @@ async fn ask(built: &Built, row: &Row) -> HttpResponse {
 /// Every row answers `want` and leaves the audit table as it was.
 async fn every_row_answers(built: &Built, want: impl Fn(&str, &str) -> bool, status: StatusCode) {
     for row in rows() {
-        let before = audit_rows(built).await;
+        let before = audit_log_rows(built).await;
         let response = ask(built, &row).await;
-        let (got_status, code, text) = answer(&response);
+        let (got_status, code, text) = status_code_text(&response);
         assert_eq!(got_status, status, "{} {}: {}", row.method, row.path, text);
         assert!(
             want(&code, &text),
@@ -224,7 +208,7 @@ async fn every_row_answers(built: &Built, want: impl Fn(&str, &str) -> bool, sta
             row.handler
         );
         assert_eq!(
-            audit_rows(built).await,
+            audit_log_rows(built).await,
             before,
             "{} {}: a command that never left must leave no audit row",
             row.method,
@@ -279,9 +263,9 @@ async fn an_agent_that_stopped_reading_is_the_same_502_on_every_agent_command_ro
         tx.try_send(Ok(crate::proto::v1::ServerToAgent::default()))
             .expect("fill the channel");
         hub.register(server, tx).await;
-        let before = audit_rows(&built).await;
+        let before = audit_log_rows(&built).await;
         let response = ask(&built, &row).await;
-        let (status, code, text) = answer(&response);
+        let (status, code, text) = status_code_text(&response);
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{}: {text}", row.path);
         assert_eq!(code, "0x000D0012", "{}: {text}", row.path);
         assert_eq!(text, AGENT_STUCK_ERROR, "{}", row.path);
@@ -290,7 +274,7 @@ async fn an_agent_that_stopped_reading_is_the_same_502_on_every_agent_command_ro
             "{}: the stuck stream is still registered",
             row.path
         );
-        assert_eq!(audit_rows(&built).await, before, "{}", row.path);
+        assert_eq!(audit_log_rows(&built).await, before, "{}", row.path);
     }
 }
 
@@ -353,7 +337,7 @@ async fn through_the_timeout(
 async fn assert_timeout_audit(built: &Built, row: &Row, before: usize) {
     let expected = usize::from(row.audit.is_some());
     assert_eq!(
-        audit_rows(built).await,
+        audit_log_rows(built).await,
         before + expected,
         "{}: audit rows after a timeout",
         row.path
@@ -374,12 +358,12 @@ async fn a_silent_local_agent_is_the_same_504_on_every_waiting_route_and_the_upg
     let mut built = build_database_app(&SUITE, Env::AgentOnline, &dirs).await;
     let mut rx = built.agent_rx.take().expect("the held end of the agent");
     for row in rows() {
-        let before = audit_rows(&built).await;
+        let before = audit_log_rows(&built).await;
         if !row.waits {
             // fire and forget: accepted at once, the command is in the agent's channel
             let response = ask(&built, &row).await;
             assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text());
-            assert_eq!(audit_rows(&built).await, before, "{}", row.path);
+            assert_eq!(audit_log_rows(&built).await, before, "{}", row.path);
             continue;
         }
         let command_is_out = within("the command at the silent agent", STEP, async {
@@ -397,7 +381,7 @@ async fn a_silent_local_agent_is_the_same_504_on_every_waiting_route_and_the_upg
             }
         });
         let response = through_the_timeout(&built, &row, command_is_out).await;
-        let (status, code, text) = answer(&response);
+        let (status, code, text) = status_code_text(&response);
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}: {text}", row.path);
         assert_eq!(code, "0x000D0013", "{}: {text}", row.path);
         assert_eq!(text, "Command timed out", "{}", row.path);
@@ -412,7 +396,7 @@ async fn a_silent_relay_is_the_same_504_on_every_waiting_route_and_the_upgrade_p
     let built = build_database_app(&SUITE, Env::NatsAgentBinary, &dirs).await;
     let nats = built.nats.as_ref().unwrap();
     for row in rows() {
-        let before = audit_rows(&built).await;
+        let before = audit_log_rows(&built).await;
         let published = nats.published_on("vezha.cmd.").len();
         if !row.waits {
             let response = ask(&built, &row).await;
@@ -425,14 +409,14 @@ async fn a_silent_relay_is_the_same_504_on_every_waiting_route_and_the_upgrade_p
                 nats.published_on("vezha.cmd.")[published].reply.is_none(),
                 "fire and forget: no inbox"
             );
-            assert_eq!(audit_rows(&built).await, before, "{}", row.path);
+            assert_eq!(audit_log_rows(&built).await, before, "{}", row.path);
             continue;
         }
         let command_is_out = eventually("the command on the relay", || {
             nats.published_on("vezha.cmd.").len() > published
         });
         let response = through_the_timeout(&built, &row, command_is_out).await;
-        let (status, code, text) = answer(&response);
+        let (status, code, text) = status_code_text(&response);
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}: {text}", row.path);
         assert_eq!(code, "0x000D0015", "{}: {text}", row.path);
         assert_eq!(text, "Command timed out", "{}", row.path);
@@ -483,7 +467,7 @@ async fn the_three_remote_sockets_with_no_agent_open_and_end_at_once_and_leave_n
     // there is no 502 on these routes
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::AgentOffline, &dirs).await;
-    let seeded = audit_rows(&built).await;
+    let seeded = audit_log_rows(&built).await;
     let addr = built.socket().await.addr();
     for (name, path) in [
         ("terminal", TERMINAL),
@@ -528,7 +512,7 @@ async fn the_three_remote_sockets_with_no_agent_open_and_end_at_once_and_leave_n
     .parse::<usize>()
     .unwrap();
     assert_eq!(
-        audit_rows(&built).await,
+        audit_log_rows(&built).await,
         seeded + terminal,
         "no row beyond the terminal's own"
     );

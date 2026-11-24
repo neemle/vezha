@@ -3,7 +3,7 @@
   "info": {
     "title": "Vezha Business API",
     "version": "v1",
-    "description": "Monitoring platform API — cluster management, alert rules, incidents, notifications, and platform admin governance. Any route that reads the database answers 503 with a Retry-After header while the database cannot answer."
+    "description": "Monitoring platform API — cluster management, alert rules, incidents, notifications, and platform admin governance. Any route that reads the database answers 503 with a Retry-After header while the database cannot answer. A caller without a valid credential gets the 401 of the route before anything else. A request that a route cannot read answers the JSON error envelope, never the framework's text: 400 0x00FF0011 (a body, query or path that cannot be read), 415 0x00FF0012 (the content type is not the one the route reads) or 422 0x00FF0013 (the body is well-formed but does not fit the route), each with a fixed text; a path id that is no uuid is 400 0x00FF0006 'invalid uuid'. Routes that are not itemised below also answer: GET /metrics 403 0x000A0004 to a signed-in caller who is not a platform admin (the static scrape token passes); POST /api/auth/refresh-cookie, POST /api/auth/oidc-exchange and POST /api/auth/logout 429 0x00010013 when one address makes more than 20 requests in 5 seconds (login, register and refresh allow one per 5 seconds); GET /api/platform-admin/customers 400 0x00080096 when the from or to bound is not an RFC 3339 date-time."
   },
   "tags": [
     {"name": "Auth", "description": "OIDC token delegation endpoints"},
@@ -34,6 +34,10 @@
       }
     },
     "responses": {
+      "InvalidPathId": {
+        "description": "A path id is no uuid: code 0x00FF0006, text 'invalid uuid' (the same fixed answer for every route that takes an id). An anonymous caller gets the 401 of the route instead.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
       "ServiceUnavailable": {
         "description": "A dependency of the request (the database) cannot answer right now. Any route that reads the database can answer this; retry after the number of seconds in Retry-After. The code in the body names the cause (0x00090001: no database connection; 0x00010028: the account status cannot be read).",
         "headers": {
@@ -60,9 +64,11 @@
       },
       "RefreshRequest": {
         "type": "object",
-        "required": ["refreshToken"],
+        "description": "The token is read from refreshToken (the wire name of every client so far) or from refresh_token (the snake_case the other request fields use).",
+        "anyOf": [{"required": ["refreshToken"]}, {"required": ["refresh_token"]}],
         "properties": {
-          "refreshToken": {"type": "string"}
+          "refreshToken": {"type": "string"},
+          "refresh_token": {"type": "string"}
         }
       },
       "AuthResponse": {
@@ -1584,7 +1590,8 @@
         "tags": ["Services"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
-          "200": {"description": "Array of ServiceInfo", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ServiceInfoDto"}}}}}
+          "200": {"description": "Array of ServiceInfo", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ServiceInfoDto"}}}}},
+          "400": {"$ref": "#/components/responses/InvalidPathId"}
         }
       }
     },
@@ -1601,6 +1608,7 @@
         ],
         "responses": {
           "200": {"description": "Command result (not produced while the agent has no service control; see 501)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "400": {"description": "Code 0x00FF0006: a path id is no uuid ('invalid uuid'). Code 0x00030028: invalid service name. Code 0x00030020: the action is not start, stop or restart. Checked after the role, so a caller below Manager gets the 403 first.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "403": {"description": "Code 0x000B000A: Manager, Admin or Owner role required to control services and docker on a server. Code 0x0003001F: cannot control agent service (self-protection)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "501": {"description": "Code 0x00030030: service control is not implemented by the agent", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }

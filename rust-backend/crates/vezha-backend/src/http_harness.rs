@@ -90,6 +90,34 @@ impl HttpResponse {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
+    /// Is the body declared `text/plain` (what the framework writes for an extractor rejection;
+    /// every `ApiError` is `application/json`)?
+    pub(crate) fn is_plain_text(&self) -> bool {
+        self.header("content-type")
+            .is_some_and(|value| value.starts_with("text/plain"))
+    }
+
+    /// The question the VEZHA-94 / VEZHA-64 layers ask of a response ("is this a framework
+    /// extractor refusal?", `auth_first`), asked of this answer: the ONE definition, not a copy.
+    pub(crate) fn is_framework_text_refusal(&self) -> bool {
+        crate::auth_first::is_framework_text_refusal_of(self.status, self.header("content-type"))
+    }
+
+    /// The answer carries the VEZHA-64 envelope of an extractor refusal (a 4xx with one of the
+    /// codes of `auth_first::rejection_envelope`).
+    pub(crate) fn is_rejection_envelope(&self) -> bool {
+        let text = self.text();
+        self.status.is_client_error()
+            && [
+                StatusCode::BAD_REQUEST,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ]
+            .into_iter()
+            .filter_map(crate::auth_first::rejection_envelope)
+            .any(|(code, _)| text.contains(&format!("0x{code:08X}")))
+    }
+
     /// Every value of header `name`, in order (e.g. several `Set-Cookie`).
     pub(crate) fn header_all(&self, name: &str) -> Vec<&str> {
         self.headers
@@ -182,6 +210,12 @@ impl TestRequest {
     pub(crate) fn body_without_content_type(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = body.into();
         self
+    }
+
+    /// A bearer token from a client IP nobody used before (`.bearer(token)` and
+    /// `.client_ip(&next_client_ip())`, the pair the tests of the auth layers wrote out 35 times).
+    pub(crate) fn bearer_fresh(self, token: &str) -> Self {
+        self.bearer(token).client_ip(&next_client_ip())
     }
 
     /// Overrides the client IP (`X-Forwarded-For`).

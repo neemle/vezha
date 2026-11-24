@@ -74,6 +74,8 @@ mod auth_tests;
 #[cfg(test)]
 mod berserk2_s2a_tests;
 #[cfg(test)]
+mod berserk2_s3_tests;
+#[cfg(test)]
 mod berserk_s2g2_tests;
 #[cfg(test)]
 mod berserk_s2g2b_tests;
@@ -5499,23 +5501,39 @@ async fn open_regular_file(path: &Path) -> Option<(tokio::fs::File, u64)> {
     meta.is_file().then_some((file, meta.len()))
 }
 
+/// The files that may answer a download of `filename`, best first, as `(path, name served)`: the
+/// self-extracting `.sfx` (served as `<name>.sh`), then the raw binary. `None` for a name that is
+/// not a known agent binary: the whitelist is the only defence of the path, nothing else the
+/// caller sent reaches it. Pure (BERSERK run 2 stage 3: the path logic out of the IO).
+fn agent_download_candidates(base: &Path, filename: &str) -> Option<[(PathBuf, String); 2]> {
+    AGENT_BINARY_FILENAMES.contains(&filename).then(|| {
+        [
+            (
+                base.join(format!("{filename}.sfx")),
+                format!("{filename}.sh"),
+            ),
+            (base.join(filename), filename.to_string()),
+        ]
+    })
+}
+
 /// The unauthenticated download of an agent binary (VEZHA-225): the file is STREAMED, a chunk
 /// at a time, with its `Content-Length`; it is never read into memory as a whole (the binary is
 /// about 190 MB, and reading it per request let a few parallel requests cost the backend
 /// gigabytes).
 async fn agent_download_response(base: &Path, filename: &str) -> Response {
-    // Validate filename: only allow known agent binary names
-    if !AGENT_BINARY_FILENAMES.contains(&filename) {
+    // Only known agent binary names; the .sfx (self-extracting) first if present, else the raw one
+    let Some(candidates) = agent_download_candidates(base, filename) else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut found = None;
+    for (path, serve_name) in candidates {
+        if let Some(opened) = open_regular_file(&path).await {
+            found = Some((opened, serve_name));
+            break;
+        }
     }
-
-    // Serve .sfx (self-extracting) if available, otherwise raw binary
-    let sfx_path = base.join(format!("{filename}.sfx"));
-    let ((file, len), serve_name) = if let Some(opened) = open_regular_file(&sfx_path).await {
-        (opened, format!("{filename}.sh"))
-    } else if let Some(opened) = open_regular_file(&base.join(filename)).await {
-        (opened, filename.to_string())
-    } else {
+    let Some(((file, len), serve_name)) = found else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
@@ -5847,6 +5865,13 @@ async fn oidc_config(State(state): State<Arc<AppState>>) -> Json<OidcConfigRespo
     })
 }
 
+/// VEZHA-64 (3), as a pure function: is the e-mail the identity provider vouches for the one the
+/// caller named? Case-insensitive (ASCII, as the submitted e-mail is lower-cased), the vouched
+/// value trimmed; `submitted` is the caller's already trimmed and lower-cased e-mail.
+fn vouched_email_is_submitted(vouched: &str, submitted: &str) -> bool {
+    vouched.trim().eq_ignore_ascii_case(submitted)
+}
+
 async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResponse, ApiError> {
     let email = payload.email.trim().to_lowercase();
     if email.is_empty() || payload.password.trim().is_empty() {
@@ -5869,8 +5894,11 @@ async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResp
     // mismatch (case-insensitive) is refused exactly like bad credentials, before anything is
     // stored or any invitation is accepted for the other identity.
     let profile = fetch_oidc_profile(oidc, &token_response.access_token).await?;
-    if !profile.email.trim().eq_ignore_ascii_case(&submitted_email) {
-        return Err(ApiError::unauthorized(0x00010019, "invalid credentials"));
+    if !vouched_email_is_submitted(&profile.email, &submitted_email) {
+        return Err(ApiError::unauthorized(
+            codes::ERR_INVALID_CREDENTIALS,
+            "invalid credentials",
+        ));
     }
     let user = ensure_oidc_user_for_profile(
         state,
@@ -6214,7 +6242,10 @@ async fn exchange_oidc_token(
 
     let status = response.status();
     if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::unauthorized(0x00010019, invalid_message));
+        return Err(ApiError::unauthorized(
+            codes::ERR_INVALID_CREDENTIALS,
+            invalid_message,
+        ));
     }
     if !status.is_success() {
         let _ = response.text().await;
@@ -17021,10 +17052,6 @@ fn auth_rate_limit_map()
     AUTH_RATE_LIMIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// The bucket a request without a resolved address is counted in: every such request shares it
-/// (VEZHA-64 (5): the limiter fails CLOSED, a caller that cannot be told apart is not exempt).
-const AUTH_RATE_UNKNOWN_CLIENT: &str = "unknown";
-
 /// Requests one client may make per [`AUTH_RATE_LIMIT_WINDOW`] on `route`. The password-bearing
 /// routes (`login`, `register`, `refresh`) keep the one request per window. The three cookie-flow
 /// routes added by VEZHA-64 (`refresh-cookie`, `oidc-exchange`, `logout`) take a burst: several
@@ -17053,7 +17080,7 @@ fn auth_rate_limit_allowance(route: &str) -> u32 {
 fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
     let client = match extract_client_ip(headers) {
         Some(ip) => client_ip::throttle_key(&ip),
-        None => AUTH_RATE_UNKNOWN_CLIENT.to_string(),
+        None => client_ip::UNKNOWN_THROTTLE_KEY.to_string(),
     };
     let mut map = match auth_rate_limit_map().lock() {
         Ok(g) => g,
@@ -17099,7 +17126,7 @@ fn auth_rate_limit_check(
         Some((opened, count)) if now.duration_since(*opened) < AUTH_RATE_LIMIT_WINDOW => {
             if *count >= allowance {
                 return Err(ApiError::too_many_requests(
-                    0x00010013,
+                    codes::ERR_AUTH_RATE_LIMITED,
                     "rate limit: try again in a few seconds",
                 ));
             }
@@ -18545,7 +18572,8 @@ fn is_valid_ip_policy(policy: &str) -> bool {
 }
 
 fn parse_uuid(value: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(value).map_err(|_| ApiError::bad_request(0x00FF0006, "invalid uuid"))
+    Uuid::parse_str(value)
+        .map_err(|_| ApiError::bad_request(codes::ERR_INVALID_UUID, "invalid uuid"))
 }
 
 fn parse_optional_datetime(input: Option<&str>) -> Result<Option<Timestamp>, ApiError> {
@@ -21086,9 +21114,17 @@ async fn upgrade_agent(
         let subject = format!("vezha.cmd.{server_id}");
         nats_auth::publish(nats, subject, bytes)
             .await
-            .map_err(|e| agent_transport_error(0x000D000B, format!("NATS publish: {e}")))?;
+            .map_err(|e| {
+                agent_transport_error(
+                    codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
+                    format!("NATS publish: {e}"),
+                )
+            })?;
     } else {
-        return Err(agent_transport_error(0x000D0011, "Agent not connected"));
+        return Err(agent_transport_error(
+            codes::ERR_AGENT_NOT_CONNECTED,
+            "Agent not connected",
+        ));
     }
 
     Ok((
@@ -21179,7 +21215,10 @@ async fn execute_agent_command(
     if let Some(nats) = &state.nats_client {
         return execute_command_via_nats(nats, server_id, cmd_type, params).await;
     }
-    Err(agent_transport_error(0x000D0011, "Agent not connected"))
+    Err(agent_transport_error(
+        codes::ERR_AGENT_NOT_CONNECTED,
+        "Agent not connected",
+    ))
 }
 
 async fn execute_agent_command_local(
@@ -21219,33 +21258,18 @@ async fn execute_agent_command_local(
 /// code and the text) is unaffected.
 fn hub_command_error(e: String) -> ApiError {
     if e.contains("not connected") {
-        ApiError {
-            status: StatusCode::BAD_GATEWAY,
-            code: 0x000D0012,
-            message: e,
-            retry_after: None,
-        }
+        ApiError::bad_gateway(codes::ERR_AGENT_HUB_NOT_CONNECTED, e)
     } else if e.contains("timed out") {
-        ApiError {
-            status: StatusCode::GATEWAY_TIMEOUT,
-            code: 0x000D0013,
-            message: e,
-            retry_after: None,
-        }
+        ApiError::gateway_timeout(codes::ERR_AGENT_COMMAND_TIMED_OUT, e)
     } else {
-        agent_transport_error(0x000D0008, e)
+        agent_transport_error(codes::ERR_AGENT_SEND_FAILED, e)
     }
 }
 
 /// A transport failure toward an agent (VEZHA-151): 502, with the code and the text of the call
 /// site. Never a 500: the backend itself did not fail, the way to the agent did.
 fn agent_transport_error(code: u64, message: impl Into<String>) -> ApiError {
-    ApiError {
-        status: StatusCode::BAD_GATEWAY,
-        code,
-        message: message.into(),
-        retry_after: None,
-    }
+    ApiError::bad_gateway(code, message)
 }
 
 async fn execute_command_via_nats(
@@ -21255,16 +21279,21 @@ async fn execute_command_via_nats(
     params: HashMap<String, String>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let inbox = nats.new_inbox();
-    let mut sub = nats
-        .subscribe(inbox.clone())
-        .await
-        .map_err(|e| agent_transport_error(0x000D0009, format!("NATS subscribe: {e}")))?;
+    let mut sub = nats.subscribe(inbox.clone()).await.map_err(|e| {
+        agent_transport_error(
+            codes::ERR_AGENT_RELAY_SUBSCRIBE_FAILED,
+            format!("NATS subscribe: {e}"),
+        )
+    })?;
 
     // Use a closure so that early-return errors still unsubscribe.
     let result = async {
-        nats.flush()
-            .await
-            .map_err(|e| agent_transport_error(0x000D000A, format!("NATS flush: {e}")))?;
+        nats.flush().await.map_err(|e| {
+            agent_transport_error(
+                codes::ERR_AGENT_RELAY_FLUSH_FAILED,
+                format!("NATS flush: {e}"),
+            )
+        })?;
         let payload = serde_json::json!({
             "command_type": cmd_type,
             "params": params,
@@ -21273,7 +21302,12 @@ async fn execute_command_via_nats(
         let subject = format!("vezha.cmd.{server_id}");
         nats_auth::publish_with_reply(nats, subject, inbox, bytes)
             .await
-            .map_err(|e| agent_transport_error(0x000D000B, format!("NATS publish: {e}")))?;
+            .map_err(|e| {
+                agent_transport_error(
+                    codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
+                    format!("NATS publish: {e}"),
+                )
+            })?;
         let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
         loop {
             let result = tokio::time::timeout_at(deadline, sub.next()).await;
@@ -21287,18 +21321,14 @@ async fn execute_command_via_nats(
                         None => continue,
                     }
                 }
-                Ok(None) => Err(ApiError {
-                    status: StatusCode::BAD_GATEWAY,
-                    code: 0x000D0014,
-                    message: "Agent not connected".into(),
-                    retry_after: None,
-                }),
-                Err(_) => Err(ApiError {
-                    status: StatusCode::GATEWAY_TIMEOUT,
-                    code: 0x000D0015,
-                    message: "Command timed out".into(),
-                    retry_after: None,
-                }),
+                Ok(None) => Err(ApiError::bad_gateway(
+                    codes::ERR_AGENT_RELAY_REPLY_LOST,
+                    "Agent not connected",
+                )),
+                Err(_) => Err(ApiError::gateway_timeout(
+                    codes::ERR_AGENT_RELAY_TIMED_OUT,
+                    "Command timed out",
+                )),
             };
         }
     }
@@ -24014,10 +24044,12 @@ fn agent_reply_changed_nothing(reply: &serde_json::Value) -> bool {
 /// `success: false` (`0x000D0033`) mean it did not run, and stay unaudited.
 fn unknown_outcome_reason(error: &ApiError) -> Option<&'static str> {
     match error.code {
-        0x000D0013 | 0x000D0015 => Some("timeout"),
+        codes::ERR_AGENT_COMMAND_TIMED_OUT | codes::ERR_AGENT_RELAY_TIMED_OUT => Some("timeout"),
         0x000D0034 | 0x00FF000D => Some("unparsable_reply"),
-        0x000D0014 => Some("reply_lost"),
-        0x000D0008 if error.message == grpc_modes::COMMAND_WAITER_DROPPED => Some("reply_lost"),
+        codes::ERR_AGENT_RELAY_REPLY_LOST => Some("reply_lost"),
+        codes::ERR_AGENT_SEND_FAILED if error.message == grpc_modes::COMMAND_WAITER_DROPPED => {
+            Some("reply_lost")
+        }
         _ => None,
     }
 }
@@ -24740,6 +24772,26 @@ impl ApiError {
     }
 
     /// A 501: the route exists but what it asks for is not implemented (VEZHA-198).
+    /// A 502: the way to an agent broke, not the backend (VEZHA-151).
+    fn bad_gateway(code: u64, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            code,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    /// A 504: an agent did not answer in time (VEZHA-151).
+    fn gateway_timeout(code: u64, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
     fn not_implemented(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_IMPLEMENTED,

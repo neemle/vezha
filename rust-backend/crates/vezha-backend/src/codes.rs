@@ -17,6 +17,13 @@
 pub(crate) const ERR_MISSING_BEARER_TOKEN: u64 = 0x00010023;
 /// 503: the account's status could not be read (VEZHA-96); fail closed, no cause in the body.
 pub(crate) const ERR_ACCOUNT_STATUS_UNAVAILABLE: u64 = 0x00010028;
+/// 429: the auth throttle (`login`, `register`, `refresh` and, since VEZHA-64, the three cookie
+/// routes) refused the request. NOT unique: `0x00010013` is also the 404 "user not found" of
+/// `auth_me`'s lookup; the two have always shared it (an owner note of run 2 stage 3).
+pub(crate) const ERR_AUTH_RATE_LIMITED: u64 = 0x00010013;
+/// 401: bad credentials, from the identity provider's refusal or (VEZHA-64) from a profile whose
+/// e-mail is not the one the caller named; both answer the same text.
+pub(crate) const ERR_INVALID_CREDENTIALS: u64 = 0x00010019;
 /// 403: a platform-paused non-admin account on an authenticated request (VEZHA-91).
 pub(crate) const ERR_ACCOUNT_PAUSED: u64 = 0x00010029;
 /// 500: the identity provider could not be reached to read the platform-admin realm role.
@@ -109,8 +116,41 @@ pub(crate) const ERR_REMOTE_SESSION_GATE_UNAVAILABLE: u64 = 0x000B0011;
 pub(crate) const ERR_METRICS_ADMIN_ONLY: u64 = 0x000A0004;
 
 // ---------------------------------------------------------------------------------------------
+// 0x000D: the way to an agent (VEZHA-151: every transport failure is a 502 or a 504, never a 500)
+// ---------------------------------------------------------------------------------------------
+
+/// 502: the command could not be sent to the agent, or the hub dropped the waiter before an
+/// answer; also the classifier's `reply_lost` when the text is `COMMAND_WAITER_DROPPED`.
+pub(crate) const ERR_AGENT_SEND_FAILED: u64 = 0x000D0008;
+/// 502: the NATS relay could not subscribe to its reply inbox.
+pub(crate) const ERR_AGENT_RELAY_SUBSCRIBE_FAILED: u64 = 0x000D0009;
+/// 502: the NATS relay could not flush the subscription (not reachable with the real client).
+pub(crate) const ERR_AGENT_RELAY_FLUSH_FAILED: u64 = 0x000D000A;
+/// 502: the NATS relay could not publish the command (also the upgrade's publish since VEZHA-151).
+pub(crate) const ERR_AGENT_RELAY_PUBLISH_FAILED: u64 = 0x000D000B;
+/// 502: no agent anywhere, neither on this node's hub nor behind NATS ("Agent not connected");
+/// the upgrade route answers it too since VEZHA-151.
+pub(crate) const ERR_AGENT_NOT_CONNECTED: u64 = 0x000D0011;
+/// 502: the hub holds the agent but its stream is closed or stopped reading.
+pub(crate) const ERR_AGENT_HUB_NOT_CONNECTED: u64 = 0x000D0012;
+/// 504: the 30 s wait for the agent's answer on the local stream ended.
+pub(crate) const ERR_AGENT_COMMAND_TIMED_OUT: u64 = 0x000D0013;
+/// 502: the relay's reply subscription closed after the publish.
+pub(crate) const ERR_AGENT_RELAY_REPLY_LOST: u64 = 0x000D0014;
+/// 504: the 30 s wait for the agent's answer through the relay ended.
+pub(crate) const ERR_AGENT_RELAY_TIMED_OUT: u64 = 0x000D0015;
+// Retired by VEZHA-151 (no constant: nothing answers them any more, and a number that is not
+// answered must not be reused by accident): 0x000D0007 (the upgrade's NATS publish, a 500),
+// 0x000D000F (the upgrade's hub send failure, a 502) and 0x000D0010 (the upgrade's "Agent not
+// connected", a 502). The upgrade route shares 0x000D000B, the hub error mapping and 0x000D0011.
+
+// ---------------------------------------------------------------------------------------------
 // 0x00FF: shared helpers (VEZHA-189)
 // ---------------------------------------------------------------------------------------------
+
+/// 400: a path parameter (or a path-extractor rejection, VEZHA-189) is no uuid; the text is
+/// `invalid uuid`. Spelled by `parse_uuid` and `ApiPath` alike.
+pub(crate) const ERR_INVALID_UUID: u64 = 0x00FF0006;
 
 /// 500: the path extractor of a handler does not fit the route it is mounted on (a bug of ours,
 /// never of the caller); fixed text, the rejection is in the log only. A bad id in the path is
