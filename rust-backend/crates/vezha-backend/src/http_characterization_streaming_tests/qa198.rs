@@ -125,7 +125,9 @@ async fn the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_
                 response.text()
             );
         }
-        for who in [Who::Viewer, Who::Outsider, Who::Blocked, Who::Deleted] {
+        // the exact denial of each caller (BERSERK fix batch: it was "a client error and not 501",
+        // which a 400 or a 404 in place of the 403 would pass): 403 and the code of its gate
+        for (who, code) in CONTROL_DENIED {
             let response = call(
                 &built,
                 Some(who),
@@ -134,15 +136,11 @@ async fn the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_
                 None,
             )
             .await;
-            assert_ne!(
-                response.status,
-                StatusCode::NOT_IMPLEMENTED,
-                "{who:?} {action} reached the 501"
-            );
-            assert!(
-                response.status.is_client_error(),
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
                 "{who:?} {action}: {}",
-                response.status
+                response.text()
             );
         }
     }

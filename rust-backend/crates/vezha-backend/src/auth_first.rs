@@ -144,7 +144,10 @@ impl Gate {
     fn missing(self) -> ApiError {
         match self {
             Gate::User => ApiError::unauthorized(0x00010023, "missing bearer token"),
-            Gate::Prometheus => ApiError::unauthorized(crate::codes::ERR_PROMETHEUS_MISSING_BEARER, "missing bearer token"),
+            Gate::Prometheus => ApiError::unauthorized(
+                crate::codes::ERR_PROMETHEUS_MISSING_BEARER,
+                "missing bearer token",
+            ),
             Gate::Dashboard => ApiError::unauthorized(0x0008000A, "missing bearer token"),
             Gate::HistoricalStream => ApiError::unauthorized(0x000E0001, "missing token"),
             Gate::LiveTelemetry => ApiError::unauthorized(0x000E0004, "missing token"),

@@ -2372,7 +2372,7 @@ fn proxy_cases() -> Vec<Case> {
             .bearer_of(Owner)
             .env(relay(AgentReply::Failure))
             .shared_db(),
-        case("agent_output_that_is_not_json_is_a_500", "GET", WATCHES)
+        case("agent_output_that_is_not_json_is_a_502", "GET", WATCHES)
             .bearer_of(Owner)
             .env(relay(AgentReply::NotJson))
             .shared_db(),

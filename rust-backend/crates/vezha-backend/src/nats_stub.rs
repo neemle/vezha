@@ -66,6 +66,10 @@ struct Shared {
     port: u16,
     /// The `max_payload` the INFO line announces (a client refuses a larger publish itself).
     max_payload: usize,
+    /// Answers a request nobody can answer (no subscription on its subject, no responder) with
+    /// the "no responders" status message, as a real server does for a client that asked for it
+    /// (the real client does, on a server that announces headers).
+    no_responders: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct NatsStub {
@@ -108,8 +112,30 @@ impl Shared {
         }
     }
 
+    /// Delivers the "no responders" status message (`HMSG`, header block `NATS/1.0 503`, no
+    /// payload) to the subscriptions of `subject`, the inbox of a request.
+    fn deliver_no_responders(&self, subject: &str) {
+        const HEADERS: &str = "NATS/1.0 503\r\n\r\n";
+        for sub in self.subs.lock().unwrap().iter() {
+            if subject_matches(&sub.subject, subject) {
+                let msg = format!(
+                    "HMSG {subject} {} {len} {len}\r\n{HEADERS}\r\n",
+                    sub.sid,
+                    len = HEADERS.len()
+                );
+                let _ = sub.tx.send(msg.into_bytes());
+            }
+        }
+    }
+
     fn on_publish(&self, published: Published) {
         self.published.lock().unwrap().push(published.clone());
+        let listeners = self
+            .subs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sub| subject_matches(&sub.subject, &published.subject));
         self.deliver(
             &published.subject,
             published.reply.as_deref(),
@@ -123,7 +149,9 @@ impl Shared {
                 .iter()
                 .find(|(prefix, _)| published.subject.starts_with(prefix.as_str()))
                 .map(|(_, responder)| responder.clone());
-            if let Some(answer) = responder.and_then(|responder| responder(&published)) {
+            if self.no_responders.load(Ordering::SeqCst) && !listeners && responder.is_none() {
+                self.deliver_no_responders(reply);
+            } else if let Some(answer) = responder.and_then(|responder| responder(&published)) {
                 self.deliver(reply, None, &answer);
             }
         }
@@ -227,6 +255,7 @@ impl NatsStub {
             next_conn: AtomicU64::new(1),
             port,
             max_payload,
+            no_responders: std::sync::atomic::AtomicBool::new(false),
         });
         let accept_shared = shared.clone();
         let task = accept_loop(listener, move |stream| {
@@ -236,6 +265,14 @@ impl NatsStub {
             shared,
             _task: task,
         }
+    }
+
+    /// From now on a request with no subscriber and no responder is answered the way a real
+    /// server answers it: a 503 status message with no payload, "no responders" (VEZHA-151 fix
+    /// batch: an agent that no node holds). Off by default: the other tests leave such a request
+    /// unanswered.
+    pub(crate) fn answer_no_responders(&self) {
+        self.shared.no_responders.store(true, Ordering::SeqCst);
     }
 
     /// `nats://127.0.0.1:<port>`, the value of the backend's `NATS_URL`.

@@ -166,6 +166,71 @@ const PUBLISH_PAUSE_MAX_FACTOR: u32 = 4;
 /// never left), to 500 `0x000D0008`; the audit of the integrity writes (VEZHA-211 QA) tells the
 /// two apart by this text, so both sides use the constant.
 pub(crate) const COMMAND_WAITER_DROPPED: &str = "Command waiter dropped";
+/// The text of the hub error for a command that found no registered agent (the caller of the hub
+/// maps it, see [`HubErrorKind`]). The stuck-agent error [`AGENT_STUCK_ERROR`] starts with it.
+pub(crate) const HUB_NOT_CONNECTED: &str = "Agent not connected";
+/// The text of the hub error for a send that failed: the agent's channel is closed.
+pub(crate) const HUB_SEND_FAILED: &str = "Send to agent failed";
+/// The text of the hub error for a command whose 30 s wait ended.
+pub(crate) const HUB_COMMAND_TIMED_OUT: &str = "Command timed out";
+
+/// What a hub error (`AgentHub::send_command`) says, as a kind (VEZHA-151 fix batch): the one place
+/// that reads the texts above, shared by the local answer (`hub_command_error`) and by the NATS
+/// relay, where the ingress node tells the business node the kind in the reply
+/// (`transport_error`, see [`HubErrorKind::wire`]) so a hub failure is not mistaken for a command
+/// the agent ran and failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HubErrorKind {
+    /// No agent is registered, or it stopped reading and was dropped ([`AGENT_STUCK_ERROR`]).
+    NotConnected,
+    /// The 30 s wait for the result ended.
+    TimedOut,
+    /// The command never left: the agent's channel is closed.
+    SendFailed,
+    /// The command left and the way back was lost: [`COMMAND_WAITER_DROPPED`].
+    WaiterDropped,
+    /// A text the hub does not say today.
+    Other,
+}
+
+impl HubErrorKind {
+    pub(crate) fn classify(error: &str) -> Self {
+        if error.starts_with(HUB_NOT_CONNECTED) {
+            Self::NotConnected
+        } else if error == HUB_COMMAND_TIMED_OUT {
+            Self::TimedOut
+        } else if error == HUB_SEND_FAILED {
+            Self::SendFailed
+        } else if error == COMMAND_WAITER_DROPPED {
+            Self::WaiterDropped
+        } else {
+            Self::Other
+        }
+    }
+
+    /// The word the relay reply carries in `transport_error`. An unknown hub text travels as
+    /// `send_failed` (the local answer of that text is the same 502 `0x000D0008`).
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::NotConnected => "not_connected",
+            Self::TimedOut => "timeout",
+            Self::SendFailed | Self::Other => "send_failed",
+            Self::WaiterDropped => "waiter_dropped",
+        }
+    }
+
+    /// The kind a `transport_error` word names; a word this version does not know is [`Self::Other`]
+    /// (still a transport failure: the sender said so).
+    pub(crate) fn from_wire(word: &str) -> Self {
+        match word {
+            "not_connected" => Self::NotConnected,
+            "timeout" => Self::TimedOut,
+            "send_failed" => Self::SendFailed,
+            "waiter_dropped" => Self::WaiterDropped,
+            _ => Self::Other,
+        }
+    }
+}
 /// One in-flight command: the server it was sent to, the generation of the stream it went to
 /// (VEZHA-248) and the sender its result is delivered through.
 type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);
@@ -2112,7 +2177,7 @@ impl AgentHub {
             let conns = self.connections.read().await;
             let registration = conns
                 .get(&server_id)
-                .ok_or_else(|| "Agent not connected".to_string())?;
+                .ok_or_else(|| HUB_NOT_CONNECTED.to_string())?;
             self.command_waiters
                 .write()
                 .await
@@ -2168,7 +2233,7 @@ impl AgentHub {
         params: HashMap<String, String>,
     ) -> Result<(), String> {
         let Some(generation) = tunnel.generation else {
-            return Err("Agent not connected".to_string());
+            return Err(HUB_NOT_CONNECTED.to_string());
         };
         let tx = self
             .connections
@@ -2713,7 +2778,7 @@ impl AgentHub {
         let (generation, tx) = self
             .sender_of(server_id)
             .await
-            .ok_or_else(|| "Agent not connected".to_string())?;
+            .ok_or_else(|| HUB_NOT_CONNECTED.to_string())?;
         self.send_to_agent(server_id, generation, &tx, payload)
             .await
     }
@@ -2767,7 +2832,7 @@ impl AgentHub {
         let mut message = match tx.try_send(message) {
             Ok(()) => return Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err("Send to agent failed".to_string());
+                return Err(HUB_SEND_FAILED.to_string());
             }
             Err(mpsc::error::TrySendError::Full(message)) => message,
         };
@@ -2791,7 +2856,7 @@ impl AgentHub {
                     return Ok(());
                 }
                 Err(mpsc::error::SendTimeoutError::Closed(_)) => {
-                    return Err("Send to agent failed".to_string());
+                    return Err(HUB_SEND_FAILED.to_string());
                 }
                 Err(mpsc::error::SendTimeoutError::Timeout(returned)) => {
                     let moved = progress
@@ -2914,7 +2979,7 @@ impl AgentHub {
         match res {
             Ok(Ok(r)) => Ok(r),
             Ok(Err(_)) => Err(COMMAND_WAITER_DROPPED.to_string()),
-            Err(_) => Err("Command timed out".to_string()),
+            Err(_) => Err(HUB_COMMAND_TIMED_OUT.to_string()),
         }
     }
 
@@ -5464,18 +5529,30 @@ pub(crate) async fn handle_nats_command_with(
     let result = hub
         .send_command(server_id, req.command_type, req.params)
         .await;
-    let reply_json = match result {
+    let reply_json = command_reply_json(result);
+    let bytes = serde_json::to_vec(&reply_json).unwrap_or_default();
+    if let Some(reply_to) = msg.reply {
+        let body = crate::nats_auth::seal_with(auth, reply_to.as_str(), bytes);
+        let _ = nats.publish(reply_to, body).await;
+    }
+}
+
+/// The body of the reply to a relayed command. The agent's own answer keeps its three fields. A
+/// hub error (no agent here, the wait ended, the send failed, the waiter was dropped) is a
+/// TRANSPORT failure, not a command the agent ran and failed: it carries `transport_error` (a
+/// [`HubErrorKind::wire`] word) next to the old fields, so the business node answers it as it
+/// answers the local hub's errors (502 / 504). The old fields stay (`success: false`, the text in
+/// `error`), so a business node of the version before this field reads the reply as it always did
+/// (a domain failure), and a reply of an old ingress node, which has no field, stays one.
+pub(crate) fn command_reply_json(result: Result<grpc::CommandResult, String>) -> serde_json::Value {
+    match result {
         Ok(r) => serde_json::json!({
             "success": r.success, "output": r.output, "error": r.error,
         }),
         Err(e) => serde_json::json!({
             "success": false, "output": "", "error": e,
+            "transport_error": HubErrorKind::classify(&e).wire(),
         }),
-    };
-    let bytes = serde_json::to_vec(&reply_json).unwrap_or_default();
-    if let Some(reply_to) = msg.reply {
-        let body = crate::nats_auth::seal_with(auth, reply_to.as_str(), bytes);
-        let _ = nats.publish(reply_to, body).await;
     }
 }
 

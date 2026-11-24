@@ -453,7 +453,7 @@ pub(crate) enum AgentReply {
     /// (VEZHA-211) Never answers: the backend ends the call with its own 30 s timeout (504
     /// `0x000D0015`), a call whose outcome on the host is unknown.
     Silent,
-    /// (VEZHA-211) Answers with bytes that are no command result envelope at all (500
+    /// (VEZHA-211) Answers with bytes that are no command result envelope at all (502
     /// `0x00FF000D`): the command was sent, so its outcome is unknown too.
     BadEnvelope,
     /// (VEZHA-211) `success` with the replies of the real agent that say nothing changed: the

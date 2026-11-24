@@ -303,6 +303,113 @@ async fn a_relay_that_cannot_publish_is_the_same_502_on_every_agent_command_rout
     );
 }
 
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_ingress_that_reports_a_hub_error_is_the_same_transport_answer_on_every_route() {
+    // BERSERK fix batch (TL review of VEZHA-151): in production the agent hangs off the ingress
+    // node and the business node reaches it through NATS. The ingress node's hub errors came back
+    // as `success: false` (a 200 for container / logs / prune, a 500 `0x000D0033` for the
+    // forensic and integrity proxies). They travel as `transport_error` now and answer as the
+    // local hub's errors do, with the relay's own timeout code; the VEZHA-211 audit classifies
+    // them like the local ones. A stub plays the ingress node (the handler itself is driven in
+    // `nats_command_error_tests`).
+    use crate::grpc_modes::HUB_SEND_FAILED;
+    use crate::grpc_modes::{COMMAND_WAITER_DROPPED, HUB_COMMAND_TIMED_OUT, HUB_NOT_CONNECTED};
+    // (the word, the hub's text, status, code, the audit reason of the nine writes)
+    let cases = [
+        (
+            "not_connected",
+            HUB_NOT_CONNECTED,
+            StatusCode::BAD_GATEWAY,
+            "0x000D0012",
+            None,
+        ),
+        (
+            "send_failed",
+            HUB_SEND_FAILED,
+            StatusCode::BAD_GATEWAY,
+            "0x000D0008",
+            None,
+        ),
+        (
+            "timeout",
+            HUB_COMMAND_TIMED_OUT,
+            StatusCode::GATEWAY_TIMEOUT,
+            "0x000D0015",
+            Some("timeout"),
+        ),
+        (
+            "waiter_dropped",
+            COMMAND_WAITER_DROPPED,
+            StatusCode::BAD_GATEWAY,
+            "0x000D0008",
+            Some("reply_lost"),
+        ),
+    ];
+    for (word, hub_text, want_status, want_code, reason) in cases {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::NatsAgentBinary, &dirs).await;
+        let nats = built.nats.as_ref().unwrap();
+        nats.respond("vezha.cmd.", move |_| {
+            Some(
+                serde_json::json!({
+                    "success": false, "output": "", "error": hub_text, "transport_error": word,
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        });
+        for row in rows() {
+            let before = audit_log_rows(&built).await;
+            let response = ask(&built, &row).await;
+            if !row.waits {
+                // fire and forget: nothing is answered to the upgrade's publish
+                assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text());
+                assert_eq!(audit_log_rows(&built).await, before, "{}", row.path);
+                continue;
+            }
+            let (status, code, text) = status_code_text(&response);
+            assert_eq!(status, want_status, "{word} {}: {text}", row.path);
+            assert_eq!(code, want_code, "{word} {}: {text}", row.path);
+            assert_eq!(text, hub_text, "{word} {}", row.path);
+            assert_unknown_audit(&built, &row, before, reason).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_agent_that_no_node_holds_is_the_same_502_at_once_on_every_agent_command_route() {
+    // BERSERK fix batch (TL review of VEZHA-151): the app has a NATS client and NOBODY is
+    // subscribed to `vezha.cmd.{id}` (an offline agent): the server answers the request with
+    // "no responders" (503, no payload). That was a 500 `0x00FF000D` (no key) or a 30 s wait and a
+    // 504 (with a key); it is the 502 `0x000D0011` of every route that finds no agent, at once.
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::NatsAgentBinary, &dirs).await;
+    built.nats.as_ref().unwrap().answer_no_responders();
+    for row in rows() {
+        let before = audit_log_rows(&built).await;
+        let response = tokio::time::timeout(Duration::from_secs(20), ask(&built, &row))
+            .await
+            .expect("the answer is at once, not after the 30 s wait");
+        if !row.waits {
+            // fire and forget: a publish with no inbox is not answered, the upgrade is accepted
+            assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text());
+        } else {
+            let (status, code, text) = status_code_text(&response);
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{}: {text}", row.path);
+            assert_eq!(code, "0x000D0011", "{}: {text}", row.path);
+            assert_eq!(text, "Agent not connected", "{}", row.path);
+        }
+        assert_eq!(
+            audit_log_rows(&built).await,
+            before,
+            "{}: a command that went nowhere must leave no audit row",
+            row.path
+        );
+    }
+}
+
 /// Calls `row` as the owner and lets the 30 s wait pass: once `command_is_out` says the command has
 /// left, the handler only waits on the timer, so 29 s must not end it and 31 s must. The clock is
 /// resumed before the request is awaited (the audit row is real database I/O).
@@ -333,18 +440,24 @@ async fn assert_the_wait_ends_in_a_504(
 
 /// The nine audited writes leave one `unknown` / `timeout` row on a timeout, the rest none.
 async fn assert_timeout_audit(built: &Built, row: &Row, before: usize) {
-    let expected = usize::from(row.audit.is_some());
+    assert_unknown_audit(built, row, before, Some("timeout")).await;
+}
+
+/// The nine audited writes leave one `unknown` row with `reason` (none when `reason` is `None`:
+/// the command never left), the rest none.
+async fn assert_unknown_audit(built: &Built, row: &Row, before: usize, reason: Option<&str>) {
+    let expected = usize::from(row.audit.is_some() && reason.is_some());
     assert_eq!(
         audit_log_rows(built).await,
         before + expected,
-        "{}: audit rows after a timeout",
+        "{}: audit rows ({reason:?})",
         row.path
     );
-    if let Some(action) = row.audit {
+    if let (Some(action), Some(reason)) = (row.audit, reason) {
         let (rows, metadata) = integrity_audit(built, action, "owner_user_id").await;
         assert_eq!(rows, "1", "{}", row.path);
         assert_eq!(metadata["outcome"], "unknown", "{}: {metadata}", row.path);
-        assert_eq!(metadata["reason"], "timeout", "{}: {metadata}", row.path);
+        assert_eq!(metadata["reason"], reason, "{}: {metadata}", row.path);
     }
 }
 

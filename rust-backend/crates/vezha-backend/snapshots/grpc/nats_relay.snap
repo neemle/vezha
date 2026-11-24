@@ -29,4 +29,4 @@ agent -> NATS: a TerminalData / VncData is published on vezha.tunnel-out.<sessio
     vezha.tunnel-out.owned-by-a.terminal.<s-total> <- 6 bytes
     vezha.tunnel-out.owned-by-b.vnc.<s-360> <- 2 bytes
 
-after the agent left, a request on its subject -> {"error":"Agent not connected","output":"","success":false} (the relay stays subscribed)
+after the agent left, a request on its subject -> {"error":"Agent not connected","output":"","success":false,"transport_error":"not_connected"} (the relay stays subscribed)

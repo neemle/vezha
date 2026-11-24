@@ -140,7 +140,9 @@ pub(crate) const ERR_AGENT_NOT_CONNECTED: u64 = 0x000D0011;
 pub(crate) const ERR_AGENT_HUB_NOT_CONNECTED: u64 = 0x000D0012;
 /// 504: the 30 s wait for the agent's answer on the local stream ended.
 pub(crate) const ERR_AGENT_COMMAND_TIMED_OUT: u64 = 0x000D0013;
-/// 502: the relay's reply subscription closed after the publish.
+/// 502: the relay's reply subscription closed after the publish; the text is `Agent reply lost`
+/// (the command may have run, the answer is lost; it said "Agent not connected" before the
+/// VEZHA-151 fix batch, which is the 0x000D0011 / 0x000D0012 case).
 pub(crate) const ERR_AGENT_RELAY_REPLY_LOST: u64 = 0x000D0014;
 /// 504: the 30 s wait for the agent's answer through the relay ended.
 pub(crate) const ERR_AGENT_RELAY_TIMED_OUT: u64 = 0x000D0015;

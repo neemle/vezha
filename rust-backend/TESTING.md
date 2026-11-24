@@ -12859,6 +12859,115 @@ tests (0/51 in the 'before' set only because it contains no service-control test
 agent round trip and audit write behind `SERVICE_CONTROL_NOT_IMPLEMENTED` (decision above): not executed while the switch
 is on, named here instead of padded.
 
+### BERSERK fix batch (TL review): the relay is the production path, and now it answers like the local hub
+
+Branch `berserk2-fix151` (from the run tip `599c9634`). The TL review found that the table above was true for an
+agent on THIS node only. In production the agents hang off the separate ingress node (`MODE: ingress`,
+`stack/stack.yml`) and the business node reaches them through NATS (`vezha.cmd.{id}`); there the transport
+answers were not the documented ones. Four commits, each with a test that is red on the old code (proof below).
+
+**F1: a hub error on the ingress node travelled as `success: false`.** `handle_nats_command_with` turned EVERY
+error of `AgentHub::send_command` (`Agent not connected`, `Command timed out`, `Send to agent failed`,
+`Command waiter dropped`) into `{"success": false, "output": "", "error": e}`, and `parse_nats_command_reply` on the
+business node returned `Ok(CommandResultDto { success: false })`: container control, logs and prune answered `200`
+with `success: false` and the forensic / integrity proxies a `500` `0x000D0033`, not the 502 / 504 of the table; the
+audit of VEZHA-211 saw a domain failure, so a timeout or a lost reply left no `unknown` row. Now the reply carries
+`"transport_error": "not_connected" | "timeout" | "send_failed" | "waiter_dropped"` next to the unchanged fields
+(`grpc_modes::command_reply_json`, `HubErrorKind::wire`), and `parse_nats_command_reply` maps it with the one
+function the local hub uses (`hub_error_answer`):
+
+| Word on the wire | Answer on the business node | Audit row of the nine integrity / forensic writes (VEZHA-211) |
+|---|---|---|
+| `not_connected` | 502 `0x000D0012`, the hub's text | none (nothing was sent) |
+| `send_failed` (and a word this version does not know) | 502 `0x000D0008`, the hub's text | none (the command never left) |
+| `timeout` | 504 `0x000D0015` (the relay's code for the 30 s wait; the local hub's is `0x000D0013`) | `unknown` / `timeout` |
+| `waiter_dropped` | 502 `0x000D0008`, text always `Command waiter dropped` | `unknown` / `reply_lost` |
+
+Decision (deviation from the wording of the review, which listed `0x000D0011` for "not connected" and `0x000D0012` for
+"send failed"): the relayed answer is the answer of the LOCAL hub error of the same kind, exactly (the review asked
+for "exactly like the local hub errors"): the hub's "not connected" is `0x000D0012` locally (the agent vanished, or
+stopped reading), "send failed" is `0x000D0008`; `0x000D0011` stays the code of "no node holds this agent" (the
+no-agent branch of `execute_agent_command` and F2 below). Only the timeout code differs, as it always did between the
+local hub and the relay. Rolling upgrade, both directions: an OLD ingress node answers with no field, and the new
+business node reads `success: false` as the domain failure it always was (tested); a NEW ingress node and an OLD
+business node: the old parser ignores the extra field and reads `success: false` as before. The reply stays signed
+and verified by `nats_auth` (the field is inside the sealed body; tested keyed, in a child process).
+
+**F2: an offline agent through NATS.** `execute_agent_command` goes to NATS whenever a client exists. With no
+subscriber on `vezha.cmd.{id}` the server answers the request itself with a status message (`503`, no payload, "no
+responders"; `async-nats` 0.53 hands it to a subscriber as a `Message` with `status` 503 and an empty payload).
+`execute_command_via_nats` parsed it as a command result (500 `0x00FF000D`) without a key, and with
+`NATS_MESSAGE_KEY` `nats_auth::open` dropped it as unsigned and the loop waited the 30 s out (then 504
+`0x000D0015`). It is now read BEFORE `open` (`is_no_responders`) and answers 502 `0x000D0011` `Agent not connected` at
+once, with and without a key, no audit row. `NatsStub::answer_no_responders()` makes the test stub answer a request
+with no subscriber and no responder with the same `HMSG ... NATS/1.0 503` a real server sends (off by default: the
+other tests leave such a request unanswered). The upgrade (fire and forget, no inbox) is not answered by a server
+either, so with a NATS client and no listener it is `202` (the 502 `0x000D0011` of the upgrade exists only where the
+app has no NATS client at all, as before).
+
+**F4: what stayed a 500, and the texts.** `0x000D0034` (the agent's output is not the JSON document the route
+proxies) and `0x00FF000D` (the NATS reply is no command result) were the only transport-family answers left as 500;
+both are 502 now (the answer did not come back intact; the backend itself did not fail). Flipped tests: the case
+`agent_output_that_is_not_json_is_a_500` is now `..._is_a_502` (snapshot file renamed with `git mv`, only the status
+line changed) and `integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row` expects 502 (its
+audit assertions are unchanged: `unknown` / `unparsable_reply`; the classifier reads the code, not the status). A new
+plain test (`a_reply_that_is_no_command_result_is_a_502_not_a_500`) pins the 502 of `0x00FF000D`. `0x000D0014` (the relay's reply stream closed after the publish) said
+`Agent not connected`, which is the text of "no agent"; it says `Agent reply lost` now (code and 502 unchanged;
+flipped: `a_reply_stream_that_closes_while_waiting_is_a_502_agent_reply_lost`, no snapshot carried the text). The
+string matching of `hub_command_error` (`contains("not connected")` / `contains("timed out")`) is replaced by
+`grpc_modes::HubErrorKind::classify`, which compares with the constants the hub itself returns (`HUB_NOT_CONNECTED`,
+`HUB_SEND_FAILED`, `HUB_COMMAND_TIMED_OUT`, `COMMAND_WAITER_DROPPED`; `AGENT_STUCK_ERROR` starts with the first one).
+A text that merely mentions the words is `Other` (the transport 502 `0x000D0008`), no longer "not connected"; no hub
+text is affected (all six `Err` sites of `send_command` / `send_bounded` / `await_result` use the constants now).
+
+**Tests** (all new): plain `nats_command_error_tests` (a real ingress handler over the stub for each of the four
+errors, the old-ingress reply, the no-responders reply), `nats_command_error_tests::transport_helpers` (the kinds, the
+reply body, the mapping and the audit classification of every word, the 502 of a bad envelope), keyed children
+`nats_keyed_tests::child::{no_responders, typed_transport_error}` with their parents; database tier `qa151`:
+`an_ingress_that_reports_a_hub_error_is_the_same_transport_answer_on_every_route` (the 4 words x every waiting row, a
+stub playing the ingress node, the audit rows) and
+`an_agent_that_no_node_holds_is_the_same_502_at_once_on_every_agent_command_route`.
+
+The claims of the VEZHA-151 table above that this changes: column (d), "hub / NATS transport failure", and the
+"Transport codes" paragraph hold for the relay as well from this batch on (before it, only for a subscribe / flush /
+publish failure and the relay's own reply stream). The `PINNED_QUESTIONABLE` text of suite 5 ("two failure
+families") says so too.
+
+**Red on the old code (scratch mutation of the committed tree, reverted; one build, the filters
+`nats_command_error_tests nats_keyed_tests` and the database tests `qa151` + the unparsable-reply test).** The
+mutation put the old behaviour back: no `transport_error` in the ingress reply, the field ignored by
+`parse_nats_command_reply`, `is_no_responders` always `false`, `0x000D0034` / `0x00FF000D` as `ApiError::internal`, the
+`0x000D0014` text `Agent not connected`. Plain: 10 of the 38 tests of the two filters went red, among them the new
+`an_ingress_node_that_does_not_hold_the_agent_answers_a_502_not_a_failed_command`,
+`an_ingress_hub_that_cannot_send_...`, `an_ingress_hub_that_loses_the_waiter_...`,
+`a_request_nobody_listens_to_is_a_502_agent_not_connected_at_once`, the keyed `typed_transport_error` and
+`no_responders` (the latter after its 10 s bound: the old code waits for the 30 s), the unit tests of the mapping and of
+the 502 of a bad envelope, and the flipped `a_reply_stream_that_closes_..._agent_reply_lost`. Database: the
+`qa151` cells `an_ingress_that_reports_a_hub_error_...` and `an_agent_that_no_node_holds_...` and the flipped
+unparsable-reply test (3 red). Not red by design: `an_ingress_hub_whose_wait_ends_answers_the_relay_504_...` (the hub's
+30 s and the relay's 30 s run on the same virtual clock; either ends first and BOTH are the 504 `0x000D0015`: a race
+whose two outcomes are asserted identically, so it cannot tell old from new; the timeout word is pinned by the
+deterministic unit test) and `the_reply_of_an_ingress_node_without_the_field_is_still_a_domain_failure` (the
+compatibility guard: old and new code agree).
+
+**Gates of the batch** (container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres 18 with
+`max_connections=100`, tip of the branch): `cargo fmt --all -- --check` clean; `scripts/ci/clippy-gate.sh backend`
+"nothing new relative to the baseline" (baselines not refreshed); `cargo test --workspace --locked`: 1776 passed, 0
+failed, 1273 ignored (the provisional floor was 1761 / 1271; this batch adds 15 plain tests, 6 of
+`nats_command_error_tests`, 5 of `transport_helpers`, the 2 keyed parents and their 2 children, and 2 database tests, so
+`ci/baselines/test-floor.txt` is set to plain 1776 / db 1273; the integration gate of the run sets the exact numbers
+after the stage-3 branch lands); the database filters `http_characterization_streaming_tests`,
+`nats_command_error_tests`, `remote_action_audit`, `forensic`, `integrity`, `grpc_modes::`, `nats_auth`, `nats_` and
+`http_characterization_alerts_tests` (the renamed snapshot), 4 threads, `--ignored`: 438 passed and ONE red, the
+snapshot `snapshots/grpc/nats_relay.snap`, which records the reply of the real ingress handler to a command for a server
+that left (`..."success":false}` gained `,"transport_error":"not_connected"`): a deliberate flip of F1, the one line
+re-recorded by hand and read; then `grpc_ingress_tests` alone, 227 passed; frontend
+`npm ci && npm run test:ci && npm run build` (docker volume `b2d198-nm`): 77 files, 1123 tests passed, production
+build OK. Not run: the whole database tier (by instruction).
+
+**To revert F1 / F2:** the two `if`s in `parse_nats_command_reply` (`transport_error`) and `execute_command_via_nats`
+(`is_no_responders`), and `command_reply_json` back to the old `Err(e)` arm; delete the tests above.
+
 ## VEZHA-198 BERSERK (run 2): role gating in the UI, the service-control 501, swagger and spec, the VEZHA-104 route table
 
 Decisions are the orchestrator's defaults, pending the owner's veto; each says how to revert it.
@@ -13032,6 +13141,83 @@ on a good answer (survived once, the test order was rewritten, now 1 red).
 What STILL owes: the dormant audit code is proven by reading and by the git history only, not by a running test (above);
 the component template is not instrumented per line; the frontend e2e suite was not run; `frontend/coverage/` is an
 untracked leftover of the coverage run.
+
+### BERSERK fix batch (TL review): the complete revert recipe of the service-control 501, and the exact denials
+
+Branch `berserk2-fix151`. Decision 2 above says "backend constant to `false`, frontend constant to `true`,
+re-record the snapshots"; that is NOT enough, because the 501 was written into tests, the swagger document and the
+tracker spec, and the old behaviour was removed from five audit tests. The day the agent implements service start /
+stop / restart (proto commands 1, 10, 11 in `agent/src/grpc/stream.rs`), do all of this, in this order:
+
+1. **The switch.** `SERVICE_CONTROL_NOT_IMPLEMENTED` in `main.rs` to `false`; `SERVICE_CONTROL_AVAILABLE` in
+   `frontend/src/app/core/utils/server-roles.ts` to `true`. The dormant round trip and the audit write of
+   `control_service` (the `ServiceStart` / `ServiceStop` / `ServiceRestart` rows of VEZHA-142) become live;
+   `ERR_SERVICE_CONTROL_NOT_IMPLEMENTED` (`codes.rs`, `0x00030030`) and its check in `server_role_gate_tests.rs` can go.
+2. **Backend tests of the 501 (delete or invert).** In `src/http_characterization_streaming_tests/qa198.rs`: the three
+   database tests `the_501_comes_after_every_gate_and_before_the_agent_and_the_audit_row`,
+   `the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_it` (its Manager / Admin / Owner / platform
+   admin cells become a normal success through the relay, its 403 cells stay) and
+   `head_and_options_on_the_service_control_route_are_not_the_501_and_send_nothing` (keep, drop "not the 501"), and the
+   plain `the_501_is_one_switch_placed_after_the_gates_and_before_the_agent_call_and_the_audit_write` (it asserts the
+   constant is `true`: it is red the moment the switch flips, on purpose). The VEZHA-104 tests of the same file
+   (`each_of_the_16_...`, `the_role_matrix_over_the_16_...`) stay.
+3. **The five audit tests back to their old bodies** (`git log -p` of `src/http_characterization_streaming_tests.rs`,
+   the commit before `9fb386bc`): `service_control_leaves_one_metadata_only_audit_row_each` (one row per call with
+   `{service, action}`), `service_control_writes_no_audit_row_for_a_refusal_an_unknown_server_or_an_agent_that_failed`,
+   `a_failing_audit_write_never_fails_service_control`,
+   `service_control_over_the_nats_relay_writes_its_row_only_for_a_success`,
+   `the_audited_service_name_is_the_validated_name_whole_and_a_refused_name_writes_nothing`. Also the tests that were
+   moved to the container route only to reach the agent (`a_command_to_an_agent...`, the 504 / 502 / bound /
+   reconnect tests, `control_routes_need_the_manager_role...`, `control_routes_refuse_a_viewer_before_anything_is_published...`,
+   `service_container_and_prune_commands_ride_nats...`, `service_names_that_are_not_a_unit_name...`,
+   `a_refusal_writes_no_audit_row...`, `every_byte_value_inside_an_id_and_a_service_name...`): they pass either way;
+   restore the service cells where they asserted the service route.
+4. **Snapshots** (`snapshots/streaming/`): re-record `control_service_restart_as_owner`,
+   `control_service_start_as_cluster_admin`, `control_service_stop_as_platform_admin`,
+   `control_service_manager_can_restart_a_service`, `control_service_agent_failure_is_a_200_with_success_false`,
+   `control_service_without_a_connected_agent_is_a_502` and the `post_control_service` matrix rows (Manager, Admin, Owner,
+   platform admin back to a success, one audit row each). Read each diff.
+5. **`NO_SUCCESS_ROUTES`** in `src/characterization.rs`: delete the entry of the service route (the strict-coverage
+   guard then demands a recorded 2xx again, which step 4 provides).
+6. **The cross-route matrix and the audit inventory.** `qa151.rs`: remove the `control_service` exemptions
+   (`command_handlers()` filter and `the_service_control_route_is_not_in_the_matrix_because_it_reaches_no_agent`) and add
+   the service route as a row of `rows()` (POST, `.../services/nginx.service/restart`, audited, waits), then the count in
+   `the_matrix_covers_every_handler_that_reaches_an_agent` goes from `4 + 9 + 7` to `5 + 9 + 7`.
+   `remote_action_audit_tests.rs`: the `AUDITED` entry of `control_service` is already there and live again.
+7. **Swagger** (`src/swagger.json`, the document of the service-control route): drop the "not implemented" sentence
+   of the summary / description, drop the `501` response (`Code 0x00030030: service control is not implemented by the
+   agent`), keep the two 403s; re-record the pin `snapshots/health_auth/swagger_spec.snap` (case `swagger_spec`, run
+   alone, 4 threads: new byte count after LF normalisation and sha256; record both here); in
+   `server_role_gate_tests.rs::swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_codes`
+   remove the 501 half (code and text against `codes.rs` and `main.rs`).
+8. **Frontend.** `service-list.roles.spec.ts`: the flag-off cases (no start / stop / restart button and no actions
+   header for ANY role, Owner included) become the flag-on ones; the default test `the agent cannot control services
+   today: the constant is false and the token defaults to it` flips to `true` (or goes, with
+   `SERVICE_CONTROL_AVAILABLE_TOKEN` if the token seam is no longer wanted); the page's `showServiceControl`
+   (`SERVICE_CONTROL_AVAILABLE && canControl`) loses the first term. `container-list.roles.spec.ts` is unaffected.
+9. **Spec** (tracker, project Vezha, `spec_update`): section 5.2 UC-012 (service control) and section 6 BR-017: remove
+   "currently not implemented by the agent (501)"; the role is Manager or higher, as written for container control.
+10. **VEZHA-142 decision to revisit: a timeout of service control.** The note under "Audit rows of the remote actions"
+    says a 504 / unparsable reply is NOT recorded for service control (pinned by
+    `a_remote_action_that_times_out_writes_no_audit_row`) because "the service route would write an unknown row for
+    every click, since its command never runs". That reason is gone the day the agent runs the command: decide then
+    whether service control, like the integrity writes (VEZHA-211, `run_agent_json_command_audited`), writes an
+    `unknown` / `timeout` row (a restart that timed out may have restarted the service); if yes, the test above flips.
+11. Re-run the whole database tier, the frontend suite and `cargo test --workspace`; the floors move with the tests
+    removed and restored (`ci/baselines/test-floor.txt`).
+
+**F3: the agent's prune text is escaped.** `container-list.component.ts`: the text an agent reports for a prune that
+answered `200` with `success: false` went to `message.error` as it came (a message renders a string as HTML); the 403
+path and the container-control messages already used `escapeHtml`. It does now. Spec
+`container-list.roles.spec.ts`: `escapes the text the AGENT reported for a prune that failed with a 200 success:false`
+(an `<img onerror>` text comes out as `&lt;img ...&gt;`, no text gives `Prune failed`). Red on the old line (the
+expected escaped text against the raw one; 1 of 16 specs of the file), green with it.
+
+**The 4xx cells of the relay test are exact now.** `the_501_publishes_nothing_on_the_nats_relay_and_a_viewer_never_reaches_it`
+asserted for a Viewer, an outsider, a blocked and a deleted user only "a client error and not the 501", which a 400 or
+a 404 in place of the 403 would pass. Each cell asserts 403 and the code of its gate (the table `CONTROL_DENIED` of the
+streaming suite: `0x000B000A`, `0x00030022`, `0x00010017`, `0x00010016`), for the three actions. (A mutation of the
+gate order, a Viewer reaching the 501, was already red; the new assertion is also red when the Viewer is answered 400.)
 
 ### VEZHA-161: geo and IP checks use the address the ingress resolves, never the agent's claim, and fail closed
 

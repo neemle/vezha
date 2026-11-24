@@ -156,7 +156,7 @@ async fn a_request_larger_than_the_servers_limit_fails_with_0x000d000b() {
 }
 
 #[tokio::test]
-async fn a_reply_stream_that_closes_while_waiting_is_a_502_agent_not_connected() {
+async fn a_reply_stream_that_closes_while_waiting_is_a_502_agent_reply_lost() {
     // handshake and flush are answered; the publish of the request makes the server hang up, and
     // the client (no reconnect) closes the subscription of the inbox
     let url = scripted_nats(Script {
@@ -172,7 +172,7 @@ async fn a_reply_stream_that_closes_while_waiting_is_a_502_agent_not_connected()
     );
     assert_eq!(error.code, 0x000D0014, "{}", error.message);
     assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
-    assert_eq!(error.message, "Agent not connected");
+    assert_eq!(error.message, "Agent reply lost");
 }
 
 #[tokio::test]
@@ -195,5 +195,179 @@ async fn an_agent_that_never_answers_is_a_504_after_30_seconds() {
         stub.published_on("vezha.cmd.").len(),
         1,
         "the request was published before the wait"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-151 fix batch (TL review): the ingress node's hub errors cross NATS as transport errors, and
+// a request nobody listens to ends at once
+// ---------------------------------------------------------------------------------------------
+
+/// An ingress node in a box: its own client subscribed to `vezha.cmd.<server>`, answering each
+/// command with the REAL handler (`handle_nats_command_with`) over `hub`, the way the ingress
+/// mode does. The business node is the other client, calling `execute_command_via_nats`.
+async fn ingress_node(
+    stub: &NatsStub,
+    hub: std::sync::Arc<crate::grpc_modes::AgentHub>,
+    server: Uuid,
+) -> tokio::task::JoinHandle<()> {
+    use futures_util::StreamExt;
+    let client = async_nats::connect(stub.url()).await.expect("connect");
+    let subject = format!("vezha.cmd.{server}");
+    let mut sub = client.subscribe(subject.clone()).await.expect("subscribe");
+    client.flush().await.expect("flush");
+    crate::alert_pipeline::wait_until("the ingress subscription", || {
+        stub.subscriptions().contains(&subject)
+    })
+    .await;
+    tokio::spawn(async move {
+        while let Some(msg) = sub.next().await {
+            crate::grpc_modes::handle_nats_command_with(None, &hub, server, msg, &client).await;
+        }
+    })
+}
+
+async fn relayed(nats: &async_nats::Client, server: Uuid) -> crate::ApiError {
+    failure(
+        tokio::time::timeout(
+            Duration::from_secs(40),
+            crate::execute_command_via_nats(nats, server, 14, HashMap::new()),
+        )
+        .await
+        .expect("the answer ends the wait"),
+    )
+}
+
+#[tokio::test]
+async fn an_ingress_node_that_does_not_hold_the_agent_answers_a_502_not_a_failed_command() {
+    // the ingress node is subscribed (it will hold the agent), its hub finds nobody: "Agent not
+    // connected". It was `Ok(success: false)` on the business node: a 200 for a container
+    // route, a 500 `0x000D0033` for a forensic one.
+    let stub = NatsStub::start().await;
+    let business = async_nats::connect(stub.url()).await.expect("connect");
+    let server = Uuid::new_v4();
+    let hub = crate::grpc_modes::AgentHub::new();
+    let _ingress = ingress_node(&stub, hub, server).await;
+    let error = relayed(&business, server).await;
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(error.code, 0x000D0012, "{}", error.message);
+    assert_eq!(error.message, "Agent not connected");
+    assert_eq!(
+        crate::unknown_outcome_reason(&error),
+        None,
+        "nothing was sent"
+    );
+}
+
+#[tokio::test]
+async fn an_ingress_hub_that_cannot_send_answers_the_transport_502_and_records_no_outcome() {
+    let stub = NatsStub::start().await;
+    let business = async_nats::connect(stub.url()).await.expect("connect");
+    let server = Uuid::new_v4();
+    let hub = crate::grpc_modes::AgentHub::new();
+    // the agent is registered and its end of the channel is gone: the send fails
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let _registration = hub.register(server, tx).await;
+    drop(rx);
+    let _ingress = ingress_node(&stub, hub, server).await;
+    let error = relayed(&business, server).await;
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(error.code, 0x000D0008, "{}", error.message);
+    assert_eq!(error.message, "Send to agent failed");
+    assert_eq!(
+        crate::unknown_outcome_reason(&error),
+        None,
+        "the command never left"
+    );
+}
+
+#[tokio::test]
+async fn an_ingress_hub_that_loses_the_waiter_answers_the_transport_502_and_a_lost_reply() {
+    let stub = NatsStub::start().await;
+    let business = async_nats::connect(stub.url()).await.expect("connect");
+    let server = Uuid::new_v4();
+    let hub = crate::grpc_modes::AgentHub::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let registration = hub.register(server, tx).await;
+    let _ingress = ingress_node(&stub, hub.clone(), server).await;
+    let call = {
+        let business = business.clone();
+        tokio::spawn(async move { relayed(&business, server).await })
+    };
+    // the command reaches the agent's stream, then the stream ends: the waiter is dropped
+    let sent = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("the command reaches the agent");
+    assert!(sent.is_some());
+    assert!(
+        hub.deregister_if_current(server, registration.generation)
+            .await
+    );
+    let error = call.await.expect("the call ends");
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(error.code, 0x000D0008, "{}", error.message);
+    assert_eq!(error.message, crate::grpc_modes::COMMAND_WAITER_DROPPED);
+    assert_eq!(
+        crate::unknown_outcome_reason(&error),
+        Some("reply_lost"),
+        "the command left and the way back was lost"
+    );
+}
+
+#[tokio::test]
+async fn an_ingress_hub_whose_wait_ends_answers_the_relay_504_and_a_timeout_row() {
+    let stub = NatsStub::start().await;
+    let business = async_nats::connect(stub.url()).await.expect("connect");
+    let server = Uuid::new_v4();
+    let hub = crate::grpc_modes::AgentHub::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let _registration = hub.register(server, tx).await;
+    let _ingress = ingress_node(&stub, hub, server).await;
+    // the hub's 30 s and the relay's 30 s run on the same virtual clock: either ends first, and
+    // BOTH are the 504 `0x000D0015` (a race with one answer)
+    tokio::time::pause();
+    let error = relayed(&business, server).await;
+    assert_eq!(error.status, axum::http::StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(error.code, 0x000D0015, "{}", error.message);
+    assert_eq!(error.message, "Command timed out");
+    assert_eq!(crate::unknown_outcome_reason(&error), Some("timeout"));
+}
+
+#[tokio::test]
+async fn the_reply_of_an_ingress_node_without_the_field_is_still_a_domain_failure() {
+    // a rolling upgrade: an ingress node of the version before this field answers `success:
+    // false` and the hub's text; the business node reads it as it always did
+    let stub = NatsStub::start().await;
+    stub.respond("vezha.cmd.", |_| {
+        Some(br#"{"success":false,"output":"","error":"Agent not connected"}"#.to_vec())
+    });
+    let business = async_nats::connect(stub.url()).await.expect("connect");
+    let axum::Json(result) =
+        crate::execute_command_via_nats(&business, Uuid::new_v4(), 14, HashMap::new())
+            .await
+            .expect("a reply with no `transport_error` is an answer, not a transport failure");
+    assert!(!result.success);
+    assert_eq!(result.error.as_deref(), Some("Agent not connected"));
+}
+
+#[tokio::test]
+async fn a_request_nobody_listens_to_is_a_502_agent_not_connected_at_once() {
+    // no node holds the agent: the server answers the request with its own "no responders"
+    // status (503, no payload). It was parsed as a command result (500 `0x00FF000D`)
+    let stub = NatsStub::start().await;
+    stub.answer_no_responders();
+    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    let error = failure(
+        tokio::time::timeout(Duration::from_secs(10), command(&nats, HashMap::new()))
+            .await
+            .expect("the answer is at once, not after the 30 s wait"),
+    );
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(error.code, 0x000D0011, "{}", error.message);
+    assert_eq!(error.message, "Agent not connected");
+    assert_eq!(
+        crate::unknown_outcome_reason(&error),
+        None,
+        "nothing was sent to an agent"
     );
 }
