@@ -4,7 +4,7 @@ use std::env;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,7 +20,7 @@ use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
-use log_gate::{LogGate, Window};
+use log_gate::{IntervalGate, LogGate, Window};
 use path_rejection::ApiPath;
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
@@ -71,6 +71,8 @@ mod auth_qa64b_tests;
 mod auth_qa_tests;
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod berserk2_fix64_tests;
 #[cfg(test)]
 mod berserk2_s2a_tests;
 #[cfg(test)]
@@ -2684,6 +2686,22 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
         .ok_or_else(|| ApiError::internal(0x00010004, "identity provider admin token missing"))
 }
 
+/// The Keycloak user representation of a self-serve registration. `emailVerified` is FALSE: the
+/// registrant never proved that the address is theirs (BERSERK run 2 fix batch, F3; it was
+/// `true`), and an invitation sent to that address is accepted only for a token whose
+/// `email_verified` claim is true (VEZHA-70), so a registrant must not be able to claim somebody
+/// else's invitation just by typing their address.
+fn keycloak_registration_payload(email: &str, first: &str, last: &str) -> serde_json::Value {
+    serde_json::json!({
+        "username": email,
+        "email": email,
+        "emailVerified": false,
+        "enabled": true,
+        "firstName": first,
+        "lastName": last,
+    })
+}
+
 async fn create_keycloak_user(
     oidc: &OidcConfig,
     admin_token: &str,
@@ -2699,14 +2717,7 @@ async fn create_keycloak_user(
         first
     };
 
-    let user_payload = serde_json::json!({
-        "username": email,
-        "email": email,
-        "emailVerified": true,
-        "enabled": true,
-        "firstName": first,
-        "lastName": last,
-    });
+    let user_payload = keycloak_registration_payload(email, first, last);
 
     let response = keycloak_exchange(
         keycloak_admin_request(
@@ -5583,6 +5594,14 @@ async fn serve_metrics(
     // user/server/cluster counts and per-server gauges to anyone with
     // network reach.  Static `PROMETHEUS_BEARER_TOKEN` env var lets
     // the scraper authenticate without an OIDC round-trip.
+    // F5: the scrape or admin credential is read from the Authorization header ONLY. The cookie
+    // fallback of `extract_bearer_token` serves the browser endpoints; a scraper has no cookies,
+    // and an ambient cookie (a browser's) must not reach the global counts. Without a Bearer
+    // header the answer is the usual 401 `0x000A0001` (a cookie-only caller is "missing bearer
+    // token" here).
+    if authorization_bearer_token(&headers).is_none() {
+        return Err(ApiError::unauthorized(codes::ERR_PROMETHEUS_MISSING_BEARER, "missing bearer token"));
+    }
     let ctx = require_prometheus_auth(&headers, &state).await?;
     // VEZHA-64 (1): the exposition carries global counts (users, servers, clusters, per-server
     // gauges), so it is for a platform admin or the static scrape token (which
@@ -14215,7 +14234,7 @@ async fn require_prometheus_auth(
 ) -> Result<AuthContext, ApiError> {
     // Try OIDC first
     let token = extract_bearer_token(headers)
-        .ok_or_else(|| ApiError::unauthorized(0x000A0001, "missing bearer token"))?;
+        .ok_or_else(|| ApiError::unauthorized(codes::ERR_PROMETHEUS_MISSING_BEARER, "missing bearer token"))?;
 
     // Check if this is a static Prometheus token
     if let Ok(static_token) = std::env::var("PROMETHEUS_BEARER_TOKEN") {
@@ -17058,10 +17077,46 @@ fn auth_rate_limit_map()
 /// open tabs silently refresh at once and a redirect loop retries within seconds, which a limit
 /// of one per window broke before (the reason they were left out).
 fn auth_rate_limit_allowance(route: &str) -> u32 {
-    match route {
-        "refresh-cookie" | "oidc-exchange" | "logout" => 20,
-        _ => 1,
+    if is_cookie_flow_route(route) { 20 } else { 1 }
+}
+
+/// The three cookie-flow routes (VEZHA-64): called by every signed-in browser, anonymously.
+fn is_cookie_flow_route(route: &str) -> bool {
+    matches!(route, "refresh-cookie" | "oidc-exchange" | "logout")
+}
+
+/// At most one "the cookie routes are not limited" line per this long.
+const AUTH_RATE_INDISTINCT_WARN_INTERVAL: StdDuration = StdDuration::from_secs(600);
+
+static AUTH_RATE_INDISTINCT_GATE: IntervalGate =
+    IntervalGate::new(AUTH_RATE_INDISTINCT_WARN_INTERVAL);
+static AUTH_RATE_INDISTINCT_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+/// Says (rate limited by `gate`: one line per interval) that a cookie route was let through
+/// unlimited because its callers cannot be told apart. Returns whether a line was logged. Never
+/// carries anything the caller sent.
+fn note_cookie_route_unlimited(
+    gate: &IntervalGate,
+    logged: &AtomicUsize,
+    route: &'static str,
+    reason: client_ip::IndistinctPeer,
+    now: Instant,
+) -> bool {
+    if gate.due(now).is_none() {
+        return false;
     }
+    let occurrence = logged.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    warn!(
+        occurrence,
+        route,
+        reason = reason.as_str(),
+        "the auth rate limit is NOT applied to this cookie route: the callers cannot be told apart \
+         (a reverse proxy is the TCP peer and TRUSTED_PROXY_COUNT does not name it), so one shared \
+         bucket would let a single caller lock every user's silent refresh out; set \
+         TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md). Logged at most once \
+         every 10 minutes"
+    );
+    true
 }
 
 /// Enforce 1-request-per-AUTH_RATE_LIMIT_WINDOW per (route, client_ip).
@@ -17078,6 +17133,25 @@ fn auth_rate_limit_allowance(route: &str) -> u32 {
 /// socket, as in the in-process tests, lacks it) is counted in the one shared `unknown` bucket
 /// of its route, so a path that strips the address gets the strictest treatment, not none.
 fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
+    // Behind a proxy the callers cannot be told apart (`TRUSTED_PROXY_COUNT` unset or wrong: the
+    // TCP peer is the proxy): the same client-key policy as the other limiters (`ClientIpPolicy::
+    // limit_key`) applies. The three cookie routes are called by every signed-in browser, so one
+    // shared bucket would let ONE anonymous caller 429 everybody's silent refresh (and the
+    // frontend turns a 429 on oidc-exchange into a navigation to /auth/login: a redirect loop):
+    // they are not limited then, and the line says so once per interval. login, register and
+    // refresh keep their one request per window (they carry a secret the caller must know).
+    if is_cookie_flow_route(route)
+        && let Some(reason) = client_ip::indistinct_peer(headers)
+    {
+        note_cookie_route_unlimited(
+            &AUTH_RATE_INDISTINCT_GATE,
+            &AUTH_RATE_INDISTINCT_LOGGED,
+            route,
+            reason,
+            Instant::now(),
+        );
+        return Ok(());
+    }
     let client = match extract_client_ip(headers) {
         Some(ip) => client_ip::throttle_key(&ip),
         None => client_ip::UNKNOWN_THROTTLE_KEY.to_string(),
@@ -17799,14 +17873,16 @@ fn escape_like(input: &str) -> String {
 /// path borrows from the Cookie header. Either way the caller's
 /// `&HeaderMap` lifetime bounds the result.
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(value) = headers.get(header::AUTHORIZATION) {
-        if let Ok(s) = value.to_str() {
-            if let Some(token) = s.strip_prefix("Bearer ") {
-                return Some(token);
-            }
-        }
-    }
-    extract_cookie_token(headers, "auth_token")
+    authorization_bearer_token(headers).or_else(|| extract_cookie_token(headers, "auth_token"))
+}
+
+/// The token of an `Authorization: Bearer <token>` header and nothing else: a header of another
+/// scheme (`Basic`, ...) is not taken, and neither is the cookie. This is the ONE place that says
+/// whether authentication takes the Authorization header (the CSRF guard skips its check only
+/// then, F6; `/metrics` reads its credential only from here, F5).
+fn authorization_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    value.strip_prefix("Bearer ")
 }
 
 /// Read a cookie by name from the Cookie header. Cookie syntax is a
@@ -17814,11 +17890,17 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 /// handle quoted-string values because Keycloak's bearer tokens are
 /// base64url-safe — no whitespace, semicolons, or quotes.
 fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for piece in raw.split(';') {
-        let piece = piece.trim();
-        if let Some(value) = piece.strip_prefix(&format!("{cookie_name}=")) {
-            if !value.is_empty() {
+    // Every Cookie header line is read: HTTP/2 clients may send the cookie pairs as several
+    // "crumb" lines, which the first-line-only read missed (F7). A line that is not text is skipped.
+    for raw in headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+    {
+        for piece in raw.split(';') {
+            if let Some(value) = piece.trim().strip_prefix(&format!("{cookie_name}="))
+                && !value.is_empty()
+            {
                 return Some(value);
             }
         }
@@ -17958,7 +18040,10 @@ async fn csrf_guard(
     // API consumer (CLI / curl / CI) that isn't subject to CSRF.
     // VEZHA-64 (4): the cookie is read by its exact name from the parsed `name=value` pairs
     // (`xauth_token=` is another cookie), as `extract_bearer_token` reads it.
-    let using_cookie = headers.get(header::AUTHORIZATION).is_none()
+    // F6: only a Bearer header exempts the request. Authentication ignores an Authorization
+    // header of another scheme and falls back to the cookie, so `Authorization: Basic x` plus the
+    // cookie is cookie auth and is checked.
+    let using_cookie = authorization_bearer_token(headers).is_none()
         && extract_cookie_token(headers, "auth_token").is_some();
     if !using_cookie {
         return next.run(request).await;

@@ -18,9 +18,10 @@ pub(crate) const ERR_MISSING_BEARER_TOKEN: u64 = 0x00010023;
 /// 503: the account's status could not be read (VEZHA-96); fail closed, no cause in the body.
 pub(crate) const ERR_ACCOUNT_STATUS_UNAVAILABLE: u64 = 0x00010028;
 /// 429: the auth throttle (`login`, `register`, `refresh` and, since VEZHA-64, the three cookie
-/// routes) refused the request. NOT unique: `0x00010013` is also the 404 "user not found" of
-/// `auth_me`'s lookup; the two have always shared it (an owner note of run 2 stage 3).
-pub(crate) const ERR_AUTH_RATE_LIMITED: u64 = 0x00010013;
+/// routes) refused the request. Its own code since the VEZHA-64 fix batch (F9): it was
+/// `0x00010013`, which is also the 404 "user not found" of `auth_me`'s lookup (stage 3 of run 2
+/// had to leave the two sharing it). The 404 keeps the old value; the 429 can now be told apart.
+pub(crate) const ERR_AUTH_RATE_LIMITED: u64 = 0x00010036;
 /// 401: bad credentials, from the identity provider's refusal or (VEZHA-64) from a profile whose
 /// e-mail is not the one the caller named; both answer the same text.
 pub(crate) const ERR_INVALID_CREDENTIALS: u64 = 0x00010019;
@@ -111,6 +112,10 @@ pub(crate) const ERR_REMOTE_SESSION_GATE_UNAVAILABLE: u64 = 0x000B0011;
 // 0x000A: Prometheus and /metrics (VEZHA-64)
 // ---------------------------------------------------------------------------------------------
 
+/// 401: a Prometheus endpoint (`/metrics`, the per-user exposition) without an `Authorization:
+/// Bearer` credential. `/metrics` reads the credential from that header only (VEZHA-64 fix batch,
+/// F5): a cookie-only caller gets this answer, as does the gate of `auth_first`.
+pub(crate) const ERR_PROMETHEUS_MISSING_BEARER: u64 = 0x000A0001;
 /// 403: `GET /metrics` by an authenticated caller who is neither a platform admin nor the static
 /// scrape token (the exposition carries global counts).
 pub(crate) const ERR_METRICS_ADMIN_ONLY: u64 = 0x000A0004;

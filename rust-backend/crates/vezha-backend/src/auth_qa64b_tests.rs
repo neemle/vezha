@@ -24,7 +24,7 @@ use crate::{
 
 type Map = HashMap<(&'static str, String), AuthRateBucket>;
 
-const RATE_LIMITED_CODE: u64 = 0x00010013;
+const RATE_LIMITED_CODE: u64 = 0x00010036;
 
 fn ms(base: Instant, millis: u64) -> Instant {
     base + Duration::from_millis(millis)
@@ -489,7 +489,7 @@ async fn hammer(
     );
     assert_eq!(
         r.json(),
-        serde_json::json!({"code": "0x00010013", "error": "rate limit: try again in a few seconds"})
+        serde_json::json!({"code": "0x00010036", "error": "rate limit: try again in a few seconds"})
     );
 }
 

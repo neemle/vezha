@@ -73,6 +73,12 @@ const MAX_ENTRY_LEN: usize = 64;
 /// [`extract_client_ip`]. Callers cannot set it: the layer removes theirs.
 pub(crate) const RESOLVED_HEADER: &str = "x-vezha-client-ip";
 
+/// The internal header that tells the handlers the caller cannot be told apart from the others
+/// (a proxy shared by everyone is the TCP peer; BERSERK run 2 fix batch, F1): its value is the
+/// fixed word of the [`IndistinctPeer`] reason. Absent when the caller is distinct. Callers cannot
+/// set it: the layer removes theirs.
+pub(crate) const INDISTINCT_HEADER: &str = "x-vezha-client-indistinct";
+
 /// The proxy header; its entries are read from the right.
 const FORWARDED_FOR: &str = "x-forwarded-for";
 
@@ -651,7 +657,25 @@ pub(crate) fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
     Some(ip.to_canonical().to_string())
 }
 
+/// Why the caller of a request cannot be told apart from the others, as the layer stamped it;
+/// `None` when it can (or when the request has no address at all, which is not a proxy: see
+/// [`stamp_client_ip`]). The limiters that would otherwise count every caller of a shared proxy
+/// in ONE bucket (the cookie routes of the auth limiter) skip the limit on `Some`.
+pub(crate) fn indistinct_peer(headers: &HeaderMap) -> Option<IndistinctPeer> {
+    match headers.get(INDISTINCT_HEADER)?.to_str().ok()? {
+        "forwarded-header-without-trust" => Some(IndistinctPeer::ForwardedHeaderWithoutTrust),
+        "client-entry-not-found" => Some(IndistinctPeer::ClientEntryNotFound),
+        _ => None,
+    }
+}
+
 /// The layer that decides the client address once per request (see the module comment).
+///
+/// It also stamps [`INDISTINCT_HEADER`] with the verdict of [`ClientIpPolicy::limit_key`] when
+/// the caller cannot be told apart because a proxy is in front: `TRUSTED_PROXY_COUNT` is 0 and the
+/// call carries `X-Forwarded-For`, or the count is N >= 1 and the client entry is missing while
+/// there IS a TCP peer (the proxy). A request with no peer and no entry has no address at all
+/// (it did not come over a socket): that is the limiters' shared `unknown` bucket, not a proxy.
 pub(crate) async fn stamp_client_ip(
     State(policy): State<Arc<ClientIpPolicy>>,
     mut request: Request,
@@ -663,6 +687,7 @@ pub(crate) async fn stamp_client_ip(
         .map(|info| info.0.ip());
     let name = HeaderName::from_static(RESOLVED_HEADER);
     request.headers_mut().remove(&name);
+    request.headers_mut().remove(INDISTINCT_HEADER);
     let now = Instant::now();
     if peer.is_none() {
         policy.warn_if_no_peer(now);
@@ -672,6 +697,19 @@ pub(crate) async fn stamp_client_ip(
         && let Ok(value) = HeaderValue::from_str(&ip.to_string())
     {
         request.headers_mut().insert(name, value);
+    }
+    match policy.limit_key(request.headers(), peer) {
+        Err(reason @ IndistinctPeer::ForwardedHeaderWithoutTrust) => {
+            request
+                .headers_mut()
+                .insert(INDISTINCT_HEADER, HeaderValue::from_static(reason.as_str()));
+        }
+        Err(reason @ IndistinctPeer::ClientEntryNotFound) if peer.is_some() => {
+            request
+                .headers_mut()
+                .insert(INDISTINCT_HEADER, HeaderValue::from_static(reason.as_str()));
+        }
+        _ => {}
     }
     next.run(request).await
 }

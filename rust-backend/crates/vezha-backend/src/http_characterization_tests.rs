@@ -778,7 +778,7 @@ async fn rate_limit_allows_one_request_per_window_per_route_and_ip() {
     let second = app.fetch(login(&ip)).await;
     assert_eq!(
         (second.status, code(&second).as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, "0x00010013")
+        (StatusCode::TOO_MANY_REQUESTS, "0x00010036")
     );
     let rendered = render(
         &SnapCase {
@@ -822,7 +822,7 @@ async fn rate_limit_allows_one_request_per_window_per_route_and_ip() {
     let r2 = app.fetch(register(&ip)).await;
     assert_eq!(
         (r2.status, code(&r2).as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, "0x00010013")
+        (StatusCode::TOO_MANY_REQUESTS, "0x00010036")
     );
 }
 

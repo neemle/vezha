@@ -257,6 +257,7 @@ fn the_answers_of_run_2_use_the_named_constants_not_literals() {
         "0x00FF0011",
         "0x00FF0012",
         "0x00FF0013",
+        "0x000A0001",
         "0x000A0004",
         "0x00030030",
         "0x000D0008",
