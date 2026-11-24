@@ -74,11 +74,11 @@ mod auth_tests;
 #[cfg(test)]
 mod berserk2_fix64_tests;
 #[cfg(test)]
+mod berserk2_qa151_tests;
+#[cfg(test)]
 mod berserk2_s2a_tests;
 #[cfg(test)]
 mod berserk2_s3_tests;
-#[cfg(test)]
-mod berserk2_qa151_tests;
 #[cfg(test)]
 mod berserk_s2g2_tests;
 #[cfg(test)]
@@ -21481,20 +21481,19 @@ fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiEr
         #[serde(default)]
         transport_error: Option<String>,
     }
-    let r: R = serde_json::from_slice(data)
-        .map_err(|e| {
-            // never `{e}` itself: a serde type error quotes the offending VALUE of the reply
-            // (`invalid type: string "..."`), and the answer goes to the HTTP caller
-            agent_transport_error(
-                0x00FF000D,
-                format!(
-                    "bad NATS result: invalid reply ({:?} error at line {} column {})",
-                    e.classify(),
-                    e.line(),
-                    e.column()
-                ),
-            )
-        })?;
+    let r: R = serde_json::from_slice(data).map_err(|e| {
+        // never `{e}` itself: a serde type error quotes the offending VALUE of the reply
+        // (`invalid type: string "..."`), and the answer goes to the HTTP caller
+        agent_transport_error(
+            0x00FF000D,
+            format!(
+                "bad NATS result: invalid reply ({:?} error at line {} column {})",
+                e.classify(),
+                e.line(),
+                e.column()
+            ),
+        )
+    })?;
     if let Some(word) = r.transport_error {
         // the same answers as the local hub's errors; the lost reply keeps the hub's text, which
         // the audit classifier reads, whatever the sender put in `error`

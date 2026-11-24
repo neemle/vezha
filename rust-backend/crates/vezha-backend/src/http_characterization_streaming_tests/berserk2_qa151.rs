@@ -38,7 +38,8 @@ async fn the_501_is_the_answer_for_a_server_with_no_agent_and_the_gates_still_co
                 assert_eq!(got_code, code, "{} {action}: {text}", who.label());
             }
             assert_ne!(
-                got_code, "0x000D0011",
+                got_code,
+                "0x000D0011",
                 "{} {action}: the route reaches no agent",
                 who.label()
             );

@@ -32,7 +32,10 @@ fn with_status(status: Option<u16>, payload: &[u8]) -> async_nats::Message {
 fn no_responders_is_a_503_with_an_empty_payload_and_nothing_else() {
     assert!(is_no_responders(&with_status(Some(503), b"")));
     // a 503 that carries a payload is somebody's answer, not the server's status
-    assert!(!is_no_responders(&with_status(Some(503), b"{\"success\":true}")));
+    assert!(!is_no_responders(&with_status(
+        Some(503),
+        b"{\"success\":true}"
+    )));
     assert!(!is_no_responders(&with_status(Some(503), b" ")));
     // other statuses of the server (no body) are not "no responders"
     for status in [100, 200, 404, 408, 409, 500, 502, 504] {
@@ -149,9 +152,8 @@ fn the_word_decides_not_the_success_flag_and_extra_fields_are_ignored() {
     assert_eq!(error.status, StatusCode::BAD_GATEWAY);
     // the field as another type than a string or null is a bad envelope, never a panic
     for field in ["1", "true", "[]", "{}"] {
-        let body = format!(
-            r#"{{"success":false,"output":"","error":"","transport_error":{field}}}"#
-        );
+        let body =
+            format!(r#"{{"success":false,"output":"","error":"","transport_error":{field}}}"#);
         let Err(error) = parse_nats_command_reply(body.as_bytes()) else {
             panic!("{field}: not a result");
         };
@@ -197,7 +199,12 @@ fn rolling_upgrade_a_new_ingress_reply_read_by_an_old_business_node_is_the_domai
         ..Default::default()
     }));
     assert_eq!(
-        body.as_object().unwrap().keys().cloned().collect::<Vec<_>>().len(),
+        body.as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .len(),
         3,
         "{body}"
     );
@@ -265,7 +272,11 @@ fn the_text_the_hub_error_kinds_read_is_matched_exactly() {
         "agent not connected",
         "",
     ] {
-        assert_eq!(HubErrorKind::classify(text), HubErrorKind::Other, "{text:?}");
+        assert_eq!(
+            HubErrorKind::classify(text),
+            HubErrorKind::Other,
+            "{text:?}"
+        );
     }
     // "not connected" is a PREFIX match on purpose (the stuck-agent text starts with it)
     assert_eq!(
@@ -317,7 +328,9 @@ async fn the_logs_and_the_answer_of_the_new_transport_paths_hold_no_reply_conten
         .await
         .expect("prompt");
         answers.push(match outcome {
-            Ok(axum::Json(result)) => format!("{} {:?} {:?}", result.success, result.output, result.error),
+            Ok(axum::Json(result)) => {
+                format!("{} {:?} {:?}", result.success, result.output, result.error)
+            }
             Err(error) => format!("{} {}", error.code, error.message),
         });
     }
