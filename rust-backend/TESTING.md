@@ -16093,3 +16093,69 @@ same assertions), and `qa_extreme_clock_values_do_not_overflow` (the QA table's 
   Not run: `audit-gate.sh` and `unused-deps.sh` (they need network or tools outside the image; no Cargo file changed), `test-db-capacity.sh` (not part of `ci.yml`, needs its own low-capacity Postgres).
 * Flake runs: 12 runs of `alert_window::` and `vezha21::` (66 tests each: the stress test, the thread bursts, the sweeps racing the pushes, the presence tests, the flood and quota tests, the 100 000-series test) under
   load: 24 busy-loop processes and `--test-threads 8` on a 24-core container: 12 of 12 green, each 29 to 34 s, none failed.
+
+## CI flake fix (run 4)
+
+CI run 45373419841 (commit 900d9ef4, the Backend tests job, DB tier) failed in
+`audit_retention_qa_tests::qa_the_statement_bound_is_enforced_by_the_server_and_a_timed_out_delete_deletes_nothing`
+at `assert_eq!(crate::metrics::audit_retention_deleted().get(), before)` (left 81555, right 80055). It passed in the
+run before and in every local gate: scheduling luck.
+
+**Root cause (class).** `metrics::audit_retention_deleted()` (and its three siblings) is a PROCESS-WIDE counter. The DB tier
+runs the `#[ignore]`d tests of ONE test binary on 8 threads, and many of them run retention (`run_once`, `run_cycle`) and move
+the counter. An EQUALITY or an exact delta on such a value is true only when no other test ran a retention in the window
+between the two reads. The class is: a test that asserts equality or an exact difference on a process-global counter while
+the tier runs tests in parallel.
+
+**Fix.** The counter is only ever moved by `if outcome.deleted > 0 { audit_retention_deleted().inc_by(outcome.deleted) }` in
+`run_once`, so for the run under test "the counter did not move" is exactly `outcome.deleted == 0`, which the test already
+asserts. The global read is dropped and replaced by the run's OWN result, `outcome.batches == 0` (no batch completed): that is
+per-run, cannot be moved by another test, and is slightly stronger than before (the old assertion could not see a batch that
+was counted as completed but deleted 0). Every other assertion is unchanged: `outcome.failed`, `outcome.deleted == 0`, the
+elapsed bound, all 400,000 rows still there at once and after 3 s, and the long-enough bound deleting them. No test was added or removed
+(floors unchanged: plain 1979, db 1362).
+
+**The hunt.** Every process-global the backend crate has was listed (`static`, `OnceLock`, `thread_local!`, the four
+`metrics::*()` counters, `DISPATCH_SKIPS`, the `log_gate` statics, the limiters) and every test that reads one was read.
+Only ONE assertion was racy (the one above). The rest, with the reason each is safe:
+
+| global / counter | tests that read it | verdict and reason |
+| --- | --- | --- |
+| `metrics::audit_retention_deleted` | `audit_retention_tests` (`>= before + 6`) | safe: a lower bound on a monotonic counter; other tests only add |
+| `metrics::audit_retention_failures` | `audit_retention_tests` (`> failures`, `> before`, two tests) | safe: strict growth of a monotonic counter, the test's own failure guarantees it |
+| `metrics::audit_retention_panics` | `audit_retention_tests` (`>= before + 2`) | safe: lower bound; the supervisor is test-local |
+| `metrics::audit_write_failures` | `fail_silent_tests` (`>= before + 3`, `+ 4`, `>` x2), `role_refusal_qa_tests` (`>= before + 2`), `http_characterization_admin_tests` (`> before`) | safe: lower bounds / strict growth of a monotonic counter |
+| `DISPATCH_SKIPS` (`alert_eval`) | `dev132` (`>= before + 2`, `>`), `qa132` (`after - before >= 3`, `>= 7`), `vezha81_notify` (`>`) | safe: lower bounds; the difference of a monotonic `u64` cannot underflow |
+| `IngestModeDrops` (`hub.ingest_mode_drops()`) | `ingest_mode_tests`, `ip_stick_*`, `policy_refresh_tests`, `grpc_ingress_tests` (equalities and `before` deltas) | safe: NOT process-global: one per `AgentHub`, each test builds its own hub |
+| `ROLE_REFUSAL_LIMITER` | `role_refusal_qa_tests` (exact `logged + suppressed` sums) | safe: global table, but keyed by `(user, cluster, code)` with a `Uuid::new_v4()` / the fixture's own ids per test: no other test touches the key |
+| `nats_auth::global().rejected()` (exact `assert_eq!(rejected(), 3)`) | `nats_keyed_tests`, `tunnel_closed_tests::keyed`, `http_characterization_streaming_tests::keyed_child` | safe: these run in a CHILD process, `--exact`, one test, `--test-threads 1` (see `run_child`); nothing else runs in that process |
+| `pg_test_harness::LEAKS` (`LEAKS.names()` equality) | `leak_child_...` | safe: asserted in a child process; the in-process test (`a_cleanup_that_works_sweeps_...`) only waits (bounded) for ITS name to leave the list |
+| `CUSTOMER_ACTION_LOCKS`, `AUTH_RATE_LIMIT`, `NEXT_CLIENT_IP`, `MARKERS`, `PIN_WRITES_TRIED`, `UNKNOWN_LEVEL_WARNED`, `REPORTED` (malformed filter) | `s2_vezha80`, `http_characterization_admin_tests`, `http_harness`, `tunnel_out_ownership_tests`, `alert_eval/tests` | safe: keyed by per-test ids (customer, client IP from the atomic counter, marker, server id, rule id) or only consumed as a unique-id generator |
+| `log_gate` statics (`*_WARN`, `*_LOG`, `UNKEYED_GATE`) | `message_limits_tests`, `owner_gate_tests`, `hello_refusal_tests` | safe: source-text guards (`find("...")` on the production source), they read no runtime state |
+| `rule_cache::global()` | none (the tests use a `RuleCache::new()` of their own) | n/a |
+
+Residual: `note_malformed_filter` remembers at most 1024 rule ids for the life of the process
+(`MAX_REPORTED_MALFORMED_FILTERS`); `alert_eval/tests.rs` ~655 expects its rule's first warning. Each test uses a fresh
+`Uuid`, and far fewer than 1024 malformed-filter rules are created by all tests together, so it cannot overflow; if a test
+family ever creates that many, that assertion becomes the next racy one (it is a log presence check, not a counter).
+
+**Rule for new tests** (the same as the existing `>=` pattern): a process-global counter is read with a lower bound (`>= before + n`)
+or not at all; "this run changed nothing" is asserted on the run's own result, never on a global.
+
+**Proof** (container `vezha165-live:1`, Postgres `scripts/ci/start-postgres.sh -c max_connections=100`):
+
+* Flake runs: `cargo test -p vezha-backend -- --ignored audit_retention_qa_tests --test-threads 8` (6 tests, among them the fixed one and
+  the other retention tests that race it) 12 times in a row beside 24 busy-loop processes on a 24-core container: 12 of 12 green,
+  each 139 to 177 s. (A first attempt with the wider filter `audit_retention role_refusal_qa fail_silent` took 229 s a run, so it
+  was narrowed to the QA file that contains the race; its one completed run was green, 38 tests.)
+* Planted failures, each on a copy of the source, each killed by the fixed test, then reverted (the copy is thrown away; the
+  tree holds none of them):
+  * A: `outcome.deleted += 1` on the failed-statement branch of `run_once` (a failed run reports deleted rows): fails at `assert_eq!(outcome.deleted, 0)` (left 1, right 0).
+  * B: `outcome.batches += 1` on the same branch (a failed statement counted as a completed batch; deleted stays 0): fails at the NEW
+    `assert_eq!(outcome.batches, 0, ...)` (`RunOutcome { deleted: 0, batches: 1, ... }`). Neither the old global-counter equality nor `deleted == 0` could see this one.
+  * C: the connection of a run ignores `limits.statement_timeout` (`SET statement_timeout = 600 s`: the statement is let through and commits): fails at `assert!(outcome.failed)`.
+* Gates on the final tree: `cargo fmt --all --check` clean; `scripts/ci/clippy-gate.sh backend` 147 warnings in 23 groups, "nothing new
+  relative to the baseline" (unchanged); plain tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` 1979 passed (floor 1979; the
+  final snapshot-drift step cannot run `git` inside a worktree container, `git status` on the host shows no snapshot file changed);
+  the whole DB tier `FLOOR_SLACK=0 scripts/ci/backend-tests.sh db` 1362 passed (floor 1362). No test was added or removed, so
+  `ci/baselines/test-floor.txt` is unchanged.

@@ -500,7 +500,6 @@ async fn qa_the_statement_bound_is_enforced_by_the_server_and_a_timed_out_delete
     let w = world().await;
     let c = w.cluster().await;
     w.seed_secs(c, -(40 * DAY), 400_000, "Old").await;
-    let before = crate::metrics::audit_retention_deleted().get();
     let limits = RunLimits {
         batch_rows: 400_000,
         max_rows_per_run: 400_000,
@@ -514,12 +513,17 @@ async fn qa_the_statement_bound_is_enforced_by_the_server_and_a_timed_out_delete
     let outcome = run_once(&own, 30, &limits).await;
     assert!(outcome.failed, "the bound fired: {outcome:?}");
     assert_eq!(outcome.deleted, 0);
+    // The run's OWN result says no batch completed. (This used to assert that the process-wide
+    // `audit_retention_deleted` counter was unchanged: every retention run of every other DB test
+    // in this binary moves it, and those run in parallel, so the equality was a race. The counter
+    // only grows by `outcome.deleted` of a run, so for THIS run `deleted == 0` is the same
+    // property without the other tests in it.)
+    assert_eq!(outcome.batches, 0, "no batch completed: {outcome:?}");
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the server cancelled the statement: it did not run for {:?}",
         started.elapsed()
     );
-    assert_eq!(crate::metrics::audit_retention_deleted().get(), before);
     // the statement was cancelled by the server, not finished: every row is still there, at once
     assert_eq!(w.count("action = 'Old'").await, 400_000);
     tokio::time::sleep(Duration::from_secs(3)).await;
