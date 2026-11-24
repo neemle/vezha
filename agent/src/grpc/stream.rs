@@ -37,7 +37,20 @@ async fn check_cert_renewal(config: &AgentConfig) {
     }
 }
 
+/// The renewal check of every connection attempt (VEZHA-178 / VEZHA-181, see `renewal`): first a
+/// pending identity secret of an earlier renewal is acknowledged (a no-op when there is none),
+/// then, when the certificate is within 7 days of expiry, it is renewed by proof of the current
+/// identity secret. A failed renewal is not tried again for 15 minutes.
 async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = AgentConfig::data_dir();
+    let api = super::client::EnrollmentApi { config };
+    super::renewal::acknowledge_pending(
+        &api,
+        &data_dir,
+        &config.server_id,
+        crate::clock::unix_now(),
+    )
+    .await?;
     let meta = crate::tls::load_cert_meta()?;
     let not_after = prost_types::Timestamp {
         seconds: meta.not_after_seconds,
@@ -46,11 +59,31 @@ async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::
     if !crate::tls::needs_renewal(&not_after) {
         return Ok(());
     }
+    let allowed = super::renewal::BACKOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allows(std::time::Instant::now());
+    if !allowed {
+        return Ok(());
+    }
     tracing::info!("Certificate nearing expiry, renewing");
-    let token = format!("{}:{}", config.server_id, Uuid::new_v4().as_simple());
-    let cert = super::client::mint_cert(config, &token).await?;
-    crate::tls::store_credentials(&config.server_id, &cert)?;
-    tracing::info!("Certificate renewed successfully (serial={})", cert.serial);
+    let result = super::renewal::renew(
+        &api,
+        &data_dir,
+        &config.server_id,
+        crate::clock::unix_now(),
+    )
+    .await;
+    let mut backoff = super::renewal::BACKOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(()) => backoff.succeeded(),
+        Err(e) => {
+            backoff.failed(std::time::Instant::now());
+            return Err(e.into());
+        }
+    }
     Ok(())
 }
 
@@ -907,7 +940,7 @@ fn sign_hello_identity(server_id: &str, session_id: &str) -> (String, String, i6
 
 /// [`sign_hello_identity`] with the secret and the clock given (the body is unchanged: a seam
 /// for the test that every signing draws a fresh nonce, VEZHA-159 QA).
-fn sign_hello_with_secret(
+pub(crate) fn sign_hello_with_secret(
     secret: &[u8],
     server_id: &str,
     session_id: &str,

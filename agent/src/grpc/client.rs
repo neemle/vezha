@@ -71,10 +71,9 @@ fn report_enrollment_failure(prefix: &str, e: &tonic::Status) {
 }
 
 use super::proto::{
-    enrollment_client::EnrollmentClient,
-    JoinWithOtpRequest, JoinWithOtpResponse,
-    ReconnectWithOtpRequest, ReconnectWithOtpResponse,
-    MintCertRequest, MintCertResponse,
+    enrollment_client::EnrollmentClient, AcknowledgeIdentityRotationRequest,
+    AcknowledgeIdentityRotationResponse, JoinWithOtpRequest, JoinWithOtpResponse, MintCertRequest,
+    MintCertResponse, ReconnectWithOtpRequest, ReconnectWithOtpResponse,
 };
 use crate::config::AgentConfig;
 
@@ -137,10 +136,40 @@ pub async fn mint_cert(
     let response = client
         .mint_cert(MintCertRequest {
             bootstrap_token: bootstrap_token.to_string(),
+            ..Default::default()
         })
         .await?;
 
     Ok(response.into_inner())
+}
+
+/// The real enrollment endpoint, as the renewal exchange of [`super::renewal`] sees it.
+pub struct EnrollmentApi<'a> {
+    pub config: &'a AgentConfig,
+}
+
+impl super::renewal::RenewalApi for EnrollmentApi<'_> {
+    async fn mint_cert(&self, request: MintCertRequest) -> Result<MintCertResponse, tonic::Status> {
+        let channel = build_enrollment_channel(self.config)
+            .await
+            .map_err(|e| tonic::Status::unavailable(format!("enrollment channel: {e}")))?;
+        let mut client = EnrollmentClient::new(channel);
+        client.mint_cert(request).await.map(|r| r.into_inner())
+    }
+
+    async fn acknowledge(
+        &self,
+        request: AcknowledgeIdentityRotationRequest,
+    ) -> Result<AcknowledgeIdentityRotationResponse, tonic::Status> {
+        let channel = build_enrollment_channel(self.config)
+            .await
+            .map_err(|e| tonic::Status::unavailable(format!("enrollment channel: {e}")))?;
+        let mut client = EnrollmentClient::new(channel);
+        client
+            .acknowledge_identity_rotation(request)
+            .await
+            .map(|r| r.into_inner())
+    }
 }
 
 fn gethostname() -> String {

@@ -56,6 +56,7 @@ async fn mint(
     service
         .mint_cert(Request::new(grpc::MintCertRequest {
             bootstrap_token: token.to_string(),
+            ..Default::default()
         }))
         .await
         .map(Response::into_inner)
@@ -937,6 +938,7 @@ mod with_database {
             .expect("issue a token");
         let request = || grpc::MintCertRequest {
             bootstrap_token: token.clone(),
+            ..Default::default()
         };
 
         endpoint.cut();
@@ -1006,6 +1008,7 @@ mod with_database {
                 client
                     .mint_cert(grpc::MintCertRequest {
                         bootstrap_token: token,
+                        ..Default::default()
                     })
                     .await
             });
@@ -1057,6 +1060,7 @@ mod with_database {
                 client
                     .mint_cert(grpc::MintCertRequest {
                         bootstrap_token: token,
+                        ..Default::default()
                     })
                     .await
             });
@@ -1099,6 +1103,7 @@ mod with_database {
         let minted = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token.clone(),
+                ..Default::default()
             })
             .await
             .expect("the fault is gone: the same token mints");
@@ -1109,6 +1114,7 @@ mod with_database {
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token,
+                ..Default::default()
             })
             .await
             .expect_err("spent by the mint");
@@ -1134,6 +1140,7 @@ mod with_database {
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token.clone(),
+                ..Default::default()
             })
             .await
             .expect_err("fails closed");
@@ -1150,6 +1157,7 @@ mod with_database {
         client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token,
+                ..Default::default()
             })
             .await
             .expect("the lookup works again: the same token mints");
@@ -1174,6 +1182,7 @@ mod with_database {
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token.clone(),
+                ..Default::default()
             })
             .await
             .expect_err("the owner is out");
@@ -1203,6 +1212,7 @@ mod with_database {
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token.clone(),
+                ..Default::default()
             })
             .await
             .expect_err("the server is gone");
@@ -1210,6 +1220,7 @@ mod with_database {
         let status = client
             .mint_cert(grpc::MintCertRequest {
                 bootstrap_token: token,
+                ..Default::default()
             })
             .await
             .expect_err("spent");

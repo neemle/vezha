@@ -658,6 +658,15 @@ impl EnrollmentClient {
         self.unary("/vezha.v1.Enrollment/MintCert", request).await
     }
 
+    /// `AcknowledgeIdentityRotation` (VEZHA-181).
+    pub(crate) async fn acknowledge_identity_rotation(
+        &self,
+        request: grpc::AcknowledgeIdentityRotationRequest,
+    ) -> Result<grpc::AcknowledgeIdentityRotationResponse, tonic::Status> {
+        self.unary("/vezha.v1.Enrollment/AcknowledgeIdentityRotation", request)
+            .await
+    }
+
     /// A unary call with raw request bytes on any path; the answer is the raw
     /// response message.
     pub(crate) async fn raw(

@@ -1,5 +1,15 @@
+use std::io::Write as _;
+use std::path::Path;
+
 use crate::config::AgentConfig;
 use crate::grpc::proto::MintCertResponse;
+
+/// The file of the CURRENT identity secret (hex).
+const IDENTITY_SECRET_FILE: &str = "identity.secret";
+/// The file of a PENDING identity secret (hex): a renewal issued it and the server has not yet
+/// been told that it arrived (VEZHA-181). The current secret stays in [`IDENTITY_SECRET_FILE`]
+/// until the server acknowledges, then the pending one replaces it ([`promote_pending_in`]).
+const IDENTITY_PENDING_FILE: &str = "identity.pending";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct CertMeta {
@@ -8,12 +18,67 @@ pub struct CertMeta {
     pub serial: String,
 }
 
+/// Writes `bytes` to `path` so that a crash leaves either the old file or the new one, never a
+/// torn one: a private temporary file beside it (mode 0600 on Unix from the start, so the
+/// content is never readable by others), flushed to disk, then renamed over `path` (VEZHA-181;
+/// the pattern of `integrity::write_atomic`, which writes the ".tmp" beside it too). A temporary
+/// file a crash left behind is overwritten by the next write and read by nobody.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // (a leftover temporary file keeps its mode through `mode` above; tighten it)
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        // the rename itself reaches the disk (best effort: a directory cannot be synced everywhere)
+        if let Some(dir) = path.parent() {
+            if let Ok(dir) = std::fs::File::open(dir) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn store_credentials(
     server_id: &str,
     cert: &MintCertResponse,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let data_dir = AgentConfig::data_dir();
-    std::fs::create_dir_all(&data_dir)?;
+    store_credentials_in(&AgentConfig::data_dir(), server_id, cert)
+}
+
+/// [`store_credentials`] into `data_dir` (the directory is a parameter so that the tests do not
+/// touch the machine's).
+///
+/// Every file is written atomically. The order matters for a crash: the identity secret first (a
+/// PENDING one goes to `identity.pending`: the current secret is untouched until the server
+/// acknowledges), then the certificate, the key and the CA, then the metadata that says when the
+/// certificate expires: a crash anywhere leaves a renewal that is simply made again (the server
+/// answers a retry with the same pending secret).
+pub fn store_credentials_in(
+    data_dir: &Path,
+    server_id: &str,
+    cert: &MintCertResponse,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(data_dir)?;
     // Lock down the data dir itself — TASK-040-F. Default umask leaves
     // /var/lib/vezha world-traversable; cert files inside are private,
     // but the directory listing leaks server-id (file naming) and the
@@ -21,39 +86,40 @@ pub fn store_credentials(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
     }
-
-    std::fs::write(data_dir.join("client.crt"), &cert.client_cert_pem)?;
-    std::fs::write(data_dir.join("client.key"), &cert.client_key_pem)?;
-    std::fs::write(data_dir.join("ca.crt"), &cert.ca_chain_pem)?;
 
     // TASK-039-A residual — persist the per-agent HMAC secret if the
     // backend issued one. Older backends (pre-v1.11.28) leave this
     // empty; the agent simply won't sign Hello messages and the
     // backend's admission will fall through to the legacy path.
     if !cert.identity_secret_hex.is_empty() {
-        std::fs::write(data_dir.join("identity.secret"), &cert.identity_secret_hex)?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // The private key is the only true secret here, but we also
-        // chmod 0600 the cert + CA so that `ls /var/lib/vezha/` from
-        // a local non-root user reveals nothing useful even on a
-        // misconfigured host where the parent dir's 0700 didn't
-        // stick (containers, custom installs).
-        for name in ["client.key", "client.crt", "ca.crt", "identity.secret"] {
-            let p = data_dir.join(name);
-            // identity.secret may not exist on older backends.
-            if p.exists() {
-                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-            }
+        if cert.identity_secret_pending {
+            // VEZHA-181: a renewal's secret is pending until the server acknowledges it
+            write_atomic(
+                &data_dir.join(IDENTITY_PENDING_FILE),
+                cert.identity_secret_hex.as_bytes(),
+            )?;
+        } else {
+            // an enrolment: the secret is current at once, and a pending one of an earlier
+            // enrolment is void (the server cleared it when it issued this one)
+            write_atomic(
+                &data_dir.join(IDENTITY_SECRET_FILE),
+                cert.identity_secret_hex.as_bytes(),
+            )?;
+            let _ = std::fs::remove_file(data_dir.join(IDENTITY_PENDING_FILE));
         }
     }
 
-    store_cert_meta(cert)?;
+    // The private key is the only true secret here, but we also keep the cert + CA at 0600
+    // (write_atomic) so that `ls /var/lib/vezha/` from a local non-root user reveals nothing
+    // useful even on a misconfigured host where the parent dir's 0700 didn't stick (containers,
+    // custom installs).
+    write_atomic(&data_dir.join("client.crt"), &cert.client_cert_pem)?;
+    write_atomic(&data_dir.join("client.key"), &cert.client_key_pem)?;
+    write_atomic(&data_dir.join("ca.crt"), &cert.ca_chain_pem)?;
+
+    store_cert_meta(data_dir, cert)?;
 
     tracing::info!(
         "Stored credentials for server {} at {:?}",
@@ -64,25 +130,29 @@ pub fn store_credentials(
     Ok(())
 }
 
-fn store_cert_meta(cert: &MintCertResponse) -> Result<(), Box<dyn std::error::Error>> {
+fn store_cert_meta(
+    data_dir: &Path,
+    cert: &MintCertResponse,
+) -> Result<(), Box<dyn std::error::Error>> {
     let na = cert.not_after.as_ref().ok_or("missing not_after")?;
     let meta = CertMeta {
         not_after_seconds: na.seconds,
         not_after_nanos: na.nanos,
         serial: cert.serial.clone(),
     };
-    let path = AgentConfig::data_dir().join("cert_meta.json");
-    std::fs::write(&path, serde_json::to_string(&meta)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    write_atomic(
+        &data_dir.join("cert_meta.json"),
+        serde_json::to_string(&meta)?.as_bytes(),
+    )?;
     Ok(())
 }
 
 pub fn load_cert_meta() -> Result<CertMeta, Box<dyn std::error::Error>> {
-    let path = AgentConfig::data_dir().join("cert_meta.json");
+    load_cert_meta_from(&AgentConfig::data_dir())
+}
+
+pub fn load_cert_meta_from(data_dir: &Path) -> Result<CertMeta, Box<dyn std::error::Error>> {
+    let path = data_dir.join("cert_meta.json");
     let content = std::fs::read_to_string(&path)?;
     let meta: CertMeta = serde_json::from_str(&content)?;
     Ok(meta)
@@ -106,13 +176,50 @@ pub fn load_credentials() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Box<dyn std::er
 /// The file holds the hex-encoded 32-byte secret, the same string
 /// returned by the backend in `MintCertResponse.identity_secret_hex`.
 pub fn load_identity_secret() -> Option<Vec<u8>> {
-    let path = AgentConfig::data_dir().join("identity.secret");
-    let hex_str = std::fs::read_to_string(&path).ok()?;
+    load_identity_secret_from(&AgentConfig::data_dir())
+}
+
+/// The CURRENT identity secret in `data_dir` (the one every Hello is signed with).
+pub fn load_identity_secret_from(data_dir: &Path) -> Option<Vec<u8>> {
+    read_secret_file(&data_dir.join(IDENTITY_SECRET_FILE))
+}
+
+/// The PENDING identity secret in `data_dir`, if a renewal issued one that the server has not
+/// acknowledged yet (VEZHA-181).
+pub fn load_pending_identity_secret_from(data_dir: &Path) -> Option<Vec<u8>> {
+    read_secret_file(&data_dir.join(IDENTITY_PENDING_FILE))
+}
+
+fn read_secret_file(path: &Path) -> Option<Vec<u8>> {
+    let hex_str = std::fs::read_to_string(path).ok()?;
     let hex_str = hex_str.trim();
     if hex_str.is_empty() {
         return None;
     }
     decode_hex(hex_str)
+}
+
+/// The server acknowledged the pending secret: it becomes the current one. The pending file is
+/// removed AFTER the current file was replaced (each atomically), so a crash between the two
+/// leaves both files holding the same secret, and the next acknowledgement (answered
+/// idempotently) finishes the cleanup.
+pub fn promote_pending_in(data_dir: &Path) -> std::io::Result<bool> {
+    let pending_path = data_dir.join(IDENTITY_PENDING_FILE);
+    let Ok(hex_str) = std::fs::read_to_string(&pending_path) else {
+        return Ok(false);
+    };
+    write_atomic(
+        &data_dir.join(IDENTITY_SECRET_FILE),
+        hex_str.trim().as_bytes(),
+    )?;
+    std::fs::remove_file(&pending_path)?;
+    Ok(true)
+}
+
+/// The server does not know the pending secret (it expired, or was replaced): forget it. The
+/// current secret was never touched.
+pub fn discard_pending_in(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(IDENTITY_PENDING_FILE));
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {

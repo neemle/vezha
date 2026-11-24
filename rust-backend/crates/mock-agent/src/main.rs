@@ -146,7 +146,10 @@ async fn enrol_or_reconnect(cli: &Cli) -> Result<EnrolResult> {
 
     let mut enrol = EnrollmentClient::new(channel);
     let mint_resp = enrol
-        .mint_cert(MintCertRequest { bootstrap_token })
+        .mint_cert(MintCertRequest {
+            bootstrap_token,
+            ..Default::default()
+        })
         .await
         .context("mint_cert")?
         .into_inner();

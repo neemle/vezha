@@ -189,6 +189,7 @@ async fn five_concurrent_enrollment_calls_against_a_hung_database_fail_within_th
                 _ => client
                     .mint_cert(grpc::MintCertRequest {
                         bootstrap_token: token,
+                        ..Default::default()
                     })
                     .await
                     .map(|_| ()),
@@ -1074,6 +1075,7 @@ async fn enrolment_calls_whose_statements_stall_end_within_the_call_bound_and_re
                     _ => service
                         .mint_cert(Request::new(grpc::MintCertRequest {
                             bootstrap_token: token,
+                            ..Default::default()
                         }))
                         .await
                         .map(|_| ()),
@@ -1208,8 +1210,8 @@ fn the_production_call_bound_is_fifteen_seconds_and_bounds_the_three_enrolment_c
     );
     assert_eq!(
         grpc.matches(".within_db_bound(").count(),
-        7,
-        "join, reconnect, the owner gate and server lookup of mint, the CA, the identity secret, and (VEZHA-168) the take and the give-back of the bootstrap token"
+        9,
+        "join, reconnect, the owner gate and server lookup of mint, the CA, the identity secret, and (VEZHA-168) the take and the give-back of the bootstrap token, and (VEZHA-178 / 181) the renewal mint and the acknowledgement"
     );
     assert_eq!(
         grpc.matches("db_call_limit: ENROLMENT_DB_CALL_TIMEOUT")

@@ -146,6 +146,7 @@ async fn every_enrollment_method_answers_the_fixed_text_when_the_database_is_dow
     let status = client
         .mint_cert(grpc::MintCertRequest {
             bootstrap_token: token,
+            ..Default::default()
         })
         .await
         .expect_err("MintCert needs the database");

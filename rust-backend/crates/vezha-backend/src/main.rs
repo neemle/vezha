@@ -3573,9 +3573,24 @@ CREATE TABLE IF NOT EXISTS servers (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 -- TASK-039-A residual — per-agent HMAC secret used to prove
--- Hello.server_id at admission time. Rotated on every mint_cert.
--- NULL until the agent first runs v0.8.24+ and renews its cert.
+-- Hello.server_id at admission time. Set by an enrolment mint_cert (a bootstrap token from an
+-- OTP join or an admin reconnect OTP: current at once) and rotated by a renewal (VEZHA-178: a
+-- proof-authorised mint_cert, two-phase, see pending_identity_secret below).
+-- NULL for a legacy server enrolled before v0.8.24: it does NOT gain a secret by renewing its
+-- certificate (a renewal is authorised BY the current secret); its first secret comes only
+-- from an admin reconnect OTP.
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS identity_secret BYTEA NULL;
+-- VEZHA-181: the secret a renewal issued, not yet acknowledged by the agent. The current secret
+-- stays valid beside it; the first acknowledgement, or the first Hello signed with it, promotes
+-- it to identity_secret (the old one is retired), and it expires at pending_identity_expires_at
+-- (24 h after it was issued). At most one pending secret per server (one column). Stored like
+-- identity_secret (raw bytes): the proof is an HMAC, so the server needs the key itself. The two
+-- columns are set and cleared together by the statements of grpc_modes/identity_rotation.rs.
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS pending_identity_secret BYTEA NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS pending_identity_expires_at TIMESTAMPTZ NULL;
+-- the sweeper that expires unacknowledged pending secrets reads only the rows that have one
+CREATE INDEX IF NOT EXISTS servers_pending_identity_expiry_idx
+    ON servers (pending_identity_expires_at) WHERE pending_identity_secret IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS cluster_join_otps (
     cluster_id UUID PRIMARY KEY REFERENCES clusters(id) ON DELETE CASCADE,

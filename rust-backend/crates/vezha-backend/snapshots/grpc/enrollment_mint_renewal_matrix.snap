@@ -1,0 +1,88 @@
+gRPC Enrollment/MintCert (renewal by proof) and Enrollment/AcknowledgeIdentityRotation on the real
+server (loopback). Database: the ingress world; the server is `s_secret` (identity secret S1).
+A renewal is a MintCert with no bootstrap token and a proof of the CURRENT identity secret (the
+Hello's proof, the purpose label `mint_cert_v1` in the session slot); the new secret is PENDING
+until acknowledged (`mint_ack_v1`, proven with the new secret) or first used in a Hello.
+`db:` is the server row before => after; secrets are named S1.. by the test, never printed.
+
+renewal: no token, a proof of the current secret S1
+  -> OK cert+key+ca, validity 2592000s, identity secret 64 hex chars, pending=true, pending expiry in 24 h
+  db: current S1, pending none  =>  current S1, pending S2 (live)
+
+the same renewal again with a new proof (the first answer was lost): the same pending secret
+  -> OK cert+key+ca, validity 2592000s, identity secret 64 hex chars, pending=true, pending expiry in 24 h
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+the very same proof again (replay)
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+a proof keyed with a wrong secret
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+a proof made for ANOTHER server's id (cross-server)
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+an unknown server id
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+a stale proof (one hour old)
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+no proof at all (a server id only)
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+a Hello's proof (a session id instead of the purpose label)
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+a server id that is not a UUID
+  -> InvalidArgument [0x000C000C] invalid server_id
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+a legacy server (no identity secret, seen before): nothing to prove with
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current none, pending none  =>  current none, pending none
+
+acknowledgement proven with the OLD secret S1 while S2 is pending
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+acknowledgement proven with a wrong secret
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S1, pending S2 (live)  =>  current S1, pending S2 (live)
+
+acknowledgement proven with the NEW secret S2: promoted, S1 retired
+  -> OK promoted=true
+  db: current S1, pending S2 (live)  =>  current S2, pending none
+
+the same acknowledgement retried (its answer was lost): idempotent
+  -> OK promoted=true
+  db: current S2, pending none  =>  current S2, pending none
+
+renewal proven with the retired secret S1
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S2, pending none  =>  current S2, pending none
+
+acknowledgement proven with the retired secret S1
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S2, pending none  =>  current S2, pending none
+
+renewal proven with S2 (now current)
+  -> OK cert+key+ca, validity 2592000s, identity secret 64 hex chars, pending=true, pending expiry in 24 h
+  db: current S2, pending none  =>  current S2, pending S3 (live)
+
+acknowledgement of S3 after its 24 h passed (aged in the database)
+  -> Unauthenticated [0x000C001A] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)
+  db: current S2, pending S3 (expired)  =>  current S2, pending S3 (expired)
+
+renewal proven with S2 after S3 expired: S3 is cleared, a new pending secret is issued
+  -> OK cert+key+ca, validity 2592000s, identity secret 64 hex chars, pending=true, pending expiry in 24 h
+  db: current S2, pending S3 (expired)  =>  current S2, pending S4 (live)
+
+audit rows of the server, oldest first: AgentCertRenew, AgentCertRenew, AgentIdentityPromote, AgentCertRenew, AgentIdentityExpire, AgentCertRenew
