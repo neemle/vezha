@@ -14198,3 +14198,87 @@ route that reads the database answers 503"), and the per-route entry was added f
 | DB tier of the touched suites, 4 threads (`http_characterization_tests::` incl. the database snapshot cases, `qa151`, `qa198`, `auth_first`, `path_rejection`, `berserk2_s2a`, `envelope_qa64b`, `auth_qa64b`, `surface_qa64b`, `client_ip_tests`, `route_inventory`, `nats_command_error`, `remote_action_audit`, `server_role_gate`; plus the three integrity / remote-action timeout tests that use `through_the_command_wait`) | 25 passed + 3 passed, 0 failed |
 | swagger pin | `in_memory_cases_match_their_snapshots` green in the plain tier with the new digest |
 | frontend | untouched, not run |
+
+## BERSERK run 2 settlement (rulebook 0.22: the integration and settlement gate)
+
+Branch `berserk2-final` (the run tip `9a5b5b20`: stage 1 merged main `23e2cfef`, stage 2 added the tests and mutants of
+VEZHA-64 / 151 / 198, stage 3 unified duplicates and named the codes) with the two TL fix branches merged on top:
+`berserk2-fix64` (VEZHA-64: indistinct-peer marker, `emailVerified: false`, `authorization_bearer_token`, every Cookie
+line, `/metrics` Bearer only, the 429 code) and `berserk2-fix151` (VEZHA-151 / 198: the typed `transport_error` word of
+the NATS reply, no-responders, `0x000D0034` / `0x00FF000D` as 502, the `0x000D0014` text, `escapeHtml` of the prune text,
+the revert recipe). Merge commits: fix64 first, then fix151.
+
+### Merge conflicts and how each was resolved
+
+| Where | Collision | Resolution |
+|---|---|---|
+| `ci/baselines/test-floor.txt` (both merges) | each branch set its own provisional floor (plain 1778 / db 1271 and plain 1776 / db 1273) | neither side kept: set to the measured counts of the merged tree, plain 1804 / db 1273 (below) |
+| `codes.rs` (fix64; auto-merged, NOT a textual conflict) | stage 3 had named `ERR_AUTH_RATE_LIMITED = 0x00010013`, fix64 added a second `ERR_AUTH_RATE_LIMITED = 0x00010036` in a block at the end of the file: two definitions of one name | ONE constant, at the stage-3 place, with the value `0x00010036` and a doc that says why (the code was shared with `get_user`'s 404; the stage-3 note "NOT unique" is settled by the fix64 decision); the end-of-file block is gone. `get_user` keeps its literal `0x00010013`. Every user (`main.rs` through `codes::ERR_AUTH_RATE_LIMITED`, `auth_qa64b_tests`, `http_characterization_tests`, the `login_rate_limited` snapshot, the fix64 tests) already carried the new value |
+| `main.rs` `hub_command_error` | stage 3: `if e.contains("not connected") ... else if "timed out" ... else agent_transport_error(...)` on the named constants; fix151: `HubErrorKind::classify` + `hub_error_answer(kind, message, timeout_code)` on literals | the fix151 shape (one mapping for the local hub and for the ingress reply of the relay) written on the stage-3 constants and the stage-3 helper `ApiError::gateway_timeout`: not connected -> `ERR_AGENT_HUB_NOT_CONNECTED` (502), timed out -> `gateway_timeout(timeout_code)` (`ERR_AGENT_COMMAND_TIMED_OUT` for the local hub, `ERR_AGENT_RELAY_TIMED_OUT` for a relayed word), send failed / waiter dropped / other -> `ERR_AGENT_SEND_FAILED` (502) |
+| `main.rs` `execute_command_via_nats` | stage 3: `Ok(None)` -> `ERR_AGENT_RELAY_REPLY_LOST` with the text "Agent not connected"; fix151: the text is "Agent reply lost" (the command may have run; "not connected" is `0x000D0011` / `0x000D0012`) | fix151's text on the stage-3 constant; the new literals of fix151 in this function (no-responders `0x000D0011`, the relayed timeout `0x000D0015`) converted to `ERR_AGENT_NOT_CONNECTED` / `ERR_AGENT_RELAY_TIMED_OUT`; the doc of `ERR_AGENT_RELAY_REPLY_LOST` names the text |
+| `swagger.json` (fix64 did not touch it) | the `info.description` (stage 3) says the three cookie routes answer 429 `0x00010013`; since F9 it is `0x00010036` | the text follows the code (the file is CRLF; line endings kept); the pin was re-recorded (below) |
+| `berserk2_s3_tests::the_answers_of_run_2_use_the_named_constants_not_literals` | scans `main.rs` for literals of the run's answers; fix64 added `0x000A0001` literals (the `/metrics` Bearer check) | new constant `ERR_PROMETHEUS_MISSING_BEARER = 0x000A0001` (the 401 of the Prometheus endpoints without a Bearer credential; the doc says why the cookie is not enough), used in `serve_metrics`, `require_prometheus_auth` and the `auth_first` Prometheus gate; `0x000A0001` joined the scan list |
+| compile, not a merge conflict: `http_characterization_streaming_tests/qa151.rs` | fix151 called its own helpers `audit_rows` and `answer`; stage 3 had deleted the local copies for `characterization::{audit_log_rows, status_code_text}`: 6 x E0425 | the calls point at the shared helpers (same signatures: a row count; `(StatusCode, String, String)`) |
+
+Survived the merge (checked by name): `vouched_email_is_submitted`, `agent_download_candidates`, `rejection_envelope`,
+`is_framework_text_refusal_of`, `characterization::{status_code_text, audit_log_rows}`, `through_the_command_wait`,
+`client_ip::UNKNOWN_THROTTLE_KEY`, the constants `ERR_INVALID_UUID` / `ERR_INVALID_CREDENTIALS` / the nine `ERR_AGENT_*`.
+
+### Semantic decisions (no test of the merged tree turned red but the swagger pin, so each is a decision about the merge)
+
+1. **One 429 constant, `ERR_AUTH_RATE_LIMITED = 0x00010036`.** Stage 3 left the 429 sharing `0x00010013` with `get_user`'s 404
+   and recorded it as an owner question; fix64 answered it (F9). The merged tree follows the fix: `no_two_registered_codes_share_a_value`
+   (stage 3) and `the_auth_rate_limit_code_is_its_own` (fix64) are both green, and the swagger text says `0x00010036`.
+2. **The reply-lost text is "Agent reply lost" (fix151), not "Agent not connected" (stage 3).** The classifier
+   `unknown_outcome_reason` reads the code (`0x000D0014` -> `reply_lost`), so it is unaffected.
+3. **The timeout code of a hub error is a parameter.** The local hub's 30 s wait is `0x000D0013`, a relayed `transport_error: timeout`
+   is `0x000D0015` (the relay's own wait code): the stage-3 constants, one mapping function.
+4. **The `/metrics` 401 for a missing Bearer is a named code.** Not a new code (`0x000A0001` was already answered), only a
+   constant; the source-scan test of stage 3 now covers it.
+5. **Not converted (same value, pre-existing literal, outside the run's scan list):** `0x000D0034` (invalid agent JSON) and
+   `0x00FF000D` (bad NATS result) in `main.rs`; fix151 changed only their status (500 -> 502) through `agent_transport_error`.
+
+### Floors set (`ci/baselines/test-floor.txt`, `FLOOR_SLACK=0`)
+
+| Tier | Floor | Real count |
+|---|---|---|
+| plain (`cargo test --workspace --locked`) | 1804 | 1804 passed, 0 failed, 1273 ignored |
+| db (`cargo test -p vezha-backend -- --ignored`) | 1273 | 1273 passed, 0 failed, 0 ignored |
+| agent | 147 | 147 passed (agent untouched) |
+
+### Gates of the merged tree (container `vezha165-live:1`, toolchain 1.100.0, disposable Postgres 18 with `max_connections=100`)
+
+| Gate | Result |
+|---|---|
+| `cargo build --tests --workspace --locked` | clean after the qa151 fix above (first attempt: 6 x E0425, all in `qa151.rs`) |
+| `cargo fmt --all -- --check` | clean (fmt reflowed the long lines of the merge first) |
+| `scripts/ci/clippy-gate.sh backend` | 147 warnings in 23 (lint, file) groups (limits 155 / 24; baseline 171 / 26, NOT refreshed); nothing new |
+| plain tier, `FLOOR_SLACK=0 scripts/ci/backend-tests.sh plain` | 1804 passed (floor 1804). The first run was red on ONE test, the swagger pin (below), a deliberate re-record |
+| DB tier, whole, once, no rebuild during it, `FLOOR_SLACK=0 scripts/ci/backend-tests.sh db` | 1273 passed, 0 failed in 516 s (floor 1273). No flake appeared (none of `notify::tests::*`, `http_characterization_alerts_tests`, the `ws_session_recheck_tests` limit test, `ten_thousand_probes` went red), so nothing was re-run alone. The script's last step, the snapshot drift check, cannot run inside the container (the worktree's `.git` points to a Windows path); `git status` on the host after both tiers: no snapshot or other file changed |
+| frontend, `npm ci && npm run test:ci && npm run build` (node 24, volume `b2d198-nm`) | 77 files, 1123 tests passed; production build OK (CommonJS warnings of `jspdf` / `html2canvas`, as before) |
+| `check-toolchain-pin`, `check-ci-guards`, `test-toolchain-pin`, `test-backend-tests`, `test-unused-deps`, `test-verify-action-pins` | all OK (the floor self-test reads plain 1804 / db 1273) |
+| `scripts/ci/agent-tests.sh` | 147 passed (floor 147) |
+
+### Swagger pin
+
+`snapshots/health_auth/swagger_spec.snap`: before the settlement (stage 3) 103626 bytes after LF normalisation, sha256
+`a9d7e4c0ea63347cfc82e4594ae3b7064f876021bdf69676f701f34b27b48095`; after 103626 bytes (the replaced text has the same length),
+sha256 `b68643bc27b51e0bbc9987aa0f35b66866922858b5898470b8256ff9e6f3bdcb`. The only change: `info.description` says 429
+`0x00010036` (was `0x00010013`) for the three cookie routes. The fix151 relay answers (502 / 504) and the `/metrics` 401 are
+not itemised in the document (it says the 401 of the route comes first for a caller without a credential), so nothing was added.
+
+### What remains owed (owner notes)
+
+From the fix64 batch: F2 (sessions map users by e-mail, not `sub`; belongs with VEZHA-55), F4 (`PROMETHEUS_BEARER_TOKEN` is not wired
+in `stack/`; the live Prometheus scrape must send `Authorization: Bearer`, now required), F8 (the limiter map is per replica; an
+IPv6 caller rotating /64 prefixes gets a bucket per prefix), F10 (a login refused for an e-mail mismatch has already created a
+Keycloak session), F11 (the swagger document does not itemise the new 403 / 429 / envelope answers), the F1 deployment check (the
+live `TRUSTED_PROXY_COUNT` of the business-API service; commented out in `stack/stack.yml`: until it is set the cookie routes are
+unlimited behind the proxy and the password routes allow one request per 5 s for the whole site).
+From stage 3 (unchanged): D2 (extract `ApiError` and the credential functions out of `main.rs`), D1 / D6 / D7 (the ports),
+P8 (the local `const ERR_*` of `main.rs` into `codes.rs`; P9, the 429 code, is DONE by F9), T2 / T3 / T4 leftovers, T9 / T10,
+the architecture decision of section 201.2; the stage-3 swagger owner notes (own path entries for `GET /metrics` and the three cookie
+routes, `400 InvalidPathId` on the ~70 path-id operations, the 429 of `login` / `register` / `refresh`).
+From this settlement: the two literals `0x000D0034` / `0x00FF000D` (decision 5); the stage-3 text above ("the three cookie
+routes 429 `0x00010013`") describes the state before F9. Checks that need the live stack (verify before concluding, CLAUDE.md):
+the live Prometheus scrape config and `TRUSTED_PROXY_COUNT`.
